@@ -68,6 +68,10 @@ const PASSKEYS_LIST: &str = "browser_passkeys_list";
 const WATCH_PAGE: &str = "browser_watch_page";
 /// MCP tool cancelling an active Browser Box page-change watcher.
 const WATCH_CANCEL: &str = "browser_watch_cancel";
+/// Blind password generator: generates CSPRNG password, saves into Vault, fills visible password inputs.
+const GENERATE_PASSWORD: &str = "browser_generate_password";
+/// Blind Vault secret filler: fills an authorized Vault secret into visible password inputs.
+const FILL_VAULT_SECRET: &str = "browser_fill_vault_secret";
 const TOOK_BACK: &str = "You have the browser again; the person's take-over ended and they were told.";
 const WAITING_CLEARED: &str = "You have the browser again; the waiting-for-person hold ended.";
 const NOT_TAKEN: &str = "Nobody has taken over the browser; it is yours.";
@@ -75,6 +79,8 @@ const NO_HAND_TO_PERSON_CHROME: &str =
     "browser_hand_to_person is only available in Browser Box (in Chrome mode, the person uses Chrome directly and can toggle Pause).";
 const NO_WATCH_CHROME: &str =
     "browser_watch_page and browser_watch_cancel are only available in Browser Box (in Chrome mode, Chrome extension handles Pause/Resume directly).";
+const NO_VAULT_FILL_CHROME: &str =
+    "browser_generate_password and browser_fill_vault_secret are only available in Browser Box.";
 /// An answer that could not be checked for imported passwords (`secrets::Redacted::Unreadable`).
 const HIDDEN: &str = "[answer hidden: could not check it for passwords]";
 /// Tools the box has but the agent is not offered: raw Playwright code could read and pass on anything.
@@ -279,9 +285,115 @@ fn watch_cancel_tool() -> Value {
     })
 }
 
+fn generate_password_tool() -> Value {
+    json!({
+        "name": GENERATE_PASSWORD,
+        "description": "Generate a cryptographically strong password server-side, save it directly into SwarmHub Vault under vault_name without granting bot plaintext read access, and blindly fill verified visible <input type=\"password\"> field(s) on the current page (by default all visible empty password fields such as Password and Confirm Password). Never reveals or logs the password. Fails closed if Vault is locked/unavailable or if vault_name already exists.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "vault_name": {
+                    "type": "string",
+                    "description": "Required unique Vault secret name (1–80 ASCII letters, numbers, spaces, dots, dashes, or underscores, e.g. 'MINTEGRAL_DEV_PASSWORD'). Fails closed if an entry with this name already exists."
+                },
+                "length": {
+                    "type": "integer",
+                    "minimum": 12,
+                    "maximum": 64,
+                    "default": 20,
+                    "description": "Optional password length (default 20, clamped to 12..64)."
+                },
+                "require_upper": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Optional boolean (default true): require at least one uppercase ASCII letter (A–Z)."
+                },
+                "require_lower": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Optional boolean (default true): require at least one lowercase ASCII letter (a–z)."
+                },
+                "require_digit": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Optional boolean (default true): require at least one ASCII digit (0–9)."
+                },
+                "require_symbol": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Optional boolean (default true): require at least one symbol character."
+                },
+                "symbols": {
+                    "type": "string",
+                    "description": "Optional custom allowed symbol alphabet (printable non-whitespace ASCII, e.g. '!@#$%^&*')."
+                },
+                "refs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional element targets (CSS selector, id, name, aria-ref, or 0-based index) restricted strictly to visible <input type=\"password\"> fields. Omit to fill all visible empty password inputs on the current page."
+                },
+                "tab_index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional 0-based tab index to target (defaults to the active tab)."
+                }
+            },
+            "required": ["vault_name"],
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Generate and blindly fill Vault password",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "openWorldHint": false
+        }
+    })
+}
+
+fn fill_vault_secret_tool() -> Value {
+    json!({
+        "name": FILL_VAULT_SECRET,
+        "description": "Blindly fill an authorized SwarmHub Vault secret into verified visible <input type=\"password\"> field(s) on the current page without ever revealing or logging the secret. Requires an active Vault grant or approved request for this bot and vault_name.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "vault_name": {
+                    "type": "string",
+                    "description": "Required Vault secret name that this bot is authorized to use."
+                },
+                "ref": {
+                    "type": "string",
+                    "description": "Optional single target (CSS selector, id, name, aria-ref, or 0-based index) of a visible <input type=\"password\"> field."
+                },
+                "refs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional list of targets (CSS selectors, ids, names, aria-refs, or 0-based indices) restricted strictly to visible <input type=\"password\"> fields. Omit ref/refs to fill visible password field(s) on the current page."
+                },
+                "tab_index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional 0-based tab index to target (defaults to the active tab)."
+                }
+            },
+            "required": ["vault_name"],
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Blindly fill authorized Vault secret",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "openWorldHint": false
+        }
+    })
+}
+
 /// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back`,
 /// `browser_hand_to_person`, `browser_stage_file`, `browser_totp_code`, `browser_passkeys_list`,
-/// `browser_watch_page`, and `browser_watch_cancel` (once each).
+/// `browser_watch_page`, `browser_watch_cancel`, `browser_generate_password`, and
+/// `browser_fill_vault_secret` (once each).
 fn with_take_back(mut result: Value) -> Value {
     if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
         tools.retain(|tool| !NOT_OFFERED.iter().any(|name| tool["name"] == *name));
@@ -305,6 +417,12 @@ fn with_take_back(mut result: Value) -> Value {
         }
         if !tools.iter().any(|tool| tool["name"] == WATCH_CANCEL) {
             tools.push(watch_cancel_tool());
+        }
+        if !tools.iter().any(|tool| tool["name"] == GENERATE_PASSWORD) {
+            tools.push(generate_password_tool());
+        }
+        if !tools.iter().any(|tool| tool["name"] == FILL_VAULT_SECRET) {
+            tools.push(fill_vault_secret_tool());
         }
     }
     result
@@ -1043,22 +1161,50 @@ impl Drop for Endpoint {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct VaultContext {
+    pub(super) history: Option<crate::history::History>,
+    pub(super) vault: Option<crate::vault::Vault>,
+}
+
 /// Opens the owner-only relay for the agents' `mcp-browser`.
 pub(crate) async fn listen(w: Workspace) -> io::Result<()> {
     let (listener, endpoint) = Endpoint::acquire(w.history.file()).await?;
     let data = super::data(&w).to_path_buf();
     let boxes = w.browser_boxes.clone();
     let lookup = lookup_for(w.history.clone(), data.clone());
-    serve_owned(listener, lookup, boxes, data, Some(endpoint));
+    let vault_ctx = VaultContext {
+        history: Some(w.history.clone()),
+        vault: w.vault.clone(),
+    };
+    serve_owned(listener, lookup, boxes, data, vault_ctx, Some(endpoint));
     Ok(())
 }
 
 #[cfg(test)]
 pub(super) fn serve_on(listener: UnixListener, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf) {
-    serve_owned(listener, lookup, boxes, data, None);
+    serve_owned(listener, lookup, boxes, data, VaultContext::default(), None);
 }
 
-fn serve_owned(listener: UnixListener, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf, endpoint: Option<Endpoint>) {
+#[cfg(test)]
+pub(super) fn serve_on_with_vault(
+    listener: UnixListener,
+    lookup: Lookup,
+    boxes: Arc<Boxes>,
+    data: PathBuf,
+    vault_ctx: VaultContext,
+) {
+    serve_owned(listener, lookup, boxes, data, vault_ctx, None);
+}
+
+fn serve_owned(
+    listener: UnixListener,
+    lookup: Lookup,
+    boxes: Arc<Boxes>,
+    data: PathBuf,
+    vault_ctx: VaultContext,
+    endpoint: Option<Endpoint>,
+) {
     let uid = service_uid();
     let slots = Arc::new(Semaphore::new(SESSIONS));
     tokio::spawn(async move {
@@ -1071,10 +1217,11 @@ fn serve_owned(listener: UnixListener, lookup: Lookup, boxes: Arc<Boxes>, data: 
             let Ok(slot) = slots.clone().try_acquire_owned() else {
                 continue;
             };
-            let (lookup, boxes, data) = (lookup.clone(), boxes.clone(), data.clone());
+            let (lookup, boxes, data, vault_ctx) =
+                (lookup.clone(), boxes.clone(), data.clone(), vault_ctx.clone());
             tokio::spawn(async move {
                 let _slot = slot;
-                serve(stream, lookup, boxes, data).await;
+                serve(stream, lookup, boxes, data, vault_ctx).await;
             });
         }
     });
@@ -1085,7 +1232,13 @@ struct Hello {
     launch: String,
 }
 
-async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf) {
+async fn serve(
+    stream: UnixStream,
+    lookup: Lookup,
+    boxes: Arc<Boxes>,
+    data: PathBuf,
+    vault_ctx: VaultContext,
+) {
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     let mut first = Vec::new();
@@ -1120,6 +1273,7 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
         key,
         boxes,
         data,
+        vault_ctx,
         write,
         box_tx,
         upstream: None,
@@ -1358,6 +1512,7 @@ struct Relay {
     key: String,
     boxes: Arc<Boxes>,
     data: PathBuf,
+    vault_ctx: VaultContext,
     write: unix::OwnedWriteHalf,
     box_tx: mpsc::Sender<(u64, Line)>,
     upstream: Option<Upstream>,
@@ -2101,6 +2256,250 @@ impl Relay {
         json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
     }
 
+    async fn handle_generate_password(&self, id: &Value, message: &Value) -> Value {
+        let Some(args) = message
+            .get("params")
+            .and_then(|p| p.get("arguments"))
+            .and_then(Value::as_object)
+        else {
+            return tool_error(
+                id,
+                "Cannot generate password: 'arguments' must be an object with 'vault_name'.",
+            );
+        };
+        let Some(raw_name) = args.get("vault_name").and_then(Value::as_str) else {
+            return tool_error(
+                id,
+                "Cannot generate password: 'vault_name' must be a non-empty string.",
+            );
+        };
+        let vault_name = raw_name.trim().to_string();
+        if vault_name.is_empty() {
+            return tool_error(
+                id,
+                "Cannot generate password: 'vault_name' must be a non-empty string.",
+            );
+        }
+        let length = match args.get("length") {
+            None | Some(Value::Null) => super::vault_fill::DEFAULT_PASSWORD_LENGTH,
+            Some(Value::Number(n)) => match n.as_u64() {
+                Some(len) => (len as usize).clamp(
+                    super::vault_fill::MIN_PASSWORD_LENGTH,
+                    super::vault_fill::MAX_PASSWORD_LENGTH,
+                ),
+                None => {
+                    return tool_error(
+                        id,
+                        "Cannot generate password: 'length' must be a positive integer.",
+                    );
+                }
+            },
+            Some(_) => {
+                return tool_error(
+                    id,
+                    "Cannot generate password: 'length' must be a positive integer.",
+                );
+            }
+        };
+        let opt_bool = |field: &str, default: bool| -> Result<bool, Value> {
+            match args.get(field) {
+                None | Some(Value::Null) => Ok(default),
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(_) => Err(tool_error(
+                    id,
+                    &format!("Cannot generate password: '{field}' must be a boolean."),
+                )),
+            }
+        };
+        let require_upper = match opt_bool("require_upper", true) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let require_lower = match opt_bool("require_lower", true) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let require_digit = match opt_bool("require_digit", true) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let require_symbol = match opt_bool("require_symbol", true) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let symbols = match args.get("symbols") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return tool_error(
+                    id,
+                    "Cannot generate password: 'symbols' must be a string.",
+                );
+            }
+        };
+        let refs = match parse_target_refs(args, false) {
+            Ok(r) => r,
+            Err(why) => return tool_error(id, &why),
+        };
+        let tab_index = match parse_tab_index(args) {
+            Ok(t) => t,
+            Err(why) => return tool_error(id, &why),
+        };
+
+        // Fail closed on Vault availability, unlock status, and duplicate name BEFORE touching browser.
+        let (Some(vault), Some(history)) = (&self.vault_ctx.vault, &self.vault_ctx.history) else {
+            return tool_error(
+                id,
+                "SwarmHub Vault is not configured on this server. Configure Vault before generating and saving a password.",
+            );
+        };
+        if let Err(why) = vault.check_can_create_blind(history, &vault_name) {
+            return tool_error(id, &why);
+        }
+
+        // Validate password rules and generate CSPRNG password server-side.
+        let spec = super::vault_fill::PasswordSpec {
+            length,
+            require_upper,
+            require_lower,
+            require_digit,
+            require_symbol,
+            symbols,
+        };
+        let password = match super::vault_fill::generate_password(&spec) {
+            Ok(pw) => pw,
+            Err(why) => return tool_error(id, &why),
+        };
+        let password_len = password.chars().count();
+        let only_empty = refs.is_empty();
+
+        // Preflight the page read-only before creating a Vault entry so we do not leave an
+        // orphaned Vault secret if no visible password fields exist on the current page.
+        let preflight = super::vault_fill::PasswordFillRequest {
+            secret: None,
+            refs: refs.clone(),
+            only_empty,
+            tab_index,
+        };
+        if let Err(why) = self.boxes.fill_password(&self.bot, preflight).await {
+            return tool_error(id, &why);
+        }
+
+        // Save directly into Vault BEFORE filling the form (zero bot read grant created).
+        let (entry_id, revision) = match vault.create_blind(history, &vault_name, password.clone()) {
+            Ok(pair) => pair,
+            Err(why) => return tool_error(id, &super::vault_fill::scrub_secret(&why, &password)),
+        };
+
+        // Register for relay snapshot/evaluate redaction so the filled value can never echo back.
+        let _ = super::secrets::remember(&self.data, &self.bot, [password.as_str()]);
+
+        // Fill verified visible <input type="password"> fields via CDP.
+        self.boxes.cancel_page_watch(&self.bot);
+        let fill_req = super::vault_fill::PasswordFillRequest {
+            secret: Some(password.clone()),
+            refs,
+            only_empty,
+            tab_index,
+        };
+        let outcome = match self.boxes.fill_password(&self.bot, fill_req).await {
+            Ok(out) => out,
+            Err(why) => {
+                vault.rollback_blind(history, &entry_id, revision);
+                return tool_error(id, &super::vault_fill::scrub_secret(&why, &password));
+            }
+        };
+        self.boxes.touch(&self.bot);
+
+        let body = json!({
+            "ok": true,
+            "vault_name": vault_name,
+            "vault_status": "saved",
+            "filled_count": outcome.filled_count,
+            "length": password_len,
+            "origin": outcome.origin,
+        });
+        let text = serde_json::to_string(&body).unwrap_or_default();
+        json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
+    }
+
+    async fn handle_fill_vault_secret(&self, id: &Value, message: &Value) -> Value {
+        let Some(args) = message
+            .get("params")
+            .and_then(|p| p.get("arguments"))
+            .and_then(Value::as_object)
+        else {
+            return tool_error(
+                id,
+                "Cannot fill Vault secret: 'arguments' must be an object with 'vault_name'.",
+            );
+        };
+        let Some(raw_name) = args.get("vault_name").and_then(Value::as_str) else {
+            return tool_error(
+                id,
+                "Cannot fill Vault secret: 'vault_name' must be a non-empty string.",
+            );
+        };
+        let vault_name = raw_name.trim().to_string();
+        if vault_name.is_empty() {
+            return tool_error(
+                id,
+                "Cannot fill Vault secret: 'vault_name' must be a non-empty string.",
+            );
+        }
+        let refs = match parse_target_refs(args, true) {
+            Ok(r) => r,
+            Err(why) => return tool_error(id, &why),
+        };
+        let tab_index = match parse_tab_index(args) {
+            Ok(t) => t,
+            Err(why) => return tool_error(id, &why),
+        };
+
+        let (Some(vault), Some(history)) = (&self.vault_ctx.vault, &self.vault_ctx.history) else {
+            return tool_error(
+                id,
+                "SwarmHub Vault is not configured on this server.",
+            );
+        };
+        let secret = match vault.lookup_authorized_for_browser(
+            history,
+            &self.bot,
+            &self.launch,
+            &vault_name,
+        ) {
+            Ok(val) => val,
+            Err(why) => return tool_error(id, &why),
+        };
+
+        // Register for relay snapshot/evaluate redaction so the filled value can never echo back.
+        let _ = super::secrets::remember(&self.data, &self.bot, [secret.as_str()]);
+
+        self.boxes.cancel_page_watch(&self.bot);
+        let fill_req = super::vault_fill::PasswordFillRequest {
+            secret: Some(secret.clone()),
+            refs,
+            only_empty: false,
+            tab_index,
+        };
+        let outcome = match self.boxes.fill_password(&self.bot, fill_req).await {
+            Ok(out) => out,
+            Err(why) => {
+                return tool_error(id, &super::vault_fill::scrub_secret(&why, &secret));
+            }
+        };
+        self.boxes.touch(&self.bot);
+
+        let body = json!({
+            "ok": true,
+            "vault_name": vault_name,
+            "filled_count": outcome.filled_count,
+            "origin": outcome.origin,
+        });
+        let text = serde_json::to_string(&body).unwrap_or_default();
+        json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
+    }
+
     /// Konrad's Pause in Chrome, in place of the box's take-over: every tool waits (a screenshot too, since the
     /// tab is his while paused), and `browser_take_back` asks him in the app to switch Pause off.
     fn take_over_chrome(&self, tool: &str) -> Option<Answer> {
@@ -2137,6 +2536,9 @@ impl Relay {
         }
         if tool == WATCH_PAGE || tool == WATCH_CANCEL {
             return refuse_with(NO_WATCH_CHROME);
+        }
+        if tool == GENERATE_PASSWORD || tool == FILL_VAULT_SECRET {
+            return refuse_with(NO_VAULT_FILL_CHROME);
         }
         if !self.boxes.chrome.status().connected {
             return refuse_with(chrome::NOT_CONNECTED);
@@ -2403,6 +2805,14 @@ impl Relay {
                 let reply = self.handle_watch_cancel(id, &message);
                 return self.to_client(&reply).await;
             }
+            if mode == Mode::Box && tool == GENERATE_PASSWORD {
+                let reply = self.handle_generate_password(id, &message).await;
+                return self.to_client(&reply).await;
+            }
+            if mode == Mode::Box && tool == FILL_VAULT_SECRET {
+                let reply = self.handle_fill_vault_secret(id, &message).await;
+                return self.to_client(&reply).await;
+            }
             if mode == Mode::Box
                 && tool == TOTP_CODE
             {
@@ -2457,7 +2867,15 @@ impl Relay {
             let tool = message["params"]["name"].as_str().unwrap_or_default();
             if matches!(
                 tool,
-                STAGE_FILE | HAND_TO_PERSON | TAKE_BACK | TOTP_CODE | PASSKEYS_LIST | WATCH_PAGE | WATCH_CANCEL
+                STAGE_FILE
+                    | HAND_TO_PERSON
+                    | TAKE_BACK
+                    | TOTP_CODE
+                    | PASSKEYS_LIST
+                    | WATCH_PAGE
+                    | WATCH_CANCEL
+                    | GENERATE_PASSWORD
+                    | FILL_VAULT_SECRET
             ) {
                 return true;
             }
@@ -2795,6 +3213,54 @@ fn read_workspace_upload_blocking(
         ));
     }
     Ok((name, bytes))
+}
+
+fn parse_target_refs(
+    args: &serde_json::Map<String, Value>,
+    allow_single_ref: bool,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    if allow_single_ref {
+        match args.get("ref") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err("'ref' must be a non-empty string.".into());
+                }
+                out.push(trimmed.to_string());
+            }
+            Some(_) => return Err("'ref' must be a string.".into()),
+        }
+    }
+    match args.get("refs") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err("Each entry in 'refs' must be a string.".into());
+                };
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err("Each entry in 'refs' must be a non-empty string.".into());
+                }
+                out.push(trimmed.to_string());
+            }
+        }
+        Some(_) => return Err("'refs' must be an array of strings.".into()),
+    }
+    Ok(out)
+}
+
+fn parse_tab_index(args: &serde_json::Map<String, Value>) -> Result<Option<u64>, String> {
+    match args.get("tab_index") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| "'tab_index' must be a non-negative integer.".into()),
+        Some(_) => Err("'tab_index' must be a non-negative integer.".into()),
+    }
 }
 
 fn answer_totp_code(id: &Value, data: &Path, bot: &str, issuer_or_id: Option<&str>) -> Value {

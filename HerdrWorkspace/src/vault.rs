@@ -349,6 +349,171 @@ impl Vault {
         Ok(())
     }
 
+    /// Pre-flight check for blind browser password generation: validates the secret name, verifies
+    /// the Vault key is unlocked, and refuses if an entry with `name` already exists.
+    pub(crate) fn check_can_create_blind(&self, history: &History, name: &str) -> Result<(), String> {
+        let name = checked_name(name).map_err(|_| {
+            "Invalid vault_name: use 1–80 ASCII letters, numbers, spaces, dots, dashes, or underscores."
+                .to_string()
+        })?;
+        if workload::reserved_name(name) {
+            return Err("That Vault name is reserved and cannot be used by a bot.".into());
+        }
+        let db = history
+            .db()
+            .map_err(|_| "Vault database is unavailable.".to_string())?;
+        self.check(&db).map_err(|_| {
+            "Vault is locked or its key does not match the saved vault. Unlock Vault before generating a password."
+                .to_string()
+        })?;
+        if saved(&db, name)
+            .map_err(|_| "Could not inspect Vault entries.".to_string())?
+            .is_some()
+        {
+            return Err(format!(
+                "A Vault entry named '{name}' already exists. Choose a different vault_name to avoid overwriting existing credentials."
+            ));
+        }
+        Ok(())
+    }
+
+    /// Stores a newly generated secret directly into Vault without granting bot read access.
+    /// Fails closed if Vault is locked, the name is invalid/reserved, or `name` already exists.
+    /// Returns `(entry_id, revision)` on success.
+    pub(crate) fn create_blind(
+        &self,
+        history: &History,
+        name: &str,
+        value: String,
+    ) -> Result<(String, i64), String> {
+        let name = checked_name(name).map_err(|_| {
+            "Invalid vault_name: use 1–80 ASCII letters, numbers, spaces, dots, dashes, or underscores."
+                .to_string()
+        })?;
+        if workload::reserved_name(name) {
+            return Err("That Vault name is reserved and cannot be used by a bot.".into());
+        }
+        validate_value(&value).map_err(|_| {
+            "Generated password did not satisfy Vault value constraints.".to_string()
+        })?;
+        let mut db = history
+            .db()
+            .map_err(|_| "Vault database is unavailable.".to_string())?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "Could not open Vault transaction.".to_string())?;
+        let (entry, sealed) = self.create(&tx, name, value).map_err(|err| match err {
+            ApiError::Conflict(msg) if msg.contains("already in the vault") => format!(
+                "A Vault entry named '{name}' already exists. Choose a different vault_name to avoid overwriting existing credentials."
+            ),
+            ApiError::Conflict(msg) => msg.to_string(),
+            _ => "Could not save generated secret to Vault.".to_string(),
+        })?;
+        tx.commit()
+            .map_err(|_| "Could not commit generated secret to Vault.".to_string())?;
+        sealed.commit();
+        Ok((entry.id, entry.revision))
+    }
+
+    /// Best-effort rollback of a freshly created blind entry when zero fields were filled.
+    /// Deletes only if the row still matches the exact `(id, revision)`.
+    pub(crate) fn rollback_blind(&self, history: &History, id: &str, revision: i64) {
+        let Ok(mut db) = history.db() else { return };
+        let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return;
+        };
+        if self.check(&tx).is_err() {
+            return;
+        }
+        let Ok(old) = version(&tx, id, revision) else {
+            return;
+        };
+        if tx
+            .execute(
+                "DELETE FROM vault_secrets WHERE id=?1 AND revision=?2",
+                params![id, revision],
+            )
+            .is_err()
+        {
+            return;
+        }
+        let _ = self.schedule_retirement(&tx, &old);
+        if tx.commit().is_ok() {
+            self.finish_retirements(&db);
+        }
+    }
+
+    /// Opens a Vault secret for blind browser filling ONLY if `bot` has a verified permanent Vault
+    /// grant (`vault_bot_grants`) or `launch` has an active approved Vault request for `name`.
+    /// Fails closed without leaking whether `name` exists when unauthorized.
+    pub(crate) fn lookup_authorized_for_browser(
+        &self,
+        history: &History,
+        bot: &str,
+        launch: &str,
+        name: &str,
+    ) -> Result<String, String> {
+        let name = checked_name(name).map_err(|_| {
+            "Invalid vault_name: use 1–80 ASCII letters, numbers, spaces, dots, dashes, or underscores."
+                .to_string()
+        })?;
+        if workload::reserved_name(name) {
+            return Err(format!(
+                "Bot is not authorized to access Vault secret '{name}'."
+            ));
+        }
+        let db = history
+            .db()
+            .map_err(|_| "Vault database is unavailable.".to_string())?;
+        self.check(&db).map_err(|_| {
+            "Vault is locked or its key does not match the saved vault.".to_string()
+        })?;
+        if let Some(stored) = grants::authorized(&db, self, Some(bot), name)
+            .map_err(|_| "Could not verify Vault grant.".to_string())?
+        {
+            self.check_exec_entry(&stored).map_err(|err| match err {
+                ApiError::Conflict(msg) => msg.to_string(),
+                _ => "Could not open Vault secret.".to_string(),
+            })?;
+            return self
+                .open(&stored)
+                .map_err(|_| "Could not decrypt Vault secret.".to_string());
+        }
+        if let Some(secret) = self
+            .requests
+            .take_approved_for_launch(&db, self, launch, name, now())
+            .map_err(|_| "Could not verify Vault approval.".to_string())?
+        {
+            return Ok(secret);
+        }
+        Err(format!(
+            "Bot is not authorized to fill Vault secret '{name}'. Request Vault access first or ask the person to grant access in Settings → Vault."
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grant_for_test(
+        &self,
+        history: &History,
+        bot: &str,
+        bot_label: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        let mut db = history.db().map_err(|_| "db open failed".to_string())?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        self.check(&tx).map_err(|_| "locked".to_string())?;
+        let entry = saved(&tx, name)
+            .map_err(|_| "saved lookup failed".to_string())?
+            .ok_or_else(|| "missing vault entry".to_string())?;
+        let pending = grants::create(&tx, self, bot, bot_label, &entry)
+            .map_err(|_| "grant create failed".to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        pending.commit();
+        Ok(())
+    }
+
     fn create(
         &self,
         db: &Connection,

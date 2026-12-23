@@ -1150,6 +1150,113 @@
    }
   },
   {
+   "name": "browser_generate_password",
+   "description": "Generate a cryptographically strong password server-side, save it directly into SwarmHub Vault under vault_name without granting bot plaintext read access, and blindly fill verified visible <input type=\"password\"> field(s) on the current page (by default all visible empty password fields such as Password and Confirm Password). Never reveals or logs the password. Fails closed if Vault is locked/unavailable or if vault_name already exists.",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "vault_name": {
+      "type": "string",
+      "description": "Required unique Vault secret name (1–80 ASCII letters, numbers, spaces, dots, dashes, or underscores, e.g. 'MINTEGRAL_DEV_PASSWORD'). Fails closed if an entry with this name already exists."
+     },
+     "length": {
+      "type": "integer",
+      "minimum": 12,
+      "maximum": 64,
+      "default": 20,
+      "description": "Optional password length (default 20, clamped to 12..64)."
+     },
+     "require_upper": {
+      "type": "boolean",
+      "default": true,
+      "description": "Optional boolean (default true): require at least one uppercase ASCII letter (A–Z)."
+     },
+     "require_lower": {
+      "type": "boolean",
+      "default": true,
+      "description": "Optional boolean (default true): require at least one lowercase ASCII letter (a–z)."
+     },
+     "require_digit": {
+      "type": "boolean",
+      "default": true,
+      "description": "Optional boolean (default true): require at least one ASCII digit (0–9)."
+     },
+     "require_symbol": {
+      "type": "boolean",
+      "default": true,
+      "description": "Optional boolean (default true): require at least one symbol character."
+     },
+     "symbols": {
+      "type": "string",
+      "description": "Optional custom allowed symbol alphabet (printable non-whitespace ASCII, e.g. '!@#$%^&*')."
+     },
+     "refs": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Optional element targets (CSS selector, id, name, aria-ref, or 0-based index) restricted strictly to visible <input type=\"password\"> fields. Omit to fill all visible empty password inputs on the current page."
+     },
+     "tab_index": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional 0-based tab index to target (defaults to the active tab)."
+     }
+    },
+    "required": [
+     "vault_name"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "Generate and blindly fill Vault password",
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "browser_fill_vault_secret",
+   "description": "Blindly fill an authorized SwarmHub Vault secret into verified visible <input type=\"password\"> field(s) on the current page without ever revealing or logging the secret. Requires an active Vault grant or approved request for this bot and vault_name.",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "vault_name": {
+      "type": "string",
+      "description": "Required Vault secret name that this bot is authorized to use."
+     },
+     "ref": {
+      "type": "string",
+      "description": "Optional single target (CSS selector, id, name, aria-ref, or 0-based index) of a visible <input type=\"password\"> field."
+     },
+     "refs": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Optional list of targets (CSS selectors, ids, names, aria-refs, or 0-based indices) restricted strictly to visible <input type=\"password\"> fields. Omit ref/refs to fill visible password field(s) on the current page."
+     },
+     "tab_index": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional 0-based tab index to target (defaults to the active tab)."
+     }
+    },
+    "required": [
+     "vault_name"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "Blindly fill authorized Vault secret",
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
    "name": "browser_narrate",
    "description": "Show a concise status pill inside the Browser Box describing the current atomic step or form goal you are working on (for example, 'Signing into Google Cloud Console' or 'Filling OAuth consent screen'). Call when starting a meaningful step or form rather than on every individual click.",
    "inputSchema": {

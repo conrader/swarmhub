@@ -10,6 +10,7 @@ mod routes;
 pub(crate) mod runtime;
 mod secrets;
 mod setup;
+pub(crate) mod vault_fill;
 pub(crate) mod watch;
 
 pub(crate) use routes::known;
@@ -299,6 +300,13 @@ pub(crate) type Notify = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 #[cfg(test)]
 pub(crate) type PageProbeFn =
     Arc<dyn Fn(&str, keys::PageProbeQuery) -> Result<keys::PageProbeOutcome, String> + Send + Sync>;
+/// Optional CDP password preflight/fill override (tests).
+#[cfg(test)]
+pub(crate) type PasswordFillFn = Arc<
+    dyn Fn(&str, vault_fill::PasswordFillRequest) -> Result<vault_fill::PasswordFillOutcome, String>
+        + Send
+        + Sync,
+>;
 /// Starts a Chrome-mode tool given the path of `cdp.sock`, with its stdin and stdout piped (tests).
 pub(crate) type ChromeSpawn = Arc<dyn Fn(&Path) -> io::Result<tokio::process::Child> + Send + Sync>;
 /// Resolves a bot's host workspace folder (tests).
@@ -512,6 +520,9 @@ pub(crate) struct Boxes {
     /// Optional read-only page probe override for tests.
     #[cfg(test)]
     pub(crate) page_probe: std::sync::OnceLock<PageProbeFn>,
+    /// Optional password preflight/fill override for tests.
+    #[cfg(test)]
+    pub(crate) password_fill: std::sync::OnceLock<PasswordFillFn>,
     /// Optional watcher polling/debounce timings override for tests.
     #[cfg(test)]
     pub(crate) watch_timings: std::sync::OnceLock<watch::WatchTimings>,
@@ -547,6 +558,8 @@ impl Default for Boxes {
             webauthn_connect: std::sync::OnceLock::new(),
             #[cfg(test)]
             page_probe: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            password_fill: std::sync::OnceLock::new(),
             #[cfg(test)]
             watch_timings: std::sync::OnceLock::new(),
         }
@@ -1223,6 +1236,36 @@ impl Boxes {
             handle.request_probe_page(query)?
         };
         keys::await_probe_page(rx).await
+    }
+
+    pub(crate) async fn fill_password(
+        &self,
+        bot: &str,
+        req: vault_fill::PasswordFillRequest,
+    ) -> Result<vault_fill::PasswordFillOutcome, String> {
+        #[cfg(test)]
+        if let Some(fill) = self.password_fill.get() {
+            let secret = req.secret.clone();
+            return fill(bot, req).map_err(|err| match secret.as_deref() {
+                Some(s) => vault_fill::scrub_secret(&err, s),
+                None => err,
+            });
+        }
+        let secret = req.secret.clone();
+        let rx = {
+            let guard = self.webauthn.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = guard.get(bot) else {
+                return Err(
+                    "Browser Box is not running or its Chrome CDP session is not connected. Navigate to the signup or login page first."
+                        .into(),
+                );
+            };
+            handle.request_fill_password(req)?
+        };
+        keys::await_fill_password(rx).await.map_err(|err| match secret.as_deref() {
+            Some(s) => vault_fill::scrub_secret(&err, s),
+            None => err,
+        })
     }
 
     pub(crate) fn has_page_watch(&self, bot: &str) -> bool {

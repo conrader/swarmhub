@@ -4353,3 +4353,397 @@ async fn hand_to_person_retry_abort_clears_watch_error_and_never_clobbers_newer_
     let expected_newer = newer_handoff_slot.lock().unwrap().clone();
     assert_eq!(cleanup::handoff(&r.data(), bot).unwrap(), expected_newer);
 }
+
+async fn vault_rig(
+    bot_id: String,
+    vault_ctx: VaultContext,
+) -> (Rig, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = door.local_addr().unwrap().port();
+    let bin = fake_cli(dir.path(), port, "");
+    crate::browser_box::lifecycle_tests::fake_cleanup_db(&dir.path().join("data"));
+    crate::browser_box::runtime::initialize_workspace(&dir.path().join("data")).unwrap();
+    save(
+        &dir.path().join("data"),
+        &Settings {
+            enabled: true,
+            rootful_ok: true,
+            daemon: crate::browser_box::runtime::fixture_daemon(),
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let (kill, killed) = watch::channel(0u64);
+    let release = Arc::new(Notify::new());
+    let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tabs = Arc::new(StdMutex::new(None));
+    {
+        let (tabs, seen, asked, release, closed) =
+            (tabs.clone(), seen.clone(), asked.clone(), release.clone(), closed.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = door.accept().await {
+                tokio::spawn(fake_box(
+                    stream,
+                    tabs.clone(),
+                    seen.clone(),
+                    asked.clone(),
+                    killed.clone(),
+                    release.clone(),
+                    closed.clone(),
+                ));
+            }
+        });
+    }
+    let boxes = Arc::new(Boxes::with_folders(vec![bin]));
+    let mode = Arc::new(StdMutex::new(Ok(Mode::Box)));
+    let mode_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let (mode, reads) = (mode.clone(), mode_reads.clone());
+        assert!(
+            boxes
+                .mode_of
+                .set(Arc::new(move |_: &str| {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    mode.lock().unwrap().clone()
+                }))
+                .is_ok()
+        );
+    }
+    assert!(boxes.runtime().await.is_some());
+    let socket = socket_path(&dir.path().join("journal.sqlite")).unwrap();
+    let data = dir.path().join("data");
+    let lookup: Lookup = Arc::new(move |_| Ok(bot_id.clone()));
+    serve_on_with_vault(
+        bind_private(&socket).unwrap(),
+        lookup,
+        boxes.clone(),
+        data.clone(),
+        vault_ctx,
+    );
+    (
+        Rig {
+            dir,
+            boxes,
+            socket,
+            seen,
+            tabs,
+            asked,
+            kill,
+            release,
+            closed,
+            mode,
+            mode_reads,
+        },
+        data,
+    )
+}
+
+#[tokio::test]
+async fn browser_generate_password_saves_to_vault_fills_blindly_and_fails_closed() {
+    let (_journal_dir, history) = crate::bots::testing::journal(&["Operator"]);
+    let bot_id = crate::bots::testing::id_of("Operator");
+    let vault = crate::vault::Vault::fixture();
+    let (r, _data) = vault_rig(
+        bot_id.clone(),
+        VaultContext {
+            history: Some(history.clone()),
+            vault: Some(vault.clone()),
+        },
+    )
+    .await;
+
+    let captured: Arc<StdMutex<Vec<crate::browser_box::vault_fill::PasswordFillRequest>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    {
+        let captured = captured.clone();
+        assert!(
+            r.boxes
+                .password_fill
+                .set(Arc::new(move |_bot, req| {
+                    captured.lock().unwrap().push(req.clone());
+                    let count = if req.refs.is_empty() { 2 } else { req.refs.len() };
+                    Ok(crate::browser_box::vault_fill::PasswordFillOutcome {
+                        filled_count: count,
+                        origin: "https://dev.mintegral.com".to_string(),
+                    })
+                }))
+                .is_ok()
+        );
+    }
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    // 1. Cold tools/list advertises both blind Vault tools.
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let listed = c.recv().await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"browser_generate_password"), "{names:?}");
+    assert!(names.contains(&"browser_fill_vault_secret"), "{names:?}");
+
+    // 2. Generate + save + fill Password & Confirm Password blindly.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_generate_password",
+            "arguments": {
+                "vault_name": "MINTEGRAL_DEV_PASSWORD",
+                "length": 24,
+                "symbols": "!@#$%^&*"
+            }
+        }
+    }))
+    .await;
+    let reply = c.recv().await;
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    let reply_text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(reply_text).unwrap();
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["vault_name"], "MINTEGRAL_DEV_PASSWORD");
+    assert_eq!(payload["vault_status"], "saved");
+    assert_eq!(payload["filled_count"], 2);
+    assert_eq!(payload["length"], 24);
+    assert_eq!(payload["origin"], "https://dev.mintegral.com");
+
+    // Verify secret is actually saved in Vault with exact generated value and NEVER in response.
+    let saved_secret = vault
+        .lookup(&history, "MINTEGRAL_DEV_PASSWORD")
+        .unwrap()
+        .expect("generated password must be stored in Vault");
+    assert_eq!(saved_secret.chars().count(), 24);
+    assert!(!reply_text.contains(&saved_secret), "secret leaked in MCP reply");
+    assert!(
+        !reply_text.contains(&saved_secret[..4]),
+        "secret prefix leaked in MCP reply"
+    );
+
+    // Preflight (secret: None) ran first, then fill (secret: Some(saved_secret)).
+    {
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].secret.is_none() && calls[0].only_empty);
+        assert_eq!(calls[1].secret.as_deref(), Some(saved_secret.as_str()));
+    }
+
+    // 3. Duplicate vault_name fails closed (no silent overwrite; original secret preserved).
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_generate_password",
+            "arguments": { "vault_name": "MINTEGRAL_DEV_PASSWORD" }
+        }
+    }))
+    .await;
+    let dup = c.recv().await;
+    assert_eq!(dup["result"]["isError"], true, "{dup}");
+    let dup_text = dup["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(dup_text.contains("already exists"), "{dup_text}");
+    assert_eq!(
+        vault.lookup(&history, "MINTEGRAL_DEV_PASSWORD").unwrap().as_deref(),
+        Some(saved_secret.as_str()),
+        "existing Vault secret must never be overwritten"
+    );
+
+    // 4. Bot did NOT receive plaintext read access (browser_fill_vault_secret is denied without grant).
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_fill_vault_secret",
+            "arguments": { "vault_name": "MINTEGRAL_DEV_PASSWORD" }
+        }
+    }))
+    .await;
+    let ungranted = c.recv().await;
+    assert_eq!(ungranted["result"]["isError"], true, "{ungranted}");
+    let ungranted_text = ungranted["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ungranted_text.contains("not authorized"), "{ungranted_text}");
+    assert!(!ungranted_text.contains(&saved_secret));
+
+    // 5. Subsequent snapshot/evaluate echoing the generated password is redacted to ••••.
+    c.send(call(6, "browser_snapshot", &format!("textbox: {saved_secret}")))
+        .await;
+    let snap = c.recv().await;
+    let snap_text = snap["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!snap_text.contains(&saved_secret), "{snap_text}");
+    assert!(snap_text.contains("••••"), "{snap_text}");
+}
+
+#[tokio::test]
+async fn browser_generate_password_fails_closed_when_vault_unavailable() {
+    let (r, _data) = vault_rig("op-no-vault".to_string(), VaultContext::default()).await;
+    let fill_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let fill_called = fill_called.clone();
+        assert!(
+            r.boxes
+                .password_fill
+                .set(Arc::new(move |_, _| {
+                    fill_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(crate::browser_box::vault_fill::PasswordFillOutcome {
+                        filled_count: 1,
+                        origin: "https://example.com".to_string(),
+                    })
+                }))
+                .is_ok()
+        );
+    }
+    let mut c = r.open().await;
+    c.start().await;
+
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_generate_password",
+            "arguments": { "vault_name": "NEW_SIGNUP_PW" }
+        }
+    }))
+    .await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Vault is not configured"),
+        "{reply}"
+    );
+    assert!(
+        !fill_called.load(std::sync::atomic::Ordering::SeqCst),
+        "must fail closed before touching or filling any form"
+    );
+}
+
+#[tokio::test]
+async fn browser_fill_vault_secret_enforces_grants_refuses_non_password_and_redacts_errors() {
+    let (_journal_dir, history) = crate::bots::testing::journal(&["Operator", "OtherBot"]);
+    let op_id = crate::bots::testing::id_of("Operator");
+    let vault = crate::vault::Vault::fixture();
+    let secret_value = "VaultOnly$ecret!9876";
+    vault
+        .create_blind(&history, "MINTEGRAL_LOGIN_PW", secret_value.to_string())
+        .unwrap();
+
+    let (r, _data) = vault_rig(
+        op_id.clone(),
+        VaultContext {
+            history: Some(history.clone()),
+            vault: Some(vault.clone()),
+        },
+    )
+    .await;
+
+    let fail_non_pw = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let filled_seen: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    {
+        let fail_non_pw = fail_non_pw.clone();
+        let filled_seen = filled_seen.clone();
+        assert!(
+            r.boxes
+                .password_fill
+                .set(Arc::new(move |_bot, req| {
+                    if fail_non_pw.load(std::sync::atomic::Ordering::SeqCst) {
+                        // Simulate a transport/CDP error that accidentally echoes the secret.
+                        return Err(format!(
+                            "Refused to fill target '#email': element is not a visible enabled <input type=\"password\"> (echo {})",
+                            req.secret.as_deref().unwrap_or("")
+                        ));
+                    }
+                    if let Some(s) = req.secret {
+                        filled_seen.lock().unwrap().push(s);
+                    }
+                    Ok(crate::browser_box::vault_fill::PasswordFillOutcome {
+                        filled_count: 1,
+                        origin: "https://dev.mintegral.com".to_string(),
+                    })
+                }))
+                .is_ok()
+        );
+    }
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    // 1. Ungranted bot is denied before touching browser.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_fill_vault_secret",
+            "arguments": { "vault_name": "MINTEGRAL_LOGIN_PW" }
+        }
+    }))
+    .await;
+    let denied = c.recv().await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    let denied_text = denied["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(denied_text.contains("not authorized"), "{denied_text}");
+    assert!(!denied_text.contains(secret_value));
+    assert!(filled_seen.lock().unwrap().is_empty());
+
+    // 2. Grant Operator permanent Vault access -> blind fill succeeds without leaking secret.
+    vault
+        .grant_for_test(&history, &op_id, "Operator", "MINTEGRAL_LOGIN_PW")
+        .unwrap();
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_fill_vault_secret",
+            "arguments": {
+                "vault_name": "MINTEGRAL_LOGIN_PW",
+                "ref": "#password"
+            }
+        }
+    }))
+    .await;
+    let ok = c.recv().await;
+    assert_ne!(ok["result"]["isError"], true, "{ok}");
+    let ok_text = ok["result"]["content"][0]["text"].as_str().unwrap();
+    let ok_json: Value = serde_json::from_str(ok_text).unwrap();
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["vault_name"], "MINTEGRAL_LOGIN_PW");
+    assert_eq!(ok_json["filled_count"], 1);
+    assert_eq!(ok_json["origin"], "https://dev.mintegral.com");
+    assert!(!ok_text.contains(secret_value), "secret must never appear in reply");
+    assert_eq!(filled_seen.lock().unwrap().as_slice(), &[secret_value]);
+
+    // 3. Refusal on non-password input returns clear error AND scrubs secret from error text.
+    fail_non_pw.store(true, std::sync::atomic::Ordering::SeqCst);
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_fill_vault_secret",
+            "arguments": {
+                "vault_name": "MINTEGRAL_LOGIN_PW",
+                "ref": "#email"
+            }
+        }
+    }))
+    .await;
+    let err = c.recv().await;
+    assert_eq!(err["result"]["isError"], true, "{err}");
+    let err_text = err["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(err_text.contains("not a visible enabled <input type=\"password\">"), "{err_text}");
+    assert!(!err_text.contains(secret_value), "secret must be scrubbed from errors: {err_text}");
+    assert!(err_text.contains("••••"), "{err_text}");
+}

@@ -1444,6 +1444,22 @@ enum PendingRequest {
         session_id: String,
         target_id: String,
     },
+    FillPassword {
+        reply: oneshot::Sender<Result<super::vault_fill::PasswordFillOutcome, String>>,
+        secret: Option<String>,
+    },
+    ProbeFillPassword {
+        batch_id: u64,
+        session_id: String,
+    },
+}
+
+struct FillPasswordProbeBatch {
+    req: super::vault_fill::PasswordFillRequest,
+    reply: oneshot::Sender<Result<super::vault_fill::PasswordFillOutcome, String>>,
+    remaining: usize,
+    candidates: Vec<(String, bool, bool)>,
+    fallback: String,
 }
 
 struct FocusProbeBatch {
@@ -1480,6 +1496,10 @@ pub(crate) enum CoordinatorCmd {
     ProbePage {
         query: PageProbeQuery,
         reply: oneshot::Sender<Result<PageProbeOutcome, String>>,
+    },
+    FillPassword {
+        req: super::vault_fill::PasswordFillRequest,
+        reply: oneshot::Sender<Result<super::vault_fill::PasswordFillOutcome, String>>,
     },
     StartIphoneCeremony {
         ttl_ms: u64,
@@ -1518,6 +1538,7 @@ pub(crate) struct WebAuthnCoordinator {
     pending: HashMap<u64, PendingRequest>,
     probes: HashMap<u64, FocusProbeBatch>,
     page_probes: HashMap<u64, PageProbeBatch>,
+    fill_probes: HashMap<u64, FillPasswordProbeBatch>,
     origin_probes: HashMap<u64, OriginProbeBatch>,
     active_request_target: Option<(String, i64, u64)>,
     known_replayed: HashMap<String, HashSet<String>>, // session_id -> set of credentialIds already added
@@ -1546,6 +1567,7 @@ impl WebAuthnCoordinator {
             pending: HashMap::new(),
             probes: HashMap::new(),
             page_probes: HashMap::new(),
+            fill_probes: HashMap::new(),
             origin_probes: HashMap::new(),
             active_request_target: None,
             known_replayed: HashMap::new(),
@@ -2263,6 +2285,51 @@ impl WebAuthnCoordinator {
                         }
                     }
                 }
+                PendingRequest::ProbeFillPassword {
+                    batch_id,
+                    session_id,
+                } => {
+                    let val = msg.pointer("/result/result/value");
+                    let visible = val
+                        .and_then(|v| v.get("visible"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let focused = val
+                        .and_then(|v| v.get("focused"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if let Some(mut batch) = self.fill_probes.remove(&batch_id) {
+                        batch.candidates.push((session_id, visible, focused));
+                        batch.remaining = batch.remaining.saturating_sub(1);
+                        if batch.remaining == 0 {
+                            self.finalize_fill_password_probe_batch(batch, &mut out);
+                        } else {
+                            self.fill_probes.insert(batch_id, batch);
+                        }
+                    }
+                }
+                PendingRequest::FillPassword { reply, secret } => {
+                    let result = if let Some(err) = msg.get("error") {
+                        let raw = err["message"]
+                            .as_str()
+                            .unwrap_or("Could not evaluate password fill in Browser Box.");
+                        Err(match secret.as_deref() {
+                            Some(s) => super::vault_fill::scrub_secret(raw, s),
+                            None => raw.to_string(),
+                        })
+                    } else if msg.pointer("/result/exceptionDetails").is_some() {
+                        Err("Browser page script exception while filling password field.".into())
+                    } else if let Some(val) = msg.pointer("/result/result/value") {
+                        super::vault_fill::parse_fill_result(val).map_err(|e| match secret.as_deref()
+                        {
+                            Some(s) => super::vault_fill::scrub_secret(&e, s),
+                            None => e,
+                        })
+                    } else {
+                        Err("Unexpected empty response while filling password field.".into())
+                    };
+                    let _ = reply.send(result);
+                }
             }
             return out;
         }
@@ -2464,6 +2531,7 @@ impl WebAuthnCoordinator {
                     self.known_replayed.remove(sid);
                     let mut affected_batches = Vec::new();
                     let mut affected_page_batches = Vec::new();
+                    let mut affected_fill_batches = Vec::new();
                     let mut affected_origin_batches = Vec::new();
                     let mut detached_disable_count = 0usize;
                     let active_disable_cid = match &self.start_phase {
@@ -2486,6 +2554,13 @@ impl WebAuthnCoordinator {
                             ..
                         } if session_id == sid => {
                             affected_page_batches.push(*batch_id);
+                            false
+                        }
+                        PendingRequest::ProbeFillPassword {
+                            batch_id,
+                            session_id,
+                        } if session_id == sid => {
+                            affected_fill_batches.push(*batch_id);
                             false
                         }
                         PendingRequest::ProbeOrigin {
@@ -2558,6 +2633,16 @@ impl WebAuthnCoordinator {
                                 self.finalize_page_probe_batch(batch);
                             } else {
                                 self.page_probes.insert(batch_id, batch);
+                            }
+                        }
+                    }
+                    for batch_id in affected_fill_batches {
+                        if let Some(mut batch) = self.fill_probes.remove(&batch_id) {
+                            batch.remaining = batch.remaining.saturating_sub(1);
+                            if batch.remaining == 0 {
+                                self.finalize_fill_password_probe_batch(batch, &mut out);
+                            } else {
+                                self.fill_probes.insert(batch_id, batch);
                             }
                         }
                     }
@@ -2816,6 +2901,66 @@ impl WebAuthnCoordinator {
                             batch_id,
                             session_id: sid,
                             target_id: tid,
+                        },
+                    );
+                    out.push(msg);
+                }
+            }
+            CoordinatorCmd::FillPassword { req, reply } => {
+                let active: Vec<String> = self
+                    .session_order
+                    .iter()
+                    .filter(|sid| self.sessions.contains_key(*sid))
+                    .cloned()
+                    .collect();
+                if active.is_empty() {
+                    let _ = reply.send(Err(
+                        "No browser tab is currently open in the Browser Box.".into(),
+                    ));
+                    return out;
+                }
+                if let Some(idx) = req.tab_index {
+                    let Some(chosen) = active.get(idx as usize) else {
+                        let _ = reply.send(Err(format!(
+                            "Tab index {idx} does not exist in the Browser Box."
+                        )));
+                        return out;
+                    };
+                    self.send_fill_password(chosen, req, reply, &mut out);
+                    return out;
+                }
+                if active.len() == 1 {
+                    self.send_fill_password(&active[0], req, reply, &mut out);
+                    return out;
+                }
+                let batch_id = self.next_batch;
+                self.next_batch += 1;
+                let fallback = active.last().cloned().unwrap_or_default();
+                let remaining = active.len();
+                self.fill_probes.insert(
+                    batch_id,
+                    FillPasswordProbeBatch {
+                        req,
+                        reply,
+                        remaining,
+                        candidates: Vec::with_capacity(remaining),
+                        fallback,
+                    },
+                );
+                for sid in active {
+                    let (id, msg) = self.send_cmd(
+                        Some(&sid),
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": "({visible: document.visibilityState === 'visible', focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false})",
+                            "returnByValue": true
+                        }),
+                    );
+                    self.pending.insert(
+                        id,
+                        PendingRequest::ProbeFillPassword {
+                            batch_id,
+                            session_id: sid,
                         },
                     );
                     out.push(msg);
@@ -3834,16 +3979,93 @@ impl WebAuthnCoordinator {
         out.push(tmsg);
     }
 
+    fn send_fill_password(
+        &mut self,
+        session_id: &str,
+        req: super::vault_fill::PasswordFillRequest,
+        reply: oneshot::Sender<Result<super::vault_fill::PasswordFillOutcome, String>>,
+        out: &mut Vec<Value>,
+    ) {
+        let expression = super::vault_fill::password_fill_expression(&req);
+        let secret = req.secret;
+        let (id, msg) = self.send_cmd(
+            Some(session_id),
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": true,
+                "userGesture": true
+            }),
+        );
+        self.pending
+            .insert(id, PendingRequest::FillPassword { reply, secret });
+        out.push(msg);
+    }
+
+    fn finalize_fill_password_probe_batch(
+        &mut self,
+        batch: FillPasswordProbeBatch,
+        out: &mut Vec<Value>,
+    ) {
+        let chosen = batch
+            .candidates
+            .iter()
+            .find(|(sid, vis, foc)| *vis && *foc && self.sessions.contains_key(sid))
+            .or_else(|| {
+                batch
+                    .candidates
+                    .iter()
+                    .find(|(sid, vis, _)| *vis && self.sessions.contains_key(sid))
+            })
+            .map(|(sid, _, _)| sid.clone())
+            .or_else(|| {
+                self.sessions
+                    .contains_key(&batch.fallback)
+                    .then_some(batch.fallback)
+            })
+            .or_else(|| {
+                batch
+                    .candidates
+                    .iter()
+                    .map(|(sid, _, _)| sid)
+                    .find(|sid| self.sessions.contains_key(*sid))
+                    .cloned()
+            })
+            .or_else(|| {
+                self.session_order
+                    .iter()
+                    .rev()
+                    .find(|sid| self.sessions.contains_key(*sid))
+                    .cloned()
+            });
+        let Some(chosen) = chosen else {
+            let _ = batch
+                .reply
+                .send(Err("No browser tab is currently open in the Browser Box.".into()));
+            return;
+        };
+        self.send_fill_password(&chosen, batch.req, batch.reply, out);
+    }
+
     fn fail_pending(&mut self, reason: &str) {
         for (_, req) in self.pending.drain() {
-            if let PendingRequest::TypeTotp(reply) = req {
-                let _ = reply.send(Err(reason.to_string()));
+            match req {
+                PendingRequest::TypeTotp(reply) => {
+                    let _ = reply.send(Err(reason.to_string()));
+                }
+                PendingRequest::FillPassword { reply, .. } => {
+                    let _ = reply.send(Err(reason.to_string()));
+                }
+                _ => {}
             }
         }
         for (_, batch) in self.probes.drain() {
             let _ = batch.reply.send(Err(reason.to_string()));
         }
         for (_, batch) in self.page_probes.drain() {
+            let _ = batch.reply.send(Err(reason.to_string()));
+        }
+        for (_, batch) in self.fill_probes.drain() {
             let _ = batch.reply.send(Err(reason.to_string()));
         }
         self.origin_probes.clear();
@@ -4096,6 +4318,17 @@ impl AuthenticatorHandle {
         Ok(rx)
     }
 
+    pub(crate) fn request_fill_password(
+        &self,
+        req: super::vault_fill::PasswordFillRequest,
+    ) -> Result<oneshot::Receiver<Result<super::vault_fill::PasswordFillOutcome, String>>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoordinatorCmd::FillPassword { req, reply: tx })
+            .map_err(|_| "Browser Box Chrome CDP session is not connected.".to_string())?;
+        Ok(rx)
+    }
+
     pub(crate) fn request_start_iphone_ceremony(
         &self,
         ttl_ms: u64,
@@ -4257,6 +4490,15 @@ pub(crate) async fn await_probe_page(
     tokio::time::timeout(TYPE_PROBE_TIMEOUT + Duration::from_secs(2), rx)
         .await
         .map_err(|_| "Timed out inspecting Browser Box page state.".to_string())?
+        .map_err(|_| "Browser Box Chrome CDP session disconnected.".to_string())?
+}
+
+pub(crate) async fn await_fill_password(
+    rx: oneshot::Receiver<Result<super::vault_fill::PasswordFillOutcome, String>>,
+) -> Result<super::vault_fill::PasswordFillOutcome, String> {
+    tokio::time::timeout(TYPE_PROBE_TIMEOUT + Duration::from_secs(3), rx)
+        .await
+        .map_err(|_| "Timed out filling password field in Browser Box.".to_string())?
         .map_err(|_| "Browser Box Chrome CDP session disconnected.".to_string())?
 }
 

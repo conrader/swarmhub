@@ -485,6 +485,44 @@ impl Desk {
         }
         Ok(values)
     }
+
+    /// Consumes one use of an active launch-scoped Vault approval (if present) for blind browser filling.
+    pub(super) fn take_approved_for_launch(
+        &self,
+        db: &Connection,
+        vault: &Vault,
+        launch: &str,
+        name: &str,
+        at: i64,
+    ) -> Result<Option<String>, StoreError> {
+        if launch.is_empty() || !local::env_name(name) {
+            return Ok(None);
+        }
+        let mut records = self.records.lock().map_err(|_| StoreError)?;
+        let key = (launch.to_string(), name.to_ascii_lowercase());
+        let Some(record) = records.get_mut(&key) else {
+            return Ok(None);
+        };
+        if record.status(db, name, at)? != "approved" {
+            return Ok(None);
+        }
+        let value = match &record.grant {
+            Grant::Approved { entry, .. } => {
+                if vault.check_exec_entry(entry).is_err() {
+                    return Ok(None);
+                }
+                vault.open(entry)?
+            }
+            _ => return Ok(None),
+        };
+        if let Grant::Approved { remaining, .. } = &mut record.grant {
+            *remaining -= 1;
+            if *remaining == 0 {
+                record.grant = Grant::Used;
+            }
+        }
+        Ok(Some(value))
+    }
 }
 
 fn wake(db: &Connection, bot: &str, id: &str, name: &str, action: &Action, at: i64) -> Result<(), StoreError> {
