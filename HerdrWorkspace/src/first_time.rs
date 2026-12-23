@@ -531,12 +531,77 @@ pub(crate) fn trust_workspace(journal: &Path, folder: &Path) -> Result<(), ()> {
     trust_workspace_at(journal.parent().ok_or(())?, &file, folder)
 }
 
-fn trust_workspace_at(data: &Path, file: &Path, folder: &Path) -> Result<(), ()> {
-    if !fs::symlink_metadata(folder.join(".swarmhub-workspace"))
+/// Pre-trusts a SwarmHub-managed working directory (the bots root, a bot workspace, any repo or git
+/// worktree inside it, or an isolated review directory) in `~/.claude.json` so Claude Code helpers
+/// and bots never block at the interactive folder-trust dialog. Non-managed folders are left untouched.
+pub(crate) fn trust_claude_folder(journal: &Path, folder: &Path) -> Result<(), ()> {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or(())?;
+    let file = claude_file(&home);
+    let workspace_root = crate::core::bot_workspace_root().ok().flatten();
+    trust_claude_folder_at(
+        journal.parent().ok_or(())?,
+        &file,
+        folder,
+        workspace_root.as_deref(),
+    )
+}
+
+fn has_workspace_marker(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(".swarmhub-workspace"))
         .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+}
+
+fn is_managed_claude_folder(
+    data: &Path,
+    canonical_folder: &Path,
+    workspace_root: Option<&Path>,
+) -> bool {
+    if canonical_folder.ancestors().any(has_workspace_marker) {
+        return true;
+    }
+    if let Some(root) = workspace_root
+        && let Ok(root_canon) = root.canonicalize()
+        && canonical_folder.starts_with(&root_canon)
     {
+        return true;
+    }
+    let reviews = data.join("reviews");
+    if let Ok(reviews_canon) = reviews.canonicalize()
+        && canonical_folder.starts_with(&reviews_canon)
+    {
+        return true;
+    }
+    false
+}
+
+fn trust_workspace_at(data: &Path, file: &Path, folder: &Path) -> Result<(), ()> {
+    if !has_workspace_marker(folder) {
         return Ok(());
     }
+    let named = folder.to_str().ok_or(())?;
+    write_trusted_workspace(data, file, named)
+}
+
+fn trust_claude_folder_at(
+    data: &Path,
+    file: &Path,
+    folder: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<(), ()> {
+    let Ok(canonical) = folder.canonicalize() else {
+        return Ok(());
+    };
+    if !is_managed_claude_folder(data, &canonical, workspace_root) {
+        return Ok(());
+    }
+    let named = canonical.to_str().ok_or(())?;
+    write_trusted_workspace(data, file, named)
+}
+
+fn write_trusted_workspace(data: &Path, file: &Path, named: &str) -> Result<(), ()> {
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -547,7 +612,6 @@ fn trust_workspace_at(data: &Path, file: &Path, folder: &Path) -> Result<(), ()>
         .map_err(|_| ())?;
     lock.lock().map_err(|_| ())?;
     let _record_lock = lock_record(data).map_err(|_| ())?;
-    let named = folder.to_str().ok_or(())?;
     if matches!(fs::symlink_metadata(file), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     {
         // Persist without replacing settings Claude may just have created in another process.
@@ -711,10 +775,67 @@ printf '%s\n' "$STANDARD_REPLY"
         assert_eq!(Record::load(root.path()).workspaces.len(), 2);
         undo(root.path());
         let value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-        assert_eq!(
-            value["projects"],
-            json!({"/unrelated": {"allowedTools": ["Read"]}})
+        assert_eq!(value["projects"], json!({"/unrelated": {"allowedTools": ["Read"]}}));
+    }
+
+    #[test]
+    fn claude_helper_trust_covers_root_repos_worktrees_reviews_and_blocks_escapes() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let reviews = data.join("reviews").join("review-abc");
+        let agents_root = root.path().join("swarmhub-agents");
+        let bot_ws = agents_root.join("bot-uuid");
+        let repo = bot_ws.join("swarmhub");
+        let worktree = repo.join(".swarmhub-worktrees").join("fix-claude-trust");
+        let unrelated = root.path().join("unrelated");
+        let escape_link = bot_ws.join("escape");
+        for dir in [&reviews, &worktree, &unrelated] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(bot_ws.join(".swarmhub-workspace"), b"").unwrap();
+        std::os::unix::fs::symlink(&unrelated, &escape_link).unwrap();
+
+        let config = root.path().join(".claude.json");
+        fs::write(&config, r#"{"projects":{}}"#).unwrap();
+
+        // Managed folders: bots root, bot workspace, nested repo, nested git worktree, isolated review dir.
+        for managed in [&agents_root, &bot_ws, &repo, &worktree, &reviews] {
+            trust_claude_folder_at(&data, &config, managed, Some(&agents_root)).unwrap();
+        }
+        // Unmanaged folders (direct or via symlink escape) must NOT be trusted.
+        for blocked in [&unrelated, &escape_link] {
+            trust_claude_folder_at(&data, &config, blocked, Some(&agents_root)).unwrap();
+        }
+
+        let value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        for managed in [&agents_root, &bot_ws, &repo, &worktree, &reviews] {
+            let key = managed.canonicalize().unwrap();
+            assert_eq!(
+                value["projects"][key.to_str().unwrap()][TRUST],
+                true,
+                "expected {} to be pre-trusted",
+                key.display()
+            );
+        }
+        let unrelated_key = unrelated.canonicalize().unwrap();
+        assert!(
+            value["projects"][unrelated_key.to_str().unwrap()].is_null(),
+            "unrelated folder must not be trusted"
         );
+        assert!(
+            value["projects"][escape_link.to_str().unwrap()].is_null(),
+            "symlink escape must not be trusted"
+        );
+        assert_eq!(Record::load(&data).workspaces.len(), 5);
+
+        // Second call is idempotent.
+        trust_claude_folder_at(&data, &config, &worktree, Some(&agents_root)).unwrap();
+        assert_eq!(Record::load(&data).workspaces.len(), 5);
+
+        // Undo removes every managed entry cleanly.
+        undo(&data);
+        let after_undo: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(after_undo["projects"], json!({}));
     }
 
     const BEFORE: &str = "{\n  \"numStartups\": 7,\n  \"projects\": {\n    \"/Users/ada/app\": {\n      \"allowedTools\": [],\n      \"hasTrustDialogAccepted\": true\n    }\n  },\n  \"oauthAccount\": {\"emailAddress\":\"ada@example.com\"}\n}";

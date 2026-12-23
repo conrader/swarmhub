@@ -2836,6 +2836,13 @@ async fn start(
     let template_name = template.name.clone();
     let effort = helper_effort(&catalog, target, &settings, &policy, difficulty, tier, is_review);
     let codex_helper = matches!(target, crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex));
+    let claude_helper = matches!(
+        target,
+        crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Claude)
+    ) || serde_json::from_str::<serde_json::Value>(&runtime)
+        .ok()
+        .and_then(|labels| labels["harness"].as_str().map(str::to_owned))
+        .is_some_and(|harness| harness.to_ascii_lowercase().contains("claude"));
     crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
     let stays = format!(
         "It is stopped {} seconds after it answers unless you send it a follow-up first, or after {} seconds without an answer; an answer stays readable.",
@@ -2853,6 +2860,15 @@ async fn start(
             }
             let _ = w.history.finish(record, DeliveryState::NotSent, Some(&reason), None);
             return Err(reason);
+        }
+        if claude_helper {
+            let trust_dir = cwd
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| core::bot_workspace_root().ok().flatten());
+            if let Some(dir) = trust_dir {
+                let _ = crate::first_time::trust_claude_folder(w.history.file(), &dir);
+            }
         }
         let journal = w
             .history
@@ -3428,6 +3444,15 @@ async fn spawn_one_chained_review(
         return Err(why.to_owned());
     }
 
+    if matches!(
+        target,
+        crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Claude)
+    ) {
+        let _ = crate::first_time::trust_claude_folder(
+            w.history.file(),
+            std::path::Path::new(isolated),
+        );
+    }
     let approval_socket = crate::approvals::socket_path(&w.history);
     crate::antigravity_agent::record_launch_dispatch(&w.history, &helper_key, record, &message);
     let launched = w

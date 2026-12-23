@@ -605,6 +605,11 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     claude_agent.add_effort_arg(&mut args, plain);
     // A one-time settings notice would hold the task at a dialog nobody sees (`first_time::NOTICES`).
     crate::first_time::answer_claude_notices(&journal);
+    // Pre-trust SwarmHub-managed working directories (bots root, bot workspaces, repos, worktrees,
+    // and isolated review folders) so Claude Code helpers never block on the folder-trust dialog.
+    if let Ok(cwd) = env::current_dir() {
+        let _ = crate::first_time::trust_claude_folder(&journal, &cwd);
+    }
     let mut command =
         crate::service::agent_command("claude", "SWARMHUB_CLAUDE_BIN");
     claude_preview::configure(
@@ -621,6 +626,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         "type":"command","command":format!("{} scope-claude-stop", shell_quote(executable)), "timeout":TOOL_HOOK_SECONDS
     }]}));
     command.args(claude_permission_args(every_tool, review_helper, auto_mode));
+    command.args(claude_chrome_args(&args));
     if !review_launch && env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
         let browser = crate::browser_box::browser_for(&journal, &launch_key);
         allow_claude_mcp(&mut settings, every_tool, browser);
@@ -817,6 +823,17 @@ fn claude_permission_args(
         vec!["--permission-mode", "auto"]
     } else {
         Vec::new()
+    }
+}
+
+/// Disable Claude Code's built-in Chrome extension integration unless explicitly passed in `args`.
+/// SwarmHub exposes Browser Box via the `swarmhub_browser` MCP server; without `--no-chrome`,
+/// Claude Code can block headless bots and helpers at a first-run "use browser tools" prompt.
+fn claude_chrome_args(args: &[std::ffi::OsString]) -> Vec<&'static str> {
+    if args.iter().any(|arg| arg == "--chrome" || arg == "--no-chrome") {
+        Vec::new()
+    } else {
+        vec!["--no-chrome"]
     }
 }
 
@@ -1071,6 +1088,44 @@ mod auto_tests {
             vec!["--permission-mode", "auto"]
         );
         assert!(super::claude_permission_args(false, false, false).is_empty());
+    }
+
+    #[test]
+    fn claude_launches_disable_chrome_onboarding_unless_explicitly_overridden() {
+        let plain: Vec<std::ffi::OsString> = vec!["--model".into(), "opus".into()];
+        assert_eq!(super::claude_chrome_args(&plain), vec!["--no-chrome"]);
+
+        let explicit_on: Vec<std::ffi::OsString> = vec!["--chrome".into()];
+        assert!(super::claude_chrome_args(&explicit_on).is_empty());
+
+        let explicit_off: Vec<std::ffi::OsString> = vec!["--no-chrome".into()];
+        assert!(super::claude_chrome_args(&explicit_off).is_empty());
+    }
+
+    #[test]
+    fn claude_helper_browser_mcp_respects_auto_and_guarded_boundaries() {
+        let base_args: Vec<std::ffi::OsString> = vec!["--model".into(), "opus".into()];
+
+        // Full/auto-mode helper of a Browser Box holder bot: auto-allows swarmhub + swarmhub_browser MCP,
+        // uses --permission-mode auto, and disables Claude-in-Chrome onboarding via --no-chrome.
+        let mut full_settings = json!({});
+        assert!(configure_claude_auto(&mut full_settings, true, true, &[]));
+        super::allow_claude_mcp(&mut full_settings, false, true);
+        assert_eq!(
+            full_settings["permissions"]["allow"],
+            json!(["mcp__swarmhub__*", "mcp__swarmhub_browser__*"])
+        );
+        assert_eq!(super::claude_permission_args(false, false, true), vec!["--permission-mode", "auto"]);
+        assert_eq!(super::claude_chrome_args(&base_args), vec!["--no-chrome"]);
+
+        // Guarded every_tool helper: never pre-approves MCP tools and forces --permission-mode default,
+        // while still passing --no-chrome so Claude-in-Chrome does not prompt.
+        let mut guarded_settings = json!({});
+        assert!(!configure_claude_auto(&mut guarded_settings, false, true, &[]));
+        super::allow_claude_mcp(&mut guarded_settings, true, true);
+        assert!(guarded_settings["permissions"]["allow"].is_null());
+        assert_eq!(super::claude_permission_args(true, false, false), vec!["--permission-mode", "default"]);
+        assert_eq!(super::claude_chrome_args(&base_args), vec!["--no-chrome"]);
     }
 }
 
