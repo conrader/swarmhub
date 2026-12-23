@@ -300,7 +300,7 @@ async fn vault_reveal_is_person_only_no_store_and_preserves_bot_masking() {
         cache_control.contains("no-store"),
         "expected Cache-Control: no-store, got {cache_control:?}"
     );
-    let body: Value = revealed.json().await.unwrap();
+    let body: Value = serde_json::from_str(&revealed.text().await.unwrap()).unwrap();
     assert_eq!(body, json!({ "name": secret_name, "value": secret_value }));
 
     // GET must not be allowed so prefetch/history cannot trigger a reveal.
