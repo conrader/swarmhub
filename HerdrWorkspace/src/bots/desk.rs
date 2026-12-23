@@ -10839,19 +10839,19 @@ Done — finished background check-in.\n\
     async fn steer_trigger_steers_working_owner_immediately_without_double_delivery_and_preserves_turn_guard() {
         let (scratch, history) = testing::journal(&["Jarvis", "Comms"]);
         let bot = testing::bot(&history, "Comms");
-        let launch_key = "launch-comms-steer-1";
+        let launch_key = testing::session(&history, "Comms", "t-comms");
         let now_ms = crate::history::now();
         {
             let db = history.db().unwrap();
             db.execute(
                 "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
-                 VALUES(?1,'core','t-comms',100,?2,'task','sent','Human working turn',?3,'user')",
-                params![launch_key, &bot.agent_name, now_ms - 10_000],
+                 VALUES(?1,'core','t-comms',42,?2,'task','sent','Human working turn',?3,'user')",
+                params![&launch_key, &bot.agent_name, now_ms - 10_000],
             )
             .unwrap();
             db.execute(
                 "UPDATE bots SET noted_launch=?1 WHERE id=?2",
-                params![launch_key, &bot.id],
+                params![&launch_key, &bot.id],
             )
             .unwrap();
         }
@@ -10859,11 +10859,11 @@ Done — finished background check-in.\n\
             "address": "t-comms",
             "name": bot.agent_name,
             "state": "live",
-            "created_ms": 100,
+            "created_ms": 42,
             "turn": 1,
             "template": "codex",
             "status": {"state": "working"},
-            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": launch_key},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": &launch_key},
             "test_screen": "Working on user task...\n"
         })]));
         let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -10963,8 +10963,8 @@ Done — finished background check-in.\n\
                 &db,
                 "core",
                 "t-comms",
-                100,
-                Some(launch_key),
+                42,
+                Some(&launch_key),
             )
             .unwrap();
             assert_eq!(kind, crate::bots::turn_guard::ActiveTurnKind::Human);
@@ -10986,19 +10986,19 @@ Done — finished background check-in.\n\
     async fn steer_trigger_race_fallback_delivers_cleanly_on_idle_without_loss() {
         let (scratch, history) = testing::journal(&["Jarvis", "Comms"]);
         let bot = testing::bot(&history, "Comms");
-        let launch_key = "launch-comms-race-1";
+        let launch_key = testing::session(&history, "Comms", "t-race");
         let now_ms = crate::history::now();
         {
             let db = history.db().unwrap();
             db.execute(
                 "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
-                 VALUES(?1,'core','t-race',100,?2,'task','sent','Working turn',?3,'user')",
-                params![launch_key, &bot.agent_name, now_ms - 5_000],
+                 VALUES(?1,'core','t-race',42,?2,'task','sent','Working turn',?3,'user')",
+                params![&launch_key, &bot.agent_name, now_ms - 5_000],
             )
             .unwrap();
             db.execute(
                 "UPDATE bots SET noted_launch=?1 WHERE id=?2",
-                params![launch_key, &bot.id],
+                params![&launch_key, &bot.id],
             )
             .unwrap();
         }
@@ -11008,11 +11008,11 @@ Done — finished background check-in.\n\
             "address": "t-race",
             "name": bot.agent_name,
             "state": "live",
-            "created_ms": 100,
+            "created_ms": 42,
             "turn": 1,
             "template": "codex",
             "status": {"state": "working"},
-            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": launch_key},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": &launch_key},
             "test_screen": "Working...\n",
             "test_refuse_send": true
         })]));
@@ -11118,19 +11118,19 @@ Done — finished background check-in.\n\
     async fn steer_trigger_wakes_idle_owner_immediately_while_non_steer_queues_behind_working_turn() {
         let (scratch, history) = testing::journal(&["Jarvis", "Comms"]);
         let bot = testing::bot(&history, "Comms");
-        let launch_key = "launch-comms-idle-1";
+        let launch_key = testing::session(&history, "Comms", "t-idle");
         let now_ms = crate::history::now();
         {
             let db = history.db().unwrap();
             db.execute(
                 "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
-                 VALUES(?1,'core','t-idle',100,?2,'task','sent','Prior turn',?3,'user')",
-                params![launch_key, &bot.agent_name, now_ms - 5_000],
+                 VALUES(?1,'core','t-idle',42,?2,'task','sent','Prior turn',?3,'user')",
+                params![&launch_key, &bot.agent_name, now_ms - 5_000],
             )
             .unwrap();
             db.execute(
                 "UPDATE bots SET noted_launch=?1 WHERE id=?2",
-                params![launch_key, &bot.id],
+                params![&launch_key, &bot.id],
             )
             .unwrap();
         }
@@ -11138,11 +11138,11 @@ Done — finished background check-in.\n\
             "address": "t-idle",
             "name": bot.agent_name,
             "state": "live",
-            "created_ms": 100,
+            "created_ms": 42,
             "turn": 1,
             "template": "codex",
             "status": {"state": "idle"},
-            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": launch_key},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": &launch_key},
             "test_screen": ">\n"
         })]));
         let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
