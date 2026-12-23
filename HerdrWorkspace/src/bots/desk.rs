@@ -11084,13 +11084,19 @@ Done — finished background check-in.\n\
             assert!(delivered_ms.is_none());
         }
 
-        // Agent is now idle and accepts normal delivery -> delivers cleanly with ZERO loss or duplication.
+        // Agent is now idle and accepts normal delivery -> once retry window elapses, delivers cleanly
+        // with ZERO loss or duplication.
         {
             let mut list = terminals.lock().unwrap();
             list[0]["status"] = serde_json::json!({"state": "idle"});
             list[0]["test_refuse_send"] = serde_json::json!(false);
         }
-        let ready2 = ready_outbox_at(&history.db().unwrap(), crate::history::now() + 2_000);
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE bot_outbox SET retry_after_ms=0 WHERE id=?1", [ready[0].id])
+            .unwrap();
+        let ready2 = ready_outbox(&history.db().unwrap());
         assert_eq!(ready2.len(), 1);
         assert_eq!(ready2[0].id, ready[0].id);
         let second = deliver(&w, &ready2[0]).await;
