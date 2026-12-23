@@ -230,7 +230,7 @@ private struct IntegrationsHubContent: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .frame(minWidth: 640, idealWidth: 860, minHeight: 460, idealHeight: 680)
+        .frame(minWidth: 640, idealWidth: 840, maxWidth: .infinity, minHeight: 460, idealHeight: 560, maxHeight: .infinity)
         .task {
             await refresh()
             if let server {
