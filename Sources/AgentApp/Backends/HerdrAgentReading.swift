@@ -103,7 +103,7 @@ struct HerdrAgentReading: Equatable, Sendable {
         var seenIDs = Set<String>()
         var result: [HerdrClient.Template.Model] = []
         for var model in models where seenIDs.insert(model.id).inserted {
-            if let (_, variant) = splitBracketVariant(model.id),
+            if let variant = splitBracketVariant(model.id).1,
                let label = model.label, !label.isEmpty,
                !containsTokenCaseInsensitive(label, token: variant) {
                 model.label = "\(label) (\(formatVariantTag(variant)))"
@@ -157,8 +157,11 @@ struct HerdrAgentReading: Equatable, Sendable {
         let index: Int
 
         static func < (lhs: Self, rhs: Self) -> Bool {
-            (lhs.tier, lhs.majorDesc, lhs.minorDesc, lhs.familyRank, lhs.hasVariant, lhs.variant, lhs.hasDate, lhs.dateDesc, lhs.index)
-                < (rhs.tier, rhs.majorDesc, rhs.minorDesc, rhs.familyRank, rhs.hasVariant, rhs.variant, rhs.hasDate, rhs.dateDesc, rhs.index)
+            let lHead = (lhs.tier, lhs.majorDesc, lhs.minorDesc, lhs.familyRank, lhs.hasVariant)
+            let rHead = (rhs.tier, rhs.majorDesc, rhs.minorDesc, rhs.familyRank, rhs.hasVariant)
+            if lHead != rHead { return lHead < rHead }
+            return (lhs.variant, lhs.hasDate, lhs.dateDesc, lhs.index)
+                < (rhs.variant, rhs.hasDate, rhs.dateDesc, rhs.index)
         }
     }
 
