@@ -10844,9 +10844,9 @@ Done — finished background check-in.\n\
         {
             let db = history.db().unwrap();
             db.execute(
-                "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
-                 VALUES(?1,'core','t-comms',42,?2,'task','sent','Human working turn',?3,'user')",
-                params![&launch_key, &bot.agent_name, now_ms - 10_000],
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES('core','t-comms',42,?1,'task','sent','Human working turn',?2,'user')",
+                params![&bot.agent_name, now_ms - 10_000],
             )
             .unwrap();
             db.execute(
@@ -10991,9 +10991,9 @@ Done — finished background check-in.\n\
         {
             let db = history.db().unwrap();
             db.execute(
-                "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
-                 VALUES(?1,'core','t-race',42,?2,'task','sent','Working turn',?3,'user')",
-                params![&launch_key, &bot.agent_name, now_ms - 5_000],
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES('core','t-race',42,?1,'task','sent','Working turn',?2,'user')",
+                params![&bot.agent_name, now_ms - 5_000],
             )
             .unwrap();
             db.execute(
@@ -11123,9 +11123,9 @@ Done — finished background check-in.\n\
         {
             let db = history.db().unwrap();
             db.execute(
-                "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
-                 VALUES(?1,'core','t-idle',42,?2,'task','sent','Prior turn',?3,'user')",
-                params![&launch_key, &bot.agent_name, now_ms - 5_000],
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES('core','t-idle',42,?1,'task','sent','Prior turn',?2,'user')",
+                params![&bot.agent_name, now_ms - 5_000],
             )
             .unwrap();
             db.execute(
