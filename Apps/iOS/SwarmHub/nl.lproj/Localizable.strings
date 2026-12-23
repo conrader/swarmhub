@@ -185,3 +185,8 @@
 "Step Limit" = "Stappenlimiet";
 "Spending Limit (USD)" = "Bestedingslimiet (USD)";
 "Limits & Budget" = "Limieten en budget";
+"Reveal" = "Tonen";
+"Copy" = "Kopiëren";
+"Copied" = "Gekopieerd";
+"Auto-hides after 30s" = "Verbergt automatisch na 30 sec.";
+"Could not reveal secret." = "Kan geheim niet tonen.";

@@ -287,3 +287,8 @@
 "Always allow in %@" = "Permitir siempre en %@";
 "Always allow here" = "Permitir siempre aquí";
 "Save this exact command for this bot and folder. Revoke it in Details → Approvals." = "Guarda este comando exacto para este bot y carpeta. Revócalo en Detalles → Aprobaciones.";
+"Reveal" = "Mostrar";
+"Copy" = "Copiar";
+"Copied" = "Copiado";
+"Auto-hides after 30s" = "Se oculta automáticamente tras 30 s";
+"Could not reveal secret." = "No se pudo mostrar el secreto.";

@@ -185,3 +185,8 @@
 "Step Limit" = "단계 제한";
 "Spending Limit (USD)" = "지출 한도 (USD)";
 "Limits & Budget" = "제한 및 예산";
+"Reveal" = "보기";
+"Copy" = "복사";
+"Copied" = "복사됨";
+"Auto-hides after 30s" = "30초 후 자동으로 숨겨집니다";
+"Could not reveal secret." = "시크릿을 표시할 수 없습니다.";

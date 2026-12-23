@@ -425,3 +425,37 @@ public struct VaultRecoverSessionResponse: Decodable, Sendable, Equatable {
         self.ended = ended
     }
 }
+
+/// Response from `POST /api/vault/secrets/{name}/reveal`.
+/// Redacts the plaintext secret value in string/debug descriptions.
+public struct VaultSecretRevealResponse: Codable, Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+    public let name: String
+    public let value: String
+
+    public enum CodingKeys: String, CodingKey {
+        case name, value
+    }
+
+    public init(name: String, value: String) {
+        self.name = name
+        self.value = value
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: WireKey.self)
+        name = try c.decodeWire(String.self, "name")
+        value = try c.decodeWire(String.self, "value")
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(name, forKey: .name)
+        try c.encode(value, forKey: .value)
+    }
+
+    public var description: String {
+        "VaultSecretRevealResponse(name: \(name), value: <redacted>)"
+    }
+
+    public var debugDescription: String { description }
+}

@@ -243,9 +243,117 @@ struct HerdrVaultGrantRow: View {
     }
 }
 
+/// Ephemeral in-memory state for revealed Vault secret values in macOS Settings.
+/// Never persists values to UserDefaults, AppStore, or disk; auto-hides after 30 seconds.
+@MainActor
+final class VaultRevealController: ObservableObject {
+    @Published private(set) var revealedValues: [String: String] = [:]
+    @Published private(set) var revealingIDs: Set<String> = []
+    @Published private(set) var copiedIDs: Set<String> = []
+
+    private var revealedRevisions: [String: Int64] = [:]
+    private var hideTasks: [String: Task<Void, Never>] = [:]
+    private var copyTasks: [String: Task<Void, Never>] = [:]
+    private var generation: UInt64 = 0
+    let autoHideDelay: Duration
+    let copyConfirmationDelay: Duration
+
+    init(autoHideDelay: Duration = .seconds(30), copyConfirmationDelay: Duration = .seconds(2)) {
+        self.autoHideDelay = autoHideDelay
+        self.copyConfirmationDelay = copyConfirmationDelay
+    }
+
+    func revealedValue(for entryID: String) -> String? {
+        revealedValues[entryID]
+    }
+
+    func hide(entryID: String) {
+        hideTasks.removeValue(forKey: entryID)?.cancel()
+        revealedValues.removeValue(forKey: entryID)
+        revealedRevisions.removeValue(forKey: entryID)
+    }
+
+    func clearAll() {
+        generation &+= 1
+        for task in hideTasks.values { task.cancel() }
+        hideTasks.removeAll()
+        for task in copyTasks.values { task.cancel() }
+        copyTasks.removeAll()
+        revealedValues.removeAll()
+        revealedRevisions.removeAll()
+        revealingIDs.removeAll()
+        copiedIDs.removeAll()
+    }
+
+    func reconcile(entries: [HerdrVault.Entry]) {
+        let byID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0.revision) })
+        for id in Array(revealedValues.keys) {
+            if byID[id] != revealedRevisions[id] {
+                hide(entryID: id)
+            }
+        }
+    }
+
+    func toggleReveal(
+        entry: HerdrVault.Entry,
+        fetch: @escaping @MainActor () async throws -> String
+    ) async throws {
+        if revealedValues[entry.id] != nil {
+            hide(entryID: entry.id)
+            return
+        }
+        guard revealingIDs.insert(entry.id).inserted else { return }
+        let startGen = generation
+        defer { revealingIDs.remove(entry.id) }
+        let value = try await fetch()
+        guard generation == startGen, !Task.isCancelled else { return }
+        revealedValues[entry.id] = value
+        revealedRevisions[entry.id] = entry.revision
+        scheduleAutoHide(for: entry.id)
+    }
+
+    func copy(
+        entry: HerdrVault.Entry,
+        fetch: @escaping @MainActor () async throws -> String,
+        writePasteboard: @MainActor (String) -> Void
+    ) async throws {
+        let startGen = generation
+        let value: String
+        if let existing = revealedValues[entry.id] {
+            value = existing
+        } else {
+            guard revealingIDs.insert(entry.id).inserted else { return }
+            defer { revealingIDs.remove(entry.id) }
+            value = try await fetch()
+            guard generation == startGen, !Task.isCancelled else { return }
+        }
+        writePasteboard(value)
+        copiedIDs.insert(entry.id)
+        copyTasks.removeValue(forKey: entry.id)?.cancel()
+        let delay = copyConfirmationDelay
+        copyTasks[entry.id] = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            self?.copiedIDs.remove(entry.id)
+            self?.copyTasks.removeValue(forKey: entry.id)
+        }
+    }
+
+    private func scheduleAutoHide(for entryID: String) {
+        hideTasks.removeValue(forKey: entryID)?.cancel()
+        let delay = autoHideDelay
+        hideTasks[entryID] = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            self?.hide(entryID: entryID)
+        }
+    }
+}
+
 @MainActor
 struct HerdrVaultSettings: View {
     @EnvironmentObject private var store: AppStore
+    @StateObject private var revealController = VaultRevealController()
     @State private var listing: HerdrVault.Listing?
     @State private var error: String?
     @State private var edit: Edit?
@@ -309,23 +417,86 @@ struct HerdrVaultSettings: View {
                         } else {
                             ForEach(Array(listing.entries.enumerated()), id: \.element.id) { index, entry in
                                 if index > 0 { SettingsRowDivider() }
-                                HStack(spacing: 10) {
-                                    Image(systemName: "key.fill")
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(AppColor.sky)
-                                        .frame(width: 22)
-                                        .accessibilityHidden(true)
-                                    Text(verbatim: entry.name)
-                                        .font(.system(.body, design: .monospaced).weight(.medium))
-                                        .textSelection(.enabled)
-                                    Spacer(minLength: 8)
-                                    HStack(spacing: 6) {
-                                        Button("Rename") { edit = .rename(entry) }
+                                let revealedValue = revealController.revealedValue(for: entry.id)
+                                let isRevealing = revealController.revealingIDs.contains(entry.id)
+                                let isCopied = revealController.copiedIDs.contains(entry.id)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "key.fill")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(AppColor.sky)
+                                            .frame(width: 22)
+                                            .accessibilityHidden(true)
+                                        Text(verbatim: entry.name)
+                                            .font(.system(.body, design: .monospaced).weight(.medium))
+                                            .textSelection(.enabled)
+                                        Spacer(minLength: 8)
+                                        HStack(spacing: 6) {
+                                            Button {
+                                                toggleReveal(entry)
+                                            } label: {
+                                                if isRevealing {
+                                                    ProgressView().controlSize(.mini)
+                                                } else {
+                                                    Label(
+                                                        revealedValue != nil ? L10n.tr("Hide") : L10n.tr("Reveal"),
+                                                        systemImage: revealedValue != nil ? "eye.slash" : "eye"
+                                                    )
+                                                }
+                                            }
                                             .buttonStyle(.appleSecondary)
                                             .controlSize(.small)
-                                        Button("Delete", role: .destructive) { edit = .remove(entry) }
+                                            .disabled(isRevealing)
+                                            .accessibilityIdentifier("vault.secret.reveal.\(entry.name)")
+
+                                            Button {
+                                                copySecret(entry)
+                                            } label: {
+                                                Label(
+                                                    isCopied ? L10n.tr("Copied") : L10n.tr("Copy"),
+                                                    systemImage: isCopied ? "checkmark" : "doc.on.doc"
+                                                )
+                                            }
+                                            .buttonStyle(.appleSecondary)
+                                            .controlSize(.small)
+                                            .disabled(isRevealing)
+                                            .accessibilityIdentifier("vault.secret.copy.\(entry.name)")
+
+                                            Button("Rename") {
+                                                revealController.clearAll()
+                                                edit = .rename(entry)
+                                            }
+                                            .buttonStyle(.appleSecondary)
+                                            .controlSize(.small)
+
+                                            Button("Delete", role: .destructive) {
+                                                revealController.clearAll()
+                                                edit = .remove(entry)
+                                            }
                                             .buttonStyle(.appleDestructive)
                                             .controlSize(.small)
+                                        }
+                                    }
+                                    if let revealedValue {
+                                        HStack(alignment: .center, spacing: 10) {
+                                            Text(verbatim: revealedValue)
+                                                .font(.system(.callout, design: .monospaced))
+                                                .textSelection(.enabled)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .accessibilityIdentifier("vault.secret.value.\(entry.name)")
+                                            Text(L10n.tr("Auto-hides after 30s"))
+                                                .font(.caption2)
+                                                .foregroundStyle(AppColor.secondaryText)
+                                                .fixedSize()
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 7)
+                                        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .strokeBorder(AppColor.outline.opacity(0.45), lineWidth: 1)
+                                        }
+                                        .padding(.leading, 32)
                                     }
                                 }
                             }
@@ -444,6 +615,7 @@ struct HerdrVaultSettings: View {
             }
         }
         .task(id: server) {
+            revealController.clearAll()
             listing = nil
             error = nil
             grantQuery = ""
@@ -453,6 +625,9 @@ struct HerdrVaultSettings: View {
                 async let holderLoad: Void = store.refreshBrowserBoxHolder(on: server)
                 _ = await (vaultLoad, holderLoad)
             }
+        }
+        .onDisappear {
+            revealController.clearAll()
         }
         .sheet(item: $edit) { edit in
             if let server {
@@ -513,15 +688,60 @@ struct HerdrVaultSettings: View {
         }
     }
 
+    private func toggleReveal(_ entry: HerdrVault.Entry) {
+        guard let workspace = server else { return }
+        error = nil
+        Task {
+            do {
+                try await revealController.toggleReveal(entry: entry) {
+                    guard self.server == workspace else { throw HerdrClient.Failure.invalidURL }
+                    let client = try store.herdrClient(for: workspace)
+                    return try await client.revealVaultSecret(name: entry.name).value
+                }
+            } catch let failure as HerdrClient.Failure {
+                if self.server == workspace { self.error = failure.localizedDescription }
+            } catch {
+                if self.server == workspace { self.error = L10n.tr("Could not reveal secret.") }
+            }
+        }
+    }
+
+    private func copySecret(_ entry: HerdrVault.Entry) {
+        guard let workspace = server else { return }
+        error = nil
+        Task {
+            do {
+                try await revealController.copy(
+                    entry: entry,
+                    fetch: {
+                        guard self.server == workspace else { throw HerdrClient.Failure.invalidURL }
+                        let client = try store.herdrClient(for: workspace)
+                        return try await client.revealVaultSecret(name: entry.name).value
+                    },
+                    writePasteboard: { value in
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(value, forType: .string)
+                    }
+                )
+            } catch let failure as HerdrClient.Failure {
+                if self.server == workspace { self.error = failure.localizedDescription }
+            } catch {
+                if self.server == workspace { self.error = L10n.tr("Could not reveal secret.") }
+            }
+        }
+    }
+
     private func refresh(_ workspace: HerdrServer) async {
         do {
             let client = try store.herdrClient(for: workspace)
             let result = try await client.vaultListing()
             guard !Task.isCancelled, server == workspace else { return }
             listing = result
+            revealController.reconcile(entries: result.entries)
             error = nil
         } catch {
             guard !Task.isCancelled, server == workspace else { return }
+            revealController.clearAll()
             listing = nil
             self.error = error.localizedDescription
         }
@@ -529,6 +749,7 @@ struct HerdrVaultSettings: View {
 
     private func mutate(_ workspace: HerdrServer, action: (HerdrClient) async throws -> Void) async throws {
         guard server == workspace else { throw HerdrClient.Failure.invalidURL }
+        revealController.clearAll()
         try await action(store.herdrClient(for: workspace))
         await refresh(workspace)
     }

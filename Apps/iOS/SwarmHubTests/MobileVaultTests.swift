@@ -101,6 +101,8 @@ struct MobileVaultTests {
                 return (200, Data(#"{"id":"\#(eID)","name":"RENAMED_KEY","revision":3,"updated_ms":4000}"#.utf8))
             case ("POST", "/api/vault/\(eID)/remove"):
                 return (200, Data(#"{"removed":true}"#.utf8))
+            case ("POST", "/api/vault/secrets/RENAMED_KEY/reveal"):
+                return (200, Data(#"{"name":"RENAMED_KEY","value":"sec-2"}"#.utf8))
             case ("POST", "/api/vault/grants/\(gID)/revoke"):
                 return (200, Data("true".utf8))
             case ("GET", "/api/vault/requests"):
@@ -127,6 +129,9 @@ struct MobileVaultTests {
         let renamed = try await api.vaultRename(id: eID, revision: 2, name: "RENAMED_KEY")
         #expect(renamed.name == "RENAMED_KEY" && renamed.revision == 3)
 
+        let revealed = try await api.revealVaultSecret(name: "RENAMED_KEY")
+        #expect(revealed.name == "RENAMED_KEY" && revealed.value == "sec-2")
+
         try await api.vaultRemove(id: eID, revision: 3)
         try await api.vaultRevokeGrant(id: gID)
 
@@ -143,22 +148,26 @@ struct MobileVaultTests {
         #expect(response.status == "resolved" && response.name == "PIN")
 
         let recorded = VaultMockURLProtocol.recorded(host)
-        #expect(recorded.count == 8)
+        #expect(recorded.count == 9)
         #expect(recorded.allSatisfy { $0.cachePolicy == .reloadIgnoringLocalCacheData })
         #expect(requestJSON(recorded[1])["name"] as? String == "NEW_KEY")
         #expect(requestJSON(recorded[1])["value"] as? String == "sec-1")
         #expect(requestJSON(recorded[2])["value"] as? String == "sec-2")
         #expect(requestJSON(recorded[2])["revision"] as? Int == 1)
         #expect(requestJSON(recorded[3])["name"] as? String == "RENAMED_KEY")
-        #expect(requestJSON(recorded[4])["revision"] as? Int == 3)
-        #expect(requestJSON(recorded[7])["action"] as? String == "allow_repeated")
-        #expect(requestJSON(recorded[7])["value"] as? String == "1234")
+        #expect(recorded[4].httpMethod == "POST" && recorded[4].url?.path == "/api/vault/secrets/RENAMED_KEY/reveal")
+        #expect(requestJSON(recorded[5])["revision"] as? Int == 3)
+        #expect(requestJSON(recorded[8])["action"] as? String == "allow_repeated")
+        #expect(requestJSON(recorded[8])["value"] as? String == "1234")
 
-        // Plain HTTP non-loopback rejects Vault writes.
+        // Plain HTTP non-loopback rejects Vault writes and reveals.
         let (insecureAPI, _) = VaultMockURLProtocol.makeAPI(scheme: "http") { _ in (200, Data("{}".utf8)) }
         #expect(!insecureAPI.supportsVaultTransport)
         await #expect(throws: WorkspaceAPI.Failure.self) {
             _ = try await insecureAPI.vaultCreate(name: "X", value: "Y")
+        }
+        await #expect(throws: WorkspaceAPI.Failure.self) {
+            _ = try await insecureAPI.revealVaultSecret(name: "X")
         }
     }
 

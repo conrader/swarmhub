@@ -57,6 +57,8 @@ struct VaultAPITests {
         #expect(!String(describing: VaultDecisionPayload(.save(secret))).contains(secret))
         #expect(!String(describing: VaultCreateRequest(name: "KEY", value: secret)).contains(secret))
         #expect(!String(describing: VaultReplaceRequest(value: secret, revision: 1)).contains(secret))
+        #expect(!String(describing: VaultSecretRevealResponse(name: "KEY", value: secret)).contains(secret))
+        #expect(!String(reflecting: VaultSecretRevealResponse(name: "KEY", value: secret)).contains(secret))
 
         #expect(throws: SwarmHubEndpointError.invalidPathComponent("bad-id")) {
             _ = try SwarmHubEndpoint.vaultRename(id: "bad-id", revision: 1, name: "NEW")
@@ -66,6 +68,12 @@ struct VaultAPITests {
         }
         #expect(throws: SwarmHubEndpointError.invalidPathComponent("bad-id")) {
             _ = try SwarmHubEndpoint.vaultRevokeGrant(id: "bad-id")
+        }
+        #expect(throws: SwarmHubEndpointError.invalidPathComponent("bad/name")) {
+            _ = try SwarmHubEndpoint.vaultRevealSecret(name: "bad/name")
+        }
+        #expect(throws: SwarmHubEndpointError.invalidPathComponent(" LEADING")) {
+            _ = try SwarmHubEndpoint.vaultRevealSecret(name: " LEADING")
         }
     }
 
@@ -230,5 +238,25 @@ struct VaultAPITests {
         #expect(recoverBody["bot"] as? String == "bot-uuid")
         let target = try #require(recoverBody["target"] as? [String: Any])
         #expect(target["address"] as? String == "t1" && target["created_ms"] as? Int == 42)
+    }
+
+    @Test func revealVaultSecretEncodesNameDecodesResponseAndRoundTrips() async throws {
+        let revealJSON = Data(#"{"name":"My API Key","value":"synthetic-reveal-99"}"#.utf8)
+        for decoder in [SwarmHubWire.makeDecoder(), SwarmHubWire.makeSnakeCaseDecoder()] {
+            let decoded = try decoder.decode(VaultSecretRevealResponse.self, from: revealJSON)
+            #expect(decoded == VaultSecretRevealResponse(name: "My API Key", value: "synthetic-reveal-99"))
+        }
+
+        let transport = VaultMockTransport { endpoint in
+            #expect(endpoint.method == .post)
+            #expect(endpoint.path == "/api/vault/secrets/My%20API%20Key/reveal")
+            return SwarmHubHTTPResponse(data: revealJSON)
+        }
+
+        let client = SwarmHubAPIClient(transport: transport, convertFromSnakeCase: true)
+        let revealed = try await client.revealVaultSecret(name: "My API Key")
+        #expect(revealed.name == "My API Key")
+        #expect(revealed.value == "synthetic-reveal-99")
+        #expect(transport.endpoints.count == 1)
     }
 }

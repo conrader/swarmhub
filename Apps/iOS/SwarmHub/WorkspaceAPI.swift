@@ -379,6 +379,10 @@ struct WorkspaceAPI: Sendable {
         _ = try await coreAPI.vaultRemove(id: id, revision: revision)
     }
 
+    func revealVaultSecret(name: String) async throws -> VaultSecretRevealResponse {
+        try await coreAPI.revealVaultSecret(name: name)
+    }
+
     func vaultRequests() async throws -> [VaultRequest] {
         do {
             return try await coreAPI.vaultRequests()

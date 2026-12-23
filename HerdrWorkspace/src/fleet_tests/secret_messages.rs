@@ -242,3 +242,137 @@ async fn vault_outage_keeps_roster_boolean_and_recovery_retries_the_signer() {
     assert_eq!(w.vault.as_ref().unwrap().session_key_id(), original.session_key_id());
     assert_eq!(core.writes()[0]["method"], "terminal.kill");
 }
+
+#[tokio::test]
+async fn vault_reveal_is_person_only_no_store_and_preserves_bot_masking() {
+    use crate::vault;
+    use serde_json::Value;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (tmp, history) = testing::journal(&["Infra"]);
+    let mut w = workspace(tmp.path(), history);
+    let core = FakeCore::start(&w.core.0);
+    let agent = session(&w.history, "infra-id", "t7", 42, "idle");
+    let vault = vault::Vault::fixture();
+    let bot_token = vault
+        .bot_session(
+            agent["labels"]["swarmhub.launch"].as_str().unwrap(),
+            "Infra",
+            Some("infra-id"),
+        )
+        .unwrap();
+    core.agents(vec![agent]);
+    w.vault = Some(vault);
+    vault::listen(w.clone()).unwrap();
+    let api = TestApi::start(tmp.path(), &w);
+
+    let secret_name = "My API Key";
+    let secret_value = "synthetic-reveal-secret-42";
+
+    let create = api
+        .client
+        .post(format!("{ORIGIN}/api/vault"))
+        .bearer_auth(AUTH)
+        .header("origin", ORIGIN)
+        .header("content-type", "application/json")
+        .body(json!({ "name": secret_name, "value": secret_value }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+
+    // Person-authenticated POST with valid Origin succeeds with Cache-Control: no-store.
+    let revealed = api
+        .client
+        .post(format!("{ORIGIN}/api/vault/secrets/My%20API%20Key/reveal"))
+        .bearer_auth(AUTH)
+        .header("origin", ORIGIN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revealed.status(), reqwest::StatusCode::OK);
+    let cache_control = revealed
+        .headers()
+        .get(reqwest::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cache_control.contains("no-store"),
+        "expected Cache-Control: no-store, got {cache_control:?}"
+    );
+    let body: Value = revealed.json().await.unwrap();
+    assert_eq!(body, json!({ "name": secret_name, "value": secret_value }));
+
+    // GET must not be allowed so prefetch/history cannot trigger a reveal.
+    let get_attempt = api
+        .client
+        .get(format!("{ORIGIN}/api/vault/secrets/My%20API%20Key/reveal"))
+        .bearer_auth(AUTH)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_attempt.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
+    // Missing secret returns 404.
+    let missing = api
+        .client
+        .post(format!("{ORIGIN}/api/vault/secrets/NON_EXISTENT/reveal"))
+        .bearer_auth(AUTH)
+        .header("origin", ORIGIN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Invalid names return 400.
+    for bad in ["bad!name", "%20LEADING"] {
+        let invalid = api
+            .client
+            .post(format!("{ORIGIN}/api/vault/secrets/{bad}/reveal"))
+            .bearer_auth(AUTH)
+            .header("origin", ORIGIN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    // Unauthenticated request returns 401.
+    let unauth = api
+        .client
+        .post(format!("{ORIGIN}/api/vault/secrets/My%20API%20Key/reveal"))
+        .header("origin", ORIGIN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Bad Origin returns 403.
+    let bad_origin = api
+        .client
+        .post(format!("{ORIGIN}/api/vault/secrets/My%20API%20Key/reveal"))
+        .bearer_auth(AUTH)
+        .header("origin", "http://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Bot CLI and vault socket still cannot reveal or exec without approval.
+    assert!(!vault::USAGE.to_ascii_lowercase().contains("reveal"));
+    let mut socket = BufReader::new(
+        tokio::net::UnixStream::connect(w.history.file().with_file_name("vault.sock"))
+            .await
+            .unwrap(),
+    );
+    let exec_msg = json!({"session": bot_token, "action": {"Exec": {"names": [secret_name]}}});
+    socket
+        .get_mut()
+        .write_all(format!("{exec_msg}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut reply = String::new();
+    socket.read_line(&mut reply).await.unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&reply).unwrap(), "Denied");
+    assert!(!reply.contains(secret_value));
+}

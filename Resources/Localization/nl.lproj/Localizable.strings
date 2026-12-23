@@ -287,3 +287,8 @@
 "Always allow in %@" = "Altijd toestaan in %@";
 "Always allow here" = "Hier altijd toestaan";
 "Save this exact command for this bot and folder. Revoke it in Details → Approvals." = "Sla deze exacte opdracht op voor deze bot en map. Intrekken via Details → Goedkeuringen.";
+"Reveal" = "Tonen";
+"Copy" = "Kopiëren";
+"Copied" = "Gekopieerd";
+"Auto-hides after 30s" = "Verbergt automatisch na 30 sec.";
+"Could not reveal secret." = "Kan geheim niet tonen.";

@@ -46,6 +46,13 @@ public extension SwarmHubWire {
         }
         return value
     }
+
+    static func validatedVaultName(_ value: String) throws -> String {
+        guard VaultValidation.isValidName(value) else {
+            throw SwarmHubEndpointError.invalidPathComponent(value)
+        }
+        return pathSegment(value)
+    }
 }
 
 // MARK: - Canonical Wire Request Bodies
@@ -510,6 +517,11 @@ public struct SwarmHubEndpoint: Sendable, Equatable {
         let validID = try SwarmHubWire.validatedVaultID(id)
         let data = try SwarmHubWire.makeEncoder().encode(VaultRemoveRequest(revision: revision))
         return SwarmHubEndpoint(method: .post, path: "/api/vault/\(validID)/remove", body: data, timeout: timeout)
+    }
+
+    public static func vaultRevealSecret(name: String, timeout: TimeInterval? = 15) throws -> SwarmHubEndpoint {
+        let encodedName = try SwarmHubWire.validatedVaultName(name)
+        return SwarmHubEndpoint(method: .post, path: "/api/vault/secrets/\(encodedName)/reveal", body: Data("{}".utf8), timeout: timeout)
     }
 
     public static func vaultRequests(timeout: TimeInterval? = 8) -> SwarmHubEndpoint {

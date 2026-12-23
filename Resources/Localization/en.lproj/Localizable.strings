@@ -287,3 +287,8 @@
 "Always allow in %@" = "Always allow in %@";
 "Always allow here" = "Always allow here";
 "Save this exact command for this bot and folder. Revoke it in Details → Approvals." = "Save this exact command for this bot and folder. Revoke it in Details → Approvals.";
+"Reveal" = "Reveal";
+"Copy" = "Copy";
+"Copied" = "Copied";
+"Auto-hides after 30s" = "Auto-hides after 30s";
+"Could not reveal secret." = "Could not reveal secret.";

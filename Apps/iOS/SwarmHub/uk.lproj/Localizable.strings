@@ -185,3 +185,8 @@
 "Step Limit" = "Ліміт кроків";
 "Spending Limit (USD)" = "Ліміт витрат (USD)";
 "Limits & Budget" = "Ліміти й бюджет";
+"Reveal" = "Показати";
+"Copy" = "Копіювати";
+"Copied" = "Скопійовано";
+"Auto-hides after 30s" = "Автоматично сховається через 30 с";
+"Could not reveal secret." = "Не вдалося показати секрет.";

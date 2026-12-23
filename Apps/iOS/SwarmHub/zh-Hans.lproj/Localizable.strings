@@ -185,3 +185,8 @@
 "Step Limit" = "步数上限";
 "Spending Limit (USD)" = "支出上限（USD）";
 "Limits & Budget" = "限制与预算";
+"Reveal" = "显示";
+"Copy" = "复制";
+"Copied" = "已复制";
+"Auto-hides after 30s" = "30 秒后自动隐藏";
+"Could not reveal secret." = "无法显示密钥。";

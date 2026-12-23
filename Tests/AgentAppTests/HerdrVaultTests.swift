@@ -237,3 +237,62 @@ import Testing
     #expect(message.content == text && message.modelText.contains("009977"))
     #expect(HerdrVault.historyContent("Use REVOLUT_PIN for issue 123456") == "Use REVOLUT_PIN for issue 123456")
 }
+
+@Test func vaultRevealPathValidatesNameAndRedactsResponseDescription() throws {
+    #expect(try HerdrVault.revealPath(name: "OPENAI_API_KEY") == "/api/vault/secrets/OPENAI_API_KEY/reveal")
+    #expect(try HerdrVault.revealPath(name: "My Key 1.2") == "/api/vault/secrets/My%20Key%201.2/reveal")
+    for bad in ["", " LEADING", "TRAILING ", "bad/name", "bad!name", String(repeating: "a", count: 81)] {
+        #expect(throws: HerdrClient.Failure.invalidURL) {
+            try HerdrVault.revealPath(name: bad)
+        }
+    }
+    let secret = "synthetic-revealed-token-999"
+    let response = try JSONDecoder().decode(
+        HerdrVault.RevealedSecret.self,
+        from: Data(#"{"name":"OPENAI_API_KEY","value":"\#(secret)"}"#.utf8)
+    )
+    #expect(response.name == "OPENAI_API_KEY" && response.value == secret)
+    #expect(!String(describing: response).contains(secret))
+    #expect(!String(reflecting: response).contains(secret))
+}
+
+@Test @MainActor func vaultRevealControllerAutoHidesCopiesAndClearsOnMutation() async throws {
+    let entry = HerdrVault.Entry(id: "00112233445566778899aabbccddeeff", name: "API_KEY", revision: 1)
+    let controller = VaultRevealController(
+        autoHideDelay: .milliseconds(80),
+        copyConfirmationDelay: .milliseconds(60)
+    )
+
+    // Toggle reveal fetches and exposes value, then auto-hides.
+    try await controller.toggleReveal(entry: entry) { "synthetic-secret-1" }
+    #expect(controller.revealedValue(for: entry.id) == "synthetic-secret-1")
+
+    // Copy reuses revealed value without re-fetching and shows brief Copied confirmation.
+    var pasteboard: String?
+    var fetchCount = 0
+    try await controller.copy(
+        entry: entry,
+        fetch: { fetchCount += 1; return "unexpected" },
+        writePasteboard: { pasteboard = $0 }
+    )
+    #expect(pasteboard == "synthetic-secret-1")
+    #expect(fetchCount == 0)
+    #expect(controller.copiedIDs.contains(entry.id))
+
+    try await Task.sleep(for: .milliseconds(120))
+    #expect(controller.revealedValue(for: entry.id) == nil)
+    #expect(!controller.copiedIDs.contains(entry.id))
+
+    // Reconcile clears revealed value if revision changes (rename/replace) or entry disappears (delete).
+    let longController = VaultRevealController(autoHideDelay: .seconds(30))
+    try await longController.toggleReveal(entry: entry) { "synthetic-secret-2" }
+    #expect(longController.revealedValue(for: entry.id) == "synthetic-secret-2")
+    longController.reconcile(entries: [HerdrVault.Entry(id: entry.id, name: "API_KEY_RENAMED", revision: 2)])
+    #expect(longController.revealedValue(for: entry.id) == nil)
+
+    // clearAll clears immediately (disappear / server switch / mutation).
+    try await longController.toggleReveal(entry: entry) { "synthetic-secret-3" }
+    #expect(longController.revealedValue(for: entry.id) == "synthetic-secret-3")
+    longController.clearAll()
+    #expect(longController.revealedValues.isEmpty)
+}

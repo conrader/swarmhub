@@ -185,3 +185,8 @@
 "Step Limit" = "ステップ上限";
 "Spending Limit (USD)" = "支出上限 (USD)";
 "Limits & Budget" = "制限と予算";
+"Reveal" = "表示";
+"Copy" = "コピー";
+"Copied" = "コピーしました";
+"Auto-hides after 30s" = "30秒後に自動で非表示になります";
+"Could not reveal secret." = "シークレットを表示できませんでした。";

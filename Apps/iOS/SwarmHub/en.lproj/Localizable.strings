@@ -185,3 +185,8 @@
 "Step Limit" = "Step Limit";
 "Spending Limit (USD)" = "Spending Limit (USD)";
 "Limits & Budget" = "Limits & Budget";
+"Reveal" = "Reveal";
+"Copy" = "Copy";
+"Copied" = "Copied";
+"Auto-hides after 30s" = "Auto-hides after 30s";
+"Could not reveal secret." = "Could not reveal secret.";

@@ -1,5 +1,8 @@
 import SwarmHubCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - Pending Vault Request / Proposal Card
 
@@ -221,6 +224,13 @@ struct MobileVaultView: View {
     @State private var revokingGrantIDs: Set<String> = []
     @State private var recoveringBotIDs: Set<String> = []
     @State private var recoveryNotice: String?
+    @State private var revealedValues: [String: String] = [:]
+    @State private var revealedRevisions: [String: Int64] = [:]
+    @State private var revealingIDs: Set<String> = []
+    @State private var copiedIDs: Set<String> = []
+    @State private var revealTasks: [String: Task<Void, Never>] = [:]
+    @State private var copyTasks: [String: Task<Void, Never>] = [:]
+    @State private var revealGeneration: UInt64 = 0
 
     private var staleSessions: [MobileStore.StaleVaultSession] {
         store.staleVaultSessions()
@@ -318,9 +328,23 @@ struct MobileVaultView: View {
                                 grants: entryGrants,
                                 bindings: entryBindings,
                                 revokingGrantIDs: revokingGrantIDs,
-                                onReplace: { replacingEntry = entry },
-                                onRename: { renamingEntry = entry },
-                                onDelete: { deletingEntry = entry },
+                                revealedValue: revealedValues[entry.id],
+                                isRevealing: revealingIDs.contains(entry.id),
+                                isCopied: copiedIDs.contains(entry.id),
+                                onToggleReveal: { toggleReveal(entry) },
+                                onCopy: { copySecret(entry) },
+                                onReplace: {
+                                    clearAllRevealed()
+                                    replacingEntry = entry
+                                },
+                                onRename: {
+                                    clearAllRevealed()
+                                    renamingEntry = entry
+                                },
+                                onDelete: {
+                                    clearAllRevealed()
+                                    deletingEntry = entry
+                                },
                                 onRevokeGrant: { grant in revokeGrant(grant) }
                             )
                         }
@@ -396,7 +420,11 @@ struct MobileVaultView: View {
             await loadVault()
         }
         .task(id: connection) {
+            clearAllRevealed()
             await loadVault()
+        }
+        .onDisappear {
+            clearAllRevealed()
         }
         .sheet(isPresented: $showsAddSheet) {
             VaultAddSecretSheet(connection: connection) {
@@ -441,11 +469,105 @@ struct MobileVaultView: View {
             _ = await requestsRefresh
             guard connection == store.connectionID else { return }
             listing = result
+            reconcileRevealed(with: result.entries)
             error = nil
         } catch {
             _ = await requestsRefresh
             guard connection == store.connectionID else { return }
+            clearAllRevealed()
             self.error = error.localizedDescription
+        }
+    }
+
+    private func hideRevealed(entryID: String) {
+        revealTasks.removeValue(forKey: entryID)?.cancel()
+        revealedValues.removeValue(forKey: entryID)
+        revealedRevisions.removeValue(forKey: entryID)
+    }
+
+    private func clearAllRevealed() {
+        revealGeneration &+= 1
+        for task in revealTasks.values { task.cancel() }
+        revealTasks.removeAll()
+        for task in copyTasks.values { task.cancel() }
+        copyTasks.removeAll()
+        revealedValues.removeAll()
+        revealedRevisions.removeAll()
+        revealingIDs.removeAll()
+        copiedIDs.removeAll()
+    }
+
+    private func reconcileRevealed(with entries: [VaultEntry]) {
+        let byID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0.revision) })
+        for id in Array(revealedValues.keys) {
+            if byID[id] != revealedRevisions[id] {
+                hideRevealed(entryID: id)
+            }
+        }
+    }
+
+    private func toggleReveal(_ entry: VaultEntry) {
+        if revealedValues[entry.id] != nil {
+            hideRevealed(entryID: entry.id)
+            return
+        }
+        guard connection == store.connectionID, let api = store.api else { return }
+        guard revealingIDs.insert(entry.id).inserted else { return }
+        let startGen = revealGeneration
+        actionError = nil
+        Task {
+            defer { revealingIDs.remove(entry.id) }
+            do {
+                let response = try await api.revealVaultSecret(name: entry.name)
+                guard connection == store.connectionID, revealGeneration == startGen else { return }
+                revealedValues[entry.id] = response.value
+                revealedRevisions[entry.id] = entry.revision
+                revealTasks.removeValue(forKey: entry.id)?.cancel()
+                revealTasks[entry.id] = Task {
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled else { return }
+                    hideRevealed(entryID: entry.id)
+                }
+            } catch {
+                if connection == store.connectionID {
+                    actionError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func copySecret(_ entry: VaultEntry) {
+        guard connection == store.connectionID, let api = store.api else { return }
+        let startGen = revealGeneration
+        actionError = nil
+        Task {
+            do {
+                let value: String
+                if let existing = revealedValues[entry.id] {
+                    value = existing
+                } else {
+                    guard revealingIDs.insert(entry.id).inserted else { return }
+                    defer { revealingIDs.remove(entry.id) }
+                    let response = try await api.revealVaultSecret(name: entry.name)
+                    guard connection == store.connectionID, revealGeneration == startGen else { return }
+                    value = response.value
+                }
+                #if canImport(UIKit)
+                UIPasteboard.general.string = value
+                #endif
+                copiedIDs.insert(entry.id)
+                copyTasks.removeValue(forKey: entry.id)?.cancel()
+                copyTasks[entry.id] = Task {
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled else { return }
+                    copiedIDs.remove(entry.id)
+                    copyTasks.removeValue(forKey: entry.id)
+                }
+            } catch {
+                if connection == store.connectionID {
+                    actionError = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -501,6 +623,11 @@ private struct VaultEntryRow: View {
     let grants: [VaultGrant]
     let bindings: [VaultBinding]
     let revokingGrantIDs: Set<String>
+    let revealedValue: String?
+    let isRevealing: Bool
+    let isCopied: Bool
+    let onToggleReveal: () -> Void
+    let onCopy: () -> Void
     let onReplace: () -> Void
     let onRename: () -> Void
     let onDelete: () -> Void
@@ -530,7 +657,37 @@ private struct VaultEntryRow: View {
                     }
                 }
                 Spacer(minLength: 4)
+                Button(action: onToggleReveal) {
+                    if isRevealing {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: revealedValue != nil ? "eye.slash" : "eye")
+                            .font(.body)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(isRevealing)
+                .accessibilityLabel(revealedValue != nil ? L10n.tr("Hide") : L10n.tr("Reveal"))
+                .accessibilityIdentifier("vault.secret.reveal.\(entry.name)")
+
+                Button(action: onCopy) {
+                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        .font(.body)
+                        .foregroundStyle(isCopied ? .green : .accentColor)
+                }
+                .buttonStyle(.borderless)
+                .disabled(isRevealing)
+                .accessibilityLabel(isCopied ? L10n.tr("Copied") : L10n.tr("Copy"))
+                .accessibilityIdentifier("vault.secret.copy.\(entry.name)")
+
                 Menu {
+                    Button(
+                        revealedValue != nil ? L10n.tr("Hide") : L10n.tr("Reveal"),
+                        systemImage: revealedValue != nil ? "eye.slash" : "eye",
+                        action: onToggleReveal
+                    )
+                    Button(L10n.tr("Copy"), systemImage: "doc.on.doc", action: onCopy)
+                    Divider()
                     Button("Replace Value", systemImage: "key.horizontal", action: onReplace)
                     Button("Rename", systemImage: "pencil", action: onRename)
                     Divider()
@@ -541,6 +698,22 @@ private struct VaultEntryRow: View {
                         .foregroundStyle(.secondary)
                 }
                 .accessibilityLabel("Actions for \(entry.name)")
+            }
+
+            if let revealedValue {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: revealedValue)
+                        .font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("vault.secret.value.\(entry.name)")
+                    Text(L10n.tr("Auto-hides after 30s"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
             }
 
             if !bindings.isEmpty {

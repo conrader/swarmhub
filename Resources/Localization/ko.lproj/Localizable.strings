@@ -287,3 +287,8 @@
 "Always allow in %@" = "%@에서 항상 허용";
 "Always allow here" = "여기서 항상 허용";
 "Save this exact command for this bot and folder. Revoke it in Details → Approvals." = "이 봇과 폴더에 이 정확한 명령을 저장합니다. 세부 정보 → 승인에서 취소할 수 있습니다.";
+"Reveal" = "보기";
+"Copy" = "복사";
+"Copied" = "복사됨";
+"Auto-hides after 30s" = "30초 후 자동으로 숨겨집니다";
+"Could not reveal secret." = "시크릿을 표시할 수 없습니다.";

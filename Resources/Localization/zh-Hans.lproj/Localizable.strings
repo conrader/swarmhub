@@ -287,3 +287,8 @@
 "Always allow in %@" = "在 %@ 中始终允许";
 "Always allow here" = "在此始终允许";
 "Save this exact command for this bot and folder. Revoke it in Details → Approvals." = "为此机器人和文件夹保存此精确命令。可在“详情 → 审批”中撤销。";
+"Reveal" = "显示";
+"Copy" = "复制";
+"Copied" = "已复制";
+"Auto-hides after 30s" = "30 秒后自动隐藏";
+"Could not reveal secret." = "无法显示密钥。";

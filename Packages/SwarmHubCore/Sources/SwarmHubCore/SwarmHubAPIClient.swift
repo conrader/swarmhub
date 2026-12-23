@@ -445,6 +445,11 @@ public struct SwarmHubAPIClient<Transport: SwarmHubHTTPTransport>: Sendable {
         return try await send(endpoint, as: VaultRemoveResponse.self, allowEmptyObject: false)
     }
 
+    public func revealVaultSecret(name: String, timeout: TimeInterval? = 15) async throws -> VaultSecretRevealResponse {
+        let endpoint = try build { try .vaultRevealSecret(name: name, timeout: timeout) }
+        return try await send(endpoint, as: VaultSecretRevealResponse.self, allowEmptyObject: false)
+    }
+
     public func vaultRequests(timeout: TimeInterval? = 8) async throws -> [VaultRequest] {
         try await send(.vaultRequests(timeout: timeout), as: [VaultRequest].self, allowEmptyObject: false)
     }

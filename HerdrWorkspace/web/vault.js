@@ -2,10 +2,26 @@
   "use strict";
   const dialog = $("vault-dialog");
   const form = $("vault-form");
+  const REVEAL_TTL_MS = 30000;
   let revision = 0, editing = null, renaming = false, busy = false;
+  const revealed = new Map();
+  const revealTimers = new Map();
   const current = (requested) => dialog.open && revision === requested;
 
+  function clearRevealed(id = null) {
+    if (id !== null) {
+      revealed.delete(id);
+      const timer = revealTimers.get(id);
+      if (timer) { clearTimeout(timer); revealTimers.delete(id); }
+      return;
+    }
+    for (const timer of revealTimers.values()) clearTimeout(timer);
+    revealTimers.clear();
+    revealed.clear();
+  }
+
   async function list(message = "") {
+    clearRevealed();
     const requested = ++revision;
     editing = null;
     $("vault-heading").textContent = "Vault";
@@ -30,6 +46,71 @@
         const usedBy = bindings.find((binding) => binding.name.toLowerCase() === entry.name.toLowerCase())?.used_by || [];
         const actions = document.createElement("div");
         actions.className = "routine-actions";
+        const revealBox = document.createElement("div");
+        revealBox.className = "vault-revealed";
+        revealBox.hidden = true;
+        const revealCode = document.createElement("code");
+        const revealHint = document.createElement("small");
+        revealHint.textContent = " Auto-hides after 30s";
+        revealBox.append(revealCode, revealHint);
+
+        const hideEntry = () => {
+          clearRevealed(entry.id);
+          revealCode.textContent = "";
+          revealBox.hidden = true;
+          revealBtn.textContent = "Reveal";
+          revealBtn.setAttribute("aria-label", "Reveal for " + entry.name);
+        };
+
+        const revealBtn = document.createElement("button");
+        revealBtn.type = "button";
+        revealBtn.textContent = "Reveal";
+        revealBtn.setAttribute("aria-label", "Reveal for " + entry.name);
+        revealBtn.addEventListener("click", async () => {
+          if (revealed.has(entry.id)) { hideEntry(); return; }
+          revealBtn.disabled = true;
+          try {
+            const {value} = await api("/api/vault/secrets/" + encodeURIComponent(entry.name) + "/reveal", {});
+            if (!current(requested)) return;
+            revealed.set(entry.id, value);
+            revealCode.textContent = value;
+            revealBox.hidden = false;
+            revealBtn.textContent = "Hide";
+            revealBtn.setAttribute("aria-label", "Hide for " + entry.name);
+            const prevTimer = revealTimers.get(entry.id);
+            if (prevTimer) clearTimeout(prevTimer);
+            revealTimers.set(entry.id, setTimeout(hideEntry, REVEAL_TTL_MS));
+          } catch (error) {
+            if (current(requested)) show("vault-status", error.message);
+          } finally {
+            revealBtn.disabled = false;
+          }
+        });
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.textContent = "Copy";
+        copyBtn.setAttribute("aria-label", "Copy for " + entry.name);
+        copyBtn.addEventListener("click", async () => {
+          copyBtn.disabled = true;
+          try {
+            let value = revealed.get(entry.id);
+            if (value === undefined) {
+              const res = await api("/api/vault/secrets/" + encodeURIComponent(entry.name) + "/reveal", {});
+              if (!current(requested)) return;
+              value = res.value;
+            }
+            if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(value);
+            copyBtn.textContent = "Copied";
+            setTimeout(() => { if (current(requested)) copyBtn.textContent = "Copy"; }, 2000);
+          } catch (error) {
+            if (current(requested)) show("vault-status", error.message);
+          } finally {
+            copyBtn.disabled = false;
+          }
+        });
+
+        actions.append(revealBtn, copyBtn);
         for (const [label, action] of [["Replace value", () => edit(entry)], ["Rename", () => edit(entry, "", true)], ["Remove", () => remove(entry, usedBy)]]) {
           const button = document.createElement("button");
           button.type = "button";
@@ -44,7 +125,7 @@
           usage.textContent = "Used by " + usedBy.join(" and ");
           row.append(usage);
         }
-        row.append(actions);
+        row.append(actions, revealBox);
         return row;
       }));
       const missing = bindings.filter((binding) => !binding.present);
@@ -68,6 +149,7 @@
 
   function edit(entry = null, binding = "", rename = false) {
     if (busy) return;
+    clearRevealed();
     ++revision;
     editing = entry;
     renaming = rename;
@@ -87,6 +169,7 @@
   async function remove(entry, usedBy) {
     const impact = usedBy.length ? " This will stop " + usedBy.join(" and ") + " from using the secret." : "";
     if (busy || !confirm("Remove “" + entry.name + "” from the vault?" + impact)) return;
+    clearRevealed();
     const requested = revision;
     busy = true;
     try {
@@ -125,6 +208,7 @@
   $("vault-cancel").addEventListener("click", () => { if (!busy) void list(); });
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
+    clearRevealed();
     ++revision;
     $("vault-value").value = "";
     $("vault-list").replaceChildren();

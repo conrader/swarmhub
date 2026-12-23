@@ -533,6 +533,12 @@ struct Remove {
     revision: i64,
 }
 
+#[derive(Serialize)]
+struct RevealedSecret {
+    name: String,
+    value: String,
+}
+
 pub fn routes() -> Router<Workspace> {
     Router::new()
         .route(
@@ -546,6 +552,7 @@ pub fn routes() -> Router<Workspace> {
         )
         .route("/api/vault", get(list).post(create))
         .route("/api/vault/recover-session", post(recover_session))
+        .route("/api/vault/secrets/{name}/reveal", post(reveal))
         .route("/api/vault/{id}/replace", post(replace))
         .route("/api/vault/{id}/rename", post(rename))
         .route("/api/vault/{id}/remove", post(remove))
@@ -779,6 +786,30 @@ async fn remove(
     vault.requests.invalidate(&old);
     vault.finish_retirements(&db);
     Ok(Json(serde_json::json!({"removed":true})))
+}
+
+async fn reveal(
+    State(w): State<Workspace>,
+    Path(name): Path<String>,
+) -> Result<([(header::HeaderName, &'static str); 1], Json<RevealedSecret>), ApiError> {
+    let vault = w.vault.ok_or(DISABLED)?;
+    if !valid_name(&name) {
+        return Err(Failure::Input(
+            "Use a name of 1–80 letters, numbers, spaces, dots, dashes, or underscores.",
+        )
+        .into());
+    }
+    let db = w.history.db()?;
+    vault.check(&db)?;
+    let stored = saved(&db, &name)?.ok_or(ApiError::NotFound)?;
+    let value = vault.open(&stored)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(RevealedSecret {
+            name: stored.name,
+            value,
+        }),
+    ))
 }
 
 #[cfg(test)]

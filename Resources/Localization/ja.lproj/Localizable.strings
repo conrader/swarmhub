@@ -287,3 +287,8 @@
 "Always allow in %@" = "%@ で常に許可";
 "Always allow here" = "ここで常に許可";
 "Save this exact command for this bot and folder. Revoke it in Details → Approvals." = "このボットとフォルダにこのコマンドを保存します。詳細 → 承認 から取り消せます。";
+"Reveal" = "表示";
+"Copy" = "コピー";
+"Copied" = "コピーしました";
+"Auto-hides after 30s" = "30秒後に自動で非表示になります";
+"Could not reveal secret." = "シークレットを表示できませんでした。";

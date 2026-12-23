@@ -39,6 +39,17 @@ enum HerdrVault {
         let revision: Int64
     }
 
+    struct RevealedSecret: Decodable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+        let name: String
+        let value: String
+
+        var description: String {
+            "HerdrVault.RevealedSecret(name: \(name), value: <redacted>)"
+        }
+
+        var debugDescription: String { description }
+    }
+
     struct Listing: Decodable, Sendable {
         let configured: Bool
         let entries: [Entry]
@@ -115,6 +126,29 @@ enum HerdrVault {
             throw HerdrClient.Failure.invalidURL
         }
         return route + "/" + id
+    }
+
+    static func revealPath(name: String) throws -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed == name,
+              name.utf8.count <= 80,
+              name.utf8.allSatisfy({ byte in
+                  (48...57).contains(byte)
+                      || (65...90).contains(byte)
+                      || (97...122).contains(byte)
+                      || byte == 32
+                      || byte == 46
+                      || byte == 95
+                      || byte == 45
+              }),
+              let encoded = name.addingPercentEncoding(
+                  withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+              )
+        else {
+            throw HerdrClient.Failure.invalidURL
+        }
+        return "/api/vault/secrets/\(encoded)/reveal"
     }
 }
 
@@ -215,6 +249,12 @@ extension HerdrClient {
         try await vaultWrite(path + "/remove", ["revision": entry.revision])
     }
 
+    func revealVaultSecret(name: String) async throws -> HerdrVault.RevealedSecret {
+        let path = try HerdrVault.revealPath(name: name)
+        let data = try await vaultPost(path, [:])
+        return try JSONDecoder().decode(HerdrVault.RevealedSecret.self, from: data)
+    }
+
     var supportsVaultTransport: Bool {
         baseURL.scheme == "https" || ["127.0.0.1", "localhost"].contains(baseURL.host?.lowercased() ?? "")
     }
@@ -227,6 +267,10 @@ extension HerdrClient {
     }
 
     private func vaultWrite(_ path: String, _ body: [String: Any]) async throws {
+        _ = try await vaultPost(path, body)
+    }
+
+    private func vaultPost(_ path: String, _ body: [String: Any]) async throws -> Data {
         guard supportsVaultTransport else {
             throw Failure.http(0, "Open this workspace over HTTPS or a local SSH tunnel to use the Vault.")
         }
@@ -235,6 +279,7 @@ extension HerdrClient {
         let (data, response) = try await session.data(for: prepared(request), delegate: HerdrVaultNoRedirect())
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else { throw Self.failure(status: code, body: data) }
+        return data
     }
 }
 

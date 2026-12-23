@@ -287,3 +287,8 @@
 "Always allow in %@" = "Завжди дозволяти в %@";
 "Always allow here" = "Завжди дозволяти тут";
 "Save this exact command for this bot and folder. Revoke it in Details → Approvals." = "Зберегти саме цю команду для цього бота й папки. Відкликати можна в Деталі → Схвалення.";
+"Reveal" = "Показати";
+"Copy" = "Копіювати";
+"Copied" = "Скопійовано";
+"Auto-hides after 30s" = "Автоматично сховається через 30 с";
+"Could not reveal secret." = "Не вдалося показати секрет.";

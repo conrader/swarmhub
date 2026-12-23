@@ -185,3 +185,8 @@
 "Step Limit" = "Límite de pasos";
 "Spending Limit (USD)" = "Límite de gasto (USD)";
 "Limits & Budget" = "Límites y presupuesto";
+"Reveal" = "Mostrar";
+"Copy" = "Copiar";
+"Copied" = "Copiado";
+"Auto-hides after 30s" = "Se oculta automáticamente tras 30 s";
+"Could not reveal secret." = "No se pudo mostrar el secreto.";
