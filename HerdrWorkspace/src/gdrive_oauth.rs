@@ -204,6 +204,18 @@ impl FlowStore {
         write: bool,
         root_folder_id: Option<String>,
     ) -> Result<Url, ApiError> {
+        self.begin_with_hint(creds, redirect_uri, label, write, root_folder_id, None)
+    }
+
+    pub(crate) fn begin_with_hint(
+        &self,
+        creds: &OAuthClientCredentials,
+        redirect_uri: String,
+        label: String,
+        write: bool,
+        root_folder_id: Option<String>,
+        login_hint: Option<&str>,
+    ) -> Result<Url, ApiError> {
         let mut state_bytes = [0u8; 32];
         let mut verifier_bytes = [0u8; 32];
         let random = SystemRandom::new();
@@ -213,7 +225,14 @@ impl FlowStore {
         let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
         let challenge = URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()).as_ref());
 
-        let url = creds.authorize(AUTH_URL, &redirect_uri, &state, &challenge, oauth_scope_string(write))?;
+        let url = creds.authorize_with_hint(
+            AUTH_URL,
+            &redirect_uri,
+            &state,
+            &challenge,
+            oauth_scope_string(write),
+            login_hint,
+        )?;
 
         let mut pending = self.pending.lock().map_err(|_| StoreError)?;
         let now_instant = Instant::now();
@@ -553,6 +572,10 @@ struct StartQuery {
     write: Option<String>,
     #[serde(default)]
     root_folder_id: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    login_hint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -591,11 +614,23 @@ async fn oauth_start(
         "Google OAuth client credentials are not configured. Save `google oauth client` (Google Cloud Console OAuth JSON) in Vault (or `google_oauth_client_id` / `google_oauth_client_secret`, or set SWARMHUB_GOOGLE_OAUTH_CLIENT_ID / SWARMHUB_GOOGLE_OAUTH_CLIENT_SECRET).",
     ))?;
 
+    let existing_account: Option<(String, String)> = match query.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(account_id) => w.history.db()?.query_row(
+            "SELECT email, scopes FROM gdrive_accounts WHERE id = ?1",
+            [account_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(StoreError::from)?,
+        None => None,
+    };
+
     let label = query.label.unwrap_or_default().trim().to_owned();
     if !valid_label(&label) {
         return Err(Failure::Input("Account label must be at most 80 characters with no control characters.").into());
     }
-    let write = parse_write_flag(query.write.as_deref())?;
+    let write = match query.write.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => parse_write_flag(Some(raw))?,
+        None => existing_account.as_ref().is_some_and(|(_, scopes)| scopes == "read_write"),
+    };
     let root_folder_id = match query.root_folder_id.map(|s| s.trim().to_owned()) {
         None => None,
         Some(s) if s.is_empty() => None,
@@ -604,15 +639,22 @@ async fn oauth_start(
             return Err(Failure::Input("`root_folder_id` must be a valid Google Drive folder ID.").into());
         }
     };
+    let login_hint = query
+        .login_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| existing_account.as_ref().map(|(email, _)| email.as_str()));
 
     let port = query.callback_port.map_or(w.port, |port| port.get());
     let redirect_uri = redirect_uri_for_port(port);
-    let url = global_flows().begin(
+    let url = global_flows().begin_with_hint(
         &creds,
         redirect_uri.clone(),
         label,
         write,
         root_folder_id,
+        login_hint,
     )?;
 
     Ok(Json(serde_json::json!({
@@ -715,7 +757,7 @@ fn render_callback_response(outcome: Result<String, String>) -> Response {
                 "<!doctype html><meta charset=utf-8><title>Google Drive connected</title>\
                  <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}}h1{{font-size:22px}}p{{color:#515154;line-height:1.5}}</style>\
                  <h1>Google Drive connected</h1>\
-                 <p>Connected <strong>{}</strong> to SwarmHub. You can close this tab and return to SwarmHub Settings.</p>",
+                 <p>Connected <strong>{}</strong> to SwarmHub. You can close this tab and return to SwarmHub Integrations.</p>",
                 html_escape(&email)
             ),
         ),

@@ -123,7 +123,13 @@ extension HerdrClient {
         try await gdriveSend(request("/api/integrations/gdrive/accounts", method: "GET", body: nil, timeout: 15))
     }
 
-    func gdriveOAuthStart(label: String, write: Bool, rootFolderId: String?) async throws -> GDriveOAuthStartResponse {
+    func gdriveOAuthStart(
+        label: String,
+        write: Bool,
+        rootFolderId: String?,
+        accountID: String? = nil,
+        loginHint: String? = nil
+    ) async throws -> GDriveOAuthStartResponse {
         let client = try sshTunnelClient?(session) ?? self
         let callback = try await GoogleOAuthCallback(base: client.connectedBaseURL())
         var components = URLComponents()
@@ -135,6 +141,12 @@ extension HerdrClient {
         }
         if let trimmedRoot = rootFolderId?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedRoot.isEmpty {
             items.append(URLQueryItem(name: "root_folder_id", value: trimmedRoot))
+        }
+        if let accountID = accountID?.trimmingCharacters(in: .whitespacesAndNewlines), !accountID.isEmpty {
+            items.append(URLQueryItem(name: "account_id", value: accountID))
+        }
+        if let loginHint = loginHint?.trimmingCharacters(in: .whitespacesAndNewlines), !loginHint.isEmpty {
+            items.append(URLQueryItem(name: "login_hint", value: loginHint))
         }
         components.queryItems = items + callback.queryItems
         guard let path = components.string else { throw Failure.invalidURL }

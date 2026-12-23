@@ -86,6 +86,7 @@ private struct IntegrationsHubContent: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openWindow) private var openWindow
     @State private var selected: IntegrationProvider?
+    @State private var hubTab: HubTab = .byIntegration
     @State private var listings: [IntegrationProvider: IntegrationListing] = [:]
     @State private var loadIssues: [IntegrationProvider: String] = [:]
     @State private var notices: [IntegrationProvider: String] = [:]
@@ -102,9 +103,20 @@ private struct IntegrationsHubContent: View {
     @State private var showMessengerConnect = false
     @State private var disconnectCandidate: IntegrationAccount?
     @State private var defaultsAccount: IntegrationAccount?
+    @State private var managingAccess: AccessSheetTarget?
     @State private var draftDecisions = IntegrationDraftDecisions()
-    @State private var botSearchByAccount: [String: String] = [:]
     @State private var bulkApplyingAccountID: String?
+
+    private enum HubTab: String, CaseIterable, Identifiable {
+        case byIntegration, byBot
+        var id: Self { self }
+    }
+
+    private struct AccessSheetTarget: Identifiable, Equatable {
+        let provider: IntegrationProvider
+        let accountID: String
+        var id: String { "\(provider.rawValue):\(accountID)" }
+    }
 
     private enum ConnectFlow: Equatable {
         case google(IntegrationProvider, goal: IntegrationOAuthGoal, attemptID: UUID)
@@ -178,20 +190,47 @@ private struct IntegrationsHubContent: View {
         return "Auto (Browser Box holder)"
     }
 
+    private var botLookup: [String: Bot] {
+        guard let server else { return [:] }
+        var map: [String: Bot] = [:]
+        for bot in store.herdrBots(on: server) {
+            map[bot.name.lowercased()] = bot
+        }
+        return map
+    }
+
+    private var allHubBotNames: [String] {
+        let listed = listings.values.flatMap(\.bots)
+        let granted = listings.values.flatMap { $0.accounts.flatMap { Array($0.grants.keys) } }
+        return botNames(listed, granted: granted)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            header.padding(.horizontal, 28).padding(.vertical, 22)
+            header.padding(.horizontal, 28).padding(.vertical, 20)
             Divider()
             ScrollView {
                 Group {
-                    if let selected { detail(selected) }
-                    else { grid }
+                    if let selected {
+                        detail(selected)
+                    } else if hubTab == .byBot {
+                        IntegrationsByBotView(
+                            bots: allHubBotNames,
+                            botLookup: botLookup,
+                            listings: listings,
+                            onManageAccount: { provider, account in
+                                managingAccess = AccessSheetTarget(provider: provider, accountID: account.id)
+                            }
+                        )
+                    } else {
+                        grid
+                    }
                 }
                 .padding(28)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .frame(width: 700, height: 560)
+        .frame(minWidth: 700, idealWidth: 840, minHeight: 560, idealHeight: 680)
         .task {
             await refresh()
             if let server {
@@ -253,6 +292,36 @@ private struct IntegrationsHubContent: View {
                     try await client().setIntegrationDefaults(defaults, id: account.id)
                     await refresh()
                 }
+            }
+        }
+        .sheet(item: $managingAccess) { target in
+            if let listing = listings[target.provider],
+               let liveAccount = listing.accounts.first(where: { $0.id == target.accountID }) {
+                let names = botNames(listing.bots, granted: Array(liveAccount.grants.keys))
+                BotAccessManagerSheet(
+                    provider: target.provider,
+                    account: liveAccount,
+                    bots: names,
+                    botLookup: botLookup,
+                    working: working,
+                    bulkApplying: bulkApplyingAccountID == liveAccount.id,
+                    feedback: accountFeedback[liveAccount.id],
+                    onSetGrant: { bot, nextAccess, allowGroups, allowlist in
+                        perform(target.provider) {
+                            try await $0.setIntegrationGrant(
+                                target.provider,
+                                id: liveAccount.id,
+                                bot: bot,
+                                access: nextAccess,
+                                allowGroups: allowGroups,
+                                chatAllowlist: allowlist
+                            )
+                        }
+                    },
+                    onApplyBulk: { updates in
+                        applyBulkGrants(updates, provider: target.provider, accountID: liveAccount.id)
+                    }
+                )
             }
         }
         .sheet(isPresented: $showTelegramConnect) {
@@ -416,52 +485,63 @@ private struct IntegrationsHubContent: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Integrations").font(.title2.weight(.semibold))
-                if let starting {
-                    HStack {
-                        ProgressView("Starting \(starting.name) connection…").controlSize(.small)
-                        if starting == .gmail {
-                            Button("Cancel") { connectTask?.cancel() }
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Integrations").font(.title2.weight(.semibold))
+                    if let starting {
+                        HStack {
+                            ProgressView("Starting \(starting.name) connection…").controlSize(.small)
+                            if starting == .gmail {
+                                Button("Cancel") { connectTask?.cancel() }
+                            }
                         }
+                    } else if case .google(let provider, _, _) = flow, selected != provider {
+                        HStack {
+                            Text("Finish \(provider.name) authorization in your browser.").font(.callout)
+                            Button("Cancel") { flow = nil }
+                        }
+                    } else if refreshing, server != nil {
+                        ProgressView("Checking connections…").controlSize(.small)
+                    } else {
+                        Text("Connect your accounts once and choose which bots can use them")
+                            .font(.callout).foregroundStyle(.secondary)
                     }
-                } else if case .google(let provider, _, _) = flow, selected != provider {
-                    HStack {
-                        Text("Finish \(provider.name) authorization in your browser.").font(.callout)
-                        Button("Cancel") { flow = nil }
-                    }
-                } else if refreshing, server != nil {
-                    ProgressView("Checking connections…").controlSize(.small)
-                } else {
-                    Text("Connect your accounts once and choose which bots can use them")
-                        .font(.callout).foregroundStyle(.secondary)
                 }
+                Spacer()
+                Button {
+                    guard !working else { return }
+                    pendingRefresh = Set(IntegrationProvider.allCases)
+                    Task { await refresh() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .disabled(server == nil || working)
+                Menu {
+                    Button("Use custom Google OAuth…") { showOAuthSetup = true }
+                } label: {
+                    Image(systemName: "ellipsis").frame(width: 18)
+                }
+                .menuIndicator(.hidden)
+                .disabled(server == nil || working)
+                .accessibilityLabel("Advanced integration options")
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
-            Spacer()
-            Button {
-                guard !working else { return }
-                pendingRefresh = Set(IntegrationProvider.allCases)
-                Task { await refresh() }
-            } label: {
-                Label("Refresh", systemImage: "arrow.clockwise")
+            if selected == nil {
+                Picker(L10n.tr("View mode"), selection: $hubTab) {
+                    Text(L10n.tr("By Integration")).tag(HubTab.byIntegration)
+                    Text(L10n.tr("By Bot")).tag(HubTab.byBot)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 260)
             }
-            .disabled(server == nil || working)
-            Menu {
-                Button("Use custom Google OAuth…") { showOAuthSetup = true }
-            } label: {
-                Image(systemName: "ellipsis").frame(width: 18)
-            }
-            .menuIndicator(.hidden)
-            .disabled(server == nil || working)
-            .accessibilityLabel("Advanced integration options")
-            Button("Done") { dismiss() }
-                .keyboardShortcut(.cancelAction)
         }
     }
 
     private var grid: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)], spacing: 16) {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 18), GridItem(.flexible(), spacing: 18)], spacing: 18) {
             ForEach(IntegrationProvider.allCases) { provider in card(provider) }
         }
     }
@@ -469,45 +549,62 @@ private struct IntegrationsHubContent: View {
     private func card(_ provider: IntegrationProvider) -> some View {
         let accounts = listings[provider]?.accounts ?? []
         let connected = accounts.filter(\.isConnected)
+        let attentionAccounts = accounts.filter { $0.connectionIssue != nil }
+        let cardStatus = IntegrationCardStatus(accounts: accounts, loadIssue: loadIssues[provider])
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 IntegrationLogo(provider: provider)
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(provider.name).font(.headline)
                     Text(provider.summary).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     if let mode = listings[provider]?.oauthMode, mode == "custom" || mode == "broker" {
                         Text(mode == "custom" ? "Custom Google OAuth" : "One-click with SwarmHub")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
                 Spacer(minLength: 0)
             }
-            switch IntegrationCardStatus(accounts: accounts, loadIssue: loadIssues[provider]) {
+            switch cardStatus {
             case .loadIssue(let issue):
                 status(issue, color: .orange)
             case .needsAttention:
                 status("Needs attention", color: .orange)
+                ForEach(attentionAccounts.prefix(2)) { account in
+                    Text(account.name)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background(.orange.opacity(0.10), in: Capsule())
+                        .help(account.connectionIssue ?? account.name)
+                }
+                if !connected.isEmpty {
+                    Text(connected.count == 1 ? "1 other account connected" : "\(connected.count) other accounts connected")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
             case .disconnected:
                 disconnectedStatus(provider)
             case .connected:
                 status("Connected", color: .green)
                 ForEach(connected.prefix(2)) { account in
                     Text(account.name)
-                        .font(.caption.weight(.medium))
+                        .font(.subheadline.weight(.medium))
                         .lineLimit(1)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .padding(.horizontal, 10).padding(.vertical, 4)
                         .background(.primary.opacity(0.06), in: Capsule())
                         .help(account.name)
                 }
                 if connected.count > 2 {
-                    Text("+\(connected.count - 2) more").font(.caption).foregroundStyle(.secondary)
+                    Text("+\(connected.count - 2) more").font(.subheadline).foregroundStyle(.secondary)
                 }
             }
             if let notice = notices[provider] {
-                Text(notice).font(.caption).foregroundStyle(.secondary)
+                Text(notice).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
-            HStack {
+            HStack(spacing: 10) {
                 if connected.isEmpty {
                     if flow?.provider == provider {
                         Button(provider == .whatsapp ? "View pairing" : "Cancel") {
@@ -522,13 +619,20 @@ private struct IntegrationsHubContent: View {
                     }
                 }
                 if !accounts.isEmpty {
-                    Button("Manage") { selected = provider }
-                        .accessibilityLabel("Manage \(provider.name)")
+                    if !connected.isEmpty && !attentionAccounts.isEmpty {
+                        Button("Manage") { selected = provider }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .accessibilityLabel("Manage \(provider.name)")
+                    } else {
+                        Button("Manage") { selected = provider }
+                            .accessibilityLabel("Manage \(provider.name)")
+                    }
                 }
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, minHeight: 178, alignment: .leading)
+        .padding(18)
+        .frame(maxWidth: .infinity, minHeight: 196, alignment: .leading)
         .modifier(IntegrationPanel())
     }
 
@@ -546,18 +650,19 @@ private struct IntegrationsHubContent: View {
 
     private func status(_ text: String, color: Color) -> some View {
         HStack(spacing: 6) {
-            Circle().fill(color).frame(width: 6, height: 6).accessibilityHidden(true)
-            Text(text).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            Circle().fill(color).frame(width: 7, height: 7).accessibilityHidden(true)
+            Text(text).font(.subheadline.weight(.medium)).foregroundStyle(color == .orange ? .orange : .secondary)
         }
     }
 
     private func detail(_ provider: IntegrationProvider) -> some View {
         let listing = listings[provider]
-        return VStack(alignment: .leading, spacing: 16) {
+        return VStack(alignment: .leading, spacing: 18) {
             Button {
                 selected = nil
             } label: {
                 Label("All integrations", systemImage: "chevron.left")
+                    .font(.callout.weight(.medium))
             }
             .buttonStyle(.plain)
             HStack(spacing: 12) {
@@ -572,13 +677,25 @@ private struct IntegrationsHubContent: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(!canConnect(provider))
             }
-            if let notice = notices[provider] { Text(notice).foregroundStyle(.secondary) }
-            if let issue = loadIssues[provider] { Text(issue).foregroundStyle(.secondary) }
+            if let notice = notices[provider] {
+                Text(notice).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let issue = loadIssues[provider] {
+                Text(issue).font(.callout).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if case .google(let current, _, _) = flow, current == provider {
-                HStack {
-                    status("Waiting for Google authorization in your browser", color: .blue)
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Waiting for Google authorization in your browser…")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.blue)
+                    Spacer()
                     Button("Cancel") { flow = nil }
                 }
+                .padding(12)
+                .background(.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             if let listing {
                 ForEach(listing.accounts) { account in accountPanel(account, provider: provider, bots: listing.bots) }
@@ -587,30 +704,46 @@ private struct IntegrationsHubContent: View {
     }
 
     private func accountPanel(_ account: IntegrationAccount, provider: IntegrationProvider, bots: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
+        let names = botNames(bots, granted: Array(account.grants.keys))
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
-                        Text(account.name).font(.headline).textSelection(.enabled)
-                        if let telegram = account.telegram {
+                        Text(account.name).font(.title3.weight(.semibold)).textSelection(.enabled)
+                        if let label = account.label, !label.isEmpty, label.caseInsensitiveCompare(account.name) != .orderedSame {
+                            Text(label)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(.primary.opacity(0.07), in: Capsule())
+                        }
+                        if let scopeBadge = account.scopeBadge, !scopeBadge.isEmpty {
+                            Text(scopeBadge)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(
+                                    (account.elevatedAccess ? Color.orange : AppColor.sky).opacity(0.12),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(account.elevatedAccess ? Color.orange : AppColor.sky)
+                        } else if let telegram = account.telegram {
                             Text(telegram.modeBadge)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(.primary.opacity(0.08), in: Capsule())
                         } else if let line = account.line {
                             Text(line.modeBadge)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(.primary.opacity(0.08), in: Capsule())
                         } else if let wechat = account.wechat {
                             Text(wechat.modeBadge)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(.primary.opacity(0.08), in: Capsule())
                         } else if let messenger = account.messenger {
                             Text(messenger.modeBadge)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(.primary.opacity(0.08), in: Capsule())
                         }
                     }
@@ -619,107 +752,109 @@ private struct IntegrationsHubContent: View {
                             status(telegram.statusLabel, color: telegramStatusColor(telegram))
                             if let handle = telegram.handle {
                                 Text(handle)
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                             }
                             Text(telegram.statsSummary)
-                                .font(.caption)
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
                         if telegram.isMtproto, let bridge = telegram.mtprotoBridgeUrl, !bridge.isEmpty {
                             Text("Bridge: \(bridge)")
-                                .font(.caption)
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                         }
                         if let error = telegram.lastError, !error.isEmpty {
-                            Text(error).font(.caption).foregroundStyle(.orange)
+                            Text(error).font(.callout).foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     } else if let line = account.line {
                         HStack(spacing: 10) {
                             status(line.statusLabel, color: lineStatusColor(line))
                             if let handle = line.handle {
                                 Text(handle)
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                             }
                             Text(line.statsSummary)
-                                .font(.caption)
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
                         if line.isMessagingApi {
                             Text("Webhook path: \(line.webhookPath)")
-                                .font(.caption)
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                             if let webhookUrl = line.webhookUrl, !webhookUrl.isEmpty {
                                 Text("Webhook URL: \(webhookUrl)")
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                             }
                         } else if line.isBrowserBridge {
                             if let bridge = line.bridgeUrl, !bridge.isEmpty {
                                 Text("Bridge: \(bridge)")
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                             }
                             if let sessionMode = line.sessionMode, !sessionMode.isEmpty {
                                 Text("Session mode: \(sessionMode)\(line.bridgeHasSession ? " (session active)" : "")")
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                             }
                         }
                         if let error = line.lastError, !error.isEmpty {
-                            Text(error).font(.caption).foregroundStyle(.orange)
+                            Text(error).font(.callout).foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     } else if let wechat = account.wechat {
                         HStack(spacing: 10) {
                             status(wechat.statusLabel, color: wechatStatusColor(wechat))
                             if let handle = wechat.handle {
                                 Text(handle)
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                             }
                             Text(wechat.statsSummary)
-                                .font(.caption)
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
                         if wechat.usesWebhook {
                             Text("Webhook path: \(wechat.webhookPath)")
-                                .font(.caption)
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                             if let webhookUrl = wechat.webhookUrl, !webhookUrl.isEmpty {
                                 Text("Webhook URL: \(webhookUrl)")
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                             }
                         } else if wechat.isBrowserBridge {
                             if let bridge = wechat.bridgeUrl, !bridge.isEmpty {
                                 Text("Bridge: \(bridge)")
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                             } else {
                                 Text("Bridge: Built-in local QR bridge")
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                             }
                             if let sessionMode = wechat.sessionMode, !sessionMode.isEmpty {
                                 Text("Session mode: \(sessionMode)\(wechat.bridgeHasSession ? " (session active)" : "")")
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                             }
                         }
                         if let error = wechat.lastError, !error.isEmpty {
                             Text(error)
-                                .font(.caption)
+                                .font(.callout)
                                 .foregroundStyle(.orange)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)
@@ -729,28 +864,28 @@ private struct IntegrationsHubContent: View {
                             status(messenger.statusLabel, color: messengerStatusColor(messenger))
                             if let handle = messenger.handle {
                                 Text(handle)
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                             }
                             Text(messenger.statsSummary)
-                                .font(.caption)
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
                         if messenger.isBrowserBridge {
                             Text("Browser Box: \(browserBoxBotLabel(for: messenger.browserBotId))")
-                                .font(.caption)
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
                             if let bridge = messenger.bridgeUrl, !bridge.isEmpty {
                                 Text("Bridge: \(bridge)")
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                             }
                         }
                         if let error = messenger.lastError, !error.isEmpty {
                             Text(error)
-                                .font(.caption)
+                                .font(.callout)
                                 .foregroundStyle(.orange)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)
@@ -758,21 +893,57 @@ private struct IntegrationsHubContent: View {
                     } else if let whatsapp = account.whatsapp {
                         status(whatsapp.statusLabel, color: whatsapp.isConnected ? .green : .secondary)
                         if let error = whatsapp.lastError {
-                            Text(error).font(.caption).foregroundStyle(.orange)
+                            Text(error).font(.callout).foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                    } else if let issue = account.connectionIssue {
-                        status("Needs attention", color: .orange)
-                        Text(issue).font(.caption).foregroundStyle(.secondary)
-                    } else if let scopeBadge = account.scopeBadge {
-                        Text(scopeBadge).font(.caption).foregroundStyle(.secondary)
+                    } else if account.connectionIssue == nil {
+                        status("Connected", color: .green)
                     }
                 }
                 Spacer()
                 Toggle("Enabled", isOn: Binding(get: { account.enabled }, set: { enabled in
                     perform(provider) { try await $0.setIntegrationEnabled(provider, id: account.id, enabled: enabled) }
                 }))
+                .font(.body)
                 .toggleStyle(.switch).controlSize(.small)
                 .disabled(working || account.whatsapp?.isLoggedOut == true)
+            }
+
+            if account.isGoogle, let issue = account.connectionIssue {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.body)
+                        .foregroundStyle(.orange)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L10n.tr("Needs attention"))
+                            .font(.headline)
+                            .foregroundStyle(.orange)
+                        Text(issue)
+                            .font(.callout)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 12)
+                    Button {
+                        reconnect(provider, account: account)
+                    } label: {
+                        Label(L10n.tr("Reconnect"), systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .disabled(!canConnect(provider))
+                    .accessibilityIdentifier("integrations.reconnect.\(provider.rawValue).\(account.id)")
+                    .help("Re-authorize \(account.name) in place without deleting this account or losing bot permissions.")
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(.orange.opacity(0.32), lineWidth: 1)
+                }
             }
 
             if let whatsapp = account.whatsapp, flow == .pairing(accountID: account.id) {
@@ -787,9 +958,9 @@ private struct IntegrationsHubContent: View {
             if let telegram = account.telegram {
                 if telegram.isPairing, let qr = telegram.qr, let image = HerdrTelegram.qrImage(from: qr) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Scan with Telegram").font(.subheadline.weight(.semibold))
+                        Text("Scan with Telegram").font(.headline)
                         Text("Open Telegram → Settings → Devices → Link Desktop Device.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.callout).foregroundStyle(.secondary)
                         Image(nsImage: image)
                             .interpolation(.none)
                             .resizable().scaledToFit()
@@ -797,7 +968,7 @@ private struct IntegrationsHubContent: View {
                             .padding(12).background(.white, in: RoundedRectangle(cornerRadius: 8))
                             .accessibilityLabel("Telegram pairing QR code")
                     }
-                    .padding(12)
+                    .padding(14)
                     .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                 }
                 telegramSettings(telegram)
@@ -807,9 +978,9 @@ private struct IntegrationsHubContent: View {
             if let line = account.line {
                 if line.isPairing, let qr = line.qr, let image = HerdrLine.qrImage(from: qr) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Scan with LINE").font(.subheadline.weight(.semibold))
+                        Text("Scan with LINE").font(.headline)
                         Text("Open LINE on your phone and scan this QR code to pair your Personal Browser Box session.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.callout).foregroundStyle(.secondary)
                         Image(nsImage: image)
                             .interpolation(.none)
                             .resizable().scaledToFit()
@@ -817,7 +988,7 @@ private struct IntegrationsHubContent: View {
                             .padding(12).background(.white, in: RoundedRectangle(cornerRadius: 8))
                             .accessibilityLabel("LINE pairing QR code")
                     }
-                    .padding(12)
+                    .padding(14)
                     .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                 }
                 lineSettings(line)
@@ -828,7 +999,7 @@ private struct IntegrationsHubContent: View {
                 if wechat.isPairing {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
-                            Text("Scan with WeChat — Personal (Legacy Web WeChat)").font(.subheadline.weight(.semibold))
+                            Text("Scan with WeChat — Personal (Legacy Web WeChat)").font(.headline)
                             ProgressView().controlSize(.mini)
                             Spacer()
                             Button("Refresh QR") {
@@ -840,7 +1011,7 @@ private struct IntegrationsHubContent: View {
                             .disabled(working)
                         }
                         Text("Mainland China / older personal accounts only. Open WeChat on your phone, scan this QR code, and tap Confirm.")
-                            .font(.caption)
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         if let qr = wechat.qr, let image = HerdrWeChat.qrImage(from: qr) {
@@ -854,26 +1025,26 @@ private struct IntegrationsHubContent: View {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
                                 Text("Preparing WeChat QR code…")
-                                    .font(.caption)
+                                    .font(.callout)
                                     .foregroundStyle(.secondary)
                             }
                             .padding(.vertical, 8)
                         }
-                        HStack(alignment: .top, spacing: 6) {
+                        HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle")
-                                .font(.caption)
+                                .font(.callout)
                                 .foregroundStyle(.orange)
                                 .padding(.top, 1)
                             Text("Tencent blocks Web WeChat on most overseas and newer personal accounts. If your phone shows “Service is unavailable for your account”, use WeCom instead.")
-                                .font(.caption)
+                                .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(8)
+                        .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                     }
-                    .padding(12)
+                    .padding(14)
                     .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                 }
                 wechatSettings(wechat)
@@ -887,7 +1058,7 @@ private struct IntegrationsHubContent: View {
                             Image(systemName: messenger.isNeedsPin ? "lock.shield" : "hand.raised.fill")
                                 .foregroundStyle(.orange)
                             Text(messenger.isNeedsPin ? "Enter Messenger E2EE PIN" : "Sign in via Browser Box")
-                                .font(.subheadline.weight(.semibold))
+                                .font(.headline)
                             Spacer()
                             if let server, let target = browserBoxTarget(for: messenger.browserBotId) {
                                 Button("Open Browser Box") {
@@ -909,11 +1080,11 @@ private struct IntegrationsHubContent: View {
                             .disabled(working)
                         }
                         Text(messenger.takeControlHint)
-                            .font(.caption)
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(12)
+                    .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                 }
@@ -921,132 +1092,17 @@ private struct IntegrationsHubContent: View {
                     .disabled(working)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                let names = botNames(bots, granted: Array(account.grants.keys))
-                let query = botSearchByAccount[account.id] ?? ""
-                let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-                let visibleNames = IntegrationBulkGrantPlan.filterBots(names, query: query)
-                let isFiltered = !trimmedQuery.isEmpty
-                let bulkChoices = provider.bulkAccessChoices(for: account)
-                let groupAllowUpdates = account.ingestsGroups
-                    ? IntegrationBulkGrantPlan.setAllowGroups(true, for: visibleNames, in: account)
-                    : []
-                let groupDenyUpdates = account.ingestsGroups
-                    ? IntegrationBulkGrantPlan.setAllowGroups(false, for: visibleNames, in: account)
-                    : []
-                let hasGrantedVisible = visibleNames.contains { account.access(for: $0) != .none }
-                HStack(spacing: 8) {
-                    Text("Bot Access").font(.subheadline.weight(.semibold))
-                    if !names.isEmpty {
-                        Text(isFiltered ? "\(visibleNames.count) of \(names.count)" : "\(names.count)")
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(.primary.opacity(0.07), in: Capsule())
-                    }
-                    if bulkApplyingAccountID == account.id {
-                        ProgressView().controlSize(.mini)
-                    }
-                    Spacer()
-                    if !visibleNames.isEmpty {
-                        if account.ingestsGroups && hasGrantedVisible {
-                            Menu {
-                                Button("Allow all groups") {
-                                    applyBulkGrants(groupAllowUpdates, provider: provider, accountID: account.id)
-                                }
-                                .disabled(groupAllowUpdates.isEmpty)
-                                Button("Deny all groups") {
-                                    applyBulkGrants(groupDenyUpdates, provider: provider, accountID: account.id)
-                                }
-                                .disabled(groupDenyUpdates.isEmpty)
-                            } label: {
-                                Text(isFiltered ? "Groups (matching)" : "Groups")
-                            }
-                            .controlSize(.small)
-                            .fixedSize()
-                            .help("Allow or deny group chats for all granted \(isFiltered ? "matching " : "")bots without changing their access level.")
-                        }
-                        Menu {
-                            ForEach(bulkChoices) { choice in
-                                let updates = IntegrationBulkGrantPlan.setAccess(choice, for: visibleNames, in: account)
-                                Button("Set to \(choice.title(for: provider))") {
-                                    applyBulkGrants(updates, provider: provider, accountID: account.id)
-                                }
-                                .disabled(updates.isEmpty)
-                            }
-                            if provider == .gmail && account.elevatedAccess {
-                                let draftUpdates = HerdrGmail.bulkDraftOnlyUpdates(bots: visibleNames) { account.access(for: $0) }
-                                let sendUpdates = HerdrGmail.bulkSendOnlyUpdates(bots: visibleNames) { account.access(for: $0) }
-                                Divider()
-                                Button("Only Off bots → Draft only") {
-                                    let mapped = draftUpdates.map {
-                                        IntegrationBulkGrantUpdate(bot: $0.botName, access: .draftOnly, allowGroups: false, chatAllowlist: nil)
-                                    }
-                                    applyBulkGrants(mapped, provider: .gmail, accountID: account.id)
-                                }
-                                .disabled(draftUpdates.isEmpty)
-                                Button("Non-readers → Send only") {
-                                    let mapped = sendUpdates.map {
-                                        IntegrationBulkGrantUpdate(bot: $0.botName, access: .sendOnly, allowGroups: false, chatAllowlist: nil)
-                                    }
-                                    applyBulkGrants(mapped, provider: .gmail, accountID: account.id)
-                                }
-                                .disabled(sendUpdates.isEmpty)
-                            }
-                        } label: {
-                            Text(isFiltered ? "Set matching (\(visibleNames.count))" : "Set all (\(visibleNames.count))")
-                        }
-                        .controlSize(.small)
-                        .fixedSize()
-                        .help("Set access for all \(isFiltered ? "matching " : "")bots at once.")
-                        .accessibilityIdentifier("integrations.setAll.\(provider.rawValue).\(account.id)")
-                    }
+            Divider()
+
+            IntegrationBotAccessSummary(
+                provider: provider,
+                account: account,
+                bots: names,
+                disabled: working || account.whatsapp?.isConnected == false,
+                onManage: {
+                    managingAccess = AccessSheetTarget(provider: provider, accountID: account.id)
                 }
-                if names.count > 8 || isFiltered {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-                        TextField(
-                            "Filter \(names.count) bots",
-                            text: Binding(
-                                get: { botSearchByAccount[account.id] ?? "" },
-                                set: { botSearchByAccount[account.id] = $0 }
-                            )
-                        )
-                        .textFieldStyle(.plain)
-                        .font(.callout)
-                        if isFiltered {
-                            Button {
-                                botSearchByAccount[account.id] = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Clear bot filter")
-                        }
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-                }
-                if names.isEmpty {
-                    Text("No bots registered on this server yet.").font(.callout).foregroundStyle(.secondary)
-                } else if visibleNames.isEmpty {
-                    Text("No bots match “\(trimmedQuery)”.").font(.callout).foregroundStyle(.secondary)
-                } else if provider == .messenger && account.grants.isEmpty {
-                    Text("Recommended: grant bots Read & Draft so replies are queued for your approval before sending.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(visibleNames, id: \.self) { bot in
-                    botRow(bot, account: account, provider: provider)
-                }
-            }
-            .disabled(working || account.whatsapp?.isConnected == false)
+            )
 
             if let whatsapp = account.whatsapp, whatsapp.isConnected {
                 let pending = whatsapp.pendingDrafts.filter { !draftDecisions.isCompleted($0.id) }
@@ -1104,9 +1160,10 @@ private struct IntegrationsHubContent: View {
             }
 
             if let feedback = accountFeedback[account.id] {
-                Text(feedback).font(.caption).foregroundStyle(.secondary)
+                Text(feedback).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            HStack {
+            HStack(spacing: 10) {
                 if let telegram = account.telegram {
                     Button("Test") {
                         perform(.telegram) { client in
@@ -1224,7 +1281,7 @@ private struct IntegrationsHubContent: View {
                         }
                     }
                 } else if let whatsapp = account.whatsapp, whatsapp.isLoggedOut {
-                    Text("Local session cleanup failed. Retry logout to remove this session.").font(.caption)
+                    Text("Local session cleanup failed. Retry logout to remove this session.").font(.callout)
                     if whatsapp.cleanupFailed ?? (whatsapp.lastError != nil) {
                         Button("Retry logout") {
                             logoutWhatsApp(whatsapp.id)
@@ -1238,11 +1295,19 @@ private struct IntegrationsHubContent: View {
                             accountFeedback[account.id] = try await client.testIntegration(provider, id: account.id)
                         }
                     }
+                    if account.isGoogle && account.connectionIssue == nil {
+                        Button(L10n.tr("Reconnect")) {
+                            reconnect(provider, account: account)
+                        }
+                        .disabled(!canConnect(provider))
+                        .accessibilityIdentifier("integrations.reconnect.\(provider.rawValue).\(account.id)")
+                        .help("Re-authorize \(account.name) in place without losing bot permissions.")
+                    }
                 }
                 if account.defaults != nil {
                     Button("Edit defaults…") { defaultsAccount = account }
                 }
-                if account.whatsapp == nil && account.telegram == nil && account.line == nil && account.wechat == nil && account.messenger == nil && !account.elevatedAccess {
+                if account.isGoogle && !account.elevatedAccess {
                     Button(provider == .gmail ? "Authorize sending…" : "Authorize write access…") {
                         connect(provider, upgrading: account.id)
                     }
@@ -1355,61 +1420,16 @@ private struct IntegrationsHubContent: View {
         }
     }
 
-    private func botRow(_ bot: String, account: IntegrationAccount, provider: IntegrationProvider) -> some View {
-        let access = account.access(for: bot)
-        let choices = provider.accessChoices(for: account, current: access)
-        let allowGroups = account.allowGroups(for: bot)
-        let existingAllowlist = account.chatAllowlist(for: bot)
-        let showGroupToggle = account.ingestsGroups && access != .none
-        return HStack(spacing: 12) {
-            Text(bot).font(.callout)
-            Spacer()
-            if showGroupToggle {
-                Toggle("Group chats", isOn: Binding(get: { allowGroups }, set: { allowed in
-                    perform(provider) {
-                        try await $0.setIntegrationGrant(
-                            provider,
-                            id: account.id,
-                            bot: bot,
-                            access: access,
-                            allowGroups: allowed,
-                            chatAllowlist: existingAllowlist
-                        )
-                    }
-                }))
-                .controlSize(.small)
-                .accessibilityLabel("Allow group chats for \(bot)")
-            }
-            Picker("Access for \(bot)", selection: Binding(get: { access }, set: { next in
-                guard next != access else { return }
-                perform(provider) {
-                    try await $0.setIntegrationGrant(
-                        provider,
-                        id: account.id,
-                        bot: bot,
-                        access: next,
-                        allowGroups: allowGroups,
-                        chatAllowlist: existingAllowlist
-                    )
-                }
-            })) {
-                ForEach(choices) { choice in Text(choice.title(for: provider)).tag(choice) }
-            }
-            .labelsHidden()
-            .fixedSize()
-        }
-    }
-
     private func telegramDraftRow(_ draft: HerdrTelegram.OutboundDraft, sender: String?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("From \(sender ?? "Telegram account")").textSelection(.enabled)
-            Text("To \(draft.recipientLabel)").font(.callout.weight(.semibold))
+            Text("From \(sender ?? "Telegram account")").font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
+            Text("To \(draft.recipientLabel)").font(.body.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            Text("Draft by \(draft.botName)").font(.caption)
+            Text("Draft by \(draft.botName)").font(.subheadline)
             if !draft.recipientName.isEmpty && draft.recipientName != draft.chatId {
-                Text("Label \(draft.recipientName)").font(.caption).foregroundStyle(.secondary)
+                Text("Label \(draft.recipientName)").font(.subheadline).foregroundStyle(.secondary)
             }
-            Text(draft.body).font(.callout).textSelection(.enabled)
+            Text(draft.body).font(.body).textSelection(.enabled)
             if draft.canApprove {
                 HStack {
                     Button("Approve & Send") { decideTelegramDraft(draft.id, action: .approve) }
@@ -1419,26 +1439,26 @@ private struct IntegrationsHubContent: View {
                 .disabled(working || !draftDecisions.canDecide(draft.id))
             } else if draft.canDismiss {
                 Text("Delivery unconfirmed. Check Telegram before sending another message.")
-                    .foregroundStyle(.orange)
+                    .font(.callout).foregroundStyle(.orange)
                 Button("Dismiss") { decideTelegramDraft(draft.id, action: .dismiss) }
                     .disabled(working || !draftDecisions.canDecide(draft.id))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        .padding(12)
+        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func lineDraftRow(_ draft: HerdrLine.OutboundDraft, sender: String?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("From \(sender ?? "LINE account")").textSelection(.enabled)
-            Text("To \(draft.recipientLabel)").font(.callout.weight(.semibold))
+            Text("From \(sender ?? "LINE account")").font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
+            Text("To \(draft.recipientLabel)").font(.body.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            Text("Draft by \(draft.botName)").font(.caption)
+            Text("Draft by \(draft.botName)").font(.subheadline)
             if !draft.recipientName.isEmpty && draft.recipientName != draft.chatId {
-                Text("Label \(draft.recipientName)").font(.caption).foregroundStyle(.secondary)
+                Text("Label \(draft.recipientName)").font(.subheadline).foregroundStyle(.secondary)
             }
-            Text(draft.body).font(.callout).textSelection(.enabled)
+            Text(draft.body).font(.body).textSelection(.enabled)
             if draft.canApprove {
                 HStack {
                     Button("Approve & Send") { decideLineDraft(draft.id, action: .approve) }
@@ -1448,30 +1468,30 @@ private struct IntegrationsHubContent: View {
                 .disabled(working || !draftDecisions.canDecide(draft.id))
             } else if draft.canDismiss {
                 Text("Delivery unconfirmed. Check LINE before sending another message.")
-                    .foregroundStyle(.orange)
+                    .font(.callout).foregroundStyle(.orange)
                 Button("Dismiss") { decideLineDraft(draft.id, action: .dismiss) }
                     .disabled(working || !draftDecisions.canDecide(draft.id))
             } else if draft.status == "approved" {
                 Text("Sending…")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        .padding(12)
+        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func wechatDraftRow(_ draft: HerdrWeChat.OutboundDraft, sender: String?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("From \(sender ?? "WeChat account")").textSelection(.enabled)
-            Text("To \(draft.recipientLabel)").font(.callout.weight(.semibold))
+            Text("From \(sender ?? "WeChat account")").font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
+            Text("To \(draft.recipientLabel)").font(.body.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            Text("Draft by \(draft.botName)").font(.caption)
+            Text("Draft by \(draft.botName)").font(.subheadline)
             if !draft.recipientName.isEmpty && draft.recipientName != draft.chatId {
-                Text("Label \(draft.recipientName)").font(.caption).foregroundStyle(.secondary)
+                Text("Label \(draft.recipientName)").font(.subheadline).foregroundStyle(.secondary)
             }
-            Text(draft.body).font(.callout).textSelection(.enabled)
+            Text(draft.body).font(.body).textSelection(.enabled)
             if draft.canApprove {
                 HStack {
                     Button("Approve & Send") { decideWeChatDraft(draft.id, action: .approve) }
@@ -1481,30 +1501,30 @@ private struct IntegrationsHubContent: View {
                 .disabled(working || !draftDecisions.canDecide(draft.id))
             } else if draft.canDismiss {
                 Text("Delivery unconfirmed. Check WeChat before sending another message.")
-                    .foregroundStyle(.orange)
+                    .font(.callout).foregroundStyle(.orange)
                 Button("Dismiss") { decideWeChatDraft(draft.id, action: .dismiss) }
                     .disabled(working || !draftDecisions.canDecide(draft.id))
             } else if draft.isInFlight {
                 Text("Sending…")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        .padding(12)
+        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func messengerDraftRow(_ draft: HerdrMessenger.OutboundDraft, sender: String?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("From \(sender ?? "Messenger account")").textSelection(.enabled)
-            Text("To \(draft.recipientLabel)").font(.callout.weight(.semibold))
+            Text("From \(sender ?? "Messenger account")").font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
+            Text("To \(draft.recipientLabel)").font(.body.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            Text("Draft by \(draft.botName)").font(.caption)
+            Text("Draft by \(draft.botName)").font(.subheadline)
             if !draft.recipientName.isEmpty && draft.recipientName != draft.chatId {
-                Text("Label \(draft.recipientName)").font(.caption).foregroundStyle(.secondary)
+                Text("Label \(draft.recipientName)").font(.subheadline).foregroundStyle(.secondary)
             }
-            Text(draft.body).font(.callout).textSelection(.enabled)
+            Text(draft.body).font(.body).textSelection(.enabled)
             if draft.canApprove {
                 HStack {
                     Button("Approve & Send") { decideMessengerDraft(draft.id, action: .approve) }
@@ -1514,30 +1534,30 @@ private struct IntegrationsHubContent: View {
                 .disabled(working || !draftDecisions.canDecide(draft.id))
             } else if draft.canDismiss {
                 Text("Delivery unconfirmed. Check Messenger before sending another message.")
-                    .foregroundStyle(.orange)
+                    .font(.callout).foregroundStyle(.orange)
                 Button("Dismiss") { decideMessengerDraft(draft.id, action: .dismiss) }
                     .disabled(working || !draftDecisions.canDecide(draft.id))
             } else if draft.isInFlight {
                 Text("Sending…")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        .padding(12)
+        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func draftRow(_ draft: HerdrWhatsApp.OutboundDraft, sender: String?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("From \(sender ?? "Unknown account")").textSelection(.enabled)
-            Text("To \(draft.recipientLabel)").font(.callout.weight(.semibold))
+            Text("From \(sender ?? "Unknown account")").font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
+            Text("To \(draft.recipientLabel)").font(.body.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            Text("Draft by \(draft.botName)").font(.caption)
+            Text("Draft by \(draft.botName)").font(.subheadline)
             if !draft.recipientName.isEmpty && draft.recipientName != draft.chatJid {
-                Text("Label \(draft.recipientName)").font(.caption).foregroundStyle(.secondary)
+                Text("Label \(draft.recipientName)").font(.subheadline).foregroundStyle(.secondary)
             }
-            Text(draft.body).font(.callout).textSelection(.enabled)
+            Text(draft.body).font(.body).textSelection(.enabled)
             if draft.canApprove {
                 HStack {
                     Button("Approve & Send") { decideDraft(draft.id, action: .approve) }
@@ -1548,14 +1568,14 @@ private struct IntegrationsHubContent: View {
                 .disabled(working || !draftDecisions.canDecide(draft.id))
             } else if draft.canDismiss {
                 Text("Delivery unconfirmed. Check WhatsApp before sending another message.")
-                    .foregroundStyle(.orange)
+                    .font(.callout).foregroundStyle(.orange)
                 Button("Dismiss") { decideDraft(draft.id, action: .dismiss) }
                     .disabled(working || !draftDecisions.canDecide(draft.id))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        .padding(12)
+        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func pairingPanel(_ account: HerdrWhatsApp.Account) -> some View {
@@ -1636,6 +1656,64 @@ private struct IntegrationsHubContent: View {
         } else if listings.count == IntegrationProvider.allCases.count,
                   listings.values.allSatisfy({ $0.connectedAccounts.isEmpty }) {
             store.integrationStatusServer = nil
+        }
+    }
+
+    private func reconnect(_ provider: IntegrationProvider, account: IntegrationAccount) {
+        guard account.isGoogle, canConnect(provider) else { return }
+        busy = true
+        starting = provider
+        notices[provider] = nil
+        accountFeedback[account.id] = nil
+        connectTask = Task {
+            defer { busy = false; starting = nil; connectTask = nil }
+            do {
+                let client = try client()
+                let listing = try await client.integrationAccounts(provider)
+                guard !Task.isCancelled, isCurrentServer else { return }
+                record(listing, for: provider)
+                if provider == .gmail, let notice = GmailConnect.setupNotice(listing) {
+                    notices[provider] = notice
+                    return
+                }
+                guard listing.ready else {
+                    notices[provider] = "Google OAuth isn’t enabled on this server yet."
+                    return
+                }
+                guard listing.vaultReady else {
+                    notices[provider] = "This server can’t save Google connections yet."
+                    return
+                }
+                let live = listing.accounts.first(where: { $0.id == account.id }) ?? account
+                var driveFolderID: String?
+                if case .drive(let folderID) = live.defaults { driveFolderID = folderID }
+                let elevated = live.elevatedAccess
+                let goal = IntegrationOAuthGoal.reconnect(account: live, requireElevated: elevated)
+                let oauth = try oauthClient()
+                let url = try await oauth.integrationOAuthURL(
+                    provider,
+                    elevated: elevated,
+                    driveFolderID: driveFolderID,
+                    accountID: live.id,
+                    loginHint: live.name
+                )
+                guard !Task.isCancelled, isCurrentServer, url.scheme == "https", url.host != nil else {
+                    throw HerdrClient.Failure.invalidURL
+                }
+                let attempt = ConnectFlow.google(provider, goal: goal, attemptID: UUID())
+                flow = attempt
+                if !openBrowser(url), flow == attempt {
+                    flow = nil
+                    notices[provider] = "Couldn’t open your browser. Try Reconnect again."
+                }
+            } catch {
+                guard !Task.isCancelled, isCurrentServer else { return }
+                if provider == .gmail || error as? HerdrGmail.AuthorizationError == .callbackPort {
+                    notices[provider] = GmailConnect.failureNotice(error)
+                    return
+                }
+                notices[provider] = "Couldn’t start Google re-authorization. Refresh and try again."
+            }
         }
     }
 
@@ -2219,7 +2297,7 @@ private struct TelegramConnectSheet: View {
 
             if !vaultReady {
                 Text("Vault isn’t configured on this workspace; Telegram credentials will be stored encrypted locally on the server.")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
 
@@ -2236,7 +2314,7 @@ private struct TelegramConnectSheet: View {
                     .foregroundStyle(.secondary)
                 if !mtprotoReady, let hint = mtprotoHint, !hint.isEmpty {
                     Text(hint)
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2252,7 +2330,7 @@ private struct TelegramConnectSheet: View {
                     SecureField("API hash (optional)", text: $apiHash)
                 }
                 if apiIdInvalid {
-                    Text("API ID must be a positive integer.").font(.caption).foregroundStyle(.orange)
+                    Text("API ID must be a positive integer.").font(.subheadline).foregroundStyle(.orange)
                 }
                 Picker("Auth method", selection: $authMethod) {
                     Text("Auto").tag("")
@@ -2365,7 +2443,7 @@ private struct LineConnectSheet: View {
 
             if !vaultReady {
                 Text("Vault isn’t configured on this workspace; LINE credentials will be stored encrypted locally on the server.")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
 
@@ -2376,7 +2454,7 @@ private struct LineConnectSheet: View {
                     .foregroundStyle(.secondary)
                 if !messagingApiReady {
                     Text("Messaging API setup isn’t reported ready on this workspace; check server configuration if connection fails.")
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.orange)
                 }
                 SecureField("Channel access token", text: $channelAccessToken)
@@ -2390,7 +2468,7 @@ private struct LineConnectSheet: View {
                     .foregroundStyle(.secondary)
                 if !bridgeReady, let hint = bridgeHint, !hint.isEmpty {
                     Text(hint)
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2535,7 +2613,7 @@ private struct WeChatConnectSheet: View {
 
             if !vaultReady {
                 Text("Vault isn’t configured on this workspace; WeChat credentials will be stored encrypted locally on the server.")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -2548,7 +2626,7 @@ private struct WeChatConnectSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if !wecomReady {
                     Text("WeCom setup isn’t reported ready on this workspace; check server configuration if connection fails.")
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -2558,7 +2636,7 @@ private struct WeChatConnectSheet: View {
                 SecureField("Callback token (optional, for inbound webhooks)", text: $callbackToken)
                 SecureField("EncodingAESKey (optional, 43-char key for encrypted callbacks)", text: $encodingAesKey)
                 Text("For inbound WeCom messages, copy both Token and the 43-character EncodingAESKey from WeCom → App → Receive Messages → Set API Receive.")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 TextField("Label (optional)", text: $label)
@@ -2570,7 +2648,7 @@ private struct WeChatConnectSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if !officialAccountReady {
                     Text("Official Account setup isn’t reported ready on this workspace; check server configuration if connection fails.")
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -2583,17 +2661,17 @@ private struct WeChatConnectSheet: View {
                 TextField("Display name (optional)", text: $displayName)
                 TextField("Public webhook URL (optional, https://…)", text: $webhookUrl)
             case .browserBridge:
-                HStack(alignment: .top, spacing: 6) {
+                HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle")
-                        .font(.caption)
+                        .font(.callout)
                         .foregroundStyle(.orange)
                         .padding(.top, 1)
                     Text("Mainland China / older personal accounts only. Tencent blocks Web WeChat on most overseas and newer personal accounts — if your phone shows “Service is unavailable for your account”, use WeCom instead.")
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(8)
+                .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
 
@@ -2625,7 +2703,7 @@ private struct WeChatConnectSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                     if readiness.showsBridgeHint, let hint = bridgeHint, !hint.isEmpty {
                         Text(hint)
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(10)
@@ -2773,7 +2851,7 @@ private struct MessengerConnectSheet: View {
 
             if readiness.showsBridgeHint, let hint = bridgeHint, !hint.isEmpty {
                 Text(hint)
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(10)

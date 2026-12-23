@@ -137,6 +137,18 @@ impl PendingStore {
         write: bool,
         auth_url: &Url,
     ) -> Result<Url, ApiError> {
+        self.begin_with_hint(creds, redirect_uri, label, write, auth_url, None)
+    }
+
+    pub(crate) fn begin_with_hint(
+        &self,
+        creds: &ClientCredentials,
+        redirect_uri: &str,
+        label: String,
+        write: bool,
+        auth_url: &Url,
+        login_hint: Option<&str>,
+    ) -> Result<Url, ApiError> {
         let mut state_bytes = [0u8; 32];
         let mut verifier_bytes = [0u8; 32];
         let random = SystemRandom::new();
@@ -163,7 +175,14 @@ impl PendingStore {
         });
         drop(guard);
 
-        creds.authorize(auth_url.as_str(), redirect_uri, &state, &challenge, oauth_scope_string(write))
+        creds.authorize_with_hint(
+            auth_url.as_str(),
+            redirect_uri,
+            &state,
+            &challenge,
+            oauth_scope_string(write),
+            login_hint,
+        )
     }
 
     pub(crate) fn take_if(
@@ -373,6 +392,8 @@ struct StartQuery {
     callback_port: Option<std::num::NonZeroU16>,
     label: Option<String>,
     write: Option<String>,
+    account_id: Option<String>,
+    login_hint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -442,8 +463,25 @@ async fn start_oauth(
     let creds = load_client_credentials(&w.history, Some(vault))?.ok_or(Failure::Input(
         "Google OAuth client credentials are not configured. Save \"google oauth client\" (or google_oauth_client_id and google_oauth_client_secret) in Settings -> Vault (or set SWARMHUB_GOOGLE_CLIENT_ID / SWARMHUB_GOOGLE_CLIENT_SECRET).",
     ))?;
+    let existing_account: Option<(String, String)> = match query.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(account_id) => w.history.db()?.query_row(
+            "SELECT email, scopes FROM gcal_accounts WHERE id = ?1",
+            [account_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(StoreError::from)?,
+        None => None,
+    };
     let label = sanitize_label(query.label.as_deref())?;
-    let write = parse_write_flag(query.write.as_deref())?;
+    let write = match query.write.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => parse_write_flag(Some(raw))?,
+        None => existing_account.as_ref().is_some_and(|(_, scopes)| scopes == SCOPE_READ_WRITE),
+    };
+    let login_hint = query
+        .login_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| existing_account.as_ref().map(|(email, _)| email.as_str()));
     // Only override redirect_uri when a tunnel forwards to a different port;
     // direct loopback connections (callback_port == w.port) preserve SWARMHUB_GCAL_REDIRECT_URI.
     let redirect = match query.callback_port {
@@ -451,12 +489,13 @@ async fn start_oauth(
         _ => redirect_uri(w.port, Some(&creds)),
     };
     let endpoints = OAuthEndpoints::default();
-    let url = PENDING.begin(
+    let url = PENDING.begin_with_hint(
         &creds,
         &redirect,
         label,
         write,
         &endpoints.auth_url,
+        login_hint,
     )?;
     Ok(Json(serde_json::json!({
         "url": url.as_str(),
@@ -473,7 +512,7 @@ fn render_callback_response(outcome: Result<String, String>) -> Response {
                 "<!doctype html><meta charset=utf-8><title>Google Calendar connected</title>\
                  <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}}h1{{font-size:22px}}p{{color:#515154;line-height:1.5}}</style>\
                  <h1>Google Calendar connected</h1>\
-                 <p>Connected <strong>{}</strong> to SwarmHub. You may close this tab and return to Settings.</p>",
+                 <p>Connected <strong>{}</strong> to SwarmHub. You may close this tab and return to SwarmHub Integrations.</p>",
                 escape_html(&email)
             ),
         ),

@@ -51,7 +51,7 @@ const DIRECT_SEND_RATE_WINDOW_MS: i64 = 3_600_000;
 const DIRECT_SEND_DEDUP_BUCKET_MS: i64 = 3_600_000;
 const MAX_DIRECT_BODY_BYTES: usize = 24 * 1024;
 
-pub(crate) const CLI_USAGE: &str = "Gmail (accounts granted to your bot in Settings → Integrations):
+pub(crate) const CLI_USAGE: &str = "Gmail (accounts granted to your bot in Integrations):
   swarmhub-herdr gmail search QUERY [--account ACCOUNT] [--limit N]
   swarmhub-herdr gmail read MESSAGE_ID [--account ACCOUNT]
   swarmhub-herdr gmail thread THREAD_ID [--account ACCOUNT]
@@ -740,7 +740,7 @@ fn resolve_granted_account(
             ));
         }
         return Err(format!(
-            "Gmail access denied for bot `{bot_name}`. Ask the operator to enable a Gmail account and grant access in Settings → Integrations."
+            "Gmail access denied for bot `{bot_name}`. Ask the operator to enable a Gmail account and grant access in Integrations."
         ));
     }
 
@@ -841,7 +841,7 @@ fn resolve_direct_send_account(
             .find(|(acc, _)| account_matches_requested(acc, req))
         {
             return Err(DirectSendError::Forbidden(format!(
-                "Gmail direct send denied for bot `{bot_name}` on account `{req}`: grant is `{}` (requires `send_only` or `read_send` in Settings → Integrations).",
+                "Gmail direct send denied for bot `{bot_name}` on account `{req}`: grant is `{}` (requires `send_only` or `read_send` in Integrations).",
                 access.as_str()
             )));
         } else {
@@ -852,12 +852,12 @@ fn resolve_direct_send_account(
     } else if sendable.is_empty() {
         if let Some((_, access)) = all_grants.first() {
             return Err(DirectSendError::Forbidden(format!(
-                "Gmail direct send denied for bot `{bot_name}`: grant is `{}` (requires `send_only` or `read_send` in Settings → Integrations).",
+                "Gmail direct send denied for bot `{bot_name}`: grant is `{}` (requires `send_only` or `read_send` in Integrations).",
                 access.as_str()
             )));
         }
         return Err(DirectSendError::Forbidden(format!(
-            "Gmail direct send denied for bot `{bot_name}`. Ask the operator to grant `send_only` or `read_send` in Settings → Integrations."
+            "Gmail direct send denied for bot `{bot_name}`. Ask the operator to grant `send_only` or `read_send` in Integrations."
         )));
     } else if sendable.len() == 1 {
         sendable.into_iter().next().unwrap()
@@ -912,11 +912,11 @@ pub(crate) fn ensure_bot_can_propose_email(
     }
     if grants.iter().any(|(_, access)| *access == GrantAccess::Read) {
         return Err(format!(
-            "Gmail draft permission denied for bot `{bot_name}`: grant is `read` (requires `draft_only`, `send_only`, `read_draft`, or `read_send` in Settings → Integrations to propose emails)."
+            "Gmail draft permission denied for bot `{bot_name}`: grant is `read` (requires `draft_only`, `send_only`, `read_draft`, or `read_send` in Integrations to propose emails)."
         ));
     }
     Err(format!(
-        "Gmail draft permission denied for bot `{bot_name}`: ask the operator to grant `draft_only`, `send_only`, `read_draft`, or `read_send` access in Settings → Integrations."
+        "Gmail draft permission denied for bot `{bot_name}`: ask the operator to grant `draft_only`, `send_only`, `read_draft`, or `read_send` access in Integrations."
     ))
 }
 
@@ -999,7 +999,7 @@ pub(crate) fn resolve_propose_email_sender(
             }
             let access = matching[0].1;
             Err(format!(
-                "Gmail draft permission denied for bot `{bot_name}` on account `{spec}`: grant is `{}` (requires `draft_only`, `send_only`, `read_draft`, or `read_send` in Settings → Integrations).",
+                "Gmail draft permission denied for bot `{bot_name}` on account `{spec}`: grant is `{}` (requires `draft_only`, `send_only`, `read_draft`, or `read_send` in Integrations).",
                 access.as_str()
             ))
         };

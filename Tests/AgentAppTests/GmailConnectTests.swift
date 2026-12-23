@@ -302,6 +302,68 @@ struct GmailMountedTests {
             #expect(starts.map { $0.url?.query } == ["label=&send=1"])
         }
     }
+
+    @Test func expiredGmailAccountShowsProminentReconnectAndPreservesSendScopeInPlace() async throws {
+        let gmail = "/api/integrations/gmail/accounts"
+        let start = "/api/integrations/gmail/oauth/start"
+        let address = GmailConnectTests.address(send: true).replacingOccurrences(of: "8787", with: "80")
+        let callback = GmailConnectTests.callback.replacingOccurrences(of: "8787", with: "80")
+        let fixture = ServerFixture { request in
+            guard let url = request.url, let host = url.host else { return (404, [:]) }
+            switch url.path {
+            case gmail:
+                let reads = MockHTTPProtocol.recorded(host).filter { $0.url?.path == gmail }.count
+                var expired = IntegrationsHubTests.googleAccount(
+                    id: "apex-id",
+                    lastError: reads < 3 ? "Gmail token refresh failed. Open Integrations and click Reconnect on this account." : ""
+                )
+                expired["email"] = "apexconsulting.bkk@gmail.com"
+                expired["can_send"] = true
+                expired["scopes"] = "read_send"
+                expired["grants"] = [["bot_name": "Apex", "access": "read_send"]]
+                expired["updated_ms"] = reads < 3 ? 10 : 20
+                return (200, IntegrationsHubTests.integrationResponse(accounts: [expired]))
+            case start:
+                return (200, ["url": address, "redirect_uri": callback, "scopes": "read_send"])
+            case "/api/integrations/gdrive/accounts", "/api/integrations/gcal/accounts",
+                 "/api/integrations/whatsapp/accounts", "/api/integrations/telegram/accounts",
+                 "/api/integrations/line/accounts", "/api/integrations/wechat/accounts",
+                 "/api/integrations/messenger/accounts":
+                return (200, IntegrationsHubTests.integrationResponse(accounts: []))
+            default:
+                return (404, [:])
+            }
+        }
+        var opened: [URL] = []
+        let hub = IntegrationsHubView(openBrowser: { url in
+            opened.append(url)
+            return true
+        })
+        try await withAccessibleBlock(hub, fixture: fixture, size: .init(width: 700, height: 560)) { host in
+            try await waitUntil(timeout: .seconds(5)) { element("Manage Gmail", role: .button, in: host) != nil }
+            let manage = try #require(element("Manage Gmail", role: .button, in: host))
+            try #require(manage.accessibilityPerformPress?() == true)
+            try await waitUntil(timeout: .seconds(5)) {
+                element("integrations.reconnect.gmail.apex-id", role: .button, in: host) != nil
+            }
+            let before = try await mountedText(host)
+            #expect(before.contains("Needs attention"))
+            #expect(before.contains("apexconsulting.bkk@gmail.com"))
+            let reconnectBtn = try #require(element("integrations.reconnect.gmail.apex-id", role: .button, in: host))
+            try #require(reconnectBtn.accessibilityPerformPress?() == true)
+            try await waitUntil(timeout: .seconds(5)) {
+                let text = try await mountedText(host)
+                return !text.contains("Needs attention")
+            }
+            #expect(opened.map(\.absoluteString) == [address])
+            let starts = MockHTTPProtocol.recorded(fixture.host).filter { $0.url?.path == start }
+            #expect(starts.count == 1)
+            let items = URLComponents(url: try #require(starts.first?.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
+            #expect(items.first { $0.name == "send" }?.value == "1")
+            #expect(items.first { $0.name == "account_id" }?.value == "apex-id")
+            #expect(items.first { $0.name == "login_hint" }?.value == "apexconsulting.bkk@gmail.com")
+        }
+    }
 }
 
 struct HerdrGmailOAuthTests {

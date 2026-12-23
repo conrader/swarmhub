@@ -2610,7 +2610,7 @@ fn resolve_bot_grant(
         match pool.len() {
             0 => {
                 return Err(format!(
-                    "Permission denied: bot '{}' has no granted WhatsApp account. Ask the operator to grant access in Settings.",
+                    "Permission denied: bot '{}' has no granted WhatsApp account. Ask the operator to grant access in Integrations.",
                     bot.name
                 ));
             }
@@ -2657,13 +2657,13 @@ fn resolve_bot_grant(
 
     if !selected.account_enabled {
         return Err(format!(
-            "WhatsApp account '{}' ({}) is disabled. Re-enable it in Settings.",
+            "WhatsApp account '{}' ({}) is disabled. Re-enable it in Integrations.",
             selected.account_label, selected.account_id
         ));
     }
     if selected.account_jid.is_none() {
         return Err(format!(
-            "WhatsApp account '{}' ({}) is not paired yet (status: '{}'). Pair it in Settings.",
+            "WhatsApp account '{}' ({}) is not paired yet (status: '{}'). Pair it in Integrations.",
             selected.account_label, selected.account_id, selected.account_status
         ));
     }

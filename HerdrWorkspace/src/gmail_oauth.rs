@@ -125,6 +125,19 @@ impl PendingStore {
         send: bool,
         auth_base: &str,
     ) -> Result<(Url, String), ApiError> {
+        self.begin_with_hint(workspace_path, config, redirect_uri, label, send, auth_base, None)
+    }
+
+    pub(crate) fn begin_with_hint(
+        &self,
+        workspace_path: &Path,
+        config: &ClientConfig,
+        redirect_uri: &str,
+        label: &str,
+        send: bool,
+        auth_base: &str,
+        login_hint: Option<&str>,
+    ) -> Result<(Url, String), ApiError> {
         let label = sanitize_label(label)?;
         let state = random_token_32()?;
         let verifier = random_token_32()?;
@@ -157,7 +170,14 @@ impl PendingStore {
         );
         drop(map);
 
-        let url = config.authorize(auth_base, redirect_uri, &state, &challenge, &scope_string(send))?;
+        let url = config.authorize_with_hint(
+            auth_base,
+            redirect_uri,
+            &state,
+            &challenge,
+            &scope_string(send),
+            login_hint,
+        )?;
         Ok((url, state))
     }
 
@@ -466,7 +486,7 @@ pub(crate) async fn refresh_access_token(
         .map_err(|_| ApiError::ConnectedFiles("Google OAuth returned an unreadable token response."))?;
     if !status.is_success() {
         return Err(ApiError::ConnectedFiles(
-            "Gmail token refresh failed. Reconnect this account in Settings → Integrations.",
+            "Gmail token refresh failed. Open Integrations and click Reconnect on this account.",
         ));
     }
     let refreshed: TokenResponse = serde_json::from_slice(&bytes)
@@ -748,6 +768,10 @@ struct StartQuery {
     label: String,
     #[serde(default)]
     send: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    login_hint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -784,16 +808,34 @@ async fn oauth_start(
     let config = load_client_config(&w.history, Some(vault))?.ok_or(ApiError::Conflict(
         "Google OAuth client credentials are not configured. Save {\"client_id\":\"...\",\"client_secret\":\"...\"} in Vault under \"google oauth client\".",
     ))?;
-    let send = parse_send_flag(query.send.as_deref())?;
+    let existing_account: Option<(String, String)> = match query.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(account_id) => w.history.db()?.query_row(
+            "SELECT email, scopes FROM gmail_accounts WHERE id = ?1",
+            [account_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(StoreError::from)?,
+        None => None,
+    };
+    let send = match query.send.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => parse_send_flag(Some(raw))?,
+        None => existing_account.as_ref().is_some_and(|(_, scopes)| scopes_allow_send(scopes)),
+    };
+    let login_hint = query
+        .login_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| existing_account.as_ref().map(|(email, _)| email.as_str()));
     let port = query.callback_port.map_or(w.port, |port| port.get());
     let redirect_uri = crate::gdrive_oauth::redirect_uri_for_port(port);
-    let (url, _state) = global_pending().begin(
+    let (url, _state) = global_pending().begin_with_hint(
         w.history.file(),
         &config,
         &redirect_uri,
         &query.label,
         send,
         GOOGLE_AUTH_URL,
+        login_hint,
     )?;
     Ok(Json(serde_json::json!({
         "url": url.as_str(),
@@ -856,7 +898,7 @@ fn render_callback_error(reason: &str) -> Response {
         "<!doctype html><meta charset=utf-8><title>Gmail setup incomplete</title>\
          <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}}h1{{font-size:22px}}p{{color:#515154;line-height:1.5}}</style>\
          <h1>Gmail setup incomplete</h1>\
-         <p>{}</p><p>Return to SwarmHub Settings → Integrations and try connecting again.</p>",
+         <p>{}</p><p>Return to SwarmHub Integrations and click Reconnect to try again.</p>",
         html_escape(reason)
     );
     let mut response = (StatusCode::OK, Html(html)).into_response();
@@ -961,7 +1003,7 @@ async fn oauth_callback(
 
 async fn connected() -> Html<&'static str> {
     Html(
-        "<!doctype html><meta charset=utf-8><title>Gmail connected</title><h1>Gmail connected</h1><p>Return to SwarmHub Settings → Integrations and click Refresh to manage bot permissions.</p>",
+        "<!doctype html><meta charset=utf-8><title>Gmail connected</title><h1>Gmail connected</h1><p>Return to SwarmHub Integrations to manage bot permissions.</p>",
     )
 }
 
@@ -969,7 +1011,7 @@ async fn incomplete() -> (StatusCode, Html<&'static str>) {
     (
         StatusCode::OK,
         Html(
-            "<!doctype html><meta charset=utf-8><title>Gmail setup incomplete</title><h1>Gmail setup incomplete</h1><p>Return to SwarmHub Settings → Integrations and try connecting again.</p>",
+            "<!doctype html><meta charset=utf-8><title>Gmail setup incomplete</title><h1>Gmail setup incomplete</h1><p>Return to SwarmHub Integrations and try connecting again.</p>",
         ),
     )
 }

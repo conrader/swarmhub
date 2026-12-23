@@ -1479,7 +1479,7 @@ pub(crate) fn authorize_bot_account(
                     return check_grant_and_scope(bot_name, first.clone(), grant, true);
                 }
                 Err(format!(
-                    "Bot '{bot_name}' does not have Google Drive write access. Ask the person to enable a Read & Write Google Drive grant in Settings → Integrations."
+                    "Bot '{bot_name}' does not have Google Drive write access. Ask the person to enable a Read & Write Google Drive grant in Integrations."
                 ))
             }
             1 => Ok(granted_write.into_iter().next().unwrap()),
@@ -1497,7 +1497,7 @@ pub(crate) fn authorize_bot_account(
     } else {
         match granted_any.len() {
             0 => Err(format!(
-                "Bot '{bot_name}' does not have Google Drive access. Ask the person to grant access in Settings → Integrations."
+                "Bot '{bot_name}' does not have Google Drive access. Ask the person to grant access in Integrations."
             )),
             1 => Ok(granted_any.into_iter().next().unwrap().0),
             _ => {

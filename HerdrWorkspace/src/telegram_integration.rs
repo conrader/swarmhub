@@ -2690,7 +2690,7 @@ fn resolve_bot_grant(
         match granted.len() {
             0 => {
                 return Err(format!(
-                    "Permission denied: bot '{}' has no granted Telegram account. Ask the operator to grant access in Settings.",
+                    "Permission denied: bot '{}' has no granted Telegram account. Ask the operator to grant access in Integrations.",
                     bot.name
                 ));
             }

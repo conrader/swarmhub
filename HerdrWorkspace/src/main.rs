@@ -864,7 +864,7 @@ async fn google_oauth_callback(
             "<!doctype html><meta charset=utf-8><title>Google sign-in incomplete</title>\
              <style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}h1{font-size:22px}p{color:#515154;line-height:1.5}</style>\
              <h1>Google sign-in incomplete</h1>\
-             <p>This Google OAuth link has expired, was cancelled, or was already used. Return to SwarmHub Settings → Integrations and try connecting again.</p>",
+             <p>This Google OAuth link has expired, was cancelled, or was already used. Return to SwarmHub Integrations and try connecting again.</p>",
         ),
     )
         .into_response();

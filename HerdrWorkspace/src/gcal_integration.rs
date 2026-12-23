@@ -1729,16 +1729,16 @@ fn resolve_authorized_account(
         1 => Ok(permitted.remove(0)),
         0 => {
             if needs_write && scope_readonly_match {
-                Err("Your granted Google Calendar account is connected as read-only. Reconnect it with Read & Write access in Settings -> Integrations.".into())
+                Err("Your granted Google Calendar account is connected as read-only. Open Integrations and click Reconnect with Read & Write access.".into())
             } else if needs_write && read_only_match {
                 Err(format!(
                     "Bot `{bot_name}` only has read access to Google Calendar; write operations require a `read_write` grant."
                 ))
             } else if disabled_match {
-                Err("Google Calendar account is currently disabled in Settings.".into())
+                Err("Google Calendar account is currently disabled in Integrations.".into())
             } else {
                 Err(format!(
-                    "Bot `{bot_name}` does not have Google Calendar access. Ask the person to grant access in Settings -> Integrations."
+                    "Bot `{bot_name}` does not have Google Calendar access. Ask the person to grant access in Integrations."
                 ))
             }
         }

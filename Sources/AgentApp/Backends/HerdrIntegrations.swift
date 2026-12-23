@@ -123,6 +123,12 @@ struct IntegrationAccount: Identifiable, Sendable {
 
     var lastError: String?
     var scopeBadge: String? = nil
+    var lastSyncMs: Int64? = nil
+    var label: String? = nil
+
+    var isGoogle: Bool {
+        whatsapp == nil && telegram == nil && line == nil && wechat == nil && messenger == nil
+    }
 
     var connectionIssue: String? {
         if let lastError, !lastError.isEmpty { return lastError }
@@ -300,14 +306,125 @@ enum IntegrationDefaults: Equatable, Sendable {
     }
 }
 
+enum BotAccessFilter: String, CaseIterable, Identifiable, Sendable {
+    case all, granted, noAccess
+
+    var id: Self { self }
+}
+
+struct BotGrantOverviewItem: Identifiable, Equatable, Sendable {
+    let provider: IntegrationProvider
+    let accountID: String
+    let accountName: String
+    let access: IntegrationAccess
+    let allowGroups: Bool
+    let needsAttention: Bool
+
+    var id: String { "\(provider.rawValue):\(accountID)" }
+}
+
+enum IntegrationBotAccessPlan {
+    /// Sorts bots with granted bots first (alphabetically), then bots without access (alphabetically).
+    static func sortedBots(_ bots: [String], in account: IntegrationAccount) -> [String] {
+        bots.sorted { lhs, rhs in
+            let lhsGranted = account.access(for: lhs) != .none
+            let rhsGranted = account.access(for: rhs) != .none
+            if lhsGranted != rhsGranted { return lhsGranted }
+            return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+        }
+    }
+
+    /// Filters bots by segmented filter and search query, always preserving granted-first alphabetical order.
+    static func filteredBots(
+        _ bots: [String],
+        in account: IntegrationAccount,
+        filter: BotAccessFilter,
+        query: String
+    ) -> [String] {
+        let matchingFilter = bots.filter { bot in
+            let isGranted = account.access(for: bot) != .none
+            switch filter {
+            case .all: return true
+            case .granted: return isGranted
+            case .noAccess: return !isGranted
+            }
+        }
+        let matchingQuery = IntegrationBulkGrantPlan.filterBots(matchingFilter, query: query)
+        return sortedBots(matchingQuery, in: account)
+    }
+
+    static func counts(for bots: [String], in account: IntegrationAccount) -> (total: Int, granted: Int, noAccess: Int) {
+        let granted = bots.reduce(into: 0) { count, bot in
+            if account.access(for: bot) != .none { count += 1 }
+        }
+        return (total: bots.count, granted: granted, noAccess: bots.count - granted)
+    }
+
+    static func grantedEntries(for bots: [String], in account: IntegrationAccount) -> [(bot: String, access: IntegrationAccess)] {
+        bots.compactMap { bot in
+            let access = account.access(for: bot)
+            return access == .none ? nil : (bot: bot, access: access)
+        }
+        .sorted { $0.bot.localizedCaseInsensitiveCompare($1.bot) == .orderedAscending }
+    }
+
+    /// Plans a safe "Grant read" update affecting only bots currently at `.none` (never downgrading higher grants).
+    static func grantReadToUngranted(for bots: [String], in account: IntegrationAccount) -> [IntegrationBulkGrantUpdate] {
+        bots.compactMap { bot in
+            guard account.access(for: bot) == .none else { return nil }
+            return IntegrationBulkGrantUpdate(
+                bot: bot,
+                access: .read,
+                allowGroups: account.allowGroups(for: bot),
+                chatAllowlist: account.chatAllowlist(for: bot)
+            )
+        }
+    }
+
+    /// Collects all active integration grants for a single bot across loaded provider listings.
+    static func grants(
+        for bot: String,
+        in listings: [IntegrationProvider: IntegrationListing]
+    ) -> [BotGrantOverviewItem] {
+        var items: [BotGrantOverviewItem] = []
+        for provider in IntegrationProvider.allCases {
+            guard let accounts = listings[provider]?.accounts else { continue }
+            for account in accounts {
+                let access = account.access(for: bot)
+                guard access != .none else { continue }
+                items.append(BotGrantOverviewItem(
+                    provider: provider,
+                    accountID: account.id,
+                    accountName: account.name,
+                    access: access,
+                    allowGroups: account.allowGroups(for: bot),
+                    needsAttention: account.connectionIssue != nil
+                ))
+            }
+        }
+        return items
+    }
+}
+
 enum IntegrationOAuthGoal: Equatable {
     case newAccount(existingIDs: Set<String>)
     case elevatedAccess(accountID: String)
+    case reconnect(accountID: String, previousUpdatedMs: Int64, wasDisconnected: Bool, requireElevated: Bool)
 
     static func connect(_ provider: IntegrationProvider, listing: IntegrationListing) -> Self {
-        // Gmail and Drive repair expired accounts in place, preserving their IDs and grants.
-        let baseline = provider == .gmail || provider == .drive ? listing.connectedAccounts : listing.accounts
+        // Gmail, Drive, and Calendar repair expired accounts in place, preserving their IDs and grants.
+        let baseline = provider == .gmail || provider == .drive || provider == .calendar
+            ? listing.connectedAccounts : listing.accounts
         return .newAccount(existingIDs: Set(baseline.map(\.id)))
+    }
+
+    static func reconnect(account: IntegrationAccount, requireElevated: Bool) -> Self {
+        .reconnect(
+            accountID: account.id,
+            previousUpdatedMs: account.updatedMs,
+            wasDisconnected: !account.isConnected,
+            requireElevated: requireElevated
+        )
     }
 
     func isComplete(in accounts: [IntegrationAccount]) -> Bool {
@@ -316,6 +433,12 @@ enum IntegrationOAuthGoal: Equatable {
             accounts.contains { $0.isConnected && !existingIDs.contains($0.id) }
         case .elevatedAccess(let accountID):
             accounts.contains { $0.id == accountID && $0.isConnected && $0.elevatedAccess }
+        case .reconnect(let accountID, let previousUpdatedMs, let wasDisconnected, let requireElevated):
+            accounts.contains { account in
+                guard account.id == accountID, account.isConnected else { return false }
+                if requireElevated && !account.elevatedAccess { return false }
+                return wasDisconnected || account.updatedMs > previousUpdatedMs
+            }
         }
     }
 }
@@ -383,7 +506,8 @@ extension HerdrClient {
                                    updatedMs: account.updatedMs, elevatedAccess: account.canSend,
                                    grants: account.grants.reduce(into: [:]) { grants, grant in
                     grants[grant.botName] = IntegrationAccess(rawValue: grant.access.rawValue)
-                }, lastError: account.lastError, scopeBadge: account.scopeBadge)
+                }, lastError: account.lastError, scopeBadge: account.scopeBadge, lastSyncMs: account.lastSyncMs,
+                   label: account.label.isEmpty ? nil : account.label)
             })
         case .drive:
             let listing = try await gdriveAccounts()
@@ -394,7 +518,9 @@ extension HerdrClient {
                 IntegrationAccount(id: account.id, name: account.email, enabled: account.enabled,
                                    updatedMs: account.updatedMs, elevatedAccess: account.isReadWriteScope,
                                    grants: account.grants.compactMapValues { IntegrationAccess(rawValue: $0.rawValue) },
-                                   defaults: .drive(folderID: account.rootFolderId), lastError: account.lastError)
+                                   defaults: .drive(folderID: account.rootFolderId), lastError: account.lastError,
+                                   scopeBadge: account.scopeBadgeLabel, lastSyncMs: account.lastSyncMs,
+                                   label: account.label.isEmpty ? nil : account.label)
             })
         case .calendar:
             let listing = try await gcalAccounts()
@@ -406,7 +532,9 @@ extension HerdrClient {
                                    updatedMs: account.updatedMs, elevatedAccess: account.scopeKind.allowsWrite,
                                    grants: account.grants.compactMapValues { IntegrationAccess(rawValue: $0) },
                                    defaults: .calendar(id: account.defaultCalendarId, timezone: account.timezone),
-                                   lastError: account.lastError)
+                                   lastError: account.lastError, scopeBadge: account.scopeKind.label,
+                                   lastSyncMs: account.lastSyncMs,
+                                   label: account.label.isEmpty ? nil : account.label)
             })
         case .whatsapp:
             let listing = try await whatsappAccounts()
@@ -471,15 +599,21 @@ extension HerdrClient {
         }
     }
 
-    func integrationOAuthURL(_ provider: IntegrationProvider, elevated: Bool, driveFolderID: String?) async throws -> URL {
+    func integrationOAuthURL(
+        _ provider: IntegrationProvider,
+        elevated: Bool,
+        driveFolderID: String?,
+        accountID: String? = nil,
+        loginHint: String? = nil
+    ) async throws -> URL {
         let address: String
         switch provider {
         case .gmail:
-            return try await gmailOAuthStart(label: "", send: elevated)
+            return try await gmailOAuthStart(label: "", send: elevated, accountID: accountID, loginHint: loginHint)
         case .drive:
-            address = try await gdriveOAuthStart(label: "", write: elevated, rootFolderId: driveFolderID).url
+            address = try await gdriveOAuthStart(label: "", write: elevated, rootFolderId: driveFolderID, accountID: accountID, loginHint: loginHint).url
         case .calendar:
-            address = try await gcalStartOAuth(label: "", write: elevated).url
+            address = try await gcalStartOAuth(label: "", write: elevated, accountID: accountID, loginHint: loginHint).url
         case .whatsapp, .telegram, .line, .wechat, .messenger:
             throw Failure.invalidURL
         }
