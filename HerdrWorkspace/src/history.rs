@@ -3127,6 +3127,17 @@ fn publish_reply_with_links(
         // no launch stays wedged after replying (even when answers_task/reply_to_id is NULL).
         if !is_non_turn_reply_detail(Some(source)) {
             clear_active_task_up_to_on(db, launch_key, clear_bound)?;
+            if !clean_text.trim().is_empty()
+                && !matches!(source, crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
+            {
+                clear_steer_task_status_up_to_on(
+                    db,
+                    &core_id,
+                    address.as_deref(),
+                    created_ms,
+                    clear_bound,
+                )?;
+            }
         }
         if clean_text.trim().is_empty()
             || matches!(source, crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)

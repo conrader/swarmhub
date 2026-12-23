@@ -355,15 +355,38 @@ extension AppStore {
         conversation.messages = rows
     }
 
+    /// Whether a steer bubble has been accepted into the active turn (either via direct backend
+    /// steer or workspace server steer) and should anchor any subsequent reply below it.
+    nonisolated static func isAcceptedSteer(_ message: ChatMessage) -> Bool {
+        let state = message.metadata[SteerKey.steer]
+        return state == "delivered"
+            || state == "server"
+            || (state == "sent" && message.workspaceStatus?.state == "steer_accepted")
+    }
+
+    /// Whether a steer bubble is covered by a saved workspace reply with journal id `replyID`.
+    /// Accepted steers whose confirmed server task id is strictly newer than `replyID` belong to a
+    /// later turn and must not pull an earlier reply below them.
+    nonisolated static func steerCoveredByReply(_ message: ChatMessage, replyID: Int, serverID: String) -> Bool {
+        guard isAcceptedSteer(message) else { return false }
+        let prefix = serverID + ":"
+        if let key = message.metadata[herdrTaskIDKey], key.hasPrefix(prefix),
+           let taskID = Int(key.dropFirst(prefix.count)) {
+            return taskID < replyID
+        }
+        return true
+    }
+
     /// Called on new visible output. A receipt alone (or a replay of the same snapshot)
     /// doesn't create a reply. Multiple confirmations before any output share a continuation.
     func continueAfterSteer(origin: ChatMessage, row: ChatMessage) -> ChatMessage? {
         guard row.turnState != .stopped, var pending = turns.steers[origin.id] else { return nil }
-        guard let anchor = pending.bubbles.last(where: { $0.metadata[SteerKey.steer] == "delivered" }) else { return nil }
-        for delivered in pending.bubbles where delivered.metadata[SteerKey.steer] == "delivered" {
+        guard let anchor = pending.bubbles.last(where: { Self.isAcceptedSteer($0) }) else { return nil }
+        for delivered in pending.bubbles where Self.isAcceptedSteer(delivered) {
             delivered.markReceiptRead()
+            delivered.retireWorkspaceStatus()
         }
-        pending.bubbles.removeAll { $0.metadata[SteerKey.steer] == "delivered" }
+        pending.bubbles.removeAll { Self.isAcceptedSteer($0) }
         turns.steers[origin.id] = pending.bubbles.isEmpty ? nil : pending
 
         let conversation = pending.conversation

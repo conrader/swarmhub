@@ -118,7 +118,7 @@ extension AppStore {
                 finalJournal = nil
             }
             var continued = false
-            let pending = turns.steers[assistant.id]?.bubbles.contains { $0.metadata[SteerKey.steer] == "delivered" } == true
+            let pending = turns.steers[assistant.id]?.bubbles.contains { Self.isAcceptedSteer($0) } == true
             if row.metadata[TurnKey.reconnecting] != nil {
                 switch event {
                 case .status(let value) where value == TurnErrorCopy.reconnecting || value == reconnectStatus || HerdrTurnStatus(code: value) == nil:

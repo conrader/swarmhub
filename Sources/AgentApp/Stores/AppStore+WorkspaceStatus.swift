@@ -110,8 +110,20 @@ extension AppStore {
         pinSubmission(user, bot: bot)
         user.metadata[SteerKey.steer] = "sent"
         stampOutgoingBubbleGroupIfUnread(user, in: bot)
+        let activeOrigin = steerOrigin(turn(in: bot))
+        if let activeOrigin {
+            user.metadata[TurnReplyText.origin] = activeOrigin.uuidString
+            turns.steers[activeOrigin, default: PendingSteer(conversation: bot)].bubbles.append(user)
+        }
         bot.messages.append(user)
-        guard saveNow() == nil else { bot.messages.removeAll { $0 === user }; return false }
+        guard saveNow() == nil else {
+            if let activeOrigin {
+                turns.steers[activeOrigin]?.bubbles.removeAll { $0 === user }
+                if turns.steers[activeOrigin]?.bubbles.isEmpty == true { turns.steers[activeOrigin] = nil }
+            }
+            bot.messages.removeAll { $0 === user }
+            return false
+        }
         turns.inFlightSteers.insert(user.id)
         armWorkspaceReceipt(user, bot: bot)
         Task {
@@ -143,6 +155,10 @@ extension AppStore {
                     user.projectWorkspaceStatus(result.taskStatus, task: task, bot: bot.id, server: server.id, started: started)
                 }
             } catch {
+                for key in turns.steers.keys {
+                    turns.steers[key]?.bubbles.removeAll { $0 === user }
+                    if turns.steers[key]?.bubbles.isEmpty == true { turns.steers[key] = nil }
+                }
                 if Self.shouldFallbackWorkspaceSteerToQueue(error),
                    !steerDeliveryIsUncertain(error),
                    user.metadata[Self.herdrTaskIDKey] == nil,
@@ -152,6 +168,7 @@ extension AppStore {
                    bots.contains(where: { $0 === bot }),
                    bot.messages.contains(where: { $0 === user }) {
                     user.metadata[SteerKey.steer] = nil
+                    user.metadata[TurnReplyText.origin] = nil
                     if waitForTurn(user, in: bot, reason: "Draft on this Mac · awaiting workspace confirmation",
                                    predecessor: .independent) {
                         armWorkspaceReceipt(user, bot: bot)

@@ -91,10 +91,13 @@ enum TranscriptHistory {
             } else if orderByJournal, let journal, let first = firstJournal(in: saved) {
                 let precedes = row.role == .user && saved.role != .user ? first >= journal : first > journal
                 if precedes {
-                    // Keep the next locally authored question with its reply.
+                    // Keep the next locally authored question with its reply, unless that
+                    // question has an earlier journal ID than the row being inserted (e.g.
+                    // a mid-turn steer inserted between a user task and its reply).
                     let trigger = saved.metadata[TurnKey.forUser]
-                    index = rows[afterEarlierEntry..<i].firstIndex {
-                        $0.role == .user && $0.id.uuidString == trigger
+                    index = rows[afterEarlierEntry..<i].firstIndex { candidate in
+                        candidate.role == .user && candidate.id.uuidString == trigger
+                            && firstJournal(in: candidate).map { $0 > journal } ?? true
                     } ?? i
                     date = min(date, rows[index].transcriptDate)
                     break

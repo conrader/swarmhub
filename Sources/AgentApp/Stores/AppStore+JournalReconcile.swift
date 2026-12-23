@@ -228,6 +228,10 @@ extension AppStore {
                     if item.atMs != nil {
                         Self.recordHerdrReplyTimestamp(replyDate, on: existing, replyToId: replyToId, serverID: server.id, in: bot.messages)
                     }
+                    if Self.repositionReplyAfterCoveredSteers(existing, replyID: item.id, serverID: server.id, in: &bot.messages) {
+                        rowIndex.updated(existing, in: bot)
+                        changed = true
+                    }
                     continue
                 }
 

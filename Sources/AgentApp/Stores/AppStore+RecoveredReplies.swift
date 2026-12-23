@@ -303,6 +303,7 @@ extension AppStore {
                                                replyToExcerpt: reply.replyToExcerpt, serverID: serverID, in: conversation.messages)
             }
             conversation.messages.remove(at: index)
+            Self.repositionReplyAfterCoveredSteers(saved, replyID: reply.id, serverID: serverID, in: &conversation.messages)
             return
         }
         row.metadata[HerdrMessageDelivery.runtimeWarningKey] = nil
@@ -315,8 +316,15 @@ extension AppStore {
         }
         let ended = reply.atMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } ?? now()
         let answer: ChatMessage
-        if let anchor = following.last(where: { $0.metadata[SteerKey.steer] == "delivered" }),
+        if let anchor = following.last(where: { Self.steerCoveredByReply($0, replyID: reply.id, serverID: serverID) }),
            let anchorIndex = conversation.messages.firstIndex(where: { $0 === anchor }) {
+            for steered in following {
+                if Self.steerCoveredByReply(steered, replyID: reply.id, serverID: serverID) {
+                    steered.retireWorkspaceStatus()
+                    steered.markReceiptRead()
+                }
+                if steered === anchor { break }
+            }
             answer = replyPartAfterGuidance(row, origin: origin, at: max(ended, anchor.createdAt))
             if answer === row { conversation.messages.remove(at: index) }
             conversation.messages.insert(answer, at: anchorIndex + (answer === row ? 0 : 1))
