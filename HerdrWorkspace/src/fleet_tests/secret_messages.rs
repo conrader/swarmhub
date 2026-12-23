@@ -324,7 +324,7 @@ async fn vault_reveal_is_person_only_no_store_and_preserves_bot_masking() {
         .unwrap();
     assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
 
-    // Invalid names return 400.
+    // Invalid names return 422 (Failure::Input).
     for bad in ["bad!name", "%20LEADING"] {
         let invalid = api
             .client
@@ -334,7 +334,11 @@ async fn vault_reveal_is_person_only_no_store_and_preserves_bot_masking() {
             .send()
             .await
             .unwrap();
-        assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(
+            invalid.status(),
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}"
+        );
     }
 
     // Unauthenticated request returns 401.
