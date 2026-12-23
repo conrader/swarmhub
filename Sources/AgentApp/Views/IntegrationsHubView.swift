@@ -207,7 +207,7 @@ private struct IntegrationsHubContent: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header.padding(.horizontal, 28).padding(.vertical, 20)
+            header.padding(.horizontal, 24).padding(.vertical, 16)
             Divider()
             ScrollView {
                 Group {
@@ -230,7 +230,7 @@ private struct IntegrationsHubContent: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .frame(minWidth: 700, idealWidth: 840, minHeight: 560, idealHeight: 680)
+        .frame(minWidth: 640, idealWidth: 860, minHeight: 460, idealHeight: 680)
         .task {
             await refresh()
             if let server {
