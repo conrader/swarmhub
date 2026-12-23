@@ -182,15 +182,6 @@ extension AppStore {
                     journal: item.id,
                     receivedAt: now()
                 )
-                Self.retireCoveredSteersPreceding(
-                    row,
-                    replyID: item.id,
-                    serverID: server.id,
-                    replyToTaskIDs: replyToTaskIDs,
-                    replyAtMs: item.atMs,
-                    taskAtMs: taskAtMs,
-                    in: bot.messages
-                )
                 rowIndex.inserted(row, in: bot, revisionBefore: revisionBefore)
                 changed = true
                 continue

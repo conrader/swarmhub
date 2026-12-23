@@ -189,7 +189,10 @@ import Testing
                     "unread": false,
                     "notify": false
                 ]]
-                return (200, ["items": request.url?.query?.hasPrefix("after=0&") == true ? entries : [], "more": false])
+                let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "after" })?.value.flatMap(Int.init) ?? 0
+                let slice = entries.filter { ($0["id"] as? Int ?? 0) > after }
+                return (200, ["items": slice, "more": false])
             default:
                 return (404, [:])
             }
@@ -313,7 +316,7 @@ import Testing
             role: .assistant,
             content: "Already finished.",
             createdAt: t0,
-            metadata: ["herdrJournal": "\(serverID):102"],
+            metadata: ["herdrJournal": "\(serverID):102", AppStore.Submission.journalCore: "core"],
             turnState: .finished
         )
         finishedReply.lastTextAt = t0.addingTimeInterval(5)
@@ -359,10 +362,12 @@ import Testing
             metadata: [
                 TurnKey.forUser: user.id.uuidString,
                 TurnKey.part: "1",
-                "herdrJournal": "\(serverID):202"
+                "herdrJournal": "\(serverID):202",
+                AppStore.Submission.journalCore: "core"
             ],
             turnState: .finished
         )
+        part1.replyToID = user.id
         part1.metadata[TurnReplyText.origin] = part1.id.uuidString
         let steer = acceptedSteer("Also check latency", taskID: 201, bot: bot, at: t0.addingTimeInterval(3), origin: part1.id, targetTask: 200)
         steer.metadata[SteerKey.afterVisibleReply] = part1.id.uuidString
