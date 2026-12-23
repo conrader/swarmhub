@@ -964,73 +964,90 @@ fn ready_after_busy(ctx: &super::Ctx<'_>, bot: &str, before: Option<i64>) -> rus
     Ok(())
 }
 
-/// An exchange reply, ask, hand-off or check-in can join its caller's turn in its own lane.
-/// Only background outcomes (`cause='outcome' AND message IS NULL`) wait for a free turn in
-/// `bot_outbox_busy` so they never head-of-line block higher-priority lanes.
+/// An exchange reply, ask, hand-off, check-in, or steer trigger batch can join its caller's turn
+/// in its own lane. Only non-steer background outcomes (`cause='outcome' AND message IS NULL`) wait
+/// for a free turn in `bot_outbox_busy` so they never head-of-line block higher-priority lanes.
 fn defer_busy(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
-    // Release any non-background rows that still carry a legacy `bot_outbox_busy` entry,
-    // preserving any active sibling-coalesce hold.
+    let steer_outbox = crate::triggers::steer_batch_sql("bot_outbox");
+    let steer_o = crate::triggers::steer_batch_sql("o");
+    // Release any non-background rows (or steer trigger batches) that still carry a `bot_outbox_busy`
+    // entry, preserving any active sibling-coalesce hold for non-steer rows.
     ctx.db.execute(
-        "UPDATE bot_outbox
-         SET coalesce_hold_ms = CASE
-                 WHEN coalesce_hold_until_ms > 0 AND coalesce_hold_until_ms <= ?2 THEN max(
-                     coalesce_hold_ms,
-                     max(0, coalesce_hold_until_ms - coalesce(coalesce_started_ms, coalesce_hold_until_ms))
-                 )
-                 ELSE coalesce_hold_ms
-             END,
-             retry_after_ms = CASE
-                 WHEN coalesce_hold_until_ms > ?2 THEN coalesce_hold_until_ms
-                 ELSE 0
-             END,
-             coalesce_hold_until_ms = CASE
-                 WHEN coalesce_hold_until_ms <= ?2 THEN 0
-                 ELSE coalesce_hold_until_ms
-             END
-         WHERE bot=?1 AND state='pending'
-           AND NOT (cause='outcome' AND message IS NULL) AND retry_after_ms!=0
-           AND id IN (SELECT outbox FROM bot_outbox_busy WHERE reason!='ready')",
+        &format!(
+            "UPDATE bot_outbox
+             SET coalesce_hold_ms = CASE
+                     WHEN coalesce_hold_until_ms > 0 AND coalesce_hold_until_ms <= ?2 THEN max(
+                         coalesce_hold_ms,
+                         max(0, coalesce_hold_until_ms - coalesce(coalesce_started_ms, coalesce_hold_until_ms))
+                     )
+                     ELSE coalesce_hold_ms
+                 END,
+                 retry_after_ms = CASE
+                     WHEN coalesce_hold_until_ms > ?2 AND NOT ({steer_outbox}) THEN coalesce_hold_until_ms
+                     ELSE 0
+                 END,
+                 coalesce_hold_until_ms = CASE
+                     WHEN coalesce_hold_until_ms <= ?2 OR ({steer_outbox}) THEN 0
+                     ELSE coalesce_hold_until_ms
+                 END
+             WHERE bot=?1 AND state='pending'
+               AND (NOT (cause='outcome' AND message IS NULL) OR ({steer_outbox}))
+               AND retry_after_ms!=0
+               AND id IN (SELECT outbox FROM bot_outbox_busy WHERE reason!='ready')"
+        ),
         params![bot, ctx.now],
     )?;
     ctx.db.execute(
-        "UPDATE bot_outbox_busy SET reason='ready',last_live_ms=?2 WHERE outbox IN
-           (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending'
-             AND NOT (cause='outcome' AND message IS NULL))",
+        &format!(
+            "UPDATE bot_outbox_busy SET reason='ready',last_live_ms=?2 WHERE outbox IN
+               (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending'
+                 AND (NOT (cause='outcome' AND message IS NULL) OR ({steer_outbox})))"
+        ),
         params![bot, ctx.now],
     )?;
     let has_bg: bool = ctx.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
-         WHERE o.bot=?1 AND o.state='pending' AND o.cause='outcome' AND o.message IS NULL
-           AND (d.outbox IS NULL OR (d.state='pending' AND d.blocker=?2)))",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
+             WHERE o.bot=?1 AND o.state='pending' AND o.cause='outcome' AND o.message IS NULL
+               AND NOT ({steer_o})
+               AND (d.outbox IS NULL OR (d.state='pending' AND d.blocker=?2)))"
+        ),
         params![bot, Blocker::Busy.text()], |r| r.get(0),
     )?;
     if !has_bg { return Ok(()); }
     ctx.db.execute(
-        "INSERT OR IGNORE INTO bot_outbox_busy(outbox,original_deadline_ms,last_live_ms)
-         SELECT id,give_up_ms,?2 FROM bot_outbox o
-         WHERE bot=?1 AND state='pending' AND cause='outcome' AND message IS NULL
-           AND (
-               NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id)
-               OR (give_up_ms>?2 AND retry_after_ms<=?2
-                   AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id
-                       AND (d.state!='pending' OR d.blocker IS NOT ?3)))
-           )
-           AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)",
+        &format!(
+            "INSERT OR IGNORE INTO bot_outbox_busy(outbox,original_deadline_ms,last_live_ms)
+             SELECT id,give_up_ms,?2 FROM bot_outbox o
+             WHERE bot=?1 AND state='pending' AND cause='outcome' AND message IS NULL
+               AND NOT ({steer_o})
+               AND (
+                   NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id)
+                   OR (give_up_ms>?2 AND retry_after_ms<=?2
+                       AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id
+                           AND (d.state!='pending' OR d.blocker IS NOT ?3)))
+               )
+               AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)"
+        ),
         params![bot, ctx.now, Blocker::Busy.text()],
     )?;
     ctx.db.execute(
-        "UPDATE bot_outbox_busy SET reason='working',last_live_ms=?2 WHERE outbox IN
-         (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending'
-           AND cause='outcome' AND message IS NULL)",
+        &format!(
+            "UPDATE bot_outbox_busy SET reason='working',last_live_ms=?2 WHERE outbox IN
+             (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending'
+               AND cause='outcome' AND message IS NULL AND NOT ({steer_outbox}))"
+        ),
         params![bot, ctx.now],
     )?;
     ctx.db.execute(
-        "UPDATE bot_outbox AS o
-         SET give_up_ms=max(b.original_deadline_ms,o.created_ms+?3),
-             retry_after_ms=max(o.retry_after_ms,max(o.coalesce_hold_until_ms,?2+5000))
-         FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.state='pending'
-           AND o.cause='outcome' AND o.message IS NULL
-           AND (o.give_up_ms!=max(b.original_deadline_ms,o.created_ms+?3) OR o.retry_after_ms<=?2)",
+        &format!(
+            "UPDATE bot_outbox AS o
+             SET give_up_ms=max(b.original_deadline_ms,o.created_ms+?3),
+                 retry_after_ms=max(o.retry_after_ms,max(o.coalesce_hold_until_ms,?2+5000))
+             FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.state='pending'
+               AND o.cause='outcome' AND o.message IS NULL AND NOT ({steer_o})
+               AND (o.give_up_ms!=max(b.original_deadline_ms,o.created_ms+?3) OR o.retry_after_ms<=?2)"
+        ),
         params![bot, ctx.now, BUSY_WINDOW_MS],
     )?;
     Ok(())
@@ -1233,6 +1250,7 @@ pub(crate) fn maybe_nudge_unanswered(
                        AND t.detail IS NOT 'fast_desk_direct'
                        AND t.detail IS NOT 'fast_desk_action'
                        AND t.detail IS NOT 'quota_choice'
+                       AND t.detail IS NOT 'trigger_steer'
                        AND NOT EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = t.id AND w.first_task_ms IS NULL)
                      ORDER BY t.id DESC LIMIT 1",
                     [key],
@@ -1638,6 +1656,7 @@ struct Waiting {
     completion: bool,
     outcome: bool,
     background_outcome: bool,
+    trigger_steer: bool,
     recoverable: bool,
     id: i64,
     bot: String,
@@ -2098,24 +2117,27 @@ pub(super) const UNCERTAIN_QUARANTINE_MS: i64 = 25_000;
 
 /// Priority lane for outbox row `alias` (always behind human `person_pending` messages):
 /// 0) Vault decisions (temporary grants start expiring at approval)
-/// 1) reply / ask-handoff outcome (`cause='outcome' AND message IS NOT NULL`)
-/// 2) ask (`cause='message'` for `bot_messages.kind='ask'`)
-/// 3) handoff (`cause='message'` for `bot_messages.kind='handoff'`)
-/// 4) helper wakeup / background outcome (`cause='outcome' AND message IS NULL`)
-/// 5) planned check-in (`cause='checkin'`)
-/// 6) tell / note / other
-/// 7) autonomous Todo wake
+/// 1) Steer trigger batches (urgent mid-turn interrupt, e.g. inbound WhatsApp triggers)
+/// 2) reply / ask-handoff outcome (`cause='outcome' AND message IS NOT NULL`)
+/// 3) ask (`cause='message'` for `bot_messages.kind='ask'`)
+/// 4) handoff (`cause='message'` for `bot_messages.kind='handoff'`)
+/// 5) helper wakeup / background outcome (`cause='outcome' AND message IS NULL`)
+/// 6) planned check-in (`cause='checkin'`)
+/// 7) tell / note / other
+/// 8) autonomous Todo wake
 pub(super) fn lane_sql(alias: &str) -> String {
+    let steer = crate::triggers::steer_batch_sql(alias);
     format!(
         "CASE \
             WHEN {alias}.cause='outcome' AND EXISTS (SELECT 1 FROM vault_wakes v WHERE v.outbox={alias}.id) THEN 0 \
-            WHEN {alias}.cause='outcome' AND {alias}.message IS NOT NULL THEN 1 \
-            WHEN {alias}.cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id={alias}.message AND m.kind='ask') THEN 2 \
-            WHEN {alias}.cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id={alias}.message AND m.kind='handoff') THEN 3 \
-            WHEN {alias}.cause='outcome' AND {alias}.message IS NULL THEN 4 \
-            WHEN {alias}.cause='checkin' THEN 5 \
-            WHEN EXISTS (SELECT 1 FROM bot_todo_nudges n WHERE n.outbox={alias}.id) THEN 7 \
-            ELSE 6 \
+            WHEN {alias}.cause='outcome' AND {alias}.message IS NULL AND ({steer}) THEN 1 \
+            WHEN {alias}.cause='outcome' AND {alias}.message IS NOT NULL THEN 2 \
+            WHEN {alias}.cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id={alias}.message AND m.kind='ask') THEN 3 \
+            WHEN {alias}.cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id={alias}.message AND m.kind='handoff') THEN 4 \
+            WHEN {alias}.cause='outcome' AND {alias}.message IS NULL THEN 5 \
+            WHEN {alias}.cause='checkin' THEN 6 \
+            WHEN EXISTS (SELECT 1 FROM bot_todo_nudges n WHERE n.outbox={alias}.id) THEN 8 \
+            ELSE 7 \
          END"
     )
 }
@@ -2157,10 +2179,12 @@ fn ready_outbox(db: &rusqlite::Connection) -> Vec<Waiting> {
 fn ready_outbox_sql() -> String {
     let lane = lane_sql("o");
     let blocked = lane_blocked_sql("o", "?1");
+    let steer = crate::triggers::steer_batch_sql("o");
     format!(
         "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
                 o.cause='outcome',o.cause='outcome' AND o.message IS NULL,o.mission,({MERGES} OR ({OUTCOME_COALESCE_SQL})),
-                EXISTS (SELECT 1 FROM bot_todo_nudges n WHERE n.outbox=o.id)
+                EXISTS (SELECT 1 FROM bot_todo_nudges n WHERE n.outbox=o.id),
+                o.cause='outcome' AND o.message IS NULL AND ({steer})
          FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
          WHERE o.id IN (SELECT id FROM bot_outbox WHERE state='pending'
                         UNION ALL SELECT outbox FROM job_deliveries WHERE state!='acknowledged' AND retry_ms<=?1)
@@ -2189,6 +2213,7 @@ fn ready_outbox_at(db: &rusqlite::Connection, at: i64) -> Vec<Waiting> {
                 background_outcome: row.get(6)?,
                 mission: row.get(7)?,
                 todo: row.get(9)?,
+                trigger_steer: row.get(10)?,
                 merged: Vec::new(),
             }, row.get::<_, bool>(8)?))
         })?
@@ -3179,6 +3204,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     }
     let working = effectively_working(w, &agent).await;
     if item.todo && working { return Outcome::Deferred; }
+    if item.trigger_steer && working {
+        return deliver_trigger_steer(w, &hello.core.id, &bot, &agent, launch, item).await;
+    }
     if item.background_outcome && working {
         let _ = super::write(&w.history, |ctx| defer_busy(ctx, &item.bot));
         return Outcome::Deferred;
@@ -3490,6 +3518,233 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             Outcome::Later
         }
         Err(error) => Outcome::Failed(crate::helpers::explain(error)),
+    }
+}
+
+const TRIGGER_STEER_PREFIX: &str = "[URGENT STEER · Inbound Trigger, from SwarmHub] Handle this right away — pause lower-priority work if needed, respond promptly, and call `trigger_outcome` when done.\n\n";
+
+/// Immediately injects a steer-enabled trigger batch into an actively working owner session
+/// without holding any DB lock across the async transport call.
+///
+/// - On confirmed send: marks `bot_outbox.state='typed'`, `delivery_receipt='acknowledged'`, and
+///   `trigger_event_batches.delivered_ms` (via `rules::reconcile_delivery` -> `rules::typed` ->
+///   `triggers::batch_typed`) so the event is never typed a second time when the turn ends.
+/// - On race to idle (`!effectively_working` or `status_mismatch` / `not_working`): releases the
+///   outbox row back to `pending` with `retry_after_ms=0` and returns `Outcome::Rotated` so
+///   `drain_background` immediately kicks normal idle delivery with zero lost or duplicated events.
+/// - On uncertain transport result: preserves `delivery_receipt='uncertain'` to prevent duplicates.
+async fn deliver_trigger_steer(
+    w: &Workspace,
+    core_id: &str,
+    bot: &Bot,
+    agent: &Terminal,
+    launch: &str,
+    item: &Waiting,
+) -> Outcome {
+    use crate::{
+        core::Failure,
+        dispatch::TurnTransport,
+        history::State as DeliveryState,
+    };
+
+    let prefixed = format!("{TRIGGER_STEER_PREFIX}{}", item.text);
+    let steer_text = if crate::core::validate_task(&prefixed).is_ok()
+        && crate::person_profile::validate_prompt(&prefixed).is_ok()
+    {
+        prefixed
+    } else if crate::core::validate_task(&item.text).is_ok()
+        && crate::person_profile::validate_prompt(&item.text).is_ok()
+    {
+        item.text.clone()
+    } else {
+        return Outcome::Failed("it does not fit into one task.".into());
+    };
+
+    let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
+    if !background_clear(w, &item.bot) {
+        return Outcome::Preempted;
+    }
+    let current = match w.core.agent(&agent.address, agent.created_ms).await {
+        Ok(found) => crate::dispatch::structured::reconcile_terminal(&w.history, found),
+        Err(Failure::Missing) => return Outcome::Rotated,
+        Err(_) => return Outcome::Later,
+    };
+    if current.require_live().is_err() || current.launch_key() != Some(launch) {
+        return Outcome::Rotated;
+    }
+    if current.status.as_ref().is_some_and(|s| s.state == "error") {
+        return Outcome::Later;
+    }
+    if current.status.as_ref().is_some_and(|s| s.state == "blocked")
+        || w.approvals.waits_on(launch).unwrap_or(true)
+    {
+        let _ = super::write(&w.history, |ctx| {
+            update_turn(ctx, &item.bot, Turn::Prompt)?;
+            ctx.db.execute(
+                "UPDATE bot_outbox SET retry_after_ms=max(retry_after_ms,?2+5000) WHERE id=?1 AND state='pending'",
+                params![item.id, ctx.now],
+            )?;
+            Ok(())
+        });
+        return Outcome::Deferred;
+    }
+    // Owner became idle before we sent the steer: kick immediately for normal idle delivery.
+    if !effectively_working(w, &current).await {
+        return Outcome::Rotated;
+    }
+    let reviewed = match crate::bot_agent_settings::delivery(w, &current, Some(core_id), Some(&bot.id)) {
+        Ok(role) => role,
+        Err(_) => return Outcome::Later,
+    };
+    let Ok((record, _)) = w
+        .history
+        .start_task(core_id, &current, &steer_text, None, false, &[])
+    else {
+        return Outcome::Later;
+    };
+    let blocked = lane_blocked_sql("bot_outbox", "?3");
+    let claimed = super::write(&w.history, |ctx| {
+        ctx.db.execute("UPDATE journal SET detail='trigger_steer' WHERE id=?1", [record])?;
+        if rules::reconcile_pending(ctx, item.id)? {
+            return Ok(false);
+        }
+        let changed = ctx.db.execute(
+            &format!(
+                "UPDATE bot_outbox SET state='typing',task=?2,delivery_receipt='uncertain'
+                 WHERE id=?1 AND state='pending' AND give_up_ms>?3 AND retry_after_ms<=?3
+                   AND text=?4
+                   AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)
+                   AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.bot=bot_outbox.bot AND p.state IN ('pending','delivering'))
+                   AND NOT {blocked}"
+            ),
+            params![item.id, record, ctx.now, &item.text],
+        )?;
+        if changed == 1 {
+            super::coalesce::finalize_row(ctx.db, item.id, ctx.now)?;
+            ctx.db.execute("DELETE FROM bot_state WHERE key='section:'||?1", [item.id])?;
+            rules::begin_confirmation(ctx, item.id)?;
+        }
+        Ok(changed == 1)
+    })
+    .unwrap_or(false);
+    if !claimed {
+        let _ = w.history.finish(
+            record,
+            DeliveryState::NotSent,
+            Some("The queued steer trigger was no longer ready to send."),
+            None,
+        );
+        // Re-kick in case newer events updated `bot_outbox.text` while we prepared the steer.
+        return Outcome::Rotated;
+    }
+
+    // No DB locks held across the async steer transport call.
+    let send_result = if let Some(role) = reviewed {
+        w.core.send_reviewed(&role, &current, &steer_text, Some("working")).await
+    } else if let Ok(Some(mut transport)) = crate::dispatch::structured::route(&w.history, &current, None) {
+        if transport.protocol == crate::dispatch::structured::Protocol::Acp {
+            Err(Failure::Rejected(
+                "acp_no_steer".into(),
+                "ACP cannot steer mid-turn; will deliver on idle.".into(),
+            ))
+        } else {
+            transport.task = Some(record);
+            transport.steer(&current, &steer_text).await.map(|s| s.delivery)
+        }
+    } else if current.uses_opencode_api() {
+        Err(Failure::Rejected(
+            "not_working".into(),
+            "OpenCode session does not support mid-turn steer; will deliver on idle.".into(),
+        ))
+    } else {
+        w.core.send_if_working(&current, &steer_text).await.map(|s| s.delivery)
+    };
+
+    match send_result {
+        Ok(delivery) => {
+            let state = if delivery.started == Some(false) {
+                DeliveryState::StartNotObserved
+            } else {
+                DeliveryState::Sent
+            };
+            let _ = w.history.finish_state(record, state, Some("trigger_steer"), None);
+            let _ = super::write(&w.history, |ctx| rules::reconcile_delivery(ctx, item.id));
+            Outcome::Typed
+        }
+        Err(ref err)
+            if matches!(err, Failure::Missing | Failure::Unreachable | Failure::Input(_))
+                || matches!(
+                    err,
+                    Failure::Rejected(kind, _)
+                        if matches!(
+                            kind.as_str(),
+                            "status_mismatch" | "not_working" | "blocked" | "acp_no_steer"
+                        )
+                ) =>
+        {
+            let (_, detail) = crate::delivery_failure(err);
+            let _ = w.history.finish(record, DeliveryState::NotSent, detail, None);
+            let requeued = super::write(&w.history, |ctx| rules::reconcile_delivery(ctx, item.id))
+                .unwrap_or(false);
+            if !requeued {
+                return Outcome::Deferred;
+            }
+            let race_to_idle = matches!(err, Failure::Missing)
+                || matches!(
+                    err,
+                    Failure::Rejected(kind, _)
+                        if matches!(kind.as_str(), "status_mismatch" | "not_working")
+                );
+            if race_to_idle {
+                let now_idle_or_gone = match w.core.agent(&current.address, current.created_ms).await {
+                    Ok(latest) => {
+                        let latest = crate::dispatch::structured::reconcile_terminal(&w.history, latest);
+                        latest.require_live().is_err() || !effectively_working(w, &latest).await
+                    }
+                    Err(Failure::Missing) => true,
+                    Err(_) => false,
+                };
+                if now_idle_or_gone {
+                    let _ = super::write(&w.history, |ctx| {
+                        ctx.db.execute(
+                            "UPDATE bot_outbox SET retry_after_ms=0 WHERE id=?1 AND state='pending'",
+                            [item.id],
+                        )?;
+                        ctx.db.execute("DELETE FROM bot_outbox_busy WHERE outbox=?1", [item.id])?;
+                        Ok(())
+                    });
+                    return Outcome::Rotated;
+                }
+                let _ = super::write(&w.history, |ctx| {
+                    ctx.db.execute(
+                        "UPDATE bot_outbox SET retry_after_ms=?2+1000 WHERE id=?1 AND state='pending'",
+                        params![item.id, ctx.now],
+                    )?;
+                    Ok(())
+                });
+                return Outcome::Deferred;
+            }
+            if matches!(err, Failure::Rejected(kind, _) if kind == "blocked") {
+                let _ = super::write(&w.history, |ctx| update_turn(ctx, &item.bot, Turn::Prompt));
+            } else if matches!(err, Failure::Rejected(kind, _) if kind == "acp_no_steer") {
+                let _ = super::write(&w.history, |ctx| {
+                    ctx.db.execute(
+                        "UPDATE bot_outbox SET retry_after_ms=?2+2000 WHERE id=?1 AND state='pending'",
+                        params![item.id, ctx.now],
+                    )?;
+                    Ok(())
+                });
+            }
+            Outcome::Deferred
+        }
+        Err(ref err) => {
+            // Uncertain outcome: leave `delivery_receipt='uncertain'` so the event is never sent twice.
+            // Keep `detail='trigger_steer'` so `turn_guard` preserves the underlying active turn kind.
+            let (state, _) = crate::delivery_failure(err);
+            let _ = w.history.finish(record, state, Some("trigger_steer"), None);
+            let _ = super::write(&w.history, |ctx| rules::reconcile_delivery(ctx, item.id));
+            Outcome::Deferred
+        }
     }
 }
 
@@ -10576,6 +10831,406 @@ Done — finished background check-in.\n\
         assert_eq!(detail, "Starting the selected model.");
         assert_eq!(terminals.lock().unwrap().len(), 1);
         assert_eq!(terminals.lock().unwrap()[0]["address"], "h1");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_trigger_steers_working_owner_immediately_without_double_delivery_and_preserves_turn_guard() {
+        let (scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let bot = testing::bot(&history, "Comms");
+        let launch_key = "launch-comms-steer-1";
+        let now_ms = crate::history::now();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES(?1,'core','t-comms',100,?2,'task','sent','Human working turn',?3,'user')",
+                params![launch_key, &bot.agent_name, now_ms - 10_000],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bots SET noted_launch=?1 WHERE id=?2",
+                params![launch_key, &bot.id],
+            )
+            .unwrap();
+        }
+        let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![serde_json::json!({
+            "address": "t-comms",
+            "name": bot.agent_name,
+            "state": "live",
+            "created_ms": 100,
+            "turn": 1,
+            "template": "codex",
+            "status": {"state": "working"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": launch_key},
+            "test_screen": "Working on user task...\n"
+        })]));
+        let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sends = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let socket = scratch.path().join("core-steer-working.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed, sends.clone());
+        let w = test_workspace(&history, socket);
+
+        // Create a config-level steer trigger and fire an event with `quiet: true` while Comms is working.
+        let (trigger, _) = crate::triggers::create(
+            &history.db().unwrap(),
+            &crate::triggers::CreateTrigger {
+                name: "WhatsApp Comms".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: r#"{"steer":true}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            now_ms,
+        )
+        .unwrap()
+        .unwrap();
+        // Also queue an older non-steer background outcome in lane 5 to prove the steer trigger
+        // in lane 1 is NOT head-of-line blocked by a waiting background outcome!
+        let older_bg = testing::at(&history, now_ms, &Settings::default(), |ctx| {
+            rules::post(
+                ctx,
+                rules::Post {
+                    bot: &bot.id,
+                    text: "[From SwarmHub] Background helper finished.",
+                    cause: "outcome",
+                    ..Default::default()
+                },
+            )
+        });
+        let (ev_id, dispatched) = testing::at(&history, now_ms + 1, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                trigger.id,
+                "wa-msg-1",
+                "normal",
+                "WhatsApp from Konrad: call me now",
+                &serde_json::json!({"quiet": true, "from": "Konrad"}),
+            )
+        })
+        .unwrap();
+        assert!(dispatched);
+
+        // `defer_busy` must defer the older non-steer background outcome, NOT the steer trigger batch!
+        testing::at(&history, now_ms + 2, &Settings::default(), |ctx| {
+            defer_busy(ctx, &bot.id)
+        });
+        let ready = ready_outbox_at(&history.db().unwrap(), now_ms + 2);
+        assert_eq!(ready.len(), 1, "only steer trigger batch is ready while working");
+        assert!(ready[0].trigger_steer);
+        assert_ne!(ready[0].id, older_bg);
+
+        // Deliver while working -> must immediately steer via `send_if_working` (`if: "working"`).
+        let outcome = deliver(&w, &ready[0]).await;
+        assert!(matches!(outcome, Outcome::Typed));
+        {
+            let calls = sends.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["if"], "working");
+            let text = calls[0]["text"].as_str().unwrap();
+            assert!(text.contains("URGENT STEER"), "{text}");
+            assert!(text.contains("WhatsApp from Konrad: call me now"), "{text}");
+        }
+
+        // Verify outbox state, delivery_receipt, trigger_event_batches.delivered_ms, and turn_guard invariant!
+        {
+            let db = history.db().unwrap();
+            let (state, receipt): (String, Option<String>) = db
+                .query_row(
+                    "SELECT state, delivery_receipt FROM bot_outbox WHERE id=?1",
+                    [ready[0].id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(state, "typed");
+            assert_eq!(receipt.as_deref(), Some("acknowledged"));
+            let delivered_ms: Option<i64> = db
+                .query_row(
+                    "SELECT delivered_ms FROM trigger_event_batches WHERE event=?1",
+                    [ev_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(delivered_ms.is_some(), "batch_typed must record delivered_ms");
+            // turn_guard must STILL see the underlying Human turn, NOT downgrade it to HelperWakeup!
+            let (_, _, kind) = crate::bots::turn_guard::active_turn_kind(
+                &db,
+                "core",
+                "t-comms",
+                100,
+                Some(launch_key),
+            )
+            .unwrap();
+            assert_eq!(kind, crate::bots::turn_guard::ActiveTurnKind::Human);
+        }
+
+        // Owner later transitions to idle: steer event MUST NOT be double-delivered!
+        terminals.lock().unwrap()[0]["status"] = serde_json::json!({"state": "idle"});
+        let remaining = ready_outbox_at(&history.db().unwrap(), now_ms + 10_000);
+        assert!(
+            remaining.iter().all(|r| r.id != ready[0].id),
+            "already-steered batch must never re-enter ready_outbox when idle"
+        );
+        assert_eq!(sends.lock().unwrap().len(), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_trigger_race_fallback_delivers_cleanly_on_idle_without_loss() {
+        let (scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let bot = testing::bot(&history, "Comms");
+        let launch_key = "launch-comms-race-1";
+        let now_ms = crate::history::now();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES(?1,'core','t-race',100,?2,'task','sent','Working turn',?3,'user')",
+                params![launch_key, &bot.agent_name, now_ms - 5_000],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bots SET noted_launch=?1 WHERE id=?2",
+                params![launch_key, &bot.id],
+            )
+            .unwrap();
+        }
+        // Start as `working` AND refuse the `if:"working"` send with `status_mismatch` to simulate
+        // the exact race where the agent finished its turn right as `send_if_working` arrived.
+        let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![serde_json::json!({
+            "address": "t-race",
+            "name": bot.agent_name,
+            "state": "live",
+            "created_ms": 100,
+            "turn": 1,
+            "template": "codex",
+            "status": {"state": "working"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": launch_key},
+            "test_screen": "Working...\n",
+            "test_refuse_send": true
+        })]));
+        let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sends = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let socket = scratch.path().join("core-steer-race.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed, sends.clone());
+        let w = test_workspace(&history, socket);
+
+        // Use a plain trigger + payload-level `"steer": true` to also exercise payload-steer delivery.
+        let (trigger, _) = crate::triggers::create(
+            &history.db().unwrap(),
+            &crate::triggers::CreateTrigger {
+                name: "Plain Hook".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: "{}".into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            now_ms,
+        )
+        .unwrap()
+        .unwrap();
+        let (ev_id, dispatched) = testing::at(&history, now_ms + 1, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                trigger.id,
+                "wa-race-1",
+                "normal",
+                "Payload steer race test",
+                &serde_json::json!({"quiet": true, "steer": true}),
+            )
+        })
+        .unwrap();
+        assert!(dispatched);
+
+        let ready = ready_outbox_at(&history.db().unwrap(), now_ms + 2);
+        assert_eq!(ready.len(), 1);
+        assert!(ready[0].trigger_steer);
+
+        // Attempt 1: `send_if_working` gets `status_mismatch`. Outbox must return to `pending` (NOT typed, NOT lost).
+        let first = deliver(&w, &ready[0]).await;
+        assert!(matches!(first, Outcome::Deferred | Outcome::Rotated));
+        assert!(sends.lock().unwrap().is_empty());
+        {
+            let db = history.db().unwrap();
+            let (state, receipt): (String, Option<String>) = db
+                .query_row(
+                    "SELECT state, delivery_receipt FROM bot_outbox WHERE id=?1",
+                    [ready[0].id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(state, "pending");
+            assert_eq!(receipt.as_deref(), Some("unsent"));
+            let delivered_ms: Option<i64> = db
+                .query_row(
+                    "SELECT delivered_ms FROM trigger_event_batches WHERE event=?1",
+                    [ev_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(delivered_ms.is_none());
+        }
+
+        // Agent is now idle and accepts normal delivery -> delivers cleanly with ZERO loss or duplication.
+        {
+            let mut list = terminals.lock().unwrap();
+            list[0]["status"] = serde_json::json!({"state": "idle"});
+            list[0]["test_refuse_send"] = serde_json::json!(false);
+        }
+        let ready2 = ready_outbox_at(&history.db().unwrap(), crate::history::now() + 2_000);
+        assert_eq!(ready2.len(), 1);
+        assert_eq!(ready2[0].id, ready[0].id);
+        let second = deliver(&w, &ready2[0]).await;
+        assert!(matches!(second, Outcome::Typed));
+        {
+            let calls = sends.lock().unwrap();
+            assert_eq!(calls.len(), 1, "delivered exactly once on idle fallback");
+            assert!(calls[0].get("if").is_none(), "normal idle send without if:working");
+            assert!(calls[0]["text"].as_str().unwrap().contains("Payload steer race test"));
+        }
+        let delivered_ms: Option<i64> = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT delivered_ms FROM trigger_event_batches WHERE event=?1",
+                [ev_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(delivered_ms.is_some());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_trigger_wakes_idle_owner_immediately_while_non_steer_queues_behind_working_turn() {
+        let (scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let bot = testing::bot(&history, "Comms");
+        let launch_key = "launch-comms-idle-1";
+        let now_ms = crate::history::now();
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                 VALUES(?1,'core','t-idle',100,?2,'task','sent','Prior turn',?3,'user')",
+                params![launch_key, &bot.agent_name, now_ms - 5_000],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE bots SET noted_launch=?1 WHERE id=?2",
+                params![launch_key, &bot.id],
+            )
+            .unwrap();
+        }
+        let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![serde_json::json!({
+            "address": "t-idle",
+            "name": bot.agent_name,
+            "state": "live",
+            "created_ms": 100,
+            "turn": 1,
+            "template": "codex",
+            "status": {"state": "idle"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": launch_key},
+            "test_screen": ">\n"
+        })]));
+        let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sends = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let socket = scratch.path().join("core-steer-idle.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed, sends.clone());
+        let w = test_workspace(&history, socket);
+
+        // (e) Idle owner wakes immediately for steer trigger (even with `quiet: true`).
+        let (steer_t, _) = crate::triggers::create(
+            &history.db().unwrap(),
+            &crate::triggers::CreateTrigger {
+                name: "WA Idle Steer".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: r#"{"steer":true}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            now_ms,
+        )
+        .unwrap()
+        .unwrap();
+        testing::at(&history, now_ms + 1, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                steer_t.id,
+                "wa-idle-1",
+                "normal",
+                "Idle WA message",
+                &serde_json::json!({"quiet": true}),
+            )
+        });
+        let ready = ready_outbox_at(&history.db().unwrap(), now_ms + 2);
+        assert_eq!(ready.len(), 1);
+        assert!(matches!(deliver(&w, &ready[0]).await, Outcome::Typed));
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        assert!(sends.lock().unwrap()[0]["text"].as_str().unwrap().contains("Idle WA message"));
+
+        // (f) Non-steer trigger queues behind an actively working turn instead of steering!
+        {
+            let mut list = terminals.lock().unwrap();
+            list[0]["status"] = serde_json::json!({"state": "working"});
+            list[0]["test_screen"] = serde_json::json!("Working on something...\n");
+        }
+        let (normal_t, _) = crate::triggers::create(
+            &history.db().unwrap(),
+            &crate::triggers::CreateTrigger {
+                name: "Normal Webhook".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: "{}".into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            now_ms + 10,
+        )
+        .unwrap()
+        .unwrap();
+        testing::at(&history, now_ms + 11, &Settings::default(), |ctx| {
+            crate::triggers::fire_event(
+                ctx,
+                normal_t.id,
+                "normal-working-1",
+                "normal",
+                "Normal trigger while working",
+                &serde_json::json!({}),
+            )
+        });
+        let ready_norm = ready_outbox_at(&history.db().unwrap(), now_ms + 12);
+        assert_eq!(ready_norm.len(), 1);
+        assert!(!ready_norm[0].trigger_steer);
+        assert!(matches!(deliver(&w, &ready_norm[0]).await, Outcome::Deferred));
+        assert_eq!(sends.lock().unwrap().len(), 1, "non-steer trigger must NOT steer working turn");
+        let state: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT state FROM bot_outbox WHERE id=?1", [ready_norm[0].id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "pending", "non-steer trigger stays queued until turn ends");
 
         server.abort();
     }

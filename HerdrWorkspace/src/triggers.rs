@@ -193,15 +193,123 @@ fn resolve_owner_bot(db: &Connection, reference: &str) -> rusqlite::Result<Optio
 const ONLY_IF: &str = "only_if";
 /// The key under a page watch's config naming its `watch <host> …` Vault token.
 const AUTH_ENTRY: &str = "auth_entry";
+/// The key under a trigger's config (or event payload) that opts into mid-turn steer delivery.
+const STEER: &str = "steer";
 
-/// A trigger's source config without the plain-language condition, for the source parser.
+/// A trigger's source config without cross-source options, for the source parser.
 fn source_config(config: &Value) -> Value {
     let mut config = config.clone();
     if let Some(object) = config.as_object_mut() {
         object.remove(ONLY_IF);
         object.remove(AUTH_ENTRY);
+        object.remove(STEER);
     }
     config
+}
+
+/// Whether a trigger's config opts every event into mid-turn steer delivery (`"steer": true`).
+pub(crate) fn config_steers(config: &Value) -> bool {
+    config.get(STEER) == Some(&Value::Bool(true))
+}
+
+/// Whether an event payload opts into mid-turn steer delivery (top-level `"steer": true`).
+pub(crate) fn payload_steers(payload: &Value) -> bool {
+    payload.get(STEER) == Some(&Value::Bool(true))
+}
+
+/// Whether a trigger event is a steer event (either trigger config or payload has `"steer": true`).
+pub(crate) fn event_steers(config: &Value, payload: &Value) -> bool {
+    config_steers(config) || payload_steers(payload)
+}
+
+/// SQL predicate over `bot_outbox` alias `alias`: true when the outbox row is a pending/active
+/// trigger batch carrying at least one steer event (config `"steer": true` or payload `"steer": true`).
+pub(crate) fn steer_batch_sql(alias: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM trigger_event_batches b \
+         JOIN trigger_events e ON e.id=b.event \
+         JOIN triggers t ON t.id=e.trigger_id \
+         WHERE b.batch={alias}.id AND b.delivered_ms IS NULL \
+           AND (json_type(e.payload_json,'$.steer') IS 'true' OR json_type(t.config_json,'$.steer') IS 'true'))"
+    )
+}
+
+/// Whether outbox row `row` currently carries at least one undelivered steer trigger event.
+pub(crate) fn is_steer_batch(db: &Connection, row: i64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM trigger_event_batches b
+             JOIN trigger_events e ON e.id=b.event
+             JOIN triggers t ON t.id=e.trigger_id
+             WHERE b.batch=?1 AND b.delivered_ms IS NULL
+               AND (json_type(e.payload_json,'$.steer') IS 'true' OR json_type(t.config_json,'$.steer') IS 'true')
+         )",
+        [row],
+        |r| r.get(0),
+    )
+}
+
+fn validate_config_for_kind(kind: &str, config_val: &Value) -> Result<(), String> {
+    if !config_val.is_object() {
+        return Err("config_json must be a valid JSON object.".into());
+    }
+    match config_val.get(ONLY_IF) {
+        None => {}
+        Some(Value::String(text))
+            if text.trim().chars().count() <= 300 && !text.chars().any(char::is_control) => {}
+        Some(_) => {
+            return Err("only_if must be a plain description of up to 300 characters.".into());
+        }
+    }
+    match config_val.get(STEER) {
+        None | Some(Value::Bool(_)) => {}
+        Some(_) => {
+            return Err("steer must be a JSON boolean (true or false).".into());
+        }
+    }
+    let source_val = source_config(config_val);
+    let auth = match config_val.get(AUTH_ENTRY) {
+        None => None,
+        Some(Value::String(entry)) if kind == "page_watch" => Some(entry.as_str()),
+        Some(_) => {
+            return Err(
+                "auth_entry is only for page_watch triggers, as the name of a `watch <host>` Vault entry."
+                    .into(),
+            );
+        }
+    };
+    match kind {
+        "github" => {
+            let parsed: github::GitHubConfig = serde_json::from_value(source_val.clone())
+                .map_err(|_| "Invalid GitHub trigger config (expected {repo, watch, ...}).".to_owned())?;
+            github::validate_config(&parsed)?;
+        }
+        "health_probe" => {
+            let parsed: health::HealthProbeConfig = serde_json::from_value(source_val.clone())
+                .map_err(|_| "Invalid health_probe config (expected {probe: 'systemd'|'http'|'disk'|'memory'|'log_spike', ...}).".to_owned())?;
+            health::validate_config(&parsed)?;
+        }
+        "webhook" => {
+            let parsed: webhooks::WebhookConfig = serde_json::from_value(source_val.clone())
+                .map_err(|_| "Invalid webhook config (expected {} or {filters?: [{field, equals}], accept_sources?: ['sb-codejob'], steer?: true|false}).".to_owned())?;
+            webhooks::validate_config(&parsed)?;
+        }
+        "email" => {
+            let parsed: email::EmailConfig = serde_json::from_value(source_val.clone())
+                .map_err(|_| "Invalid email config (expected {host, port?, username, password_entry, mailbox?, from?, subject_contains?, require_authenticated?}).".to_owned())?;
+            email::validate_config(&parsed)?;
+        }
+        "page_watch" => {
+            let parsed: page_watch::PageWatchConfig = serde_json::from_value(source_val.clone())
+                .map_err(|_| "Invalid page_watch config (expected {watch: 'page_change'|'text_appears'|'json_value'|'new_items'|'feed', url, ...}).".to_owned())?;
+            page_watch::validate_config(&parsed)?;
+            if let Some(entry) = auth {
+                page_watch::validate_auth(&parsed, entry)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 
@@ -292,79 +400,8 @@ pub(crate) fn create(
         Ok(v) if v.is_object() => v,
         _ => return Ok(Err("config_json must be a valid JSON object.".into())),
     };
-    match config_val.get(ONLY_IF) {
-        None => {}
-        Some(Value::String(text))
-            if text.trim().chars().count() <= 300 && !text.chars().any(char::is_control) => {}
-        Some(_) => {
-            return Ok(Err(
-                "only_if must be a plain description of up to 300 characters.".into(),
-            ));
-        }
-    }
-    let source_val = source_config(&config_val);
-    let auth = match config_val.get(AUTH_ENTRY) {
-        None => None,
-        Some(Value::String(entry)) if kind == "page_watch" => Some(entry.as_str()),
-        Some(_) => {
-            return Ok(Err(
-                "auth_entry is only for page_watch triggers, as the name of a `watch <host>` Vault entry."
-                    .into(),
-            ));
-        }
-    };
-    match kind.as_str() {
-        "github" => {
-            let parsed: github::GitHubConfig = match serde_json::from_value(source_val.clone()) {
-                Ok(c) => c,
-                Err(_) => return Ok(Err("Invalid GitHub trigger config (expected {repo, watch, ...}).".into())),
-            };
-            if let Err(why) = github::validate_config(&parsed) {
-                return Ok(Err(why));
-            }
-        }
-        "health_probe" => {
-            let parsed: health::HealthProbeConfig = match serde_json::from_value(source_val.clone()) {
-                Ok(c) => c,
-                Err(_) => return Ok(Err("Invalid health_probe config (expected {probe: 'systemd'|'http'|'disk'|'memory'|'log_spike', ...}).".into())),
-            };
-            if let Err(why) = health::validate_config(&parsed) {
-                return Ok(Err(why));
-            }
-        }
-        "webhook" => {
-            let parsed: webhooks::WebhookConfig = match serde_json::from_value(source_val.clone()) {
-                Ok(c) => c,
-                Err(_) => return Ok(Err("Invalid webhook config (expected {} or {filters?: [{field, equals}], accept_sources?: ['sb-codejob']}).".into())),
-            };
-            if let Err(why) = webhooks::validate_config(&parsed) {
-                return Ok(Err(why));
-            }
-        }
-        "email" => {
-            let parsed: email::EmailConfig = match serde_json::from_value(source_val.clone()) {
-                Ok(c) => c,
-                Err(_) => return Ok(Err("Invalid email config (expected {host, port?, username, password_entry, mailbox?, from?, subject_contains?, require_authenticated?}).".into())),
-            };
-            if let Err(why) = email::validate_config(&parsed) {
-                return Ok(Err(why));
-            }
-        }
-        "page_watch" => {
-            let parsed: page_watch::PageWatchConfig = match serde_json::from_value(source_val.clone()) {
-                Ok(c) => c,
-                Err(_) => return Ok(Err("Invalid page_watch config (expected {watch: 'page_change'|'text_appears'|'json_value'|'new_items'|'feed', url, ...}).".into())),
-            };
-            if let Err(why) = page_watch::validate_config(&parsed) {
-                return Ok(Err(why));
-            }
-            if let Some(entry) = auth
-                && let Err(why) = page_watch::validate_auth(&parsed, entry)
-            {
-                return Ok(Err(why));
-            }
-        }
-        _ => {}
+    if let Err(why) = validate_config_for_kind(&kind, &config_val) {
+        return Ok(Err(why));
     }
     if matches!(kind.as_str(), "page_watch" | "email") && scope == "auto_remediate_with_review" {
         return Ok(Err(format!(
@@ -433,14 +470,16 @@ pub(crate) fn list_text(db: &Connection) -> rusqlite::Result<String> {
         } else {
             "active".into()
         };
+        let steer_tag = if config_steers(&t.config) { " · steer" } else { "" };
         lines.push(format!(
-            "  #{} [{}] {} · owner={} · source={} · scope={} · failures={}/{}",
+            "  #{} [{}] {} · owner={} · source={} · scope={}{} · failures={}/{}",
             t.id,
             status,
             t.name,
             t.owner_name,
             t.source_kind,
             t.remediation_scope,
+            steer_tag,
             t.consecutive_failures,
             t.max_consecutive_failures
         ));
@@ -527,8 +566,9 @@ fn record_event(
         "UPDATE triggers SET last_fired_ms=?2,updated_ms=?2 WHERE id=?1",
         params![trigger.id, ctx.now],
     )?;
+    let steer = event_steers(&trigger.config, payload);
     let _ = crate::bots::missions::reset_backoff(ctx.db, &trigger.owner_bot, ctx.now);
-    if codejob.is_some() && codejob::hold_follower(ctx, trigger.id, event_id)? {
+    if codejob.is_some() && !steer && codejob::hold_follower(ctx, trigger.id, event_id)? {
         return Ok(Some((event_id, true)));
     }
     prune_waiting(ctx, trigger.id)?;
@@ -541,7 +581,8 @@ fn record_event(
     )?;
     if waits {
         let quiet = Quiet::load(ctx.db)?;
-        let held = severity != "urgent"
+        let held = !steer
+            && severity != "urgent"
             && payload.get(QUIET) == Some(&Value::Bool(true))
             && in_quiet_window(ctx, &quiet, &trigger.owner_bot, trigger.id)?;
         let why = if held {
@@ -667,8 +708,10 @@ const HELD: &str = "Held for the quiet period:";
 const CAPPED: &str = "The trigger's daily turn cap is reached: this event waits for the owner's next batch.";
 
 /// Over `trigger_events e`: the event waits for the quiet period. Only a delivery that asks for it does
-/// (`"quiet": true` at the top of its body), and never an urgent one; everything else goes at once.
-const QUIET_EVENT: &str = "(e.severity!='urgent' AND json_type(e.payload_json,'$.quiet') IS 'true')";
+/// (`"quiet": true` at the top of its body), and never an urgent or steer event; everything else goes at once.
+const QUIET_EVENT: &str = "(e.severity!='urgent' AND json_type(e.payload_json,'$.quiet') IS 'true' \
+    AND json_type(e.payload_json,'$.steer') IS NOT 'true' \
+    AND NOT EXISTS (SELECT 1 FROM triggers st WHERE st.id=e.trigger_id AND json_type(st.config_json,'$.steer') IS 'true'))";
 
 /// Whether the loose quiet events of `trigger` (owned by `owner`) are still in their quiet window: its newest came
 /// less than `trigger_quiet_seconds` ago, and its oldest less than `trigger_quiet_max_seconds` ago. Once the
@@ -773,6 +816,14 @@ fn wake_owner(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
         params![row, HELD, CAPPED],
     )?;
     write_batch(ctx, row, false)?;
+    if is_steer_batch(ctx.db, row)? {
+        // Steer trigger batches bypass busy/coalesce backoffs and deliver immediately.
+        ctx.db.execute(
+            "UPDATE bot_outbox SET retry_after_ms=0,coalesce_hold_until_ms=0 WHERE id=?1 AND state='pending'",
+            [row],
+        )?;
+        ctx.db.execute("DELETE FROM bot_outbox_busy WHERE outbox=?1", [row])?;
+    }
     Ok(Some(row))
 }
 
@@ -1820,27 +1871,76 @@ fn clamp_daily_cap(n: i64) -> i64 {
     n.clamp(1, 500)
 }
 
-/// Optional new limits for an existing trigger; omitted fields stay as they are.
+/// Optional new limits (and steer toggle) for an existing trigger; omitted fields stay as they are.
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct TriggerLimits {
     pub daily_action_cap: Option<i64>,
     pub cooldown_secs: Option<i64>,
     pub poll_interval_secs: Option<i64>,
     pub max_consecutive_failures: Option<i64>,
+    #[serde(default)]
+    pub steer: Option<bool>,
 }
 
-/// Changes a trigger's limits in place (same clamps as `create`), keeping its id, secret and circuit state.
+fn config_with_steer(config: &Value, steer: bool) -> String {
+    let mut map = config.as_object().cloned().unwrap_or_default();
+    if steer {
+        map.insert(STEER.into(), Value::Bool(true));
+    } else {
+        map.remove(STEER);
+    }
+    serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".into())
+}
+
+/// Changes a trigger's limits (and optional `steer` flag) in place (same clamps as `create`),
+/// keeping its id, other config keys, secret and circuit state.
 pub(crate) fn set_limits(db: &Connection, id: i64, req: &TriggerLimits, now_ms: i64) -> rusqlite::Result<Option<Trigger>> {
     let Some(t) = one(db, id)? else { return Ok(None) };
     let poll = req.poll_interval_secs.map(|v| clamp_poll(&t.source_kind, v)).unwrap_or(t.poll_interval_secs);
     let cooldown = req.cooldown_secs.map(clamp_cooldown).unwrap_or(t.cooldown_secs);
     let failures = req.max_consecutive_failures.map(clamp_max_failures).unwrap_or(t.max_consecutive_failures);
     let cap = req.daily_action_cap.map(clamp_daily_cap).unwrap_or(t.daily_action_cap);
+    let config_json = match req.steer {
+        Some(steer) => config_with_steer(&t.config, steer),
+        None => serde_json::to_string(&t.config).unwrap_or_else(|_| "{}".into()),
+    };
     db.execute(
-        "UPDATE triggers SET poll_interval_secs=?2,cooldown_secs=?3,max_consecutive_failures=?4,daily_action_cap=?5,updated_ms=?6 WHERE id=?1",
-        params![id, poll, cooldown, failures, cap, now_ms],
+        "UPDATE triggers SET poll_interval_secs=?2,cooldown_secs=?3,max_consecutive_failures=?4,daily_action_cap=?5,config_json=?6,updated_ms=?7 WHERE id=?1",
+        params![id, poll, cooldown, failures, cap, config_json, now_ms],
     )?;
     one(db, id)
+}
+
+/// Toggles `"steer"` in a trigger's config JSON in place, preserving all other config fields
+/// (such as `accept_sources`, `filters`, `only_if`), its webhook secret, and its circuit state.
+pub(crate) fn set_steer(db: &Connection, id: i64, steer: bool, now_ms: i64) -> rusqlite::Result<Option<Trigger>> {
+    let Some(t) = one(db, id)? else { return Ok(None) };
+    let config_json = config_with_steer(&t.config, steer);
+    db.execute(
+        "UPDATE triggers SET config_json=?2,updated_ms=?3 WHERE id=?1",
+        params![id, config_json, now_ms],
+    )?;
+    one(db, id)
+}
+
+/// Replaces a trigger's config JSON in place after validating it for the trigger's `source_kind`,
+/// keeping its id, webhook secret, and circuit state.
+pub(crate) fn set_config(
+    db: &Connection,
+    id: i64,
+    config: &Value,
+    now_ms: i64,
+) -> rusqlite::Result<Result<Option<Trigger>, String>> {
+    let Some(t) = one(db, id)? else { return Ok(Ok(None)) };
+    if let Err(why) = validate_config_for_kind(&t.source_kind, config) {
+        return Ok(Err(why));
+    }
+    let config_json = serde_json::to_string(config).unwrap_or_else(|_| "{}".into());
+    db.execute(
+        "UPDATE triggers SET config_json=?2,updated_ms=?3 WHERE id=?1",
+        params![id, config_json, now_ms],
+    )?;
+    Ok(Ok(one(db, id)?))
 }
 
 pub(crate) fn routes() -> Router<Workspace> {
@@ -1848,6 +1948,8 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/triggers", get(api_list).post(api_create))
         .route("/api/triggers/{id}/enabled", post_route(api_enabled))
         .route("/api/triggers/{id}/limits", post_route(api_limits))
+        .route("/api/triggers/{id}/steer", post_route(api_steer))
+        .route("/api/triggers/{id}/config", post_route(api_config))
         .route("/api/triggers/{id}/reset", post_route(api_reset))
         .route("/api/triggers/{id}/delete", post_route(api_delete))
         .route("/api/triggers/{id}/events", get(api_events))
@@ -1929,6 +2031,53 @@ async fn api_limits(State(w): State<Workspace>, Path(id): Path<i64>, bytes: Byte
     match set_limits(&db, id, &req, now()) {
         Ok(Some(t)) => Json(json!({"trigger": t})).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ToggleSteer {
+    steer: bool,
+}
+
+async fn api_steer(State(w): State<Workspace>, Path(id): Path<i64>, bytes: Bytes) -> Response {
+    let Ok(req) = serde_json::from_slice::<ToggleSteer>(&bytes) else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": "Expected JSON object {\"steer\": true|false}."})),
+        )
+            .into_response();
+    };
+    let Ok(db) = w.history.db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match set_steer(&db, id, req.steer, now()) {
+        Ok(Some(t)) => Json(json!({"trigger": t})).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateConfig {
+    config: Value,
+}
+
+async fn api_config(State(w): State<Workspace>, Path(id): Path<i64>, bytes: Bytes) -> Response {
+    let Ok(req) = serde_json::from_slice::<UpdateConfig>(&bytes) else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": "Expected JSON object {\"config\": {...}}."})),
+        )
+            .into_response();
+    };
+    let Ok(db) = w.history.db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match set_config(&db, id, &req.config, now()) {
+        Ok(Ok(Some(t))) => Json(json!({"trigger": t})).into_response(),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(why)) => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": why}))).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -2227,12 +2376,14 @@ mod tests {
         let hi = TriggerLimits {
             daily_action_cap: Some(99_999), cooldown_secs: Some(999_999),
             poll_interval_secs: Some(999_999), max_consecutive_failures: Some(99),
+            ..Default::default()
         };
         let u = set_limits(&db, t.id, &hi, T0).unwrap().unwrap();
         assert_eq!((u.daily_action_cap, u.cooldown_secs, u.poll_interval_secs, u.max_consecutive_failures), (500, 86_400, 86_400, 10));
         let lo = TriggerLimits {
             daily_action_cap: Some(-3), cooldown_secs: Some(-1),
             poll_interval_secs: Some(1), max_consecutive_failures: Some(0),
+            ..Default::default()
         };
         let u = set_limits(&db, t.id, &lo, T0).unwrap().unwrap();
         assert_eq!((u.daily_action_cap, u.cooldown_secs, u.poll_interval_secs, u.max_consecutive_failures), (1, 0, 10, 1));
@@ -3209,5 +3360,184 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fired, 1);
+    }
+
+    #[test]
+    fn steer_config_and_payload_bypass_quiet_period_even_with_quiet_true() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        // (a) Trigger config `"steer": true` bypasses quiet period even when payload has `"quiet": true`.
+        let (wa_steer, _) = create(
+            &history.db().unwrap(),
+            &CreateTrigger {
+                name: "WhatsApp Steer".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: r#"{"steer":true,"accept_sources":["whatsapp"]}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            T0,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(config_steers(&wa_steer.config));
+        assert!(list_text(&history.db().unwrap()).unwrap().contains("· steer"));
+
+        let ev_cfg = fire_with(
+            &history,
+            T0,
+            &wa_steer,
+            "wa-cfg-1",
+            "normal",
+            json!({"source": "whatsapp", "quiet": true, "text": "Urgent WA message"}),
+        );
+        let db = crate::history::connection(history.file()).unwrap();
+        assert!(!is_held(&db, ev_cfg).unwrap(), "config steer must never be held for quiet period");
+        assert_eq!(
+            ingress_answer(&db, ev_cfg, true).unwrap(),
+            json!({"event_id": ev_cfg, "dispatched": true})
+        );
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 1, "config steer wakes owner immediately");
+        assert!(is_steer_batch(&db, rows[0].0).unwrap());
+        type_row(&history, T0 + 1_000, rows[0].0);
+
+        // (b) Payload top-level `"steer": true` bypasses quiet period even when config has no `steer`.
+        let plain = webhook(&history, "Comms", "Plain Webhook", None);
+        assert!(!config_steers(&plain.config));
+        let ev_payload = fire_with(
+            &history,
+            T0 + 2_000,
+            &plain,
+            "wa-payload-1",
+            "normal",
+            json!({"quiet": true, "steer": true, "text": "Payload steer"}),
+        );
+        assert!(!is_held(&db, ev_payload).unwrap(), "payload steer must bypass quiet period");
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 2, "payload steer wakes owner immediately");
+        assert!(is_steer_batch(&db, rows[1].0).unwrap());
+        type_row(&history, T0 + 3_000, rows[1].0);
+
+        // (f) Non-steer trigger without payload steer still respects quiet period when payload has `quiet: true`.
+        let ev_quiet = fire_quiet(&history, T0 + 4_000, &plain, "wa-quiet-1", "Normal quiet line");
+        assert!(is_held(&db, ev_quiet).unwrap(), "non-steer quiet event must still be held");
+        assert_eq!(wakes(&history, "comms-id").len(), 2, "no immediate wake for non-steer quiet event");
+        tick(&history, T0 + 4_000 + 120_000);
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 3, "non-steer quiet event releases after quiet period");
+        assert!(!is_steer_batch(&db, rows[2].0).unwrap());
+    }
+
+    #[test]
+    fn steer_config_validation_and_in_place_updates_preserve_existing_fields_and_secret() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let db = history.db().unwrap();
+
+        // Reject non-boolean `steer` on create.
+        let bad = create(
+            &db,
+            &CreateTrigger {
+                name: "Bad Steer".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: r#"{"steer":"yes"}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: None,
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            T0,
+        )
+        .unwrap();
+        assert_eq!(bad.unwrap_err(), "steer must be a JSON boolean (true or false).");
+
+        // Trigger #34 shape: webhook with `accept_sources` + `filters` + `only_if`.
+        let (t34, secret34) = create(
+            &db,
+            &CreateTrigger {
+                name: "WhatsApp #34".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: r#"{"accept_sources":["whatsapp","dmt"],"filters":[{"field":"channel","equals":"wa"}],"only_if":"customer chats"}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            T0,
+        )
+        .unwrap()
+        .unwrap();
+        // Trigger #31/#36 shape: webhook with empty `{}` config.
+        let (t31, secret31) = create(
+            &db,
+            &CreateTrigger {
+                name: "WhatsApp #31".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: "{}".into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            T0,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(secret34.is_some() && secret31.is_some());
+
+        // Toggle `steer: true` via `set_steer` on #34: preserves accept_sources, filters, only_if, and secret!
+        let u34 = set_steer(&db, t34.id, true, T0 + 10).unwrap().unwrap();
+        assert_eq!(u34.config["steer"], json!(true));
+        assert_eq!(u34.config["accept_sources"], json!(["whatsapp", "dmt"]));
+        assert_eq!(u34.config["filters"], json!([{"field": "channel", "equals": "wa"}]));
+        assert_eq!(u34.config["only_if"], json!("customer chats"));
+        assert_eq!(u34.webhook_secret_hash, t34.webhook_secret_hash);
+
+        // Toggle `steer: true` via `set_limits` on #31 (empty `{}` config): preserves secret and adds steer.
+        let u31 = set_limits(
+            &db,
+            t31.id,
+            &TriggerLimits { steer: Some(true), ..Default::default() },
+            T0 + 20,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(u31.config, json!({"steer": true}));
+        assert_eq!(u31.webhook_secret_hash, t31.webhook_secret_hash);
+
+        // Toggle back to `steer: false` restores `{}` cleanly.
+        let off31 = set_steer(&db, t31.id, false, T0 + 30).unwrap().unwrap();
+        assert_eq!(off31.config, json!({}));
+        assert!(!config_steers(&off31.config));
+        assert_eq!(off31.webhook_secret_hash, t31.webhook_secret_hash);
+
+        // `set_config` validates config for source_kind and rejects bad steer or unknown fields.
+        assert!(set_config(&db, t34.id, &json!({"steer": 1}), T0 + 40).unwrap().is_err());
+        assert!(set_config(&db, t34.id, &json!({"unknown_key": true}), T0 + 40).unwrap().is_err());
+        let replaced = set_config(
+            &db,
+            t34.id,
+            &json!({"accept_sources": ["whatsapp"], "steer": true}),
+            T0 + 50,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(replaced.config, json!({"accept_sources": ["whatsapp"], "steer": true}));
+        assert_eq!(replaced.webhook_secret_hash, t34.webhook_secret_hash);
+        assert!(set_steer(&db, 99_999, true, T0 + 60).unwrap().is_none());
     }
 }

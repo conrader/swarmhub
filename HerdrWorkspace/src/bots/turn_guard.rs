@@ -124,7 +124,7 @@ pub(crate) fn active_turn_kind(
     let latest: Option<(i64, i64, Option<String>, Option<String>, String)> = db
         .prepare_cached(
             "SELECT id, at_ms, task_origin, detail, text FROM journal
-             WHERE kind='task' AND core_id=?1 AND address=?2 AND created_ms=?3 AND state!='not_sent' AND detail IS NOT 'fast_desk_direct' AND detail IS NOT 'fast_desk_action'
+             WHERE kind='task' AND core_id=?1 AND address=?2 AND created_ms=?3 AND state!='not_sent' AND detail IS NOT 'fast_desk_direct' AND detail IS NOT 'fast_desk_action' AND detail IS NOT 'trigger_steer'
                AND id NOT IN (SELECT launch FROM warm_launches WHERE first_task_ms IS NULL)
                AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=journal.id
                    AND p.state!='delivered'
