@@ -3218,7 +3218,7 @@ fn publish_reply_with_links(
             .optional()?,
         None => None,
     };
-    if let Some((existing_reply_id, existing_after_id, core_id, address, created_ms)) = replay
+    if let Some((existing_reply_id, existing_after_id, ref core_id, ref address, created_ms)) = replay
         && !is_non_turn_reply_detail(Some(source))
     {
         let bound = match links {
@@ -3235,7 +3235,7 @@ fn publish_reply_with_links(
             {
                 clear_steer_task_status_up_to_on(
                     db,
-                    &core_id,
+                    core_id,
                     address.as_deref(),
                     created_ms,
                     bound,
@@ -5905,7 +5905,7 @@ mod tests {
 
     fn insert_steer_status(db: &Connection, bot: &str, client_id: &str, task: i64, state: &str) {
         db.execute(
-            "INSERT INTO task_status(bot, client_id, task, state) VALUES(?1, ?2, ?3, ?4)",
+            "INSERT OR REPLACE INTO task_status(bot, client_id, task, state) VALUES(?1, ?2, ?3, ?4)",
             params![bot, client_id, task, state],
         )
         .unwrap();
@@ -5920,16 +5920,41 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn real_reply_retires_back_to_back_steer_statuses_without_linking_steers() {
-        let dir = tempdir().unwrap();
-        let history = History::open(dir.path().join("h.db")).unwrap();
-        let agent = live_agent("term-steer-1", 100);
-        let key = "launch:steer-1";
-        history.record_launch("core", &agent, key, "start").unwrap();
+    fn test_live_terminal(address: &str, created_ms: u64, name: &str) -> Terminal {
+        serde_json::from_value(serde_json::json!({
+            "state": "live", "address": address, "created_ms": created_ms, "name": name
+        }))
+        .unwrap()
+    }
 
-        let t1 = history.record_task("core", &agent, "Research topic").unwrap();
-        history.set_active_task_from_journal(key, t1).unwrap();
+    fn insert_system_task_row(db: &Connection, core_id: &str, agent: &Terminal, text: &str) -> i64 {
+        db.query_row(
+            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, task_origin, at_ms)
+             VALUES (?1, ?2, ?3, ?4, 'task', 'sent', ?5, 'system', ?6)
+             RETURNING id",
+            params![core_id, agent.address, agent.created_ms, agent.display_name(), text, now()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn real_reply_retires_back_to_back_steer_statuses_without_linking_steers() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("h.db")).unwrap();
+        let (launch, key) = history.start_launch("core", "research", "Boot", None, "{}", "").unwrap().unwrap();
+        let agent = test_live_terminal("term-steer-1", 100, "research");
+        history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
+
+        let MessageAdmission::New(t1, _) = history
+            .start_message("core", &agent, "Research topic", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected user task t1");
+        };
+        history.set_active_task_from_journal(&key, t1).unwrap();
         history.finish(t1, State::Sent, None, None).unwrap();
 
         let s1 = insert_steer_row(&history.db().unwrap(), "core", &agent, "First steer");
@@ -5943,7 +5968,7 @@ mod tests {
 
         // One reply linked only to t1 must retire t1 AND both back-to-back accepted steers,
         // without creating reply links or receipts for the steers.
-        assert!(publish_reply(history.file(), key, "Codex", "Answered all three.", Some("r:1")).unwrap());
+        assert!(publish_reply(history.file(), &key, "Codex", "Answered all three.", Some("r:1")).unwrap());
         let db = history.db().unwrap();
         let reply_to: Option<i64> = db
             .query_row("SELECT reply_to_id FROM journal WHERE event_key='r:1'", [], |r| r.get(0))
@@ -5964,21 +5989,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unlinked_reply_and_intervening_user_task_retire_steer_status_without_links() {
-        let dir = tempdir().unwrap();
-        let history = History::open(dir.path().join("h.db")).unwrap();
-        let agent = live_agent("term-steer-2", 200);
-        let key = "launch:steer-2";
-        history.record_launch("core", &agent, key, "start").unwrap();
+    #[tokio::test]
+    async fn unlinked_reply_and_intervening_user_task_retire_steer_status_without_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("h.db")).unwrap();
+        let (launch, key) = history.start_launch("core", "research", "Boot", None, "{}", "").unwrap().unwrap();
+        let agent = test_live_terminal("term-steer-2", 200, "research");
+        history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
 
         // Case 1: unlinked reply (reply_to_id IS NULL because active task is non-user/system).
-        let sys = history.record_system_task("core", &agent, "Routine check").unwrap();
-        history.set_active_task_from_journal(key, sys).unwrap();
+        let sys = insert_system_task_row(&history.db().unwrap(), "core", &agent, "Routine check");
+        history.set_active_task_from_journal(&key, sys).unwrap();
         let s1 = insert_steer_row(&history.db().unwrap(), "core", &agent, "Steer during routine");
         insert_steer_status(&history.db().unwrap(), "bot-1", "c-s1", s1, "steer_accepted");
 
-        assert!(publish_reply(history.file(), key, "Codex", "Routine reply.", Some("r:unlinked")).unwrap());
+        assert!(publish_reply(history.file(), &key, "Codex", "Routine reply.", Some("r:unlinked")).unwrap());
         {
             let db = history.db().unwrap();
             let reply_to: Option<i64> = db
@@ -5995,13 +6020,20 @@ mod tests {
         // Case 2: intervening non-steer user task between steer and next real reply in same session.
         let s2 = insert_steer_row(&history.db().unwrap(), "core", &agent, "Steer before user2");
         insert_steer_status(&history.db().unwrap(), "bot-1", "c-s2", s2, "steer_accepted");
-        let u2 = history.record_task("core", &agent, "Follow-up question").unwrap();
+        let MessageAdmission::New(u2, _) = history
+            .start_message("core", &agent, "Follow-up question", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected user task u2");
+        };
         history.finish(u2, State::Sent, None, None).unwrap();
         // Force reply_to_id NULL via non-user active task to match the real-world unlinked shape.
-        let sys2 = history.record_system_task("core", &agent, "Wake").unwrap();
-        history.set_active_task_from_journal(key, sys2).unwrap();
+        let sys2 = insert_system_task_row(&history.db().unwrap(), "core", &agent, "Wake");
+        history.set_active_task_from_journal(&key, sys2).unwrap();
 
-        assert!(publish_reply(history.file(), key, "Codex", "Covers both.", Some("r:intervening")).unwrap());
+        assert!(publish_reply(history.file(), &key, "Codex", "Covers both.", Some("r:intervening")).unwrap());
         {
             let db = history.db().unwrap();
             assert!(!has_task_status(&db, s2));
@@ -6016,18 +6048,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn non_turn_stopped_empty_and_predating_replies_preserve_steer_status() {
-        let dir = tempdir().unwrap();
-        let history = History::open(dir.path().join("h.db")).unwrap();
-        let agent = live_agent("term-steer-3", 300);
-        let other_agent = live_agent("term-steer-other", 301);
-        let key = "launch:steer-3";
-        let other_key = "launch:steer-other";
-        history.record_launch("core", &agent, key, "start").unwrap();
-        history.record_launch("core", &other_agent, other_key, "start").unwrap();
+    #[tokio::test]
+    async fn non_turn_stopped_empty_and_predating_replies_preserve_steer_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("h.db")).unwrap();
+        let (launch, key) = history.start_launch("core", "research", "Boot", None, "{}", "").unwrap().unwrap();
+        let (other_launch, other_key) = history.start_launch("core", "other", "Boot", None, "{}", "").unwrap().unwrap();
+        let agent = test_live_terminal("term-steer-3", 300, "research");
+        let other_agent = test_live_terminal("term-steer-other", 301, "other");
+        history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
+        history.finish(other_launch, State::Sent, None, Some(&other_agent)).unwrap();
 
-        let t1 = history.record_task("core", &agent, "Task 1").unwrap();
+        let MessageAdmission::New(t1, _) = history
+            .start_message("core", &agent, "Task 1", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected user task t1");
+        };
         history.finish(t1, State::Sent, None, None).unwrap();
         let s_accepted = insert_steer_row(&history.db().unwrap(), "core", &agent, "Accepted steer");
         let s_requested = insert_steer_row(&history.db().unwrap(), "core", &agent, "Requested steer");
@@ -6038,11 +6077,11 @@ mod tests {
         }
 
         // Empty reply, stopped/closed notices, fast_desk, and another session must not clear s_accepted.
-        assert!(publish_reply(history.file(), key, "Codex", "   ", Some("r:empty")).unwrap());
-        assert!(publish_reply(history.file(), key, crate::helpers::STOPPED_SOURCE, "Stopped.", Some("r:stop")).unwrap());
-        assert!(publish_reply(history.file(), key, crate::helpers::CLOSED_SOURCE, "Closed.", Some("r:close")).unwrap());
-        assert!(publish_reply(history.file(), key, "fast_desk", "Quick ack.", Some("r:fd")).unwrap());
-        assert!(publish_reply(history.file(), other_key, "Codex", "Other session.", Some("r:other")).unwrap());
+        assert!(publish_reply(history.file(), &key, "Codex", "   ", Some("r:empty")).unwrap());
+        assert!(publish_reply(history.file(), &key, crate::helpers::STOPPED_SOURCE, "Stopped.", Some("r:stop")).unwrap());
+        assert!(publish_reply(history.file(), &key, crate::helpers::CLOSED_SOURCE, "Closed.", Some("r:close")).unwrap());
+        assert!(publish_reply(history.file(), &key, "fast_desk", "Quick ack.", Some("r:fd")).unwrap());
+        assert!(publish_reply(history.file(), &other_key, "Codex", "Other session.", Some("r:other")).unwrap());
         {
             let db = history.db().unwrap();
             assert!(has_task_status(&db, s_accepted));
@@ -6053,7 +6092,7 @@ mod tests {
         // must not retire s_accepted either.
         assert!(publish_recovered_reply_on(
             &history.db().unwrap(),
-            key,
+            &key,
             "Codex",
             "Delayed answer to t1",
             "r:delayed",
@@ -6067,7 +6106,7 @@ mod tests {
         }
 
         // A live real reply clears s_accepted but leaves unaccepted s_requested untouched.
-        assert!(publish_reply(history.file(), key, "Codex", "Real answer.", Some("r:real")).unwrap());
+        assert!(publish_reply(history.file(), &key, "Codex", "Real answer.", Some("r:real")).unwrap());
         {
             let db = history.db().unwrap();
             assert!(!has_task_status(&db, s_accepted));
