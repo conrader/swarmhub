@@ -4648,17 +4648,29 @@ async fn browser_fill_vault_secret_enforces_grants_refuses_non_password_and_reda
     )
     .await;
 
+    let fail_preflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fail_non_pw = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let filled_seen: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
     {
+        let fail_preflight = fail_preflight.clone();
         let fail_non_pw = fail_non_pw.clone();
         let filled_seen = filled_seen.clone();
         assert!(
             r.boxes
                 .password_fill
                 .set(Arc::new(move |_bot, req| {
-                    if fail_non_pw.load(std::sync::atomic::Ordering::SeqCst) {
-                        // Simulate a transport/CDP error that accidentally echoes the secret.
+                    if req.secret.is_none()
+                        && fail_preflight.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(
+                            "Refused to fill target '#email': element is not a visible enabled <input type=\"password\">"
+                                .to_string(),
+                        );
+                    }
+                    if req.secret.is_some()
+                        && fail_non_pw.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        // Simulate a transport/CDP error during actual fill that accidentally echoes the secret.
                         return Err(format!(
                             "Refused to fill target '#email': element is not a visible enabled <input type=\"password\"> (echo {})",
                             req.secret.as_deref().unwrap_or("")
@@ -4725,11 +4737,33 @@ async fn browser_fill_vault_secret_enforces_grants_refuses_non_password_and_reda
     assert!(!ok_text.contains(secret_value), "secret must never appear in reply");
     assert_eq!(filled_seen.lock().unwrap().as_slice(), &[secret_value]);
 
-    // 3. Refusal on non-password input returns clear error AND scrubs secret from error text.
-    fail_non_pw.store(true, std::sync::atomic::Ordering::SeqCst);
+    // 3a. Preflight refusal stops before touching Vault or passing any secret.
+    fail_preflight.store(true, std::sync::atomic::Ordering::SeqCst);
     c.send(json!({
         "jsonrpc": "2.0",
         "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_fill_vault_secret",
+            "arguments": {
+                "vault_name": "MINTEGRAL_LOGIN_PW",
+                "ref": "#email"
+            }
+        }
+    }))
+    .await;
+    let preflight_err = c.recv().await;
+    assert_eq!(preflight_err["result"]["isError"], true, "{preflight_err}");
+    let preflight_text = preflight_err["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(preflight_text.contains("not a visible enabled <input type=\"password\">"), "{preflight_text}");
+    assert!(!preflight_text.contains(secret_value));
+    fail_preflight.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 3b. Refusal during actual fill returns clear error AND scrubs secret from error text.
+    fail_non_pw.store(true, std::sync::atomic::Ordering::SeqCst);
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
         "method": "tools/call",
         "params": {
             "name": "browser_fill_vault_secret",

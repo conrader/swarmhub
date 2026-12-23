@@ -2462,6 +2462,18 @@ impl Relay {
                 "SwarmHub Vault is not configured on this server.",
             );
         };
+        // Preflight the browser target read-only BEFORE consuming a launch-scoped Vault approval
+        // so a missing/non-password target or offline Browser Box never exhausts a one-time grant.
+        let preflight = super::vault_fill::PasswordFillRequest {
+            secret: None,
+            refs: refs.clone(),
+            only_empty: false,
+            tab_index,
+        };
+        if let Err(why) = self.boxes.fill_password(&self.bot, preflight).await {
+            return tool_error(id, &why);
+        }
+
         let secret = match vault.lookup_authorized_for_browser(
             history,
             &self.bot,
