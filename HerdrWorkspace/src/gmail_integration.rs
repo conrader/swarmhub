@@ -2041,12 +2041,7 @@ async fn poll_account_once(
 }
 
 fn parse_webhook_config(raw: &Value) -> triggers::webhooks::WebhookConfig {
-    let mut cleaned = raw.clone();
-    if let Some(map) = cleaned.as_object_mut() {
-        map.remove("only_if");
-        map.remove("auth_entry");
-    }
-    serde_json::from_value(cleaned).unwrap_or_default()
+    serde_json::from_value(triggers::source_config(raw)).unwrap_or_default()
 }
 
 fn trigger_accepts_gmail(cfg: &triggers::webhooks::WebhookConfig) -> bool {

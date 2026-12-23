@@ -694,12 +694,7 @@ fn forward_message_to_triggers(
 }
 
 fn parse_webhook_config(raw: &Value) -> triggers::webhooks::WebhookConfig {
-    let mut cleaned = raw.clone();
-    if let Some(map) = cleaned.as_object_mut() {
-        map.remove("only_if");
-        map.remove("auth_entry");
-    }
-    serde_json::from_value(cleaned).unwrap_or_default()
+    serde_json::from_value(triggers::source_config(raw)).unwrap_or_default()
 }
 
 fn bot_may_read_trigger(

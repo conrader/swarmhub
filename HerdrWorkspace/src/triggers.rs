@@ -197,7 +197,7 @@ const AUTH_ENTRY: &str = "auth_entry";
 const STEER: &str = "steer";
 
 /// A trigger's source config without cross-source options, for the source parser.
-fn source_config(config: &Value) -> Value {
+pub(crate) fn source_config(config: &Value) -> Value {
     let mut config = config.clone();
     if let Some(object) = config.as_object_mut() {
         object.remove(ONLY_IF);
