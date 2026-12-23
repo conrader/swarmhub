@@ -3287,7 +3287,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         return if item.recoverable { Outcome::Later }
             else { Outcome::Failed(crate::bot_agent_settings::ROLE_UNAVAILABLE.into()) };
     }
-    let agent = if crate::antigravity_agent::artifact_footer(&agent) {
+    let agent = if crate::antigravity_agent::artifact_footer(&agent)
+        || crate::antigravity_agent::working(&agent)
+    {
         crate::antigravity_agent::recover_footer_if_free(w, &agent).await.unwrap_or(agent)
     } else { agent };
     // A pending desk review can precede the terminal's blocked status.
@@ -4305,7 +4307,9 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     )
     .await;
     for agent in &agents {
-        if crate::antigravity_agent::artifact_footer(agent) {
+        if crate::antigravity_agent::artifact_footer(agent)
+            || crate::antigravity_agent::working(agent)
+        {
             crate::antigravity_agent::recover_footer_if_free(w, agent).await;
         } else if super::rotation::ready(agent) {
             let _ = super::rotation::rotate_if_due(w, &hello.core.id, agent).await;

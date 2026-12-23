@@ -717,7 +717,9 @@ async fn send_prompt(
         shown.delivered(&w.history);
         return Ok(sent.delivery);
     }
-    if crate::antigravity_agent::artifact_footer(agent) {
+    if crate::antigravity_agent::artifact_footer(agent)
+        || crate::antigravity_agent::working(agent)
+    {
         crate::antigravity_agent::recover_footer(w, agent).await;
     }
     let crate::person_profile::Prompt { text: typed, shown } =

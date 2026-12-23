@@ -850,6 +850,97 @@ pub(crate) fn idle_composer_after_reply(screen: &str) -> bool {
     true
 }
 
+/// Detects Antigravity CLI's inline feedback survey banner at the bottom overlay
+/// (e.g. `How's the CLI experience so far? Help us improve:` with `[0] Skip`) when no
+/// active turn/spinner/tool indicator is running above it. Fails closed if the banner text
+/// only appears in scrollback above a composer/reply or while a turn is active.
+pub(crate) fn has_feedback_survey_banner(screen: &str) -> bool {
+    let mut tail: Vec<_> = screen.trim_end().lines().rev().take(30).collect();
+    tail.reverse();
+    if tail.is_empty() {
+        return false;
+    }
+    if tail.iter().any(|raw| {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        lower.contains("press up to edit queued messages")
+            || (trimmed.starts_with('▸') && lower.contains("(alt+m to send immediately)"))
+    }) {
+        return false;
+    }
+
+    // Strip trailing empty lines, horizontal rules, and non-cancelling CLI footer lines.
+    // Fail closed if the footer reports an active cancellable turn.
+    let mut bottom = tail.len();
+    while bottom > 0 {
+        let line = tail[bottom - 1].trim();
+        if line.is_empty() || crate::core::is_horizontal_rule(line) {
+            bottom -= 1;
+            continue;
+        }
+        if crate::core::is_composer_footer(line) {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("esc to cancel") || lower.contains("esc to interrupt") {
+                return false;
+            }
+            bottom -= 1;
+            continue;
+        }
+        break;
+    }
+    if bottom == 0 {
+        return false;
+    }
+
+    fn strip_box(raw: &str) -> &str {
+        raw.trim()
+            .trim_matches(|c: char| matches!(c, '│' | '┃' | '║'))
+            .trim()
+    }
+    let bottom_line = strip_box(tail[bottom - 1]);
+    if bottom_line.starts_with(['>', '❯', '$']) {
+        return false;
+    }
+    if !bottom_line.to_ascii_lowercase().contains("[0] skip") {
+        return false;
+    }
+
+    let scan_start = bottom.saturating_sub(5);
+    let mut banner_start = None;
+    for idx in (scan_start..bottom).rev() {
+        let trimmed = strip_box(tail[idx]);
+        if idx + 1 < bottom
+            && (crate::core::is_horizontal_rule(trimmed)
+                || trimmed.starts_with(['>', '❯', '$']))
+        {
+            break;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("how's the cli experience so far?")
+            || lower.contains("how\u{2019}s the cli experience so far?")
+        {
+            banner_start = Some(idx);
+            break;
+        }
+    }
+    let Some(banner_start) = banner_start else {
+        return false;
+    };
+
+    // Reject any live spinner or cancel hint inside the banner lines themselves.
+    if tail[banner_start..bottom].iter().any(|raw| {
+        let trimmed = strip_box(raw);
+        let lower = trimmed.to_ascii_lowercase();
+        trimmed.chars().take(3).any(is_braille_or_quadrant_spinner)
+            || lower.contains("esc to cancel")
+            || lower.contains("esc to interrupt")
+    }) {
+        return false;
+    }
+
+    !has_active_turn_above(&tail, banner_start, false)
+}
+
 /// Polls and outbox preflight must not correct an old status across an in-flight send.
 pub(crate) async fn recover_footer_if_free(w: &crate::Workspace, agent: &crate::core::Terminal) -> Option<crate::core::Terminal> {
     let _turn = crate::terminal_gate(w, &agent.address, agent.created_ms, crate::TerminalAccess::Task)
@@ -860,6 +951,16 @@ pub(crate) async fn recover_footer_if_free(w: &crate::Workspace, agent: &crate::
 /// Correct Core's own state so its send-time permission gate still protects every send.
 /// Re-read the launch after inspecting the screen. A different prompt or turn wins.
 pub(crate) async fn recover_footer(w: &crate::Workspace, agent: &crate::core::Terminal) -> Option<crate::core::Terminal> {
+    if artifact_footer(agent) {
+        return recover_artifact_footer(w, agent).await;
+    }
+    if working(agent) {
+        return recover_feedback_survey(w, agent).await;
+    }
+    None
+}
+
+async fn recover_artifact_footer(w: &crate::Workspace, agent: &crate::core::Terminal) -> Option<crate::core::Terminal> {
     let key = agent.launch_key()?;
     if !artifact_footer(agent) || !crate::core::local_address(&agent.address)
         || w.approvals.waits_on(key).ok()? { return None; }
@@ -883,6 +984,50 @@ pub(crate) async fn recover_footer(w: &crate::Workspace, agent: &crate::core::Te
         if current.launch_key() != Some(key) { return None; }
         if !artifact_footer(&current) { return Some(current); }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    None
+}
+
+/// Defense-in-depth fallback for already-running or future Antigravity CLI sessions wedged
+/// in `working` on the inline feedback survey banner (`How's the CLI experience so far? ... [0] Skip`).
+/// Fails closed on active drafts, pending approvals, incomplete screens, or active turn/spinner lines,
+/// and re-verifies terminal identity/turn immediately before sending key `0` (Skip).
+async fn recover_feedback_survey(w: &crate::Workspace, agent: &crate::core::Terminal) -> Option<crate::core::Terminal> {
+    let key = agent.launch_key()?;
+    if !working(agent)
+        || w.approvals.waits_on(key).unwrap_or(true)
+        || w.drafts.has_agent_draft(key).unwrap_or(true)
+    {
+        return None;
+    }
+    let screen = w.core.output(agent).await.ok()?;
+    if !screen.is_complete() || !has_feedback_survey_banner(&screen.text) {
+        return None;
+    }
+    let hello = w.core.identify().await.ok()?;
+    if !hello.supports("terminal.keys") {
+        return None;
+    }
+    let current = w.core.agent(&agent.address, agent.created_ms).await.ok()?;
+    if !working(&current)
+        || current.launch_key() != Some(key)
+        || current.turn() != agent.turn()
+        || current.pid != agent.pid
+        || w.approvals.waits_on(key).unwrap_or(true)
+        || w.drafts.has_agent_draft(key).unwrap_or(true)
+    {
+        return None;
+    }
+    w.core.dismiss_antigravity_survey(&current).await.ok()?;
+    for _ in 0..5 {
+        let current = w.core.agent(&agent.address, agent.created_ms).await.ok()?;
+        if current.launch_key() != Some(key) {
+            return None;
+        }
+        if !working(&current) {
+            return Some(current);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     None
 }
@@ -983,18 +1128,16 @@ fn session_settings(
     review_helper: bool,
     every_tool: bool,
     core_files: Option<&Path>,
-) -> Option<String> {
+) -> String {
     let mut trusted = existing_trusted_workspaces(home);
     push_unique_path(&mut trusted, folder);
     if let Ok(real) = folder.canonicalize() {
         push_unique_path(&mut trusted, &real);
     }
-    let has_core_files = !review_helper
-        && core_files.is_some_and(|dir| !crate::service::safe_core_files_paths(dir).is_empty());
-    if trusted.is_empty() && !auto_mode && !review_helper && !every_tool && !has_core_files {
-        return None;
-    }
-    let mut settings = json!({ "trustedWorkspaces": trusted });
+    let mut settings = json!({
+        "trustedWorkspaces": trusted,
+        "showFeedbackSurvey": false,
+    });
     if review_helper {
         settings["allowNonWorkspaceAccess"] = json!(false);
         settings["artifactReviewPolicy"] = json!("always-proceed");
@@ -1024,7 +1167,7 @@ fn session_settings(
             apply_core_files_readonly(&mut settings, files);
         }
     }
-    Some(settings.to_string())
+    settings.to_string()
 }
 
 fn apply_session_args(
@@ -1040,10 +1183,9 @@ fn apply_session_args(
     let review_helper = plain && review;
     let review_all = plain && every_tool && !review_helper;
     let auto_mode = plain && auto && !review_helper && !review_all;
-    if !has_settings_arg(args)
-        && let Some(settings) =
-            session_settings(folder, home, auto_mode, review_helper, review_all, core_files)
-    {
+    if !has_settings_arg(args) {
+        let settings =
+            session_settings(folder, home, auto_mode, review_helper, review_all, core_files);
         args.extend(["--settings".into(), settings.into()]);
     }
     if auto_mode {
@@ -5109,6 +5251,7 @@ mod tests {
         let trusted = normal_cfg["trustedWorkspaces"].as_array().unwrap();
         assert!(trusted.iter().any(|v| v == "/existing/path"));
         assert!(trusted.iter().any(|v| v == bot_ws.to_str().unwrap()));
+        assert_eq!(normal_cfg["showFeedbackSurvey"], false);
         assert!(normal_cfg.get("allowNonWorkspaceAccess").is_none());
         assert!(normal_cfg.get("toolPermission").is_none());
 
@@ -5122,6 +5265,7 @@ mod tests {
         assert_eq!(auto[1], "gemini-4-neon-high");
         assert_eq!(auto[2], "--settings");
         let auto_cfg: Value = serde_json::from_str(auto[3].to_str().unwrap()).unwrap();
+        assert_eq!(auto_cfg["showFeedbackSurvey"], false);
         assert_eq!(auto_cfg["allowNonWorkspaceAccess"], true);
         assert_eq!(auto_cfg["artifactReviewPolicy"], "always-proceed");
         assert_eq!(auto_cfg["toolPermission"], "always-proceed");
@@ -5142,6 +5286,7 @@ mod tests {
         super::apply_session_args(&mut guarded, &bot_ws, Some(&home), true, true, false, true, None);
         assert_eq!(guarded.len(), 4);
         let guarded_cfg: Value = serde_json::from_str(guarded[3].to_str().unwrap()).unwrap();
+        assert_eq!(guarded_cfg["showFeedbackSurvey"], false);
         assert_eq!(guarded_cfg["toolPermission"], "request-review");
         assert!(guarded_cfg.get("allowNonWorkspaceAccess").is_none());
         assert!(!guarded.iter().any(|arg| arg == "--dangerously-skip-permissions"));
@@ -5154,6 +5299,7 @@ mod tests {
         assert_eq!(review[1], "gemini-4-neon-high");
         assert_eq!(review[2], "--settings");
         let review_cfg: Value = serde_json::from_str(review[3].to_str().unwrap()).unwrap();
+        assert_eq!(review_cfg["showFeedbackSurvey"], false);
         assert_eq!(review_cfg["allowNonWorkspaceAccess"], false);
         assert_eq!(review_cfg["artifactReviewPolicy"], "always-proceed");
         assert_eq!(review_cfg["toolPermission"], "request-review");
@@ -6394,6 +6540,280 @@ Done.\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
         assert!(!idle_composer_after_reply(inline_cancel_above));
+    }
+
+    #[test]
+    fn feedback_survey_banner_detects_bottom_overlay_and_fails_closed() {
+        // 1. Realistic 2-line bottom survey overlay after a completed reply => TRUE.
+        let two_line_banner = "\
+All checks passed and the PR is ready.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+How's the CLI experience so far? Help us improve:\n\
+  [1] Good   [2] Fine   [3] Bad   [0] Skip\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert!(has_feedback_survey_banner(two_line_banner));
+
+        // 2. Single-line bottom survey overlay => TRUE.
+        let one_line_banner = "\
+Done.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+How's the CLI experience so far? Help us improve: [1] Good [2] Fine [3] Bad [0] Skip\n\
+────────────────────────────────────────────────────────────────────────────────\n";
+        assert!(has_feedback_survey_banner(one_line_banner));
+
+        // 3. Box-bordered bottom survey overlay => TRUE.
+        let boxed_banner = "\
+Done.\n\
+╭──────────────────────────────────────────────────────────────╮\n\
+│ How's the CLI experience so far? Help us improve:            │\n\
+│ [1] Good   [2] Fine   [3] Bad   [0] Skip                     │\n\
+╰──────────────────────────────────────────────────────────────╯\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert!(has_feedback_survey_banner(boxed_banner));
+
+        // 4. Historical completed tool call earlier in the turn followed by reply prose => TRUE.
+        let completed_turn_with_tool = "\
+● Running cargo test --locked\n\
+  └ Completed (0 failed)\n\
+Everything is green.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+How's the CLI experience so far? Help us improve:\n\
+  [1] Good   [2] Fine   [3] Bad   [0] Skip\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert!(has_feedback_survey_banner(completed_turn_with_tool));
+
+        // 5. Survey text echoed in scrollback above the normal `>` composer => FALSE.
+        let echoed_above_composer = "\
+The bot saw the banner:\n\
+How's the CLI experience so far? Help us improve:\n\
+  [1] Good   [2] Fine   [3] Bad   [0] Skip\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert!(!has_feedback_survey_banner(echoed_above_composer));
+
+        // 6. Survey text echoed in scrollback followed by reply prose => FALSE.
+        let echoed_followed_by_prose = "\
+How's the CLI experience so far? Help us improve:\n\
+  [1] Good   [2] Fine   [3] Bad   [0] Skip\n\
+That prompt wedged the session until key 0 was sent.\n";
+        assert!(!has_feedback_survey_banner(echoed_followed_by_prose));
+
+        // 7. Active braille spinner above the survey banner => FALSE.
+        let active_spinner_above = "\
+⠋ Thinking...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+How's the CLI experience so far? Help us improve:\n\
+  [1] Good   [2] Fine   [3] Bad   [0] Skip\n\
+────────────────────────────────────────────────────────────────────────────────\n";
+        assert!(!has_feedback_survey_banner(active_spinner_above));
+
+        // 8. Active tool call directly above the survey banner => FALSE.
+        let active_tool_above = "\
+● Running cargo test\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+How's the CLI experience so far? Help us improve:\n\
+  [1] Good   [2] Fine   [3] Bad   [0] Skip\n\
+────────────────────────────────────────────────────────────────────────────────\n";
+        assert!(!has_feedback_survey_banner(active_tool_above));
+
+        // 9. Active `esc to cancel` footer below the survey banner => FALSE.
+        let active_cancel_footer = "\
+Done.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+How's the CLI experience so far? Help us improve:\n\
+  [1] Good   [2] Fine   [3] Bad   [0] Skip\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  esc to cancel                                   auto · Gemini 4 Neon · high\n";
+        assert!(!has_feedback_survey_banner(active_cancel_footer));
+
+        // 10. Queued mid-turn steer present => FALSE.
+        let queued_steer = "\
+▸ Follow up (alt+m to send immediately)\n\
+How's the CLI experience so far? Help us improve:\n\
+  [1] Good   [2] Fine   [3] Bad   [0] Skip\n";
+        assert!(!has_feedback_survey_banner(queued_steer));
+
+        // 11. Normal idle screen without survey => FALSE.
+        let normal_idle = "\
+Done.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert!(!has_feedback_survey_banner(normal_idle));
+
+        // 12. Missing `[0] Skip` option => FALSE.
+        let missing_skip = "\
+Done.\n\
+How's the CLI experience so far? Help us improve:\n\
+  [1] Good   [2] Fine   [3] Bad\n";
+        assert!(!has_feedback_survey_banner(missing_skip));
+    }
+
+    #[tokio::test]
+    async fn recover_footer_dismisses_feedback_survey_banner_and_fails_closed() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("core.sock");
+        let history = history::History::open_at(&tmp.path().join("db")).unwrap();
+
+        let survey_screen = "\
+Done.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+How's the CLI experience so far? Help us improve:\n\
+  [1] Good   [2] Fine   [3] Bad   [0] Skip\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+
+        let state = Arc::new(Mutex::new("working".to_owned()));
+        let screen = Arc::new(Mutex::new((survey_screen.to_owned(), true)));
+        let sent_keys: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let listener = UnixListener::bind(&socket).unwrap();
+        let state_srv = Arc::clone(&state);
+        let screen_srv = Arc::clone(&screen);
+        let keys_srv = Arc::clone(&sent_keys);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let state = Arc::clone(&state_srv);
+                let screen = Arc::clone(&screen_srv);
+                let sent_keys = Arc::clone(&keys_srv);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let cur_state = state.lock().unwrap().clone();
+                        let agent_json = json!({
+                            "address": "t1",
+                            "created_ms": 42,
+                            "pid": 1234,
+                            "state": "live",
+                            "template": "antigravity",
+                            "turn": 7,
+                            "status": {"state": cur_state, "app": "antigravity"},
+                            "labels": {
+                                "swarmhub.workspace": "agent",
+                                "swarmhub.launch": "launch-survey-1"
+                            }
+                        });
+                        let result = match method {
+                            "hello" => json!({
+                                "generation": 1,
+                                "version": "test",
+                                "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list",
+                                    "terminal.get",
+                                    "terminal.list",
+                                    "terminal.run",
+                                    "terminal.read",
+                                    "terminal.send",
+                                    "terminal.interrupt",
+                                    "terminal.kill",
+                                    "terminal.keys"
+                                ]
+                            }),
+                            "terminal.read" => {
+                                let (text, complete) = screen.lock().unwrap().clone();
+                                json!({"text": text, "complete": complete})
+                            }
+                            "terminal.get" => agent_json,
+                            "terminal.keys" => {
+                                sent_keys.lock().unwrap().push(req["params"].clone());
+                                *state.lock().unwrap() = "idle".to_owned();
+                                json!({"status": "idle", "turn": 7})
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                });
+            }
+        });
+
+        let w = crate::Workspace {
+            core: crate::core::Core(socket),
+            worker_core: None,
+            history,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: crate::live_reply::Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        };
+        let agent: crate::core::Terminal = serde_json::from_value(json!({
+            "address": "t1",
+            "created_ms": 42,
+            "pid": 1234,
+            "state": "live",
+            "template": "antigravity",
+            "turn": 7,
+            "status": {"state": "working", "app": "antigravity"},
+            "labels": {
+                "swarmhub.workspace": "agent",
+                "swarmhub.launch": "launch-survey-1"
+            }
+        }))
+        .unwrap();
+
+        // 1. Active spinner above survey banner => fail closed, send no keys.
+        *screen.lock().unwrap() = (
+            format!("⠋ Thinking...\n{survey_screen}"),
+            true,
+        );
+        assert!(recover_footer_if_free(&w, &agent).await.is_none());
+        assert!(sent_keys.lock().unwrap().is_empty());
+
+        // 2. Incomplete screen snapshot => fail closed, send no keys.
+        *screen.lock().unwrap() = (survey_screen.to_owned(), false);
+        assert!(recover_footer_if_free(&w, &agent).await.is_none());
+        assert!(sent_keys.lock().unwrap().is_empty());
+
+        // 3. Active streaming draft => fail closed, send no keys.
+        *screen.lock().unwrap() = (survey_screen.to_owned(), true);
+        w.drafts.apply_antigravity_draft(
+            "launch-survey-1",
+            "agy-turn-7".into(),
+            "Streaming reply...".into(),
+        );
+        assert!(recover_footer_if_free(&w, &agent).await.is_none());
+        assert!(sent_keys.lock().unwrap().is_empty());
+        w.drafts.clear_antigravity_draft("launch-survey-1");
+
+        // 4. Clean bottom survey banner => sends key "0" (Skip) and returns updated idle terminal.
+        let recovered = recover_footer_if_free(&w, &agent)
+            .await
+            .expect("survey banner should be dismissed");
+        assert_eq!(
+            recovered.status.as_ref().map(|s| s.state.as_str()),
+            Some("idle")
+        );
+        let keys = sent_keys.lock().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0]["terminal"], "t1");
+        assert_eq!(keys[0]["keys"], json!(["0"]));
     }
 
     #[test]

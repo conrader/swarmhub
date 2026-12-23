@@ -307,6 +307,7 @@ fn antigravity_review_settings(workdir: &Path) -> String {
     }
     json!({
         "trustedWorkspaces": trusted,
+        "showFeedbackSurvey": false,
         "allowNonWorkspaceAccess": false,
         "artifactReviewPolicy": "always-proceed",
         "toolPermission": "request-review",
@@ -733,6 +734,7 @@ mod tests {
         assert!(agy.windows(2).any(|w| w == ["--model", "test-a"]));
         let settings_idx = agy.iter().position(|a| a == "--settings").unwrap();
         let settings: serde_json::Value = serde_json::from_str(&agy[settings_idx + 1]).unwrap();
+        assert_eq!(settings["showFeedbackSurvey"], false);
         assert_eq!(settings["allowNonWorkspaceAccess"], false);
         let trusted = settings["trustedWorkspaces"].as_array().unwrap();
         assert!(

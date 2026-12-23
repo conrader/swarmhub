@@ -3497,7 +3497,10 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     } else {
         false
     };
-    if reviewed.is_none() && !is_codex && antigravity_agent::artifact_footer(&agent) {
+    if reviewed.is_none()
+        && !is_codex
+        && (antigravity_agent::artifact_footer(&agent) || antigravity_agent::working(&agent))
+    {
         antigravity_agent::recover_footer_if_free(&w, &agent).await;
     }
 

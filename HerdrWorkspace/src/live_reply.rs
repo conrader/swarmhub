@@ -319,7 +319,9 @@ impl Drafts {
     /// currently has a live streaming draft.
     pub(crate) fn has_agent_draft(&self, key: &str) -> Result<bool, StoreError> {
         let state = self.lock().map_err(|_| StoreError)?;
-        Ok(state.streamed.contains_key(key) || state.claude.get(key).is_some())
+        Ok(state.streamed.contains_key(key)
+            || state.claude.get(key).is_some()
+            || state.antigravity.contains_key(key))
     }
 
     #[cfg(test)]

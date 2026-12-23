@@ -1718,6 +1718,21 @@ impl Core {
         Ok(())
     }
 
+    /// Deliver key `0` (Skip) to dismiss Antigravity CLI's inline feedback survey banner.
+    pub(crate) async fn dismiss_antigravity_survey(&self, agent: &Terminal) -> Result<(), Failure> {
+        if !crate::antigravity_agent::working(agent) {
+            return Err(Failure::Input("Expected a working Antigravity terminal."));
+        }
+        self.rpc::<serde::de::IgnoredAny>(
+            "terminal.keys",
+            json!({"terminal":agent.address,"keys":["0"]}),
+            5,
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// agy can return the interrupted turn's queued steer to its idle composer.
     pub(crate) async fn clear_interrupted_antigravity_steer(&self, agent: &Terminal, steer: &str) {
         let _ = self
