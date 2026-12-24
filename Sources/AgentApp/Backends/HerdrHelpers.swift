@@ -448,7 +448,7 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
     mutating func setModel(_ model: String, for difficulty: String, offered: [HerdrClient.Template.Model]) {
         guard var tier = tiers[difficulty] else { return }
         let previousEffort = tier.reasoningEffort
-        tier.model = model
+        tier.model = model // A changed model clears the effort (Tier.model); put it back only when it still fits.
         if let previousEffort,
            offered.first(where: { $0.id == model })?.supportedEfforts?.contains(previousEffort) == true {
             tier.reasoningEffort = previousEffort
@@ -463,7 +463,7 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
     mutating func setReviewModel(_ model: String, offered: [HerdrClient.Template.Model]) {
         guard var tier = review else { return }
         let previousEffort = tier.reasoningEffort
-        tier.model = model
+        tier.model = model // A changed model clears the effort (Tier.model); put it back only when it still fits.
         if let previousEffort,
            offered.first(where: { $0.id == model })?.supportedEfforts?.contains(previousEffort) == true {
             tier.reasoningEffort = previousEffort
