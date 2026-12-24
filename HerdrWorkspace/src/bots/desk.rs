@@ -12023,6 +12023,29 @@ Done — finished background check-in.\n\
     }
 
     #[tokio::test]
+    async fn a_holder_that_never_answers_does_not_block_the_session_list() {
+        use crate::{
+            holder::auth::bind_private_socket,
+            sessions::holder::{HolderBackend, set_holder_for_test},
+        };
+        let hdir = tempfile::Builder::new().prefix("shld-hang-").tempdir_in("/tmp").unwrap();
+        let hsock = hdir.path().join("st").join("h.sock");
+        // Connections queue up on this socket, but nobody ever answers them.
+        let _silent = bind_private_socket(&hsock).unwrap();
+        let (scratch, history) = testing::journal(&["BotA"]);
+        set_holder_for_test(&history, HolderBackend::new(hsock, 1, "ws-hang", Some(history.clone())));
+        let core_sock = scratch.path().join("core.sock");
+        let core_srv = spawn_holder_test_core(core_sock.clone());
+        let w = test_workspace(&history, core_sock);
+        let agents = tokio::time::timeout(Duration::from_secs(15), w.agents())
+            .await
+            .expect("a silent holder blocked the session list")
+            .unwrap();
+        assert!(agents.is_empty());
+        core_srv.abort();
+    }
+
+    #[tokio::test]
     async fn holder_agy_acp_outbox_delivery_succeeds_and_preserves_other_bot() {
         use crate::{
             dispatch::structured::{self, Protocol, Wire},

@@ -1444,6 +1444,10 @@ pub(crate) fn holder_active_for(history: &History) -> bool {
 /// Check whether `(id, created)` resolves to a holder-backed session in `session_launches`
 /// or the live `HolderBackend` registry. Never claims legacy Core sessions.
 pub(crate) async fn is_holder_session(history: &History, id: &str, created: u64) -> bool {
+    // Asking must not register a backend: the registry keeps its journal open for good.
+    if !holder_active_for(history) {
+        return false;
+    }
     if holder_for(history).has_cached_session(id, created).await {
         return true;
     }
@@ -1482,6 +1486,13 @@ mod tests {
             let _ = server.serve(listener, rx).await;
         });
         (dir, sock, tx)
+    }
+
+    #[tokio::test]
+    async fn asking_about_a_session_does_not_register_a_holder_backend() {
+        let (_jdir, history) = crate::bots::testing::journal(&["BotA"]);
+        assert!(!is_holder_session(&history, "h_unknown", 1).await);
+        assert!(!holder_active_for(&history), "asking registered a backend");
     }
 
     #[tokio::test]

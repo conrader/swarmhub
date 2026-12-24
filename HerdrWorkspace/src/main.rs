@@ -170,6 +170,9 @@ struct Workspace {
     token: String,
 }
 
+/// Every delivery looks at the holder's sessions, so one that hangs must not stop the bots on Core.
+const HOLDER_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl Workspace {
     fn fleet_authority(&self) -> fleet_policy::Inspection {
         fleet_policy::inspect_configuration(&self.fleet_policy)
@@ -180,7 +183,11 @@ impl Workspace {
     pub(crate) async fn agents(&self) -> Result<Vec<core::Terminal>, Failure> {
         let mut agents = self.core.agents().await?;
         if sessions::holder::holder_active_for(&self.history)
-            && let Ok(holder_agents) = sessions::holder_for(&self.history).list().await
+            && let Ok(Ok(holder_agents)) = tokio::time::timeout(
+                HOLDER_LOOKUP_TIMEOUT,
+                sessions::holder_for(&self.history).list(),
+            )
+            .await
         {
             for terminal in holder_agents {
                 if !agents
@@ -211,9 +218,12 @@ impl Workspace {
         if agent.is_holder()
             || sessions::is_holder_session(&self.history, &agent.address, agent.created_ms).await
         {
-            sessions::holder_for(&self.history)
-                .get(&agent.address, agent.created_ms)
-                .await
+            tokio::time::timeout(
+                HOLDER_LOOKUP_TIMEOUT,
+                sessions::holder_for(&self.history).get(&agent.address, agent.created_ms),
+            )
+            .await
+            .unwrap_or(Err(Failure::Unreachable))
         } else {
             self.core.agent(&agent.address, agent.created_ms).await
         }
