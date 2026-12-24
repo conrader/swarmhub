@@ -52,10 +52,11 @@ struct HerdrHelperPolicySection: View {
         ForEach(HerdrHelperNote.difficulties, id: \.self) { difficulty in
             tierBlock(tier: draft.tiers[difficulty], difficulty: difficulty,
                       selectTemplate: { choose($0, for: difficulty) },
-                      selectModel: { draft.tiers[difficulty]?.model = $0 })
+                      selectModel: { model, offered in draft.setModel(model, for: difficulty, offered: offered) })
         }
         if draft.supportsReview {
-            tierBlock(tier: draft.review, selectTemplate: chooseReview, selectModel: { draft.setReviewModel($0) })
+            tierBlock(tier: draft.review, selectTemplate: chooseReview,
+                      selectModel: { model, offered in draft.setReviewModel(model, offered: offered) })
         }
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
@@ -88,7 +89,7 @@ struct HerdrHelperPolicySection: View {
 
     private func tierBlock(tier: HerdrHelperPolicy.Tier?, difficulty: String? = nil,
                            selectTemplate: @escaping (String) -> Void,
-                           selectModel: @escaping (String) -> Void) -> some View {
+                           selectModel: @escaping (String, [HerdrClient.Template.Model]) -> Void) -> some View {
         let title = difficulty.map { "\($0.capitalized) tasks" } ?? "Reviewer after helper"
         let defaultLabel = difficulty == nil ? "Automatic" : "Not allowed"
         let defaultSymbol = difficulty == nil ? nil : "nosign"
@@ -119,19 +120,18 @@ struct HerdrHelperPolicySection: View {
                     Text(tier.model.isEmpty ? "Choose a model" : "Model").font(.subheadline.weight(.medium)).foregroundStyle(.secondary).padding(.top, 4)
                     TileGallery(items: choices, minimum: 150, isSelected: { $0.id == tier.model }, name: { choice in
                         difficulty.map { "Model for \($0) tasks: \(choice.name)" } ?? "Reviewer model: \(choice.name)"
-                    }, select: { selectModel($0.id); note = "" }) { NameTile(name: $0.name) }
+                    }, select: { selectModel($0.id, offered); note = "" }) { NameTile(name: $0.name) }
                 }
-                if draft.supportsReasoningEffort, !tier.model.isEmpty,
-                   templates.first(where: { $0.name == tier.template })?.modelAgent == "Codex" {
-                    let selected = offered.filter { $0.id == tier.model }
-                    HerdrEffortPicker(options: .init(models: selected), effort: Binding(
+                let effortOptions = HerdrEffortOptions(models: offered.filter { $0.id == tier.model })
+                if draft.supportsReasoningEffort, !tier.model.isEmpty, effortOptions.isAvailable {
+                    HerdrEffortPicker(options: effortOptions, effort: Binding(
                         get: { tier.reasoningEffort },
                         set: { value in
                             if let difficulty { draft.tiers[difficulty]?.reasoningEffort = value }
                             else { draft.review?.reasoningEffort = value }
                             note = ""
                         }
-                    ), accessibilityName: "\(title) reasoning effort")
+                    ), accessibilityName: L10n.tr("%@ reasoning effort", title))
                 }
             }
         }

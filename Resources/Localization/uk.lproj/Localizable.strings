@@ -327,3 +327,16 @@
 "By Integration" = "За інтеграцією";
 "By Bot" = "За ботом";
 "Reconnect" = "Перепідключити";
+"Effort" = "Рівень";
+"Reasoning effort" = "Рівень міркування";
+"Bot reasoning effort" = "Рівень міркування бота";
+"Helper reasoning effort" = "Рівень міркування помічника";
+"%@ reasoning effort" = "Рівень міркування: %@";
+"Effort for new sessions" = "Рівень для нових сесій";
+"Default" = "За замовчуванням";
+"Default (%@)" = "За замовчуванням (%@)";
+"%@ (unavailable)" = "%@ (недоступно)";
+"Default is %@." = "За замовчуванням: %@.";
+"Saving…" = "Збереження…";
+"Applies to new sessions." = "Застосовується до нових сесій.";
+"Overrides the server effort for this bot’s helpers." = "Перевизначає рівень сервера для помічників цього бота.";

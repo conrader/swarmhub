@@ -190,3 +190,7 @@
 "Copied" = "Skopiowano";
 "Auto-hides after 30s" = "Ukryje się automatycznie po 30 s";
 "Could not reveal secret." = "Nie udało się odsłonić sekretu.";
+"Default" = "Domyślny";
+"Default (%@)" = "Domyślny (%@)";
+"%@ (unavailable)" = "%@ (niedostępny)";
+"Applies to new sessions. Default is %@." = "Dotyczy nowych sesji. Domyślny to %@.";

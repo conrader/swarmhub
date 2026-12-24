@@ -303,6 +303,61 @@ struct MobileModelHelperMissionTests {
         #expect(fallbackPayload["fallback"] as? Bool == false)
     }
 
+    @Test func claudeEffortOptionsDefaultLabelsResetOnModelChangeAndOlderServers() throws {
+        let claudeModels: [Workspace.Template.Model] = [
+            .init(id: "opus", label: "Opus 5.6", supportedEfforts: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "high"),
+            .init(id: "sonnet", label: "Sonnet 5.6", supportedEfforts: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "high"),
+            .init(id: "claude-opus-4-6", label: "Opus 4.6", supportedEfforts: ["low", "medium", "high", "max"], defaultEffort: "high"),
+            .init(id: "claude-haiku-4-5-20251001", label: "Haiku 4.5", supportedEfforts: nil, defaultEffort: nil),
+        ]
+
+        // Claude models with server-sent levels expose options for explicit and Recommended choices.
+        let opusOptions = MobileModelChoice.effortOptions(for: "opus", in: claudeModels)
+        #expect(opusOptions.levels == ["low", "medium", "high", "xhigh", "max"])
+        #expect(opusOptions.defaultLevel == "high")
+
+        let recOptions = MobileModelChoice.effortOptions(for: MobileModelChoice.recommended, in: claudeModels)
+        #expect(recOptions.levels == ["low", "medium", "high", "xhigh", "max"])
+        #expect(recOptions.defaultLevel == "high")
+
+        // Model without levels (Haiku 4.5) and older server models without levels produce empty levels (no picker).
+        let haikuOptions = MobileModelChoice.effortOptions(for: "claude-haiku-4-5-20251001", in: claudeModels)
+        #expect(haikuOptions.levels.isEmpty)
+        #expect(haikuOptions.defaultLevel == nil)
+
+        let olderServerModels: [Workspace.Template.Model] = [
+            .init(id: "opus", label: "Opus", supportedEfforts: nil, defaultEffort: nil),
+        ]
+        #expect(MobileModelChoice.effortOptions(for: "opus", in: olderServerModels).levels.isEmpty)
+
+        // Switching models keeps supported effort and resets unsupported effort to Default (nil).
+        #expect(MobileModelChoice.resolvedEffort("xhigh", for: "sonnet", in: claudeModels) == "xhigh")
+        #expect(MobileModelChoice.resolvedEffort("xhigh", for: "claude-opus-4-6", in: claudeModels) == nil)
+        #expect(MobileModelChoice.resolvedEffort("max", for: "claude-opus-4-6", in: claudeModels) == "max")
+        #expect(MobileModelChoice.resolvedEffort("high", for: "claude-haiku-4-5-20251001", in: claudeModels) == nil)
+        #expect(MobileModelChoice.resolvedEffort(nil, for: "opus", in: claudeModels) == nil)
+
+        // Clear "Default" label names default level, and no text mentions Codex in any of the 12 locales.
+        #expect(MobileModelChoice.defaultEffortLabel(defaultLevel: "high", locale: "en") == "Default (high)")
+        #expect(MobileModelChoice.defaultEffortLabel(defaultLevel: nil, locale: "en") == "Default")
+        #expect(MobileModelChoice.effortFooterText(saving: false, defaultLevel: "high", locale: "en") == "Applies to new sessions. Default is high.")
+        #expect(MobileModelChoice.effortFooterText(saving: false, defaultLevel: nil, locale: "en") == "Applies to new sessions.")
+
+        for locale in L10n.supportedLocales {
+            let defaultWithLevel = MobileModelChoice.defaultEffortLabel(defaultLevel: "high", locale: locale)
+            let defaultPlain = MobileModelChoice.defaultEffortLabel(defaultLevel: nil, locale: locale)
+            let footerWithDefault = MobileModelChoice.effortFooterText(saving: false, defaultLevel: "high", locale: locale)
+            let footerPlain = MobileModelChoice.effortFooterText(saving: false, defaultLevel: nil, locale: locale)
+            let unavailable = MobileModelChoice.unavailableEffortLabel("xhigh", locale: locale)
+            for text in [defaultWithLevel, defaultPlain, footerWithDefault, footerPlain, unavailable] {
+                #expect(!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Empty iOS effort label in \(locale)")
+                #expect(!text.lowercased().contains("codex"), "iOS effort label must not mention Codex in \(locale): \(text)")
+            }
+            #expect(defaultWithLevel.contains("high"), "iOS Default choice must name default level in \(locale): \(defaultWithLevel)")
+            #expect(footerWithDefault.contains("high"), "iOS effort footer must name default level in \(locale): \(footerWithDefault)")
+        }
+    }
+
     @Test func formatsQuotaFallbackSummaryLine() throws {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let untilMs = Int64((now.timeIntervalSince1970 + 3600) * 1000)

@@ -327,3 +327,16 @@
 "By Integration" = "Per integratie";
 "By Bot" = "Per bot";
 "Reconnect" = "Opnieuw verbinden";
+"Effort" = "Inspanning";
+"Reasoning effort" = "Redeneerinspanning";
+"Bot reasoning effort" = "Redeneerinspanning van bot";
+"Helper reasoning effort" = "Redeneerinspanning van helper";
+"%@ reasoning effort" = "Redeneerinspanning voor %@";
+"Effort for new sessions" = "Inspanning voor nieuwe sessies";
+"Default" = "Standaard";
+"Default (%@)" = "Standaard (%@)";
+"%@ (unavailable)" = "%@ (niet beschikbaar)";
+"Default is %@." = "Standaard is %@.";
+"Saving…" = "Opslaan…";
+"Applies to new sessions." = "Geldt voor nieuwe sessies.";
+"Overrides the server effort for this bot’s helpers." = "Overschrijft de serverinspanning voor de helpers van deze bot.";

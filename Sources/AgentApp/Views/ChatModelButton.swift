@@ -49,15 +49,17 @@ struct ChatModelChoicesContent: View {
             }
         }
         if let reading, reading.catalogServer == store.herdrServer(for: bot),
-           reading.runtime?.modelAgent == "Codex", let model = reading.model,
-           let levels = model.supportedEfforts, !levels.isEmpty {
-            let box = store.herdrPolling.botBox(for: bot.id)
-            Menu("Effort for new sessions") {
-                effortChoice("Default (Auto)", value: nil, box: box)
-                ForEach(levels, id: \.self) { level in
-                    effortChoice(model.defaultEffort == level ? "\(level) (Codex default)" : level, value: level, box: box)
-                }
-            }.disabled(box.savingCodexEffort)
+           let model = reading.model {
+            let effortOptions = HerdrEffortOptions(models: [model])
+            if effortOptions.isAvailable {
+                let box = store.herdrPolling.botBox(for: bot.id)
+                Menu(L10n.tr("Effort for new sessions")) {
+                    effortChoice(effortOptions.defaultChoiceLabel(), value: nil, box: box)
+                    ForEach(effortOptions.levels, id: \.self) { level in
+                        effortChoice(level, value: level, box: box)
+                    }
+                }.disabled(box.savingCodexEffort)
+            }
         }
         Divider()
         if let settingsAccessibilityID {
@@ -156,7 +158,10 @@ struct ChatModelChoicesContent: View {
                 }
                 store.setHerdrTemplate(available.name, for: bot)
                 store.setHerdrModel(model, for: bot)
-                await store.refreshHerdrAgentReading(for: bot)
+                if let refreshed = await store.refreshHerdrAgentReading(for: bot) {
+                    let nextOptions = HerdrEffortOptions(models: [refreshed.model].compactMap { $0 })
+                    await store.resetUnsupportedEffortIfNeeded(for: bot, on: server, options: nextOptions)
+                }
                 if store.launchWorkEnabled { await store.herdrChoiceChanged(for: bot); await store.refreshHerdrAgentReading(for: bot) }
             } catch {
                 failure = error.localizedDescription

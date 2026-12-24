@@ -327,3 +327,16 @@
 "By Integration" = "Por integração";
 "By Bot" = "Por bot";
 "Reconnect" = "Reconectar";
+"Effort" = "Nível";
+"Reasoning effort" = "Nível de raciocínio";
+"Bot reasoning effort" = "Nível de raciocínio do bot";
+"Helper reasoning effort" = "Nível de raciocínio do assistente";
+"%@ reasoning effort" = "Nível de raciocínio de %@";
+"Effort for new sessions" = "Nível para novas sessões";
+"Default" = "Padrão";
+"Default (%@)" = "Padrão (%@)";
+"%@ (unavailable)" = "%@ (indisponível)";
+"Default is %@." = "O padrão é %@.";
+"Saving…" = "Salvando…";
+"Applies to new sessions." = "Aplica-se a novas sessões.";
+"Overrides the server effort for this bot’s helpers." = "Substitui o nível do servidor para os assistentes deste bot.";
