@@ -1145,6 +1145,7 @@ impl AgentSettingsPatch {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct ValidatedAgentSettingsPatch {
     autonomy: Option<Option<Autonomy>>,
     update_auto_or_review: bool,
