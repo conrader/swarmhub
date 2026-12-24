@@ -11093,7 +11093,7 @@ Done — finished background check-in.\n\
                 "wa-a-init",
                 "normal",
                 "WhatsApp chatA initial message",
-                &serde_json::json!({"chatId": "120363431537039611@g.us", "quiet": true}),
+                &serde_json::json!({"chatId": "120363000000000101@g.us", "quiet": true}),
             )
         })
         .unwrap();
@@ -11137,7 +11137,7 @@ Done — finished background check-in.\n\
                 "wa-a-steer-1",
                 "normal",
                 "WhatsApp chatA follow-up 1",
-                &serde_json::json!({"chatId": "  120363431537039611@G.US ", "quiet": true}),
+                &serde_json::json!({"chatId": "  120363000000000101@G.US ", "quiet": true}),
             )
         })
         .unwrap();
@@ -11207,7 +11207,7 @@ Done — finished background check-in.\n\
                 "wa-a-steer-2",
                 "normal",
                 "WhatsApp chatA follow-up 2",
-                &serde_json::json!({"chat_jid": "120363431537039611@g.us", "quiet": true}),
+                &serde_json::json!({"chat_jid": "120363000000000101@g.us", "quiet": true}),
             )
         })
         .unwrap();
@@ -11294,7 +11294,7 @@ Done — finished background check-in.\n\
         .unwrap()
         .unwrap();
 
-        // Start active turn on chatA (`120363431537039611@g.us`).
+        // Start active turn on chatA (`120363000000000101@g.us`).
         testing::at(&history, now_ms + 1, &Settings::default(), |ctx| {
             crate::triggers::fire_event(
                 ctx,
@@ -11302,7 +11302,7 @@ Done — finished background check-in.\n\
                 "wa-a-start",
                 "normal",
                 "chatA turn start",
-                &serde_json::json!({"chatId": "120363431537039611@g.us", "quiet": true}),
+                &serde_json::json!({"chatId": "120363000000000101@g.us", "quiet": true}),
             )
         })
         .unwrap();
@@ -11315,7 +11315,7 @@ Done — finished background check-in.\n\
             list[0]["test_screen"] = serde_json::json!("Working on chatA...\n");
         }
 
-        // Incoming message on DIFFERENT chatB (`82863693271116@lid`) with `quiet: true`:
+        // Incoming message on DIFFERENT chatB (`10000000000001@lid`) with `quiet: true`:
         // must bypass quiet period, NOT steer mid-turn, and queue in `bot_outbox_busy` (`reason='working'`).
         let (ev_b, _) = testing::at(&history, now_ms + 3, &Settings::default(), |ctx| {
             crate::triggers::fire_event(
@@ -11324,7 +11324,7 @@ Done — finished background check-in.\n\
                 "wa-b-1",
                 "normal",
                 "chatB message while chatA active",
-                &serde_json::json!({"chat_jid": "82863693271116@lid", "quiet": true}),
+                &serde_json::json!({"chat_jid": "10000000000001@lid", "quiet": true}),
             )
         })
         .unwrap();
@@ -11359,7 +11359,7 @@ Done — finished background check-in.\n\
                 "wa-a-followup",
                 "normal",
                 "chatA urgent follow-up",
-                &serde_json::json!({"chatId": "120363431537039611@g.us", "quiet": true}),
+                &serde_json::json!({"chatId": "120363000000000101@g.us", "quiet": true}),
             )
         })
         .unwrap();
@@ -11408,7 +11408,7 @@ Done — finished background check-in.\n\
                 "wa-b-2",
                 "normal",
                 "chatB second message",
-                &serde_json::json!({"chat_jid": "82863693271116@LID", "quiet": true}),
+                &serde_json::json!({"chat_jid": "10000000000001@LID", "quiet": true}),
             )
         })
         .unwrap();
@@ -11491,7 +11491,7 @@ Done — finished background check-in.\n\
                 "wa-during-human",
                 "normal",
                 "WA message during human SwarmHub turn",
-                &serde_json::json!({"chatId": "2646085754923@lid", "quiet": true}),
+                &serde_json::json!({"chatId": "1000000000002@lid", "quiet": true}),
             )
         })
         .unwrap();
@@ -11551,7 +11551,7 @@ Done — finished background check-in.\n\
                 "inc-chat",
                 "normal",
                 "Incoming with chatId",
-                &serde_json::json!({"chatId": "2646085754923@lid"}),
+                &serde_json::json!({"chatId": "1000000000002@lid"}),
             )
         })
         .unwrap();
@@ -11574,7 +11574,7 @@ Done — finished background check-in.\n\
         let inc_with_chat = batch_of(inc_with_chat_ev);
         let inc_no_chat = batch_of(inc_no_chat_ev);
 
-        // Active turn is `wa_outbox` (wa_trigger + 2646085754923@lid):
+        // Active turn is `wa_outbox` (wa_trigger + 1000000000002@lid):
         assert!(steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_with_chat).unwrap());
         assert!(!steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_no_chat).unwrap());
 
@@ -11615,7 +11615,7 @@ Done — finished background check-in.\n\
             .query_row(
                 "INSERT INTO trigger_events(trigger_id,dedupe_key,severity,summary,payload_json,state,created_ms,updated_ms)
                  VALUES(?1,'other-1','normal','other',?2,'dispatched',?3,?3) RETURNING id",
-                params![other_trigger.id, r#"{"chatId":"2646085754923@lid"}"#, now_ms + 60],
+                params![other_trigger.id, r#"{"chatId":"1000000000002@lid"}"#, now_ms + 60],
                 |r| r.get(0),
             )
             .unwrap();

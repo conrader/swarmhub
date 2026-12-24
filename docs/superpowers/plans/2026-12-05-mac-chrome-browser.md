@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Builds and tests never run on the MacBook. Every command below goes through `mbuild` from the worktree root (`/Users/konradsierzputowski/swarmhub-chrome-browser`); Rust: `mbuild cargo test --manifest-path HerdrWorkspace/Cargo.toml <filter>`; Swift: `mbuild swift build --build-tests`, `mbuild swift test --no-parallel --filter <Suite>`; JS: `mbuild node --test <dir>` (Node v22 is at `/usr/local/bin/node` on the mini, on mbuild's PATH; `npm`/`npx` are in `$HOME/.local/node/bin`, which is not).
+- Builds and tests never run on the MacBook. Every command below goes through `mbuild` from the worktree root (`/Users/example/swarmhub-chrome-browser`); Rust: `mbuild cargo test --manifest-path HerdrWorkspace/Cargo.toml <filter>`; Swift: `mbuild swift build --build-tests`, `mbuild swift test --no-parallel --filter <Suite>`; JS: `mbuild node --test <dir>` (Node v22 is at `/usr/local/bin/node` on the mini, on mbuild's PATH; `npm`/`npx` are in `$HOME/.local/node/bin`, which is not).
 - Only the holder bot (`browser_box::holder`, `/api/browser-box/bot`) may use Chrome mode; one paired Chrome per server; pairing again replaces the old one.
 - The tool list stays the relay's (`tools.json`, `NOT_OFFERED` = `browser_run_code_unsafe` hidden, `browser_take_back` added). Same `@playwright/mcp@0.0.86`, same `--caps vision`.
 - `secrets.rs` keeps running on every line in both modes; nothing extra masks Konrad's Chrome passwords (accepted gap, Konrad 2026-12-05).

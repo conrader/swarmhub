@@ -2906,30 +2906,30 @@ mod tests {
         let vault = Vault::fixture();
 
         seed_gmail_account(&history, &vault, "acc_primary", "primary@example.com", "Primary", true, true);
-        seed_gmail_account(&history, &vault, "acc_apex", "apexconsulting.bkk@gmail.com", "Apex", true, true);
+        seed_gmail_account(&history, &vault, "acc_studio", "studio@example.com", "Studio", true, true);
 
         let (msg_from_email, msg_from_id) = {
             let mut db = history.db().unwrap();
             db.execute("UPDATE gmail_accounts SET created_ms = 1000 WHERE id = 'acc_primary'", []).unwrap();
-            db.execute("UPDATE gmail_accounts SET created_ms = 2000 WHERE id = 'acc_apex'", []).unwrap();
-            seed_bot_launch(&db, "bot-apex", "Apex", "apex-agent", "launch-apex", "t-apex", 501, None);
+            db.execute("UPDATE gmail_accounts SET created_ms = 2000 WHERE id = 'acc_studio'", []).unwrap();
+            seed_bot_launch(&db, "bot-studio", "Studio", "studio-agent", "launch-studio", "t-studio", 501, None);
             let ts = now();
             db.execute(
-                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_apex', 'Apex', 'read_send', ?1)",
+                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_studio', 'Studio', 'read_send', ?1)",
                 [ts],
             )
             .unwrap();
             db.execute(
-                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_primary', 'Apex', 'draft_only', ?1)",
+                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_primary', 'Studio', 'draft_only', ?1)",
                 [ts],
             )
             .unwrap();
 
-            // 1. Explicit 'from' by email address persists and resolves to acc_apex.
+            // 1. Explicit 'from' by email address persists and resolves to acc_studio.
             let created = publish_for_launch(
                 &mut db,
-                "launch-apex",
-                r#"{"to":"client@example.com","subject":"Proposal","body":"Hello from Apex.","from":"apexconsulting.bkk@gmail.com"}"#,
+                "launch-studio",
+                r#"{"to":"client@example.com","subject":"Proposal","body":"Hello from Example Studio.","from":"studio@example.com"}"#,
             )
             .unwrap();
             assert!(created);
@@ -2937,8 +2937,8 @@ mod tests {
             // Duplicate with matching 'from' + 'account' (same resolved account) deduplicates cleanly.
             let dup = publish_for_launch(
                 &mut db,
-                "launch-apex",
-                r#"{"to":"client@example.com","subject":"Proposal","body":"Hello from Apex.","from":"apexconsulting.bkk@gmail.com","account":"acc_apex"}"#,
+                "launch-studio",
+                r#"{"to":"client@example.com","subject":"Proposal","body":"Hello from Example Studio.","from":"studio@example.com","account":"acc_studio"}"#,
             )
             .unwrap();
             assert!(!dup);
@@ -2946,8 +2946,8 @@ mod tests {
             // 2. Same to/subject/body with explicit 'account' by account_id does NOT collide (different fingerprint).
             let created_primary = publish_for_launch(
                 &mut db,
-                "launch-apex",
-                r#"{"to":"client@example.com","subject":"Proposal","body":"Hello from Apex.","account":"acc_primary"}"#,
+                "launch-studio",
+                r#"{"to":"client@example.com","subject":"Proposal","body":"Hello from Example Studio.","account":"acc_primary"}"#,
             )
             .unwrap();
             assert!(created_primary);
@@ -2961,7 +2961,7 @@ mod tests {
                 .collect::<Result<_, _>>()
                 .unwrap();
             assert_eq!(rows.len(), 2);
-            assert_eq!(rows[0].1.as_deref(), Some("apexconsulting.bkk@gmail.com"));
+            assert_eq!(rows[0].1.as_deref(), Some("studio@example.com"));
             assert_eq!(rows[1].1.as_deref(), Some("primary@example.com"));
             (rows[0].0, rows[1].0)
         };
@@ -2970,15 +2970,15 @@ mod tests {
         let server = start_workspace_server(temp.path(), history, Some(vault), mock_api).await;
 
         // Verify Suggestion exposes draft.from, preferred_from, preferred_account_id, and ordered gmail_accounts.
-        let (status, sug_apex) = server
-            .get_auth(&format!("/api/history/local/t-apex/501/email-drafts/{msg_from_email}"))
+        let (status, sug_studio) = server
+            .get_auth(&format!("/api/history/local/t-studio/501/email-drafts/{msg_from_email}"))
             .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(sug_apex["draft"]["from"], "apexconsulting.bkk@gmail.com");
-        assert_eq!(sug_apex["preferred_from"], "apexconsulting.bkk@gmail.com");
-        assert_eq!(sug_apex["preferred_account_id"], "acc_apex");
-        assert_eq!(sug_apex["gmail_accounts"][0]["id"], "acc_apex");
-        assert_eq!(sug_apex["gmail_accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(sug_studio["draft"]["from"], "studio@example.com");
+        assert_eq!(sug_studio["preferred_from"], "studio@example.com");
+        assert_eq!(sug_studio["preferred_account_id"], "acc_studio");
+        assert_eq!(sug_studio["gmail_accounts"][0]["id"], "acc_studio");
+        assert_eq!(sug_studio["gmail_accounts"].as_array().unwrap().len(), 2);
 
         // Verify /api/email-drafts/pending exposes explicit from & preferred account for each draft.
         let (status, pending_json) = server.get_auth("/api/email-drafts/pending").await;
@@ -2991,27 +2991,27 @@ mod tests {
         assert_eq!(d_primary["preferred_account_id"], "acc_primary");
         assert_eq!(d_primary["gmail_accounts"][0]["id"], "acc_primary");
 
-        let d_apex = drafts.iter().find(|d| d["message"] == msg_from_email).unwrap();
-        assert_eq!(d_apex["from"], "apexconsulting.bkk@gmail.com");
-        assert_eq!(d_apex["preferred_from"], "apexconsulting.bkk@gmail.com");
-        assert_eq!(d_apex["preferred_account_id"], "acc_apex");
-        assert_eq!(d_apex["gmail_accounts"][0]["id"], "acc_apex");
+        let d_studio = drafts.iter().find(|d| d["message"] == msg_from_email).unwrap();
+        assert_eq!(d_studio["from"], "studio@example.com");
+        assert_eq!(d_studio["preferred_from"], "studio@example.com");
+        assert_eq!(d_studio["preferred_account_id"], "acc_studio");
+        assert_eq!(d_studio["gmail_accounts"][0]["id"], "acc_studio");
 
         // Send without account_id uses persisted explicit 'from'.
-        let (status, sent_apex) = server
+        let (status, sent_studio) = server
             .post_json(
-                &format!("/api/history/local/t-apex/501/email-drafts/{msg_from_email}/send"),
+                &format!("/api/history/local/t-studio/501/email-drafts/{msg_from_email}/send"),
                 &server.origin,
                 Some(TEST_TOKEN),
                 &json!({ "revision": 1 }),
             )
             .await;
-        assert_eq!(status, StatusCode::OK, "body: {sent_apex}");
-        assert_eq!(sent_apex["sent_account"], "apexconsulting.bkk@gmail.com");
+        assert_eq!(status, StatusCode::OK, "body: {sent_studio}");
+        assert_eq!(sent_studio["sent_account"], "studio@example.com");
 
         let (status, sent_primary) = server
             .post_json(
-                &format!("/api/history/local/t-apex/501/email-drafts/{msg_from_id}/send"),
+                &format!("/api/history/local/t-studio/501/email-drafts/{msg_from_id}/send"),
                 &server.origin,
                 Some(TEST_TOKEN),
                 &json!({ "revision": 1 }),
@@ -3031,24 +3031,24 @@ mod tests {
         let vault = Vault::fixture();
 
         seed_gmail_account(&history, &vault, "acc_primary", "primary@example.com", "Primary", true, true);
-        seed_gmail_account(&history, &vault, "acc_apex", "apexconsulting.bkk@gmail.com", "Apex", true, true);
+        seed_gmail_account(&history, &vault, "acc_studio", "studio@example.com", "Studio", true, true);
 
         let message_id = {
             let mut db = history.db().unwrap();
             db.execute("UPDATE gmail_accounts SET created_ms = 1000 WHERE id = 'acc_primary'", []).unwrap();
-            db.execute("UPDATE gmail_accounts SET created_ms = 2000 WHERE id = 'acc_apex'", []).unwrap();
-            seed_bot_launch(&db, "bot-apex", "Apex", "apex-agent", "launch-apex", "t-apex", 502, None);
+            db.execute("UPDATE gmail_accounts SET created_ms = 2000 WHERE id = 'acc_studio'", []).unwrap();
+            seed_bot_launch(&db, "bot-studio", "Studio", "studio-agent", "launch-studio", "t-studio", 502, None);
             db.execute(
                 "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms)
-                 VALUES ('acc_apex', 'Apex', 'send_only', ?1)",
+                 VALUES ('acc_studio', 'Studio', 'send_only', ?1)",
                 [now()],
             )
             .unwrap();
 
             let created = publish_for_launch(
                 &mut db,
-                "launch-apex",
-                r#"{"to":"lead@example.com","subject":"Intro","body":"Hi from Apex."}"#,
+                "launch-studio",
+                r#"{"to":"lead@example.com","subject":"Intro","body":"Hi from Example Studio."}"#,
             )
             .unwrap();
             assert!(created);
@@ -3060,30 +3060,30 @@ mod tests {
         let (mock_api, sent_payloads, mock_task) = start_mock_gmail().await;
         let server = start_workspace_server(temp.path(), history, Some(vault), mock_api).await;
 
-        // Suggestion prioritizes Apex's granted account while keeping both accounts selectable.
+        // Suggestion prioritizes Studio's granted account while keeping both accounts selectable.
         let (status, sug) = server
-            .get_auth(&format!("/api/history/local/t-apex/502/email-drafts/{message_id}"))
+            .get_auth(&format!("/api/history/local/t-studio/502/email-drafts/{message_id}"))
             .await;
         assert_eq!(status, StatusCode::OK);
         assert!(sug["draft"].get("from").is_none());
-        assert_eq!(sug["preferred_from"], "apexconsulting.bkk@gmail.com");
-        assert_eq!(sug["preferred_account_id"], "acc_apex");
-        assert_eq!(sug["gmail_accounts"][0]["id"], "acc_apex");
+        assert_eq!(sug["preferred_from"], "studio@example.com");
+        assert_eq!(sug["preferred_account_id"], "acc_studio");
+        assert_eq!(sug["gmail_accounts"][0]["id"], "acc_studio");
         assert_eq!(sug["gmail_accounts"][1]["id"], "acc_primary");
 
-        // /api/email-drafts/pending also prioritizes Apex's granted account.
+        // /api/email-drafts/pending also prioritizes Studio's granted account.
         let (status, pending_json) = server.get_auth("/api/email-drafts/pending").await;
         assert_eq!(status, StatusCode::OK);
         let d = &pending_json["drafts"][0];
-        assert_eq!(d["preferred_from"], "apexconsulting.bkk@gmail.com");
-        assert_eq!(d["preferred_account_id"], "acc_apex");
-        assert_eq!(d["gmail_accounts"][0]["id"], "acc_apex");
+        assert_eq!(d["preferred_from"], "studio@example.com");
+        assert_eq!(d["preferred_account_id"], "acc_studio");
+        assert_eq!(d["gmail_accounts"][0]["id"], "acc_studio");
         assert_eq!(d["gmail_accounts"][1]["id"], "acc_primary");
 
-        // POST .../send without account_id sends from apexconsulting.bkk@gmail.com (not primary@example.com).
+        // POST .../send without account_id sends from studio@example.com (not primary@example.com).
         let (status, sent) = server
             .post_json(
-                &format!("/api/history/local/t-apex/502/email-drafts/{message_id}/send"),
+                &format!("/api/history/local/t-studio/502/email-drafts/{message_id}/send"),
                 &server.origin,
                 Some(TEST_TOKEN),
                 &json!({ "revision": 1 }),
@@ -3091,7 +3091,7 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::OK, "body: {sent}");
         assert_eq!(sent["state"], "sent");
-        assert_eq!(sent["sent_account"], "apexconsulting.bkk@gmail.com");
+        assert_eq!(sent["sent_account"], "studio@example.com");
         assert_eq!(sent_payloads.lock().unwrap().len(), 1);
 
         mock_task.abort();
@@ -3106,7 +3106,7 @@ mod tests {
         // Legacy/no-Gmail setup: explicit from works, conflicting from+account rejected.
         {
             let mut db = history.db().unwrap();
-            seed_bot_launch(&db, "bot-apex", "Apex", "apex-agent", "launch-legacy", "t-leg", 600, None);
+            seed_bot_launch(&db, "bot-studio", "Studio", "studio-agent", "launch-legacy", "t-leg", 600, None);
             assert!(
                 publish_for_launch(
                     &mut db,
@@ -3125,7 +3125,7 @@ mod tests {
         }
 
         // Now connect Gmail accounts: sendable granted, sendable ungranted, read-only OAuth, read-grant.
-        seed_gmail_account(&history, &vault, "acc_apex", "apexconsulting.bkk@gmail.com", "Apex", true, true);
+        seed_gmail_account(&history, &vault, "acc_studio", "studio@example.com", "Studio", true, true);
         seed_gmail_account(&history, &vault, "acc_other", "other@example.com", "Other", true, true);
         seed_gmail_account(&history, &vault, "acc_ro_scope", "ro-scope@example.com", "ROScope", false, true);
         seed_gmail_account(&history, &vault, "acc_ro_grant", "ro-grant@example.com", "ROGrant", true, true);
@@ -3133,17 +3133,17 @@ mod tests {
         let mut db = history.db().unwrap();
         let ts = now();
         db.execute(
-            "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_apex', 'Apex', 'read_send', ?1)",
+            "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_studio', 'Studio', 'read_send', ?1)",
             [ts],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_ro_scope', 'Apex', 'draft_only', ?1)",
+            "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_ro_scope', 'Studio', 'draft_only', ?1)",
             [ts],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_ro_grant', 'Apex', 'read', ?1)",
+            "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_ro_grant', 'Studio', 'read', ?1)",
             [ts],
         )
         .unwrap();
@@ -3152,7 +3152,7 @@ mod tests {
         let err = publish_for_launch(
             &mut db,
             "launch-legacy",
-            "{\"to\":\"a@example.com\",\"subject\":\"S\",\"body\":\"B\",\"from\":\"apexconsulting.bkk@gmail.com\\r\\nBcc: evil@example.com\"}",
+            "{\"to\":\"a@example.com\",\"subject\":\"S\",\"body\":\"B\",\"from\":\"studio@example.com\\r\\nBcc: evil@example.com\"}",
         )
         .unwrap_err();
         assert!(err.contains("Invalid `from`"), "{err}");
@@ -3196,14 +3196,14 @@ mod tests {
 
         // Conflicting from + account rejected.
         db.execute(
-            "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_other', 'Apex', 'draft_only', ?1)",
+            "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('acc_other', 'Studio', 'draft_only', ?1)",
             [ts],
         )
         .unwrap();
         let err = publish_for_launch(
             &mut db,
             "launch-legacy",
-            r#"{"to":"a@example.com","subject":"S","body":"B","from":"apexconsulting.bkk@gmail.com","account":"acc_other"}"#,
+            r#"{"to":"a@example.com","subject":"S","body":"B","from":"studio@example.com","account":"acc_other"}"#,
         )
         .unwrap_err();
         assert!(err.contains("Conflicting"), "{err}");
@@ -3219,12 +3219,12 @@ mod tests {
             .unwrap();
         assert!(version >= 176, "expected user_version >= 176, got {version}");
 
-        seed_bot_launch(&db, "bot-apex", "Apex", "apex-agent", "launch-m176", "t-m176", 701, None);
+        seed_bot_launch(&db, "bot-studio", "Studio", "studio-agent", "launch-m176", "t-m176", 701, None);
         assert!(
             publish_for_launch(
                 &mut db,
                 "launch-m176",
-                r#"{"to":"a@example.com","subject":"Mig","body":"Body","from":"apexconsulting.bkk@gmail.com"}"#,
+                r#"{"to":"a@example.com","subject":"Mig","body":"Body","from":"studio@example.com"}"#,
             )
             .unwrap()
         );
@@ -3235,7 +3235,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(req_from.as_deref(), Some("apexconsulting.bkk@gmail.com"));
+        assert_eq!(req_from.as_deref(), Some("studio@example.com"));
 
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
         dismiss_by_message_on(&tx, msg, Some(1)).unwrap();

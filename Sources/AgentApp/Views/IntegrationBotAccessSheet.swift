@@ -515,7 +515,7 @@ struct BotAccessManagerSheet: View {
     }
 }
 
-/// Top-level "By Bot" view in IntegrationsHubView so Konrad can search a single bot (e.g. Apex)
+/// Top-level "By Bot" view in IntegrationsHubView so a user can search a single bot (e.g. Studio)
 /// and see every Gmail, Drive, Calendar, and Messaging account it has access to in one glance.
 struct IntegrationsByBotView: View {
     let bots: [String]

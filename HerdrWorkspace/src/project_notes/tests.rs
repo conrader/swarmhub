@@ -2190,24 +2190,24 @@ fn multi_word_query_prefers_exact_lex_match_over_high_in_degree_hub() {
     let mut items = vec![
         BulkImportItem {
             key: "mw-exact".into(),
-            title: "Send-as kontakt@saldora.pl pending approval".into(),
-            body: "Saldora email send-as status: DNS verified, awaiting operator approval.".into(),
-            source: "wiki/queries/sendas-kontakt-pending.md".into(),
-            provenance: Some(test_prov("wiki/queries/sendas-kontakt-pending.md")),
+            title: "Send-as contact@example.com pending approval".into(),
+            body: "Studio email send-as status: DNS verified, awaiting operator approval.".into(),
+            source: "wiki/queries/sendas-contact-pending.md".into(),
+            provenance: Some(test_prov("wiki/queries/sendas-contact-pending.md")),
         },
         BulkImportItem {
             key: "mw-hub".into(),
-            title: "Saldora launch review".into(),
-            body: "Saldora general launch readiness checklist. Email setup mentioned briefly; status TBD.".into(),
-            source: "wiki/projects/saldora-hub.md".into(),
-            provenance: Some(test_prov("wiki/projects/saldora-hub.md")),
+            title: "Studio launch review".into(),
+            body: "Studio general launch readiness checklist. Email setup mentioned briefly; status TBD.".into(),
+            source: "wiki/projects/studio-hub.md".into(),
+            provenance: Some(test_prov("wiki/projects/studio-hub.md")),
         },
     ];
     for i in 0..14 {
         items.push(BulkImportItem {
             key: format!("mw-ref-{i}"),
             title: format!("Ref {i}"),
-            body: "See [[saldora-hub]] for project overview.".into(),
+            body: "See [[studio-hub]] for project overview.".into(),
             source: format!("wiki/notes/mw-ref-{i}.md"),
             provenance: Some(test_prov(&format!("wiki/notes/mw-ref-{i}.md"))),
         });
@@ -2218,7 +2218,7 @@ fn multi_word_query_prefers_exact_lex_match_over_high_in_degree_hub() {
     let resp = retrieval::search_with_vector(
         &db,
         1,
-        "Saldora email send-as status",
+        "Studio email send-as status",
         retrieval::SearchOptions::default(),
         &embedder::QueryVector::Disabled,
         None,
@@ -2227,7 +2227,7 @@ fn multi_word_query_prefers_exact_lex_match_over_high_in_degree_hub() {
     assert!(!resp.hits.is_empty());
     assert_eq!(
         resp.hits[0].source_id.as_deref(),
-        Some("wiki/queries/sendas-kontakt-pending.md"),
+        Some("wiki/queries/sendas-contact-pending.md"),
         "exact multi-word match must beat higher in-degree hub"
     );
 }

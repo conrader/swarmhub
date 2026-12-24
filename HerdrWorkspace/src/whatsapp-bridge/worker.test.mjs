@@ -60,17 +60,17 @@ test("parseArgs and normalizeChatName handle ingest-groups and raw JIDs", () => 
     parseArgs(["node", "worker.mjs"], {}).ingestGroups,
     true,
   );
-  assert.equal(normalizeChatName("120363431844113705@g.us", "120363431844113705@g.us"), null);
-  assert.equal(normalizeChatName("120363431844113705@g.us", "  saldora.pl  "), "saldora.pl");
+  assert.equal(normalizeChatName("120363000000000105@g.us", "120363000000000105@g.us"), null);
+  assert.equal(normalizeChatName("120363000000000105@g.us", "  studio.example  "), "studio.example");
 });
 
 test("connection open fetches participating groups and emits chat_metadata after connected", async () => {
   const events = [];
   const { sock, getFetchAllCalls } = makeFakeSock({
     participating: {
-      "120363431844113705@g.us": {
-        id: "120363431844113705@g.us",
-        subject: "saldora.pl",
+      "120363000000000105@g.us": {
+        id: "120363000000000105@g.us",
+        subject: "studio.example",
       },
       "120363000000000000@g.us": {
         id: "120363000000000000@g.us",
@@ -99,8 +99,8 @@ test("connection open fetches participating groups and emits chat_metadata after
     },
     {
       type: "chat_metadata",
-      jid: "120363431844113705@g.us",
-      name: "saldora.pl",
+      jid: "120363000000000105@g.us",
+      name: "studio.example",
       is_group: true,
     },
   ]);
@@ -110,19 +110,19 @@ test("connection open fetches participating groups and emits chat_metadata after
     messages: [
       {
         key: {
-          remoteJid: "120363431844113705@g.us",
+          remoteJid: "120363000000000105@g.us",
           id: "m1",
           fromMe: false,
           participant: "48500111222@s.whatsapp.net",
         },
         pushName: "Konrad",
-        message: { conversation: "KRS\n0001285704" },
+        message: { conversation: "REF\n0000000123" },
         messageTimestamp: 1700000000,
       },
     ],
   });
   assert.equal(events[2].type, "message");
-  assert.equal(events[2].chat_name, "saldora.pl");
+  assert.equal(events[2].chat_name, "studio.example");
 });
 
 test("groupFetchAllParticipating failure is safely caught", async () => {
@@ -150,7 +150,7 @@ test("ingestGroups=false skips participating group fetch until enabled", async (
   const events = [];
   const { sock, getFetchAllCalls, metadataCalls } = makeFakeSock({
     participating: {
-      "120363431844113705@g.us": { id: "120363431844113705@g.us", subject: "saldora.pl" },
+      "120363000000000105@g.us": { id: "120363000000000105@g.us", subject: "studio.example" },
     },
     metadataByJid: {
       "120363999999999999@g.us": { id: "120363999999999999@g.us", subject: "Other Group" },
@@ -165,7 +165,7 @@ test("ingestGroups=false skips participating group fetch until enabled", async (
   controller.attachSocketEvents(sock);
 
   await controller.onConnectionOpen({ jid: sock.user.id, phone: "+48111222333" });
-  sock.ev.emit("groups.upsert", [{ id: "120363431844113705@g.us", subject: "saldora.pl" }]);
+  sock.ev.emit("groups.upsert", [{ id: "120363000000000105@g.us", subject: "studio.example" }]);
   sock.ev.emit("messages.upsert", {
     messages: [
       {
@@ -186,7 +186,7 @@ test("ingestGroups=false skips participating group fetch until enabled", async (
   assert.equal(getFetchAllCalls(), 1);
   assert.deepEqual(
     events.filter((e) => e.type === "chat_metadata"),
-    [{ type: "chat_metadata", jid: "120363431844113705@g.us", name: "saldora.pl", is_group: true }],
+    [{ type: "chat_metadata", jid: "120363000000000105@g.us", name: "studio.example", is_group: true }],
   );
 });
 

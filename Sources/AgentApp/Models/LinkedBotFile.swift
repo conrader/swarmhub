@@ -5,7 +5,7 @@ import Foundation
 struct LinkedBotFiles: Equatable, Sendable {
     let serverID: String
     let botID: UUID
-    /// The server's `workspace_root` (e.g. `/Users/konrad/swarmhub-agents`), when known from `/api/workspace`.
+    /// The server's `workspace_root` (e.g. `/Users/example/swarmhub-agents`), when known from `/api/workspace`.
     var workspaceRoot: String? = nil
     /// Optional granted project directories on the server for local/project resolution.
     var projectDirectories: [String] = []

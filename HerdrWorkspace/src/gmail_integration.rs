@@ -7786,7 +7786,7 @@ mod tests {
 
     #[test]
     fn list_sendable_accounts_for_draft_prioritizes_explicit_then_send_then_draft_then_other() {
-        let (_scratch, history) = crate::bots::testing::journal(&["Apex"]);
+        let (_scratch, history) = crate::bots::testing::journal(&["Studio"]);
         let vault = Vault::fixture();
         seed_account(
             &history,
@@ -7809,9 +7809,9 @@ mod tests {
         seed_account(
             &history,
             &vault,
-            "acc_apex",
-            "apexconsulting.bkk@gmail.com",
-            "Apex",
+            "acc_studio",
+            "studio@example.com",
+            "Studio",
             "read_send",
             true,
         );
@@ -7829,34 +7829,34 @@ mod tests {
             )
             .unwrap();
             db.execute(
-                "UPDATE gmail_accounts SET created_ms = 3000 WHERE id = 'acc_apex'",
+                "UPDATE gmail_accounts SET created_ms = 3000 WHERE id = 'acc_studio'",
                 [],
             )
             .unwrap();
         }
 
-        // Apex has read on primary, draft_only on acc_draft, and send_only on acc_apex (created last).
-        seed_grant(&history, "acc_primary", "Apex", "read");
-        seed_grant(&history, "acc_draft", "Apex", "draft_only");
-        seed_grant(&history, "acc_apex", "Apex", "send_only");
+        // Studio has read on primary, draft_only on acc_draft, and send_only on acc_studio (created last).
+        seed_grant(&history, "acc_primary", "Studio", "read");
+        seed_grant(&history, "acc_draft", "Studio", "draft_only");
+        seed_grant(&history, "acc_studio", "Studio", "send_only");
 
         let db = history.db().unwrap();
 
         let (ordered, preferred) =
-            list_sendable_accounts_for_draft(&db, None, Some(("Apex", None)), None).unwrap();
+            list_sendable_accounts_for_draft(&db, None, Some(("Studio", None)), None).unwrap();
         assert_eq!(
             preferred.as_ref().map(|a| a.email.as_str()),
-            Some("apexconsulting.bkk@gmail.com")
+            Some("studio@example.com")
         );
         let ids: Vec<&str> = ordered.iter().map(|a| a.id.as_str()).collect();
         // send_only > draft_only > other sendable (read grant does not prioritize over send/draft)
-        assert_eq!(ids, vec!["acc_apex", "acc_draft", "acc_primary"]);
+        assert_eq!(ids, vec!["acc_studio", "acc_draft", "acc_primary"]);
 
         // Explicit requested_from overrides bot grant default while preserving all 3 accounts.
         let (ordered_explicit, preferred_explicit) = list_sendable_accounts_for_draft(
             &db,
             Some("draft@example.com"),
-            Some(("Apex", None)),
+            Some(("Studio", None)),
             None,
         )
         .unwrap();
@@ -7865,6 +7865,6 @@ mod tests {
             Some("acc_draft")
         );
         let ids_explicit: Vec<&str> = ordered_explicit.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids_explicit, vec!["acc_draft", "acc_apex", "acc_primary"]);
+        assert_eq!(ids_explicit, vec!["acc_draft", "acc_studio", "acc_primary"]);
     }
 }

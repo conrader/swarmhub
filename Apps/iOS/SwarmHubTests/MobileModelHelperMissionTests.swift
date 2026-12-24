@@ -492,7 +492,7 @@ struct MobileModelHelperMissionTests {
         #expect(savedMission?.objective == "Ship mobile parity daily")
         #expect(savedMission?.dailyBudgetUsd == 8.0)
 
-        try await api.noteMission(bot: "bot-42", text: "Prioritize iOS tests on mini-m4")
+        try await api.noteMission(bot: "bot-42", text: "Prioritize iOS tests on build-host")
 
         let loadedGoal = try #require(try await api.goal(bot: "bot-42"))
         #expect(loadedGoal.id == 19)
@@ -518,7 +518,7 @@ struct MobileModelHelperMissionTests {
         #expect(missionPayload["wake_mode"] as? String == "self_timer")
 
         let notePayload = try jsonObject(recorded[1].body)
-        #expect(notePayload["text"] as? String == "Prioritize iOS tests on mini-m4")
+        #expect(notePayload["text"] as? String == "Prioritize iOS tests on build-host")
 
         let startGoalPayload = try jsonObject(recorded[3].body)
         #expect(startGoalPayload["objective"] as? String == "Ship mobile parity")

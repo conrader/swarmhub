@@ -1920,7 +1920,7 @@ mod tests {
     fn agy_shadow_home_pins_xdg_state_home_within_unix_socket_limit() {
         const MACOS_SUN_PATH_LIMIT: usize = 103;
 
-        let real_home = FilePath::new("/Users/konradsierzputowski");
+        let real_home = FilePath::new("/Users/example-test-user01");
         let shadow_home = real_home
             .join(".local/state/swarmhub-herdr/ai-accounts/4a8dc985a444");
 

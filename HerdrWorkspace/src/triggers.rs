@@ -3727,16 +3727,16 @@ mod tests {
     fn payload_chat_key_extracts_normalized_key_in_priority_order() {
         // Live payload shapes (#31, #34, #36).
         assert_eq!(
-            payload_chat_key(&json!({"chatId": "120363431537039611@g.us"})).as_deref(),
-            Some("120363431537039611@g.us")
+            payload_chat_key(&json!({"chatId": "120363000000000101@g.us"})).as_deref(),
+            Some("120363000000000101@g.us")
         );
         assert_eq!(
-            payload_chat_key(&json!({"chat_jid": "82863693271116@lid"})).as_deref(),
-            Some("82863693271116@lid")
+            payload_chat_key(&json!({"chat_jid": "10000000000001@lid"})).as_deref(),
+            Some("10000000000001@lid")
         );
         assert_eq!(
-            payload_chat_key(&json!({"chatId": "2646085754923@lid"})).as_deref(),
-            Some("2646085754923@lid")
+            payload_chat_key(&json!({"chatId": "1000000000002@lid"})).as_deref(),
+            Some("1000000000002@lid")
         );
         // Priority order: chatId > chat_jid > chat_id > chatJid > channel_id > channelId.
         assert_eq!(
@@ -3750,8 +3750,8 @@ mod tests {
         );
         // Blank/whitespace higher-priority field falls through to next non-empty field.
         assert_eq!(
-            payload_chat_key(&json!({"chatId": "   ", "chat_jid": "82863693271116@LID"})).as_deref(),
-            Some("82863693271116@lid")
+            payload_chat_key(&json!({"chatId": "   ", "chat_jid": "10000000000001@LID"})).as_deref(),
+            Some("10000000000001@lid")
         );
         assert_eq!(
             payload_chat_key(&json!({"chat_id": "Chat_Three"})).as_deref(),
@@ -3822,7 +3822,7 @@ mod tests {
             &wa1,
             "a1",
             "normal",
-            json!({"chatId": "120363431537039611@g.us", "quiet": true, "body": "chatA msg 1"}),
+            json!({"chatId": "120363000000000101@g.us", "quiet": true, "body": "chatA msg 1"}),
         );
         let ev_b1 = fire_with(
             &history,
@@ -3830,7 +3830,7 @@ mod tests {
             &wa1,
             "b1",
             "normal",
-            json!({"chatId": "82863693271116@lid", "quiet": true, "body": "chatB msg 1"}),
+            json!({"chatId": "10000000000001@lid", "quiet": true, "body": "chatB msg 1"}),
         );
         // Second event on chatA (with uppercase + whitespace) coalesces into chatA's existing batch!
         let ev_a2 = fire_with(
@@ -3839,7 +3839,7 @@ mod tests {
             &wa1,
             "a2",
             "normal",
-            json!({"chatId": "  120363431537039611@G.US ", "quiet": true, "body": "chatA msg 2"}),
+            json!({"chatId": "  120363000000000101@G.US ", "quiet": true, "body": "chatA msg 2"}),
         );
         // Same chat key on a DIFFERENT steer trigger (#34 with chat_jid) gets its own batch!
         let ev_other_t = fire_with(
@@ -3848,7 +3848,7 @@ mod tests {
             &wa2,
             "t2-a1",
             "normal",
-            json!({"chat_jid": "120363431537039611@g.us", "quiet": true, "body": "other trigger"}),
+            json!({"chat_jid": "120363000000000101@g.us", "quiet": true, "body": "other trigger"}),
         );
         // Non-steer trigger stays in its own normal batch without mixing with any steer batch.
         let ev_norm = fire_with(
@@ -3857,7 +3857,7 @@ mod tests {
             &normal,
             "n1",
             "normal",
-            json!({"chatId": "120363431537039611@g.us", "body": "normal event"}),
+            json!({"chatId": "120363000000000101@g.us", "body": "normal event"}),
         );
 
         let rows = wakes(&history, "comms-id");
@@ -3882,21 +3882,21 @@ mod tests {
             batch_steer_scopes(&db, b_a).unwrap(),
             BTreeSet::from([SteerScope {
                 trigger_id: wa1.id,
-                chat_key: Some("120363431537039611@g.us".into()),
+                chat_key: Some("120363000000000101@g.us".into()),
             }])
         );
         assert_eq!(
             batch_steer_scopes(&db, b_b).unwrap(),
             BTreeSet::from([SteerScope {
                 trigger_id: wa1.id,
-                chat_key: Some("82863693271116@lid".into()),
+                chat_key: Some("10000000000001@lid".into()),
             }])
         );
         assert_eq!(
             batch_steer_scopes(&db, b_other_t).unwrap(),
             BTreeSet::from([SteerScope {
                 trigger_id: wa2.id,
-                chat_key: Some("120363431537039611@g.us".into()),
+                chat_key: Some("120363000000000101@g.us".into()),
             }])
         );
         assert!(is_steer_batch(&db, b_a).unwrap());
@@ -3910,7 +3910,7 @@ mod tests {
             batch_steer_scopes(&db, b_a).unwrap(),
             BTreeSet::from([SteerScope {
                 trigger_id: wa1.id,
-                chat_key: Some("120363431537039611@g.us".into()),
+                chat_key: Some("120363000000000101@g.us".into()),
             }])
         );
         let b_b_delivered: Option<i64> = db

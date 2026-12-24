@@ -187,12 +187,12 @@ struct IntegrationsHubTests {
 
     @Test func reconnectGoalHandlesExpiredAndHealthyAccountsInPlace() {
         var expired = IntegrationAccount(
-            id: "apex",
-            name: "apexconsulting.bkk@gmail.com",
+            id: "studio",
+            name: "studio@example.com",
             enabled: true,
             updatedMs: 100,
             elevatedAccess: true,
-            grants: ["Apex": .readSend],
+            grants: ["Alpha": .readSend],
             lastError: "Token expired"
         )
         let repairGoal = IntegrationOAuthGoal.reconnect(account: expired, requireElevated: true)
@@ -222,16 +222,16 @@ struct IntegrationsHubTests {
     }
 
     @Test func botAccessPlanFiltersAndSortsGrantedFirstAcross35Bots() {
-        let bots = (1...35).map { String(format: "Bot-%02d", $0) } + ["Apex", "Jarvis"]
+        let bots = (1...35).map { String(format: "Bot-%02d", $0) } + ["Alpha", "Jarvis"]
         let acct = IntegrationAccount(
             id: "gm-1",
-            name: "apexconsulting.bkk@gmail.com",
+            name: "studio@example.com",
             enabled: true,
             updatedMs: 1,
             elevatedAccess: true,
             grants: [
                 "Bot-25": .read,
-                "Apex": .readSend,
+                "Alpha": .readSend,
                 "Bot-03": .readDraft,
                 "Jarvis": .none,
             ]
@@ -244,17 +244,17 @@ struct IntegrationsHubTests {
 
         // All: granted bots appear first (alphabetical), followed by ungranted (alphabetical).
         let allSorted = IntegrationBotAccessPlan.filteredBots(bots, in: acct, filter: .all, query: "")
-        #expect(Array(allSorted.prefix(3)) == ["Apex", "Bot-03", "Bot-25"])
+        #expect(Array(allSorted.prefix(3)) == ["Alpha", "Bot-03", "Bot-25"])
         #expect(allSorted[3] == "Bot-01")
         #expect(allSorted.last == "Jarvis")
 
         // Segmented filters
-        #expect(IntegrationBotAccessPlan.filteredBots(bots, in: acct, filter: .granted, query: "") == ["Apex", "Bot-03", "Bot-25"])
+        #expect(IntegrationBotAccessPlan.filteredBots(bots, in: acct, filter: .granted, query: "") == ["Alpha", "Bot-03", "Bot-25"])
         #expect(IntegrationBotAccessPlan.filteredBots(bots, in: acct, filter: .noAccess, query: "").count == 34)
-        #expect(!IntegrationBotAccessPlan.filteredBots(bots, in: acct, filter: .noAccess, query: "").contains("Apex"))
+        #expect(!IntegrationBotAccessPlan.filteredBots(bots, in: acct, filter: .noAccess, query: "").contains("Alpha"))
 
         // Instant search across 35+ bots
-        #expect(IntegrationBotAccessPlan.filteredBots(bots, in: acct, filter: .all, query: "ap") == ["Apex"])
+        #expect(IntegrationBotAccessPlan.filteredBots(bots, in: acct, filter: .all, query: "al") == ["Alpha"])
         #expect(IntegrationBotAccessPlan.filteredBots(bots, in: acct, filter: .all, query: "25") == ["Bot-25"])
         #expect(IntegrationBotAccessPlan.filteredBots(bots, in: acct, filter: .granted, query: "jar") == [])
 
@@ -262,26 +262,26 @@ struct IntegrationsHubTests {
         let grantRead = IntegrationBotAccessPlan.grantReadToUngranted(for: bots, in: acct)
         #expect(grantRead.count == 34)
         #expect(grantRead.allSatisfy { $0.access == .read })
-        #expect(!grantRead.contains { $0.bot == "Apex" || $0.bot == "Bot-03" || $0.bot == "Bot-25" })
+        #expect(!grantRead.contains { $0.bot == "Alpha" || $0.bot == "Bot-03" || $0.bot == "Bot-25" })
 
         // "By Bot" overview aggregates active grants across providers.
         let driveAcct = IntegrationAccount(
             id: "gd-1",
-            name: "apexconsulting.bkk@gmail.com",
+            name: "studio@example.com",
             enabled: true,
             updatedMs: 1,
             elevatedAccess: true,
-            grants: ["Apex": .readWrite],
+            grants: ["Alpha": .readWrite],
             lastError: "Expired"
         )
         let listings: [IntegrationProvider: IntegrationListing] = [
             .gmail: IntegrationListing(ready: true, accounts: [acct]),
             .drive: IntegrationListing(ready: true, accounts: [driveAcct]),
         ]
-        let apexGrants = IntegrationBotAccessPlan.grants(for: "Apex", in: listings)
-        #expect(apexGrants.count == 2)
-        #expect(apexGrants.first { $0.provider == .gmail }?.access == .readSend)
-        #expect(apexGrants.first { $0.provider == .drive }?.needsAttention == true)
+        let alphaGrants = IntegrationBotAccessPlan.grants(for: "Alpha", in: listings)
+        #expect(alphaGrants.count == 2)
+        #expect(alphaGrants.first { $0.provider == .gmail }?.access == .readSend)
+        #expect(alphaGrants.first { $0.provider == .drive }?.needsAttention == true)
         #expect(IntegrationBotAccessPlan.grants(for: "Jarvis", in: listings).isEmpty)
     }
 

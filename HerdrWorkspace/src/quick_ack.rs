@@ -1017,7 +1017,7 @@ mod tests {
         }
         for fine in [
             "I'll add it after signing.",
-            "I will look at /Users/konradsierzputowski/swarmhub-agents/ada/notes now.",
+            "I will look at /Users/example/swarmhub-agents/ada/notes now.",
             "See https://example.com/docs/getting-started/quick-install-guide?x=1 soon.",
             "I will handle the task-list and ask-me items; sk-i is fine.",
             "I'll check the supercalifragilisticexpialidocious file now.",

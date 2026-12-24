@@ -62,7 +62,7 @@ private final class MediaLinkMockURLProtocol: URLProtocol, @unchecked Sendable {
 
 @Suite struct WorkspaceFileLinksTests {
     private let botID = "264AA7D8-3C46-48C1-974A-D13023343A35"
-    private let workspaceRoot = "/Users/konrad/swarmhub-agents"
+    private let workspaceRoot = "/Users/example/swarmhub-agents"
     private let serverBase = URL(string: "https://workstation.tail1234.ts.net:8444")!
 
     @Test func classifiesImagesVideosHTMLTextAndDocuments() {
@@ -97,13 +97,13 @@ private final class MediaLinkMockURLProtocol: URLProtocol, @unchecked Sendable {
 
     @Test func resolvesFileURLsWorkspacePathsAPIRoutesAndExternalLinks() throws {
         // file:// absolute link -> linked bot file
-        let fileURL = try #require(URL(string: "file:///Users/konrad/swarmhub-agents/264aa7d8-3c46-48c1-974a-d13023343a35/clip.mp4"))
+        let fileURL = try #require(URL(string: "file:///Users/example/swarmhub-agents/264aa7d8-3c46-48c1-974a-d13023343a35/clip.mp4"))
         #expect(
             ChatLinkResolver.resolve(fileURL, botID: botID, workspaceRoot: workspaceRoot, serverBaseURL: serverBase)
                 == .openFile(
                     .linkedBotFile(
                         botID: botID,
-                        path: "/Users/konrad/swarmhub-agents/264aa7d8-3c46-48c1-974a-d13023343a35/clip.mp4"
+                        path: "/Users/example/swarmhub-agents/264aa7d8-3c46-48c1-974a-d13023343a35/clip.mp4"
                     ),
                     kind: .video(nativelyPlayable: true)
                 )
@@ -116,7 +116,7 @@ private final class MediaLinkMockURLProtocol: URLProtocol, @unchecked Sendable {
                 == .openFile(
                     .linkedBotFile(
                         botID: botID,
-                        path: "/Users/konrad/swarmhub-agents/264aa7d8-3c46-48c1-974a-d13023343a35/reports/q4-dashboard.html"
+                        path: "/Users/example/swarmhub-agents/264aa7d8-3c46-48c1-974a-d13023343a35/reports/q4-dashboard.html"
                     ),
                     kind: .html
                 )
@@ -133,13 +133,13 @@ private final class MediaLinkMockURLProtocol: URLProtocol, @unchecked Sendable {
         )
 
         // Bare absolute path to PDF
-        let absPDF = try #require(URL(string: "/Users/konrad/swarmhub-agents/264aa7d8-3c46-48c1-974a-d13023343a35/brief.pdf"))
+        let absPDF = try #require(URL(string: "/Users/example/swarmhub-agents/264aa7d8-3c46-48c1-974a-d13023343a35/brief.pdf"))
         #expect(
             ChatLinkResolver.resolve(absPDF, botID: botID, workspaceRoot: workspaceRoot, serverBaseURL: serverBase)
                 == .openFile(
                     .linkedBotFile(
                         botID: botID,
-                        path: "/Users/konrad/swarmhub-agents/264aa7d8-3c46-48c1-974a-d13023343a35/brief.pdf"
+                        path: "/Users/example/swarmhub-agents/264aa7d8-3c46-48c1-974a-d13023343a35/brief.pdf"
                     ),
                     kind: .document
                 )
@@ -265,7 +265,7 @@ private final class MediaLinkMockURLProtocol: URLProtocol, @unchecked Sendable {
 
         let target = WorkspaceFileTarget.linkedBotFile(
             botID: botID,
-            path: "/Users/konrad/swarmhub-agents/\(botID.lowercased())/R&D clip.mp4"
+            path: "/Users/example/swarmhub-agents/\(botID.lowercased())/R&D clip.mp4"
         )
         let probed = try await mock.api.probeVideo(for: target)
         #expect(probed.length == total)
@@ -333,7 +333,7 @@ private final class MediaLinkMockURLProtocol: URLProtocol, @unchecked Sendable {
 
         let target = WorkspaceFileTarget.linkedBotFile(
             botID: botID,
-            path: "/Users/konrad/swarmhub-agents/\(botID.lowercased())/quarterly report.html"
+            path: "/Users/example/swarmhub-agents/\(botID.lowercased())/quarterly report.html"
         )
         let downloaded = try await mock.api.fileData(for: target)
         #expect(downloaded.filename == "quarterly report.html")
@@ -429,7 +429,7 @@ private final class MediaLinkMockURLProtocol: URLProtocol, @unchecked Sendable {
 
         let target = WorkspaceFileTarget.linkedBotFile(
             botID: botID,
-            path: "/Users/konrad/swarmhub-agents/\(botID.lowercased())/recording.webm"
+            path: "/Users/example/swarmhub-agents/\(botID.lowercased())/recording.webm"
         )
         let probed = try await mock.api.probeVideo(for: target)
         #expect(!probed.nativelyPlayable)
@@ -464,7 +464,7 @@ private final class MediaLinkMockURLProtocol: URLProtocol, @unchecked Sendable {
 
         let target = WorkspaceFileTarget.linkedBotFile(
             botID: botID,
-            path: "/Users/konrad/swarmhub-agents/\(botID.lowercased())/empty-chunk.mp4"
+            path: "/Users/example/swarmhub-agents/\(botID.lowercased())/empty-chunk.mp4"
         )
         let probed = ProbedWorkspaceVideo(
             target: target,

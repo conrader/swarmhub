@@ -137,45 +137,45 @@ struct EmailDraftCardsTests {
           "revision": 1,
           "draft": {
             "to": "client@example.com",
-            "subject": "Apex Proposal",
-            "body": "Hello from Apex.",
-            "from": "apexconsulting.bkk@gmail.com"
+            "subject": "Studio Proposal",
+            "body": "Hello from Example Studio.",
+            "from": "studio@example.com"
           },
           "comms": false,
-          "preferred_from": "apexconsulting.bkk@gmail.com",
-          "preferred_account_id": "acc_apex",
+          "preferred_from": "studio@example.com",
+          "preferred_account_id": "acc_studio",
           "gmail_accounts": [
             {"id": "acc_primary", "email": "primary@example.com", "label": "Primary"},
-            {"id": "acc_apex", "email": "apexconsulting.bkk@gmail.com", "label": "Apex"}
+            {"id": "acc_studio", "email": "studio@example.com", "label": "Example Studio"}
           ]
         }
         """
         let suggestion = try WorkspaceAPI.decoder.decode(EmailDraftSuggestion.self, from: Data(suggestionJSON.utf8))
-        #expect(suggestion.draft?.from == "apexconsulting.bkk@gmail.com")
-        #expect(suggestion.preferredFrom == "apexconsulting.bkk@gmail.com")
-        #expect(suggestion.preferredAccountId == "acc_apex")
-        #expect(suggestion.preferredAccountID == "acc_apex")
+        #expect(suggestion.draft?.from == "studio@example.com")
+        #expect(suggestion.preferredFrom == "studio@example.com")
+        #expect(suggestion.preferredAccountId == "acc_studio")
+        #expect(suggestion.preferredAccountID == "acc_studio")
 
         let pendingJSON = """
         {
           "drafts": [
             {
               "message": 901,
-              "bot_id": "bot-apex",
-              "bot_name": "Apex",
-              "session": {"core": "local", "address": "t-apex", "created_ms": 1700000000000},
+              "bot_id": "bot-studio",
+              "bot_name": "Studio",
+              "session": {"core": "local", "address": "t-studio", "created_ms": 1700000000000},
               "state": "suggested",
               "revision": 1,
               "created_ms": 1700000005000,
-              "preferred_from": "apexconsulting.bkk@gmail.com",
-              "preferred_account_id": "acc_apex",
+              "preferred_from": "studio@example.com",
+              "preferred_account_id": "acc_studio",
               "to": ["lead@example.com"],
               "subject": "Intro",
               "body_preview": "Hi there",
               "body": "Hi there",
               "gmail_accounts": [
                 {"id": "acc_primary", "email": "primary@example.com", "label": "Primary"},
-                {"id": "acc_apex", "email": "apexconsulting.bkk@gmail.com", "label": "Apex"}
+                {"id": "acc_studio", "email": "studio@example.com", "label": "Example Studio"}
               ]
             }
           ]
@@ -186,9 +186,9 @@ struct EmailDraftCardsTests {
             WorkspaceAPI.decoder.decode(Envelope.self, from: Data(pendingJSON.utf8)).drafts.first
         )
         #expect(pending.from == nil)
-        #expect(pending.preferredFrom == "apexconsulting.bkk@gmail.com")
-        #expect(pending.preferredAccountId == "acc_apex")
-        #expect(pending.preferredAccountID == "acc_apex")
+        #expect(pending.preferredFrom == "studio@example.com")
+        #expect(pending.preferredAccountId == "acc_studio")
+        #expect(pending.preferredAccountID == "acc_studio")
     }
 
     @Test func mapsHistoryEmailDraftItemsIntoTranscriptLines() throws {

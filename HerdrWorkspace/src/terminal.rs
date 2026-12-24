@@ -147,9 +147,9 @@ fn forwarded_terminal_accepts_its_assets_and_same_origin_attach() {
 #[cfg(test)]
 #[test]
 fn forwarded_resource_accepts_configured_remote_host_over_https() {
-    let remote_hosts = vec!["sb.tail9861ea.ts.net:8444".to_string()];
+    let remote_hosts = vec!["box.tail1234.ts.net:8444".to_string()];
     let mut headers = HeaderMap::new();
-    headers.insert(header::HOST, "sb.tail9861ea.ts.net:8444".parse().unwrap());
+    headers.insert(header::HOST, "box.tail1234.ts.net:8444".parse().unwrap());
     assert!(forwarded_resource("/chat-terminal", &headers, &remote_hosts));
     assert!(forwarded_resource("/terminal-preview", &headers, &remote_hosts));
     assert!(forwarded_resource("/vendor/xterm.js", &headers, &remote_hosts));
@@ -158,7 +158,7 @@ fn forwarded_resource_accepts_configured_remote_host_over_https() {
     assert!(!forwarded_resource("/attach/t1/5", &headers, &remote_hosts));
     assert!(!forwarded_resource("/desktop/session/abc", &headers, &remote_hosts));
     // http:// scheme or mismatched Origin is rejected for remote hosts.
-    headers.insert(header::ORIGIN, "http://sb.tail9861ea.ts.net:8444".parse().unwrap());
+    headers.insert(header::ORIGIN, "http://box.tail1234.ts.net:8444".parse().unwrap());
     assert!(!forwarded_resource("/attach/t1/5", &headers, &remote_hosts));
     assert!(!forwarded_resource("/desktop/session/abc", &headers, &remote_hosts));
     headers.insert(header::ORIGIN, "https://evil.ts.net:8444".parse().unwrap());
@@ -166,13 +166,13 @@ fn forwarded_resource_accepts_configured_remote_host_over_https() {
     headers.insert("x-swarmhub-terminal-preview", "1".parse().unwrap());
     assert!(!forwarded_resource("/api/agents/t1/5/geometry", &headers, &remote_hosts));
     // Matching https://{host} Origin is accepted for attach, desktop session, and preview geometry.
-    headers.insert(header::ORIGIN, "https://sb.tail9861ea.ts.net:8444".parse().unwrap());
+    headers.insert(header::ORIGIN, "https://box.tail1234.ts.net:8444".parse().unwrap());
     assert!(forwarded_resource("/attach/t1/5", &headers, &remote_hosts));
     assert!(forwarded_resource("/desktop/session/abc", &headers, &remote_hosts));
     assert!(forwarded_resource("/api/agents/t1/5/geometry", &headers, &remote_hosts));
     // Unconfigured remote host is rejected even with matching Origin.
-    headers.insert(header::HOST, "other.tail9861ea.ts.net:8444".parse().unwrap());
-    headers.insert(header::ORIGIN, "https://other.tail9861ea.ts.net:8444".parse().unwrap());
+    headers.insert(header::HOST, "other.tail1234.ts.net:8444".parse().unwrap());
+    headers.insert(header::ORIGIN, "https://other.tail1234.ts.net:8444".parse().unwrap());
     assert!(!forwarded_resource("/attach/t1/5", &headers, &remote_hosts));
     assert!(!forwarded_resource("/desktop/session/abc", &headers, &remote_hosts));
     assert!(!forwarded_resource("/chat-terminal", &headers, &remote_hosts));
@@ -181,11 +181,11 @@ fn forwarded_resource_accepts_configured_remote_host_over_https() {
 #[cfg(test)]
 #[test]
 fn default_csp_includes_wss_for_configured_remote_host() {
-    let remote_hosts = vec!["sb.tail9861ea.ts.net:8444".to_string()];
+    let remote_hosts = vec!["box.tail1234.ts.net:8444".to_string()];
     let mut headers = HeaderMap::new();
-    headers.insert(header::HOST, "sb.tail9861ea.ts.net:8444".parse().unwrap());
+    headers.insert(header::HOST, "box.tail1234.ts.net:8444".parse().unwrap());
     let csp = crate::default_csp(8787, &headers, &remote_hosts);
-    assert!(csp.contains("connect-src 'self' ws://127.0.0.1:8787 ws://localhost:8787 wss://sb.tail9861ea.ts.net:8444;"));
+    assert!(csp.contains("connect-src 'self' ws://127.0.0.1:8787 ws://localhost:8787 wss://box.tail1234.ts.net:8444;"));
 
     headers.insert(header::HOST, "unconfigured.ts.net:8444".parse().unwrap());
     let unconfigured = crate::default_csp(8787, &headers, &remote_hosts);

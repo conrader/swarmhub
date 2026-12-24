@@ -2611,7 +2611,7 @@ pub(crate) mod mock {
             1001,
         );
 
-        let group_jid = "120363431844113705@g.us";
+        let group_jid = "120363000000000105@g.us";
         // First message arrives before group metadata -> stored with raw JID as fallback name.
         bridge.handle_event(
             "acc1",
@@ -2623,7 +2623,7 @@ pub(crate) mod mock {
                 sender_jid: "48500111222@s.whatsapp.net".into(),
                 sender_name: "Konrad".into(),
                 from_me: false,
-                body: "KRS\n0001285704".into(),
+                body: "REF\n0000000123".into(),
                 media_type: None,
                 timestamp_ms: 2000,
                 raw_json: None,
@@ -2644,7 +2644,7 @@ pub(crate) mod mock {
 
         // NDJSON chat_metadata event upgrades raw JID to real group subject.
         let event: WorkerEvent = serde_json::from_str(
-            r#"{"type":"chat_metadata","jid":"120363431844113705@g.us","name":"saldora.pl","is_group":true}"#,
+            r#"{"type":"chat_metadata","jid":"120363000000000105@g.us","name":"studio.example","is_group":true}"#,
         )
         .unwrap();
         bridge.handle_event("acc1", event.clone(), 2100);
@@ -2658,7 +2658,7 @@ pub(crate) mod mock {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!(name_after, "saldora.pl");
+        assert_eq!(name_after, "studio.example");
         assert_eq!(last_ms, Some(2000));
         assert_eq!(unread, 1);
 
@@ -2700,7 +2700,7 @@ pub(crate) mod mock {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(name_final, "saldora.pl");
+        assert_eq!(name_final, "studio.example");
 
         // Whitespace-padded chat_jid is trimmed consistently across storage and trigger forwarding.
         let padded_jid = format!("  {group_jid}  ");
@@ -2760,7 +2760,7 @@ pub(crate) mod mock {
                 "acc-trim",
                 WorkerEvent::ChatMetadata {
                     jid: group_jid.into(),
-                    name: "saldora.pl".into(),
+                    name: "studio.example".into(),
                     is_group: true,
                 },
                 1002,
@@ -2794,7 +2794,7 @@ pub(crate) mod mock {
             let events = crate::triggers::events(&db, trigger_id, 10).unwrap();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].payload["chat_jid"], group_jid);
-            assert_eq!(events[0].payload["chat_name"], "saldora.pl");
+            assert_eq!(events[0].payload["chat_name"], "studio.example");
             assert_eq!(events[0].payload["is_group"], true);
             b.name
         };

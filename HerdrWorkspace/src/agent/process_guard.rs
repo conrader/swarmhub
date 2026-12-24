@@ -390,12 +390,12 @@ mod tests {
     #[test]
     fn parses_macos_and_linux_ps_lines_preserving_spaces_in_paths() {
         assert_eq!(
-            parse_ps_line("65945 98798 ttys023  /Users/konrad/.local/bin/agy"),
+            parse_ps_line("65945 98798 ttys023  /Users/example/.local/bin/agy"),
             Some(proc_info(
                 65945,
                 98798,
                 Some("ttys023"),
-                "/Users/konrad/.local/bin/agy"
+                "/Users/example/.local/bin/agy"
             ))
         );
         assert_eq!(
@@ -448,7 +448,7 @@ mod tests {
         // 1. Direct hook from root agy (matching PID and TTY) -> ALLOWED.
         let direct = vec![
             proc_info(50001, 48298, Some("ttys013"), "/bin/sh"),
-            proc_info(48298, 98798, Some("ttys013"), "/Users/konrad/.local/bin/agy"),
+            proc_info(48298, 98798, Some("ttys013"), "/Users/example/.local/bin/agy"),
             proc_info(98798, 929, None, "/Users/konrad/Herdr Core.app/Contents/MacOS/herdr-core"),
         ];
         assert!(verify_ancestry(&direct, Some(48298), Some("/dev/ttys013"), &matcher));
@@ -457,9 +457,9 @@ mod tests {
         // 2. Child `agy -p` inside run_command -> BLOCKED (both PID mismatch and 2 agy in chain).
         let nested = vec![
             proc_info(60002, 60001, Some("ttys020"), "/bin/sh"),
-            proc_info(60001, 60000, Some("ttys020"), "/Users/konrad/.local/bin/agy"),
+            proc_info(60001, 60000, Some("ttys020"), "/Users/example/.local/bin/agy"),
             proc_info(60000, 48298, Some("ttys020"), "zsh"),
-            proc_info(48298, 98798, Some("ttys013"), "/Users/konrad/.local/bin/agy"),
+            proc_info(48298, 98798, Some("ttys013"), "/Users/example/.local/bin/agy"),
             proc_info(98798, 929, None, "herdr-core"),
         ];
         assert!(!verify_ancestry(&nested, Some(48298), Some("/dev/ttys013"), &matcher));
@@ -469,7 +469,7 @@ mod tests {
         // 3. Detached child `agy -p` (reparented to PID 1, no TTY `??`) -> BLOCKED with or without ROOT_PID.
         let detached = vec![
             proc_info(70002, 70001, None, "/bin/sh"),
-            proc_info(70001, 1, None, "/Users/konrad/.local/bin/agy"),
+            proc_info(70001, 1, None, "/Users/example/.local/bin/agy"),
         ];
         assert!(!verify_ancestry(&detached, Some(48298), Some("/dev/ttys013"), &matcher));
         assert!(!verify_ancestry(&detached, Some(48298), None, &matcher));
@@ -487,15 +487,15 @@ mod tests {
         // 5. Helper launch with its own ROOT_PID -> helper allowed, child of helper blocked.
         let helper_direct = vec![
             proc_info(90001, 90000, Some("ttys023"), "/bin/sh"),
-            proc_info(90000, 98798, Some("ttys023"), "/Users/konrad/.local/bin/agy"),
+            proc_info(90000, 98798, Some("ttys023"), "/Users/example/.local/bin/agy"),
             proc_info(98798, 929, None, "herdr-core"),
         ];
         assert!(verify_ancestry(&helper_direct, Some(90000), Some("/dev/ttys023"), &matcher));
         let helper_child = vec![
             proc_info(91002, 91001, None, "/bin/sh"),
-            proc_info(91001, 91000, None, "/Users/konrad/.local/bin/agy"),
+            proc_info(91001, 91000, None, "/Users/example/.local/bin/agy"),
             proc_info(91000, 90000, Some("ttys024"), "zsh"),
-            proc_info(90000, 98798, Some("ttys023"), "/Users/konrad/.local/bin/agy"),
+            proc_info(90000, 98798, Some("ttys023"), "/Users/example/.local/bin/agy"),
         ];
         assert!(!verify_ancestry(&helper_child, Some(90000), Some("/dev/ttys023"), &matcher));
     }

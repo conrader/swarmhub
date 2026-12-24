@@ -2088,17 +2088,17 @@ mod tests {
 
     #[tokio::test]
     async fn inbox_list_and_approve_prioritize_explicit_from_and_bot_grant() {
-        let (scratch, history) = testing::journal(&["Jarvis", "Apex"]);
+        let (scratch, history) = testing::journal(&["Jarvis", "Studio"]);
         let main_key = seed_launch(&history, "Jarvis", "main-launch-from");
-        let apex_key = seed_launch(&history, "Apex", "apex-launch-from");
+        let studio_key = seed_launch(&history, "Studio", "studio-launch-from");
         let vault = Vault::fixture();
 
         seed_gmail_account(&history, &vault, "acc_primary", "primary@example.com", true, true);
         seed_gmail_account(
             &history,
             &vault,
-            "acc_apex",
-            "apexconsulting.bkk@gmail.com",
+            "acc_studio",
+            "studio@example.com",
             true,
             true,
         );
@@ -2107,18 +2107,18 @@ mod tests {
             let mut db = history.db().unwrap();
             db.execute("UPDATE gmail_accounts SET created_ms = 1000 WHERE id = 'acc_primary'", [])
                 .unwrap();
-            db.execute("UPDATE gmail_accounts SET created_ms = 2000 WHERE id = 'acc_apex'", [])
+            db.execute("UPDATE gmail_accounts SET created_ms = 2000 WHERE id = 'acc_studio'", [])
                 .unwrap();
             let ts = now();
             db.execute(
                 "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms)
-                 VALUES ('acc_apex', 'Apex', 'send_only', ?1)",
+                 VALUES ('acc_studio', 'Studio', 'send_only', ?1)",
                 [ts],
             )
             .unwrap();
             db.execute(
                 "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms)
-                 VALUES ('acc_primary', 'Apex', 'draft_only', ?1)",
+                 VALUES ('acc_primary', 'Studio', 'draft_only', ?1)",
                 [ts],
             )
             .unwrap();
@@ -2126,7 +2126,7 @@ mod tests {
             assert!(
                 email_drafts::publish_for_launch(
                     &mut db,
-                    &apex_key,
+                    &studio_key,
                     r#"{"to":"lead@example.com","subject":"Bot default","body":"Hello"}"#,
                 )
                 .unwrap()
@@ -2134,7 +2134,7 @@ mod tests {
             assert!(
                 email_drafts::publish_for_launch(
                     &mut db,
-                    &apex_key,
+                    &studio_key,
                     r#"{"to":"lead@example.com","subject":"Explicit primary","body":"Hello","from":"primary@example.com"}"#,
                 )
                 .unwrap()
@@ -2174,9 +2174,9 @@ mod tests {
             .find(|d| d["message"] == grant_default_id)
             .unwrap();
         assert!(d_grant["from"].is_null());
-        assert_eq!(d_grant["preferred_from"], "apexconsulting.bkk@gmail.com");
-        assert_eq!(d_grant["preferred_account_id"], "acc_apex");
-        assert_eq!(d_grant["gmail_accounts"][0]["id"], "acc_apex");
+        assert_eq!(d_grant["preferred_from"], "studio@example.com");
+        assert_eq!(d_grant["preferred_account_id"], "acc_studio");
+        assert_eq!(d_grant["gmail_accounts"][0]["id"], "acc_studio");
 
         let d_explicit = drafts
             .iter()
@@ -2203,7 +2203,7 @@ mod tests {
         .await
         .unwrap();
         let sent_grant: Value = serde_json::from_str(&sent_grant_raw).unwrap();
-        assert_eq!(sent_grant["result"]["sent_account"], "apexconsulting.bkk@gmail.com");
+        assert_eq!(sent_grant["result"]["sent_account"], "studio@example.com");
 
         // ...and explicit persisted 'from' for explicit_from_id.
         let sent_explicit_raw = handle_with_gmail_api(
