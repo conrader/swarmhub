@@ -20,7 +20,7 @@ use axum::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-const SHAPE: &str = "Send max_running (0 to 16), stop_after_seconds (5 to 86400), stop_unanswered_after_seconds (60 to 604800), optionally stop_unanswered_hard_after_seconds (60 to 604800), optionally review (a template, model and optional Codex reasoning_effort) and difficulties: easy, medium or hard, each with a template, model and optional Codex reasoning_effort.";
+const SHAPE: &str = "Send max_running (0 to 16), stop_after_seconds (5 to 86400), stop_unanswered_after_seconds (60 to 604800), optionally stop_unanswered_hard_after_seconds (60 to 604800), optionally review (a template, model and optional reasoning_effort) and difficulties: easy, medium or hard, each with a template, model and optional reasoning_effort.";
 
 #[derive(Serialize)]
 struct Shown {
@@ -47,10 +47,14 @@ async fn unfit(w: &Workspace, policy: &Policy) -> Result<Option<String>, Failure
         .chain(policy.review_tier().map(|tier| ("review", tier, policy.review_effort(tier))))
         .find_map(|(role, tier, effort)| match fit(&templates, &catalog, tier) {
             Ok((_, target)) if effort.is_some_and(|level| {
-                !matches!(target, crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex))
-                    || !catalog.supports_effort(&tier.template, &tier.model, level.as_str())
+                !matches!(
+                    target,
+                    crate::runtimes::ModelTarget::Builtin(
+                        crate::runtimes::ModelAgent::Codex | crate::runtimes::ModelAgent::Claude
+                    )
+                ) || !catalog.supports_effort(&tier.template, &tier.model, level.as_str())
             }) => Some(format!(
-                "Choose a supported Codex reasoning effort for {role} helpers on {}.", tier.model
+                "Choose a supported reasoning effort for {role} helpers on {}.", tier.model
             )),
             Ok(_) => None,
             Err(Unfit::Template) => Some(format!(

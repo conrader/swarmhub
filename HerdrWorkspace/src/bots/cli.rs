@@ -16,8 +16,8 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot rights show [BOT]        show connected integration accounts and bot grants
   swarmhub-herdr bot rights set <gmail|gdrive|gcal|whatsapp|telegram|line|wechat|messenger> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]   main bot only: grant, update or revoke ('none') integration access
   swarmhub-herdr bot settings show [BOT]      show a bot's row settings, agent settings and effective policy
-  swarmhub-herdr bot settings set BOT [--template T] [--model M] [--instructions TEXT|-] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--reasoning-effort LEVEL] [--helper-reasoning-effort LEVEL] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   patch per-bot settings (main bot only except your own Codex effort)
-      LEVEL = a reasoning effort supported by the selected Codex model, or inherit to reset
+  swarmhub-herdr bot settings set BOT [--template T] [--model M] [--instructions TEXT|-] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--reasoning-effort LEVEL] [--helper-reasoning-effort LEVEL] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   patch per-bot settings (main bot only except your own reasoning effort)
+      LEVEL = a reasoning effort supported by the selected model, or inherit to reset
   swarmhub-herdr bot inbox list [--max-age-hours N] [--bot BOT]               main bot only: list pending Inbox items
   swarmhub-herdr bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT]   main bot only: approve a pending Inbox item
   swarmhub-herdr bot inbox dismiss KIND ID [--revision N] [--reason TEXT]     main bot only: dismiss a pending Inbox item

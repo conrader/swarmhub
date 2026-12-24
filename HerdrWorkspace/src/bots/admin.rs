@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 pub(crate) const RIGHTS_MAIN_ONLY: &str =
     "Only the main bot can update bot integration rights.";
-pub(crate) const SETTINGS_MAIN_ONLY: &str = "Only the main bot can change settings beyond your own Codex reasoning effort.";
+pub(crate) const SETTINGS_MAIN_ONLY: &str = "Only the main bot can change settings beyond your own reasoning effort.";
 pub(crate) const RIGHTS_READ_MAIN_ONLY: &str =
     "Only the main bot can inspect another bot's integration rights.";
 pub(crate) const SETTINGS_READ_MAIN_ONLY: &str =
