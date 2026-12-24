@@ -1066,6 +1066,13 @@ async fn chrome_unpause_notifies_holder_bot_on_true_to_false_only() {
         assert!(tokio::time::Instant::now() < deadline, "resumed state never arrived");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // The status changes before the notice is saved. The socket handles one message at a time,
+    // so once a later message shows, the notice of the resume has been dealt with.
+    send(&mut socket, json!({"event":"state","paused":false,"attached":11})).await;
+    while r.status().await["attached"] != 11 {
+        assert!(tokio::time::Instant::now() < deadline, "message after resume 1 never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(pending_chrome_notes(&r.w, &bot), vec![super::CHROME_RESUME_NOTICE]);
 
     // A second true -> false while the first notice is still pending is deduplicated.
@@ -1077,6 +1084,11 @@ async fn chrome_unpause_notifies_holder_bot_on_true_to_false_only() {
     send(&mut socket, json!({"event":"state","paused":false,"attached":0})).await;
     while r.status().await["paused"] != false {
         assert!(tokio::time::Instant::now() < deadline, "second resume never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    send(&mut socket, json!({"event":"state","paused":false,"attached":12})).await;
+    while r.status().await["attached"] != 12 {
+        assert!(tokio::time::Instant::now() < deadline, "message after resume 2 never arrived");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(pending_chrome_notes(&r.w, &bot), vec![super::CHROME_RESUME_NOTICE]);
@@ -1095,6 +1107,11 @@ async fn chrome_unpause_notifies_holder_bot_on_true_to_false_only() {
     send(&mut socket, json!({"event":"state","paused":false,"attached":0})).await;
     while r.status().await["paused"] != false {
         assert!(tokio::time::Instant::now() < deadline, "third resume never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    send(&mut socket, json!({"event":"state","paused":false,"attached":13})).await;
+    while r.status().await["attached"] != 13 {
+        assert!(tokio::time::Instant::now() < deadline, "message after resume 3 never arrived");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(pending_chrome_notes(&r.w, &bot).is_empty());
