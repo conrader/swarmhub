@@ -1371,7 +1371,7 @@ mod tests {
             ("/tmp/swarmhub-review-7.diff", "main"),
             (
                 concat!(
-                    "/Users/konradsierzputowski/.local/state/swarmhub-herdr/reviews/",
+                    "/Users/example/.local/state/swarmhub-herdr/reviews/",
                     "review-9c506abc7569d23d357b7bc440d17404/swarmhub-review-9c506abc7569d23d357b7bc440d17404.diff",
                 ),
                 "release/2026-12",

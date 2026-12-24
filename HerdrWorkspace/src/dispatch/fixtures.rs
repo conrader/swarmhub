@@ -1282,6 +1282,8 @@ async fn run_provider_thousand_turn_fixture(p: structured::Protocol) {
     );
 
     let mut fenced_tasks: Vec<i64> = Vec::new();
+    let mut guard_rejected_tasks: Vec<i64> = Vec::new();
+    let mut last_reconcile_ms: i64 = 0;
     let mut steer_tasks: usize = 0;
     let mut interrupt_turns: usize = 0;
     let mut guard_rejections: usize = 0;
@@ -1324,6 +1326,7 @@ async fn run_provider_thousand_turn_fixture(p: structured::Protocol) {
                         .phase,
                     "not_sent"
                 );
+                guard_rejected_tasks.push(bad_task);
                 guard_rejections += 1;
             }
 
@@ -1405,6 +1408,7 @@ async fn run_provider_thousand_turn_fixture(p: structured::Protocol) {
                     .unwrap();
                 }
                 let rec = reconcile_once(&history, at + 3).unwrap();
+                last_reconcile_ms = at + 3;
                 assert_eq!(rec.late_acks, 1);
                 assert_eq!(
                     attempts::latest(&history.db().unwrap(), &logical)
@@ -1674,7 +1678,30 @@ async fn run_provider_thousand_turn_fixture(p: structured::Protocol) {
     let counts: BTreeMap<String, i64> = attempts::phase_counts(&db).unwrap().into_iter().collect();
     let expected_acked = (TURNS + steer_tasks + fenced_tasks.len()) as i64;
     assert_eq!(counts.get("acknowledged").copied(), Some(expected_acked));
-    assert_eq!(counts.get("not_sent").copied(), Some(guard_rejections as i64));
+    // Guard-rejected tasks stay in `not_sent` until their 60 s deadline passes; under heavy
+    // full-suite load, a later `reconcile_once` cutoff may transition an older rejected row to
+    // `stopped` (`reason = 'expired'`). Verify no guard-rejected attempt is ever lost.
+    let not_sent_count = counts.get("not_sent").copied().unwrap_or(0);
+    let stopped_count = counts.get("stopped").copied().unwrap_or(0);
+    assert_eq!(not_sent_count + stopped_count, guard_rejections as i64);
+    for bad_task in &guard_rejected_tasks {
+        let logical = format!("task:{bad_task}");
+        let (phase, reason, deadline_ms): (String, Option<String>, i64) = db
+            .query_row(
+                "SELECT phase, reason, deadline_ms FROM dispatch_attempts
+                 WHERE logical_delivery=?1 ORDER BY attempt DESC LIMIT 1",
+                [&logical],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(
+            phase == "not_sent"
+                || (phase == "stopped"
+                    && reason.as_deref() == Some("expired")
+                    && deadline_ms <= last_reconcile_ms),
+            "unexpected guard-rejected attempt state for {logical}: phase={phase} reason={reason:?} deadline_ms={deadline_ms} last_reconcile_ms={last_reconcile_ms}"
+        );
+    }
 
     let telemetry = attempts::telemetry_report(&db, TURNS + 100).unwrap();
     let summary = &telemetry.by_backend[p.name()];

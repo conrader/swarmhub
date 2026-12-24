@@ -314,13 +314,13 @@ struct GmailMountedTests {
             case gmail:
                 let reads = MockHTTPProtocol.recorded(host).filter { $0.url?.path == gmail }.count
                 var expired = IntegrationsHubTests.googleAccount(
-                    id: "apex-id",
+                    id: "studio-id",
                     lastError: reads < 3 ? "Gmail token refresh failed. Open Integrations and click Reconnect on this account." : ""
                 )
-                expired["email"] = "apexconsulting.bkk@gmail.com"
+                expired["email"] = "studio@example.com"
                 expired["can_send"] = true
                 expired["scopes"] = "read_send"
-                expired["grants"] = [["bot_name": "Apex", "access": "read_send"]]
+                expired["grants"] = [["bot_name": "Studio", "access": "read_send"]]
                 expired["updated_ms"] = reads < 3 ? 10 : 20
                 return (200, IntegrationsHubTests.integrationResponse(accounts: [expired]))
             case start:
@@ -344,12 +344,12 @@ struct GmailMountedTests {
             let manage = try #require(element("Manage Gmail", role: .button, in: host))
             try #require(manage.accessibilityPerformPress?() == true)
             try await waitUntil(timeout: .seconds(5)) {
-                element("integrations.reconnect.gmail.apex-id", role: .button, in: host) != nil
+                element("integrations.reconnect.gmail.studio-id", role: .button, in: host) != nil
             }
             let before = try await mountedText(host)
             #expect(before.contains("Needs attention"))
-            #expect(before.contains("apexconsulting.bkk@gmail.com"))
-            let reconnectBtn = try #require(element("integrations.reconnect.gmail.apex-id", role: .button, in: host))
+            #expect(before.contains("studio@example.com"))
+            let reconnectBtn = try #require(element("integrations.reconnect.gmail.studio-id", role: .button, in: host))
             try #require(reconnectBtn.accessibilityPerformPress?() == true)
             try await waitUntil(timeout: .seconds(5)) {
                 let text = (try? await mountedText(host)) ?? ""
@@ -360,8 +360,8 @@ struct GmailMountedTests {
             #expect(starts.count == 1)
             let items = URLComponents(url: try #require(starts.first?.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
             #expect(items.first { $0.name == "send" }?.value == "1")
-            #expect(items.first { $0.name == "account_id" }?.value == "apex-id")
-            #expect(items.first { $0.name == "login_hint" }?.value == "apexconsulting.bkk@gmail.com")
+            #expect(items.first { $0.name == "account_id" }?.value == "studio-id")
+            #expect(items.first { $0.name == "login_hint" }?.value == "studio@example.com")
         }
     }
 }

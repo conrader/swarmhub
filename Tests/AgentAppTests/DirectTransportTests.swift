@@ -47,13 +47,13 @@ private final class AsyncSignal: @unchecked Sendable {
         name: "Studio",
         kind: .ssh,
         address: HerdrServer.loopback(port: 8787),
-        sshHost: "sb.tail9861ea.ts.net",
+        sshHost: "box.tail1234.ts.net",
         sshUser: "deploy"
     )
 
     @Test func herdrClientOmitsOriginForDirectRemoteHTTPSAndKeepsItForLoopbackAndSSH() throws {
         // Direct non-loopback HTTPS omits Origin.
-        let directURL = try #require(URL(string: "https://sb.tail9861ea.ts.net:8444"))
+        let directURL = try #require(URL(string: "https://box.tail1234.ts.net:8444"))
         let directClient = HerdrClient(baseURL: directURL, token: "tok")
         let directReq = try directClient.request("/api/workspace", method: "GET", body: nil)
         #expect(directReq.value(forHTTPHeaderField: "Origin") == nil)
@@ -84,7 +84,7 @@ private final class AsyncSignal: @unchecked Sendable {
         // Retargeting between SSH and direct HTTPS adjusts headers accurately.
         let directRoute = HerdrClient.ResolvedTransport(baseURL: directURL, forwardedHost: nil)
         let toDirect = try sshClient.retargeted(sshReq, to: directRoute)
-        #expect(toDirect.url?.absoluteString == "https://sb.tail9861ea.ts.net:8444/api/workspace")
+        #expect(toDirect.url?.absoluteString == "https://box.tail1234.ts.net:8444/api/workspace")
         #expect(toDirect.value(forHTTPHeaderField: "Origin") == nil)
         #expect(toDirect.value(forHTTPHeaderField: "Host") == nil)
         #expect(toDirect.value(forHTTPHeaderField: "X-SwarmHub-SSH-Forward") == nil)
@@ -108,7 +108,7 @@ private final class AsyncSignal: @unchecked Sendable {
             "name": "Remote",
             "kind": "ssh",
             "address": "http://127.0.0.1:8787",
-            "sshHost": "sb.tail9861ea.ts.net",
+            "sshHost": "box.tail1234.ts.net",
             "sshUser": "deploy",
             "sshKeyPath": "~/.ssh/id_ed25519"
           }
@@ -121,7 +121,7 @@ private final class AsyncSignal: @unchecked Sendable {
         #expect(server.kind == .ssh)
         #expect(server.directAddress == nil)
         #expect(server.transportMode == .auto)
-        #expect(server.effectiveDirectURL?.absoluteString == "https://sb.tail9861ea.ts.net:8444")
+        #expect(server.effectiveDirectURL?.absoluteString == "https://box.tail1234.ts.net:8444")
 
         // Round-trip with explicit directAddress and transportMode.
         var edited = server
@@ -140,9 +140,9 @@ private final class AsyncSignal: @unchecked Sendable {
         )?.absoluteString == "https://valid.tail.ts.net:8444")
         #expect(HerdrServer.derivedDirectHTTPSURL(
             remoteHosts: ["http://insecure.ts.net:8444", "127.0.0.1:8444"],
-            sshHost: "sb.tail9861ea.ts.net:2222"
-        )?.absoluteString == "https://sb.tail9861ea.ts.net:8444")
-        #expect(HerdrServer.derivedDirectHTTPSURL(remoteHosts: nil, sshHost: "sb.tail9861ea.ts.net:2222")?.absoluteString == "https://sb.tail9861ea.ts.net:8444")
+            sshHost: "box.tail1234.ts.net:2222"
+        )?.absoluteString == "https://box.tail1234.ts.net:8444")
+        #expect(HerdrServer.derivedDirectHTTPSURL(remoteHosts: nil, sshHost: "box.tail1234.ts.net:2222")?.absoluteString == "https://box.tail1234.ts.net:8444")
         #expect(HerdrServer.derivedDirectHTTPSURL(remoteHosts: nil, sshHost: "box.example.com") == nil)
 
         // Draft validation and round-trip.
@@ -162,7 +162,7 @@ private final class AsyncSignal: @unchecked Sendable {
 
         let router = HerdrTransportRouter(
             probe: { url, token in
-                #expect(url.absoluteString == "https://sb.tail9861ea.ts.net:8444")
+                #expect(url.absoluteString == "https://box.tail1234.ts.net:8444")
                 #expect(token == "secret")
                 probeCount.withLock { $0 += 1 }
                 return probeResult.withLock { $0 }
@@ -184,7 +184,7 @@ private final class AsyncSignal: @unchecked Sendable {
         // 1. Initial probe succeeds -> Direct HTTPS with zero SSH tunnel opens.
         let initial = try await router.resolve(for: tsServer, token: "secret", avoiding: [])
         #expect(initial.isDirectHTTPS)
-        #expect(initial.baseURL.absoluteString == "https://sb.tail9861ea.ts.net:8444")
+        #expect(initial.baseURL.absoluteString == "https://box.tail1234.ts.net:8444")
         #expect(initial.forwardedHost == nil)
         #expect(openCount.withLock { $0 } == 0)
         #expect(router.activeTransport(for: tsServer.id)?.badgeLabel == "Direct HTTPS")
@@ -277,12 +277,12 @@ private final class AsyncSignal: @unchecked Sendable {
         let server = HerdrServer(id: "remote-1", name: "Remote", kind: .ssh, address: HerdrServer.loopback(port: 8787), sshHost: "box.example.com")
         store.saveHerdrServer(server, token: "secret")
 
-        store.autoPopulateDirectAddress(for: server.id, remoteHosts: ["sb.tail9861ea.ts.net:8444"])
-        #expect(store.herdrServer(id: server.id)?.directAddress == "https://sb.tail9861ea.ts.net:8444")
+        store.autoPopulateDirectAddress(for: server.id, remoteHosts: ["box.tail1234.ts.net:8444"])
+        #expect(store.herdrServer(id: server.id)?.directAddress == "https://box.tail1234.ts.net:8444")
 
         // Does not overwrite an already-populated directAddress.
         store.autoPopulateDirectAddress(for: server.id, remoteHosts: ["other.ts.net:8444"])
-        #expect(store.herdrServer(id: server.id)?.directAddress == "https://sb.tail9861ea.ts.net:8444")
+        #expect(store.herdrServer(id: server.id)?.directAddress == "https://box.tail1234.ts.net:8444")
 
         // Explicit SSH loopback client always uses 127.0.0.1 with forwardedHost and no prepareTransport.
         let updated = try #require(store.herdrServer(id: server.id))
@@ -294,11 +294,11 @@ private final class AsyncSignal: @unchecked Sendable {
     }
 
     @Test func browserBoxScreenReachableAllowsHTTPSAndRejectsNonLoopbackHTTP() throws {
-        #expect(BrowserBox.screenReachable(try #require(URL(string: "https://sb.tail9861ea.ts.net:8444"))))
+        #expect(BrowserBox.screenReachable(try #require(URL(string: "https://box.tail1234.ts.net:8444"))))
         #expect(BrowserBox.screenReachable(try #require(URL(string: "https://box.example.ts.net"))))
         #expect(BrowserBox.screenReachable(try #require(URL(string: "http://127.0.0.1:8787"))))
         #expect(BrowserBox.screenReachable(try #require(URL(string: "http://localhost:49152"))))
-        #expect(!BrowserBox.screenReachable(try #require(URL(string: "http://sb.tail9861ea.ts.net:8787"))))
+        #expect(!BrowserBox.screenReachable(try #require(URL(string: "http://box.tail1234.ts.net:8787"))))
         #expect(!BrowserBox.screenReachable(try #require(URL(string: "http://10.0.0.5:8787"))))
     }
 
@@ -454,10 +454,10 @@ private final class AsyncSignal: @unchecked Sendable {
         #expect(closedIDs.withLock { $0 }.isEmpty)
 
         // Simulate autoPopulateDirectAddress discovering a direct HTTPS address.
-        server.directAddress = "https://sb.tail9861ea.ts.net:8444"
+        server.directAddress = "https://box.tail1234.ts.net:8444"
         let directRoute = try await router.resolve(for: server, token: "secret", avoiding: [])
         #expect(directRoute.isDirectHTTPS)
-        #expect(router.activeTransport(for: server.id) == .directHTTPS(try #require(URL(string: "https://sb.tail9861ea.ts.net:8444"))))
+        #expect(router.activeTransport(for: server.id) == .directHTTPS(try #require(URL(string: "https://box.tail1234.ts.net:8444"))))
         #expect(closedIDs.withLock { $0 } == [server.id])
         router.closeAll()
     }
@@ -583,7 +583,7 @@ private final class AsyncSignal: @unchecked Sendable {
             name: "Tailscale Auto",
             kind: .ssh,
             address: HerdrServer.loopback(port: 8787),
-            sshHost: "sb.tail9861ea.ts.net",
+            sshHost: "box.tail1234.ts.net",
             sshUser: "deploy",
             transportMode: .auto
         )
@@ -601,7 +601,7 @@ private final class AsyncSignal: @unchecked Sendable {
             name: "SSH Pinned",
             kind: .ssh,
             address: HerdrServer.loopback(port: 8787),
-            sshHost: "sb.tail9861ea.ts.net",
+            sshHost: "box.tail1234.ts.net",
             transportMode: .sshTunnel
         )
         let plainSSH = HerdrServer(
@@ -643,7 +643,7 @@ private final class AsyncSignal: @unchecked Sendable {
             name: "Studio",
             kind: .ssh,
             address: HerdrServer.loopback(port: 8787),
-            sshHost: "sb.tail9861ea.ts.net",
+            sshHost: "box.tail1234.ts.net",
             sshUser: "deploy",
             directAddress: nil,
             transportMode: .auto
@@ -659,7 +659,7 @@ private final class AsyncSignal: @unchecked Sendable {
             if path == "/api/workspace" {
                 return (200, [
                     "core": "c1",
-                    "remote_hosts": ["sb.tail9861ea.ts.net:8444"],
+                    "remote_hosts": ["box.tail1234.ts.net:8444"],
                     "templates": [["name": "codex", "runtime": ["harness": "Codex"]]],
                     "agents": [
                         [
@@ -732,7 +732,7 @@ private final class AsyncSignal: @unchecked Sendable {
 
         // Direct address was auto-populated in flight AND the fetched presence + helpers were NOT discarded.
         #expect(awaitedInFlightAutoPopulate.withLock { $0 } == true)
-        #expect(store.herdrServer(id: server.id)?.directAddress == "https://sb.tail9861ea.ts.net:8444")
+        #expect(store.herdrServer(id: server.id)?.directAddress == "https://box.tail1234.ts.net:8444")
         let presence = try #require(store.herdrPresence(for: bot))
         #expect(presence.isActive == true)
         #expect(presence.session == HerdrClient.AgentRef(address: "t1", createdMs: 100))
@@ -746,7 +746,7 @@ private final class AsyncSignal: @unchecked Sendable {
             name: "Studio",
             kind: .ssh,
             address: HerdrServer.loopback(port: 8787),
-            sshHost: "sb.tail9861ea.ts.net",
+            sshHost: "box.tail1234.ts.net",
             sshUser: "deploy",
             directAddress: nil,
             transportMode: .auto
@@ -756,9 +756,9 @@ private final class AsyncSignal: @unchecked Sendable {
         var whitespace = base
         whitespace.directAddress = "   \t\n  "
         var populated = base
-        populated.directAddress = "https://sb.tail9861ea.ts.net:8444"
+        populated.directAddress = "https://box.tail1234.ts.net:8444"
         var different = base
-        different.directAddress = "https://other.tail9861ea.ts.net:8444"
+        different.directAddress = "https://other.tail1234.ts.net:8444"
 
         #expect(empty.matchesAfterAutoPopulate(populated))
         #expect(populated.matchesAfterAutoPopulate(empty))
@@ -776,7 +776,7 @@ private final class AsyncSignal: @unchecked Sendable {
             name: "Studio",
             kind: .ssh,
             address: HerdrServer.loopback(port: 8787),
-            sshHost: "sb.tail9861ea.ts.net",
+            sshHost: "box.tail1234.ts.net",
             sshUser: "deploy",
             directAddress: nil,
             transportMode: .auto
@@ -834,7 +834,7 @@ private final class AsyncSignal: @unchecked Sendable {
             client.session = mock.session
             client.prepareTransport = {
                 await MainActor.run {
-                    store.autoPopulateDirectAddress(for: server.id, remoteHosts: ["sb.tail9861ea.ts.net:8444"])
+                    store.autoPopulateDirectAddress(for: server.id, remoteHosts: ["box.tail1234.ts.net:8444"])
                 }
                 return HerdrClient.ResolvedTransport(baseURL: mockBase, forwardedHost: nil)
             }
@@ -842,7 +842,7 @@ private final class AsyncSignal: @unchecked Sendable {
 
         await store.refreshHerdrHelpers(on: server.id)
 
-        #expect(store.herdrServer(id: server.id)?.directAddress == "https://sb.tail9861ea.ts.net:8444")
+        #expect(store.herdrServer(id: server.id)?.directAddress == "https://box.tail1234.ts.net:8444")
         let cleared = try #require(store.herdrPresence(for: bot))
         #expect(cleared.isActive == false)
         #expect(cleared.session == nil)

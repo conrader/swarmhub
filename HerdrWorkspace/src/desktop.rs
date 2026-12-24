@@ -723,13 +723,13 @@ mod tests {
 
     #[tokio::test]
     async fn remote_host_viewer_over_https_is_allowed_and_unconfigured_or_mismatched_returns_403() {
-        let remote_hosts = vec!["sb.tail9861ea.ts.net:8444".to_string()];
+        let remote_hosts = vec!["box.tail1234.ts.net:8444".to_string()];
         let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, "sb.tail9861ea.ts.net:8444".parse().unwrap());
-        headers.insert(header::ORIGIN, "https://sb.tail9861ea.ts.net:8444".parse().unwrap());
+        headers.insert(header::HOST, "box.tail1234.ts.net:8444".parse().unwrap());
+        headers.insert(header::ORIGIN, "https://box.tail1234.ts.net:8444".parse().unwrap());
         assert!(origin_allowed(&headers, 8787, "t", &remote_hosts));
 
-        headers.insert(header::ORIGIN, "http://sb.tail9861ea.ts.net:8444".parse().unwrap());
+        headers.insert(header::ORIGIN, "http://box.tail1234.ts.net:8444".parse().unwrap());
         assert!(!origin_allowed(&headers, 8787, "t", &remote_hosts));
 
         headers.insert(header::ORIGIN, "https://other.ts.net:8444".parse().unwrap());
@@ -748,7 +748,7 @@ mod tests {
             let db = w.history.db().unwrap();
             db.execute(
                 "INSERT INTO bot_state (key,value) VALUES ('remote_hosts', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                ["sb.tail9861ea.ts.net:8444"],
+                ["box.tail1234.ts.net:8444"],
             )
             .unwrap();
         }
@@ -774,13 +774,13 @@ mod tests {
         }
 
         // Configured remote host with matching https Origin passes origin_allowed -> reaches ticket check (401).
-        let ok_origin = send_upgrade(addr, "sb.tail9861ea.ts.net:8444", Some("https://sb.tail9861ea.ts.net:8444")).await;
+        let ok_origin = send_upgrade(addr, "box.tail1234.ts.net:8444", Some("https://box.tail1234.ts.net:8444")).await;
         assert!(ok_origin.contains("401"), "expected 401 after passing origin check, got: {ok_origin}");
 
         // Mismatched Origin, missing Origin, and unconfigured host all return 403 Forbidden.
-        let bad_origin = send_upgrade(addr, "sb.tail9861ea.ts.net:8444", Some("https://evil.ts.net:8444")).await;
+        let bad_origin = send_upgrade(addr, "box.tail1234.ts.net:8444", Some("https://evil.ts.net:8444")).await;
         assert!(bad_origin.contains("403"), "expected 403 for mismatched origin, got: {bad_origin}");
-        let missing_origin = send_upgrade(addr, "sb.tail9861ea.ts.net:8444", None).await;
+        let missing_origin = send_upgrade(addr, "box.tail1234.ts.net:8444", None).await;
         assert!(missing_origin.contains("403"), "expected 403 for missing origin, got: {missing_origin}");
         let unconfigured_host = send_upgrade(addr, "unconfigured.ts.net:8444", Some("https://unconfigured.ts.net:8444")).await;
         assert!(unconfigured_host.contains("403"), "expected 403 for unconfigured host, got: {unconfigured_host}");

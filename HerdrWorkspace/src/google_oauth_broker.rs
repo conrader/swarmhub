@@ -260,13 +260,13 @@ mod tests {
                 "state12345678901234",
                 "challenge",
                 "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email",
-                Some("apexconsulting.bkk@gmail.com"),
+                Some("studio@example.com"),
             )
             .unwrap();
         assert!(
             direct
                 .query_pairs()
-                .any(|(k, v)| k == "login_hint" && v == "apexconsulting.bkk@gmail.com")
+                .any(|(k, v)| k == "login_hint" && v == "studio@example.com")
         );
 
         let broker = resolve(DEFAULT).unwrap().unwrap();
@@ -277,7 +277,7 @@ mod tests {
                 "state12345678901234",
                 "challenge",
                 "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email",
-                Some("apexconsulting.bkk@gmail.com"),
+                Some("studio@example.com"),
             )
             .unwrap();
         assert!(!broker_url.query_pairs().any(|(k, _)| k == "login_hint"));
@@ -585,11 +585,11 @@ pub(crate) mod fixture {
             )
             .route(
                 "/profile",
-                get(|| async { Json(json!({"emailAddress": "apexconsulting.bkk@gmail.com", "email": "apexconsulting.bkk@gmail.com"})) }),
+                get(|| async { Json(json!({"emailAddress": "studio@example.com", "email": "studio@example.com"})) }),
             )
             .route(
                 "/calendars/primary",
-                get(|| async { Json(json!({"timeZone": "Asia/Bangkok"})) }),
+                get(|| async { Json(json!({"timeZone": "UTC"})) }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -600,31 +600,31 @@ pub(crate) mod fixture {
             let db = history.db().unwrap();
             db.execute(
                 "INSERT INTO gmail_accounts (id, email, label, scopes, enabled, vault_token_key, last_error, created_ms, updated_ms)
-                 VALUES ('gm-apex', 'apexconsulting.bkk@gmail.com', 'Apex Consulting', 'read_send', 0, 'gmail token gm-apex', 'Gmail token refresh failed. Open Integrations and click Reconnect on this account.', 100, 100)",
+                 VALUES ('gm-studio', 'studio@example.com', 'Example Studio', 'read_send', 0, 'gmail token gm-studio', 'Gmail token refresh failed. Open Integrations and click Reconnect on this account.', 100, 100)",
                 [],
             ).unwrap();
             db.execute(
-                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('gm-apex', 'Apex', 'read_send', 100)",
+                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('gm-studio', 'Studio', 'read_send', 100)",
                 [],
             ).unwrap();
 
             db.execute(
                 "INSERT INTO gdrive_accounts (id, email, label, scopes, root_folder_id, enabled, vault_token_key, last_error, created_ms, updated_ms)
-                 VALUES ('gd-apex', 'apexconsulting.bkk@gmail.com', 'Apex Drive', 'read_write', 'folder_root_1', 0, 'gdrive token gd-apex', 'Token expired', 100, 100)",
+                 VALUES ('gd-studio', 'studio@example.com', 'Studio Drive', 'read_write', 'folder_root_1', 0, 'gdrive token gd-studio', 'Token expired', 100, 100)",
                 [],
             ).unwrap();
             db.execute(
-                "INSERT INTO gdrive_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('gd-apex', 'Apex', 'read_write', 100)",
+                "INSERT INTO gdrive_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('gd-studio', 'Studio', 'read_write', 100)",
                 [],
             ).unwrap();
 
             db.execute(
                 "INSERT INTO gcal_accounts (id, email, label, scopes, default_calendar_id, timezone, enabled, vault_token_key, last_error, created_ms, updated_ms)
-                 VALUES ('gc-apex', 'apexconsulting.bkk@gmail.com', 'Apex Calendar', 'read_write', 'primary', 'UTC', 0, 'gcal token gc-apex', 'Token expired', 100, 100)",
+                 VALUES ('gc-studio', 'studio@example.com', 'Studio Calendar', 'read_write', 'primary', 'UTC', 0, 'gcal token gc-studio', 'Token expired', 100, 100)",
                 [],
             ).unwrap();
             db.execute(
-                "INSERT INTO gcal_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('gc-apex', 'Apex', 'read_write', 100)",
+                "INSERT INTO gcal_bot_grants (account_id, bot_name, access, updated_ms) VALUES ('gc-studio', 'Studio', 'read_write', 100)",
                 [],
             ).unwrap();
         }
@@ -646,22 +646,22 @@ pub(crate) mod fixture {
                 "",
                 true,
                 &gm_endpoints.auth_url,
-                Some("apexconsulting.bkk@gmail.com"),
+                Some("studio@example.com"),
             )
             .unwrap();
-        assert!(gm_url.query_pairs().any(|(k, v)| k == "login_hint" && v == "apexconsulting.bkk@gmail.com"));
+        assert!(gm_url.query_pairs().any(|(k, v)| k == "login_hint" && v == "studio@example.com"));
         let gm_connected = gmail_oauth::complete_callback_with_endpoints(
             &history, &vault, &gm_store, &gm_endpoints, &gm_state, "code-gm",
         )
         .await
         .unwrap();
-        assert_eq!(gm_connected.id, "gm-apex");
+        assert_eq!(gm_connected.id, "gm-studio");
         assert_eq!(gm_connected.scopes, "read_send");
 
         // Verify Drive reconnect preserves id, label, root_folder_id, grants, clears last_error
         let gd_store = gdrive_oauth::FlowStore::default();
         let gd_url = gd_store
-            .begin_with_hint(&creds, REDIRECT.into(), "".into(), true, None, Some("apexconsulting.bkk@gmail.com"))
+            .begin_with_hint(&creds, REDIRECT.into(), "".into(), true, None, Some("studio@example.com"))
             .unwrap();
         let gd_state = gd_url.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
         let gd_flow = gd_store.take(&gd_state).unwrap().unwrap();
@@ -678,7 +678,7 @@ pub(crate) mod fixture {
         )
         .await
         .unwrap();
-        assert_eq!(gd_id, "gd-apex");
+        assert_eq!(gd_id, "gd-studio");
 
         // Verify Calendar reconnect preserves id, label, grants, clears last_error
         let gc_store = gcal_oauth::PendingStore::default();
@@ -689,7 +689,7 @@ pub(crate) mod fixture {
             calendar_api_base: Url::parse(&base).unwrap(),
         };
         let gc_url = gc_store
-            .begin_with_hint(&creds, REDIRECT, "".into(), true, &gc_endpoints.auth_url, Some("apexconsulting.bkk@gmail.com"))
+            .begin_with_hint(&creds, REDIRECT, "".into(), true, &gc_endpoints.auth_url, Some("studio@example.com"))
             .unwrap();
         let gc_state = gc_url.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
         let gc_email = gcal_oauth::complete_oauth_flow(
@@ -697,35 +697,35 @@ pub(crate) mod fixture {
         )
         .await
         .unwrap();
-        assert_eq!(gc_email, "apexconsulting.bkk@gmail.com");
+        assert_eq!(gc_email, "studio@example.com");
 
         // Assert SQLite rows & grants across all 3 Google connectors
         let db = history.db().unwrap();
         let (gm_label, gm_scopes, gm_enabled, gm_err): (String, String, i64, Option<String>) = db
-            .query_row("SELECT label, scopes, enabled, last_error FROM gmail_accounts WHERE id = 'gm-apex'", [], |r| {
+            .query_row("SELECT label, scopes, enabled, last_error FROM gmail_accounts WHERE id = 'gm-studio'", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .unwrap();
-        assert_eq!((gm_label.as_str(), gm_scopes.as_str(), gm_enabled, gm_err), ("Apex Consulting", "read_send", 1, None));
-        let gm_grant: String = db.query_row("SELECT access FROM gmail_bot_grants WHERE account_id = 'gm-apex' AND bot_name = 'Apex'", [], |r| r.get(0)).unwrap();
+        assert_eq!((gm_label.as_str(), gm_scopes.as_str(), gm_enabled, gm_err), ("Example Studio", "read_send", 1, None));
+        let gm_grant: String = db.query_row("SELECT access FROM gmail_bot_grants WHERE account_id = 'gm-studio' AND bot_name = 'Studio'", [], |r| r.get(0)).unwrap();
         assert_eq!(gm_grant, "read_send");
 
         let (gd_label, gd_scopes, gd_root, gd_enabled, gd_err): (String, String, Option<String>, i64, Option<String>) = db
-            .query_row("SELECT label, scopes, root_folder_id, enabled, last_error FROM gdrive_accounts WHERE id = 'gd-apex'", [], |r| {
+            .query_row("SELECT label, scopes, root_folder_id, enabled, last_error FROM gdrive_accounts WHERE id = 'gd-studio'", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
             .unwrap();
-        assert_eq!((gd_label.as_str(), gd_scopes.as_str(), gd_root.as_deref(), gd_enabled, gd_err), ("Apex Drive", "read_write", Some("folder_root_1"), 1, None));
-        let gd_grant: String = db.query_row("SELECT access FROM gdrive_bot_grants WHERE account_id = 'gd-apex' AND bot_name = 'Apex'", [], |r| r.get(0)).unwrap();
+        assert_eq!((gd_label.as_str(), gd_scopes.as_str(), gd_root.as_deref(), gd_enabled, gd_err), ("Studio Drive", "read_write", Some("folder_root_1"), 1, None));
+        let gd_grant: String = db.query_row("SELECT access FROM gdrive_bot_grants WHERE account_id = 'gd-studio' AND bot_name = 'Studio'", [], |r| r.get(0)).unwrap();
         assert_eq!(gd_grant, "read_write");
 
         let (gc_label, gc_scopes, gc_enabled, gc_err): (String, String, i64, Option<String>) = db
-            .query_row("SELECT label, scopes, enabled, last_error FROM gcal_accounts WHERE id = 'gc-apex'", [], |r| {
+            .query_row("SELECT label, scopes, enabled, last_error FROM gcal_accounts WHERE id = 'gc-studio'", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .unwrap();
-        assert_eq!((gc_label.as_str(), gc_scopes.as_str(), gc_enabled, gc_err), ("Apex Calendar", "read_write", 1, None));
-        let gc_grant: String = db.query_row("SELECT access FROM gcal_bot_grants WHERE account_id = 'gc-apex' AND bot_name = 'Apex'", [], |r| r.get(0)).unwrap();
+        assert_eq!((gc_label.as_str(), gc_scopes.as_str(), gc_enabled, gc_err), ("Studio Calendar", "read_write", 1, None));
+        let gc_grant: String = db.query_row("SELECT access FROM gcal_bot_grants WHERE account_id = 'gc-studio' AND bot_name = 'Studio'", [], |r| r.get(0)).unwrap();
         assert_eq!(gc_grant, "read_write");
     }
 }

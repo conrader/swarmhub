@@ -415,7 +415,7 @@ func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
                 harness: "Antigravity CLI",
                 provider: "Google",
                 model: nil,
-                displayName: "Antigravity CLI (Apex)",
+                displayName: "Antigravity CLI (Alpha)",
                 managedAccountId: "4a8dc985a444"
             )
         ),
@@ -436,9 +436,9 @@ func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
     let feed = Data("""
     [
       {"provider":"Antigravity Gemini","account_email":"konrad@gmail.com","secondary":{"used_percent":20,"window_mins":10080},"updated_ms":100},
-      {"provider":"Antigravity Claude and GPT","template":"swarmhub-agy-4a8dc985a444","managed_account_id":"4a8dc985a444","account_email":"apexconsulting.bkk@gmail.com","secondary":{"used_percent":12,"window_mins":10080},"updated_ms":100},
+      {"provider":"Antigravity Claude and GPT","template":"swarmhub-agy-4a8dc985a444","managed_account_id":"4a8dc985a444","account_email":"alpha@example.com","secondary":{"used_percent":12,"window_mins":10080},"updated_ms":100},
       {"provider":"Antigravity Claude and GPT","account_email":"konrad@gmail.com","secondary":{"used_percent":5,"window_mins":10080},"updated_ms":100},
-      {"provider":"Antigravity Gemini","template":"swarmhub-agy-4a8dc985a444","managed_account_id":"4a8dc985a444","account_email":"apexconsulting.bkk@gmail.com","secondary":{"used_percent":70,"window_mins":10080},"updated_ms":100},
+      {"provider":"Antigravity Gemini","template":"swarmhub-agy-4a8dc985a444","managed_account_id":"4a8dc985a444","account_email":"alpha@example.com","secondary":{"used_percent":70,"window_mins":10080},"updated_ms":100},
       {"provider":"Antigravity Gemini","template":"swarmhub-agy-999999abcdef","managed_account_id":"999999abcdef","account_email":"same@example.com","secondary":{"used_percent":10,"window_mins":10080},"updated_ms":100},
       {"provider":"Codex","account_id":"9b626512-c590-4d67-9773-5573042f6233","account_email":"konrad@example.com","plan":"pro","secondary":{"used_percent":35,"window_mins":10080},"updated_ms":100}
     ]
@@ -448,7 +448,7 @@ func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
     let rows = AIQuota.rows(try decoder.decode([AIQuota].self, from: feed), server: server, core: "core", templates: templates)
     #expect(rows.count == 6)
 
-    // Deterministic grouping: Default Antigravity buckets adjacent, then Apex adjacent, then same@example.com, then Codex.
+    // Deterministic grouping: Default Antigravity buckets adjacent, then Alpha adjacent, then same@example.com, then Codex.
     #expect(rows.map(\.id.provider) == [
         "Antigravity Claude and GPT",
         "Antigravity Gemini",
@@ -468,8 +468,8 @@ func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
 
     // Default Antigravity shows "mini-m1 · Default (konrad@gmail.com)" when sibling accounts exist.
     #expect(rows[0].displaySourceLabel(hasMultipleAccountsForProvider: true) == "mini-m1 · Default (konrad@gmail.com)")
-    // Older-server fallback resolves 4a8dc985a444 -> "Apex" from templates and combines with email.
-    #expect(rows[2].displaySourceLabel(hasMultipleAccountsForProvider: true) == "mini-m1 · Apex (apexconsulting.bkk@gmail.com)")
+    // Older-server fallback resolves 4a8dc985a444 -> "Alpha" from templates and combines with email.
+    #expect(rows[2].displaySourceLabel(hasMultipleAccountsForProvider: true) == "mini-m1 · Alpha (alpha@example.com)")
     #expect(!rows[2].sourceLabel.contains("4a8dc985a444"))
     // Identical label and email do not duplicate.
     #expect(rows[4].displaySourceLabel(hasMultipleAccountsForProvider: true) == "mini-m1 · same@example.com")

@@ -13,7 +13,7 @@ struct HerdrMessengerTests {
               "id": "fb_personal_1",
               "mode": "browser_bridge",
               "label": "Messenger Personal",
-              "account_handle": "konrad.fb",
+              "account_handle": "alex.example",
               "display_name": "Konrad S",
               "page_id": null,
               "browser_bot_id": "11111111-2222-3333-4444-555555555555",
@@ -147,7 +147,7 @@ struct HerdrMessengerTests {
         #expect(connected.canSync)
         #expect(connected.modeBadge == "Personal")
         #expect(connected.resolvedName == "Messenger Personal")
-        #expect(connected.handle == "konrad.fb")
+        #expect(connected.handle == "alex.example")
         #expect(connected.isConnected)
         #expect(!connected.requiresTakeControl)
         #expect(connected.statusLabel == "Connected")
@@ -245,7 +245,7 @@ struct HerdrMessengerTests {
                 "id": "fb_1",
                 "mode": "browser_bridge",
                 "label": "Messenger Personal",
-                "account_handle": "konrad.fb",
+                "account_handle": "alex.example",
                 "display_name": "Konrad",
                 "poll_interval_secs": 20,
                 "status": "needs_pin",

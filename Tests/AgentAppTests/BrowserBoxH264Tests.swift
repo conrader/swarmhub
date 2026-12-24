@@ -481,14 +481,14 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     #expect(loopback.value(forHTTPHeaderField: "Host") == "127.0.0.1:49152")
     #expect(loopback.value(forHTTPHeaderField: "Origin") == "http://127.0.0.1:49152")
 
-    let tailscale = try #require(BrowserBox.socketRequest(path: h264GoodTicket, base: URL(string: "https://sb.tail9861ea.ts.net:8444")!))
-    #expect(tailscale.url?.absoluteString == "wss://sb.tail9861ea.ts.net:8444" + h264GoodTicket)
-    #expect(tailscale.value(forHTTPHeaderField: "Host") == "sb.tail9861ea.ts.net:8444")
-    #expect(tailscale.value(forHTTPHeaderField: "Origin") == "https://sb.tail9861ea.ts.net:8444")
+    let tailscale = try #require(BrowserBox.socketRequest(path: h264GoodTicket, base: URL(string: "https://box.tail1234.ts.net:8444")!))
+    #expect(tailscale.url?.absoluteString == "wss://box.tail1234.ts.net:8444" + h264GoodTicket)
+    #expect(tailscale.value(forHTTPHeaderField: "Host") == "box.tail1234.ts.net:8444")
+    #expect(tailscale.value(forHTTPHeaderField: "Origin") == "https://box.tail1234.ts.net:8444")
 
-    let tailscaleDefaultPort = try #require(BrowserBox.socketRequest(path: h264GoodTicket, base: URL(string: "https://sb.tail9861ea.ts.net")!))
-    #expect(tailscaleDefaultPort.value(forHTTPHeaderField: "Host") == "sb.tail9861ea.ts.net")
-    #expect(tailscaleDefaultPort.value(forHTTPHeaderField: "Origin") == "https://sb.tail9861ea.ts.net")
+    let tailscaleDefaultPort = try #require(BrowserBox.socketRequest(path: h264GoodTicket, base: URL(string: "https://box.tail1234.ts.net")!))
+    #expect(tailscaleDefaultPort.value(forHTTPHeaderField: "Host") == "box.tail1234.ts.net")
+    #expect(tailscaleDefaultPort.value(forHTTPHeaderField: "Origin") == "https://box.tail1234.ts.net")
 }
 
 // MARK: - 5. Status Negotiation, Native Input/Clipboard, and Automatic VNC Fallback
@@ -1254,9 +1254,9 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     #expect(ipv4DefaultLoopback.value(forHTTPHeaderField: "Host") == "127.0.0.1")
     #expect(ipv4DefaultLoopback.value(forHTTPHeaderField: "Origin") == "http://127.0.0.1")
 
-    let remoteDefaultHTTPS = try #require(BrowserBox.socketRequest(path: h264GoodTicket, base: URL(string: "https://sb.tail9861ea.ts.net:443")!))
-    #expect(remoteDefaultHTTPS.value(forHTTPHeaderField: "Host") == "sb.tail9861ea.ts.net")
-    #expect(remoteDefaultHTTPS.value(forHTTPHeaderField: "Origin") == "https://sb.tail9861ea.ts.net")
+    let remoteDefaultHTTPS = try #require(BrowserBox.socketRequest(path: h264GoodTicket, base: URL(string: "https://box.tail1234.ts.net:443")!))
+    #expect(remoteDefaultHTTPS.value(forHTTPHeaderField: "Host") == "box.tail1234.ts.net")
+    #expect(remoteDefaultHTTPS.value(forHTTPHeaderField: "Origin") == "https://box.tail1234.ts.net")
 }
 
 @MainActor @Test func overlappingLeftAndRightShiftReleasesTrackedKeysymCleanly() async throws {

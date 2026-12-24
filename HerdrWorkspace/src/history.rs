@@ -21,10 +21,12 @@ use std::{
 pub struct History(Arc<Store>);
 
 struct Store {
-    db: Mutex<Connection>,
+    // Drop read-only connections before the read-write connection so SQLite
+    // can cleanly checkpoint the WAL when the last handle to History closes.
     readers: Mutex<Vec<Connection>>,
     // SQLite data_version values are comparable only on the same connection.
     revision_reader: Mutex<Connection>,
+    db: Mutex<Connection>,
     helper_views: crate::helpers::ViewCache,
     bots_cache: crate::bots::BotsCache,
     read_slots: Arc<tokio::sync::Semaphore>,
@@ -295,6 +297,10 @@ impl History {
                 "SwarmHub requires SQLite 3.51.3 or newer for its workspace journal.".into(),
             );
         }
+        let version: usize = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > latest_version() {
+            return Err("This workspace database was created by a newer version.".into());
+        }
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         if mode != "wal" {
             return Err(
@@ -358,14 +364,13 @@ impl History {
             "UPDATE approvals SET state='terminal',resolved_ms=?1 WHERE state='pending'",
             [now()],
         )?;
+        // Keep revision_reader unattached until changes()/signature() is used so
+        // callers that only open History do not hold an extra WAL reader.
         let revision_reader = open_reader(&file)?;
-        let initial_sig: i64 = revision_reader
-            .query_row("PRAGMA data_version", [], |row| row.get(0))
-            .unwrap_or(0);
         Ok(Self(Arc::new(Store {
-            db: Mutex::new(db),
             readers: Mutex::default(),
             revision_reader: Mutex::new(revision_reader),
+            db: Mutex::new(db),
             helper_views: Default::default(),
             bots_cache: Default::default(),
             read_slots: Arc::new(tokio::sync::Semaphore::new(CACHED_READERS)),
@@ -374,7 +379,7 @@ impl History {
             _lock: lock,
             changed: tokio::sync::watch::Sender::new(0),
             watching_changes: AtomicBool::new(false),
-            last_seen_sig: AtomicI64::new(initial_sig),
+            last_seen_sig: AtomicI64::new(0),
             note_vectors: crate::project_notes::VectorCache::default(),
         })))
     }
@@ -568,6 +573,74 @@ impl History {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Ok(Self::insert_task(tx, core_id, agent, task, quote, allow_thread_answer, files, "system", None)?)
+    }
+
+    /// Starts or reuses the journal task row for an outbox delivery inside an active write
+    /// transaction. When `retry_task:<outbox_id>` points to a `not_sent` task row with no
+    /// receipts/answers, resets and reuses that row in place instead of inserting another row.
+    pub(crate) fn start_outbox_task_on(
+        db: &Connection,
+        outbox_id: i64,
+        core_id: &str,
+        agent: &Terminal,
+        task: &str,
+    ) -> rusqlite::Result<i64> {
+        let retry_id: Option<i64> = db
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='retry_task:'||?1",
+                [outbox_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = retry_id {
+            let reused: Option<i64> = db
+                .query_row(
+                    "UPDATE journal
+                     SET core_id=?2, address=?3, created_ms=?4, agent=?5, text=?6, at_ms=?7,
+                         state='pending', detail=NULL, task_origin='system'
+                     WHERE id=?1 AND kind='task' AND state='not_sent'
+                       AND (launch_key IS NULL OR (core_id=?2 AND address=?3 AND created_ms=?4))
+                       AND NOT EXISTS (SELECT 1 FROM task_reply_receipts WHERE task=journal.id)
+                       AND NOT EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=journal.id)
+                       AND NOT EXISTS (SELECT 1 FROM journal WHERE answers_task=journal.id)
+                       AND NOT EXISTS (SELECT 1 FROM bot_outbox WHERE task=journal.id)
+                     RETURNING id",
+                    params![
+                        id,
+                        core_id,
+                        agent.address,
+                        agent.created_ms,
+                        agent.display_name(),
+                        task,
+                        now(),
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = reused {
+                return Ok(id);
+            }
+        }
+        if let Some(id) = crate::warm::take_first_task(db, core_id, agent, task, now())? {
+            db.execute(
+                "UPDATE journal SET task_origin='system', client_message_id=NULL WHERE id=?1",
+                [id],
+            )?;
+            return Ok(id);
+        }
+        db.query_row(
+            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms, task_origin)
+             VALUES (?1, ?2, ?3, ?4, 'task', 'pending', ?5, ?6, 'system') RETURNING id",
+            params![
+                core_id,
+                agent.address,
+                agent.created_ms,
+                agent.display_name(),
+                task,
+                now(),
+            ],
+            |row| row.get(0),
+        )
     }
 
     pub(crate) fn message_receipt(
@@ -2206,7 +2279,7 @@ pub(crate) fn migrate(
             } else {
                 db.execute_batch(script)?;
             }
-        } else if matches!(target, 139 | 140 | 148 | 149 | 151 | 169 | 174) {
+        } else if matches!(target, 139 | 140 | 148 | 149 | 151 | 169 | 174 | 176) {
             // A historical migration may be replayed and reset user_version while keeping newer columns.
             let mut sql = String::new();
             for line in script.lines() {
@@ -3976,6 +4049,36 @@ mod tests {
         assert_ne!(replied, launched);
         history.page("core", "t1", 1, None).unwrap();
         assert_eq!(history.signature().unwrap(), replied);
+    }
+
+    #[tokio::test]
+    async fn the_first_write_after_opening_wakes_a_listener_in_either_order() {
+        for listen_first in [true, false] {
+            let scratch = tempfile::tempdir().unwrap();
+            let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+            // Nothing has read the revision since opening: these two calls attach the reader.
+            let mut changes = if listen_first {
+                let changes = history.changes();
+                history.ensure_watching_changes();
+                changes
+            } else {
+                history.ensure_watching_changes();
+                history.changes()
+            };
+            // Opening alone is not a change.
+            assert!(
+                tokio::time::timeout(WATCH_EVERY * 3, changes.changed()).await.is_err(),
+                "woke without a write (listen_first={listen_first})"
+            );
+            history
+                .start_launch("core", "agent", "Read this", None, "{}", "")
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), changes.changed())
+                .await
+                .unwrap_or_else(|_| panic!("missed the first write (listen_first={listen_first})"))
+                .unwrap();
+        }
     }
 
     #[test]

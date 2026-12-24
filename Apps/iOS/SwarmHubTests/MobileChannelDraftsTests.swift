@@ -103,7 +103,7 @@ struct MobileChannelDraftsTests {
                     {
                       "id": "fb-1",
                       "label": "",
-                      "account_handle": "konrad.fb",
+                      "account_handle": "alex.example",
                       "pending_drafts": [
                         {
                           "id": "draft-fb-1",
@@ -122,7 +122,7 @@ struct MobileChannelDraftsTests {
                   ]
                 }
                 """,
-                "konrad.fb",
+                "alex.example",
                 "thread-42",
                 "Chris"
             ),

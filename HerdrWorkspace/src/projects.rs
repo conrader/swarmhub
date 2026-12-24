@@ -177,6 +177,14 @@ fn has_auto_approve_column(db: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
+fn has_project_transports_table(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'project_transports')",
+        [],
+        |r| r.get(0),
+    )
+}
+
 fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
         binding: Binding::read(row)?,
@@ -192,9 +200,14 @@ fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
 
 fn columns(db: &Connection) -> rusqlite::Result<String> {
     let auto = if has_auto_approve_column(db)? { "p.auto_approve_trusted_bots" } else { "0" };
-    Ok(format!("p.id,p.name,p.machine,p.folder,p.note,p.created_ms,{auto},
-        COALESCE(t.project_transport,'core'),t.node_host,t.node_project_id,t.lease_class
-        FROM projects p LEFT JOIN project_transports t ON t.project=CAST(p.id AS TEXT)"))
+    if has_project_transports_table(db)? {
+        Ok(format!("p.id,p.name,p.machine,p.folder,p.note,p.created_ms,{auto},
+            COALESCE(t.project_transport,'core'),t.node_host,t.node_project_id,t.lease_class
+            FROM projects p LEFT JOIN project_transports t ON t.project=CAST(p.id AS TEXT)"))
+    } else {
+        Ok(format!("p.id,p.name,p.machine,p.folder,p.note,p.created_ms,{auto},
+            'core',NULL,NULL,NULL FROM projects p"))
+    }
 }
 
 fn all(db: &Connection) -> rusqlite::Result<Vec<Project>> {

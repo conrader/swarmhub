@@ -24,7 +24,7 @@ import Testing
     }
 }
 
-private func probeRequest(_ probe: String, _ url: String = "https://konrad.agenthut.net/p/grok-jarvis/v1/capabilities") -> URLRequest {
+private func probeRequest(_ probe: String, _ url: String = "https://example.invalid/p/grok-jarvis/v1/capabilities") -> URLRequest {
     var request = URLRequest(url: URL(string: url)!); request.setValue(probe, forHTTPHeaderField: TestRunGuard.probeHeader)
     request.setValue("Bearer fake", forHTTPHeaderField: "Authorization")
     return request

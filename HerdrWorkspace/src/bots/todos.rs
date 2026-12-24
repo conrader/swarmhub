@@ -4539,7 +4539,8 @@ mod tests {
             });
         }
 
-        // Once clear, cleanup enqueues on lowest-priority lane 7.
+        // Once clear, cleanup enqueues on lowest-priority lane 8 (shifted from 7 when commit
+        // 2fd09296d inserted STEER mid-turn triggers as lane 1).
         assert_eq!(tick(&history, now), 1);
         let cleanup_outbox: i64 = {
             let db = history.db().unwrap();
@@ -4550,7 +4551,7 @@ mod tests {
             let (id, lane): (i64, i64) = db
                 .query_row(&lane_query, [], |r| Ok((r.get(0)?, r.get(1)?)))
                 .unwrap();
-            assert_eq!(lane, 7);
+            assert_eq!(lane, 8);
             id
         };
 

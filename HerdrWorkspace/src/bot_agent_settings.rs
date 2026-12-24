@@ -149,8 +149,7 @@ pub(crate) struct Settings {
 }
 
 pub(crate) const MIN_CONTEXT_ROTATION_TOKENS: i64 = 10_000;
-pub(crate) const MAX_CONTEXT_ROTATION_TOKENS: i64 =
-    crate::bots::rotation::PROACTIVE_CONTEXT_CEILING_TOKENS;
+pub(crate) const MAX_CONTEXT_ROTATION_TOKENS: i64 = 300_000;
 
 /// How much a bot asks the person before it acts. The person can turn it up or down for each bot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -897,7 +896,7 @@ async fn save(
                     && !(MIN_CONTEXT_ROTATION_TOKENS..=MAX_CONTEXT_ROTATION_TOKENS).contains(&tokens)
                 {
                     return Err(Failure::Input(
-                        "Enter a context rotation limit between 10,000 and 150,000 tokens, or null to inherit.",
+                        "Enter a context rotation limit between 10,000 and 300,000 tokens, or null to inherit.",
                     )
                     .into());
                 }
@@ -1046,7 +1045,7 @@ pub(crate) fn validate_settings_patch(
         Some(ContextRotationValue::Tokens(tokens)) => {
             if !(MIN_CONTEXT_ROTATION_TOKENS..=MAX_CONTEXT_ROTATION_TOKENS).contains(&tokens) {
                 return Ok(Err(
-                    "Enter a context rotation limit between 10,000 and 150,000 tokens, or inherit."
+                    "Enter a context rotation limit between 10,000 and 300,000 tokens, or inherit."
                         .into(),
                 ));
             }
@@ -1484,14 +1483,16 @@ mod tests {
         assert!(reset["choice"].is_null() && reset["helper_reasoning_effort"].is_null());
 
         // Invalid bounds are rejected with 422 (Failure::Input) and leave DB untouched.
-        for bad in [0_i64, -1, 9_999, 150_001, 200_000] {
+        for bad in [0_i64, -1, 9_999, 300_001, 500_000] {
             let res = post_json(&client, &url, serde_json::json!({ "context_rotation_tokens": bad })).await;
             assert_eq!(res.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY, "expected 422 for {bad}");
+            let body = res.text().await.unwrap();
+            assert!(body.contains("10,000") && body.contains("300,000"), "unexpected error for {bad}: {body}");
         }
         assert_eq!(for_bot(&history.db().unwrap(), &bot_id).unwrap().context_rotation_tokens, None);
 
         // Valid lower, mid, and upper bounds persist in DB and return in GET/POST.
-        for valid in [10_000_i64, 50_000, 150_000] {
+        for valid in [10_000_i64, 50_000, 150_000, 300_000] {
             let res = post_json(&client, &url, serde_json::json!({ "context_rotation_tokens": valid })).await;
             assert_eq!(res.status(), reqwest::StatusCode::OK, "expected 200 for {valid}");
             let body = parse_json(res).await;

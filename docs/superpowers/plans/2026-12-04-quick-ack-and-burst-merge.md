@@ -20,7 +20,7 @@
 
 ## Builds on `fix/failed-predecessor-queue`
 
-That branch (worktree `/Users/konradsierzputowski/swarmhub-queue-fix`, uncommitted at time of writing) adds `QueuePredecessorResolution.failed`, a `case .failed` branch in `sendQueuedNextMessage`, `TurnWaitCopy.predecessorFailed`, and a reply lookup change in `AppStore+NextMessage.swift`. Rebase `feat/quick-ack` onto it once it lands on `main` before Task 5. To keep conflicts small this plan:
+That branch (worktree `/Users/example/swarmhub-queue-fix`, uncommitted at time of writing) adds `QueuePredecessorResolution.failed`, a `case .failed` branch in `sendQueuedNextMessage`, `TurnWaitCopy.predecessorFailed`, and a reply lookup change in `AppStore+NextMessage.swift`. Rebase `feat/quick-ack` onto it once it lands on `main` before Task 5. To keep conflicts small this plan:
 - adds **no** members to `TurnWaitCopy` / `QueuePredecessorResolution` (new copy lives in `QuickAckCopy`);
 - does not edit `sendQueuedNextMessage`, `resolvePredecessor`, `restoreNextMessages`;
 - new queue-touching code (fold into a waiting claim) lives in the new file `AppStore+BurstHold.swift` and uses only `recordNextMessage`, `turns.nextMessages`, `turns.inFlightSteers`, `turns.checkingPromptQueues`.

@@ -20,7 +20,10 @@ use std::{
         unix::process::ExitStatusExt,
     },
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -100,7 +103,17 @@ pub(crate) struct ManagedSession {
     event_watch_tx: watch::Sender<u64>,
     signal_tx: mpsc::Sender<SignalCommand>,
     exit_notify: Arc<Notify>,
+    pgrp_cleared: Arc<AtomicBool>,
     io: SessionIo,
+}
+
+pub(crate) fn pgrp_alive(pgid: u32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    // SAFETY: kill(-pgid, 0) only probes whether any process in process group `pgid` exists.
+    let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 impl Drop for ManagedSession {
@@ -338,6 +351,7 @@ impl ManagedSession {
 
                 let (signal_tx, signal_rx) = mpsc::channel(16);
                 let exit_notify = Arc::new(Notify::new());
+                let pgrp_cleared = Arc::new(AtomicBool::new(false));
                 spawn_reaper(
                     child,
                     pid,
@@ -347,6 +361,7 @@ impl ManagedSession {
                     Arc::clone(&runtime),
                     event_watch_tx.clone(),
                     Arc::clone(&exit_notify),
+                    Arc::clone(&pgrp_cleared),
                 );
 
                 Ok(Arc::new(Self {
@@ -363,6 +378,7 @@ impl ManagedSession {
                     event_watch_tx,
                     signal_tx,
                     exit_notify,
+                    pgrp_cleared,
                     io: SessionIo::Pty { master, wakeup_tx },
                 }))
             }
@@ -424,6 +440,7 @@ impl ManagedSession {
 
                 let (signal_tx, signal_rx) = mpsc::channel(16);
                 let exit_notify = Arc::new(Notify::new());
+                let pgrp_cleared = Arc::new(AtomicBool::new(false));
                 spawn_reaper(
                     child,
                     pid,
@@ -433,6 +450,7 @@ impl ManagedSession {
                     Arc::clone(&runtime),
                     event_watch_tx.clone(),
                     Arc::clone(&exit_notify),
+                    Arc::clone(&pgrp_cleared),
                 );
 
                 Ok(Arc::new(Self {
@@ -449,6 +467,7 @@ impl ManagedSession {
                     event_watch_tx,
                     signal_tx,
                     exit_notify,
+                    pgrp_cleared,
                     io: SessionIo::Pipe {
                         stdin: tokio::sync::Mutex::new(stdin),
                     },
@@ -667,6 +686,56 @@ impl ManagedSession {
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         (rt.exit_code, rt.exit_signal)
     }
+
+    /// Returns `true` while either the session leader is running or any descendant
+    /// remains alive in `self.pgid` since the leader exited.
+    pub(crate) fn has_live_pgrp(&self) -> bool {
+        if self.state() == SessionState::Running {
+            return true;
+        }
+        if self.pgrp_cleared.load(Ordering::Acquire) {
+            return false;
+        }
+        if pgrp_alive(self.pgid) {
+            true
+        } else {
+            self.pgrp_cleared.store(true, Ordering::Release);
+            false
+        }
+    }
+
+    /// Force-kill the session leader (if still running) and every remaining process in
+    /// `self.pgid`, waiting until the entire process group is confirmed gone (`ESRCH`) or
+    /// `timeout` expires. Returns `true` only when the leader is reaped AND `-pgid` is gone.
+    pub(crate) async fn kill_and_wait_pgrp(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        if self.state() == SessionState::Running {
+            let _ = self.signal("SIGKILL", true).await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !self.wait_exited(remaining).await {
+                return false;
+            }
+        }
+        if !self.has_live_pgrp() {
+            return true;
+        }
+        let pgid = self.pgid;
+        // SAFETY: `pgrp_cleared` remained false since leader exit and `pgrp_alive(pgid)` was true,
+        // so POSIX guarantees `pgid` is still reserved by live descendants of this session.
+        let _ = unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
+        loop {
+            if !pgrp_alive(pgid) {
+                self.pgrp_cleared.store(true, Ordering::Release);
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            // Re-signal in case a descendant forked concurrently with the prior SIGKILL.
+            let _ = unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }
 
 fn spawn_pty_reader(
@@ -817,6 +886,7 @@ fn spawn_reaper(
     runtime: Arc<Mutex<SessionRuntime>>,
     event_watch_tx: watch::Sender<u64>,
     exit_notify: Arc<Notify>,
+    pgrp_cleared: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         let status = loop {
@@ -852,6 +922,13 @@ fn spawn_reaper(
 
         // Stop accepting further signals now that the PID has been reaped.
         signal_rx.close();
+
+        // Check immediately whether the entire process group is already gone. If no
+        // descendants remain, record `pgrp_cleared = true` so `-pgid` is never signaled
+        // again (preventing any future PGID reuse collision).
+        if !pgrp_alive(pgid) {
+            pgrp_cleared.store(true, Ordering::Release);
+        }
 
         // Allow reader(s) to flush any final bytes emitted just before exit.
         let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, reader_done_rx).await;

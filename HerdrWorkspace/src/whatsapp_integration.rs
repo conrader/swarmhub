@@ -6725,7 +6725,7 @@ mod tests {
             set_grant(&db, "acct-groups", "AlphaBot", "read", true);
         }
 
-        let group_jid = "120363431844113705@g.us";
+        let group_jid = "120363000000000105@g.us";
         // Initial message arrives without a resolved group subject -> raw JID stored.
         bridge.handle_event(
             "acct-groups",
@@ -6737,7 +6737,7 @@ mod tests {
                 sender_jid: "48500111222@s.whatsapp.net".into(),
                 sender_name: "Konrad".into(),
                 from_me: false,
-                body: "KRS\n0001285704".into(),
+                body: "REF\n0000000123".into(),
                 media_type: None,
                 timestamp_ms: 1_700_000_001_000,
                 raw_json: None,
@@ -6761,7 +6761,7 @@ mod tests {
             "acct-groups",
             WorkerEvent::ChatMetadata {
                 jid: group_jid.into(),
-                name: "saldora.pl".into(),
+                name: "studio.example".into(),
                 is_group: true,
             },
             1_700_000_002_000,
@@ -6837,8 +6837,8 @@ mod tests {
         )
         .unwrap();
         let chats = chats_out["chats"].as_array().unwrap();
-        let saldora = chats.iter().find(|c| c["jid"] == group_jid).unwrap();
-        assert_eq!(saldora["name"], "saldora.pl");
+        let studio = chats.iter().find(|c| c["jid"] == group_jid).unwrap();
+        assert_eq!(studio["name"], "studio.example");
         let upgraded_empty = chats.iter().find(|c| c["jid"] == empty_group).unwrap();
         assert_eq!(upgraded_empty["name"], "Ops Empty Upgrade");
     }
@@ -6866,16 +6866,16 @@ mod tests {
             1_700_000_000_100,
         );
 
-        let saldora_jid = "120363431844113705@g.us";
-        let other_group_jid = "120363431844999999@g.us";
+        let studio_jid = "120363000000000105@g.us";
+        let other_group_jid = "120363000000000199@g.us";
         let dm_jid = "48500111222@s.whatsapp.net";
 
         // Sync group subject and ingest messages.
         bridge.handle_event(
             "acct-search",
             WorkerEvent::ChatMetadata {
-                jid: saldora_jid.into(),
-                name: "saldora.pl".into(),
+                jid: studio_jid.into(),
+                name: "studio.example".into(),
                 is_group: true,
             },
             1_700_000_001_000,
@@ -6884,13 +6884,13 @@ mod tests {
             "acct-search",
             WorkerEvent::Message {
                 id: "m-krs".into(),
-                chat_jid: saldora_jid.into(),
+                chat_jid: studio_jid.into(),
                 chat_name: None,
                 is_group: true,
                 sender_jid: "48500111222@s.whatsapp.net".into(),
                 sender_name: "Konrad".into(),
                 from_me: false,
-                body: "KRS\n0001285704".into(),
+                body: "REF\n0000000123".into(),
                 media_type: None,
                 timestamp_ms: 1_700_000_010_000,
                 raw_json: None,
@@ -6902,20 +6902,20 @@ mod tests {
             "acct-search",
             WorkerEvent::Message {
                 id: "m-both".into(),
-                chat_jid: saldora_jid.into(),
+                chat_jid: studio_jid.into(),
                 chat_name: None,
                 is_group: true,
                 sender_jid: "48500111222@s.whatsapp.net".into(),
                 sender_name: "Konrad".into(),
                 from_me: false,
-                body: "saldora invoice sent".into(),
+                body: "studio invoice sent".into(),
                 media_type: None,
                 timestamp_ms: 1_700_000_020_000,
                 raw_json: None,
             },
             1_700_000_020_000,
         );
-        // Unrelated group must not match "saldora".
+        // Unrelated group must not match "studio".
         bridge.handle_event(
             "acct-search",
             WorkerEvent::Message {
@@ -6939,7 +6939,7 @@ mod tests {
             WorkerEvent::Message {
                 id: "m-dm".into(),
                 chat_jid: dm_jid.into(),
-                chat_name: Some("Saldora Contact".into()),
+                chat_name: Some("Studio Contact".into()),
                 is_group: false,
                 sender_jid: dm_jid.into(),
                 sender_name: "Anna".into(),
@@ -6956,8 +6956,8 @@ mod tests {
             "acct-other",
             WorkerEvent::Message {
                 id: "m-foreign".into(),
-                chat_jid: saldora_jid.into(),
-                chat_name: Some("saldora.pl".into()),
+                chat_jid: studio_jid.into(),
+                chat_name: Some("studio.example".into()),
                 is_group: true,
                 sender_jid: "48500111222@s.whatsapp.net".into(),
                 sender_name: "Other".into(),
@@ -6978,7 +6978,7 @@ mod tests {
                 &full_bot,
                 Command::Search {
                     account_id: None,
-                    query: "saldora".into(),
+                    query: "studio".into(),
                     chat_jid: None,
                     limit: Some(15),
                 },
@@ -6991,11 +6991,11 @@ mod tests {
         let ids: Vec<&str> = matches.iter().map(|m| m["id"].as_str().unwrap()).collect();
         assert_eq!(ids, vec!["m-both", "m-dm", "m-krs"]);
         let krs = matches.iter().find(|m| m["id"] == "m-krs").unwrap();
-        assert_eq!(krs["body"], "KRS\n0001285704");
-        assert_eq!(krs["chat_name"], "saldora.pl");
+        assert_eq!(krs["body"], "REF\n0000000123");
+        assert_eq!(krs["chat_name"], "studio.example");
         assert_eq!(krs["is_group"], true);
 
-        // 2. Hybrid query ("saldora KRS") narrows to the specific matching message inside saldora.pl.
+        // 2. Hybrid query ("studio REF") narrows to the specific matching message inside studio.example.
         let hybrid: Value = serde_json::from_str(
             &execute_bot_command(
                 &history,
@@ -7003,7 +7003,7 @@ mod tests {
                 &full_bot,
                 Command::Search {
                     account_id: None,
-                    query: "saldora KRS".into(),
+                    query: "studio REF".into(),
                     chat_jid: None,
                     limit: Some(15),
                 },
@@ -7028,8 +7028,8 @@ mod tests {
                 &full_bot,
                 Command::Search {
                     account_id: None,
-                    query: "saldora".into(),
-                    chat_jid: Some(saldora_jid.into()),
+                    query: "studio".into(),
+                    chat_jid: Some(studio_jid.into()),
                     limit: Some(1),
                 },
             )
@@ -7053,7 +7053,7 @@ mod tests {
                 &dm_only_bot,
                 Command::Search {
                     account_id: None,
-                    query: "saldora".into(),
+                    query: "studio".into(),
                     chat_jid: None,
                     limit: Some(15),
                 },
@@ -7077,8 +7077,8 @@ mod tests {
             &dm_only_bot,
             Command::Search {
                 account_id: None,
-                query: "saldora".into(),
-                chat_jid: Some(saldora_jid.into()),
+                query: "studio".into(),
+                chat_jid: Some(studio_jid.into()),
                 limit: Some(15),
             },
         )
@@ -7093,7 +7093,7 @@ mod tests {
             &denied_bot,
             Command::Search {
                 account_id: None,
-                query: "saldora".into(),
+                query: "studio".into(),
                 chat_jid: None,
                 limit: Some(15),
             },

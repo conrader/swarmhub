@@ -37,7 +37,7 @@ import Testing
             defaults: isolatedDefaults()
         )
         store.grokBotPresent = false
-        let server = HerdrServer(id: "bench-ssh", name: "Studio", kind: .ssh, address: "http://127.0.0.1:8787", sshHost: "sb.tail9861ea.ts.net")
+        let server = HerdrServer(id: "bench-ssh", name: "Studio", kind: .ssh, address: "http://127.0.0.1:8787", sshHost: "box.tail1234.ts.net")
         store.saveHerdrServers([server])
 
         let counts: [Int] = [

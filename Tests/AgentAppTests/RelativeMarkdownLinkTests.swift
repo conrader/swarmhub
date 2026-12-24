@@ -6,7 +6,7 @@ import Testing
 
 struct RelativeMarkdownLinkTests {
     private let botID = UUID(uuidString: "264AA7D8-3C46-48C1-974A-D13023343A35")!
-    private let workspaceRoot = "/Users/konrad/swarmhub-agents"
+    private let workspaceRoot = "/Users/example/swarmhub-agents"
     private var botWorkspaceURL: URL {
         URL(fileURLWithPath: "\(workspaceRoot)/\(botID.uuidString.lowercased())", isDirectory: true)
     }

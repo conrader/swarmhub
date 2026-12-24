@@ -2243,6 +2243,12 @@ impl Terminal {
         }
     }
 
+    pub(crate) fn is_holder(&self) -> bool {
+        self.labels
+            .get("swarmhub.backend")
+            .is_some_and(|backend| backend == "holder")
+    }
+
     pub(crate) fn from_holder(
         address: String,
         created_ms: u64,
@@ -2722,7 +2728,7 @@ mod tests {
 
     #[test]
     fn codex_v0_177_3_welcome_with_permissions_and_wrapped_footer_checks_cwd() {
-        let cwd = "/Users/konradsierzputowski/swarmhub-agents/a655821c-871e-49ea-b5d4-436118da864f/swarmhub";
+        let cwd = "/Users/example-test-user01/swarmhub-agents/a655821c-871e-49ea-b5d4-436118da864f/swarmhub";
         let screen = "
   >_ OpenAI Codex (v0.177.3)
      ~/swarmhub-agents/a655821c-871e-49ea-b5d4-436118da864f/swarmhub
@@ -2738,13 +2744,13 @@ mod tests {
 
 › Ask Codex to do anything
 
-  GPT-6.3-Astra default · /Users/konradsierzputowski/swarmhub-agents/a655821c-871e-49ea-b5d4-
+  GPT-6.3-Astra default · /Users/example-test-user01/swarmhub-agents/a655821c-871e-49ea-b5d4-
   436118da864f/swarmhub
   ← for agents · ? for shortcuts";
         assert!(codex_welcome(screen, Some(cwd)));
         assert!(codex_composer_ready(screen, Some(cwd)));
         assert!(codex_welcome(screen, None));
-        assert!(!codex_welcome(screen, Some("/Users/konradsierzputowski/other")));
+        assert!(!codex_welcome(screen, Some("/Users/example-test-user01/other")));
         assert!(!codex_welcome(&screen.replace("permissions: YOLO mode", "Do you trust this folder?"), Some(cwd)));
         assert!(!codex_welcome(&screen.replace("permissions: YOLO mode", "permissions: ⚠ Approval required"), Some(cwd)));
         assert!(!codex_welcome(&screen.replace("permissions: YOLO mode", "permissions: › Allow access"), Some(cwd)));
@@ -2755,16 +2761,16 @@ mod tests {
 
     #[test]
     fn codex_compact_composer_accepts_wrapped_review_path_and_validates_cwd() {
-        let cwd = "/Users/konradsierzputowski/.local/state/swarmhub-herdr/reviews/review-4a95c612cda977e54c8912c";
+        let cwd = "/Users/example-test-user01/.local/state/swarmhub-herdr/reviews/review-4a95c612cda977e54c8912c";
         let screen = "› Ask Codex to do anything
 
-  GPT-6.3-Astra default · /Users/konradsierzputowski/.local/state/swarmhub-herdr/reviews/review-
+  GPT-6.3-Astra default · /Users/example-test-user01/.local/state/swarmhub-herdr/reviews/review-
   4a95c612cda977e54c8912c
   ← for agents · ? for shortcuts                                           ⚠ 1 warning · f2 to view";
         assert!(codex_composer_ready(screen, Some(cwd)));
         assert!(codex_composer_ready(&screen.replace("                                           ⚠ 1 warning · f2 to view", ""), Some(cwd)));
         assert!(codex_composer_ready(screen, None));
-        assert!(!codex_composer_ready(screen, Some("/Users/konradsierzputowski/.local/state/swarmhub-herdr/reviews/review-other")));
+        assert!(!codex_composer_ready(screen, Some("/Users/example-test-user01/.local/state/swarmhub-herdr/reviews/review-other")));
         assert!(!codex_composer_ready(&screen.replace("4a95c612cda977e54c8912c", "Confirm access?"), Some(cwd)));
         assert!(!codex_composer_ready(&screen.replace("4a95c612cda977e54c8912c", "Confirm access?"), None));
         assert!(!codex_composer_ready(&screen.replace("4a95c612cda977e54c8912c", "⚠ Sign in to continue"), None));
@@ -2852,7 +2858,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn unavailable_initial_send_retries_untouched_yolo_welcome_and_leaves_changed_unconfirmed() {
-        let cwd = "/Users/konradsierzputowski/swarmhub-agents/a655821c-871e-49ea-b5d4-436118da864f/swarmhub";
+        let cwd = "/Users/example-test-user01/swarmhub-agents/a655821c-871e-49ea-b5d4-436118da864f/swarmhub";
         let yolo_welcome = "
   >_ OpenAI Codex (v0.177.3)
      ~/swarmhub-agents/a655821c-871e-49ea-b5d4-436118da864f/swarmhub
@@ -2864,7 +2870,7 @@ mod tests {
 
 › Ask Codex to do anything
 
-  GPT-6.3-Astra default · /Users/konradsierzputowski/swarmhub-agents/a655821c-871e-49ea-b5d4-
+  GPT-6.3-Astra default · /Users/example-test-user01/swarmhub-agents/a655821c-871e-49ea-b5d4-
   436118da864f/swarmhub
   ← for agents · ? for shortcuts";
         for (unchanged, expected_sends, expected_sent) in [(true, 2, Some(true)), (false, 1, None)] {

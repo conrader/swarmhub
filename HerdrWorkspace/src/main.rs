@@ -170,9 +170,112 @@ struct Workspace {
     token: String,
 }
 
+/// Every delivery looks at the holder's sessions, so one that hangs must not stop the bots on Core.
+const HOLDER_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl Workspace {
     fn fleet_authority(&self) -> fleet_policy::Inspection {
         fleet_policy::inspect_configuration(&self.fleet_policy)
+    }
+
+    /// Lists terminals from Core plus any live/recorded sessions from the Holder backend
+    /// when this workspace uses holder sessions.
+    pub(crate) async fn agents(&self) -> Result<Vec<core::Terminal>, Failure> {
+        let mut agents = self.core.agents().await?;
+        if sessions::holder::holder_active_for(&self.history)
+            && let Ok(Ok(holder_agents)) = tokio::time::timeout(
+                HOLDER_LOOKUP_TIMEOUT,
+                sessions::holder_for(&self.history).list(),
+            )
+            .await
+        {
+            for terminal in holder_agents {
+                if !agents
+                    .iter()
+                    .any(|a| a.address == terminal.address && a.created_ms == terminal.created_ms)
+                {
+                    agents.push(terminal);
+                }
+            }
+        }
+        Ok(agents)
+    }
+
+    /// Looks up a single terminal by `(id, created)` from Holder or Core.
+    pub(crate) async fn agent(&self, id: &str, created: u64) -> Result<core::Terminal, Failure> {
+        if sessions::is_holder_session(&self.history, id, created).await {
+            sessions::holder_for(&self.history).get(id, created).await
+        } else {
+            self.core.agent(id, created).await
+        }
+    }
+
+    /// Refreshes an already-resolved `Terminal` from its owning backend (Holder or Core).
+    pub(crate) async fn refresh_agent(
+        &self,
+        agent: &core::Terminal,
+    ) -> Result<core::Terminal, Failure> {
+        if agent.is_holder()
+            || sessions::is_holder_session(&self.history, &agent.address, agent.created_ms).await
+        {
+            tokio::time::timeout(
+                HOLDER_LOOKUP_TIMEOUT,
+                sessions::holder_for(&self.history).get(&agent.address, agent.created_ms),
+            )
+            .await
+            .unwrap_or(Err(Failure::Unreachable))
+        } else {
+            self.core.agent(&agent.address, agent.created_ms).await
+        }
+    }
+
+    /// Ends a terminal on its owning backend (Holder or Core).
+    pub(crate) async fn end_agent(
+        &self,
+        agent: &core::Terminal,
+    ) -> Result<core::Terminal, Failure> {
+        if agent.is_holder()
+            || sessions::is_holder_session(&self.history, &agent.address, agent.created_ms).await
+        {
+            sessions::holder_for(&self.history).end_session(agent).await
+        } else {
+            self.core.end(agent).await
+        }
+    }
+
+    /// Ends a specific previously-abandoned session identified by exact `(address, created_ms)`.
+    /// Returns `Ok(())` only when the session is confirmed ended or already missing.
+    pub(crate) async fn end_exact_session(
+        &self,
+        address: &str,
+        created_ms: u64,
+        holder: bool,
+    ) -> Result<(), Failure> {
+        if holder || sessions::is_holder_session(&self.history, address, created_ms).await {
+            let backend = sessions::holder_for(&self.history);
+            match backend.get(address, created_ms).await {
+                Ok(term) => match backend.end_session(&term).await {
+                    Ok(_) | Err(Failure::Missing) => Ok(()),
+                    Err(err) => Err(err),
+                },
+                Err(Failure::Missing) => Ok(()),
+                Err(err) => Err(err),
+            }
+        } else {
+            match self.core.agent(address, created_ms).await {
+                Ok(term) => {
+                    if term.require_live().is_err() {
+                        return Ok(());
+                    }
+                    match self.core.end(&term).await {
+                        Ok(_) | Err(Failure::Missing) => Ok(()),
+                        Err(err) => Err(err),
+                    }
+                }
+                Err(Failure::Missing) => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
     }
 
     async fn send_to_agent_with_group(
@@ -2409,7 +2512,7 @@ async fn launch_agent(
         if name != body.name {
             return Err(Failure::Input("Start this profile with its saved runtime name.").into());
         }
-        for agent in w.core.agents().await? {
+        for agent in w.agents().await? {
             if agent.state == "live"
                 && w.history.session_profile(&hello.core.id, &agent)? == Some(id)
             {
@@ -2686,6 +2789,61 @@ async fn launch_agent(
             return Err(ApiError::Conflict("The selected turn transport requires a compatible built-in template."));
         }
     }
+    if let Some(bot_id) = owner.as_deref() {
+        use rusqlite::OptionalExtension;
+        let pending_abandoned: Option<String> = w
+            .history
+            .db()?
+            .query_row(
+                "SELECT value FROM bot_state WHERE key='abandoned_session:'||?1",
+                [bot_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)?;
+        if let Some(raw) = pending_abandoned {
+            #[derive(Deserialize)]
+            struct AbandonedSession {
+                address: String,
+                created_ms: u64,
+                #[serde(default)]
+                holder: bool,
+            }
+            match serde_json::from_str::<AbandonedSession>(&raw) {
+                Ok(abandoned) => {
+                    if w.end_exact_session(
+                        &abandoned.address,
+                        abandoned.created_ms,
+                        abandoned.holder,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return Err(ApiError::Conflict(
+                            "End the running session before starting another session for this bot.",
+                        ));
+                    }
+                    w.history
+                        .db()?
+                        .execute(
+                            "DELETE FROM bot_state WHERE key='abandoned_session:'||?1 AND value=?2",
+                            rusqlite::params![bot_id, raw],
+                        )
+                        .map_err(StoreError::from)?;
+                }
+                Err(_) => {
+                    let _ = w.history.db().and_then(|db| {
+                        db.execute(
+                            "DELETE FROM bot_state WHERE key='abandoned_session:'||?1 AND value=?2",
+                            rusqlite::params![bot_id, raw],
+                        )
+                        .map(|_| ())
+                        .map_err(StoreError::from)
+                    });
+                }
+            }
+        }
+    }
     let started = if body.warm {
         warm::start(
             &w.history,
@@ -2884,6 +3042,41 @@ async fn launch_agent(
                     }.await;
                     if let Err(error) = result {
                         let (state, detail) = delivery_failure(&error);
+                        // A Core session stays for the next retry, which reuses it.
+                        if matches!(state, DeliveryState::NotSent) && terminal.is_holder() {
+                            match w.end_agent(&terminal).await {
+                                Ok(_) | Err(Failure::Missing) => {
+                                    if let Some(ref bot_id) = owner {
+                                        let _ = w.history.db().and_then(|db| {
+                                            db.execute(
+                                                "DELETE FROM bot_state WHERE key='abandoned_session:'||?1",
+                                                [bot_id],
+                                            )
+                                            .map(|_| ())
+                                            .map_err(StoreError::from)
+                                        });
+                                    }
+                                }
+                                Err(_) => {
+                                    if let Some(ref bot_id) = owner {
+                                        let payload = serde_json::json!({
+                                            "address": terminal.address,
+                                            "created_ms": terminal.created_ms,
+                                            "holder": terminal.is_holder(),
+                                        })
+                                        .to_string();
+                                        let _ = w.history.db().and_then(|db| {
+                                            db.execute(
+                                                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('abandoned_session:'||?1,?2)",
+                                                rusqlite::params![bot_id, payload],
+                                            )
+                                            .map(|_| ())
+                                            .map_err(StoreError::from)
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         w.history.finish(record, state, detail, Some(&terminal)).map_err(|_| Failure::Uncertain)?;
                         return Err(error);
                     }
@@ -4529,7 +4722,7 @@ async fn end_if_idle(
     let _turn = task_turn(&w, &id, created).await;
     let hello = w.core.identify().await?;
     if hello.core.id != request.expected_core { return Err(ApiError::Conflict("The workspace changed.")); }
-    let mut agents = w.core.agents().await?;
+    let mut agents = w.agents().await?;
     dispatch::structured::reconcile_terminals(&w.history, &mut agents);
     let agent = agents.iter().find(|a| a.address == id && a.created_ms == created).ok_or(ApiError::NotFound)?;
     agent.require_live()?;
@@ -4544,7 +4737,7 @@ async fn end_if_idle(
     } else {
         check_rollover(&w, &hello.core.id, &agents, agent, key)?;
     }
-    let ended = w.core.end_session(agent).await?;
+    let ended = w.end_agent(agent).await?;
     w.drafts.clear_steps(key);
     Ok(Json(ended))
 }

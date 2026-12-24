@@ -3724,9 +3724,15 @@ mod tests {
         assert_eq!(pick(Some("Claude"), &claude_only, &[]), None);
         // The first allowed tier on another provider wins, whatever else is installed.
         let both = [claude_only[0].clone(), codex_tier.clone()];
-        assert_eq!(pick(Some("Claude"), &both, &[]), Some(codex_tier));
-        // A bot that must review every tool call can only have a Claude helper: a Codex tier is skipped.
-        assert_eq!(review_tier(Some("Claude"), &allowed, &templates, &catalog, &[], true), None);
+        assert_eq!(pick(Some("Claude"), &both, &[]), Some(codex_tier.clone()));
+        // Commit bbfcfd767 added Codex per-tool guarded review, so a standard Codex wrapper
+        // satisfies tool_review=true, while a runtime without per-tool review is still skipped.
+        assert_eq!(review_tier(Some("Claude"), &allowed, &templates, &catalog, &[], true), Some(codex_tier));
+        let opencode: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-opencode", "description": "", "error": null, "command": "/usr/bin/swarmhub-herdr run-opencode mini"
+        })).unwrap();
+        let opencode_tier = Tier { template: "swarmhub-opencode".into(), model: "openai/gpt-5".into() };
+        assert_eq!(review_tier(Some("Claude"), &[opencode_tier], &[opencode], &catalog, &[], true), None);
     }
 
     #[test]

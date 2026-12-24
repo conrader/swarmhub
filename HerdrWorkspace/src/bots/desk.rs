@@ -2805,7 +2805,7 @@ async fn deliver_completion(w: &Workspace, item: &Waiting) {
 /// `PATCH /api/bots/{id}` or `bot_settings_set` updates `template`).
 pub(crate) fn rotate_idle_templates_now(w: Workspace) {
     tokio::spawn(async move {
-        let (Ok(hello), Ok(mut agents)) = (w.core.identify().await, w.core.agents().await) else {
+        let (Ok(hello), Ok(mut agents)) = (w.core.identify().await, w.agents().await) else {
             return;
         };
         crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
@@ -3254,7 +3254,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         let _ = super::write(&w.history, |ctx| super::missions::hold_untyped(ctx.db, &bot.id));
         return Outcome::Later;
     }
-    let (Ok(hello), Ok(mut agents)) = (w.core.identify().await, w.core.agents().await) else {
+    let (Ok(hello), Ok(mut agents)) = (w.core.identify().await, w.agents().await) else {
         return Outcome::Later;
     };
     if !background_clear(w, &item.bot) { return Outcome::Preempted; }
@@ -3552,20 +3552,36 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     if with_todos != text && warm::task_fits(&w.history, &key, &with_todos).unwrap_or(false) {
         text = with_todos;
     }
-    let Ok((record, _)) = w
-        .history
-        .start_task(&hello.core.id, &agent, &text, None, false, &[])
-    else {
-        return Outcome::Later;
-    };
+    let blocked_check = lane_blocked_sql("bot_outbox", "?2");
     let blocked = lane_blocked_sql("bot_outbox", "?3");
-    let claimed = super::write(&w.history, |ctx| {
+    let claimed = match super::write(&w.history, |ctx| {
         if rules::reconcile_pending(ctx, item.id)? {
-            return Ok(false);
+            return Ok(None);
         }
         for row in merging.iter().map(|(id, _)| id).chain(&riding) {
-            if rules::reconcile_pending(ctx, *row)? { return Ok(false); }
+            if rules::reconcile_pending(ctx, *row)? { return Ok(None); }
         }
+        let ready: bool = ctx.db.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM bot_outbox WHERE id=?1 AND state='pending' AND give_up_ms>?2 AND retry_after_ms<=?2
+                   AND (?3 IS NULL OR text=?3)
+                   AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)
+                   AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.bot=bot_outbox.bot AND p.state IN ('pending','delivering'))
+                   AND NOT {blocked_check})"
+            ),
+            params![item.id, ctx.now, item.mission.is_none().then_some(&item.text)],
+            |r| r.get(0),
+        )?;
+        if !ready {
+            return Ok(None);
+        }
+        let record = crate::history::History::start_outbox_task_on(
+            ctx.db,
+            item.id,
+            &hello.core.id,
+            &agent,
+            &text,
+        )?;
         let changed = ctx.db.execute(
             &format!(
                 "UPDATE bot_outbox SET state='typing',task=?2,delivery_receipt=CASE WHEN ?4 THEN 'uncertain' END WHERE id=?1 AND state='pending' AND give_up_ms>?3 AND retry_after_ms<=?3
@@ -3587,19 +3603,16 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             for row in &riding {
                 rules::reserve_section(ctx, *row, item.id, record, None)?;
             }
+            Ok(Some(record))
+        } else {
+            Ok(None)
         }
-        Ok(changed == 1)
-    }).unwrap_or(false);
-    if !claimed {
-        // It was dropped meanwhile (a stop): nothing is typed.
-        let _ = w.history.finish(
-            record,
-            crate::history::State::NotSent,
-            Some("The queued delivery was no longer ready to send."),
-            None,
-        );
-        return Outcome::Typed;
-    }
+    }) {
+        Ok(Some(record)) => record,
+        Ok(None) => return Outcome::Typed,
+        Err(_) => return Outcome::Later,
+    };
+    let record = claimed;
     // type_recorded_task installs the active target under the terminal turn
     // lock. Doing it before that lock can steal a pending user's reply.
     let wait = if item.recoverable || item.todo {
@@ -3643,6 +3656,10 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         }
         Err(crate::core::Failure::Input(warm::SLEEPING | PERSON_FIRST)) => {
             let _ = super::write(&w.history, |ctx| {
+                ctx.db.execute(
+                    "INSERT OR REPLACE INTO bot_state(key,value) VALUES('retry_task:'||?1,?2)",
+                    params![item.id, record],
+                )?;
                 ctx.db.execute("UPDATE bot_outbox SET state='pending',task=NULL
                     WHERE id=?1 AND task=?2 AND state='typing'", params![item.id, record])?;
                 if item.mission.is_some() && super::one(ctx.db, &bot.id)?.is_some_and(|b| b.sleeping) {
@@ -4809,7 +4826,23 @@ mod tests {
         assert!(deadline >= before + Duration::from_secs(60));
         let fallback = mission_agents(&w, &mut retry).await;
         assert_eq!(retry, Some(deadline), "another Core failure would reset the deadline");
-        assert_eq!(crate::bots::write(&history, |ctx| missions::advance(ctx, fallback.as_deref(), false)).unwrap(), 1);
+        // Test at simulated UTC times inside (03:00Z) and outside (12:00Z) the 23:00–07:00
+        // quiet hours added for the main bot's self-timer heartbeat.
+        let day = (crate::history::now() / 86_400_000 + 2) * 86_400_000;
+        let quiet_utc = day + 3 * 3_600_000;
+        let waking_utc = day + 12 * 3_600_000;
+        let mut quiet_admitted = usize::MAX;
+        testing::at(&history, quiet_utc, &Settings::default(), |ctx| {
+            quiet_admitted = missions::advance(ctx, fallback.as_deref(), false)?;
+            Ok(())
+        });
+        assert_eq!(quiet_admitted, 0);
+        let mut waking_admitted = usize::MAX;
+        testing::at(&history, waking_utc, &Settings::default(), |ctx| {
+            waking_admitted = missions::advance(ctx, fallback.as_deref(), false)?;
+            Ok(())
+        });
+        assert_eq!(waking_admitted, 1);
     }
 
     #[test]
@@ -11093,7 +11126,7 @@ Done — finished background check-in.\n\
                 "wa-a-init",
                 "normal",
                 "WhatsApp chatA initial message",
-                &serde_json::json!({"chatId": "120363431537039611@g.us", "quiet": true}),
+                &serde_json::json!({"chatId": "120363000000000101@g.us", "quiet": true}),
             )
         })
         .unwrap();
@@ -11137,7 +11170,7 @@ Done — finished background check-in.\n\
                 "wa-a-steer-1",
                 "normal",
                 "WhatsApp chatA follow-up 1",
-                &serde_json::json!({"chatId": "  120363431537039611@G.US ", "quiet": true}),
+                &serde_json::json!({"chatId": "  120363000000000101@G.US ", "quiet": true}),
             )
         })
         .unwrap();
@@ -11207,7 +11240,7 @@ Done — finished background check-in.\n\
                 "wa-a-steer-2",
                 "normal",
                 "WhatsApp chatA follow-up 2",
-                &serde_json::json!({"chat_jid": "120363431537039611@g.us", "quiet": true}),
+                &serde_json::json!({"chat_jid": "120363000000000101@g.us", "quiet": true}),
             )
         })
         .unwrap();
@@ -11294,7 +11327,7 @@ Done — finished background check-in.\n\
         .unwrap()
         .unwrap();
 
-        // Start active turn on chatA (`120363431537039611@g.us`).
+        // Start active turn on chatA (`120363000000000101@g.us`).
         testing::at(&history, now_ms + 1, &Settings::default(), |ctx| {
             crate::triggers::fire_event(
                 ctx,
@@ -11302,7 +11335,7 @@ Done — finished background check-in.\n\
                 "wa-a-start",
                 "normal",
                 "chatA turn start",
-                &serde_json::json!({"chatId": "120363431537039611@g.us", "quiet": true}),
+                &serde_json::json!({"chatId": "120363000000000101@g.us", "quiet": true}),
             )
         })
         .unwrap();
@@ -11315,7 +11348,7 @@ Done — finished background check-in.\n\
             list[0]["test_screen"] = serde_json::json!("Working on chatA...\n");
         }
 
-        // Incoming message on DIFFERENT chatB (`82863693271116@lid`) with `quiet: true`:
+        // Incoming message on DIFFERENT chatB (`10000000000001@lid`) with `quiet: true`:
         // must bypass quiet period, NOT steer mid-turn, and queue in `bot_outbox_busy` (`reason='working'`).
         let (ev_b, _) = testing::at(&history, now_ms + 3, &Settings::default(), |ctx| {
             crate::triggers::fire_event(
@@ -11324,7 +11357,7 @@ Done — finished background check-in.\n\
                 "wa-b-1",
                 "normal",
                 "chatB message while chatA active",
-                &serde_json::json!({"chat_jid": "82863693271116@lid", "quiet": true}),
+                &serde_json::json!({"chat_jid": "10000000000001@lid", "quiet": true}),
             )
         })
         .unwrap();
@@ -11359,7 +11392,7 @@ Done — finished background check-in.\n\
                 "wa-a-followup",
                 "normal",
                 "chatA urgent follow-up",
-                &serde_json::json!({"chatId": "120363431537039611@g.us", "quiet": true}),
+                &serde_json::json!({"chatId": "120363000000000101@g.us", "quiet": true}),
             )
         })
         .unwrap();
@@ -11408,7 +11441,7 @@ Done — finished background check-in.\n\
                 "wa-b-2",
                 "normal",
                 "chatB second message",
-                &serde_json::json!({"chat_jid": "82863693271116@LID", "quiet": true}),
+                &serde_json::json!({"chat_jid": "10000000000001@LID", "quiet": true}),
             )
         })
         .unwrap();
@@ -11491,7 +11524,7 @@ Done — finished background check-in.\n\
                 "wa-during-human",
                 "normal",
                 "WA message during human SwarmHub turn",
-                &serde_json::json!({"chatId": "2646085754923@lid", "quiet": true}),
+                &serde_json::json!({"chatId": "1000000000002@lid", "quiet": true}),
             )
         })
         .unwrap();
@@ -11551,7 +11584,7 @@ Done — finished background check-in.\n\
                 "inc-chat",
                 "normal",
                 "Incoming with chatId",
-                &serde_json::json!({"chatId": "2646085754923@lid"}),
+                &serde_json::json!({"chatId": "1000000000002@lid"}),
             )
         })
         .unwrap();
@@ -11574,7 +11607,7 @@ Done — finished background check-in.\n\
         let inc_with_chat = batch_of(inc_with_chat_ev);
         let inc_no_chat = batch_of(inc_no_chat_ev);
 
-        // Active turn is `wa_outbox` (wa_trigger + 2646085754923@lid):
+        // Active turn is `wa_outbox` (wa_trigger + 1000000000002@lid):
         assert!(steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_with_chat).unwrap());
         assert!(!steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_no_chat).unwrap());
 
@@ -11615,7 +11648,7 @@ Done — finished background check-in.\n\
             .query_row(
                 "INSERT INTO trigger_events(trigger_id,dedupe_key,severity,summary,payload_json,state,created_ms,updated_ms)
                  VALUES(?1,'other-1','normal','other',?2,'dispatched',?3,?3) RETURNING id",
-                params![other_trigger.id, r#"{"chatId":"2646085754923@lid"}"#, now_ms + 60],
+                params![other_trigger.id, r#"{"chatId":"1000000000002@lid"}"#, now_ms + 60],
                 |r| r.get(0),
             )
             .unwrap();
@@ -11917,5 +11950,692 @@ Done — finished background check-in.\n\
         assert_eq!(state, "pending", "non-steer trigger stays queued until turn ends");
 
         server.abort();
+    }
+
+    /// Mock Core that returns an Antigravity template and holds zero Core terminals (matching
+    /// holder-backed bots whose sessions live in the holder, never in Core).
+    fn spawn_holder_test_core(
+        socket: std::path::PathBuf,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let resp = match method {
+                            "hello" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "generation": 1,
+                                    "version": "test",
+                                    "core": {"id": "core"},
+                                    "methods": [
+                                        "templates.list", "terminal.get", "terminal.list",
+                                        "terminal.run", "terminal.read", "terminal.send",
+                                        "terminal.interrupt", "terminal.kill", "terminal.keys", "terminal.put"
+                                    ]
+                                }
+                            }),
+                            "templates.list" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "templates": [{
+                                        "name": "swarmhub-antigravity",
+                                        "description": "test",
+                                        "command": "/usr/bin/swarmhub-herdr run-antigravity"
+                                    }]
+                                }
+                            }),
+                            "terminal.list" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"terminals": []}
+                            }),
+                            "terminal.get" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": -32000, "message": "terminal not found", "data": {"kind": "not_found"}}
+                            }),
+                            _ => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {}
+                            }),
+                        };
+                        let _ = writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await;
+                    }
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_holder_that_never_answers_does_not_block_the_session_list() {
+        use crate::{
+            holder::auth::bind_private_socket,
+            sessions::holder::{HolderBackend, set_holder_for_test},
+        };
+        let hdir = tempfile::Builder::new().prefix("shld-hang-").tempdir_in("/tmp").unwrap();
+        let hsock = hdir.path().join("st").join("h.sock");
+        // Connections queue up on this socket, but nobody ever answers them.
+        let _silent = bind_private_socket(&hsock).unwrap();
+        let (scratch, history) = testing::journal(&["BotA"]);
+        set_holder_for_test(&history, HolderBackend::new(hsock, 1, "ws-hang", Some(history.clone())));
+        let core_sock = scratch.path().join("core.sock");
+        let core_srv = spawn_holder_test_core(core_sock.clone());
+        let w = test_workspace(&history, core_sock);
+        let agents = tokio::time::timeout(Duration::from_secs(15), w.agents())
+            .await
+            .expect("a silent holder blocked the session list")
+            .unwrap();
+        assert!(agents.is_empty());
+        core_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn holder_agy_acp_outbox_delivery_succeeds_and_preserves_other_bot() {
+        use crate::{
+            dispatch::structured::{self, Protocol, Wire},
+            holder::{
+                auth::bind_private_socket,
+                protocol::SessionMode,
+                server::{HolderConfig, HolderServer},
+            },
+            sessions::{
+                SessionBackend, SessionBackendKind,
+                holder::{HolderBackend, set_bot_session_backend, set_holder_for_test},
+            },
+        };
+        use tokio::sync::{mpsc, watch};
+
+        struct FakeAcpWire(mpsc::Sender<serde_json::Value>, mpsc::Receiver<serde_json::Value>);
+        impl Wire for FakeAcpWire {
+            async fn send(&mut self, frame: serde_json::Value) -> std::io::Result<()> {
+                self.0.send(frame).await.map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+                Ok(())
+            }
+            async fn recv(&mut self) -> std::io::Result<serde_json::Value> {
+                self.1.recv().await.ok_or_else(|| std::io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+
+        let hdir = tempfile::Builder::new().prefix("shld-agy-").tempdir_in("/tmp").unwrap();
+        let hsock = hdir.path().join("st").join("h.sock");
+        let hlistener = bind_private_socket(&hsock).unwrap();
+        let hserver = HolderServer::new(HolderConfig::default()).unwrap();
+        let (htx, hrx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = hserver.serve(hlistener, hrx).await;
+        });
+
+        let (scratch, history) = testing::journal(&["BotA", "OtherBot"]);
+        let bot_a = testing::bot(&history, "BotA");
+        let other = testing::bot(&history, "OtherBot");
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE bots SET template='swarmhub-antigravity' WHERE id IN (?1, ?2)",
+                params![bot_a.id, other.id],
+            )
+            .unwrap();
+            set_bot_session_backend(&db, &bot_a.id, SessionBackendKind::Holder, true).unwrap();
+            structured::set_bot_transport(&db, &bot_a.id, "agy_acp").unwrap();
+        }
+
+        let backend = HolderBackend::new(hsock.clone(), 1, "ws-agy-ok", Some(history.clone()));
+        backend
+            .register_template_command(
+                "swarmhub-antigravity",
+                vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()],
+            )
+            .await;
+        set_holder_for_test(&history, backend.clone());
+
+        // Spawn a healthy session for OtherBot that must survive untouched.
+        let other_term = backend
+            .spawn_direct(
+                other.agent_name.clone(),
+                "lk-other-bot-ok".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), "sleep 60".into()],
+                None,
+                BTreeMap::new(),
+                SessionMode::Pipe,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+
+        let core_sock = scratch.path().join("core.sock");
+        let core_srv = spawn_holder_test_core(core_sock.clone());
+        let w = test_workspace(&history, core_sock);
+
+        // Enqueue a recoverable ask outbox row for BotA.
+        let now_ms = now();
+        let outbox_id: i64 = {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO bot_work(started_by,owner,origin,chain,state,started_ms)
+                 VALUES(?1,?2,'test','[]','open',?3)",
+                params![other.id, bot_a.id, now_ms],
+            )
+            .unwrap();
+            let work_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO bot_messages(work,kind,sender,receiver,text,state,sent_ms)
+                 VALUES(?1,'ask',?2,?3,'Check BotA status','open',?4)",
+                params![work_id, other.id, bot_a.id, now_ms],
+            )
+            .unwrap();
+            let msg_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO bot_outbox(bot,cause,message,text,state,created_ms,give_up_ms,retry_after_ms)
+                 VALUES(?1,'message',?2,'Check BotA status','pending',?3,?4,0)",
+                params![bot_a.id, msg_id, now_ms, now_ms + 300_000],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+
+        // Fake ACP provider future (non-Send, driven via `tokio::select!` alongside `deliver`).
+        let hist_bg = history.clone();
+        let (frame_tx, mut frame_rx) = mpsc::channel(8);
+        let (reply_tx, reply_rx) = mpsc::channel(8);
+        let provider_fut = async move {
+            let key: String = loop {
+                if let Ok(db) = hist_bg.reader()
+                    && let Ok(Some(k)) = db
+                        .query_row(
+                            "SELECT launch_key FROM structured_launches WHERE endpoint IS NULL LIMIT 1",
+                            [],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                {
+                    break k;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let _ = structured::serve(
+                FakeAcpWire(frame_tx, reply_rx),
+                Protocol::Acp,
+                hist_bg.file(),
+                &key,
+                "acp-sess-1",
+            )
+            .await;
+            std::future::pending::<()>().await;
+        };
+
+        let responder_task = tokio::spawn(async move {
+            if let Some(prompt_frame) = frame_rx.recv().await {
+                let id = prompt_frame["id"].as_u64().unwrap();
+                let _ = reply_tx
+                    .send(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-sess-1",
+                            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}
+                        }
+                    }))
+                    .await;
+                let _ = reply_tx
+                    .send(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"stopReason": "end_turn"}
+                    }))
+                    .await;
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let ready = ready_outbox_at(&history.db().unwrap(), now_ms + 10);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].id, outbox_id);
+        let outcome = tokio::select! {
+            _ = provider_fut => unreachable!("provider_fut never finishes"),
+            res = deliver(&w, &ready[0]) => res,
+        };
+        assert!(
+            matches!(outcome, Outcome::Typed),
+            "expected successful holder + agy_acp delivery (Outcome::Typed), got {outcome:?}"
+        );
+
+        let (state, receipt): (String, Option<String>) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT state, delivery_receipt FROM bot_outbox WHERE id=?1",
+                [outbox_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "typed");
+        assert_eq!(receipt.as_deref(), Some("acknowledged"));
+
+        let attempt_count: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM dispatch_attempts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(attempt_count, 1, "delivery must record a dispatch_attempts row");
+
+        // Exactly 2 live holder sessions: BotA (1) + OtherBot (1).
+        let sessions = backend.list().await.unwrap();
+        assert_eq!(sessions.len(), 2, "expected BotA + OtherBot only");
+        assert!(sessions.iter().any(|s| s.address == other_term.address && s.state == "live"));
+
+        responder_task.abort();
+        for s in sessions {
+            let _ = backend.end_session(&s).await;
+        }
+        core_srv.abort();
+        let _ = htx.send(true);
+    }
+
+    #[tokio::test]
+    async fn holder_repeated_failed_deliveries_cleanup_tree_backoff_and_avoid_duplicate_task_rows() {
+        use crate::{
+            dispatch::structured,
+            holder::{
+                auth::bind_private_socket,
+                protocol::SessionMode,
+                server::{HolderConfig, HolderServer},
+            },
+            sessions::{
+                SessionBackend, SessionBackendKind,
+                holder::{HolderBackend, set_bot_session_backend, set_holder_for_test},
+            },
+        };
+        use tokio::sync::watch;
+
+        fn pid_alive(pid: i32) -> bool {
+            if pid <= 1 {
+                return false;
+            }
+            let rc = unsafe { libc::kill(pid, 0) };
+            rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+
+        let hdir = tempfile::Builder::new().prefix("shld-fail-").tempdir_in("/tmp").unwrap();
+        let hsock = hdir.path().join("st").join("h.sock");
+        let hlistener = bind_private_socket(&hsock).unwrap();
+        let hserver = HolderServer::new(HolderConfig::default()).unwrap();
+        let (htx, hrx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = hserver.serve(hlistener, hrx).await;
+        });
+
+        let (scratch, history) = testing::journal(&["BotA", "OtherBot"]);
+        let bot_a = testing::bot(&history, "BotA");
+        let other = testing::bot(&history, "OtherBot");
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE bots SET template='swarmhub-antigravity' WHERE id IN (?1, ?2)",
+                params![bot_a.id, other.id],
+            )
+            .unwrap();
+            set_bot_session_backend(&db, &bot_a.id, SessionBackendKind::Holder, true).unwrap();
+            structured::set_bot_transport(&db, &bot_a.id, "agy_acp").unwrap();
+        }
+
+        let pid_log = scratch.path().join("spawned-grandchildren.log");
+        let backend = HolderBackend::new(hsock.clone(), 1, "ws-fail", Some(history.clone()));
+        // Fake provider spawns a SIGTERM-ignoring grandchild and stays alive, while publishing
+        // a dead/missing endpoint socket so `bind` succeeds and `Direct::call` fails before claim.
+        let fake_script = format!(
+            "sh -c \"trap '' TERM; echo \\$\\$ >> '{}'; sleep 60\" & trap '' TERM; while true; do sleep 1; done",
+            pid_log.display(),
+        );
+        backend
+            .register_template_command(
+                "swarmhub-antigravity",
+                vec!["/bin/sh".into(), "-c".into(), fake_script],
+            )
+            .await;
+        set_holder_for_test(&history, backend.clone());
+
+        let other_term = backend
+            .spawn_direct(
+                other.agent_name.clone(),
+                "lk-other-bot-fail".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), "sleep 60".into()],
+                None,
+                BTreeMap::new(),
+                SessionMode::Pipe,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        let other_pid = other_term.pid.unwrap() as i32;
+
+        let core_sock = scratch.path().join("core.sock");
+        let core_srv = spawn_holder_test_core(core_sock.clone());
+        let w = test_workspace(&history, core_sock);
+
+        let now_ms = now();
+        let outbox_id: i64 = {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO bot_work(started_by,owner,origin,chain,state,started_ms)
+                 VALUES(?1,?2,'test','[]','open',?3)",
+                params![other.id, bot_a.id, now_ms],
+            )
+            .unwrap();
+            let work_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO bot_messages(work,kind,sender,receiver,text,state,sent_ms)
+                 VALUES(?1,'ask',?2,?3,'Retry ask','open',?4)",
+                params![work_id, other.id, bot_a.id, now_ms],
+            )
+            .unwrap();
+            let msg_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO bot_outbox(bot,cause,message,text,state,created_ms,give_up_ms,retry_after_ms)
+                 VALUES(?1,'message',?2,'Retry ask','pending',?3,?4,0)",
+                params![bot_a.id, msg_id, now_ms, now_ms + 600_000],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+
+        // Background helper that publishes a dead socket path for each new `structured_launches` row
+        // so `bind()` succeeds and delivery subsequently fails after bind.
+        let hist_pub = history.clone();
+        let dead_sock = scratch.path().join("dead-provider.sock");
+        let pub_task = tokio::spawn(async move {
+            loop {
+                if let Ok(db) = hist_pub.db() {
+                    let _ = db.execute(
+                        "UPDATE structured_launches SET endpoint=?1, provider_session='dead-sess'
+                         WHERE endpoint IS NULL",
+                        params![dead_sock.to_string_lossy().as_ref()],
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let mut retry_delays = Vec::new();
+        for attempt in 0..3 {
+            // Reset retry_after_ms only so we can immediately trigger the next attempt in test.
+            if attempt > 0 {
+                history
+                    .db()
+                    .unwrap()
+                    .execute("UPDATE bot_outbox SET retry_after_ms=0 WHERE id=?1", [outbox_id])
+                    .unwrap();
+            }
+            let ready = ready_outbox_at(&history.db().unwrap(), now() + 10);
+            assert_eq!(ready.len(), 1, "attempt {attempt}: outbox should be ready");
+            let before = now();
+            let outcome = deliver(&w, &ready[0]).await;
+            assert!(
+                matches!(outcome, Outcome::Later | Outcome::Deferred),
+                "attempt {attempt}: expected failed/deferred outcome, got {outcome:?}"
+            );
+            if matches!(outcome, Outcome::Later) {
+                let _ = crate::bots::write(&history, |ctx| rules::retry_unavailable(ctx, outbox_id));
+            }
+            let retry_after: i64 = history
+                .db()
+                .unwrap()
+                .query_row("SELECT retry_after_ms FROM bot_outbox WHERE id=?1", [outbox_id], |r| r.get(0))
+                .unwrap();
+            retry_delays.push(retry_after - before);
+
+            // At most 1 session tree for BotA (plus OtherBot's 1 healthy session = at most 2 total).
+            let sessions = backend.list().await.unwrap();
+            let bot_a_sessions: Vec<_> = sessions
+                .iter()
+                .filter(|s| s.address != other_term.address)
+                .collect();
+            assert!(
+                bot_a_sessions.len() <= 1,
+                "attempt {attempt}: leaked BotA holder sessions: {}",
+                bot_a_sessions.len()
+            );
+            assert!(pid_alive(other_pid), "attempt {attempt}: OtherBot must survive");
+        }
+
+        // Exponential backoff: later retry delays must strictly grow beyond 5s.
+        assert!(
+            retry_delays[2] > retry_delays[0] && retry_delays[2] >= 15_000,
+            "expected exponential backoff across retries, got delays={retry_delays:?}"
+        );
+
+        // Must not add a new full `kind='task'` journal row for each failed retry.
+        let task_rows: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM journal WHERE kind='task'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            task_rows <= 1,
+            "expected at most 1 kind='task' journal row across 3 failed attempts, got {task_rows}"
+        );
+
+        // All abandoned grandchildren must be dead (except if 1 current session remains, its own).
+        let live_sessions = backend.list().await.unwrap();
+        for s in &live_sessions {
+            if s.address != other_term.address {
+                let _ = backend.end_session(s).await;
+            }
+        }
+        if let Ok(content) = std::fs::read_to_string(&pid_log) {
+            for line in content.lines() {
+                if let Ok(gp) = line.trim().parse::<i32>() {
+                    assert!(!pid_alive(gp), "leaked SIGTERM-ignoring grandchild {gp} still alive");
+                }
+            }
+        }
+        assert!(pid_alive(other_pid), "OtherBot must still survive at end");
+
+        pub_task.abort();
+        let _ = backend.end_session(&other_term).await;
+        core_srv.abort();
+        let _ = htx.send(true);
+    }
+
+    #[tokio::test]
+    async fn launch_agent_reaps_abandoned_session_or_blocks_until_gone() {
+        use crate::{
+            holder::{
+                auth::bind_private_socket,
+                protocol::SessionMode,
+                server::{HolderConfig, HolderServer},
+            },
+            sessions::{
+                SessionBackend, SessionBackendKind,
+                holder::{HolderBackend, set_bot_session_backend, set_holder_for_test},
+            },
+        };
+        use tokio::sync::watch;
+
+        let hdir = tempfile::Builder::new().prefix("shld-aband-").tempdir_in("/tmp").unwrap();
+        let hsock = hdir.path().join("st").join("h.sock");
+        let hlistener = bind_private_socket(&hsock).unwrap();
+        let hserver = HolderServer::new(HolderConfig::default()).unwrap();
+        let (htx, hrx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = hserver.serve(hlistener, hrx).await;
+        });
+
+        let (scratch, history) = testing::journal(&["BotA", "OtherBot"]);
+        let bot_a = testing::bot(&history, "BotA");
+        let other = testing::bot(&history, "OtherBot");
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE bots SET template='swarmhub-antigravity' WHERE id IN (?1, ?2)",
+                params![bot_a.id, other.id],
+            )
+            .unwrap();
+            set_bot_session_backend(&db, &bot_a.id, SessionBackendKind::Holder, true).unwrap();
+        }
+        let bot_a = testing::bot(&history, "BotA");
+
+        let backend = HolderBackend::new(hsock.clone(), 1, "ws-aband", Some(history.clone()));
+        backend
+            .register_template_command(
+                "swarmhub-antigravity",
+                vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()],
+            )
+            .await;
+        set_holder_for_test(&history, backend.clone());
+
+        let other_term = backend
+            .spawn_direct(
+                other.agent_name.clone(),
+                "lk-other-aband".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), "sleep 60".into()],
+                None,
+                BTreeMap::new(),
+                SessionMode::Pipe,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        let abandoned_term = backend
+            .spawn_direct(
+                bot_a.agent_name.clone(),
+                "lk-aband-old".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), "sleep 60".into()],
+                None,
+                BTreeMap::new(),
+                SessionMode::Pipe,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+
+        let core_sock = scratch.path().join("core.sock");
+        let core_srv = spawn_holder_test_core(core_sock.clone());
+        let w = test_workspace(&history, core_sock);
+
+        // 1. Live abandoned session is ended before launch, entry cleared, OtherBot preserved.
+        let payload = serde_json::json!({
+            "address": abandoned_term.address,
+            "created_ms": abandoned_term.created_ms,
+            "holder": true,
+        })
+        .to_string();
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('abandoned_session:'||?1,?2)",
+                params![bot_a.id, payload],
+            )
+            .unwrap();
+        let started = start(&w, &bot_a, None).await.expect("launch after reaping abandoned");
+        assert_ne!(started.address, abandoned_term.address);
+        let remaining: Option<String> = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM bot_state WHERE key='abandoned_session:'||?1",
+                [&bot_a.id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(remaining.is_none(), "abandoned_session entry must be cleared");
+        let sessions = backend.list().await.unwrap();
+        assert!(!sessions.iter().any(|s| s.address == abandoned_term.address));
+        assert!(sessions.iter().any(|s| s.address == other_term.address && s.state == "live"));
+        let _ = backend.end_session(&started).await;
+
+        // 2. Missing abandoned session (or mismatched created_ms) clears entry and allows launch.
+        let missing_payload = serde_json::json!({
+            "address": other_term.address,
+            "created_ms": other_term.created_ms + 999,
+            "holder": true,
+        })
+        .to_string();
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('abandoned_session:'||?1,?2)",
+                params![bot_a.id, missing_payload],
+            )
+            .unwrap();
+        let started2 = start(&w, &bot_a, None).await.expect("launch after missing abandoned");
+        let sessions = backend.list().await.unwrap();
+        assert!(
+            sessions.iter().any(|s| s.address == other_term.address && s.state == "live"),
+            "mismatched created_ms must never kill OtherBot"
+        );
+        let _ = backend.end_session(&started2).await;
+
+        // 3. Unreachable holder for abandoned session blocks launch and retains entry.
+        let bad_backend = HolderBackend::new(
+            scratch.path().join("missing-holder.sock"),
+            1,
+            "ws-aband-bad",
+            Some(history.clone()),
+        );
+        set_holder_for_test(&history, bad_backend);
+        let stuck_payload = serde_json::json!({
+            "address": "h-stuck-1",
+            "created_ms": 123456u64,
+            "holder": true,
+        })
+        .to_string();
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('abandoned_session:'||?1,?2)",
+                params![bot_a.id, stuck_payload],
+            )
+            .unwrap();
+        let err = match start(&w, &bot_a, None).await {
+            Ok(_) => panic!("launch must be blocked while abandoned session cannot be confirmed ended"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("End the running session"),
+            "expected backoff-compatible conflict error, got: {err}"
+        );
+        let still_there: Option<String> = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM bot_state WHERE key='abandoned_session:'||?1",
+                [&bot_a.id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(still_there.as_deref(), Some(stuck_payload.as_str()));
+
+        let _ = backend.end_session(&other_term).await;
+        core_srv.abort();
+        let _ = htx.send(true);
     }
 }

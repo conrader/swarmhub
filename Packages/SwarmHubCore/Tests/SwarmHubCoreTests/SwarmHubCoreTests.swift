@@ -383,40 +383,40 @@ struct SwarmHubCoreTests {
     @Test func emailDraftAccountPreferredSelectionPrioritizesExplicitAndBotGrantDefaults() throws {
         let accounts = [
             EmailDraftAccount(id: "acc_primary", email: "primary@example.com", label: "Primary"),
-            EmailDraftAccount(id: "acc_apex", email: "apexconsulting.bkk@gmail.com", label: "Apex"),
+            EmailDraftAccount(id: "acc_studio", email: "studio@example.com", label: "Example Studio"),
         ]
 
         // 1. Explicit preferredAccountId wins over everything else.
         #expect(
             accounts.preferredAccountID(
-                preferredAccountId: "acc_apex",
+                preferredAccountId: "acc_studio",
                 preferredFrom: "primary@example.com",
                 draftFrom: "primary@example.com",
                 verifiedFrom: "primary@example.com"
-            ) == "acc_apex"
+            ) == "acc_studio"
         )
         // 2. preferredFrom matches by email case-insensitively.
         #expect(
             accounts.preferredAccountID(
-                preferredFrom: "APEXCONSULTING.BKK@GMAIL.COM"
-            ) == "acc_apex"
+                preferredFrom: "STUDIO@EXAMPLE.COM"
+            ) == "acc_studio"
         )
         // 3. draftFrom (persisted explicit 'from') matches when preferredFrom is absent.
         #expect(
             accounts.preferredAccountID(
-                draftFrom: "apexconsulting.bkk@gmail.com"
-            ) == "acc_apex"
+                draftFrom: "studio@example.com"
+            ) == "acc_studio"
         )
         // 4. verifiedFrom fallback, then first account.
-        #expect(accounts.preferredAccountID(verifiedFrom: "apexconsulting.bkk@gmail.com") == "acc_apex")
+        #expect(accounts.preferredAccountID(verifiedFrom: "studio@example.com") == "acc_studio")
         #expect(accounts.preferredAccountID() == "acc_primary")
 
         // EmailDraftPayload decodes optional 'from' cleanly and stays backwards-compatible.
         let withFrom = try JSONDecoder().decode(
             EmailDraftPayload.self,
-            from: Data(#"{"to":"a@b.com","subject":"S","body":"B","from":"apexconsulting.bkk@gmail.com"}"#.utf8)
+            from: Data(#"{"to":"a@b.com","subject":"S","body":"B","from":"studio@example.com"}"#.utf8)
         )
-        #expect(withFrom.from == "apexconsulting.bkk@gmail.com")
+        #expect(withFrom.from == "studio@example.com")
 
         let withoutFrom = try JSONDecoder().decode(
             EmailDraftPayload.self,

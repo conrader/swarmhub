@@ -4840,6 +4840,11 @@ mod tests {
         db.db().unwrap().execute(
             "UPDATE antigravity_dispatches SET after_step=53 WHERE task=?", [task],
         ).unwrap();
+        // Mark the recovered prompt as a user task: commit 615c602d intentionally keeps
+        // reply_to_id NULL for unresolved task_origin='system' dispatches.
+        db.db().unwrap().execute(
+            "UPDATE journal SET task_origin='user' WHERE id=?", [task],
+        ).unwrap();
         let tool = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
             "step_index":55,"tool_calls":[{"name":"browser_snapshot"}]});
         let error = json!({"type":"GENERIC","source":"MODEL","status":"ERROR",
@@ -7036,7 +7041,7 @@ How's the CLI experience so far? Help us improve:\n\
 
         let root_ancestors = vec![
             proc_entry(50001, 48298, Some("ttys013"), "/bin/sh"),
-            proc_entry(48298, 98798, Some("ttys013"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(48298, 98798, Some("ttys013"), "/Users/example/.local/bin/agy"),
             proc_entry(98798, 929, None, "herdr-core"),
         ];
         // 1. Direct hook from root agy (initial turn) -> ALLOWED.
@@ -7089,9 +7094,9 @@ How's the CLI experience so far? Help us improve:\n\
         );
         let child_ancestors = vec![
             proc_entry(60002, 60001, Some("ttys020"), "/bin/sh"),
-            proc_entry(60001, 60000, Some("ttys020"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(60001, 60000, Some("ttys020"), "/Users/example/.local/bin/agy"),
             proc_entry(60000, 48298, Some("ttys020"), "zsh"),
-            proc_entry(48298, 98798, Some("ttys013"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(48298, 98798, Some("ttys013"), "/Users/example/.local/bin/agy"),
             proc_entry(98798, 929, None, "herdr-core"),
         ];
         simulate_session_and_stop(
@@ -7118,7 +7123,7 @@ How's the CLI experience so far? Help us improve:\n\
         );
         let detached_ancestors = vec![
             proc_entry(70002, 70001, None, "/bin/sh"),
-            proc_entry(70001, 1, None, "/Users/konrad/.local/bin/agy"),
+            proc_entry(70001, 1, None, "/Users/example/.local/bin/agy"),
         ];
         simulate_session_and_stop(
             db.file(),
@@ -7228,7 +7233,7 @@ How's the CLI experience so far? Help us improve:\n\
         );
         let helper_ancestors = vec![
             proc_entry(66001, 65945, Some("ttys023"), "/bin/sh"),
-            proc_entry(65945, 98798, Some("ttys023"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(65945, 98798, Some("ttys023"), "/Users/example/.local/bin/agy"),
             proc_entry(98798, 929, None, "herdr-core"),
         ];
         simulate_session_and_stop(
@@ -7254,9 +7259,9 @@ How's the CLI experience so far? Help us improve:\n\
         );
         let child_of_helper = vec![
             proc_entry(67002, 67001, None, "/bin/sh"),
-            proc_entry(67001, 67000, None, "/Users/konrad/.local/bin/agy"),
+            proc_entry(67001, 67000, None, "/Users/example/.local/bin/agy"),
             proc_entry(67000, 65945, Some("ttys024"), "zsh"),
-            proc_entry(65945, 98798, Some("ttys023"), "/Users/konrad/.local/bin/agy"),
+            proc_entry(65945, 98798, Some("ttys023"), "/Users/example/.local/bin/agy"),
             proc_entry(98798, 929, None, "herdr-core"),
         ];
         simulate_session_and_stop(
@@ -9552,12 +9557,12 @@ How's the CLI experience so far? Help us improve:\n\
     #[test]
     fn parse_agy_login_email_extracts_signed_in_email_safely() {
         assert_eq!(
-            parse_agy_login_email("Signed in as apexconsulting.bkk@gmail.com (Google OAuth).\n").as_deref(),
-            Some("apexconsulting.bkk@gmail.com")
+            parse_agy_login_email("Signed in as studio@example.com (Google OAuth).\n").as_deref(),
+            Some("studio@example.com")
         );
         assert_eq!(
-            parse_agy_login_email("Signed in as <konrad@example.com>.").as_deref(),
-            Some("konrad@example.com")
+            parse_agy_login_email("Signed in as <user@example.com>.").as_deref(),
+            Some("user@example.com")
         );
         assert_eq!(parse_agy_login_email("Not signed in."), None);
         assert_eq!(parse_agy_login_email("Signed in as invalid-not-an-email"), None);
