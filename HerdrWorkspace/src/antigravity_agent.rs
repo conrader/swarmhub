@@ -4840,6 +4840,11 @@ mod tests {
         db.db().unwrap().execute(
             "UPDATE antigravity_dispatches SET after_step=53 WHERE task=?", [task],
         ).unwrap();
+        // Mark the recovered prompt as a user task: commit 615c602d intentionally keeps
+        // reply_to_id NULL for unresolved task_origin='system' dispatches.
+        db.db().unwrap().execute(
+            "UPDATE journal SET task_origin='user' WHERE id=?", [task],
+        ).unwrap();
         let tool = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
             "step_index":55,"tool_calls":[{"name":"browser_snapshot"}]});
         let error = json!({"type":"GENERIC","source":"MODEL","status":"ERROR",
