@@ -190,3 +190,7 @@
 "Copied" = "Copied";
 "Auto-hides after 30s" = "Auto-hides after 30s";
 "Could not reveal secret." = "Could not reveal secret.";
+"Default" = "Default";
+"Default (%@)" = "Default (%@)";
+"%@ (unavailable)" = "%@ (unavailable)";
+"Applies to new sessions. Default is %@." = "Applies to new sessions. Default is %@.";

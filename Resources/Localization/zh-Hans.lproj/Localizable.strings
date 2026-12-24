@@ -327,3 +327,16 @@
 "By Integration" = "按集成";
 "By Bot" = "按机器人";
 "Reconnect" = "重新连接";
+"Effort" = "推理深度";
+"Reasoning effort" = "推理深度";
+"Bot reasoning effort" = "机器人推理深度";
+"Helper reasoning effort" = "助手推理深度";
+"%@ reasoning effort" = "%@ 推理深度";
+"Effort for new sessions" = "新会话的推理深度";
+"Default" = "默认";
+"Default (%@)" = "默认（%@）";
+"%@ (unavailable)" = "%@（不可用）";
+"Default is %@." = "默认为 %@。";
+"Saving…" = "正在保存…";
+"Applies to new sessions." = "适用于新会话。";
+"Overrides the server effort for this bot’s helpers." = "覆盖此机器人助手的服务器推理深度设置。";

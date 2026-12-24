@@ -327,3 +327,16 @@
 "By Integration" = "Par intégration";
 "By Bot" = "Par bot";
 "Reconnect" = "Reconnecter";
+"Effort" = "Effort";
+"Reasoning effort" = "Effort de raisonnement";
+"Bot reasoning effort" = "Effort de raisonnement du bot";
+"Helper reasoning effort" = "Effort de raisonnement de l’assistant";
+"%@ reasoning effort" = "Effort de raisonnement pour %@";
+"Effort for new sessions" = "Effort pour les nouvelles sessions";
+"Default" = "Par défaut";
+"Default (%@)" = "Par défaut (%@)";
+"%@ (unavailable)" = "%@ (indisponible)";
+"Default is %@." = "La valeur par défaut est %@.";
+"Saving…" = "Enregistrement…";
+"Applies to new sessions." = "S’applique aux nouvelles sessions.";
+"Overrides the server effort for this bot’s helpers." = "Remplace l’effort du serveur pour les assistants de ce bot.";

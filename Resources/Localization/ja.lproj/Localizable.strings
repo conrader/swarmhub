@@ -327,3 +327,16 @@
 "By Integration" = "連携別";
 "By Bot" = "ボット別";
 "Reconnect" = "再接続";
+"Effort" = "推論の深さ";
+"Reasoning effort" = "推論の深さ";
+"Bot reasoning effort" = "ボットの推論の深さ";
+"Helper reasoning effort" = "ヘルパーの推論の深さ";
+"%@ reasoning effort" = "%@ の推論の深さ";
+"Effort for new sessions" = "新しいセッションの推論の深さ";
+"Default" = "デフォルト";
+"Default (%@)" = "デフォルト（%@）";
+"%@ (unavailable)" = "%@（利用不可）";
+"Default is %@." = "デフォルトは %@ です。";
+"Saving…" = "保存中…";
+"Applies to new sessions." = "新しいセッションに適用されます。";
+"Overrides the server effort for this bot’s helpers." = "このボットのヘルパーのサーバー設定を上書きします。";

@@ -190,3 +190,7 @@
 "Copied" = "복사됨";
 "Auto-hides after 30s" = "30초 후 자동으로 숨겨집니다";
 "Could not reveal secret." = "시크릿을 표시할 수 없습니다.";
+"Default" = "기본값";
+"Default (%@)" = "기본값(%@)";
+"%@ (unavailable)" = "%@(사용 불가)";
+"Applies to new sessions. Default is %@." = "새 세션에 적용됩니다. 기본값은 %@입니다.";
