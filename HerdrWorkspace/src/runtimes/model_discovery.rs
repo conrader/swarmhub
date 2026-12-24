@@ -136,14 +136,21 @@ pub(super) fn apply_cached_efforts(journal: &std::path::Path, entries: &mut BTre
     for cached in state.cached.iter().filter(|c| c.key.journal == journal) {
         let Some(entry) = entries.get_mut(&cached.key.template) else { continue };
         if !entry.discovers_models_for_harness() { continue }
+        let is_claude = entry.harness.eq_ignore_ascii_case("Claude Code");
         for model in &cached.models.models {
             if model.effort != EffortOptions::default() {
+                entry.discovered_no_effort.remove(&model.id);
                 entry.discovered_efforts.insert(model.id.clone(), model.effort.clone());
+            } else if is_claude {
+                entry.discovered_efforts.remove(&model.id);
+                entry.discovered_no_effort.insert(model.id.clone());
             }
         }
         for preset in &mut entry.models {
             if let Some(options) = entry.discovered_efforts.get(&preset.id) {
                 preset.effort = options.clone();
+            } else if is_claude && entry.discovered_no_effort.contains(&preset.id) {
+                preset.effort = EffortOptions::default();
             }
             if let Some(label) = cached
                 .models
@@ -342,15 +349,45 @@ fn parse(agent: ModelAgent, output: &str, truncated: bool) -> Option<Models> {
         let mut models = Vec::new();
         let provider = matches!(agent, ModelAgent::Claude).then(|| "Anthropic".to_owned());
         for line in stdout.lines().filter(|line| !line.is_empty()) {
-            let (id, label) = line.split_once('\t')?;
+            let mut fields = line.split('\t');
+            let id = fields.next()?;
+            let label = fields.next()?;
+            let supported_col = fields.next();
+            let default_col = fields.next();
+            if fields.next().is_some() {
+                return None;
+            }
             if label.is_empty() || label.len() > 160 || label.chars().any(char::is_control) { return None; }
             if !agent.accepts(id) { return None; }
+            let effort = if matches!(agent, ModelAgent::Claude) {
+                match supported_col {
+                    Some(raw_supported) => {
+                        let mut supported_efforts = Vec::new();
+                        for token in raw_supported.split(',').filter(|s| !s.is_empty()) {
+                            let parsed = super::CodexEffort::try_from(token.to_owned()).ok()?;
+                            if !supported_efforts.contains(&parsed) {
+                                supported_efforts.push(parsed);
+                            }
+                        }
+                        let default_effort = default_col
+                            .filter(|s| !s.is_empty())
+                            .and_then(|raw| super::CodexEffort::try_from(raw.to_owned()).ok())
+                            .filter(|level| supported_efforts.contains(level))
+                            .or_else(|| super::claude_default_effort(id, Some(label), &supported_efforts));
+                        EffortOptions { supported_efforts, default_effort }
+                    }
+                    // Older `claude-models` output (2 columns): enrich confirmed models only.
+                    None => super::claude_effort_options(id, Some(label)),
+                }
+            } else {
+                Default::default()
+            };
             if seen.insert(id) && models.len() < MAX_MODELS {
                 models.push(Model {
                     id: id.to_owned(),
                     label: Some(label.to_owned()),
                     provider: provider.clone(),
-                    effort: Default::default(),
+                    effort,
                 });
             }
         }
@@ -1004,5 +1041,52 @@ mod tests {
         assert_eq!(claude_models[2]["id"], "haiku");
         assert_eq!(claude_models[2]["label"], "Haiku 5.5");
         assert_eq!(updated["swarmhub-codex"]["discover_models"], true);
+    }
+
+    #[test]
+    fn claude_effort_discovery_reports_codex_shape_and_omits_unsupported_models() {
+        use serde_json::json;
+        let (_dir, history) = crate::bots::testing::journal(&["Main"]);
+        let journal = history.file();
+        fs::write(
+            journal.with_file_name("runtime-catalog.json"),
+            r#"{"swarmhub-claude":{"harness":"Claude Code","provider":"Anthropic","models":[
+                {"id":"opus","label":"Opus 5.6","provider":"Anthropic"},
+                {"id":"claude-haiku-4-5-20251001","label":"Haiku 4.5","provider":"Anthropic"}
+            ]}}"#,
+        )
+        .unwrap();
+        let stdout = STANDARD.encode(
+            "opus\tOpus 5.6\tlow,medium,high,xhigh,max\tmedium\n\
+             claude-opus-4-6\tOpus 4.6\tlow,medium,high,max\thigh\n\
+             claude-haiku-4-5-20251001\tHaiku 4.5\t\t\n",
+        );
+        let models = parse(ModelAgent::Claude, &stdout, false).unwrap();
+        let api = serde_json::to_value(&models).unwrap();
+        assert_eq!(api["models"][0]["id"], "opus");
+        assert_eq!(api["models"][0]["supported_efforts"], json!(["low", "medium", "high", "xhigh", "max"]));
+        assert_eq!(api["models"][0]["default_effort"], "medium");
+        assert_eq!(api["models"][1]["id"], "claude-opus-4-6");
+        assert_eq!(api["models"][1]["supported_efforts"], json!(["low", "medium", "high", "max"]));
+        assert_eq!(api["models"][1]["default_effort"], "high");
+        assert_eq!(api["models"][2]["id"], "claude-haiku-4-5-20251001");
+        assert!(api["models"][2].get("supported_efforts").is_none());
+        assert!(api["models"][2].get("default_effort").is_none());
+
+        DISCOVERY.lock().unwrap().remember(
+            ProbeKey {
+                journal: journal.canonicalize().unwrap(),
+                core: "core".into(),
+                template: "swarmhub-claude".into(),
+                command: [9; 32],
+            },
+            models,
+        );
+        let catalog = Catalog::load(journal);
+        assert!(catalog.supports_effort("swarmhub-claude", "opus", "xhigh"));
+        assert!(catalog.supports_effort("swarmhub-claude", "claude-opus-4-6", "max"));
+        assert!(!catalog.supports_effort("swarmhub-claude", "claude-opus-4-6", "xhigh"));
+        assert!(!catalog.supports_effort("swarmhub-claude", "claude-haiku-4-5-20251001", "low"));
+        assert!(!catalog.supports_effort("swarmhub-claude", "claude-haiku-4-5-20251001", "high"));
     }
 }

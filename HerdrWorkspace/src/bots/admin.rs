@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 pub(crate) const RIGHTS_MAIN_ONLY: &str =
     "Only the main bot can update bot integration rights.";
-pub(crate) const SETTINGS_MAIN_ONLY: &str = "Only the main bot can change settings beyond your own Codex reasoning effort.";
+pub(crate) const SETTINGS_MAIN_ONLY: &str = "Only the main bot can change settings beyond your own reasoning effort.";
 pub(crate) const RIGHTS_READ_MAIN_ONLY: &str =
     "Only the main bot can inspect another bot's integration rights.";
 pub(crate) const SETTINGS_READ_MAIN_ONLY: &str =
@@ -409,7 +409,7 @@ fn render_settings_view(
                 .and_then(|(_, offered)| offered.first().map(|m| m.id.clone()))
         })
     }).or_else(|| {
-        effective_template.and_then(|t| catalog.codex_default_model(t).map(str::to_owned))
+        effective_template.and_then(|t| catalog.default_model(t).map(str::to_owned))
     });
     let effective_model: Option<String> = resolved_template
         .and_then(|t| super::desk::bot_model(bot, t, &catalog, &ws_settings.default_models))

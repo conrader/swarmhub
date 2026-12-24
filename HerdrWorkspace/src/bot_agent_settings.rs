@@ -79,12 +79,20 @@ impl EffortPatch {
         let template = resolved.map_or(requested, |t| t.name.as_str());
         let defaults = bots::Settings::load(db)?.default_models;
         let fleet = resolved.and_then(|t| bots::desk::fleet_default(t, &catalog, &defaults));
+        let kind = resolved
+            .and_then(|t| catalog.kind(t))
+            .or_else(|| catalog.kind_by_name(template));
         let model = model.or_else(|| target.as_ref().filter(|b| b.template == requested).map(|b| b.model.as_str()))
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .or(fleet.as_deref())
-            .or_else(|| defaults.get("codex").filter(|_| resolved.is_none()).map(String::as_str))
-            .or_else(|| catalog.codex_default_model(template))
+            .or_else(|| {
+                kind.and_then(|k| defaults.get(k))
+                    .or_else(|| defaults.get("codex").filter(|_| kind.is_none()))
+                    .filter(|_| resolved.is_none())
+                    .map(String::as_str)
+            })
+            .or_else(|| catalog.default_model(template))
             .unwrap_or("");
         let format_valid_efforts = |t: &str, m: &str| -> String {
             let valid = catalog.supported_efforts(t, m);
@@ -95,18 +103,26 @@ impl EffortPatch {
             }
         };
         let supports_bot = |level: &CodexEffort| {
-            (!template.is_empty() || target.is_none()) && catalog.supports_effort(template, model, level.as_str())
+            (!template.is_empty() || target.is_none())
+                && catalog.supports_effort_for_kind(kind, template, model, level.as_str())
         };
         if let Some(Some(level)) = &self.reasoning_effort
             && !supports_bot(level)
         {
             return Ok(Err(format!(
-                "Choose a reasoning effort supported by this bot's Codex model.{}",
+                "Choose a reasoning effort supported by this bot's model.{}",
                 format_valid_efforts(template, model)
             )));
         }
         if let Some(Some(level)) = &self.helper_reasoning_effort {
-            let supports = |tier: &Tier| catalog.supports_effort(&tier.template, &tier.model, level.as_str());
+            let supports = |tier: &Tier| {
+                let tier_kind = templates
+                    .iter()
+                    .find(|t| t.name == tier.template)
+                    .and_then(|t| catalog.kind(t))
+                    .or_else(|| catalog.kind_by_name(&tier.template));
+                catalog.supports_effort_for_kind(tier_kind, &tier.template, &tier.model, level.as_str())
+            };
             let effective_choice = match helper_choice {
                 Some(Some(tier)) => Some(tier.clone()),
                 Some(None) => None,
@@ -143,7 +159,7 @@ impl EffortPatch {
             };
             if !valid {
                 return Ok(Err(format!(
-                    "Choose a reasoning effort supported by the selected Codex helper models.{hint}"
+                    "Choose a reasoning effort supported by the selected helper models.{hint}"
                 )));
             }
         }
@@ -408,11 +424,35 @@ impl Settings {
         adaptive: Option<crate::fast_desk::EffortHint>,
     ) -> Option<&'a str> {
         let adaptive = adaptive.map(crate::fast_desk::EffortHint::as_str);
-        if catalog.kind(template) != Some("codex") {
-            return adaptive;
+        match catalog.kind(template) {
+            Some("codex") => self
+                .reasoning_effort
+                .iter()
+                .map(CodexEffort::as_str)
+                .chain(adaptive)
+                .find(|level| catalog.supports_effort_for_kind(Some("codex"), &template.name, model.unwrap_or(""), level)),
+            Some("claude") => {
+                let Some(saved) = self.reasoning_effort.as_ref().map(CodexEffort::as_str) else {
+                    return adaptive;
+                };
+                let effective_model = model
+                    .filter(|m| !m.is_empty())
+                    .or_else(|| {
+                        (catalog.kind_by_name(&template.name) == Some("claude"))
+                            .then(|| catalog.default_model(&template.name))
+                            .flatten()
+                    })
+                    .unwrap_or("");
+                if catalog.supports_effort_for_kind(Some("claude"), &template.name, effective_model, saved) {
+                    Some(saved)
+                } else {
+                    adaptive.filter(|level| {
+                        catalog.supports_effort_for_kind(Some("claude"), &template.name, effective_model, level)
+                    })
+                }
+            }
+            _ => adaptive,
         }
-        self.reasoning_effort.iter().map(CodexEffort::as_str).chain(adaptive)
-            .find(|level| catalog.supports_effort(&template.name, model.unwrap_or(""), level))
     }
 
     /// The level in force: what the person chose, else what Auto mode stands for.
@@ -1909,11 +1949,26 @@ mod tests {
         let tier_policy = |level: serde_json::Value| json!({"max_running":4,"difficulties":{
             "easy":{"template":"codex","model":"b","reasoning_effort":level}
         }});
-        for bad in [tier_policy(json!("persistent")), tier_policy(json!("in valid")),
-            json!({"max_running":4,"difficulties":{"medium":{"template":"claude","model":"haiku","reasoning_effort":"low"}}})]
-        {
+        for bad in [
+            tier_policy(json!("persistent")),
+            tier_policy(json!("in valid")),
+            json!({"max_running":4,"difficulties":{"medium":{"template":"claude","model":"haiku","reasoning_effort":"persistent"}}}),
+            json!({"max_running":4,"difficulties":{"medium":{"template":"claude","model":"haiku","reasoning_effort":"ultra"}}}),
+            json!({"max_running":4,"difficulties":{"medium":{"template":"claude","model":"claude-haiku-4-5-20251001","reasoning_effort":"low"}}}),
+        ] {
             assert_eq!(post_json(&client, policy_url, bad).await.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
         }
+        let claude_supported = post_json(
+            &client,
+            policy_url,
+            json!({"max_running":4,"difficulties":{"medium":{"template":"claude","model":"haiku","reasoning_effort":"low"}}}),
+        )
+        .await;
+        assert_eq!(claude_supported.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            parse_json(claude_supported).await["policy"]["difficulties"]["medium"]["reasoning_effort"],
+            "low"
+        );
         let response = post_json(&client, policy_url, tier_policy(json!("ultra"))).await;
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let mut legacy = tier_policy(json!(null));
@@ -2346,5 +2401,100 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn claude_launch_effort_and_validation_handle_supported_unset_and_unsupported_models() {
+        let (_dir, history) = bots::testing::journal(&["ClaudeBot"]);
+        let journal = history.file();
+        std::fs::write(
+            journal.with_file_name("runtime-catalog.json"),
+            r#"{"swarmhub-claude":{"harness":"Claude Code","provider":"Anthropic","models":[
+                {"id":"opus","label":"Opus 5.6","provider":"Anthropic"},
+                {"id":"sonnet","label":"Sonnet 5.6","provider":"Anthropic"}
+            ]}}"#,
+        )
+        .unwrap();
+        let catalog = Catalog::load(journal);
+        let claude_tpl = crate::core::Template {
+            name: "swarmhub-claude".into(),
+            description: String::new(),
+            error: None,
+            command: "/usr/bin/swarmhub-herdr run-claude --workspace-approvals".into(),
+        };
+
+        // Unset launches preserve adaptive hint identically to today (and None when unset).
+        let unset = Settings::default();
+        assert_eq!(unset.launch_effort(&catalog, &claude_tpl, Some("opus"), None), None);
+        assert_eq!(
+            unset.launch_effort(&catalog, &claude_tpl, Some("opus"), Some(crate::fast_desk::EffortHint::Low)),
+            Some("low")
+        );
+
+        // Saved xhigh and max pass through verbatim and win over adaptive hints.
+        let saved_xhigh = Settings {
+            reasoning_effort: Some(CodexEffort::try_from("xhigh".to_owned()).unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            saved_xhigh.launch_effort(&catalog, &claude_tpl, Some("opus"), Some(crate::fast_desk::EffortHint::Low)),
+            Some("xhigh")
+        );
+        assert_eq!(
+            saved_xhigh.launch_effort(&catalog, &claude_tpl, None, None),
+            Some("xhigh")
+        );
+        // Switching / fallback to Opus 4.6 drops unsupported `xhigh` safely (never an error).
+        assert_eq!(
+            saved_xhigh.launch_effort(&catalog, &claude_tpl, Some("claude-opus-4-6"), None),
+            None
+        );
+        // Switching / fallback to Haiku 4.5 (no effort support) leaves effort out even with adaptive hint.
+        assert_eq!(
+            saved_xhigh.launch_effort(&catalog, &claude_tpl, Some("claude-haiku-4-5-20251001"), Some(crate::fast_desk::EffortHint::Medium)),
+            None
+        );
+        let saved_max = Settings {
+            reasoning_effort: Some(CodexEffort::try_from("max".to_owned()).unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            saved_max.launch_effort(&catalog, &claude_tpl, Some("claude-opus-4-6"), None),
+            Some("max")
+        );
+
+        // Validation accepts supported Claude levels and rejects unsupported ones without saying "Codex".
+        let db = history.db().unwrap();
+        let xhigh_patch: EffortPatch = serde_json::from_value(serde_json::json!({"reasoning_effort": "xhigh"})).unwrap();
+        assert!(xhigh_patch.validate(&db, "claudebot-id", Some("swarmhub-claude"), Some("opus"), &[claude_tpl.clone()]).unwrap().is_ok());
+        let err = xhigh_patch.validate(&db, "claudebot-id", Some("swarmhub-claude"), Some("claude-opus-4-6"), &[claude_tpl.clone()]).unwrap().unwrap_err();
+        assert!(!err.contains("Codex"), "error must not say Codex for Claude: {err}");
+        let err_old = xhigh_patch.validate(&db, "claudebot-id", Some("swarmhub-claude"), Some("claude-haiku-4-5-20251001"), &[claude_tpl.clone()]).unwrap().unwrap_err();
+        assert!(!err_old.contains("Codex"), "error must not say Codex for Claude: {err_old}");
+
+        // Codex-only levels must never be accepted or launched for Claude models (even without catalog entry).
+        let uncataloged_claude = crate::core::Template {
+            name: "custom-claude".into(),
+            description: String::new(),
+            error: None,
+            command: "/usr/bin/swarmhub-herdr run-claude".into(),
+        };
+        for codex_only in ["persistent", "ultra", "minimal"] {
+            let patch: EffortPatch = serde_json::from_value(serde_json::json!({"reasoning_effort": codex_only})).unwrap();
+            assert!(
+                patch.validate(&db, "claudebot-id", Some("swarmhub-claude"), Some("opus"), &[claude_tpl.clone()]).unwrap().is_err(),
+                "{codex_only} must be rejected for cataloged Claude"
+            );
+            assert!(
+                patch.validate(&db, "claudebot-id", Some("custom-claude"), Some("opus"), &[uncataloged_claude.clone()]).unwrap().is_err(),
+                "{codex_only} must be rejected for uncataloged Claude"
+            );
+            let saved = Settings {
+                reasoning_effort: Some(CodexEffort::try_from(codex_only.to_owned()).unwrap()),
+                ..Default::default()
+            };
+            assert_eq!(saved.launch_effort(&catalog, &claude_tpl, Some("opus"), None), None);
+            assert_eq!(saved.launch_effort(&catalog, &uncataloged_claude, Some("opus"), None), None);
+        }
     }
 }

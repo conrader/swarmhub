@@ -1859,7 +1859,7 @@ fn tool_definitions_for(
         },
         {
             "name": "bot_settings_set",
-            "description": "Update your own Codex reasoning_effort and helper_reasoning_effort. The main bot can update any per-bot setting for any bot (session_cap_cents may only be set or lowered, never raised or cleared if already set; document_read_only is one-way). Changing the template without specifying a model resets the model to its default. Other omitted fields stay unchanged.",
+            "description": "Update your own reasoning_effort and helper_reasoning_effort. The main bot can update any per-bot setting for any bot (session_cap_cents may only be set or lowered, never raised or cleared if already set; document_read_only is one-way). Changing the template without specifying a model resets the model to its default. Other omitted fields stay unchanged.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1917,12 +1917,12 @@ fn tool_definitions_for(
                     "reasoning_effort": {
                         "type": ["string", "null"],
                         "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$",
-                        "description": "Codex effort on the next bot launch. Choose a supported effort for the model or null to reset."
+                        "description": "Reasoning effort on the next bot launch. Choose a supported effort for the model or null to reset."
                     },
                     "helper_reasoning_effort": {
                         "type": ["string", "null"],
                         "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$",
-                        "description": "Codex effort for new non-review helpers of any difficulty, including worktrees. Choose a supported effort for the model or null to reset."
+                        "description": "Reasoning effort for new non-review helpers of any difficulty, including worktrees. Choose a supported effort for the model or null to reset."
                     },
                     "context_rotation_tokens": {
                         "type": ["integer", "string", "null"],

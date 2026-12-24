@@ -1167,9 +1167,11 @@ fn helper_effort(
     tier: &Tier, review: bool,
 ) -> Option<String> {
     use crate::runtimes::{ModelAgent, ModelTarget};
-    if !matches!(target, ModelTarget::Builtin(ModelAgent::Codex)) {
-        return None;
-    }
+    let kind = match target {
+        ModelTarget::Builtin(ModelAgent::Codex) => Some("codex"),
+        ModelTarget::Builtin(ModelAgent::Claude) => Some("claude"),
+        _ => return None,
+    };
     // Reviewers only inherit the matching review pin, never a coding helper override.
     let (bot, global) = if review {
         (None, policy.review_effort(tier))
@@ -1178,7 +1180,7 @@ fn helper_effort(
     };
     bot.into_iter().chain(global)
         .map(|level| level.as_str())
-        .find(|level| catalog.supports_effort(&tier.template, &tier.model, level))
+        .find(|level| catalog.supports_effort_for_kind(kind, &tier.template, &tier.model, level))
         .map(str::to_owned)
 }
 
@@ -6983,5 +6985,76 @@ mod tests {
         );
         assert_eq!(text.contains("PASS clean"), !stale && !lose_receipts);
         assert_eq!(text.matches("Merge if PASS").count(), 1);
+    }
+
+    #[test]
+    fn claude_helper_and_review_helper_resolve_supported_effort_and_drop_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("workspace.sqlite3");
+        std::fs::write(
+            dir.path().join("runtime-catalog.json"),
+            r#"{"swarmhub-claude":{"harness":"Claude Code","provider":"Anthropic","models":[
+                {"id":"opus","label":"Opus 5.6","provider":"Anthropic"}
+            ]}}"#,
+        )
+        .unwrap();
+        let catalog = crate::runtimes::Catalog::load(&journal);
+        let claude_target = crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Claude);
+        let policy = Policy::parse(br#"{
+            "max_running": 4,
+            "review": {"template": "swarmhub-claude", "model": "opus", "reasoning_effort": "max"},
+            "difficulties": {
+                "easy": {"template": "swarmhub-claude", "model": "claude-opus-4-6", "reasoning_effort": "high"},
+                "medium": {"template": "swarmhub-claude", "model": "opus", "reasoning_effort": "xhigh"},
+                "hard": {"template": "swarmhub-claude", "model": "claude-haiku-4-5-20251001", "reasoning_effort": "high"}
+            }
+        }"#)
+        .unwrap();
+
+        let bot_settings = crate::bot_agent_settings::Settings {
+            helper_reasoning_effort: Some(crate::runtimes::CodexEffort::try_from("xhigh".to_owned()).unwrap()),
+            ..Default::default()
+        };
+        let opus_tier = Tier { template: "swarmhub-claude".into(), model: "opus".into() };
+        let opus46_tier = Tier { template: "swarmhub-claude".into(), model: "claude-opus-4-6".into() };
+        let haiku45_tier = Tier { template: "swarmhub-claude".into(), model: "claude-haiku-4-5-20251001".into() };
+
+        // Coding helper on Opus 5.6 takes exact `xhigh`.
+        assert_eq!(
+            helper_effort(&catalog, claude_target, &bot_settings, &policy, Difficulty::Medium, &opus_tier, false).as_deref(),
+            Some("xhigh")
+        );
+        // Coding helper on Opus 4.6 drops unsupported bot `xhigh` and falls back to supported policy `high`.
+        assert_eq!(
+            helper_effort(&catalog, claude_target, &bot_settings, &policy, Difficulty::Easy, &opus46_tier, false).as_deref(),
+            Some("high")
+        );
+        // Coding helper on Haiku 4.5 (no effort support) leaves effort out cleanly.
+        assert_eq!(
+            helper_effort(&catalog, claude_target, &bot_settings, &policy, Difficulty::Hard, &haiku45_tier, false),
+            None
+        );
+        // Review helper uses policy review `max`, never the bot's coding helper override `xhigh`.
+        assert_eq!(
+            helper_effort(&catalog, claude_target, &bot_settings, &policy, Difficulty::Easy, &opus_tier, true).as_deref(),
+            Some("max")
+        );
+        // Codex-only levels (e.g. `persistent`, `ultra`) are never sent to Claude helpers, even uncataloged.
+        let uncataloged_tier = Tier { template: "custom-claude".into(), model: "opus".into() };
+        let empty_policy = Policy::parse(br#"{"max_running": 4, "difficulties": {}}"#).unwrap();
+        for codex_only in ["persistent", "ultra"] {
+            let codex_settings = crate::bot_agent_settings::Settings {
+                helper_reasoning_effort: Some(crate::runtimes::CodexEffort::try_from(codex_only.to_owned()).unwrap()),
+                ..Default::default()
+            };
+            assert_eq!(
+                helper_effort(&catalog, claude_target, &codex_settings, &empty_policy, Difficulty::Medium, &opus_tier, false),
+                None
+            );
+            assert_eq!(
+                helper_effort(&catalog, claude_target, &codex_settings, &empty_policy, Difficulty::Medium, &uncataloged_tier, false),
+                None
+            );
+        }
     }
 }
