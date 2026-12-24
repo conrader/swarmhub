@@ -1718,7 +1718,11 @@ fn tool_definitions_for(
                     },
                     "context_rotation_tokens": {
                         "type": ["integer", "string", "null"],
-                        "description": "Context rotation ceiling between 10000 and 150000 tokens, or null/'inherit' to inherit workspace default."
+                        "description": format!(
+                            "Context rotation ceiling between {} and {} tokens, or null/'inherit' to inherit workspace default.",
+                            crate::bot_agent_settings::MIN_CONTEXT_ROTATION_TOKENS,
+                            crate::bot_agent_settings::MAX_CONTEXT_ROTATION_TOKENS,
+                        )
                     },
                     "sleeping": { "type": "boolean", "description": "Whether the bot is sleeping." },
                     "takes_messages": { "type": "boolean", "description": "Whether other bots may message this bot." },
@@ -3644,6 +3648,19 @@ mod tests {
                     && edit.autonomy.as_deref() == Some("inherit")
                     && edit.context_rotation_tokens == Some(crate::bot_agent_settings::ContextRotationValue::Inherit)
         ));
+        let schema_desc = tool_definitions()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "bot_settings_set")
+            .unwrap()["inputSchema"]["properties"]["context_rotation_tokens"]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            schema_desc.contains("10000") && schema_desc.contains("300000"),
+            "unexpected schema description: {schema_desc}"
+        );
 
         // End-to-end dispatch through handle_message for main vs non-main bot.
         let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
