@@ -445,8 +445,30 @@ struct HerdrHelperPolicyDraft: Equatable, Sendable {
         review = .init(template: template, model: offered.contains { $0.id == current } ? current : offered.first?.id ?? "")
     }
 
+    mutating func setModel(_ model: String, for difficulty: String, offered: [HerdrClient.Template.Model]) {
+        guard var tier = tiers[difficulty] else { return }
+        let previousEffort = tier.reasoningEffort
+        tier.model = model
+        if let previousEffort,
+           offered.first(where: { $0.id == model })?.supportedEfforts?.contains(previousEffort) == true {
+            tier.reasoningEffort = previousEffort
+        }
+        tiers[difficulty] = tier
+    }
+
     mutating func setReviewModel(_ model: String) {
         review?.model = model
+    }
+
+    mutating func setReviewModel(_ model: String, offered: [HerdrClient.Template.Model]) {
+        guard var tier = review else { return }
+        let previousEffort = tier.reasoningEffort
+        tier.model = model
+        if let previousEffort,
+           offered.first(where: { $0.id == model })?.supportedEfforts?.contains(previousEffort) == true {
+            tier.reasoningEffort = previousEffort
+        }
+        review = tier
     }
 
     /// The templates a helper can run on: usable ones that start their agent on a chosen model.

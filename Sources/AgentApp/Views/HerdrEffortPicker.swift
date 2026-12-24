@@ -1,54 +1,89 @@
 import SwiftUI
 
-/// The order and tokens belong to the selected Codex installation.
+/// The order and tokens belong to the selected runtime's server-reported model metadata.
 struct HerdrEffortOptions: Equatable, Sendable {
     let levels: [String]
     let defaultLevel: String?
 
+    var isAvailable: Bool { !levels.isEmpty }
+
     init(models: [HerdrClient.Template.Model]) {
-        // With server settings by difficulty a single override must work for every Codex tier.
-        // An older model without a list imposes no restriction (Catalog.supports_effort).
+        // With server settings by difficulty a single override must work for every tier that reports effort options.
+        // A model without a list imposes no restriction on the intersection (Catalog.supports_effort).
         let constraints = models.compactMap(\.supportedEfforts).filter { !$0.isEmpty }
         var seen = Set<String>()
         levels = (constraints.first ?? []).filter { level in
             !level.isEmpty && seen.insert(level).inserted &&
                 constraints.dropFirst().allSatisfy { $0.contains(level) }
         }
-        let first = models.first?.defaultEffort
-        defaultLevel = models.allSatisfy { $0.defaultEffort == first } ? first : nil
+        let first = models.first?.defaultEffort.flatMap { $0.isEmpty ? nil : $0 }
+        defaultLevel = first != nil && models.allSatisfy { $0.defaultEffort == first } ? first : nil
     }
 
     static func selected(program: String?, model: String, offered: [HerdrClient.Template.Model]) -> HerdrClient.Template.Model? {
-        guard program?.lowercased() == "codex" else { return nil }
         if model == HerdrModelChoice.recommended {
             return HerdrModelChoice.suggested(program: program, offered: offered)
         }
         return model.isEmpty ? offered.first : offered.first { $0.id == model }
+    }
+
+    func supports(_ effort: String) -> Bool {
+        levels.contains(effort)
+    }
+
+    /// Returns `effort` when supported by this selection; otherwise `nil` (Default).
+    func resolvedEffort(_ effort: String?) -> String? {
+        guard let effort, !effort.isEmpty, supports(effort) else { return nil }
+        return effort
+    }
+
+    func defaultChoiceLabel(locale: String? = nil) -> String {
+        Self.defaultChoiceLabel(defaultLevel: defaultLevel, locale: locale)
+    }
+
+    static func defaultChoiceLabel(defaultLevel: String?, locale: String? = nil) -> String {
+        if let defaultLevel, !defaultLevel.isEmpty {
+            return L10n.tr("Default (%@)", defaultLevel, locale: locale)
+        }
+        return L10n.tr("Default", locale: locale)
+    }
+
+    func defaultCaption(locale: String? = nil) -> String? {
+        guard isAvailable, let level = defaultLevel, !level.isEmpty else { return nil }
+        return L10n.tr("Default is %@.", level, locale: locale)
+    }
+
+    static func unavailableChoiceLabel(_ level: String, locale: String? = nil) -> String {
+        L10n.tr("%@ (unavailable)", level, locale: locale)
+    }
+
+    static func helperOverrideCaption(locale: String? = nil) -> String {
+        L10n.tr("Overrides the server effort for this bot’s helpers.", locale: locale)
     }
 }
 
 struct HerdrEffortPicker: View {
     let options: HerdrEffortOptions
     @Binding var effort: String?
-    var accessibilityName = "Reasoning effort"
+    var accessibilityName = L10n.tr("Reasoning effort")
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Picker("Effort", selection: $effort) {
-                Text("Default (Auto)").tag(nil as String?)
-                if let effort, !options.levels.contains(effort) {
-                    Text("\(effort) (unavailable)").tag(Optional(effort)).disabled(true)
+        if options.isAvailable {
+            VStack(alignment: .leading, spacing: 4) {
+                Picker(L10n.tr("Effort"), selection: $effort) {
+                    Text(options.defaultChoiceLabel()).tag(nil as String?)
+                    if let effort, !options.supports(effort) {
+                        Text(HerdrEffortOptions.unavailableChoiceLabel(effort)).tag(Optional(effort)).disabled(true)
+                    }
+                    ForEach(options.levels, id: \.self) { level in
+                        Text(verbatim: level).tag(Optional(level))
+                    }
                 }
-                ForEach(options.levels, id: \.self) { level in
-                    Text(verbatim: level).tag(Optional(level))
+                .pickerStyle(.menu).accessibilityLabel(accessibilityName)
+                .tint(Color(nsColor: .secondaryLabelColor))
+                if let caption = options.defaultCaption() {
+                    Text(caption).font(.caption).foregroundStyle(.secondary)
                 }
-            }
-            .pickerStyle(.menu).accessibilityLabel(accessibilityName)
-            .tint(Color(nsColor: .secondaryLabelColor))
-            if options.levels.isEmpty {
-                Text("No effort options reported for this selection.").font(.caption).foregroundStyle(.secondary)
-            } else if let level = options.defaultLevel {
-                Text("Codex default is \(level).").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -70,17 +105,17 @@ struct HerdrBotEffortPicker: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if settings?.supportsReasoningEffort == true {
+            if settings?.supportsReasoningEffort == true, options.isAvailable {
                 HerdrEffortPicker(options: options, effort: Binding(
                     get: { effort },
                     set: { value in Task { await save(value) } }
-                ), accessibilityName: "Bot reasoning effort")
+                ), accessibilityName: L10n.tr("Bot reasoning effort"))
                 .disabled(box.savingCodexEffort)
-                Text(box.savingCodexEffort ? "Saving…" : "Applies to new sessions.").font(.caption).foregroundStyle(.secondary)
+                Text(box.savingCodexEffort ? L10n.tr("Saving…") : L10n.tr("Applies to new sessions.")).font(.caption).foregroundStyle(.secondary)
             }
             if !problem.isEmpty {
                 Text(problem).font(.callout).foregroundStyle(.secondary)
-                if settings == nil { Button("Retry") { Task { await load() } } }
+                if settings == nil { Button(L10n.tr("Retry")) { Task { await load() } } }
             }
         }
         .task { await load() }

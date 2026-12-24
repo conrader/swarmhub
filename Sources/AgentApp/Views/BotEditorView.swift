@@ -53,15 +53,34 @@ struct BotEditorView: View {
                         Picker("Agent", selection: $template) {
                             ForEach(programs) { Text($0.name).tag($0.template) }
                         }
-                        .onChange(of: template) { _, _ in model = HerdrModelChoice.recommended; effort = nil }
-                        .onChange(of: model) { _, _ in effort = nil }
+                        .onChange(of: template) { _, nextTemplate in
+                            model = HerdrModelChoice.recommended
+                            let nextProgram = programs.first(where: { $0.template == nextTemplate })
+                            let nextOptions = nextProgram.map { program in
+                                let normalized = HerdrAgentReading.normalizedModels(program.models, program: program.modelAgent ?? program.name)
+                                let selected = HerdrEffortOptions.selected(program: program.modelAgent ?? program.name, model: HerdrModelChoice.recommended, offered: normalized)
+                                return HerdrEffortOptions(models: [selected].compactMap { $0 })
+                            } ?? HerdrEffortOptions(models: [])
+                            effort = nextOptions.resolvedEffort(effort)
+                        }
+                        .onChange(of: model) { _, nextModel in
+                            let currentProgram = programs.first(where: { $0.template == template })
+                            let nextOptions = currentProgram.map { program in
+                                let normalized = HerdrAgentReading.normalizedModels(program.models, program: program.modelAgent ?? program.name)
+                                let selected = HerdrEffortOptions.selected(program: program.modelAgent ?? program.name, model: nextModel, offered: normalized)
+                                return HerdrEffortOptions(models: [selected].compactMap { $0 })
+                            } ?? HerdrEffortOptions(models: [])
+                            effort = nextOptions.resolvedEffort(effort)
+                        }
                         HerdrProgramNote(note: programs.first(where: { $0.template == template })?.note)
                         if let program = programs.first(where: { $0.template == template }), program.takesModel {
                             SettingBlock(title: "Model") {
                                 HerdrModelPicker(model: $model, program: program.modelAgent ?? program.name, models: program.models)
-                                if let selected = HerdrEffortOptions.selected(program: program.modelAgent, model: model, offered: program.models),
-                                   selected.supportedEfforts?.isEmpty == false {
-                                    HerdrEffortPicker(options: .init(models: [selected]), effort: $effort)
+                                let normalized = HerdrAgentReading.normalizedModels(program.models, program: program.modelAgent ?? program.name)
+                                let selected = HerdrEffortOptions.selected(program: program.modelAgent ?? program.name, model: model, offered: normalized)
+                                let effortOptions = HerdrEffortOptions(models: [selected].compactMap { $0 })
+                                if effortOptions.isAvailable {
+                                    HerdrEffortPicker(options: effortOptions, effort: $effort)
                                 }
                             }
                         }
