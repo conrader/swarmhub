@@ -1167,9 +1167,11 @@ fn helper_effort(
     tier: &Tier, review: bool,
 ) -> Option<String> {
     use crate::runtimes::{ModelAgent, ModelTarget};
-    if !matches!(target, ModelTarget::Builtin(ModelAgent::Codex | ModelAgent::Claude)) {
-        return None;
-    }
+    let kind = match target {
+        ModelTarget::Builtin(ModelAgent::Codex) => Some("codex"),
+        ModelTarget::Builtin(ModelAgent::Claude) => Some("claude"),
+        _ => return None,
+    };
     // Reviewers only inherit the matching review pin, never a coding helper override.
     let (bot, global) = if review {
         (None, policy.review_effort(tier))
@@ -1178,7 +1180,7 @@ fn helper_effort(
     };
     bot.into_iter().chain(global)
         .map(|level| level.as_str())
-        .find(|level| catalog.supports_effort(&tier.template, &tier.model, level))
+        .find(|level| catalog.supports_effort_for_kind(kind, &tier.template, &tier.model, level))
         .map(str::to_owned)
 }
 
@@ -7037,5 +7039,22 @@ mod tests {
             helper_effort(&catalog, claude_target, &bot_settings, &policy, Difficulty::Easy, &opus_tier, true).as_deref(),
             Some("max")
         );
+        // Codex-only levels (e.g. `persistent`, `ultra`) are never sent to Claude helpers, even uncataloged.
+        let uncataloged_tier = Tier { template: "custom-claude".into(), model: "opus".into() };
+        let empty_policy = Policy::parse(br#"{"max_running": 4, "difficulties": {}}"#).unwrap();
+        for codex_only in ["persistent", "ultra"] {
+            let codex_settings = crate::bot_agent_settings::Settings {
+                helper_reasoning_effort: Some(crate::runtimes::CodexEffort::try_from(codex_only.to_owned()).unwrap()),
+                ..Default::default()
+            };
+            assert_eq!(
+                helper_effort(&catalog, claude_target, &codex_settings, &empty_policy, Difficulty::Medium, &opus_tier, false),
+                None
+            );
+            assert_eq!(
+                helper_effort(&catalog, claude_target, &codex_settings, &empty_policy, Difficulty::Medium, &uncataloged_tier, false),
+                None
+            );
+        }
     }
 }

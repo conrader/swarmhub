@@ -47,12 +47,12 @@ async fn unfit(w: &Workspace, policy: &Policy) -> Result<Option<String>, Failure
         .chain(policy.review_tier().map(|tier| ("review", tier, policy.review_effort(tier))))
         .find_map(|(role, tier, effort)| match fit(&templates, &catalog, tier) {
             Ok((_, target)) if effort.is_some_and(|level| {
-                !matches!(
-                    target,
-                    crate::runtimes::ModelTarget::Builtin(
-                        crate::runtimes::ModelAgent::Codex | crate::runtimes::ModelAgent::Claude
-                    )
-                ) || !catalog.supports_effort(&tier.template, &tier.model, level.as_str())
+                let kind = match target {
+                    crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex) => Some("codex"),
+                    crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Claude) => Some("claude"),
+                    _ => None,
+                };
+                kind.is_none() || !catalog.supports_effort_for_kind(kind, &tier.template, &tier.model, level.as_str())
             }) => Some(format!(
                 "Choose a supported reasoning effort for {role} helpers on {}.", tier.model
             )),

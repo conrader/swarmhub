@@ -2584,7 +2584,7 @@ async fn launch_agent(
             || !selected_model
                 .as_deref()
                 .or_else(|| (catalog.kind(&template) == Some("claude")).then(|| catalog.default_model(&template.name)).flatten())
-                .is_some_and(|id| catalog.supports_effort(&template.name, id, level.as_str())))
+                .is_some_and(|id| catalog.supports_effort_for_kind(catalog.kind(&template), &template.name, id, level.as_str())))
     {
         return Err(Failure::Input("Choose a reasoning effort supported by the selected model.").into());
     }

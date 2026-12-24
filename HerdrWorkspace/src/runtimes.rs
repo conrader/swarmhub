@@ -322,17 +322,13 @@ pub(crate) fn claude_effort_options(id: &str, label: Option<&str>) -> EffortOpti
 }
 
 fn claude_effort_arg_value(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "low" => Some("low"),
         "medium" => Some("medium"),
         "high" => Some("high"),
         "xhigh" => Some("xhigh"),
         "max" => Some("max"),
-        _ => crate::fast_desk::EffortHint::parse(trimmed).map(crate::fast_desk::EffortHint::as_str),
+        _ => None,
     }
 }
 
@@ -541,34 +537,59 @@ impl Catalog {
 
     /// Absent metadata on Codex (including older bridges) permits any safe token.
     /// For Claude Code, only confirmed models and levels are supported; older models without
-    /// effort support return `false`.
+    /// effort support and Codex-only levels (such as `persistent` or `ultra`) return `false`.
     pub(crate) fn supports_effort(&self, template: &str, model: &str, effort: &str) -> bool {
-        let Some(entry) = self.entries.get(template) else { return true };
-        if entry.harness.eq_ignore_ascii_case("Claude Code") {
+        self.supports_effort_for_kind(self.kind_by_name(template), template, model, effort)
+    }
+
+    pub(crate) fn supports_effort_for_kind(
+        &self,
+        kind: Option<&str>,
+        template: &str,
+        model: &str,
+        effort: &str,
+    ) -> bool {
+        let is_claude = kind == Some("claude")
+            || (kind.is_none()
+                && self
+                    .entries
+                    .get(template)
+                    .is_some_and(|entry| entry.harness.eq_ignore_ascii_case("Claude Code")));
+        if is_claude {
+            let entry = self
+                .entries
+                .get(template)
+                .filter(|entry| entry.harness.eq_ignore_ascii_case("Claude Code"));
             let model = if model.is_empty() {
-                match entry.models.first() {
+                match entry.and_then(|entry| entry.models.first()) {
                     Some(first) => first.id.as_str(),
                     None => return false,
                 }
             } else {
                 model
             };
-            if let Some(options) = entry.discovered_efforts.get(model) {
-                return !options.supported_efforts.is_empty()
-                    && options.supported_efforts.iter().any(|e| e.as_str() == effort);
-            }
-            if entry.discovered_no_effort.contains(model) {
-                return false;
-            }
-            if let Some(preset) = entry.models.iter().find(|m| m.id == model)
-                && !preset.effort.supported_efforts.is_empty()
-            {
-                return preset.effort.supported_efforts.iter().any(|e| e.as_str() == effort);
+            if let Some(entry) = entry {
+                if let Some(options) = entry.discovered_efforts.get(model) {
+                    return !options.supported_efforts.is_empty()
+                        && options.supported_efforts.iter().any(|e| e.as_str() == effort);
+                }
+                if entry.discovered_no_effort.contains(model) {
+                    return false;
+                }
+                if let Some(preset) = entry.models.iter().find(|m| m.id == model)
+                    && !preset.effort.supported_efforts.is_empty()
+                {
+                    return preset.effort.supported_efforts.iter().any(|e| e.as_str() == effort);
+                }
             }
             let known = claude_effort_options(model, None);
             return !known.supported_efforts.is_empty()
                 && known.supported_efforts.iter().any(|e| e.as_str() == effort);
         }
+        if matches!(kind, Some(other) if other != "codex") {
+            return false;
+        }
+        let Some(entry) = self.entries.get(template) else { return true };
         let options = entry.discovered_efforts.get(model)
             .or_else(|| entry.models.iter().find(|m| m.id == model).map(|m| &m.effort));
         options.is_none_or(|o| {
@@ -1332,5 +1353,9 @@ mod tests {
         assert_eq!(super::claude_effort_arg_value("max"), Some("max"));
         assert_eq!(super::claude_effort_arg_value(""), None);
         assert_eq!(super::claude_effort_arg_value("   "), None);
+        // Codex-only levels must never reach Claude `--effort`.
+        for codex_only in ["persistent", "ultra", "minimal", "none", "future-v2"] {
+            assert_eq!(super::claude_effort_arg_value(codex_only), None, "{codex_only}");
+        }
     }
 }
