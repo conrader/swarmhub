@@ -3983,6 +3983,36 @@ mod tests {
         assert_eq!(history.signature().unwrap(), replied);
     }
 
+    #[tokio::test]
+    async fn the_first_write_after_opening_wakes_a_listener_in_either_order() {
+        for listen_first in [true, false] {
+            let scratch = tempfile::tempdir().unwrap();
+            let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+            // Nothing has read the revision since opening: these two calls attach the reader.
+            let mut changes = if listen_first {
+                let changes = history.changes();
+                history.ensure_watching_changes();
+                changes
+            } else {
+                history.ensure_watching_changes();
+                history.changes()
+            };
+            // Opening alone is not a change.
+            assert!(
+                tokio::time::timeout(WATCH_EVERY * 3, changes.changed()).await.is_err(),
+                "woke without a write (listen_first={listen_first})"
+            );
+            history
+                .start_launch("core", "agent", "Read this", None, "{}", "")
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), changes.changed())
+                .await
+                .unwrap_or_else(|_| panic!("missed the first write (listen_first={listen_first})"))
+                .unwrap();
+        }
+    }
+
     #[test]
     fn agent_replies_and_idle_schedules_allow_concurrent_access() {
         let scratch = tempfile::tempdir().unwrap();
