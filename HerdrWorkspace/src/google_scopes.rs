@@ -1,7 +1,7 @@
 use crate::{gcal_oauth, gdrive_oauth, gmail_oauth};
 
 pub(crate) enum Grant {
-    Gmail { send: bool },
+    Gmail { send: bool, compose: bool },
     Drive { write: bool },
     Calendar { write: bool },
 }
@@ -11,7 +11,9 @@ impl Grant {
     /// evidence for send/write. Extra scopes never increase the local grant.
     pub(crate) fn validate(&self, returned: Option<&str>) -> Result<(), &'static str> {
         let (requested, elevated) = match *self {
-            Self::Gmail { send } => (gmail_oauth::scope_string(send), send),
+            Self::Gmail { send, compose } => {
+                (gmail_oauth::scope_string_for(send, compose), send || compose)
+            }
             Self::Drive { write } => (gdrive_oauth::oauth_scope_string(write).to_owned(), write),
             Self::Calendar { write } => (gcal_oauth::oauth_scope_string(write).to_owned(), write),
         };
@@ -43,8 +45,13 @@ mod tests {
     fn elevated_access_requires_explicit_complete_scope_tokens() {
         for (grant, read, full) in [
             (
-                Grant::Gmail { send: true },
+                Grant::Gmail { send: true, compose: false },
                 gmail_oauth::scope_string(false),
+                gmail_oauth::scope_string_for(true, false),
+            ),
+            (
+                Grant::Gmail { send: true, compose: true },
+                gmail_oauth::scope_string_for(true, false),
                 gmail_oauth::scope_string(true),
             ),
             (

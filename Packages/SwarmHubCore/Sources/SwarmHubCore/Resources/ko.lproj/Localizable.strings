@@ -94,3 +94,8 @@
 "Fold the message" = "메시지 접기";
 "Folded" = "접힘";
 "Unfolded" = "펼쳐짐";
+"Reopen" = "다시 열기";
+"Reopen %@" = "%@ 다시 열기";
+"Dismiss" = "닫기";
+"Dismiss %@" = "%@ 닫기";
+"More" = "더 보기";

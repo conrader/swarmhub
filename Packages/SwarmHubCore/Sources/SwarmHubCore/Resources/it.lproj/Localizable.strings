@@ -94,3 +94,8 @@
 "Fold the message" = "Comprimi il messaggio";
 "Folded" = "Compresso";
 "Unfolded" = "Espanso";
+"Reopen" = "Riapri";
+"Reopen %@" = "Riapri %@";
+"Dismiss" = "Ignora";
+"Dismiss %@" = "Ignora %@";
+"More" = "Altro";

@@ -26,6 +26,7 @@ struct GroupTodosPanel: View {
 enum GroupedTodoAction: String, Equatable {
     case start = "Start"
     case forceStart = "Start anyway"
+    case reopen = "Reopen"
     case markDone = "Mark Done"
     case rename = "Rename todo"
     case dismiss = "Dismiss"
@@ -37,7 +38,10 @@ enum GroupedTodoAction: String, Equatable {
         if todo.isQueued {
             actions.append(todo.isReady ? .start : .forceStart)
         }
-        if todo.isOpen {
+        if todo.isInReview || todo.isFailed {
+            actions.append(.reopen)
+        }
+        if todo.isOpen && !todo.isInReview {
             actions.append(.markDone)
         }
         actions.append(contentsOf: [.rename, .dismiss])
@@ -297,7 +301,7 @@ private struct InspectorTodosContent: View {
 
                 if !buckets.inReview.isEmpty {
                     sectionHeader(
-                        "Needs review",
+                        "In review",
                         count: buckets.inReview.count,
                         symbol: "checkmark.shield",
                         tint: AppColor.caution
@@ -573,11 +577,11 @@ private struct InspectorTodosContent: View {
     @ViewBuilder private func groupAttention(_ groups: [TodoGroup]) -> some View {
         let attention = groups.flatMap { group in
             ([group.node.todo] + group.node.descendants)
-                .filter { $0.isFailed || $0.isApprovalGate }
+                .filter(\.isFailed)
                 .map { AttentionTodo(scoped: ScopedItem(server: group.server, item: $0), tree: group.tree) }
         }
         if !attention.isEmpty {
-            sectionHeader("Failed / Needs Approval", count: attention.count,
+            sectionHeader("Failed steps", count: attention.count,
                           symbol: "exclamationmark.circle", tint: AppColor.caution)
                 .accessibilityIdentifier("inspector.todos.groupAttention")
             ForEach(attention.sorted { $0.scoped.item.priorityRank < $1.scoped.item.priorityRank }) { entry in
@@ -739,13 +743,11 @@ private struct InspectorTodosContent: View {
                             .controlSize(.mini)
                             .frame(width: 18, height: 18)
                     } else if todo.isOpen {
-                        if todo.isApprovalGate, tree != nil {
-                            if !inAttention {
-                                todoAction(todo, on: server, rowID: rowID, title: "Approve",
-                                           symbol: "checkmark", status: "done", tint: AppColor.good)
-                                todoAction(todo, on: server, rowID: rowID, title: "Rework",
-                                           symbol: "arrow.uturn.backward", status: "in_progress", tint: AppColor.caution)
-                            }
+                        if todo.isInReview {
+                            todoAction(todo, on: server, rowID: rowID, title: "Reopen",
+                                       symbol: "arrow.uturn.backward", status: "in_progress", tint: AppColor.caution)
+                            todoAction(todo, on: server, rowID: rowID, title: "Dismiss",
+                                       symbol: "xmark", status: "dismissed", tint: .secondary)
                         } else {
                             if !todo.isInProgress && !todo.isBlocked {
                                 todoAction(todo, on: server, rowID: rowID, title: "Start",
@@ -770,16 +772,6 @@ private struct InspectorTodosContent: View {
                     mentionButton(mention)
                         .accessibilityIdentifier("\(rowID).mention")
                 }
-            }
-
-            if inAttention, todo.isApprovalGate {
-                HStack(spacing: 6) {
-                    approvalButton(todo, on: server, rowID: rowID, title: "Approve",
-                                   symbol: "checkmark", status: "done")
-                    approvalButton(todo, on: server, rowID: rowID, title: "Rework",
-                                   symbol: "arrow.uturn.backward", status: "in_progress")
-                }
-                .disabled(isBusy)
             }
 
             if todo.isBlocked {
@@ -897,6 +889,8 @@ private struct InspectorTodosContent: View {
                         await transitionTodo(todo, to: "in_progress", on: server,
                                              force: action == .forceStart ? true : nil)
                     }
+                case .reopen:
+                    Task { await transitionTodo(todo, to: "in_progress", on: server) }
                 case .markDone:
                     Task { await transitionTodo(todo, to: "done", on: server) }
                 case .rename:
@@ -918,18 +912,6 @@ private struct InspectorTodosContent: View {
         inlineActionButton(symbol: symbol, tint: tint, help: title, accessibilityLabel: "\(title) \(todo.title)") {
             Task { await transitionTodo(todo, to: status, on: server) }
         }
-        .accessibilityIdentifier("\(rowID).\(title.lowercased())")
-    }
-
-    private func approvalButton(
-        _ todo: FleetBotTodo, on server: HerdrServer, rowID: String,
-        title: String, symbol: String, status: String
-    ) -> some View {
-        Button(title, systemImage: symbol) {
-            Task { await transitionTodo(todo, to: status, on: server) }
-        }
-        .controlSize(.mini)
-        .accessibilityLabel("\(title) \(todo.title)")
         .accessibilityIdentifier("\(rowID).\(title.lowercased())")
     }
 

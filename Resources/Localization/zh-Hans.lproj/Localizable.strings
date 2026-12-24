@@ -327,3 +327,12 @@
 "By Integration" = "按集成";
 "By Bot" = "按机器人";
 "Reconnect" = "重新连接";
+"The bot is answering now. Try again when it finishes." = "机器人正在回复，请在其完成后重试。";
+"A helper (%@) is still working. Try again when it finishes." = "助手（%@）仍在工作中，请在其完成后重试。";
+"A helper is still working. Try again when it finishes." = "助手仍在工作中，请在其完成后重试。";
+"The connection to the server was lost. Try again once it reconnects." = "与服务器的连接已断开，请在重新连接后重试。";
+"New messages kept arriving while preparing the summary. Try again when the chat is quiet." = "准备摘要期间不断有新消息到达，请在聊天空闲时重试。";
+"This chat is no longer on the same server." = "此聊天已不在同一台服务器上。";
+"This chat has no completed exchanges to summarize." = "此聊天没有可摘要的已完成对话。";
+"A chat summary is already in progress." = "聊天摘要已在准备中。";
+"The summary timed out. Try again." = "摘要准备超时，请重试。";

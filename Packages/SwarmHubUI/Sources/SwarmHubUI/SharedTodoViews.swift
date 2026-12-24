@@ -46,9 +46,14 @@ public enum SharedTodoPresentation {
         "\(todo.displayTitle(parent: parent)), \(todo.statusLabel)"
     }
 
-    /// VoiceOver label for the 1-tap Approve button on approval-gate todos.
-    public static func approvalAccessibilityLabel(for todo: FleetBotTodo, parent: FleetBotTodo? = nil) -> String {
-        SwarmHubL10n.tr("Approve %@", todo.displayTitle(parent: parent))
+    /// VoiceOver label for the Reopen button on `in_review` or `failed` todos.
+    public static func reopenAccessibilityLabel(for todo: FleetBotTodo, parent: FleetBotTodo? = nil) -> String {
+        SwarmHubL10n.tr("Reopen %@", todo.displayTitle(parent: parent))
+    }
+
+    /// VoiceOver label for the Dismiss button on open todos.
+    public static func dismissAccessibilityLabel(for todo: FleetBotTodo, parent: FleetBotTodo? = nil) -> String {
+        SwarmHubL10n.tr("Dismiss %@", todo.displayTitle(parent: parent))
     }
 
     /// Formatted ETA string shown for queued todos with a non-empty ETA.
@@ -220,40 +225,42 @@ public struct SharedTodoSectionHeader: View {
 }
 
 /// Shared tracked-todo row used by both macOS `FleetTodosView` and iOS `FleetTodosView`.
+/// Shows status (including `in_review` reviewer detail) and optional Reopen / Dismiss controls;
+/// never shows a person-facing Approve button on `bot_todos`.
 public struct SharedTodoRowView: View {
     public let todo: FleetBotTodo
     public let parent: FleetBotTodo?
     public let rowIdentifier: String
-    public let approving: Bool
+    public let updating: Bool
     public let highlightAllStatuses: Bool
     public let showETA: Bool
     public let showFailedDetail: Bool
-    public let borderedApproveButton: Bool
     public let onTap: (() -> Void)?
-    public let onApprove: (() -> Void)?
+    public let onReopen: (() -> Void)?
+    public let onDismiss: (() -> Void)?
 
     public init(
         todo: FleetBotTodo,
         parent: FleetBotTodo? = nil,
         rowIdentifier: String,
-        approving: Bool = false,
+        updating: Bool = false,
         highlightAllStatuses: Bool = true,
         showETA: Bool = true,
         showFailedDetail: Bool = true,
-        borderedApproveButton: Bool = false,
         onTap: (() -> Void)? = nil,
-        onApprove: (() -> Void)? = nil
+        onReopen: (() -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
     ) {
         self.todo = todo
         self.parent = parent
         self.rowIdentifier = rowIdentifier
-        self.approving = approving
+        self.updating = updating
         self.highlightAllStatuses = highlightAllStatuses
         self.showETA = showETA
         self.showFailedDetail = showFailedDetail
-        self.borderedApproveButton = borderedApproveButton
         self.onTap = onTap
-        self.onApprove = onApprove
+        self.onReopen = onReopen
+        self.onDismiss = onDismiss
     }
 
     private var displayTitle: String {
@@ -283,8 +290,15 @@ public struct SharedTodoRowView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            if todo.isApprovalGate, let onApprove {
-                approveButton(action: onApprove)
+            if todo.isOpen, (onReopen != nil && (todo.isInReview || todo.isFailed)) || onDismiss != nil {
+                HStack(spacing: 6) {
+                    if todo.isInReview || todo.isFailed, let onReopen {
+                        reopenButton(action: onReopen)
+                    }
+                    if let onDismiss {
+                        dismissButton(action: onDismiss)
+                    }
+                }
             }
         }
         .accessibilityElement(children: .contain)
@@ -343,21 +357,36 @@ public struct SharedTodoRowView: View {
         }
     }
 
-    @ViewBuilder
-    private func approveButton(action: @escaping () -> Void) -> some View {
-        let base = Button(SwarmHubL10n.tr("Approve"), systemImage: "checkmark", action: action)
-            .controlSize(.small)
-            .disabled(approving)
-            .accessibilityLabel(SharedTodoPresentation.approvalAccessibilityLabel(for: todo, parent: parent))
-            .accessibilityIdentifier("\(rowIdentifier).approve")
-
-        if borderedApproveButton {
-            base
-                .buttonStyle(.bordered)
-                .tint(.orange)
-        } else {
-            base
+    private func reopenButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(SwarmHubL10n.tr("Reopen"), systemImage: "arrow.uturn.backward")
+                .labelStyle(.iconOnly)
         }
+        .controlSize(.small)
+        .buttonStyle(.bordered)
+        .disabled(updating)
+        .accessibilityLabel(SharedTodoPresentation.reopenAccessibilityLabel(for: todo, parent: parent))
+        .accessibilityIdentifier("\(rowIdentifier).reopen")
+    }
+
+    /// Dismissing is rare and hides the task, so it sits in a menu instead of beside every row.
+    private func dismissButton(action: @escaping () -> Void) -> some View {
+        Menu {
+            Button(role: .destructive, action: action) {
+                Label(SwarmHubL10n.tr("Dismiss"), systemImage: "xmark")
+            }
+            .accessibilityLabel(SharedTodoPresentation.dismissAccessibilityLabel(for: todo, parent: parent))
+            .accessibilityIdentifier("\(rowIdentifier).dismiss")
+        } label: {
+            Label(SwarmHubL10n.tr("More"), systemImage: "ellipsis")
+                .labelStyle(.iconOnly)
+        }
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .controlSize(.small)
+        .buttonStyle(.bordered)
+        .disabled(updating)
+        .accessibilityIdentifier("\(rowIdentifier).more")
     }
 }
 

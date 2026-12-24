@@ -92,6 +92,13 @@ struct HerdrServer: Codable, Hashable, Identifiable, Sendable {
         kind == .ssh && effectiveDirectURL != nil && transportMode != .sshTunnel
     }
 
+    /// True when two snapshots refer to the same server endpoint, ignoring harmless metadata changes
+    /// such as renaming the server, auto-populating `directAddress`, or changing transport preference.
+    func matchesServerIdentity(_ other: HerdrServer) -> Bool {
+        id == other.id && kind == other.kind && address == other.address
+            && sshHost == other.sshHost && sshUser == other.sshUser && sshKeyPath == other.sshKeyPath
+    }
+
     /// True when two snapshots target the same server endpoint, ignoring only auto-populating `directAddress` from blank.
     func matchesAfterAutoPopulate(_ other: HerdrServer) -> Bool {
         if self == other { return true }

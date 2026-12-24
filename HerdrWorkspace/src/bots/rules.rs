@@ -3004,6 +3004,7 @@ pub(crate) fn on_reply(
             "UPDATE bot_outbox SET outcome=CASE WHEN ?2 THEN 'replied' ELSE coalesce(outcome,'replied') END WHERE id=?1",
             params![item.outbox, item.uncertain || item.checkin.is_some()],
         )?;
+        let _ = super::todos::on_helper_followup_replied(db, item.outbox, ctx.now)?;
     }
     let mut quiet = false;
     if let Some(checkin) = typed.iter().rev().find_map(|typed| typed.checkin) {

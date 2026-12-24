@@ -160,7 +160,8 @@ fn approved_service(scope: &str) -> Result<&'static str, Status> {
     names.sort_unstable();
     match names.as_slice() {
         ["gmail.readonly", "userinfo.email"]
-        | ["gmail.readonly", "gmail.send", "userinfo.email"] => Ok("gmail"),
+        | ["gmail.readonly", "gmail.send", "userinfo.email"]
+        | ["gmail.compose", "gmail.readonly", "gmail.send", "userinfo.email"] => Ok("gmail"),
         ["drive" | "drive.readonly", "userinfo.email"] => Ok("gdrive"),
         ["calendar.readonly", "userinfo.email"]
         | ["calendar.events", "calendar.readonly", "userinfo.email"] => Ok("gcal"),
@@ -183,6 +184,7 @@ fn normalize_returned_scopes(scope: &str) -> Result<BTreeSet<&'static str>, Stat
             {
                 "gmail.readonly" => "gmail.readonly",
                 "gmail.send" => "gmail.send",
+                "gmail.compose" => "gmail.compose",
                 "drive" => "drive",
                 "drive.readonly" => "drive.readonly",
                 "calendar.readonly" => "calendar.readonly",
@@ -202,7 +204,8 @@ fn approved_returned_service(names: &BTreeSet<&'static str>) -> Result<&'static 
     let sorted: Vec<&'static str> = names.iter().copied().collect();
     match sorted.as_slice() {
         ["gmail.readonly", "userinfo.email"]
-        | ["gmail.readonly", "gmail.send", "userinfo.email"] => Ok("gmail"),
+        | ["gmail.readonly", "gmail.send", "userinfo.email"]
+        | ["gmail.compose", "gmail.readonly", "gmail.send", "userinfo.email"] => Ok("gmail"),
         ["drive", "userinfo.email"]
         | ["drive.readonly", "userinfo.email"]
         | ["drive", "drive.readonly", "userinfo.email"] => Ok("gdrive"),

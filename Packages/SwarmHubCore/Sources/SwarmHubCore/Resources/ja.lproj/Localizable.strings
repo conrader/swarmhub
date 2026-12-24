@@ -94,3 +94,8 @@
 "Fold the message" = "メッセージを折りたたむ";
 "Folded" = "折りたたみ済み";
 "Unfolded" = "展開済み";
+"Reopen" = "再開";
+"Reopen %@" = "%@を再開";
+"Dismiss" = "却下";
+"Dismiss %@" = "%@を却下";
+"More" = "その他";
