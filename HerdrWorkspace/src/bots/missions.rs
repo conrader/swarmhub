@@ -78,6 +78,11 @@ pub(crate) const FLEET_DIGEST_LINE_MAX_CHARS: usize = 160;
 pub(super) const REQUEST_BYTES: usize = crate::core::MAX_TASK_BYTES - 1;
 /// Enough for the short cycle that fetches its context via MCP.
 pub(super) const MIN_REQUEST_BYTES: usize = 512;
+/// Minimum room reserved for journal + Mission board when choosing full vs compact fixed guidance
+/// for the chief of staff (and when deciding whether to inline the Fleet Mission Digest).
+const CHIEF_CONTEXT_RESERVE_BYTES: usize = 1_800;
+/// Minimum room reserved for the mission journal when a non-main bot has journal entries.
+const WORKER_CONTEXT_RESERVE_BYTES: usize = 900;
 
 /// How a bot's mission wakes for cycles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1554,16 +1559,24 @@ impl Mission {
         format!(r#"Reply with ONLY the one-line JSON report for this cycle ({{"cycle":"{token}","outcome":"…","did":"…"}}). Report the work already done."#)
     }
 
-    /// What is typed into the bot's agent for the cycle with this token.
-    fn request(&self, ctx: &Ctx<'_>, bot: &Bot, token: &str, budget: usize) -> rusqlite::Result<String> {
-        let db = ctx.db;
-        let cadence_note = match self.wake_mode {
-            WakeMode::SelfTimer => format!(
+    /// Fixed mission preamble, standing rules, reporting schema, budget, metrics and planned next step.
+    /// `compact` keeps every rule's meaning, the exact cycle token and the JSON report shape in fewer
+    /// bytes so the objective, journal and Mission board still fit on tight first-turn budgets.
+    fn fixed_request(&self, bot: &Bot, token: &str, metrics: &[Metric], compact: bool) -> String {
+        let cadence_note = match (self.wake_mode, compact) {
+            (WakeMode::SelfTimer, false) => format!(
                 "(The person did not write this now. A mission is a lasting direction, not a task that ends: SwarmHub brings you back to it every {}, around the clock. This is one cycle.)",
                 every(self.interval_seconds)
             ),
-            WakeMode::MainDirected => {
+            (WakeMode::SelfTimer, true) => format!(
+                "(Not from the person now; lasting around-the-clock mission, cycle every {}.)",
+                every(self.interval_seconds)
+            ),
+            (WakeMode::MainDirected, false) => {
                 "(The person did not write this now. A mission is a lasting direction; the chief of staff woke you for this targeted cycle.)".to_owned()
+            }
+            (WakeMode::MainDirected, true) => {
+                "(Not from the person now; lasting mission, chief-woken targeted cycle.)".to_owned()
             }
         };
         let mut text = format!(
@@ -1574,8 +1587,8 @@ impl Mission {
         if let Some(focus) = self.wake_focus.as_deref().filter(|f| !f.trim().is_empty()) {
             text.push_str(&format!("Targeted focus from the chief of staff for this cycle: {focus}\n"));
         }
-        if bot.main {
-            text.push_str(
+        match (bot.main, compact) {
+            (true, false) => text.push_str(
                 "You are the person's chief of staff. Your cycle is about the whole team, not specialist work: do not do what a specialist bot owns.\n\
                  This cycle: 1) review the 0-token Fleet Mission Digest below (no polling calls needed). \
                  Wake ONLY bots with `cleanup_due`, actionable `new:` arrivals, genuine unblocked todos, or high-ROI mission progress via MCP `mission_wake` (pass `cleanup: true` / `--cleanup` for `cleanup_due` bots to audit/close via `todo_done`/`todo_dismiss` per #45199/#45429). \
@@ -1584,42 +1597,71 @@ impl Mission {
                  If a bot's previous wake produced low value despite self-reporting `productive`, call `mission_rate(bot, 'no_op', reason)` to back it off instead of waking it again; \
                  2) answer mission questions that are yours to decide and batch only person-only decisions for him; \
                  3) unblock stalled/backed-off/over-budget missions, settle overlap (`mission_set` with `bot`), and route new arrivals.\n",
-            );
-        } else {
-            text.push_str(
+            ),
+            (true, true) => text.push_str(
+                "Chief of staff: team-level only; never do specialist work.\n\
+                 1) Use the Fleet Mission Digest if shown below, otherwise the Mission board (no polling). `mission_wake` ONLY for `cleanup_due` (`cleanup: true` to close via `todo_done`/`todo_dismiss`), actionable `new:`, unblocked todos, or high-ROI progress; waking 0 bots when quiet/backed off is preferred. \
+                 NEVER wake `skip_recommended` bots without explicit priority override. \
+                 For low-value prior wakes (even self-reported `productive`), call `mission_rate(bot, 'no_op', reason)` to back off instead of re-waking.\n\
+                 2) Answer mission questions that are yours to decide; batch only person-only decisions for the person.\n\
+                 3) Unblock stalled/backed-off/over-budget missions, settle overlap (`mission_set` with `bot`), route arrivals.\n",
+            ),
+            (false, false) => text.push_str(
                 "This cycle: 1) read what changed since the last one: your mission journal below, new messages and what arrived for you (mail, WhatsApp, events, numbers you can read); \
                  2) choose the most valuable authorized action toward the mission and do it now, the largest useful one; \
                  3) record what you learned.\n",
-            );
+            ),
+            (false, true) => text.push_str(
+                "1) Check changes (journal below, messages, mail/WhatsApp/events/numbers); \
+                 2) do the largest high-value authorized action now; \
+                 3) record what you learned.\n",
+            ),
         }
-        text.push_str(&format!(
-            "Your standing rules say what needs the person's yes. An approval applies only to its stated action. Never retry or substitute a denied action. Do not wait idle for an answer: work on something else for the mission meanwhile.\n\
-             End your reply with one JSON line for this cycle (or call the `mission_report` MCP tool):\n\
-             {{\"cycle\":\"{token}\",\"outcome\":\"progress|no_progress|blocked\",\"value\":\"productive|blocked|no_op\",\"did\":\"what you did and its concrete result\",\"next\":\"what the next cycle should start with\",\"learned\":\"optional: a fact or decision worth keeping\",\"question\":\"only when blocked: the one decision you need\",\"metrics\":[{{\"name\":\"GitHub stars\",\"value\":14,\"unit\":\"stars\"}}]}}\n\
-             progress needs a concrete new result; requests, handoffs and status checks alone are no_progress. blocked means a decision is needed: ask once in `question` and still do other work. Tag `value` honestly for auto-backoff: `productive` for real progress, `blocked` when waiting on a decision/external dependency, or `no_op` when nothing actionable changed. Report the numbers the mission is judged by in `metrics`, under the same names every cycle.\n\
-             Keep durable facts, decisions and rulings with MCP `mission_note`: a later session of yours remembers only what the journal holds.\n{}",
-            super::notes::STILL_WAITING
-        ));
-        if self.stalls >= STALL_REVIEW {
+        if compact {
             text.push_str(&format!(
-                "\nThe last {} cycles brought nothing new. Before acting, review the approach: name what has not worked, choose a different one, and put that decision in `learned`.",
-                self.stalls
+                "Your standing rules say what needs the person's yes. An approval applies only to its stated action. Never retry or substitute a denied action. Never wait idle; do other mission work meanwhile.\n\
+                 End with one JSON line (or MCP `mission_report`):\n\
+                 {{\"cycle\":\"{token}\",\"outcome\":\"progress|no_progress|blocked\",\"value\":\"productive|blocked|no_op\",\"did\":\"result\",\"next\":\"next\",\"learned\":\"opt\",\"question\":\"if blocked\",\"metrics\":[{{\"name\":\"n\",\"value\":1,\"unit\":\"u\"}}]}}\n\
+                 `progress`=concrete new result (requests/handoffs/checks=`no_progress`); `blocked`=ask once in `question`, keep working. Honest `value` for auto-backoff (`productive`=real progress, `blocked`=waiting on decision/dep, `no_op`=no actionable change). Report mission numbers in `metrics` under consistent names. Save durable facts/decisions/rulings via MCP `mission_note` (later sessions only see journal).\n{}",
+                super::notes::STILL_WAITING
+            ));
+        } else {
+            text.push_str(&format!(
+                "Your standing rules say what needs the person's yes. An approval applies only to its stated action. Never retry or substitute a denied action. Do not wait idle for an answer: work on something else for the mission meanwhile.\n\
+                 End your reply with one JSON line for this cycle (or call the `mission_report` MCP tool):\n\
+                 {{\"cycle\":\"{token}\",\"outcome\":\"progress|no_progress|blocked\",\"value\":\"productive|blocked|no_op\",\"did\":\"what you did and its concrete result\",\"next\":\"what the next cycle should start with\",\"learned\":\"optional: a fact or decision worth keeping\",\"question\":\"only when blocked: the one decision you need\",\"metrics\":[{{\"name\":\"GitHub stars\",\"value\":14,\"unit\":\"stars\"}}]}}\n\
+                 progress needs a concrete new result; requests, handoffs and status checks alone are no_progress. blocked means a decision is needed: ask once in `question` and still do other work. Tag `value` honestly for auto-backoff: `productive` for real progress, `blocked` when waiting on a decision/external dependency, or `no_op` when nothing actionable changed. Report the numbers the mission is judged by in `metrics`, under the same names every cycle.\n\
+                 Keep durable facts, decisions and rulings with MCP `mission_note`: a later session of yours remembers only what the journal holds.\n{}",
+                super::notes::STILL_WAITING
             ));
         }
-        if self.reporting {
-            text.push_str(if bot.main {
-                "\nThe weekly report is due. Before the JSON line, write the person one report for the whole team: per mission what moved (its numbers now and a week ago), what is stuck, and the decisions you need from him."
+        if self.stalls >= STALL_REVIEW {
+            if compact {
+                text.push_str(&format!(
+                    "\n{} stalled cycles: name what failed, pick a new approach, put it in `learned`.",
+                    self.stalls
+                ));
             } else {
-                "\nThe weekly report is due. Before the JSON line, write a short report: what moved, the numbers now and a week ago, what you will try next, and anything you need."
+                text.push_str(&format!(
+                    "\nThe last {} cycles brought nothing new. Before acting, review the approach: name what has not worked, choose a different one, and put that decision in `learned`.",
+                    self.stalls
+                ));
+            }
+        }
+        if self.reporting {
+            text.push_str(match (bot.main, compact) {
+                (true, false) => "\nThe weekly report is due. Before the JSON line, write the person one report for the whole team: per mission what moved (its numbers now and a week ago), what is stuck, and the decisions you need from him.",
+                (true, true) => "\nWeekly report due (before JSON): team report - per mission what moved (numbers now vs 1w ago), stuck items, decisions needed.",
+                (false, false) => "\nThe weekly report is due. Before the JSON line, write a short report: what moved, the numbers now and a week ago, what you will try next, and anything you need.",
+                (false, true) => "\nWeekly report due (before JSON): what moved (numbers now vs 1w ago), next try, what you need.",
             });
         }
         if let Some(budget) = self.daily_budget_usd {
             text.push_str(&format!("\nDaily budget: ${:.2} of ${budget:.2} spent today.", self.spent_today_usd));
         }
-        let metrics = metrics(db, self.id, ctx.now)?;
         if !metrics.is_empty() {
             text.push_str("\nMetrics so far:");
-            for metric in &metrics {
+            for metric in metrics {
                 let unit = if metric.unit.is_empty() { String::new() } else { format!(" {}", metric.unit) };
                 let week = metric.week_ago.map_or(String::new(), |value| format!("; {} a week ago", number(value)));
                 text.push_str(&format!(
@@ -1635,23 +1677,23 @@ impl Mission {
             text.push_str("\nYou planned to start this cycle with: ");
             text.push_str(&self.next_step);
         }
-        if text.len() > budget {
-            // The objective or metrics alone can take thousands of UTF-8 bytes.
-            return Ok(format!(
-                "[Mission cycle {}, from SwarmHub] Read `mission_status` for your direction, journal and numbers{}. Follow your standing rules, do the next authorized action and call `mission_report` with cycle \"{token}\", outcome, value and did.{}{} {}",
-                self.cycle, if bot.main { " and `mission_board` for the team" } else { "" },
-                if self.reporting { " Write the weekly report for the person." } else { "" },
-                if self.stalls >= STALL_REVIEW { " Review the stalled approach first." } else { "" },
-                super::notes::STILL_WAITING_SHORT
-            ));
-        }
-        if bot.main {
-            let digest = fleet_digest(db, &bot.id, ctx.now)?;
-            let digest_block = format!("\n{}\n", digest.text);
-            if text.len() + digest_block.len() + 1_650 <= budget {
-                text.push_str(&digest_block);
-            }
-        }
+        text
+    }
+
+    fn stub_request(&self, bot: &Bot, token: &str) -> String {
+        format!(
+            "[Mission cycle {}, from SwarmHub] Read `mission_status` for your direction, journal and numbers{}. Follow your standing rules, do the next authorized action and call `mission_report` with cycle \"{token}\", outcome, value and did.{}{} {}",
+            self.cycle, if bot.main { " and `mission_board` for the team" } else { "" },
+            if self.reporting { " Write the weekly report for the person." } else { "" },
+            if self.stalls >= STALL_REVIEW { " Review the stalled approach first." } else { "" },
+            super::notes::STILL_WAITING_SHORT
+        )
+    }
+
+    /// What is typed into the bot's agent for the cycle with this token.
+    fn request(&self, ctx: &Ctx<'_>, bot: &Bot, token: &str, budget: usize) -> rusqlite::Result<String> {
+        let db = ctx.db;
+        let metrics = metrics(db, self.id, ctx.now)?;
         let kept: Vec<Entry> = db
             .prepare_cached(
                 "SELECT id,cycle,kind,text,at_ms FROM bot_mission_log
@@ -1666,24 +1708,51 @@ impl Mission {
             )?
             .query_map(params![self.id, JOURNAL_RECENT], read_entry)?
             .collect::<Result<_, _>>()?;
+        let full = self.fixed_request(bot, token, &metrics, false);
+        let reserve = if bot.main {
+            CHIEF_CONTEXT_RESERVE_BYTES
+        } else if !kept.is_empty() || !recent.is_empty() {
+            WORKER_CONTEXT_RESERVE_BYTES
+        } else {
+            0
+        };
+        let mut text = if full.len().saturating_add(reserve) <= budget {
+            full
+        } else {
+            let compact = self.fixed_request(bot, token, &metrics, true);
+            if compact.len() <= budget {
+                compact
+            } else {
+                // Even compact guidance + objective or metrics exceeds the budget: last resort stub.
+                return Ok(self.stub_request(bot, token));
+            }
+        };
+        if bot.main {
+            let digest = fleet_digest(db, &bot.id, ctx.now)?;
+            let digest_block = format!("\n{}\n", digest.text);
+            if text.len() + digest_block.len() + CHIEF_CONTEXT_RESERVE_BYTES <= budget {
+                text.push_str(&digest_block);
+            }
+        }
         // The journal and the board share what the fixed part leaves of one task.
         let room = budget - text.len();
         let board_room = if bot.main { BOARD_CHARS.min(room / 2) } else { 0 };
         let mut left = JOURNAL_CHARS.min(room - board_room);
         let mut section = |text: &mut String, title: &str, entries: Vec<Entry>| {
             if left <= title.len() { return; }
-            left -= title.len();
+            let mut avail = left - title.len();
             let mut lines = Vec::new();
             // Newest first while the room lasts, then shown oldest first.
             for entry in entries {
                 let line = format!("\n- [cycle {}, {}] {}: {}", entry.cycle, notes::clock(entry.at_ms, ctx.zone), entry.kind, entry.text);
-                if line.len() > left {
+                if line.len() > avail {
                     break;
                 }
-                left -= line.len();
+                avail -= line.len();
                 lines.push(line);
             }
             if !lines.is_empty() {
+                left = avail;
                 text.push_str(title);
                 lines.iter().rev().for_each(|line| text.push_str(line));
             }
@@ -3648,6 +3717,278 @@ mod tests {
             assert!(combined.len() < crate::core::MAX_TASK_BYTES && crate::core::validate_task(&combined).is_ok());
             let short = mission.request(ctx, &chief, &token, MIN_REQUEST_BYTES)?;
             assert!(short.len() <= MIN_REQUEST_BYTES && short.contains(&token) && short.contains("mission_status"));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn mission_request_ample_budget_matches_full_text_byte_for_byte() {
+        let f = Fixture::new(&["Chief", "Worker"]);
+        let chief = f.bot("Chief");
+        let worker = f.bot("Worker");
+        person(&f, "Chief", "Keep the whole team moving", Options::default());
+        person(&f, "Worker", "Ship the release", Options::default());
+        let tok = "cycle-token-1234";
+        f.at(NOON, |ctx| {
+            let mut chief_m = live(ctx.db, &chief.id)?.unwrap();
+            chief_m.stalls = STALL_REVIEW;
+            chief_m.reporting = true;
+            let expected_chief_fixed = format!(
+                "[Mission cycle 0, from SwarmHub] Your standing mission: Keep the whole team moving\n\
+                 (The person did not write this now. A mission is a lasting direction, not a task that ends: SwarmHub brings you back to it every 4 hours, around the clock. This is one cycle.)\n\
+                 You are the person's chief of staff. Your cycle is about the whole team, not specialist work: do not do what a specialist bot owns.\n\
+                 This cycle: 1) review the 0-token Fleet Mission Digest below (no polling calls needed). \
+                 Wake ONLY bots with `cleanup_due`, actionable `new:` arrivals, genuine unblocked todos, or high-ROI mission progress via MCP `mission_wake` (pass `cleanup: true` / `--cleanup` for `cleanup_due` bots to audit/close via `todo_done`/`todo_dismiss` per #45199/#45429). \
+                 Waking 0 bots when the fleet is quiet or backed off is expected and preferred over waking 3 bots out of habit. \
+                 NEVER wake `skip_recommended` bots without explicit priority override. \
+                 If a bot's previous wake produced low value despite self-reporting `productive`, call `mission_rate(bot, 'no_op', reason)` to back it off instead of waking it again; \
+                 2) answer mission questions that are yours to decide and batch only person-only decisions for him; \
+                 3) unblock stalled/backed-off/over-budget missions, settle overlap (`mission_set` with `bot`), and route new arrivals.\n\
+                 Your standing rules say what needs the person's yes. An approval applies only to its stated action. Never retry or substitute a denied action. Do not wait idle for an answer: work on something else for the mission meanwhile.\n\
+                 End your reply with one JSON line for this cycle (or call the `mission_report` MCP tool):\n\
+                 {{\"cycle\":\"{tok}\",\"outcome\":\"progress|no_progress|blocked\",\"value\":\"productive|blocked|no_op\",\"did\":\"what you did and its concrete result\",\"next\":\"what the next cycle should start with\",\"learned\":\"optional: a fact or decision worth keeping\",\"question\":\"only when blocked: the one decision you need\",\"metrics\":[{{\"name\":\"GitHub stars\",\"value\":14,\"unit\":\"stars\"}}]}}\n\
+                 progress needs a concrete new result; requests, handoffs and status checks alone are no_progress. blocked means a decision is needed: ask once in `question` and still do other work. Tag `value` honestly for auto-backoff: `productive` for real progress, `blocked` when waiting on a decision/external dependency, or `no_op` when nothing actionable changed. Report the numbers the mission is judged by in `metrics`, under the same names every cycle.\n\
+                 Keep durable facts, decisions and rulings with MCP `mission_note`: a later session of yours remembers only what the journal holds.\n{}\
+                 \nThe last 2 cycles brought nothing new. Before acting, review the approach: name what has not worked, choose a different one, and put that decision in `learned`.\
+                 \nThe weekly report is due. Before the JSON line, write the person one report for the whole team: per mission what moved (its numbers now and a week ago), what is stuck, and the decisions you need from him.",
+                super::notes::STILL_WAITING
+            );
+            let chief_req = chief_m.request(ctx, &chief, tok, REQUEST_BYTES)?;
+            assert!(chief_req.starts_with(&expected_chief_fixed), "chief ample prompt drifted:\n{chief_req}");
+            assert!(chief_req.contains("Fleet Mission Digest") && chief_req.contains("Mission board"));
+
+            let worker_m = live(ctx.db, &worker.id)?.unwrap();
+            let expected_worker = format!(
+                "[Mission cycle 0, from SwarmHub] Your standing mission: Ship the release\n\
+                 (The person did not write this now. A mission is a lasting direction; the chief of staff woke you for this targeted cycle.)\n\
+                 This cycle: 1) read what changed since the last one: your mission journal below, new messages and what arrived for you (mail, WhatsApp, events, numbers you can read); \
+                 2) choose the most valuable authorized action toward the mission and do it now, the largest useful one; \
+                 3) record what you learned.\n\
+                 Your standing rules say what needs the person's yes. An approval applies only to its stated action. Never retry or substitute a denied action. Do not wait idle for an answer: work on something else for the mission meanwhile.\n\
+                 End your reply with one JSON line for this cycle (or call the `mission_report` MCP tool):\n\
+                 {{\"cycle\":\"{tok}\",\"outcome\":\"progress|no_progress|blocked\",\"value\":\"productive|blocked|no_op\",\"did\":\"what you did and its concrete result\",\"next\":\"what the next cycle should start with\",\"learned\":\"optional: a fact or decision worth keeping\",\"question\":\"only when blocked: the one decision you need\",\"metrics\":[{{\"name\":\"GitHub stars\",\"value\":14,\"unit\":\"stars\"}}]}}\n\
+                 progress needs a concrete new result; requests, handoffs and status checks alone are no_progress. blocked means a decision is needed: ask once in `question` and still do other work. Tag `value` honestly for auto-backoff: `productive` for real progress, `blocked` when waiting on a decision/external dependency, or `no_op` when nothing actionable changed. Report the numbers the mission is judged by in `metrics`, under the same names every cycle.\n\
+                 Keep durable facts, decisions and rulings with MCP `mission_note`: a later session of yours remembers only what the journal holds.\n{}",
+                super::notes::STILL_WAITING
+            );
+            let worker_req = worker_m.request(ctx, &worker, tok, REQUEST_BYTES)?;
+            assert_eq!(worker_req, expected_worker);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn mission_request_tight_budget_uses_compact_guidance_with_all_rules_journal_and_board() {
+        let f = Fixture::new(&["Chief", "PeerA", "PeerB"]);
+        let chief = f.bot("Chief");
+        let peer_a = f.bot("PeerA");
+        let objective = "Keep every product lane shipping reliably and escalate real blockers cleanly.";
+        person(&f, "Chief", objective, Options::default());
+        person(&f, "PeerA", "Deliver API improvements", Options::default());
+        person(&f, "PeerB", "Maintain documentation", Options::default());
+        let tok = "tight-tok-9988";
+        f.at(NOON, |ctx| {
+            let mut chief_m = live(ctx.db, &chief.id)?.unwrap();
+            chief_m.stalls = STALL_REVIEW;
+            chief_m.reporting = true;
+            log(ctx, &chief_m, "learned", "Keep weekly check-ins batched for the person.")?;
+            log(ctx, &chief_m, "did", "Reviewed fleet status and closed stale items.")?;
+
+            let full_fixed = chief_m.fixed_request(&chief, tok, &[], false);
+            let compact_fixed = chief_m.fixed_request(&chief, tok, &[], true);
+            assert!(compact_fixed.len() < full_fixed.len(), "compact={} full={}", compact_fixed.len(), full_fixed.len());
+
+            // Budget too tight for full + reserve (even tighter than full_fixed alone!),
+            // yet large enough for compact + journal + board.
+            let tight_budget = full_fixed.len().saturating_sub(50).max(compact_fixed.len() + 700);
+            assert!(tight_budget < full_fixed.len() + CHIEF_CONTEXT_RESERVE_BYTES);
+            let req = chief_m.request(ctx, &chief, tok, tight_budget)?;
+            assert!(req.len() <= tight_budget, "{} > {tight_budget}", req.len());
+            assert!(!req.contains("Read `mission_status`"), "must not fall back to stub: {req}");
+            assert!(!req.contains("You are the person's chief of staff. Your cycle is about the whole team"), "expected compact guidance: {req}");
+
+            // Objective, cycle token, exact JSON report shape, every safety & chief rule, journal and board.
+            for needle in [
+                objective,
+                &format!("\"cycle\":\"{tok}\""),
+                "\"outcome\":\"progress|no_progress|blocked\"",
+                "\"value\":\"productive|blocked|no_op\"",
+                "\"did\":",
+                "\"next\":",
+                "\"learned\":",
+                "\"question\":",
+                "\"metrics\":[{\"name\":",
+                "\"unit\":",
+                "mission_report",
+                "Chief of staff",
+                "never do specialist work",
+                "Use the Fleet Mission Digest if shown below, otherwise the Mission board (no polling).",
+                "mission_wake",
+                "cleanup_due",
+                "cleanup: true",
+                "todo_done",
+                "todo_dismiss",
+                "new:",
+                "waking 0 bots",
+                "NEVER wake `skip_recommended` bots without explicit priority override",
+                "mission_rate(bot, 'no_op', reason)",
+                "Answer mission questions that are yours to decide; batch only person-only decisions for the person.",
+                "mission_set",
+                "Your standing rules say what needs the person's yes.",
+                "An approval applies only to its stated action.",
+                "Never retry or substitute a denied action.",
+                "Never wait idle",
+                "no_progress",
+                "auto-backoff",
+                "mission_note",
+                super::notes::STILL_WAITING,
+                "stalled cycles",
+                "Weekly report due",
+                "What you learned",
+                "Keep weekly check-ins batched for the person.",
+                "Mission board",
+                "PeerA",
+            ] {
+                assert!(req.contains(needle), "compact chief prompt missing {needle:?}:\n{req}");
+            }
+
+            // Non-main bot: unchanged when full + reserve fits, compact when journal would be starved.
+            let worker_m = live(ctx.db, &peer_a.id)?.unwrap();
+            log(ctx, &worker_m, "learned", "Batch schema migrations before deploys.")?;
+            let worker_full = worker_m.fixed_request(&peer_a, tok, &[], false);
+            let worker_compact = worker_m.fixed_request(&peer_a, tok, &[], true);
+            let worker_tight = worker_full.len() - 40;
+            assert!(worker_compact.len() + 200 <= worker_tight);
+            let worker_req = worker_m.request(ctx, &peer_a, tok, worker_tight)?;
+            assert!(worker_req.len() <= worker_tight);
+            assert!(!worker_req.contains("Read `mission_status`"), "{worker_req}");
+            assert!(
+                worker_req.contains("Deliver API improvements")
+                    && worker_req.contains(&format!("\"cycle\":\"{tok}\""))
+                    && worker_req.contains("Your standing rules say what needs the person's yes.")
+                    && worker_req.contains("Never retry or substitute a denied action.")
+                    && worker_req.contains(super::notes::STILL_WAITING)
+                    && worker_req.contains("What you learned")
+                    && worker_req.contains("Batch schema migrations before deploys."),
+                "{worker_req}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn mission_request_very_tight_budget_falls_back_to_stub() {
+        let f = Fixture::new(&["Chief", "Worker"]);
+        let chief = f.bot("Chief");
+        let worker = f.bot("Worker");
+        person(&f, "Chief", &"A".repeat(1_200), Options::default());
+        person(&f, "Worker", &"B".repeat(1_200), Options::default());
+        let tok = "stub-tok-4455";
+        f.at(NOON, |ctx| {
+            let mut chief_m = live(ctx.db, &chief.id)?.unwrap();
+            chief_m.stalls = STALL_REVIEW;
+            chief_m.reporting = true;
+            let compact_len = chief_m.fixed_request(&chief, tok, &[], true).len();
+            for budget in [MIN_REQUEST_BYTES, compact_len - 1] {
+                let stub = chief_m.request(ctx, &chief, tok, budget)?;
+                assert!(stub.len() <= budget, "{} > {budget}", stub.len());
+                assert!(
+                    stub.contains("Read `mission_status`")
+                        && stub.contains("and `mission_board` for the team")
+                        && stub.contains(tok)
+                        && stub.contains("mission_report")
+                        && stub.contains("Write the weekly report for the person.")
+                        && stub.contains("Review the stalled approach first.")
+                        && stub.contains(super::notes::STILL_WAITING_SHORT),
+                    "{stub}"
+                );
+            }
+
+            let worker_m = live(ctx.db, &worker.id)?.unwrap();
+            let worker_stub = worker_m.request(ctx, &worker, tok, MIN_REQUEST_BYTES)?;
+            assert!(worker_stub.len() <= MIN_REQUEST_BYTES);
+            assert!(
+                worker_stub.contains("Read `mission_status`")
+                    && !worker_stub.contains("mission_board")
+                    && worker_stub.contains(tok),
+                "{worker_stub}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn mission_request_multibyte_text_never_exceeds_budget() {
+        let names = ["Chief", "PeerA", "PeerB", "PeerC"];
+        let f = Fixture::new(&names);
+        let chief = f.bot("Chief");
+        let peer = f.bot("PeerA");
+        person(&f, "Chief", &"界📚ż".repeat(300), Options::default());
+        for name in &names[1..] {
+            person(&f, name, &"📚界ż".repeat(300), Options::default());
+        }
+        // Give peers multi-byte display names (while ids stay ASCII) to stress board/digest UTF-8 byte sizing.
+        let (peer_b_id, peer_c_id) = (f.bot("PeerB").id, f.bot("PeerC").id);
+        {
+            let db = f.history.db().unwrap();
+            db.execute("UPDATE bots SET name='Peer界' WHERE id=?1", [&peer.id]).unwrap();
+            db.execute("UPDATE bots SET name='Peer📚' WHERE id=?1", [&peer_b_id]).unwrap();
+            db.execute("UPDATE bots SET name='PeerŻ' WHERE id=?1", [&peer_c_id]).unwrap();
+        }
+        let tok = "mb-tok-7788";
+        f.at(NOON, |ctx| {
+            let mut chief_m = live(ctx.db, &chief.id)?.unwrap();
+            chief_m.wake_focus = Some("聚焦🎯 sprawdzanie".into());
+            chief_m.next_step = "下一步🚀 krok".into();
+            for _ in 0..8 {
+                log(ctx, &chief_m, "note", &"📚界".repeat(120))?;
+                log(ctx, &chief_m, "did", &"ż🎯".repeat(90))?;
+            }
+            let full_len = chief_m.fixed_request(&chief, tok, &[], false).len();
+            let compact_len = chief_m.fixed_request(&chief, tok, &[], true).len();
+            let budgets = [
+                MIN_REQUEST_BYTES,
+                compact_len - 1,
+                compact_len,
+                compact_len + 1,
+                compact_len + 103,
+                compact_len + 800,
+                full_len - 1,
+                full_len,
+                full_len + CHIEF_CONTEXT_RESERVE_BYTES - 1,
+                full_len + CHIEF_CONTEXT_RESERVE_BYTES,
+                full_len + CHIEF_CONTEXT_RESERVE_BYTES + 1_000,
+                REQUEST_BYTES,
+            ];
+            for budget in budgets {
+                let req = chief_m.request(ctx, &chief, tok, budget)?;
+                assert!(req.len() <= budget, "chief budget {budget} exceeded: {} bytes", req.len());
+                assert!(req.contains(tok), "chief budget {budget} missing token");
+                assert!(crate::core::validate_task(&req).is_ok(), "chief budget {budget} invalid task");
+            }
+
+            let worker_m = live(ctx.db, &peer.id)?.unwrap();
+            for _ in 0..6 {
+                log(ctx, &worker_m, "learned", &"📚界".repeat(120))?;
+            }
+            let w_full = worker_m.fixed_request(&peer, tok, &[], false).len();
+            let w_compact = worker_m.fixed_request(&peer, tok, &[], true).len();
+            for budget in [
+                MIN_REQUEST_BYTES,
+                w_compact - 1,
+                w_compact,
+                w_compact + 400,
+                w_full - 1,
+                w_full,
+                w_full + WORKER_CONTEXT_RESERVE_BYTES - 1,
+                w_full + WORKER_CONTEXT_RESERVE_BYTES,
+                REQUEST_BYTES,
+            ] {
+                let req = worker_m.request(ctx, &peer, tok, budget)?;
+                assert!(req.len() <= budget, "worker budget {budget} exceeded: {} bytes", req.len());
+                assert!(req.contains(tok), "worker budget {budget} missing token");
+                assert!(crate::core::validate_task(&req).is_ok(), "worker budget {budget} invalid task");
+            }
             Ok(())
         });
     }
