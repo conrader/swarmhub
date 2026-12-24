@@ -2243,6 +2243,12 @@ impl Terminal {
         }
     }
 
+    pub(crate) fn is_holder(&self) -> bool {
+        self.labels
+            .get("swarmhub.backend")
+            .is_some_and(|backend| backend == "holder")
+    }
+
     pub(crate) fn from_holder(
         address: String,
         created_ms: u64,

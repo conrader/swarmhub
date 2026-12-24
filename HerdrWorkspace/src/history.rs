@@ -575,6 +575,74 @@ impl History {
         Ok(Self::insert_task(tx, core_id, agent, task, quote, allow_thread_answer, files, "system", None)?)
     }
 
+    /// Starts or reuses the journal task row for an outbox delivery inside an active write
+    /// transaction. When `retry_task:<outbox_id>` points to a `not_sent` task row with no
+    /// receipts/answers, resets and reuses that row in place instead of inserting another row.
+    pub(crate) fn start_outbox_task_on(
+        db: &Connection,
+        outbox_id: i64,
+        core_id: &str,
+        agent: &Terminal,
+        task: &str,
+    ) -> rusqlite::Result<i64> {
+        let retry_id: Option<i64> = db
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='retry_task:'||?1",
+                [outbox_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = retry_id {
+            let reused: Option<i64> = db
+                .query_row(
+                    "UPDATE journal
+                     SET core_id=?2, address=?3, created_ms=?4, agent=?5, text=?6, at_ms=?7,
+                         state='pending', detail=NULL, task_origin='system'
+                     WHERE id=?1 AND kind='task' AND state='not_sent'
+                       AND (launch_key IS NULL OR (core_id=?2 AND address=?3 AND created_ms=?4))
+                       AND NOT EXISTS (SELECT 1 FROM task_reply_receipts WHERE task=journal.id)
+                       AND NOT EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=journal.id)
+                       AND NOT EXISTS (SELECT 1 FROM journal WHERE answers_task=journal.id)
+                       AND NOT EXISTS (SELECT 1 FROM bot_outbox WHERE task=journal.id)
+                     RETURNING id",
+                    params![
+                        id,
+                        core_id,
+                        agent.address,
+                        agent.created_ms,
+                        agent.display_name(),
+                        task,
+                        now(),
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = reused {
+                return Ok(id);
+            }
+        }
+        if let Some(id) = crate::warm::take_first_task(db, core_id, agent, task, now())? {
+            db.execute(
+                "UPDATE journal SET task_origin='system', client_message_id=NULL WHERE id=?1",
+                [id],
+            )?;
+            return Ok(id);
+        }
+        db.query_row(
+            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms, task_origin)
+             VALUES (?1, ?2, ?3, ?4, 'task', 'pending', ?5, ?6, 'system') RETURNING id",
+            params![
+                core_id,
+                agent.address,
+                agent.created_ms,
+                agent.display_name(),
+                task,
+                now(),
+            ],
+            |row| row.get(0),
+        )
+    }
+
     pub(crate) fn message_receipt(
         db: &Connection, core: &str, address: &str, created: u64, message_id: &str,
     ) -> rusqlite::Result<Option<MessageReceipt>> {

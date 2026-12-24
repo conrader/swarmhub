@@ -612,11 +612,11 @@ impl Direct<'_> {
             return Err(Failure::Missing);
         }
         a.require_live()?;
-        let (endpoint, session) = self.endpoint(a).map_err(|_| Failure::Uncertain)?;
-        private_socket(Path::new(&endpoint)).map_err(|_| Failure::Uncertain)?;
+        let (endpoint, session) = self.endpoint(a).map_err(|_| Failure::Unreachable)?;
+        private_socket(Path::new(&endpoint)).map_err(|_| Failure::Unreachable)?;
         let mut stream = UnixStream::connect(endpoint)
             .await
-            .map_err(|_| Failure::Uncertain)?;
+            .map_err(|_| Failure::Unreachable)?;
         let r = if op == "interrupt" {
             None
         } else {

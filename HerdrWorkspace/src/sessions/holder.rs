@@ -1157,32 +1157,53 @@ impl SessionBackend for HolderBackend {
                     "Missing holder capability for session.".into(),
                 )
             })?;
-        let mut force_reap = false;
+        let mut reaped_cleanly = None;
+        let deadline = tokio::time::Instant::now() + END_SESSION_SIGTERM_GRACE;
         if info.state == SessionState::Running {
             let _ = client.signal(&session_id, &cap, "SIGTERM", Some(true)).await;
-            let deadline = tokio::time::Instant::now() + END_SESSION_SIGTERM_GRACE;
-            loop {
-                match client.get(&session_id).await {
-                    Ok(current) if current.state == SessionState::Exited => break,
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    force_reap = true;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
         }
-        let reaped = match client.reap(&session_id, &cap, force_reap).await {
-            Ok(reaped) => reaped,
-            Err(ClientError::Rpc(ref err)) if !force_reap && err.code == "session_running" => {
-                client
-                    .reap(&session_id, &cap, true)
-                    .await
-                    .map_err(map_client_error)?
+        loop {
+            let leader_exited = match client.get(&session_id).await {
+                Ok(current) => current.state == SessionState::Exited,
+                Err(ClientError::Rpc(ref err)) if err.code == "session_not_found" => {
+                    let _ = client.detach().await;
+                    self.registry.write().await.remove(&session_id);
+                    return Err(Failure::Missing);
+                }
+                Err(err) => {
+                    let _ = client.detach().await;
+                    return Err(map_client_error(err));
+                }
+            };
+            if leader_exited {
+                match client.reap(&session_id, &cap, false).await {
+                    Ok(reaped) => {
+                        reaped_cleanly = Some(reaped);
+                        break;
+                    }
+                    Err(ClientError::Rpc(ref err)) if err.code == "session_running" => {
+                        // Leader exited, but descendants in `-pgid` are still alive; wait out grace.
+                    }
+                    Err(err) => {
+                        let _ = client.detach().await;
+                        return Err(map_client_error(err));
+                    }
+                }
             }
-            Err(err) => return Err(map_client_error(err)),
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let reaped = match reaped_cleanly {
+            Some(reaped) => reaped,
+            None => match client.reap(&session_id, &cap, true).await {
+                Ok(reaped) => reaped,
+                Err(err) => {
+                    let _ = client.detach().await;
+                    return Err(map_client_error(err));
+                }
+            },
         };
         let _ = client.detach().await;
         self.registry.write().await.remove(&session_id);
@@ -1385,6 +1406,39 @@ pub(crate) fn set_holder_for_test(history: &History, backend: HolderBackend) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, backend);
+}
+
+/// Returns `true` when this workspace has an active holder registry entry, any bot
+/// configured for the holder backend, or any recorded holder session launch.
+/// Prevents non-holder workspaces (and unit tests) from probing an unrelated host socket.
+pub(crate) fn holder_active_for(history: &History) -> bool {
+    if let Some(registry) = HOLDERS.get()
+        && registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(history.file())
+    {
+        return true;
+    }
+    if let Ok(db) = history.reader() {
+        if list_bot_session_backends(&db)
+            .ok()
+            .is_some_and(|map| map.values().any(|p| p.session_backend == SessionBackendKind::Holder))
+        {
+            return true;
+        }
+        if db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_launches WHERE backend='holder')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Check whether `(id, created)` resolves to a holder-backed session in `session_launches`
@@ -2364,5 +2418,140 @@ mod tests {
             0,
             "PermissionDenied must never increment fallback_to_core_count"
         );
+    }
+
+    #[tokio::test]
+    async fn end_session_kills_sigterm_ignoring_child_and_grandchildren_and_preserves_other_bot() {
+        fn pid_alive(pid: i32) -> bool {
+            if pid <= 1 {
+                return false;
+            }
+            let rc = unsafe { libc::kill(pid, 0) };
+            rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+        fn pgrp_alive(pgid: i32) -> bool {
+            if pgid <= 1 {
+                return false;
+            }
+            let rc = unsafe { libc::kill(-pgid, 0) };
+            rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+
+        let (_hdir, sock, shutdown) = start_test_holder().await;
+        let (_jdir, history) = crate::bots::testing::journal(&["BotA", "BotB"]);
+        let pid_dir = tempfile::tempdir().unwrap();
+        let backend = HolderBackend::new(sock.clone(), 1, "ws-pgrp", Some(history.clone()));
+
+        // Healthy other bot session that must survive untouched.
+        let other_term = backend
+            .spawn_direct(
+                "bot-b".into(),
+                "lk-bot-b-healthy".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), "sleep 60".into()],
+                None,
+                BTreeMap::new(),
+                SessionMode::Pipe,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        let other_pid = other_term.pid.unwrap() as i32;
+        assert!(pid_alive(other_pid));
+
+        // Case 1: Leader exits immediately on SIGTERM, leaving a SIGTERM-ignoring child AND grandchild in the same pgrp.
+        let c1_child_file = pid_dir.path().join("c1-child.pid");
+        let c1_grand_file = pid_dir.path().join("c1-grand.pid");
+        let c1_script = format!(
+            concat!(
+                "sh -c \"trap '' TERM; ",
+                "sh -c \\\"trap '' TERM; echo \\$\\$ > '{grand}'; sleep 60\\\" & ",
+                "echo \\$\\$ > '{child}'; while true; do sleep 1; done\" & ",
+                "trap 'exit 0' TERM; while true; do sleep 1; done"
+            ),
+            child = c1_child_file.display(),
+            grand = c1_grand_file.display(),
+        );
+        let term1 = backend
+            .spawn_direct(
+                "bot-a-1".into(),
+                "lk-bot-a-1".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), c1_script],
+                None,
+                BTreeMap::new(),
+                SessionMode::Pipe,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let (c1_child, c1_grand): (i32, i32) = loop {
+            if let (Ok(c), Ok(g)) = (
+                fs::read_to_string(&c1_child_file),
+                fs::read_to_string(&c1_grand_file),
+            ) && let (Ok(cp), Ok(gp)) = (c.trim().parse::<i32>(), g.trim().parse::<i32>())
+            {
+                break (cp, gp);
+            }
+            assert!(tokio::time::Instant::now() < deadline, "case 1 child/grandchild did not start");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let pgid1 = term1.pid.unwrap() as i32;
+        assert!(pid_alive(c1_child) && pid_alive(c1_grand));
+
+        let ended1 = backend.end_session(&term1).await.unwrap();
+        assert_eq!(ended1.state, "exited");
+        assert!(!pid_alive(pgid1), "case 1 leader {pgid1} still alive");
+        assert!(!pid_alive(c1_child), "case 1 SIGTERM-ignoring child {c1_child} still alive");
+        assert!(!pid_alive(c1_grand), "case 1 SIGTERM-ignoring grandchild {c1_grand} still alive");
+        assert!(!pgrp_alive(pgid1), "case 1 process group -{pgid1} still alive");
+
+        // Case 2: Leader itself ignores SIGTERM AND spawns a SIGTERM-ignoring grandchild.
+        let c2_grand_file = pid_dir.path().join("c2-grand.pid");
+        let c2_script = format!(
+            "trap '' TERM; sh -c \"trap '' TERM; echo \\$\\$ > '{}'; sleep 60\" & while true; do sleep 1; done",
+            c2_grand_file.display(),
+        );
+        let term2 = backend
+            .spawn_direct(
+                "bot-a-2".into(),
+                "lk-bot-a-2".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), c2_script],
+                None,
+                BTreeMap::new(),
+                SessionMode::Pipe,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let c2_grand: i32 = loop {
+            if let Ok(g) = fs::read_to_string(&c2_grand_file)
+                && let Ok(gp) = g.trim().parse::<i32>()
+            {
+                break gp;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "case 2 grandchild did not start");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let pgid2 = term2.pid.unwrap() as i32;
+        assert!(pid_alive(pgid2) && pid_alive(c2_grand));
+
+        let ended2 = backend.end_session(&term2).await.unwrap();
+        assert_eq!(ended2.state, "exited");
+        assert!(!pid_alive(pgid2), "case 2 SIGTERM-ignoring leader {pgid2} still alive");
+        assert!(!pid_alive(c2_grand), "case 2 SIGTERM-ignoring grandchild {c2_grand} still alive");
+        assert!(!pgrp_alive(pgid2), "case 2 process group -{pgid2} still alive");
+
+        // Other bot's healthy session must still be alive and listed.
+        assert!(pid_alive(other_pid), "other bot session was unexpectedly killed");
+        let remaining = backend.list().await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].address, other_term.address);
+
+        let _ = backend.end_session(&other_term).await;
+        let _ = shutdown.send(true);
     }
 }
