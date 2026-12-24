@@ -364,7 +364,7 @@ extension WorkspaceAPI {
             out.append(Data(("--\(boundary)\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n\(clean)\r\n").utf8))
         }
         if let durationSeconds, durationSeconds.isFinite, durationSeconds >= 0 {
-            let formatted = String(format: "%.2f", durationSeconds)
+            let formatted = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), durationSeconds)
             out.append(Data(("--\(boundary)\r\nContent-Disposition: form-data; name=\"duration_seconds\"\r\n\r\n\(formatted)\r\n").utf8))
         }
         out.append(Data(

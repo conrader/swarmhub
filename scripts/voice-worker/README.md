@@ -13,7 +13,7 @@ Benchmarked on 30 real Polish FLEURS clips, 10 real English FLEURS clips, and 8 
 
 - **Bind restriction**: refuses to start unless `--host` is loopback (`127.0.0.1`, `::1`, `localhost`) or a Tailscale CGNAT IP (`100.64.0.0/10`).
 - **Authentication**: requires `Authorization: Bearer <token>`, read from a `0600` file (`--token-file`). Startup fails if group/other permissions are set.
-- **Limits**: 10 MiB max payload (`413`), 310 s max audio duration (`400`, matching the 300 s app limit + 10 s server tolerance), 55 s timeout (`504`), max 2 concurrent requests (`429`).
+- **Limits**: 10 MiB max payload (`413`), 310 s max audio duration (`400`, matching the 300 s app limit + 10 s server tolerance), 140 s timeout (`504`), max 2 concurrent requests (`429`).
 - **No retention, no text logs**: audio is written inside an ephemeral `TemporaryDirectory` deleted immediately on completion/error; logs contain only status, byte count, and elapsed ms — never audio or transcript text.
 
 ## Setup on the worker Mac
