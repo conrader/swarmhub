@@ -3032,7 +3032,8 @@ async fn launch_agent(
                     }.await;
                     if let Err(error) = result {
                         let (state, detail) = delivery_failure(&error);
-                        if matches!(state, DeliveryState::NotSent) {
+                        // A Core session stays for the next retry, which reuses it.
+                        if matches!(state, DeliveryState::NotSent) && terminal.is_holder() {
                             match w.end_agent(&terminal).await {
                                 Ok(_) | Err(Failure::Missing) => {
                                     if let Some(ref bot_id) = owner {
