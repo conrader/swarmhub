@@ -630,6 +630,9 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         "bot_settings_show" => cli::Ask::SettingsShow {
             bot: optional_str(args, "bot"),
         },
+        "bot_settings_models" => cli::Ask::SettingsModels {
+            template: optional_str(args, "template"),
+        },
         "bot_settings_set" => {
             let bot = required_str(args, "bot")?.to_owned();
             let opt_bool = |key: &str| -> Result<Option<bool>, String> {
@@ -646,6 +649,96 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                     None | Some(Value::Null) => Ok(None),
                     Some(Value::String(s)) => Ok(Some(s.clone())),
                     Some(_) => Err(format!("Argument `{key}` must be a string.")),
+                }
+            };
+            let projects = match args.get("projects") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(items)) => {
+                    let mut ids = Vec::with_capacity(items.len());
+                    for item in items {
+                        let id = item
+                            .as_i64()
+                            .ok_or_else(|| "Argument `projects` must be an array of integer project IDs.".to_owned())?;
+                        ids.push(id);
+                    }
+                    Some(ids)
+                }
+                Some(_) => {
+                    return Err("Argument `projects` must be an array of integer project IDs.".into());
+                }
+            };
+            let parse_tier_pair = |tmpl_key: &str, mdl_key: &str| -> Result<Option<crate::bot_agent_settings::TierPatch>, String> {
+                let parse_side = |key: &str| -> Result<Option<Option<String>>, String> {
+                    match args.get(key) {
+                        None => Ok(None),
+                        Some(Value::Null) => Ok(Some(None)),
+                        Some(Value::String(s)) => {
+                            let t = s.trim();
+                            if t.is_empty()
+                                || t.eq_ignore_ascii_case("inherit")
+                                || t.eq_ignore_ascii_case("none")
+                            {
+                                Ok(Some(None))
+                            } else {
+                                Ok(Some(Some(t.to_owned())))
+                            }
+                        }
+                        Some(_) => Err(format!("Argument `{key}` must be a string or null.")),
+                    }
+                };
+                match (parse_side(tmpl_key)?, parse_side(mdl_key)?) {
+                    (None, None) => Ok(None),
+                    (Some(None), None) | (None, Some(None)) | (Some(None), Some(None)) => {
+                        Ok(Some(crate::bot_agent_settings::TierPatch::Inherit))
+                    }
+                    (Some(Some(template)), Some(Some(model))) => {
+                        Ok(Some(crate::bot_agent_settings::TierPatch::Set(
+                            crate::helpers::policy::Tier { template, model },
+                        )))
+                    }
+                    (t, m) => Ok(Some(crate::bot_agent_settings::TierPatch::Incomplete {
+                        template: t.flatten(),
+                        model: m.flatten(),
+                    })),
+                }
+            };
+            let helper_choice = parse_tier_pair("helper_template", "helper_model")?;
+            let helper_review_choice =
+                parse_tier_pair("helper_review_template", "helper_review_model")?;
+            let command_reviewer = opt_text("command_reviewer")?;
+            let reviewer_bot_id = match args.get("reviewer_bot_id") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("none")
+                        || trimmed.eq_ignore_ascii_case("off")
+                    {
+                        Some(None)
+                    } else {
+                        Some(Some(trimmed.to_owned()))
+                    }
+                }
+                Some(_) => {
+                    return Err("Argument `reviewer_bot_id` must be a string or null.".into());
+                }
+            };
+            let session_cap_cents = match args.get("session_cap_cents") {
+                None => None,
+                Some(Value::Null) => Some(crate::bot_agent_settings::SessionCapValue::Clear),
+                Some(Value::String(s))
+                    if s.trim().eq_ignore_ascii_case("none")
+                        || s.trim().eq_ignore_ascii_case("clear")
+                        || s.trim().eq_ignore_ascii_case("inherit") =>
+                {
+                    Some(crate::bot_agent_settings::SessionCapValue::Clear)
+                }
+                Some(v) => {
+                    let cents = v.as_i64().ok_or_else(|| {
+                        "Argument `session_cap_cents` must be a positive integer (US cents) or null.".to_owned()
+                    })?;
+                    Some(crate::bot_agent_settings::SessionCapValue::Cents(cents))
                 }
             };
             let autonomy = match args.get("autonomy") {
@@ -685,14 +778,21 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                     reasoning_effort: effort("reasoning_effort")?,
                     helper_reasoning_effort: effort("helper_reasoning_effort")?,
                 },
+                name: opt_text("name")?,
                 template: opt_text("template")?,
                 model: opt_text("model")?,
                 instructions: opt_text("instructions")?,
+                projects,
                 autonomy,
                 auto_mode: opt_bool("auto_mode")?,
                 review_every_tool: opt_bool("review_every_tool")?,
                 document_read_only: opt_bool("document_read_only")?,
                 context_rotation_tokens,
+                helper_choice,
+                helper_review_choice,
+                command_reviewer,
+                reviewer_bot_id,
+                session_cap_cents,
                 sleeping: opt_bool("sleeping")?,
                 takes_messages: opt_bool("takes_messages")?,
                 may_message: opt_bool("may_message")?,
@@ -1679,7 +1779,7 @@ fn tool_definitions_for(
         },
         {
             "name": "bot_settings_show",
-            "description": "Inspect a bot's row settings (template, model, sleeping, messaging, initiative, notifications, fallback), agent settings (autonomy, auto_mode, review_every_tool, document_read_only, context_rotation_tokens, reasoning_effort, helper_reasoning_effort, helper_model, command_reviewer), and effective policy. Main bot can inspect any bot; non-main bots can only inspect themselves.",
+            "description": "Inspect a bot's row settings (name, template, model, instructions, projects, sleeping, messaging, initiative, notifications, fallback), agent settings (autonomy, auto_mode, review_every_tool, document_read_only, context_rotation_tokens, reasoning_effort, helper_reasoning_effort, helper_models, command_reviewer, reviewer_bot_id, session_cap_cents), own/inherited/effective resolved values (including the server's helper policy), and effective policy. Main bot can inspect any bot; non-main bots can only inspect themselves.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1689,15 +1789,65 @@ fn tool_definitions_for(
             }
         },
         {
+            "name": "bot_settings_models",
+            "description": "List valid AI templates, their models and supported/default reasoning effort levels, valid command reviewers, eligible reviewer bots, autonomy levels, and the server's helper policy.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "template": { "type": "string", "description": "Optional template name to filter by." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "bot_settings_set",
-            "description": "Update your own Codex reasoning_effort and helper_reasoning_effort. The main bot can update any setting for any bot. Changing the template without specifying a model resets the model to its default. Other omitted fields stay unchanged.",
+            "description": "Update your own Codex reasoning_effort and helper_reasoning_effort. The main bot can update any per-bot setting for any bot (session_cap_cents may only be set or lowered, never raised or cleared if already set; document_read_only is one-way). Changing the template without specifying a model resets the model to its default. Other omitted fields stay unchanged.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bot": { "type": "string", "description": "Target bot name or id." },
-                    "template": { "type": "string", "description": "Runtime template name." },
+                    "name": { "type": "string", "description": "Bot display name (1 to 40 characters on one line)." },
+                    "template": { "type": "string", "description": "Runtime template name (see bot_settings_models)." },
                     "model": { "type": "string", "description": "Model identifier (or empty string to inherit workspace default)." },
                     "instructions": { "type": "string", "description": "Standing instructions for this bot (or empty string to clear)." },
+                    "projects": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "description": "Project IDs granted to this bot (empty array clears project grants)."
+                    },
+                    "helper_template": {
+                        "type": ["string", "null"],
+                        "description": "Per-bot helper template (pair with helper_model, or pass null/'inherit' to inherit server helper policy)."
+                    },
+                    "helper_model": {
+                        "type": ["string", "null"],
+                        "description": "Per-bot helper model (pair with helper_template, or pass null/'inherit' to inherit server helper policy)."
+                    },
+                    "helper_review_template": {
+                        "type": ["string", "null"],
+                        "description": "Per-bot reviewer-after-helper template (pair with helper_review_model, or pass null/'inherit' to inherit server helper policy)."
+                    },
+                    "helper_review_model": {
+                        "type": ["string", "null"],
+                        "description": "Per-bot reviewer-after-helper model (pair with helper_review_template, or pass null/'inherit' to inherit server helper policy)."
+                    },
+                    "command_reviewer": {
+                        "type": "string",
+                        "enum": ["off", "haiku", "sonnet", "opus"],
+                        "description": "Built-in command reviewer model ('off', 'haiku', 'sonnet', or 'opus'). Mutually exclusive with reviewer_bot_id."
+                    },
+                    "reviewer_bot_id": {
+                        "type": ["string", "null"],
+                        "description": "Another eligible bot's id or name to review commands, or null/'none' to clear. Mutually exclusive with command_reviewer."
+                    },
+                    "session_cap_cents": {
+                        "type": ["integer", "string", "null"],
+                        "description": format!(
+                            "Per-session spend cap in US cents ({} to {}). Main bot may set or lower an existing cap, never raise or clear it.",
+                            crate::bot_agent_settings::MIN_SESSION_CAP_CENTS,
+                            crate::bot_agent_settings::MAX_SESSION_CAP_CENTS,
+                        )
+                    },
                     "autonomy": {
                         "type": ["string", "null"],
                         "enum": ["careful", "balanced", "full", "inherit", null],
@@ -2646,6 +2796,7 @@ mod tests {
             "bot_rights_show",
             "bot_rights_set",
             "bot_settings_show",
+            "bot_settings_models",
             "bot_settings_set",
             "bot_delivery_read",
             "bot_ask",
@@ -3689,7 +3840,8 @@ mod tests {
                         cli::Ask::RightsSet { provider, bot, access, account, allow_groups } => {
                             admin::rights_set(ctx, Some(actor), &provider, &bot, &access, account.as_deref(), allow_groups)
                         }
-                        cli::Ask::SettingsShow { bot } => admin::settings_show(ctx, Some(actor), bot.as_deref()),
+                        cli::Ask::SettingsShow { bot } => admin::settings_show(ctx, Some(actor), bot.as_deref(), &[]),
+                        cli::Ask::SettingsModels { template } => admin::settings_models(ctx, template.as_deref(), &[]),
                         cli::Ask::SettingsSet { bot, edit } => admin::settings_set(ctx, Some(actor), &bot, edit, &[]),
                         other => panic!("unexpected ask: {other:?}"),
                     })

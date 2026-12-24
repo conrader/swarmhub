@@ -15,8 +15,9 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot policy set BOT [--internal-spend-cap USD] [--internal-spend-scope ITEM,...] [--ephemeral-tokens BOOL] [--deploy TARGET,...]
   swarmhub-herdr bot rights show [BOT]        show connected integration accounts and bot grants
   swarmhub-herdr bot rights set <gmail|gdrive|gcal|whatsapp|telegram|line|wechat|messenger> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]   main bot only: grant, update or revoke ('none') integration access
-  swarmhub-herdr bot settings show [BOT]      show a bot's row settings, agent settings and effective policy
-  swarmhub-herdr bot settings set BOT [--template T] [--model M] [--instructions TEXT|-] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--reasoning-effort LEVEL] [--helper-reasoning-effort LEVEL] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   patch per-bot settings (main bot only except your own Codex effort)
+  swarmhub-herdr bot settings show [BOT]      show a bot's row settings, agent settings, own/inherited/effective values, helper policy and effective policy
+  swarmhub-herdr bot settings models [TEMPLATE]   list valid templates, models, supported effort levels and reviewer bots
+  swarmhub-herdr bot settings set BOT [--name NAME] [--template T] [--model M] [--instructions TEXT|-] [--projects ID,...|none] [--helper-template T --helper-model M | --helper-template inherit] [--helper-review-template T --helper-review-model M | --helper-review-template inherit] [--command-reviewer off|haiku|sonnet|opus] [--reviewer-bot BOT|none] [--session-cap-cents N|none] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--reasoning-effort LEVEL] [--helper-reasoning-effort LEVEL] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   patch per-bot settings (main bot only except your own Codex effort)
       LEVEL = a reasoning effort supported by the selected Codex model, or inherit to reset
   swarmhub-herdr bot inbox list [--max-age-hours N] [--bot BOT]               main bot only: list pending Inbox items
   swarmhub-herdr bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT]   main bot only: approve a pending Inbox item
@@ -157,6 +158,10 @@ pub(crate) enum Ask {
         allow_groups: Option<bool>,
     },
     SettingsShow { bot: Option<String> },
+    SettingsModels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: Option<String>,
+    },
     SettingsSet { bot: String, edit: super::admin::BotSettingsEdit },
     InboxList {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -669,8 +674,14 @@ fn parse(
         ("bot", "settings") => match rest {
             ["show"] => Ask::SettingsShow { bot: None },
             ["show", bot] => Ask::SettingsShow { bot: Some((*bot).into()) },
+            ["models"] => Ask::SettingsModels { template: None },
+            ["models", template] => Ask::SettingsModels { template: Some((*template).into()) },
             ["set", bot, flags @ ..] if !flags.is_empty() => {
                 let mut edit = super::admin::BotSettingsEdit::default();
+                let mut helper_template: Option<String> = None;
+                let mut helper_model: Option<String> = None;
+                let mut helper_review_template: Option<String> = None;
+                let mut helper_review_model: Option<String> = None;
                 let mut i = 0;
                 while i < flags.len() {
                     let (flag, value, step) = if let Some((f, v)) = flags[i].split_once('=') {
@@ -686,6 +697,7 @@ fn parse(
                             .map_err(|_| format!("Use true or false for {name}."))
                     };
                     match flag {
+                        "--name" if edit.name.is_none() => edit.name = Some(value.to_owned()),
                         "--template" if edit.template.is_none() => edit.template = Some(value.to_owned()),
                         "--model" if edit.model.is_none() => edit.model = Some(value.to_owned()),
                         "--instructions" if edit.instructions.is_none() => {
@@ -695,6 +707,63 @@ fn parse(
                                 value.to_owned()
                             };
                             edit.instructions = Some(content);
+                        }
+                        "--projects" if edit.projects.is_none() => {
+                            let trimmed = value.trim();
+                            let list = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                                Vec::new()
+                            } else {
+                                trimmed
+                                    .split(',')
+                                    .map(|part| {
+                                        part.trim().parse::<i64>().map_err(|_| {
+                                            "Use comma-separated integer project IDs or `none` for --projects.".to_owned()
+                                        })
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?
+                            };
+                            edit.projects = Some(list);
+                        }
+                        "--helper-template" if helper_template.is_none() => {
+                            helper_template = Some(value.to_owned());
+                        }
+                        "--helper-model" if helper_model.is_none() => {
+                            helper_model = Some(value.to_owned());
+                        }
+                        "--helper-review-template" if helper_review_template.is_none() => {
+                            helper_review_template = Some(value.to_owned());
+                        }
+                        "--helper-review-model" if helper_review_model.is_none() => {
+                            helper_review_model = Some(value.to_owned());
+                        }
+                        "--command-reviewer" if edit.command_reviewer.is_none() => {
+                            edit.command_reviewer = Some(value.to_owned());
+                        }
+                        "--reviewer-bot" if edit.reviewer_bot_id.is_none() => {
+                            let trimmed = value.trim();
+                            if trimmed.is_empty()
+                                || trimmed.eq_ignore_ascii_case("none")
+                                || trimmed.eq_ignore_ascii_case("off")
+                            {
+                                edit.reviewer_bot_id = Some(None);
+                            } else {
+                                edit.reviewer_bot_id = Some(Some(trimmed.to_owned()));
+                            }
+                        }
+                        "--session-cap-cents" if edit.session_cap_cents.is_none() => {
+                            let trimmed = value.trim();
+                            let parsed = if trimmed.eq_ignore_ascii_case("none")
+                                || trimmed.eq_ignore_ascii_case("clear")
+                                || trimmed.eq_ignore_ascii_case("inherit")
+                            {
+                                crate::bot_agent_settings::SessionCapValue::Clear
+                            } else {
+                                let cents = trimmed.parse::<i64>().map_err(|_| {
+                                    "Use a positive integer (US cents) or `none` for --session-cap-cents."
+                                })?;
+                                crate::bot_agent_settings::SessionCapValue::Cents(cents)
+                            };
+                            edit.session_cap_cents = Some(parsed);
                         }
                         "--autonomy" if edit.autonomy.is_none() => edit.autonomy = Some(value.to_owned()),
                         "--auto-mode" if edit.auto_mode.is_none() => {
@@ -747,11 +816,37 @@ fn parse(
                     }
                     i += step;
                 }
+                let build_tier_patch = |tmpl: Option<String>, mdl: Option<String>| -> Option<crate::bot_agent_settings::TierPatch> {
+                    let is_inherit = |s: &str| {
+                        let t = s.trim();
+                        t.is_empty() || t.eq_ignore_ascii_case("inherit") || t.eq_ignore_ascii_case("none")
+                    };
+                    match (tmpl, mdl) {
+                        (None, None) => None,
+                        (Some(t), None) if is_inherit(&t) => Some(crate::bot_agent_settings::TierPatch::Inherit),
+                        (None, Some(m)) if is_inherit(&m) => Some(crate::bot_agent_settings::TierPatch::Inherit),
+                        (Some(t), Some(m)) if is_inherit(&t) && is_inherit(&m) => {
+                            Some(crate::bot_agent_settings::TierPatch::Inherit)
+                        }
+                        (Some(t), Some(m)) if !is_inherit(&t) && !is_inherit(&m) => {
+                            Some(crate::bot_agent_settings::TierPatch::Set(crate::helpers::policy::Tier {
+                                template: t.trim().to_owned(),
+                                model: m.trim().to_owned(),
+                            }))
+                        }
+                        (t, m) => Some(crate::bot_agent_settings::TierPatch::Incomplete {
+                            template: t.filter(|s| !is_inherit(s)),
+                            model: m.filter(|s| !is_inherit(s)),
+                        }),
+                    }
+                };
+                edit.helper_choice = build_tier_patch(helper_template, helper_model);
+                edit.helper_review_choice = build_tier_patch(helper_review_template, helper_review_model);
                 Ask::SettingsSet { bot: (*bot).into(), edit }
             }
             _ => {
                 return Err(
-                    "Use bot settings show [BOT] or bot settings set BOT FLAGS."
+                    "Use bot settings show [BOT], bot settings models [TEMPLATE], or bot settings set BOT FLAGS."
                         .into(),
                 );
             }

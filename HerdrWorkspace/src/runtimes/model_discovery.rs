@@ -88,14 +88,28 @@ struct Models {
 }
 
 #[derive(Clone, Serialize)]
-struct Model {
-    id: String,
+pub(super) struct Model {
+    pub(super) id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    provider: Option<String>,
+    pub(super) provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    label: Option<String>,
+    pub(super) label: Option<String>,
     #[serde(flatten)]
-    effort: EffortOptions,
+    pub(super) effort: EffortOptions,
+}
+
+/// Returns the most recently discovered models cached in memory for `(journal, template)`.
+pub(super) fn cached_models(journal: &std::path::Path, template: &str) -> Vec<Model> {
+    let journal = journal.canonicalize().unwrap_or_else(|_| journal.into());
+    let Ok(state) = DISCOVERY.lock() else {
+        return Vec::new();
+    };
+    state
+        .cached
+        .iter()
+        .find(|c| c.key.journal == journal && c.key.template == template)
+        .map(|c| c.models.models.clone())
+        .unwrap_or_default()
 }
 
 struct Cached {

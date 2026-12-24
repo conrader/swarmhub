@@ -7,8 +7,12 @@
 
 use super::{Bot, Ctx, Registration, notes};
 use crate::bot_agent_settings::{
-    self, AgentSettingsPatch, ContextRotationValue, EffectivePolicy, EffortPatch,
+    self, AgentSettingsPatch, ContextRotationValue, EffectivePolicy, EffortPatch, SessionCapValue,
+    TierPatch,
 };
+use crate::command_reviewer::Candidate;
+use crate::helpers::policy::Policy as HelperPolicy;
+use crate::runtimes::Catalog;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,11 +33,15 @@ pub(crate) struct BotSettingsEdit {
     #[serde(flatten)]
     pub effort: EffortPatch,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub autonomy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,6 +52,16 @@ pub(crate) struct BotSettingsEdit {
     pub document_read_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_rotation_tokens: Option<ContextRotationValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub helper_choice: Option<TierPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub helper_review_choice: Option<TierPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_reviewer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer_bot_id: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_cap_cents: Option<SessionCapValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sleeping: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,9 +78,11 @@ pub(crate) struct BotSettingsEdit {
 
 impl BotSettingsEdit {
     pub(crate) fn has_bot_row_changes(&self) -> bool {
-        self.template.is_some()
+        self.name.is_some()
+            || self.template.is_some()
             || self.model.is_some()
             || self.instructions.is_some()
+            || self.projects.is_some()
             || self.sleeping.is_some()
             || self.takes_messages.is_some()
             || self.may_message.is_some()
@@ -78,7 +98,19 @@ impl BotSettingsEdit {
             review_every_tool: self.review_every_tool,
             document_read_only: self.document_read_only,
             context_rotation_tokens: self.context_rotation_tokens,
+            choice: self.helper_choice.clone(),
+            review_choice: self.helper_review_choice.clone(),
+            command_reviewer: self.command_reviewer.clone(),
+            reviewer_bot_id: self.reviewer_bot_id.clone(),
+            session_cap_cents: self.session_cap_cents,
         }
+    }
+
+    pub(crate) fn needs_templates(&self) -> bool {
+        self.effort.needs_validation()
+            || self.template.is_some()
+            || self.model.is_some()
+            || self.agent_patch().needs_templates()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -344,9 +376,137 @@ pub(crate) fn rights_set(
         .expect("rights update serializes")))
 }
 
-fn render_settings_view(db: &Connection, bot: &Bot) -> rusqlite::Result<Value> {
+fn render_settings_view(
+    db: &Connection,
+    bot: &Bot,
+    templates: &[crate::core::Template],
+) -> rusqlite::Result<Value> {
     let agent = bot_agent_settings::for_bot(db, &bot.id)?;
     let policy = EffectivePolicy::load(db, &bot.id)?;
+    let ws_settings = super::Settings::load(db)?;
+    let journal_path = db.path().filter(|p| !p.is_empty()).map(std::path::Path::new);
+    let catalog = journal_path.map(Catalog::load).unwrap_or_default();
+    let (helper_policy, helper_policy_problem) = match journal_path.map(HelperPolicy::load) {
+        Some(Ok(hp)) => (Some(hp), None),
+        Some(Err(unusable)) => (None, Some(unusable.for_owner().to_owned())),
+        None => (None, None),
+    };
+
+    let own_template = (!bot.template.is_empty()).then_some(bot.template.as_str());
+    let inherited_template = super::desk::configured_template("", templates, &catalog)
+        .map(|t| t.name.as_str());
+    let resolved_template = super::desk::bot_template(bot, templates, &catalog);
+    let effective_template = resolved_template
+        .map(|t| t.name.as_str())
+        .or(own_template)
+        .or(inherited_template);
+
+    let own_model = (!bot.model.is_empty()).then_some(bot.model.as_str());
+    let inherited_model: Option<String> = resolved_template.and_then(|t| {
+        super::desk::fleet_default(t, &catalog, &ws_settings.default_models).or_else(|| {
+            catalog
+                .models(t)
+                .and_then(|(_, offered)| offered.first().map(|m| m.id.clone()))
+        })
+    }).or_else(|| {
+        effective_template.and_then(|t| catalog.codex_default_model(t).map(str::to_owned))
+    });
+    let effective_model: Option<String> = resolved_template
+        .and_then(|t| super::desk::bot_model(bot, t, &catalog, &ws_settings.default_models))
+        .or_else(|| own_model.map(str::to_owned))
+        .or_else(|| inherited_model.clone());
+
+    let inherited_effort = effective_template.and_then(|t| {
+        effective_model
+            .as_deref()
+            .and_then(|m| catalog.default_effort(t, m))
+    });
+    let effective_effort = agent
+        .reasoning_effort
+        .as_ref()
+        .map(|e| e.as_str())
+        .or(inherited_effort);
+
+    let server_helper_tiers: Value = helper_policy
+        .as_ref()
+        .map(|hp| {
+            let mut map = serde_json::Map::new();
+            for (diff, tier) in hp.tiers() {
+                map.insert(
+                    diff.name().to_owned(),
+                    json!({
+                        "template": tier.template,
+                        "model": tier.model,
+                        "reasoning_effort": hp.effort(diff, tier),
+                    }),
+                );
+            }
+            Value::Object(map)
+        })
+        .unwrap_or(Value::Null);
+    let effective_helper_choice = if let Some(choice) = &agent.choice {
+        json!(choice)
+    } else if !server_helper_tiers.is_null() {
+        server_helper_tiers.clone()
+    } else {
+        json!({ "template": effective_template, "model": effective_model })
+    };
+
+    let server_review_tier: Value = helper_policy
+        .as_ref()
+        .and_then(|hp| hp.review.as_ref())
+        .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+        .unwrap_or(Value::Null);
+    let effective_review_choice = if let Some(review) = &agent.review_choice {
+        json!(review)
+    } else {
+        server_review_tier.clone()
+    };
+
+    let inherited_helper_effort: Value = if let Some(choice) = &agent.choice {
+        json!(catalog.default_effort(&choice.template, &choice.model))
+    } else if let Some(hp) = &helper_policy {
+        let mut map = serde_json::Map::new();
+        for (diff, tier) in hp.tiers() {
+            let eff = hp
+                .effort(diff, tier)
+                .map(|e| e.as_str())
+                .or_else(|| catalog.default_effort(&tier.template, &tier.model));
+            map.insert(diff.name().to_owned(), json!(eff));
+        }
+        Value::Object(map)
+    } else {
+        json!(inherited_effort)
+    };
+    let effective_helper_effort = if let Some(own) = &agent.helper_reasoning_effort {
+        json!(own)
+    } else {
+        inherited_helper_effort.clone()
+    };
+
+    let inherited_autonomy = if agent.auto_mode {
+        bot_agent_settings::Autonomy::Balanced
+    } else {
+        bot_agent_settings::Autonomy::Careful
+    };
+    let inherited_context_rotation = ws_settings.auto_rotate_context_tokens as i64;
+    let effective_context_rotation = agent
+        .context_rotation_tokens
+        .unwrap_or(inherited_context_rotation);
+    let effective_command_reviewer = if let Some(bot_id) = &agent.reviewer_bot_id {
+        json!({ "kind": "bot", "reviewer_bot_id": bot_id })
+    } else {
+        json!({ "kind": "model", "command_reviewer": agent.command_reviewer })
+    };
+
+    let pair = |own: Value, inherited: Value, effective: Value| {
+        json!({
+            "own": own,
+            "inherited": inherited,
+            "effective": effective,
+        })
+    };
+
     Ok(json!({
         "bot": {
             "id": bot.id,
@@ -356,6 +516,7 @@ fn render_settings_view(db: &Connection, bot: &Bot) -> rusqlite::Result<Value> {
             "template": bot.template,
             "model": bot.model,
             "instructions": bot.instructions,
+            "projects": bot.projects,
             "sleeping": bot.sleeping,
             "takes_messages": bot.takes_messages,
             "may_message": bot.may_message,
@@ -387,14 +548,129 @@ fn render_settings_view(db: &Connection, bot: &Bot) -> rusqlite::Result<Value> {
             "reviewed_role": agent.reviewed_role,
         },
         "effective_policy": policy,
+        "helper_policy": helper_policy,
+        "helper_policy_problem": helper_policy_problem,
+        "resolved": {
+            "name": pair(json!(bot.name), Value::Null, json!(bot.name)),
+            "template": pair(json!(own_template), json!(inherited_template), json!(effective_template)),
+            "model": pair(json!(own_model), json!(inherited_model), json!(effective_model)),
+            "instructions": pair(json!(bot.instructions), json!(""), json!(bot.instructions)),
+            "projects": pair(json!(bot.projects), json!([]), json!(bot.projects)),
+            "sleeping": pair(json!(bot.sleeping), json!(false), json!(bot.sleeping)),
+            "takes_messages": pair(json!(bot.takes_messages), json!(true), json!(bot.takes_messages)),
+            "may_message": pair(json!(bot.may_message), json!(true), json!(bot.may_message)),
+            "takes_initiative": pair(json!(bot.takes_initiative), json!(true), json!(bot.takes_initiative)),
+            "notifications": pair(json!(bot.notifications), json!(true), json!(bot.notifications)),
+            "fallback": pair(json!(bot.fallback), json!(true), json!(bot.fallback)),
+            "autonomy": pair(json!(agent.autonomy), json!(inherited_autonomy), json!(agent.effective_autonomy())),
+            "auto_mode": pair(json!(agent.auto_mode), json!(true), json!(agent.auto_mode)),
+            "review_every_tool": pair(json!(agent.review_every_tool), json!(false), json!(agent.review_every_tool)),
+            "document_read_only": pair(json!(agent.document_read_only), json!(false), json!(agent.document_read_only)),
+            "context_rotation_tokens": pair(
+                json!(agent.context_rotation_tokens),
+                json!(inherited_context_rotation),
+                json!(effective_context_rotation),
+            ),
+            "reasoning_effort": pair(json!(agent.reasoning_effort), json!(inherited_effort), json!(effective_effort)),
+            "helper_choice": pair(json!(agent.choice), server_helper_tiers, effective_helper_choice),
+            "helper_review_choice": pair(json!(agent.review_choice), server_review_tier, effective_review_choice),
+            "helper_reasoning_effort": pair(
+                json!(agent.helper_reasoning_effort),
+                inherited_helper_effort,
+                effective_helper_effort,
+            ),
+            "command_reviewer": pair(
+                json!(agent.command_reviewer),
+                json!("off"),
+                effective_command_reviewer.clone(),
+            ),
+            "reviewer_bot_id": pair(
+                json!(agent.reviewer_bot_id),
+                Value::Null,
+                effective_command_reviewer,
+            ),
+            "session_cap_cents": pair(
+                json!(agent.session_cap_cents),
+                Value::Null,
+                json!(agent.session_cap_cents),
+            ),
+        },
     }))
 }
 
-/// Shows a bot's row settings, agent settings, and effective policy.
+/// Lists valid templates, models, supported effort levels, and eligible reviewer bots.
+pub(crate) fn settings_models(
+    ctx: &Ctx<'_>,
+    template_filter: Option<&str>,
+    templates: &[crate::core::Template],
+) -> rusqlite::Result<Result<String, String>> {
+    let journal_path = ctx.db.path().filter(|p| !p.is_empty()).map(std::path::Path::new);
+    let catalog = journal_path.map(Catalog::load).unwrap_or_default();
+    let defaults = super::Settings::load(ctx.db)?.default_models;
+    let usable_names = catalog.valid_template_names(templates);
+    let filter = template_filter.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut template_views = Vec::new();
+    for name in &usable_names {
+        if let Some(wanted) = filter
+            && !name.eq_ignore_ascii_case(wanted)
+            && name.strip_prefix("swarmhub-").is_none_or(|short| !short.eq_ignore_ascii_case(wanted))
+        {
+            continue;
+        }
+        let Some(tmpl) = templates.iter().find(|t| t.name == *name) else {
+            continue;
+        };
+        let runtime = catalog.runtime(tmpl);
+        let models = journal_path
+            .map(|path| catalog.detailed_models(path, tmpl))
+            .unwrap_or_default();
+        let default_model = super::desk::fleet_default(tmpl, &catalog, &defaults).or_else(|| {
+            catalog
+                .models(tmpl)
+                .and_then(|(_, offered)| offered.first().map(|m| m.id.clone()))
+        });
+        template_views.push(json!({
+            "name": tmpl.name,
+            "description": tmpl.description,
+            "runtime": runtime,
+            "beta": catalog.beta(tmpl),
+            "default_model": default_model,
+            "accepts_custom_model_id": catalog.model_target(tmpl).is_some(),
+            "models": models,
+        }));
+    }
+    if let Some(wanted) = filter && template_views.is_empty() {
+        let valid = if usable_names.is_empty() {
+            "No usable templates are available on this server.".to_owned()
+        } else {
+            format!("Valid templates: {}.", usable_names.join(", "))
+        };
+        return Ok(Err(format!("Unknown or unavailable template {wanted:?}. {valid}")));
+    }
+
+    let reviewer_bots: Vec<Candidate> = super::all(ctx.db)?
+        .iter()
+        .filter_map(|b| Candidate::resolve(b, templates, &catalog, &defaults))
+        .collect();
+    let helper_policy = journal_path.and_then(|p| HelperPolicy::load(p).ok());
+    let body = json!({
+        "templates": template_views,
+        "command_reviewers": ["off", "haiku", "sonnet", "opus"],
+        "reviewer_bots": reviewer_bots,
+        "autonomy_levels": ["careful", "balanced", "full", "inherit"],
+        "server_helper_policy": helper_policy,
+    });
+    Ok(Ok(serde_json::to_string_pretty(&body)
+        .expect("settings models view serializes")))
+}
+
+/// Shows a bot's row settings, agent settings, resolved (own/inherited/effective) values, and effective policy.
 pub(crate) fn settings_show(
     ctx: &Ctx<'_>,
     actor: Option<&Bot>,
     bot: Option<&str>,
+    templates: &[crate::core::Template],
 ) -> rusqlite::Result<Result<String, String>> {
     let target = match bot {
         Some(name) => match resolve_bot(ctx.db, name)? {
@@ -409,7 +685,7 @@ pub(crate) fn settings_show(
     if actor.is_some_and(|caller| !caller.main && caller.id != target.id) {
         return Ok(Err(SETTINGS_READ_MAIN_ONLY.into()));
     }
-    let view = render_settings_view(ctx.db, &target)?;
+    let view = render_settings_view(ctx.db, &target, templates)?;
     Ok(Ok(serde_json::to_string_pretty(&view)
         .expect("settings view serializes")))
 }
@@ -436,28 +712,104 @@ pub(crate) fn settings_set(
     {
         return Ok(Err(SETTINGS_MAIN_ONLY.into()));
     }
+
+    let journal_path = ctx.db.path().filter(|p| !p.is_empty()).map(std::path::Path::new);
+    let catalog = journal_path.map(Catalog::load).unwrap_or_default();
+
+    // Validate requested template and model against Core's live templates when available,
+    // naming the valid choices on error.
+    if let Some(raw_template) = edit.template.as_deref().map(str::trim)
+        && !raw_template.is_empty()
+    {
+        if crate::runtimes::retired_name(raw_template) {
+            let valid = catalog.valid_template_names(templates);
+            let suffix = if valid.is_empty() {
+                String::new()
+            } else {
+                format!(" Valid templates: {}.", valid.join(", "))
+            };
+            return Ok(Err(format!("{}{suffix}", crate::runtimes::GEMINI_RETIRED)));
+        }
+        if !templates.is_empty()
+            && super::desk::configured_template(raw_template, templates, &catalog).is_none()
+        {
+            let valid = catalog.valid_template_names(templates);
+            let choices = if valid.is_empty() {
+                "No usable templates are available on this server.".to_owned()
+            } else {
+                format!("Valid templates: {}.", valid.join(", "))
+            };
+            return Ok(Err(format!(
+                "Unknown or unavailable template {raw_template:?}. {choices}"
+            )));
+        }
+    }
     // A model ID belongs to its template. Save the same default we validate on a switch.
     if edit.model.is_none() && edit.template.as_deref().is_some_and(|t| t.trim() != target.template) {
         edit.model = Some(String::new());
     }
-    // Validate agent settings BEFORE any DB mutation so validation failures leave zero writes.
-    if edit.effort != EffortPatch::default()
-        && let Err(reason) = edit.effort.validate(ctx.db, &target.id, edit.template.as_deref(), edit.model.as_deref(), templates)?
+    if let Some(raw_model) = edit.model.as_deref().map(str::trim)
+        && !raw_model.is_empty()
+        && raw_model != "@provider-default"
+        && !templates.is_empty()
     {
-        return Ok(Err(reason.into()));
+        let eff_template_name = edit
+            .template
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(target.template.as_str());
+        if let Some(tmpl) = super::desk::configured_template(eff_template_name, templates, &catalog)
+            && let Some(model_target) = catalog.model_target(tmpl)
+            && !model_target.accepts(raw_model)
+        {
+            let known = journal_path
+                .map(|p| catalog.known_model_ids(p, tmpl))
+                .unwrap_or_default();
+            let choices = if known.is_empty() {
+                String::new()
+            } else {
+                format!(" Valid models for {}: {}.", tmpl.name, known.join(", "))
+            };
+            return Ok(Err(format!(
+                "Model {raw_model:?} is not valid for template {:?}.{choices}",
+                tmpl.name
+            )));
+        }
     }
+
+    // Validate agent settings BEFORE any DB mutation so validation failures leave zero writes.
     let agent_patch = edit.agent_patch();
-    let validated_agent =
-        match bot_agent_settings::validate_settings_patch(ctx.db, &target.id, &agent_patch)? {
-            Ok(v) => v,
-            Err(err) => return Ok(Err(err)),
-        };
+    let validated_agent = match bot_agent_settings::validate_settings_patch_with_context(
+        ctx.db,
+        &target.id,
+        &agent_patch,
+        actor.is_some(),
+        templates,
+        journal_path,
+    )? {
+        Ok(v) => v,
+        Err(err) => return Ok(Err(err.message)),
+    };
+    if edit.effort != EffortPatch::default()
+        && let Err(reason) = edit.effort.validate_with_helper(
+            ctx.db,
+            &target.id,
+            edit.template.as_deref(),
+            edit.model.as_deref(),
+            edit.helper_choice.as_ref(),
+            templates,
+        )?
+    {
+        return Ok(Err(reason));
+    }
     let updated_bot = if edit.has_bot_row_changes() {
         let wanted = Registration {
             id: target.id.clone(),
+            name: edit.name.clone(),
             template: edit.template.clone(),
             model: edit.model.clone(),
             instructions: edit.instructions.clone(),
+            projects: edit.projects.clone(),
             sleeping: edit.sleeping,
             takes_messages: edit.takes_messages,
             may_message: edit.may_message,
@@ -485,7 +837,7 @@ pub(crate) fn settings_set(
         summary
     );
     record_audit(ctx, &updated_bot.id, "bot_settings", &audit)?;
-    let view = render_settings_view(ctx.db, &updated_bot)?;
+    let view = render_settings_view(ctx.db, &updated_bot, templates)?;
     Ok(Ok(serde_json::to_string_pretty(&view)
         .expect("settings view serializes")))
 }
@@ -737,11 +1089,11 @@ mod tests {
                 .unwrap_err(),
             RIGHTS_READ_MAIN_ONLY
         );
-        assert_eq!(
-            write(&history, |ctx| settings_show(ctx, Some(&shop), Some("Infra")))
+        assert!(
+            write(&history, |ctx| settings_show(ctx, Some(&shop), Some("Infra"), &[]))
                 .unwrap()
-                .unwrap_err(),
-            SETTINGS_READ_MAIN_ONLY
+                .unwrap_err()
+                == SETTINGS_READ_MAIN_ONLY
         );
         assert!(
             write(&history, |ctx| rights_show(ctx, Some(&shop), None))
@@ -749,7 +1101,7 @@ mod tests {
                 .is_ok()
         );
         assert!(
-            write(&history, |ctx| settings_show(ctx, Some(&shop), Some("Shop")))
+            write(&history, |ctx| settings_show(ctx, Some(&shop), Some("Shop"), &[]))
                 .unwrap()
                 .is_ok()
         );

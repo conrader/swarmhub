@@ -165,7 +165,18 @@ pub(crate) async fn answer(
         &ask,
         Ask::SettingsSet { edit, .. } if edit.template.is_some()
     );
-    let templates = effort_templates(w, &ask).await;
+    let reviewer_changed = match &ask {
+        Ask::SettingsSet { bot, edit }
+            if edit.auto_mode.is_some()
+                || edit.review_every_tool.is_some()
+                || edit.command_reviewer.is_some()
+                || edit.reviewer_bot_id.is_some() =>
+        {
+            Some((bot.clone(), edit.auto_mode == Some(true)))
+        }
+        _ => None,
+    };
+    let templates = settings_templates(w, &ask).await;
     let said = match ask {
         Ask::Create { .. } => super::attempt(&w.history, |ctx| perform(ctx, key, ask, &templates))
             .map_err(|_| STORAGE.to_owned())?,
@@ -234,6 +245,17 @@ pub(crate) async fn answer(
     if notify_change && said.is_ok() {
         w.history.notify_changed();
     }
+    if let Some((ref target_query, enabled_auto)) = reviewer_changed
+        && said.is_ok()
+        && let Ok(db) = w.history.db()
+        && let Ok(Ok(target_bot)) = super::admin::resolve_bot(&db, target_query)
+    {
+        drop(db);
+        crate::codex_agent::stream::apply_saved_reviewer(&w.history, &target_bot.id).await;
+        if enabled_auto {
+            crate::bot_agent_settings::end_session_stuck_without_auto(w, &target_bot.id).await;
+        }
+    }
     if template_changed && said.is_ok() {
         crate::fast_desk::invalidate_warm_acp();
         rotate_idle_templates_now(w.clone());
@@ -244,9 +266,14 @@ pub(crate) async fn answer(
     said
 }
 
-/// Read Core before opening the write transaction, only when setting an effort override.
-async fn effort_templates(w: &Workspace, ask: &Ask) -> Vec<crate::core::Template> {
-    if matches!(ask, Ask::SettingsSet { edit, .. } if edit.effort.needs_validation()) {
+/// Read Core before opening the write transaction when a settings command needs template metadata.
+async fn settings_templates(w: &Workspace, ask: &Ask) -> Vec<crate::core::Template> {
+    let needs = match ask {
+        Ask::SettingsShow { .. } | Ask::SettingsModels { .. } => true,
+        Ask::SettingsSet { edit, .. } => edit.needs_templates(),
+        _ => false,
+    };
+    if needs {
         w.core.templates().await.unwrap_or_default()
     } else {
         Vec::new()
@@ -276,7 +303,8 @@ fn guidance(ctx: &super::Ctx<'_>, actor: Option<&Bot>, ask: Ask, templates: &[cr
         Ask::RightsSet { provider, bot: target, access, account, allow_groups } => {
             super::admin::rights_set(ctx, actor, &provider, &target, &access, account.as_deref(), allow_groups)?
         }
-        Ask::SettingsShow { bot: target } => super::admin::settings_show(ctx, actor, target.as_deref())?,
+        Ask::SettingsShow { bot: target } => super::admin::settings_show(ctx, actor, target.as_deref(), templates)?,
+        Ask::SettingsModels { template } => super::admin::settings_models(ctx, template.as_deref(), templates)?,
         Ask::SettingsSet { bot: target, edit } => super::admin::settings_set(ctx, actor, &target, edit, templates)?,
         Ask::Playbook { scope, command } => {
             let scope = match scope.as_deref() {
@@ -306,7 +334,7 @@ pub(super) async fn person_guidance(
         return Ok(axum::Json(Ok(report)));
     }
     let notify_change = matches!(&ask, Ask::RightsSet { .. } | Ask::SettingsSet { .. });
-    let templates = effort_templates(&w, &ask).await;
+    let templates = settings_templates(&w, &ask).await;
     let result = super::write(&w.history, |ctx| guidance(ctx, None, ask, &templates))?;
     if notify_change && result.is_ok() {
         w.history.notify_changed();
@@ -329,6 +357,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
             | Ask::RightsShow { .. }
             | Ask::RightsSet { .. }
             | Ask::SettingsShow { .. }
+            | Ask::SettingsModels { .. }
             | Ask::SettingsSet { .. }
             | Ask::Playbook { .. }) => guidance(ctx, Some(&bot), ask, templates)?,
         Ask::Breaker { .. } => Err("Breaker inspection requires the operator's workspace credentials.".into()),

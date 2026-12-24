@@ -405,6 +405,85 @@ impl Catalog {
         })
     }
 
+    /// Supported effort levels known for `(template, model)` from catalog or cached discovery.
+    pub(crate) fn supported_efforts(&self, template: &str, model: &str) -> Vec<&str> {
+        let Some(entry) = self.entries.get(template) else { return Vec::new() };
+        let options = entry.discovered_efforts.get(model)
+            .or_else(|| entry.models.iter().find(|m| m.id == model).map(|m| &m.effort));
+        options
+            .map(|o| o.supported_efforts.iter().map(CodexEffort::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    /// Default effort level known for `(template, model)` from catalog or cached discovery.
+    pub(crate) fn default_effort(&self, template: &str, model: &str) -> Option<&str> {
+        let entry = self.entries.get(template)?;
+        let options = entry.discovered_efforts.get(model)
+            .or_else(|| entry.models.iter().find(|m| m.id == model).map(|m| &m.effort))?;
+        options.default_effort.as_ref().map(CodexEffort::as_str)
+    }
+
+    /// Usable, non-retired template names in offered order (non-beta before beta).
+    pub(crate) fn valid_template_names(&self, templates: &[Template]) -> Vec<String> {
+        self.offered(templates.to_vec())
+            .into_iter()
+            .filter(|choice| choice.error.is_none())
+            .map(|choice| choice.name)
+            .collect()
+    }
+
+    /// Known model IDs for `template` (catalog presets + any cached discovered models).
+    pub(crate) fn known_model_ids(&self, journal: &Path, template: &Template) -> Vec<String> {
+        let mut ids = Vec::new();
+        if let Some((_, models)) = self.models(template) {
+            for model in models {
+                if !ids.contains(&model.id) {
+                    ids.push(model.id.clone());
+                }
+            }
+        }
+        for discovered in model_discovery::cached_models(journal, &template.name) {
+            if !ids.contains(&discovered.id) {
+                ids.push(discovered.id);
+            }
+        }
+        ids
+    }
+
+    /// Detailed model choices for `template` combining catalog presets with cached discovery.
+    pub(crate) fn detailed_models(&self, journal: &Path, template: &Template) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some((_, models)) = self.models(template) {
+            for m in models {
+                seen.insert(m.id.clone());
+                let efforts = self.supported_efforts(&template.name, &m.id);
+                let default_effort = self.default_effort(&template.name, &m.id);
+                out.push(serde_json::json!({
+                    "id": m.id,
+                    "label": m.label,
+                    "provider": m.provider,
+                    "supported_efforts": efforts,
+                    "default_effort": default_effort,
+                }));
+            }
+        }
+        for m in model_discovery::cached_models(journal, &template.name) {
+            if seen.insert(m.id.clone()) {
+                let efforts: Vec<&str> = m.effort.supported_efforts.iter().map(CodexEffort::as_str).collect();
+                let default_effort = m.effort.default_effort.as_ref().map(CodexEffort::as_str);
+                out.push(serde_json::json!({
+                    "id": m.id,
+                    "label": m.label,
+                    "provider": m.provider,
+                    "supported_efforts": efforts,
+                    "default_effort": default_effort,
+                }));
+            }
+        }
+        out
+    }
+
     pub(crate) fn codex_default_model(&self, template: &str) -> Option<&str> {
         self.entries.get(template)?.models.first().map(|m| m.id.as_str())
     }
