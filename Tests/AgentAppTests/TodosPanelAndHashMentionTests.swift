@@ -627,7 +627,7 @@ import Testing
             #expect(text.contains("Add todo"))
             #expect(text.contains("Failed"))
             #expect(text.contains("Timed out after 30m without answering"))
-            #expect(text.contains("Needs review"))
+            #expect(text.contains("In review"))
             #expect(text.contains("Awaiting review"))
             #expect(text.contains("In progress"))
             #expect(text.contains("Queued"))

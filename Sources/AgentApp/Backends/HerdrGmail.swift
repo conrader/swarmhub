@@ -121,10 +121,16 @@ enum HerdrGmail {
             }
         }
         let prefix = "https://www.googleapis.com/auth/"
-        var expected = Set([prefix + "gmail.readonly", prefix + "userinfo.email"])
-        if send { expected.insert(prefix + "gmail.send") }
+        let expectedSets: [Set<String>] = if send {
+            [
+                Set([prefix + "gmail.readonly", prefix + "userinfo.email", prefix + "gmail.send"]),
+                Set([prefix + "gmail.readonly", prefix + "userinfo.email", prefix + "gmail.send", prefix + "gmail.compose"]),
+            ]
+        } else {
+            [Set([prefix + "gmail.readonly", prefix + "userinfo.email"])]
+        }
         guard let scope = values["scope"],
-              Set(scope.split(whereSeparator: { $0 == "+" || $0 == " " }).map(String.init)) == expected,
+              expectedSets.contains(Set(scope.split(whereSeparator: { $0 == "+" || $0 == " " }).map(String.init))),
               values["response_type"] == "code", values["code_challenge_method"] == "S256",
               direct ? values["client_id"]?.isEmpty == false : values["client_id"] == nil,
               ["state", "code_challenge"].allSatisfy({ values[$0]?.isEmpty == false }),

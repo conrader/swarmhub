@@ -220,7 +220,7 @@ pub(crate) fn standing_with_playbooks(
         ));
     }
     note.push_str(&format!(
-        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan` (`parent`, `depends_on`). Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Use `todo_done` only after verifying the requested outcome end to end, `todo_dismiss` for obsolete work, `todo_review` for person approval, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain. Once daily when idle with open Todos, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
+        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan` (`parent`, `depends_on`). Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Verify and close your own work with `todo_done`, use `todo_dismiss` for obsolete work, `todo_review` only for a check by a named bot, Jarvis or review helper, never the person, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain. Once daily when idle with open Todos, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
     ));
     note.push_str("\n- Given a secret or asked to remember one? Run `vault request` or `vault propose` AND `playbook_upsert` now. Save workflows/logins. Chrome/Vault key names only, never values. `playbook_verify` after success.");
     let index = playbook_index(playbooks);
@@ -992,12 +992,12 @@ mod tests {
             "`todo_add` with `active: true`",
             "in_progress first, then unblocked queued by sort_order and id",
             "`todo_dismiss` for obsolete work",
-            "`todo_review` for person approval",
+            "`todo_review` only for a check by a named bot, Jarvis or review helper, never the person",
             "`todo_fail` with a reason if blocked",
             "immediately take the next ready Todo with `todo_start`",
             "until no actionable Todos remain",
             "Once daily when idle with open Todos, audit `todo_list` against verified reality",
-            "Use `todo_done` only after verifying the requested outcome end to end",
+            "Verify and close your own work with `todo_done`",
             "swarmhub-herdr bot job submit KEY -",
             "bot completion inbox",
             "swarmhub-herdr bot park file ID -",

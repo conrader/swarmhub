@@ -13,7 +13,7 @@ struct FleetTodosView: View {
     private var serverErrors: [String: String] {
         store.fleetTodosErrors.filter { entry in servers.contains { $0.id == entry.key } }
     }
-    @State private var approvingTodos: Set<String> = []
+    @State private var updatingTodos: Set<String> = []
     @State private var actionError: String?
 
     private struct ScopedItem<Item: Identifiable & Sendable>: Identifiable, Sendable {
@@ -221,25 +221,27 @@ struct FleetTodosView: View {
             todo: scoped.item,
             parent: parent,
             rowIdentifier: "todos.botTodo.\(scoped.id)",
-            approving: approvingTodos.contains(scoped.id),
+            updating: updatingTodos.contains(scoped.id),
             highlightAllStatuses: false,
             showETA: true,
             showFailedDetail: false,
-            borderedApproveButton: false,
-            onApprove: {
-                Task { await approveTodo(scoped) }
+            onReopen: {
+                Task { await transitionTodo(scoped, to: "in_progress") }
+            },
+            onDismiss: {
+                Task { await transitionTodo(scoped, to: "dismissed") }
             }
         )
         .padding(10)
         .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private func approveTodo(_ scoped: ScopedItem<FleetBotTodo>) async {
-        guard approvingTodos.insert(scoped.id).inserted else { return }
+    private func transitionTodo(_ scoped: ScopedItem<FleetBotTodo>, to status: String) async {
+        guard updatingTodos.insert(scoped.id).inserted else { return }
         actionError = nil
-        defer { approvingTodos.remove(scoped.id) }
+        defer { updatingTodos.remove(scoped.id) }
         do {
-            try await store.updateTodo(scoped.item, status: "done", on: scoped.server)
+            try await store.updateTodo(scoped.item, status: status, on: scoped.server)
         } catch {
             actionError = error.localizedDescription
         }

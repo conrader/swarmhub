@@ -15,8 +15,8 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Query, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
-    response::{Html, IntoResponse, Response},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -505,34 +505,21 @@ async fn start_oauth(
 }
 
 fn render_callback_response(outcome: Result<String, String>) -> Response {
-    let (status, html) = match outcome {
-        Ok(email) => (
-            StatusCode::OK,
-            format!(
-                "<!doctype html><meta charset=utf-8><title>Google Calendar connected</title>\
-                 <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}}h1{{font-size:22px}}p{{color:#515154;line-height:1.5}}</style>\
-                 <h1>Google Calendar connected</h1>\
-                 <p>Connected <strong>{}</strong> to SwarmHub. You may close this tab and return to SwarmHub Integrations.</p>",
-                escape_html(&email)
-            ),
+    use crate::integration_page::{self, Service};
+    match outcome {
+        Ok(email) => integration_page::connected(
+            Service::Calendar,
+            "Google Calendar connected",
+            Some(&email),
+            "You can close this tab. In SwarmHub, open Integrations to choose which bots can use it.",
         ),
-        Err(reason) => (
-            StatusCode::OK,
-            format!(
-                "<!doctype html><meta charset=utf-8><title>Google Calendar setup incomplete</title>\
-                 <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}}h1{{font-size:22px}}p{{color:#515154;line-height:1.5}}</style>\
-                 <h1>Google Calendar setup incomplete</h1>\
-                 <p>{}</p><p>Close this tab, return to SwarmHub, and try again.</p>",
-                escape_html(&reason)
-            ),
+        Err(reason) => integration_page::incomplete(
+            Service::Calendar,
+            "Google Calendar setup incomplete",
+            &reason,
+            "Close this tab, return to Integrations in SwarmHub and try again.",
         ),
-    };
-    let mut response = (status, Html(html)).into_response();
-    response.headers_mut().insert(
-        HeaderName::from_static("referrer-policy"),
-        HeaderValue::from_static("no-referrer"),
-    );
-    response
+    }
 }
 
 pub(crate) async fn finish_oauth_callback(
@@ -826,21 +813,6 @@ fn sanitize_error_token(raw: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
         .take(64)
         .collect()
-}
-
-fn escape_html(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

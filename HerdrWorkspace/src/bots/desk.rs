@@ -494,10 +494,26 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
         }
         action @ (Ask::TodoStart { .. } | Ask::TodoReview { .. } | Ask::TodoDone { .. }
             | Ask::TodoFail { .. } | Ask::TodoDismiss { .. }) => {
-            use super::todos::{TodoPatch, patch};
+            use super::todos::{TodoPatch, format_review_request, patch};
             let (id, status, detail, force, message) = match action {
                 Ask::TodoStart { id, force } => (id, "in_progress", None, force, format!("Started #todo-{id}.")),
-                Ask::TodoReview { id, detail } => (id, "in_review", detail, false, format!("#todo-{id} is awaiting person approval.")),
+                Ask::TodoReview { id, reviewer, detail } => {
+                    match format_review_request(
+                        ctx.db,
+                        &bot.id,
+                        reviewer.as_deref(),
+                        detail.as_deref(),
+                    )? {
+                        Ok((reviewer_label, formatted_detail)) => (
+                            id,
+                            "in_review",
+                            Some(formatted_detail),
+                            false,
+                            format!("#todo-{id} is in_review awaiting verification by {reviewer_label}."),
+                        ),
+                        Err(why) => return Ok(Err(why)),
+                    }
+                }
                 Ask::TodoDone { id } => (id, "done", None, false, format!("Completed #todo-{id}.")),
                 Ask::TodoFail { id, reason } => (id, "failed", Some(reason), false, format!("Marked #todo-{id} failed.")),
                 Ask::TodoDismiss { id } => (id, "dismissed", None, false, format!("Dismissed #todo-{id}.")),

@@ -94,3 +94,8 @@
 "Fold the message" = "Fold the message";
 "Folded" = "Folded";
 "Unfolded" = "Unfolded";
+"Reopen" = "Reopen";
+"Reopen %@" = "Reopen %@";
+"Dismiss" = "Dismiss";
+"Dismiss %@" = "Dismiss %@";
+"More" = "More";

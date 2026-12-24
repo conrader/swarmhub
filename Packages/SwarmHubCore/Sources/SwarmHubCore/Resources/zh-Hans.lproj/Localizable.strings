@@ -94,3 +94,8 @@
 "Fold the message" = "折叠消息";
 "Folded" = "已折叠";
 "Unfolded" = "已展开";
+"Reopen" = "重新打开";
+"Reopen %@" = "重新打开 %@";
+"Dismiss" = "忽略";
+"Dismiss %@" = "忽略 %@";
+"More" = "更多";

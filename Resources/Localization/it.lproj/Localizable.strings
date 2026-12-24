@@ -327,3 +327,12 @@
 "By Integration" = "Per integrazione";
 "By Bot" = "Per bot";
 "Reconnect" = "Riconnetti";
+"The bot is answering now. Try again when it finishes." = "Il bot sta rispondendo ora. Riprova quando avrà finito.";
+"A helper (%@) is still working. Try again when it finishes." = "Un assistente (%@) sta ancora lavorando. Riprova quando avrà finito.";
+"A helper is still working. Try again when it finishes." = "Un assistente sta ancora lavorando. Riprova quando avrà finito.";
+"The connection to the server was lost. Try again once it reconnects." = "La connessione al server è andata persa. Riprova quando si riconnette.";
+"New messages kept arriving while preparing the summary. Try again when the chat is quiet." = "Hanno continuato ad arrivare nuovi messaggi durante la preparazione del riepilogo. Riprova quando la chat è inattiva.";
+"This chat is no longer on the same server." = "Questa chat non si trova più sullo stesso server.";
+"This chat has no completed exchanges to summarize." = "Questa chat non ha scambi completati da riepilogare.";
+"A chat summary is already in progress." = "È già in corso un riepilogo della chat.";
+"The summary timed out. Try again." = "Tempo scaduto per il riepilogo. Riprova.";

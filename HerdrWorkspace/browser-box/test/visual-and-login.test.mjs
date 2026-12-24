@@ -80,7 +80,7 @@ test("querySavedLoginsForOrigin enforces strict exact-origin match and skips bla
   const { dir, file } = createTempLoginDb([
     {
       signon_realm: "https://accounts.google.com/",
-      username: "konrad@example.com",
+      username: "alex@example.com",
       password: "google-secret-1",
       date_last_used: 200,
     },
@@ -117,7 +117,7 @@ test("querySavedLoginsForOrigin enforces strict exact-origin match and skips bla
     const matches = querySavedLoginsForOrigin(file, "https://accounts.google.com/v3/signin");
     assert.deepEqual(
       matches.map((m) => m.username),
-      ["konrad@example.com", "work@example.com"],
+      ["alex@example.com", "work@example.com"],
     );
     assert.equal(matches[0].password, "google-secret-1");
 
@@ -191,7 +191,7 @@ test("describeToolCall and formatFillSavedLoginResult produce clean atomic messa
     filled: false,
     reason: "no_password_field",
     origin: "https://accounts.google.com",
-    usernames: ["konrad@example.com"],
+    usernames: ["alex@example.com"],
   });
   assert.equal(res.isError, false);
   assert.match(res.text, /No visible password field/);
@@ -203,7 +203,7 @@ test("end-to-end visual proxy + mcp-proxy: blind login, narration priority, and 
   const { dir, file: loginDbFile } = createTempLoginDb([
     {
       signon_realm: "https://accounts.google.com/",
-      username: "konrad@example.com",
+      username: "alex@example.com",
       password: secretPassword,
       date_last_used: 500,
     },
@@ -260,7 +260,7 @@ test("end-to-end visual proxy + mcp-proxy: blind login, narration priority, and 
                 hasPasswordField: pageState.hasPasswordField,
                 pwRect: pageState.hasPasswordField ? { x: 400, y: 300 } : null,
                 userInputEmpty: false,
-                pageHintText: "konrad@example.com",
+                pageHintText: "alex@example.com",
               },
             },
           };

@@ -94,3 +94,8 @@
 "Fold the message" = "Recolher a mensagem";
 "Folded" = "Recolhido";
 "Unfolded" = "Expandido";
+"Reopen" = "Reabrir";
+"Reopen %@" = "Reabrir %@";
+"Dismiss" = "Dispensar";
+"Dismiss %@" = "Dispensar %@";
+"More" = "Mais";

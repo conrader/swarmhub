@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.253 (build 287)
+
+- Lets a bot save an email as a draft in your Gmail, also as a reply in an existing conversation, without sending it. Reconnect Gmail once in Settings > Integrations to allow it.
+- Removes the Approve button from Todos: bots, the main bot or a review helper check each other's work. You can still reopen or dismiss a Todo, and work that a bot is reviewing no longer appears under items that need attention.
+- Closes a helper's review Todo by itself once its bot has taken over the result, and returns it to the bot when the review found problems.
+- Fixes "Summarize and start fresh" stopping with "The chat changed" on a quiet chat, includes messages that arrive while it works, and gives a clear reason when it cannot finish.
+- Gives every page shown after connecting Gmail, Google Drive or Google Calendar one clear design, in light and dark.
+- Pairs with workspace server 0.2.157.
+
 ## 0.8.252 (build 286)
 
 - Adds localization in 12 languages across macOS and iOS, including English, Polish, German, Spanish, French, Italian, Portuguese (Brazil), Dutch, Ukrainian, Japanese, Korean, and Simplified Chinese.

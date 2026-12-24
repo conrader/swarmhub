@@ -327,3 +327,12 @@
 "By Integration" = "연동별";
 "By Bot" = "봇별";
 "Reconnect" = "다시 연결";
+"The bot is answering now. Try again when it finishes." = "봇이 지금 답변 중입니다. 완료된 후 다시 시도해 주세요.";
+"A helper (%@) is still working. Try again when it finishes." = "헬퍼(%@)가 아직 작업 중입니다. 완료된 후 다시 시도해 주세요.";
+"A helper is still working. Try again when it finishes." = "헬퍼가 아직 작업 중입니다. 완료된 후 다시 시도해 주세요.";
+"The connection to the server was lost. Try again once it reconnects." = "서버와의 연결이 끊어졌습니다. 다시 연결된 후 시도해 주세요.";
+"New messages kept arriving while preparing the summary. Try again when the chat is quiet." = "요약을 준비하는 동안 새 메시지가 계속 도착했습니다. 채팅이 조용할 때 다시 시도해 주세요.";
+"This chat is no longer on the same server." = "이 채팅은 더 이상 같은 서버에 있지 않습니다.";
+"This chat has no completed exchanges to summarize." = "이 채팅에는 요약할 완료된 대화가 없습니다.";
+"A chat summary is already in progress." = "채팅 요약이 이미 진행 중입니다.";
+"The summary timed out. Try again." = "요약 시간이 초과되었습니다. 다시 시도해 주세요.";

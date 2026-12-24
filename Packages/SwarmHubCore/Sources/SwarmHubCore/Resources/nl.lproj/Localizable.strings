@@ -94,3 +94,8 @@
 "Fold the message" = "Bericht inklappen";
 "Folded" = "Ingeklapt";
 "Unfolded" = "Uitgeklapt";
+"Reopen" = "Heropenen";
+"Reopen %@" = "%@ heropenen";
+"Dismiss" = "Sluiten";
+"Dismiss %@" = "%@ sluiten";
+"More" = "Meer";

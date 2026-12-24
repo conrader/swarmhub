@@ -63,7 +63,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot todo add [--eta ETA] [--active] [--parent ID] [--depends-on IDS] [--detail DETAIL] TITLE   add a queued (or --active) todo
   swarmhub-herdr bot todo start [--force] ID          mark a todo in_progress
   swarmhub-herdr bot todo plan -            create a todo plan from JSON on stdin
-  swarmhub-herdr bot todo review [--detail DETAIL] ID  await person approval
+  swarmhub-herdr bot todo review --reviewer NAME [--detail DETAIL] ID  await verification by another bot, Jarvis, or review helper
   swarmhub-herdr bot todo done ID           mark a todo done
   swarmhub-herdr bot todo fail ID REASON    mark a todo failed with a reason
   swarmhub-herdr bot todo dismiss ID        dismiss a todo
@@ -336,6 +336,8 @@ pub(crate) enum Ask {
     },
     TodoReview {
         id: i64,
+        #[serde(default)]
+        reviewer: Option<String>,
         detail: Option<String>,
     },
     TodoDone {
@@ -1042,7 +1044,7 @@ fn parse(
             }
         }
         ("bot", "todo") => {
-            const TODO_USAGE: &str = "Use bot todo add [--eta ETA] [--active] [--parent ID] [--depends-on IDS] [--detail DETAIL] TITLE, plan -, start [--force] ID, review [--detail DETAIL] ID, done ID, fail ID REASON, dismiss ID, or list.";
+            const TODO_USAGE: &str = "Use bot todo add [--eta ETA] [--active] [--parent ID] [--depends-on IDS] [--detail DETAIL] TITLE, plan -, start [--force] ID, review --reviewer NAME [--detail DETAIL] ID, done ID, fail ID REASON, dismiss ID, or list.";
             match rest {
                 ["list"] => Ask::TodoList,
                 ["plan", "-"] => {
@@ -1071,10 +1073,23 @@ fn parse(
                 },
                 ["review", number] => Ask::TodoReview {
                     id: todo_id(Some(number))?,
+                    reviewer: None,
+                    detail: None,
+                },
+                ["review", "--reviewer", reviewer, number] => Ask::TodoReview {
+                    id: todo_id(Some(number))?,
+                    reviewer: Some((*reviewer).into()),
                     detail: None,
                 },
                 ["review", "--detail", detail, number] => Ask::TodoReview {
                     id: todo_id(Some(number))?,
+                    reviewer: None,
+                    detail: Some((*detail).into()),
+                },
+                ["review", "--reviewer", reviewer, "--detail", detail, number]
+                | ["review", "--detail", detail, "--reviewer", reviewer, number] => Ask::TodoReview {
+                    id: todo_id(Some(number))?,
+                    reviewer: Some((*reviewer).into()),
                     detail: Some((*detail).into()),
                 },
                 ["done", number] => Ask::TodoDone {
@@ -1828,9 +1843,18 @@ mod tests {
             Ask::TodoStart { id: 4, force: true }
         );
         assert_eq!(
+            ask("bot", "todo review --reviewer Jarvis --detail check 4"),
+            Ask::TodoReview {
+                id: 4,
+                reviewer: Some("Jarvis".into()),
+                detail: Some("check".into()),
+            }
+        );
+        assert_eq!(
             ask("bot", "todo review --detail approved? 4"),
             Ask::TodoReview {
                 id: 4,
+                reviewer: None,
                 detail: Some("approved?".into())
             }
         );

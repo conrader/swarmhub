@@ -57,6 +57,7 @@ mod antigravity_reaper;
 mod github_project;
 mod grok_import;
 mod group_forms;
+mod integration_page;
 mod group_handoffs;
 mod group_preview;
 mod group_routes;
@@ -394,6 +395,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if command == "holder" {
             return holder::cli();
+        }
+        if command == "cleanup-helper-todos" {
+            return bots::todos::cleanup_cli();
         }
         if let Some(program) = command.to_str().and_then(|s| s.strip_prefix("run-")) {
             ai_accounts::apply_template_home(program)?;
@@ -961,21 +965,12 @@ async fn google_oauth_callback(
             Ok(PendingTake::NotFound) | Err(_) => {}
         }
     }
-    let mut response = (
-        StatusCode::OK,
-        Html(
-            "<!doctype html><meta charset=utf-8><title>Google sign-in incomplete</title>\
-             <style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}h1{font-size:22px}p{color:#515154;line-height:1.5}</style>\
-             <h1>Google sign-in incomplete</h1>\
-             <p>This Google OAuth link has expired, was cancelled, or was already used. Return to SwarmHub Integrations and try connecting again.</p>",
-        ),
+    integration_page::incomplete(
+        integration_page::Service::Google,
+        "Google sign-in incomplete",
+        "This sign-in link has expired, was cancelled, or was already used.",
+        "Close this tab, return to Integrations in SwarmHub and try again.",
     )
-        .into_response();
-    response.headers_mut().insert(
-        header::REFERRER_POLICY,
-        header::HeaderValue::from_static("no-referrer"),
-    );
-    response
 }
 
 async fn local_browser(State(state): State<Workspace>, request: Request, next: Next) -> Response {

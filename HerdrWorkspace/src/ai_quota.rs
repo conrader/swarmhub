@@ -1703,7 +1703,7 @@ mod tests {
         let default_codex_auth = dir.path().join("default-codex-auth.json");
         let default_uuid = "9b626512-c590-4d67-9773-5573042f6233";
         let default_jwt = make_jwt(json!({
-            "email": "konrad@example.com",
+            "email": "alex@example.com",
             "https://api.openai.com/auth": {"chatgpt_account_id": default_uuid}
         }));
         std::fs::write(&default_codex_auth, serde_json::to_vec(&json!({
@@ -1780,7 +1780,7 @@ mod tests {
         assert!(!serialized.contains("secret-access-token") && !serialized.contains("secret-refresh-token") && !serialized.contains("fake-signature"));
 
         let default_codex = rows.iter().find(|q| q.provider == "Codex" && q.template.is_none()).unwrap();
-        assert_eq!(default_codex.account_email.as_deref(), Some("konrad@example.com"));
+        assert_eq!(default_codex.account_email.as_deref(), Some("alex@example.com"));
 
         let managed_codex = rows.iter().find(|q| q.template.as_deref() == Some("swarmhub-codex-aabbcc112233")).unwrap();
         assert_eq!(managed_codex.account_label.as_deref(), Some("Team Codex"));

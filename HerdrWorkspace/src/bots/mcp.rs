@@ -163,21 +163,22 @@ fn has_launch_key(key: Option<&str>) -> bool {
     key.is_some_and(|key| !key.is_empty())
 }
 
-fn session_tool_caps(launch_key: Option<&str>) -> (bool, bool, bool) {
+fn session_tool_caps(launch_key: Option<&str>) -> (bool, bool, bool, bool) {
     let Some(launch) = launch_key.filter(|k| !k.is_empty()) else {
-        return (false, false, false);
+        return (false, false, false, false);
     };
     let episodic_remote = crate::episodic_memory::is_feature_enabled();
     let Some(path) = std::env::var_os("SWARMHUB_JOURNAL").filter(|p| !p.is_empty()) else {
         // Remote spool sessions without local DB access rely on server-side grant enforcement.
-        return (true, true, episodic_remote);
+        return (true, true, true, episodic_remote);
     };
     let Ok(db) = crate::history::connection(std::path::Path::new(&path)) else {
-        return (true, true, episodic_remote);
+        return (true, true, true, episodic_remote);
     };
-    let (gmail_read, gmail_send) = crate::gmail_integration::gmail_mcp_caps_for_launch(&db, launch);
+    let (gmail_read, gmail_draft, gmail_send) =
+        crate::gmail_integration::gmail_mcp_caps_for_launch(&db, launch);
     let episodic = crate::episodic_memory::mcp_enabled_for_launch(&db, launch);
-    (gmail_read, gmail_send, episodic)
+    (gmail_read, gmail_draft, gmail_send, episodic)
 }
 
 /// Handles one parsed JSON-RPC 2.0 message. Returns `None` for notifications (no `id`).
@@ -187,7 +188,7 @@ pub(crate) fn handle_message(
     tools_enabled: bool,
     exec: &dyn Fn(Action) -> Result<String, String>,
 ) -> Option<Value> {
-    handle_message_with_gmail_caps(message, tools_enabled, true, true, exec)
+    handle_message_with_gmail_caps(message, tools_enabled, true, true, true, exec)
 }
 
 #[cfg(test)]
@@ -195,13 +196,14 @@ pub(super) fn handle_message_with_gmail_caps(
     message: &Value,
     tools_enabled: bool,
     include_gmail_read: bool,
+    include_gmail_draft: bool,
     include_gmail_send: bool,
     exec: &dyn Fn(Action) -> Result<String, String>,
 ) -> Option<Value> {
     handle_message_with_caps_resolver(
         message,
         tools_enabled,
-        &|| (include_gmail_read, include_gmail_send, true),
+        &|| (include_gmail_read, include_gmail_draft, include_gmail_send, true),
         exec,
     )
 }
@@ -209,7 +211,7 @@ pub(super) fn handle_message_with_gmail_caps(
 fn handle_message_with_caps_resolver(
     message: &Value,
     tools_enabled: bool,
-    tool_caps: &dyn Fn() -> (bool, bool, bool),
+    tool_caps: &dyn Fn() -> (bool, bool, bool, bool),
     exec: &dyn Fn(Action) -> Result<String, String>,
 ) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -247,12 +249,14 @@ fn handle_message_with_caps_resolver(
             rpc_result(id, tool_err("SwarmHub MCP tools require an enabled SwarmHub launch.".into()))
         }
         "tools/list" => {
-            let (include_gmail_read, include_gmail_send, include_episodic_memory) = tool_caps();
+            let (include_gmail_read, include_gmail_draft, include_gmail_send, include_episodic_memory) =
+                tool_caps();
             rpc_result(
                 id,
                 json!({
                     "tools": tool_definitions_for(
                         include_gmail_read,
+                        include_gmail_draft,
                         include_gmail_send,
                         include_episodic_memory,
                     )
@@ -796,6 +800,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         },
         "todo_review" => cli::Ask::TodoReview {
             id: required_id(args, "id")?,
+            reviewer: optional_todo_arg(args, "reviewer")?,
             detail: optional_todo_arg(args, "detail")?,
         },
         "todo_done" => cli::Ask::TodoDone {
@@ -1349,6 +1354,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
 
 fn tool_definitions_for(
     include_gmail_read: bool,
+    include_gmail_draft: bool,
     include_gmail_send: bool,
     include_episodic_memory: bool,
 ) -> Value {
@@ -1488,10 +1494,14 @@ fn tool_definitions_for(
         },
         {
             "name": "todo_review",
-            "description": "Mark a task as awaiting person approval.",
+            "description": "Mark a task in_review for verification by another bot, Jarvis, or a review helper — never for person approval. Must name the reviewer via `reviewer` (or in `detail`). Bots verify and close their own work with `todo_done`.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"id": {"type": "integer", "minimum": 1}, "detail": {"type": "string"}},
+                "properties": {
+                    "id": {"type": "integer", "minimum": 1},
+                    "reviewer": {"type": "string", "description": "Name of the peer bot, Jarvis, or review helper checking this task (never the person)."},
+                    "detail": {"type": "string", "description": "What the named reviewer should check."}
+                },
                 "required": ["id"],
                 "additionalProperties": false
             }
@@ -2376,6 +2386,7 @@ fn tool_definitions_for(
     tools.as_array_mut().unwrap().extend(crate::gdrive_integration::tool_definitions());
     tools.as_array_mut().unwrap().extend(crate::gmail_integration::mcp_definitions_for_caps(
         include_gmail_read,
+        include_gmail_draft,
         include_gmail_send,
     ));
     tools.as_array_mut().unwrap().extend(crate::whatsapp_integration::mcp_definitions());
@@ -2388,7 +2399,7 @@ fn tool_definitions_for(
 
 #[cfg(test)]
 fn tool_definitions() -> Value {
-    tool_definitions_for(true, true, true)
+    tool_definitions_for(true, true, true, true)
 }
 
 #[cfg(test)]
@@ -2541,12 +2552,40 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 115);
+        assert_eq!(tools.len(), 116);
+
+        let listed_none = handle_message_with_gmail_caps(
+            &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
+            true,
+            false,
+            false,
+            false,
+            &noop,
+        )
+        .unwrap();
+        let none_names: Vec<&str> = listed_none["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(none_names.len(), 110);
+        for omitted in [
+            "gmail_search",
+            "gmail_read",
+            "gmail_thread",
+            "gmail_wait_code",
+            "gmail_draft",
+            "gmail_send",
+        ] {
+            assert!(!none_names.contains(&omitted), "expected {omitted} omitted when ungranted");
+        }
 
         let listed_draft_only = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":22,"method":"tools/list"}),
             true,
             false,
+            true,
             false,
             &noop,
         )
@@ -2557,7 +2596,8 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 110);
+        assert_eq!(draft_names.len(), 111);
+        assert!(draft_names.contains(&"gmail_draft"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
         }
@@ -2566,6 +2606,7 @@ mod tests {
             &json!({"jsonrpc":"2.0","id":23,"method":"tools/list"}),
             true,
             false,
+            true,
             true,
             &noop,
         )
@@ -2576,7 +2617,8 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 111);
+        assert_eq!(send_only_names.len(), 112);
+        assert!(send_only_names.contains(&"gmail_draft"));
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
             assert!(!send_only_names.contains(&omitted), "expected {omitted} omitted for send_only");
@@ -2606,6 +2648,8 @@ mod tests {
             "gmail_read",
             "gmail_thread",
             "gmail_wait_code",
+            "gmail_draft",
+            "gmail_send",
             "whatsapp_chats",
             "whatsapp_search",
             "whatsapp_read",
@@ -2871,10 +2915,11 @@ mod tests {
             ),
             (
                 "todo_review",
-                json!({"id":8,"detail":"Approve the stills"}),
+                json!({"id":8,"reviewer":"Jarvis","detail":"Check the stills"}),
                 TodoReview {
                     id: 8,
-                    detail: Some("Approve the stills".into()),
+                    reviewer: Some("Jarvis".into()),
+                    detail: Some("Check the stills".into()),
                 },
             ),
             ("todo_list", json!({}), TodoList),
@@ -3529,7 +3574,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let resolver = || {
             calls.fetch_add(1, Ordering::SeqCst);
-            (false, true, true)
+            (false, true, true, true)
         };
         let noop = |_: Action| Ok("ok".into());
 
