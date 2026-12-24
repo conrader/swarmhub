@@ -1,6 +1,6 @@
 /* SwarmHub localization (es) — InfoPlist.strings */
 
-"NSMicrophoneUsageDescription" = "SwarmHub graba tu micrófono durante reuniones y notas de voz solo cuando inicias una grabación explícitamente.";
+"NSMicrophoneUsageDescription" = "SwarmHub graba tu micrófono durante reuniones, mensajes de voz y notas de voz solo cuando inicias una grabación explícitamente.";
 "NSAudioCaptureUsageDescription" = "SwarmHub captura el audio del sistema durante las llamadas mediante CoreAudio Process Tap de solo audio (sin grabación de pantalla) solo cuando inicias explícitamente una grabación.";
 "NSBluetoothAlwaysUsageDescription" = "SwarmHub usa Bluetooth para la verificación de proximidad de llaves de acceso FIDO2 «Iniciar sesión con iPhone» en Browser Box.";
 "NSLocalNetworkUsageDescription" = "SwarmHub se conecta a un servidor Herdr en tu red local solo cuando añades uno en Ajustes.";

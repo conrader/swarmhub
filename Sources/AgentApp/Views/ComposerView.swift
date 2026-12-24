@@ -51,6 +51,9 @@ struct ComposerView: View {
     var voiceMemo: QuickVoiceMemoController? = nil
     var voiceMemoTargetBotID: UUID? = nil
     var onDeliverVoiceMemo: ((QuickVoiceMemoResult) -> Void)? = nil
+    var voiceMessage: VoiceMessageController? = nil
+    var voiceMessageTarget: VoiceMessageTarget? = nil
+    var voiceMessageTargetName: ((VoiceMessageTarget) -> String?)? = nil
     /// Permanent compact bottom bar rendered inside the composer card (selected model + live AI quota).
     var statusBar: AnyView? = nil
     @State private var slashMenu = SlashMenu()
@@ -317,6 +320,13 @@ struct ComposerView: View {
                     }
                 }
             }
+            if let voiceMessage, let voiceMessageTarget {
+                VoiceMessageActiveBar(
+                    controller: voiceMessage,
+                    currentTarget: voiceMessageTarget,
+                    targetName: voiceMessageTargetName
+                )
+            }
             if let voiceMemo {
                 QuickVoiceMemoComposerControl(voiceMemo: voiceMemo, targetBotID: voiceMemoTargetBotID, onDeliver: onDeliverVoiceMemo)
             }
@@ -410,6 +420,9 @@ struct ComposerView: View {
 
     private var primaryActions: some View {
         HStack(spacing: ComposerMetrics.spacing) {
+            if let voiceMessage, let voiceMessageTarget {
+                VoiceMessageMicButton(controller: voiceMessage, target: voiceMessageTarget)
+            }
             if actions.showsFollowUpChoices {
                 if actions.showsSteerPill {
                     Button("Steer now") { submit() }

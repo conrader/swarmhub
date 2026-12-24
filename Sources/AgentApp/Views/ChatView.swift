@@ -716,6 +716,9 @@ private struct ChatComposerHost: View {
                              _ = await store.deliverVoiceMemo(result, to: bot, recorder: store.meetingRecorder)
                          }
                      },
+                     voiceMessage: store.voiceMessage,
+                     voiceMessageTarget: .bot(bot.id),
+                     voiceMessageTargetName: { store.voiceMessageTargetName(for: $0) },
                      statusBar: composerStatusBar)
     }
 

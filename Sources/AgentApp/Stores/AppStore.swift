@@ -534,6 +534,7 @@ import AppKit
         }
         return MeetingRecorderController(uploader: uploader, recordingsDirectory: dir)
     }()
+    lazy var voiceMessage: VoiceMessageController = makeVoiceMessageController()
     /// The clock (tests set it).
     var now: () -> Date = { .now }
     /// Waits before a user's turn that never left the Mac is sent again (none in tests unless a test sets them), and the

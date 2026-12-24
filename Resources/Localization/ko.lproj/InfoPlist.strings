@@ -1,6 +1,6 @@
 /* SwarmHub localization (ko) — InfoPlist.strings */
 
-"NSMicrophoneUsageDescription" = "SwarmHub는 사용자가 직접 녹음을 시작할 때만 회의 및 음성 메모를 위해 마이크를 녹음합니다.";
+"NSMicrophoneUsageDescription" = "SwarmHub는 사용자가 직접 녹음을 시작할 때만 회의, 음성 메시지 및 음성 메모를 위해 마이크를 녹음합니다.";
 "NSAudioCaptureUsageDescription" = "SwarmHub는 통화 녹음을 직접 시작할 때만 오디오 전용 CoreAudio Process Tap(화면 녹화 없음)을 사용해 시스템 오디오를 캡처합니다.";
 "NSBluetoothAlwaysUsageDescription" = "SwarmHub는 Browser Box에서 FIDO2 “iPhone으로 로그인” 패스키 근접 확인을 위해 Bluetooth를 사용합니다.";
 "NSLocalNetworkUsageDescription" = "SwarmHub는 설정에서 추가한 경우에만 로컬 네트워크의 Herdr 서버에 연결합니다.";
