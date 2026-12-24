@@ -4809,7 +4809,23 @@ mod tests {
         assert!(deadline >= before + Duration::from_secs(60));
         let fallback = mission_agents(&w, &mut retry).await;
         assert_eq!(retry, Some(deadline), "another Core failure would reset the deadline");
-        assert_eq!(crate::bots::write(&history, |ctx| missions::advance(ctx, fallback.as_deref(), false)).unwrap(), 1);
+        // Test at simulated UTC times inside (03:00Z) and outside (12:00Z) the 23:00–07:00
+        // quiet hours added for the main bot's self-timer heartbeat.
+        let day = (crate::history::now() / 86_400_000 + 2) * 86_400_000;
+        let quiet_utc = day + 3 * 3_600_000;
+        let waking_utc = day + 12 * 3_600_000;
+        let mut quiet_admitted = usize::MAX;
+        testing::at(&history, quiet_utc, &Settings::default(), |ctx| {
+            quiet_admitted = missions::advance(ctx, fallback.as_deref(), false)?;
+            Ok(())
+        });
+        assert_eq!(quiet_admitted, 0);
+        let mut waking_admitted = usize::MAX;
+        testing::at(&history, waking_utc, &Settings::default(), |ctx| {
+            waking_admitted = missions::advance(ctx, fallback.as_deref(), false)?;
+            Ok(())
+        });
+        assert_eq!(waking_admitted, 1);
     }
 
     #[test]
