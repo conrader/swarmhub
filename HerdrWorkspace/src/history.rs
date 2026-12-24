@@ -2211,7 +2211,7 @@ pub(crate) fn migrate(
             } else {
                 db.execute_batch(script)?;
             }
-        } else if matches!(target, 139 | 140 | 148 | 149 | 151 | 169 | 174) {
+        } else if matches!(target, 139 | 140 | 148 | 149 | 151 | 169 | 174 | 176) {
             // A historical migration may be replayed and reset user_version while keeping newer columns.
             let mut sql = String::new();
             for line in script.lines() {
