@@ -21,10 +21,12 @@ use std::{
 pub struct History(Arc<Store>);
 
 struct Store {
-    db: Mutex<Connection>,
+    // Drop read-only connections before the read-write connection so SQLite
+    // can cleanly checkpoint the WAL when the last handle to History closes.
     readers: Mutex<Vec<Connection>>,
     // SQLite data_version values are comparable only on the same connection.
     revision_reader: Mutex<Connection>,
+    db: Mutex<Connection>,
     helper_views: crate::helpers::ViewCache,
     bots_cache: crate::bots::BotsCache,
     read_slots: Arc<tokio::sync::Semaphore>,
@@ -295,6 +297,10 @@ impl History {
                 "SwarmHub requires SQLite 3.51.3 or newer for its workspace journal.".into(),
             );
         }
+        let version: usize = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > latest_version() {
+            return Err("This workspace database was created by a newer version.".into());
+        }
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         if mode != "wal" {
             return Err(
@@ -358,14 +364,13 @@ impl History {
             "UPDATE approvals SET state='terminal',resolved_ms=?1 WHERE state='pending'",
             [now()],
         )?;
+        // Keep revision_reader unattached until changes()/signature() is used so
+        // callers that only open History do not hold an extra WAL reader.
         let revision_reader = open_reader(&file)?;
-        let initial_sig: i64 = revision_reader
-            .query_row("PRAGMA data_version", [], |row| row.get(0))
-            .unwrap_or(0);
         Ok(Self(Arc::new(Store {
-            db: Mutex::new(db),
             readers: Mutex::default(),
             revision_reader: Mutex::new(revision_reader),
+            db: Mutex::new(db),
             helper_views: Default::default(),
             bots_cache: Default::default(),
             read_slots: Arc::new(tokio::sync::Semaphore::new(CACHED_READERS)),
@@ -374,7 +379,7 @@ impl History {
             _lock: lock,
             changed: tokio::sync::watch::Sender::new(0),
             watching_changes: AtomicBool::new(false),
-            last_seen_sig: AtomicI64::new(initial_sig),
+            last_seen_sig: AtomicI64::new(0),
             note_vectors: crate::project_notes::VectorCache::default(),
         })))
     }
