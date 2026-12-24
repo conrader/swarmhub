@@ -61,6 +61,9 @@ struct RootView: View {
         }
         .onChange(of: phase, initial: true) { _, next in
             PhoneAvatarActivity.shared.update(sceneActive: next == .active)
+            if next == .background {
+                store.handleAppDidBackgroundVoice()
+            }
             if next != .active {
                 needsForegroundRefresh = true
                 store.flushAllHeldBursts()

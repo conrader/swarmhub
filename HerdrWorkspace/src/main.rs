@@ -128,6 +128,7 @@ mod transcripts;
 mod triggers;
 mod update;
 mod vault;
+mod voice;
 mod warm;
 mod webdav;
 mod whatsapp_bridge;
@@ -682,6 +683,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(pages::routes())
         .merge(project_notes::routes())
         .merge(meetings::routes())
+        .merge(voice::routes())
         .merge(page_share::routes())
         .merge(pdf_assets::routes())
         .merge(search::routes())
@@ -4991,6 +4993,60 @@ mod steer_turn_tests {
             .await;
         drop(writer);
         assert_eq!(response.unwrap().status(), StatusCode::OK);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn voice_transcribe_route_requires_workspace_token() {
+        let (root, history) = crate::bots::testing::journal(&[]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut workspace = test_workspace(root.path().join("core.sock"), history);
+        workspace.port = address.port();
+        workspace.token = "voice-test-token".into();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, workspace_router(workspace)).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{address}/api/voice/transcribe");
+        let origin = format!("http://127.0.0.1:{}", address.port());
+        // Without Origin or remote-client auth, middleware refuses with 403.
+        let no_origin = client
+            .post(&url)
+            .header("Content-Type", "multipart/form-data; boundary=B")
+            .body("--B--\r\n")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_origin.status(), StatusCode::FORBIDDEN);
+
+        // With same-origin header but no Bearer token, middleware refuses with 401.
+        let unauth = client
+            .post(&url)
+            .header("Origin", &origin)
+            .header("Content-Type", "multipart/form-data; boundary=B")
+            .body("--B--\r\n")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // With same-origin header and valid Bearer token, request reaches the voice handler.
+        let authed = client
+            .post(&url)
+            .header("Origin", &origin)
+            .bearer_auth("voice-test-token")
+            .header("Content-Type", "multipart/form-data; boundary=B")
+            .body("--B--\r\n")
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            authed.status() == StatusCode::SERVICE_UNAVAILABLE
+                || authed.status() == StatusCode::BAD_REQUEST,
+            "unexpected status: {}",
+            authed.status()
+        );
         server.abort();
     }
 

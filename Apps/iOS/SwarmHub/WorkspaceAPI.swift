@@ -183,6 +183,12 @@ struct WorkspaceAPI: Sendable {
         catch { throw Failure.undecodable }
     }
 
+    func rawData(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (body, response) = try await data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw Failure.undecodable }
+        return (body, http)
+    }
+
     func send<T: Decodable>(_ request: URLRequest, as type: T.Type = T.self) async throws -> T {
         let (data, _) = try await response(for: request)
         return try decode(data, as: type)
