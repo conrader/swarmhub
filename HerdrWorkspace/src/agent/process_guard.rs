@@ -400,13 +400,13 @@ mod tests {
         );
         assert_eq!(
             parse_ps_line(
-                "98798   929 ??       /Users/konrad/.local/share/herdr-core/active/Herdr Core.app/Contents/MacOS/herdr-core"
+                "98798   929 ??       /Users/example/.local/share/herdr-core/active/Herdr Core.app/Contents/MacOS/herdr-core"
             ),
             Some(proc_info(
                 98798,
                 929,
                 None,
-                "/Users/konrad/.local/share/herdr-core/active/Herdr Core.app/Contents/MacOS/herdr-core"
+                "/Users/example/.local/share/herdr-core/active/Herdr Core.app/Contents/MacOS/herdr-core"
             ))
         );
         assert_eq!(
@@ -449,7 +449,7 @@ mod tests {
         let direct = vec![
             proc_info(50001, 48298, Some("ttys013"), "/bin/sh"),
             proc_info(48298, 98798, Some("ttys013"), "/Users/example/.local/bin/agy"),
-            proc_info(98798, 929, None, "/Users/konrad/Herdr Core.app/Contents/MacOS/herdr-core"),
+            proc_info(98798, 929, None, "/Users/example/Herdr Core.app/Contents/MacOS/herdr-core"),
         ];
         assert!(verify_ancestry(&direct, Some(48298), Some("/dev/ttys013"), &matcher));
         assert!(verify_ancestry(&direct, None, Some("/dev/ttys013"), &matcher));
