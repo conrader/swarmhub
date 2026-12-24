@@ -1061,6 +1061,37 @@ fn close_message(ctx: &Ctx<'_>, id: i64, state: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// When a hand-off ends while its `bot_work` remains open and is still owned by that
+/// hand-off's receiver, restores `bot_work.owner` to the receiver of the nearest
+/// still-accepted parent hand-off (`id < about.id`) in the same work.
+///
+/// Does nothing if `about` is not a hand-off, `bot_work` is not `open`, ownership was
+/// already moved elsewhere (`bot_work.owner != about.receiver`), or no earlier hand-off
+/// in the same work is still `accepted`.
+fn restore_parent_handoff_owner(ctx: &Ctx<'_>, about: &Message) -> rusqlite::Result<Option<String>> {
+    if about.kind != "handoff" {
+        return Ok(None);
+    }
+    let parent_owner: Option<String> = ctx
+        .db
+        .query_row(
+            "SELECT receiver FROM bot_messages
+             WHERE work=?1 AND kind='handoff' AND state='accepted' AND id<?2
+             ORDER BY id DESC LIMIT 1",
+            params![about.work, about.id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(parent_owner) = parent_owner else {
+        return Ok(None);
+    };
+    let updated = ctx.db.execute(
+        "UPDATE bot_work SET owner=?2 WHERE id=?1 AND state='open' AND owner=?3",
+        params![about.work, parent_owner, about.receiver],
+    )?;
+    Ok((updated > 0).then_some(parent_owner))
+}
+
 /// Records what `bot` sends back about message `about`: a row, and a line in both histories.
 fn back(
     ctx: &Ctx<'_>,
@@ -1225,17 +1256,10 @@ pub(crate) fn close(
             close_message(ctx, id, "answered")?;
             record_exchange_outcome(ctx, &about, reply, &text, false)?;
             if handoff {
-                // A delegated hand-off answered back to its sender: if the sender still holds
-                // an accepted hand-off on this work, restore ownership so it can close or
-                // re-delegate the parent hand-off instead of leaving it stranded as reassigned.
-                ctx.db.execute(
-                    "UPDATE bot_work SET owner=?2 WHERE id=?1 AND owner=?3
-                     AND EXISTS (
-                         SELECT 1 FROM bot_messages
-                         WHERE work=?1 AND kind='handoff' AND receiver=?2 AND state='accepted'
-                     )",
-                    params![about.work, about.sender, bot.id],
-                )?;
+                // A delegated hand-off answered back: if an earlier parent hand-off in this work
+                // is still accepted and this receiver still owns the work, restore ownership to
+                // the nearest still-accepted parent's receiver so it is not stranded as reassigned.
+                restore_parent_handoff_owner(ctx, &about)?;
                 super::todos::on_handoff_replied(ctx.db, &bot.id, id, ctx.now)?;
             }
             let typed = if handoff {
@@ -1269,12 +1293,20 @@ pub(crate) fn close(
             let decline = back(ctx, &about, "decline", &reason, via)?;
             close_message(ctx, id, "declined")?;
             record_exchange_outcome(ctx, &about, decline, &reason, true)?;
-            // A hand-off that was accepted and is given back: the work is the sender's again.
-            ctx.db.execute(
-                "UPDATE bot_work SET owner=?2 WHERE id=?1 AND owner=?3",
-                params![about.work, about.sender, bot.id],
-            )?;
             if about.kind == "handoff" {
+                // Restore ownership to the nearest still-accepted parent hand-off if one exists.
+                // Otherwise, only return ownership to the sender for a root hand-off (when the
+                // sender never held an earlier hand-off in this work that has since ended).
+                if restore_parent_handoff_owner(ctx, &about)?.is_none() {
+                    ctx.db.execute(
+                        "UPDATE bot_work SET owner=?2 WHERE id=?1 AND state='open' AND owner=?3
+                         AND NOT EXISTS (
+                             SELECT 1 FROM bot_messages
+                             WHERE work=?1 AND kind='handoff' AND receiver=?2 AND id<?4
+                         )",
+                        params![about.work, about.sender, bot.id, about.id],
+                    )?;
+                }
                 super::todos::on_handoff_declined(ctx.db, &bot.id, id, ctx.now)?;
             }
             let outbox = outcome(notes::declined(&bot.name, id, &kind, &reason), decline)?;
@@ -2314,20 +2346,172 @@ pub(crate) fn refresh_pending_on_session_replace(ctx: &Ctx<'_>, bot: &str) -> ru
     Ok(())
 }
 
+/// Checks whether an `accepted` hand-off whose `bot_work.owner != about.receiver` is provably
+/// stranded by an ended descendant hand-off (e.g. legacy nested hand-offs completed before owner
+/// restoration existed). If proven, restores `bot_work.owner` back to `about.receiver`, logs the
+/// repair, and returns `Ok(Some(ended_child_id))`.
+fn repair_stranded_accepted_handoff(
+    ctx: &Ctx<'_>,
+    about: &Message,
+    current_work: &Work,
+) -> rusqlite::Result<Option<i64>> {
+    if about.kind != "handoff"
+        || about.state != "accepted"
+        || current_work.state != "open"
+        || current_work.owner == about.receiver
+    {
+        return Ok(None);
+    }
+    let has_later_live_handoff: bool = ctx.db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM bot_messages
+             WHERE work=?1 AND kind='handoff' AND state IN ('open','accepted') AND id>?2
+         )",
+        params![about.work, about.id],
+        |row| row.get(0),
+    )?;
+    if has_later_live_handoff {
+        return Ok(None);
+    }
+    let latest_accepted_child: Option<(i64, String, String)> = ctx
+        .db
+        .query_row(
+            "SELECT m.id, m.receiver, m.state FROM bot_messages m
+             WHERE m.work=?1 AND m.kind='handoff' AND m.id>?2
+               AND EXISTS (
+                   SELECT 1 FROM bot_messages a
+                   WHERE a.work=?1 AND a.kind='accept' AND a.about=m.id
+               )
+             ORDER BY m.id DESC LIMIT 1",
+            params![about.work, about.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((child_id, child_receiver, child_state)) = latest_accepted_child else {
+        return Ok(None);
+    };
+    if child_receiver != current_work.owner
+        || !matches!(child_state.as_str(), "answered" | "declined" | "stopped")
+    {
+        return Ok(None);
+    }
+    let updated = ctx.db.execute(
+        "UPDATE bot_work SET owner=?2 WHERE id=?1 AND state='open' AND owner=?3",
+        params![about.work, about.receiver, current_work.owner],
+    )?;
+    if updated == 0 {
+        return Ok(None);
+    }
+    let owner_name = notes::line(&super::name_of(ctx.db, &current_work.owner));
+    let receiver_name = notes::line(&super::name_of(ctx.db, &about.receiver));
+    let note = format!(
+        "Repaired stranded owner on work #{} for accepted hand-off #{} from {} back to {} after ended sub-handoff #{} ({}).",
+        about.work, about.id, owner_name, receiver_name, child_id, child_state
+    );
+    eprintln!("SwarmHub: {note}");
+    entry(
+        ctx,
+        &about.receiver,
+        "notice",
+        &note,
+        About {
+            code: Some("handoff_owner_repaired"),
+            message: Some(about.id),
+            ..About::default()
+        },
+        false,
+        false,
+    )?;
+    Ok(Some(child_id))
+}
+
+fn drop_stale_handoff_resume(ctx: &Ctx<'_>, message_id: i64) -> rusqlite::Result<()> {
+    ctx.db.execute(
+        "UPDATE bot_outbox SET state='dropped',detail='Hand-off owner mismatch; skipped resume.'
+         WHERE id IN (SELECT outbox FROM bot_handoff_resume WHERE message=?1)
+           AND state IN ('pending','deferred')",
+        [message_id],
+    )?;
+    Ok(())
+}
+
+fn log_skipped_handoff_resume(
+    ctx: &Ctx<'_>,
+    about: &Message,
+    current_owner: &str,
+) -> rusqlite::Result<()> {
+    let owner_name = notes::line(&super::name_of(ctx.db, current_owner));
+    let receiver_name = notes::line(&super::name_of(ctx.db, &about.receiver));
+    let note = format!(
+        "Skipped bot_handoff_resume for {} hand-off #{} on work #{}: bot_work.owner is {} (not {}).",
+        about.state, about.id, about.work, owner_name, receiver_name
+    );
+    eprintln!("SwarmHub: {note}");
+    let already_logged: bool = ctx.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_history WHERE bot=?1 AND code='handoff_resume_skipped' AND message=?2)",
+        params![about.receiver, about.id],
+        |row| row.get(0),
+    )?;
+    if !already_logged {
+        entry(
+            ctx,
+            &about.receiver,
+            "notice",
+            &note,
+            About {
+                code: Some("handoff_resume_skipped"),
+                message: Some(about.id),
+                ..About::default()
+            },
+            false,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 /// The hand-offs `bot` received in `work` that are still open and reached its agent go back to it on its next
 /// turn, once: the row is deferred, so it rides with the bot's next task and does not start a session by
 /// itself. One it had not accepted yet gets a new accept clock when it is given back. Its sender is told now,
 /// quietly. One that never reached the agent is still on its way, and is left as it is.
-fn give_back(ctx: &Ctx<'_>, bot: &Bot, work: i64) -> rusqlite::Result<()> {
+fn give_back(ctx: &Ctx<'_>, bot: &Bot, work_id: i64) -> rusqlite::Result<()> {
+    let mut current_work = work(ctx.db, work_id)?;
+    if current_work.state != "open" {
+        return Ok(());
+    }
     let open: Vec<Message> = ctx
         .db
         .prepare_cached(&format!(
             "SELECT {MESSAGE} FROM bot_messages WHERE work=?1 AND kind='handoff' AND receiver=?2
              AND (state='accepted' OR (state='open' AND delivered_ms IS NOT NULL)) ORDER BY id"
         ))?
-        .query_map(params![work, bot.id], read_message)?
+        .query_map(params![work_id, bot.id], read_message)?
         .collect::<Result<_, _>>()?;
     for about in open {
+        let accepted = about.state == "accepted";
+        if accepted && current_work.owner != about.receiver {
+            if repair_stranded_accepted_handoff(ctx, &about, &current_work)?.is_some() {
+                current_work.owner = about.receiver.clone();
+            } else {
+                drop_stale_handoff_resume(ctx, about.id)?;
+                let active_child_delegation: bool = ctx.db.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM bot_messages
+                         WHERE work=?1 AND kind='handoff' AND state='accepted' AND id>?2 AND receiver=?3
+                     )",
+                    params![work_id, about.id, current_work.owner],
+                    |row| row.get(0),
+                )?;
+                if !active_child_delegation {
+                    log_skipped_handoff_resume(ctx, &about, &current_work.owner)?;
+                }
+                continue;
+            }
+        } else if !accepted && current_work.owner != about.sender {
+            drop_stale_handoff_resume(ctx, about.id)?;
+            log_skipped_handoff_resume(ctx, &about, &current_work.owner)?;
+            continue;
+        }
         let waiting: bool = ctx.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM bot_handoff_resume r JOIN bot_outbox o ON o.id=r.outbox
              WHERE r.message=?1 AND o.state IN ('pending','deferred'))",
@@ -2342,7 +2526,6 @@ fn give_back(ctx: &Ctx<'_>, bot: &Bot, work: i64) -> rusqlite::Result<()> {
              WHERE message=?1 AND bot=?2 AND cause='message' AND state IN ('pending','deferred')",
             params![about.id, bot.id],
         )?;
-        let accepted = about.state == "accepted";
         if !accepted {
             ctx.db.execute("UPDATE bot_messages SET delivered_ms=NULL,deadline_ms=NULL WHERE id=?1", [about.id])?;
             ctx.db.execute("DELETE FROM bot_handoff_busy WHERE message=?1", [about.id])?;
@@ -2357,7 +2540,7 @@ fn give_back(ctx: &Ctx<'_>, bot: &Bot, work: i64) -> rusqlite::Result<()> {
                 text: &text,
                 cause: "message",
                 message: Some(about.id),
-                work: Some(work),
+                work: Some(work_id),
                 deferred: true,
                 ..Post::default()
             },
@@ -2391,8 +2574,11 @@ pub(crate) fn given_back_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         .prepare_cached(
             "SELECT r.outbox,r.message FROM bot_handoff_resume r JOIN bot_outbox o ON o.id=r.outbox
              JOIN bot_messages m ON m.id=r.message
+             JOIN bot_work w ON w.id=m.work
              WHERE r.still_open_told=0 AND o.state IN ('pending','deferred') AND o.created_ms<=?1
-               AND m.state IN ('open','accepted')",
+               AND w.state='open'
+               AND ((m.state='accepted' AND w.owner=m.receiver)
+                    OR (m.state='open' AND w.owner=m.sender))",
         )?
         .query_map([ctx.now - GIVEN_BACK_WAIT_MS], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
@@ -2437,6 +2623,7 @@ pub(crate) fn cancel(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<Result<String, 
          AND NOT EXISTS (SELECT 1 FROM bot_messages WHERE work=?1 AND state IN ('open','accepted'))",
         params![about.work, ctx.now, ended_why],
     )?;
+    restore_parent_handoff_owner(ctx, &about)?;
     let (from, to) = (
         notes::line(&super::name_of(ctx.db, &about.sender)),
         notes::line(&super::name_of(ctx.db, &about.receiver)),
@@ -8286,5 +8473,421 @@ mod tests {
         assert_eq!(without_person[0].journal, Some(r1));
         assert_eq!(without_person[1].journal, Some(r2));
         assert_eq!(without_person[2].kind, "message");
+    }
+
+    #[test]
+    fn nested_handoff_roundtrip_reply_decline_and_cancel_restore_parent_owner() {
+        for mode in ["reply", "decline", "cancel"] {
+            let (_dir, history) = testing::journal(&["A", "B"]);
+            let set = Settings::default();
+            let owner = |work_id: i64| -> String {
+                history
+                    .db()
+                    .unwrap()
+                    .query_row("SELECT owner FROM bot_work WHERE id=?1", [work_id], |r| r.get(0))
+                    .unwrap()
+            };
+            let parent = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Handle task").unwrap();
+            let work_id = message(&history.db().unwrap(), parent).unwrap().unwrap().work;
+            let b_key = testing::session(&history, "B", "t1");
+            let b_task = type_into(&history, "B", &b_key, "t1", T0 + 1_000, &set);
+            closed(&history, T0 + 2_000, &set, "B", parent, Closing::Accept).unwrap();
+            assert_eq!(owner(work_id), "b-id");
+
+            let b = testing::bot(&history, "B");
+            let child = testing::at(&history, T0 + 3_000, &set, |ctx| {
+                send(ctx, &b, Some(b_task), Kind::Handoff, "A", "Send ACK", "command")
+            })
+            .unwrap()
+            .id;
+            assert_eq!(
+                message(&history.db().unwrap(), child).unwrap().unwrap().work,
+                work_id
+            );
+            let a_key = testing::session(&history, "A", "t2");
+            type_into(&history, "A", &a_key, "t2", T0 + 4_000, &set);
+            closed(&history, T0 + 5_000, &set, "A", child, Closing::Accept).unwrap();
+            assert_eq!(owner(work_id), "a-id");
+
+            match mode {
+                "reply" => {
+                    closed(&history, T0 + 6_000, &set, "A", child, Closing::Reply("ACK sent"))
+                        .unwrap();
+                    assert_eq!(state(&history, child), "answered");
+                }
+                "decline" => {
+                    closed(&history, T0 + 6_000, &set, "A", child, Closing::Decline("Cannot ACK"))
+                        .unwrap();
+                    assert_eq!(state(&history, child), "declined");
+                }
+                "cancel" => {
+                    testing::at(&history, T0 + 6_000, &set, |ctx| cancel(ctx, child)).unwrap();
+                    assert_eq!(state(&history, child), "stopped");
+                }
+                _ => unreachable!(),
+            }
+
+            assert_eq!(state(&history, parent), "accepted", "{mode}");
+            assert_eq!(
+                owner(work_id),
+                "b-id",
+                "ending nested sub-handoff via {mode} must restore parent owner to B"
+            );
+
+            closed(&history, T0 + 7_000, &set, "B", parent, Closing::Reply("Parent done"))
+                .unwrap_or_else(|e| panic!("B must be able to reply to parent after {mode}: {e}"));
+            assert_eq!(state(&history, parent), "answered", "{mode}");
+        }
+    }
+
+    #[test]
+    fn nested_handoff_restores_nearest_accepted_parent_and_guards_ended_or_ask() {
+        // 1. Multi-hop where intermediate parent B->C ended (cancelled), leaving A->B accepted.
+        for mode in ["reply", "decline"] {
+            let (_dir, history) = testing::journal(&["A", "B", "C", "D"]);
+            let set = Settings::default();
+            let owner = |work_id: i64| -> String {
+                history
+                    .db()
+                    .unwrap()
+                    .query_row("SELECT owner FROM bot_work WHERE id=?1", [work_id], |r| r.get(0))
+                    .unwrap()
+            };
+            let ab = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Root").unwrap();
+            let work_id = message(&history.db().unwrap(), ab).unwrap().unwrap().work;
+            let b_key = testing::session(&history, "B", "t1");
+            let b_task = type_into(&history, "B", &b_key, "t1", T0 + 1_000, &set);
+            closed(&history, T0 + 2_000, &set, "B", ab, Closing::Accept).unwrap();
+
+            let b = testing::bot(&history, "B");
+            let bc = testing::at(&history, T0 + 3_000, &set, |ctx| {
+                send(ctx, &b, Some(b_task), Kind::Handoff, "C", "Mid", "command")
+            })
+            .unwrap()
+            .id;
+            let c_key = testing::session(&history, "C", "t2");
+            let c_task = type_into(&history, "C", &c_key, "t2", T0 + 4_000, &set);
+            closed(&history, T0 + 5_000, &set, "C", bc, Closing::Accept).unwrap();
+
+            let c = testing::bot(&history, "C");
+            let cd = testing::at(&history, T0 + 6_000, &set, |ctx| {
+                send(ctx, &c, Some(c_task), Kind::Handoff, "D", "Leaf", "command")
+            })
+            .unwrap()
+            .id;
+            let d_key = testing::session(&history, "D", "t3");
+            type_into(&history, "D", &d_key, "t3", T0 + 7_000, &set);
+            closed(&history, T0 + 8_000, &set, "D", cd, Closing::Accept).unwrap();
+            assert_eq!(owner(work_id), "d-id");
+
+            // Cancel intermediate B->C while D owns the work. Ownership must stay with D.
+            testing::at(&history, T0 + 9_000, &set, |ctx| cancel(ctx, bc)).unwrap();
+            assert_eq!(state(&history, bc), "stopped");
+            assert_eq!(owner(work_id), "d-id");
+
+            match mode {
+                "reply" => {
+                    closed(&history, T0 + 10_000, &set, "D", cd, Closing::Reply("Leaf done"))
+                        .unwrap();
+                }
+                "decline" => {
+                    closed(&history, T0 + 10_000, &set, "D", cd, Closing::Decline("Leaf blocked"))
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                owner(work_id),
+                "b-id",
+                "nearest still-accepted parent receiver is B after {mode}"
+            );
+            closed(&history, T0 + 11_000, &set, "B", ab, Closing::Reply("Root done"))
+                .unwrap_or_else(|e| panic!("B must close root after {mode}: {e}"));
+        }
+
+        // 2. If parent A->B has already ended, ending child B->C must NOT restore owner to B.
+        for mode in ["reply", "decline"] {
+            let (_dir, history) = testing::journal(&["A", "B", "C"]);
+            let set = Settings::default();
+            let owner = |work_id: i64| -> String {
+                history
+                    .db()
+                    .unwrap()
+                    .query_row("SELECT owner FROM bot_work WHERE id=?1", [work_id], |r| r.get(0))
+                    .unwrap()
+            };
+            let ab = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Parent").unwrap();
+            let work_id = message(&history.db().unwrap(), ab).unwrap().unwrap().work;
+            let b_key = testing::session(&history, "B", "t1");
+            let b_task = type_into(&history, "B", &b_key, "t1", T0 + 1_000, &set);
+            closed(&history, T0 + 2_000, &set, "B", ab, Closing::Accept).unwrap();
+
+            let b = testing::bot(&history, "B");
+            let bc = testing::at(&history, T0 + 3_000, &set, |ctx| {
+                send(ctx, &b, Some(b_task), Kind::Handoff, "C", "Child", "command")
+            })
+            .unwrap()
+            .id;
+            let c_key = testing::session(&history, "C", "t2");
+            type_into(&history, "C", &c_key, "t2", T0 + 4_000, &set);
+            closed(&history, T0 + 5_000, &set, "C", bc, Closing::Accept).unwrap();
+
+            // Cancel parent A->B; work remains open because B->C is accepted.
+            testing::at(&history, T0 + 6_000, &set, |ctx| cancel(ctx, ab)).unwrap();
+            assert_eq!(state(&history, ab), "stopped");
+            assert_eq!(owner(work_id), "c-id");
+
+            match mode {
+                "reply" => {
+                    closed(&history, T0 + 7_000, &set, "C", bc, Closing::Reply("Done")).unwrap();
+                }
+                "decline" => {
+                    closed(&history, T0 + 7_000, &set, "C", bc, Closing::Decline("Nope")).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                owner(work_id),
+                "c-id",
+                "ended parent must not receive ownership back on child {mode}"
+            );
+        }
+
+        // 3. Declining an ask in the same work must NOT steal bot_work.owner from the hand-off owner.
+        {
+            let (_dir, history) = testing::journal(&["A", "B", "C"]);
+            let set = Settings::default();
+            let owner = |work_id: i64| -> String {
+                history
+                    .db()
+                    .unwrap()
+                    .query_row("SELECT owner FROM bot_work WHERE id=?1", [work_id], |r| r.get(0))
+                    .unwrap()
+            };
+            let ab = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Own this").unwrap();
+            let work_id = message(&history.db().unwrap(), ab).unwrap().unwrap().work;
+            let b_key = testing::session(&history, "B", "t1");
+            type_into(&history, "B", &b_key, "t1", T0 + 1_000, &set);
+            closed(&history, T0 + 2_000, &set, "B", ab, Closing::Accept).unwrap();
+            assert_eq!(owner(work_id), "b-id");
+
+            let a = testing::bot(&history, "A");
+            let ask_id = testing::at(&history, T0 + 3_000, &set, |ctx| {
+                send(ctx, &a, None, Kind::Ask, "B", "Quick check?", "command")
+            })
+            .unwrap()
+            .id;
+            assert_eq!(
+                message(&history.db().unwrap(), ask_id).unwrap().unwrap().work,
+                work_id
+            );
+            closed(&history, T0 + 4_000, &set, "B", ask_id, Closing::Decline("Busy")).unwrap();
+            assert_eq!(owner(work_id), "b-id", "declining an ask must not steal handoff owner");
+            closed(&history, T0 + 5_000, &set, "B", ab, Closing::Reply("Finished")).unwrap();
+        }
+    }
+
+    #[test]
+    fn genuine_reassignment_stays_reassigned_and_never_requeues_resume() {
+        // 1. Manual reassignment of bot_work.owner to C: stays C, give_back never queues resume.
+        {
+            let (_dir, history) = testing::journal(&["A", "B", "C"]);
+            let set = Settings::default();
+            let handoff = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Audit").unwrap();
+            let work_id = message(&history.db().unwrap(), handoff).unwrap().unwrap().work;
+            let b_key = testing::session(&history, "B", "t1");
+            type_into(&history, "B", &b_key, "t1", T0 + 1_000, &set);
+            closed(&history, T0 + 2_000, &set, "B", handoff, Closing::Accept).unwrap();
+
+            history
+                .db()
+                .unwrap()
+                .execute("UPDATE bot_work SET owner='c-id' WHERE id=?1", [work_id])
+                .unwrap();
+
+            let b = testing::bot(&history, "B");
+            testing::at(&history, T0 + 3_000, &set, |ctx| give_back_all(ctx, &b));
+            testing::at(&history, T0 + 4_000, &set, |ctx| give_back_all(ctx, &b));
+
+            let current_owner: String = history
+                .db()
+                .unwrap()
+                .query_row("SELECT owner FROM bot_work WHERE id=?1", [work_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(current_owner, "c-id", "genuine reassignment must stay reassigned");
+            assert_eq!(
+                count(&history, "SELECT count(*) FROM bot_handoff_resume"),
+                0,
+                "reassigned accepted hand-off must never be queued in bot_handoff_resume"
+            );
+            assert!(
+                closed(&history, T0 + 5_000, &set, "B", handoff, Closing::Reply("Done"))
+                    .unwrap_err()
+                    .contains("reassigned")
+            );
+            assert_eq!(
+                count(
+                    &history,
+                    "SELECT count(*) FROM bot_history WHERE bot='b-id' AND code='handoff_resume_skipped'"
+                ),
+                1,
+                "skip should be logged once in history, not spammed per rotation"
+            );
+        }
+
+        // 2. Active child delegation B->C in flight: rotating B must neither steal owner from C nor resume A->B.
+        {
+            let (_dir, history) = testing::journal(&["A", "B", "C"]);
+            let set = Settings::default();
+            let parent = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Audit").unwrap();
+            let work_id = message(&history.db().unwrap(), parent).unwrap().unwrap().work;
+            let b_key = testing::session(&history, "B", "t1");
+            let b_task = type_into(&history, "B", &b_key, "t1", T0 + 1_000, &set);
+            closed(&history, T0 + 2_000, &set, "B", parent, Closing::Accept).unwrap();
+
+            let b = testing::bot(&history, "B");
+            let child = testing::at(&history, T0 + 3_000, &set, |ctx| {
+                send(ctx, &b, Some(b_task), Kind::Handoff, "C", "Subtask", "command")
+            })
+            .unwrap()
+            .id;
+            let c_key = testing::session(&history, "C", "t2");
+            type_into(&history, "C", &c_key, "t2", T0 + 4_000, &set);
+            closed(&history, T0 + 5_000, &set, "C", child, Closing::Accept).unwrap();
+
+            testing::at(&history, T0 + 6_000, &set, |ctx| give_back_all(ctx, &b));
+            let current_owner: String = history
+                .db()
+                .unwrap()
+                .query_row("SELECT owner FROM bot_work WHERE id=?1", [work_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(current_owner, "c-id");
+            assert_eq!(
+                count(
+                    &history,
+                    &format!("SELECT count(*) FROM bot_handoff_resume WHERE message={parent}")
+                ),
+                0,
+                "parent must not be resumed while active child delegation holds ownership"
+            );
+        }
+    }
+
+    #[test]
+    fn handoff_resume_guard_repairs_provably_stranded_row_and_allows_closing() {
+        let (_dir, history) = testing::journal(&["Comms", "Oskar"]);
+        let set = Settings::default();
+        let owner = |work_id: i64| -> String {
+            history
+                .db()
+                .unwrap()
+                .query_row("SELECT owner FROM bot_work WHERE id=?1", [work_id], |r| r.get(0))
+                .unwrap()
+        };
+        let parent = sent(&history, T0, &set, "Comms", Kind::Handoff, "Oskar", "Reactor bike").unwrap();
+        let work_id = message(&history.db().unwrap(), parent).unwrap().unwrap().work;
+        let oskar_key = testing::session(&history, "Oskar", "t1");
+        let oskar_task = type_into(&history, "Oskar", &oskar_key, "t1", T0 + 1_000, &set);
+        closed(&history, T0 + 2_000, &set, "Oskar", parent, Closing::Accept).unwrap();
+
+        let oskar = testing::bot(&history, "Oskar");
+        let child = testing::at(&history, T0 + 3_000, &set, |ctx| {
+            send(ctx, &oskar, Some(oskar_task), Kind::Handoff, "Comms", "Send WA ACK", "command")
+        })
+        .unwrap()
+        .id;
+        let comms_key = testing::session(&history, "Comms", "t2");
+        type_into(&history, "Comms", &comms_key, "t2", T0 + 4_000, &set);
+        closed(&history, T0 + 5_000, &set, "Comms", child, Closing::Accept).unwrap();
+        closed(&history, T0 + 6_000, &set, "Comms", child, Closing::Reply("ACK sent")).unwrap();
+
+        // Simulate legacy pre-fix stranding (exact #4291 / work 1347 DB state):
+        // child is accepted+answered, parent is accepted, but bot_work.owner stayed on Comms.
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE bot_work SET owner='comms-id' WHERE id=?1", [work_id])
+            .unwrap();
+        assert!(
+            closed(&history, T0 + 7_000, &set, "Oskar", parent, Closing::Reply("Done"))
+                .unwrap_err()
+                .contains("reassigned")
+        );
+
+        // Next session rotation triggers give_back_all: repairs owner back to Oskar, logs it,
+        // and queues a single resume so Oskar can now close the parent hand-off.
+        testing::at(&history, T0 + 8_000, &set, |ctx| give_back_all(ctx, &oskar));
+        assert_eq!(owner(work_id), "oskar-id", "provable stranding must be repaired to Oskar");
+        assert_eq!(
+            count(
+                &history,
+                &format!("SELECT count(*) FROM bot_handoff_resume WHERE message={parent}")
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &history,
+                "SELECT count(*) FROM bot_history WHERE bot='oskar-id' AND code='handoff_owner_repaired'"
+            ),
+            1
+        );
+        // Repeated rotation while waiting does not duplicate the resume row.
+        testing::at(&history, T0 + 9_000, &set, |ctx| give_back_all(ctx, &oskar));
+        assert_eq!(
+            count(
+                &history,
+                &format!("SELECT count(*) FROM bot_handoff_resume WHERE message={parent}")
+            ),
+            1
+        );
+
+        // Oskar can now close parent #4291 cleanly instead of hitting reassigned forever.
+        closed(&history, T0 + 10_000, &set, "Oskar", parent, Closing::Reply("Reactor bike done"))
+            .unwrap();
+        assert_eq!(state(&history, parent), "answered");
+
+        // Subsequent rotations queue nothing further.
+        testing::at(&history, T0 + 11_000, &set, |ctx| give_back_all(ctx, &oskar));
+        assert_eq!(
+            count(
+                &history,
+                &format!("SELECT count(*) FROM bot_handoff_resume WHERE message={parent}")
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn normal_handoff_resumes_still_work_after_owner_guard() {
+        let (_dir, history) = testing::journal(&["Jarvis", "Infra", "Ops"]);
+        let set = Settings::default();
+        let accepted = sent(&history, T0, &set, "Jarvis", Kind::Handoff, "Infra", "Sync DB").unwrap();
+        deliver(&history, T0, &set);
+        closed(&history, T0 + 1_000, &set, "Infra", accepted, Closing::Accept).unwrap();
+
+        let unaccepted = sent(&history, T0 + 2_000, &set, "Ops", Kind::Handoff, "Infra", "Check DNS").unwrap();
+        deliver(&history, T0 + 2_000, &set);
+
+        let infra = testing::bot(&history, "Infra");
+        testing::at(&history, T0 + 3_000, &set, |ctx| give_back_all(ctx, &infra));
+        assert_eq!(
+            count(&history, &format!("SELECT count(*) FROM bot_handoff_resume WHERE message={accepted}")),
+            1
+        );
+        assert_eq!(
+            count(&history, &format!("SELECT count(*) FROM bot_handoff_resume WHERE message={unaccepted}")),
+            1
+        );
+
+        let typed = deliver(&history, T0 + 4_000, &set);
+        assert!(typed.iter().any(|(bot, _, text)| bot == "infra-id" && text.contains("hand-off #1")));
+        assert!(typed.iter().any(|(bot, _, text)| bot == "infra-id" && text.contains("hand-off #3")));
+
+        closed(&history, T0 + 5_000, &set, "Infra", accepted, Closing::Reply("DB synced")).unwrap();
+        closed(&history, T0 + 6_000, &set, "Infra", unaccepted, Closing::Accept).unwrap();
+        closed(&history, T0 + 7_000, &set, "Infra", unaccepted, Closing::Reply("DNS green")).unwrap();
+        assert_eq!(state(&history, accepted), "answered");
+        assert_eq!(state(&history, unaccepted), "answered");
     }
 }
