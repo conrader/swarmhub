@@ -2749,7 +2749,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 115);
+        assert_eq!(tools.len(), 116);
 
         let listed_draft_only = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":22,"method":"tools/list"}),

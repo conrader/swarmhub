@@ -1646,6 +1646,11 @@ mod tests {
             .unwrap()
             .execute("UPDATE bots SET template='claude' WHERE id=?1", [&reviewer.id])
             .unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE bots SET template='', model='' WHERE id=?1", [&shop.id])
+            .unwrap();
         std::fs::write(
             history.file().with_file_name("runtime-catalog.json"),
             r#"{
@@ -1677,13 +1682,13 @@ mod tests {
                 name: "claude".into(),
                 description: "Claude Code".into(),
                 error: None,
-                command: "claude".into(),
+                command: "/usr/bin/swarmhub-herdr run-claude".into(),
             },
             crate::core::Template {
                 name: "codex".into(),
                 description: "Codex".into(),
                 error: None,
-                command: "codex".into(),
+                command: "/usr/bin/swarmhub-herdr run-codex".into(),
             },
         ];
 

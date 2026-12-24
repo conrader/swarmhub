@@ -2199,13 +2199,13 @@ mod tests {
                 name: "claude".into(),
                 description: "Claude".into(),
                 error: None,
-                command: "claude".into(),
+                command: "/usr/bin/swarmhub-herdr run-claude".into(),
             },
             crate::core::Template {
                 name: "codex".into(),
                 description: "Codex".into(),
                 error: None,
-                command: "codex".into(),
+                command: "/usr/bin/swarmhub-herdr run-codex".into(),
             },
         ];
 
