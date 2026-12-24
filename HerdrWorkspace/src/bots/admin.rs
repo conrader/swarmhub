@@ -934,22 +934,24 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("careful, balanced, full"), "{err}");
 
-        // Out-of-bounds context rotation tokens.
-        let err = write(&history, |ctx| {
-            settings_set(
-                ctx,
-                Some(&jarvis),
-                "Shop",
-                BotSettingsEdit {
-                    context_rotation_tokens: Some(ContextRotationValue::Tokens(500)),
-                    ..Default::default()
-                },
-                &[],
-            )
-        })
-        .unwrap()
-        .unwrap_err();
-        assert!(err.contains("10,000"), "{err}");
+        // Out-of-bounds context rotation tokens (both below min and above max).
+        for bad in [500_i64, 9_999, 300_001] {
+            let err = write(&history, |ctx| {
+                settings_set(
+                    ctx,
+                    Some(&jarvis),
+                    "Shop",
+                    BotSettingsEdit {
+                        context_rotation_tokens: Some(ContextRotationValue::Tokens(bad)),
+                        ..Default::default()
+                    },
+                    &[],
+                )
+            })
+            .unwrap()
+            .unwrap_err();
+            assert!(err.contains("10,000") && err.contains("300,000"), "bad={bad}: {err}");
+        }
 
         // Conflicting auto_mode=true + review_every_tool=true.
         let err = write(&history, |ctx| {
@@ -1206,6 +1208,61 @@ mod tests {
         assert_eq!(
             reloaded.instructions,
             "Always verify vendor invoice totals before paying."
+        );
+    }
+
+    #[test]
+    fn settings_set_accepts_300k_context_rotation_tokens_and_inherit() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shop = testing::bot(&history, "Shop");
+
+        for valid in [10_000_i64, 150_000, 300_000] {
+            let res = write(&history, |ctx| {
+                settings_set(
+                    ctx,
+                    Some(&jarvis),
+                    "Shop",
+                    BotSettingsEdit {
+                        context_rotation_tokens: Some(ContextRotationValue::Tokens(valid)),
+                        ..Default::default()
+                    },
+                    &[],
+                )
+            })
+            .unwrap()
+            .unwrap();
+            let view: Value = serde_json::from_str(&res).unwrap();
+            assert_eq!(view["agent_settings"]["context_rotation_tokens"], valid);
+            assert_eq!(
+                bot_agent_settings::for_bot(&history.db().unwrap(), &shop.id)
+                    .unwrap()
+                    .context_rotation_tokens,
+                Some(valid)
+            );
+        }
+
+        let inherited = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                "Shop",
+                BotSettingsEdit {
+                    context_rotation_tokens: Some(ContextRotationValue::Inherit),
+                    ..Default::default()
+                },
+                &[],
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let view: Value = serde_json::from_str(&inherited).unwrap();
+        assert!(view["agent_settings"]["context_rotation_tokens"].is_null());
+        assert_eq!(
+            bot_agent_settings::for_bot(&history.db().unwrap(), &shop.id)
+                .unwrap()
+                .context_rotation_tokens,
+            None
         );
     }
 }

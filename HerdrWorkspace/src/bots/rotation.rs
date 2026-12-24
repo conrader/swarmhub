@@ -254,7 +254,11 @@ fn due(
             )
         };
         let context_limit = per_bot.context_rotation_tokens.map_or(default_context_limit, |limit| {
-            if large_window { limit } else { limit.min(PROACTIVE_CONTEXT_CEILING_TOKENS) }
+            if large_window {
+                limit
+            } else {
+                limit.min(crate::bot_agent_settings::MAX_CONTEXT_ROTATION_TOKENS)
+            }
         });
         let idle_limit = idle_limit.min(context_limit.saturating_mul(9) / 10);
         let idle_due = set.auto_rotate_idle_context_tokens != 0
@@ -1116,5 +1120,92 @@ mod tests {
         set_tokens(50_000);
         assert!(due(&db, "core", &make_terminal(now_ms), &k_jarvis, &set, now_ms).unwrap().is_none());
         assert!(due(&db, "core", &make_terminal(now_ms - POST_REPLY_GRACE_MS), &k_jarvis, &set, now_ms).unwrap().is_some());
+    }
+
+    #[test]
+    fn per_bot_context_rotation_300k_override_is_used_without_150k_clamping() {
+        let (_dir, history) = super::super::testing::journal(&["Jarvis", "Infra"]);
+        let k_jarvis = super::super::testing::session(&history, "Jarvis", "t1");
+        let k_infra = super::super::testing::session(&history, "Infra", "t2");
+        let db = history.db().unwrap();
+        let jarvis_id = super::super::testing::id_of("Jarvis");
+        let infra_id = super::super::testing::id_of("Infra");
+        let set = Settings::default(); // 100k active / 90k idle
+        let now_ms = 100_000_000_i64;
+
+        db.execute(
+            "INSERT INTO bot_agent_settings(bot,context_rotation_tokens,auto_mode) VALUES(?1,300000,1)",
+            [&jarvis_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_agent_settings(bot,context_rotation_tokens,auto_mode) VALUES(?1,300000,1)",
+            [&infra_id],
+        )
+        .unwrap();
+
+        // 1. Large-window bot (Antigravity 1M): 300k active and 270k idle (90% of 300k).
+        db.execute("UPDATE bots SET template='swarmhub-antigravity' WHERE id=?1", [&jarvis_id]).unwrap();
+        let make_agy = |status_ms: i64| -> Terminal {
+            serde_json::from_value(serde_json::json!({
+                "address": "t1",
+                "created_ms": 42,
+                "name": "jarvis-jarvis",
+                "template": "swarmhub-antigravity",
+                "state": "live",
+                "status": {"state": "done", "app": "antigravity", "msg": ""},
+                "status_ms": status_ms,
+                "labels": {"swarmhub.launch": k_jarvis}
+            }))
+            .unwrap()
+        };
+        for (tokens, idle_seconds, expected) in [
+            (269_999, 1_200, false),
+            (270_000, 899, false),
+            (270_000, 900, true),
+            (299_999, 600, false),
+            (300_000, 599, false),
+            (300_000, 600, true),
+        ] {
+            let usage = serde_json::json!({"context_tokens": tokens, "window_tokens": null});
+            db.execute("UPDATE journal SET session_usage=?1 WHERE launch_key=?2", params![usage.to_string(), k_jarvis]).unwrap();
+            assert_eq!(
+                due(&db, "core", &make_agy(now_ms - idle_seconds * 1000), &k_jarvis, &set, now_ms).unwrap().is_some(),
+                expected,
+                "large_window tokens={tokens}, idle_seconds={idle_seconds}"
+            );
+        }
+
+        // 2. Non-large-window bot (Codex 475k): 300k is NOT silently clamped to 150k.
+        let make_codex = |status_ms: i64| -> Terminal {
+            serde_json::from_value(serde_json::json!({
+                "address": "t2",
+                "created_ms": 42,
+                "name": "infra-infra",
+                "template": "swarmhub-codex",
+                "state": "live",
+                "status": {"state": "done", "app": "codex", "msg": ""},
+                "status_ms": status_ms,
+                "labels": {"swarmhub.launch": k_infra}
+            }))
+            .unwrap()
+        };
+        for (window, tokens, idle_seconds, expected) in [
+            (475_000, 150_000, 600, false),
+            (475_000, 299_999, 600, false),
+            (475_000, 300_000, 599, false),
+            (475_000, 300_000, 600, true),
+            // Smaller model window (258,400) still rotates via 90% emergency (232,560) before hitting window limit.
+            (258_400, 232_559, 600, false),
+            (258_400, 232_560, 1, true),
+        ] {
+            let usage = serde_json::json!({"context_tokens": tokens, "window_tokens": window});
+            db.execute("UPDATE journal SET session_usage=?1 WHERE launch_key=?2", params![usage.to_string(), k_infra]).unwrap();
+            assert_eq!(
+                due(&db, "core", &make_codex(now_ms - idle_seconds * 1000), &k_infra, &set, now_ms).unwrap().is_some(),
+                expected,
+                "codex window={window}, tokens={tokens}, idle_seconds={idle_seconds}"
+            );
+        }
     }
 }
