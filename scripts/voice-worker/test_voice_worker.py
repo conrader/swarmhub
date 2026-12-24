@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import array
 import json
 import os
 import sys
@@ -12,6 +13,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import wave
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -145,6 +147,36 @@ class VoiceWorkerTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=2)
+
+
+class SplitTests(unittest.TestCase):
+    def write(self, path, samples, rate=16000):
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(samples.tobytes())
+
+    def read(self, path):
+        with wave.open(str(path), "rb") as r:
+            out = array.array("h"); out.frombytes(r.readframes(r.getnframes())); return out
+
+    def test_long_audio_is_cut_in_pauses_and_nothing_is_lost(self):
+        rate = 16000
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = array.array("h", [3000 if (i // 40) % 2 else -3000 for i in range(rate * 70)])
+            for second in (20, 44):  # half a second of silence
+                samples[second * rate : second * rate + rate // 2] = array.array("h", [0] * (rate // 2))
+            src = Path(tmp) / "converted.wav"
+            self.write(src, samples)
+            pieces = [self.read(p) for p in vw.split_wav_at_pauses(src)]
+            self.assertEqual(sum(pieces, array.array("h")), samples)
+            self.assertTrue(all(len(p) <= 28 * rate for p in pieces))
+            self.assertTrue(20 <= len(pieces[0]) / rate <= 20.5)
+            self.assertTrue(44 <= (len(pieces[0]) + len(pieces[1])) / rate <= 44.5)
+
+    def test_short_audio_is_left_whole(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "converted.wav"
+            self.write(src, array.array("h", [100] * 16000 * 5))
+            self.assertEqual(vw.split_wav_at_pauses(src), [src])
 
 
 if __name__ == "__main__":

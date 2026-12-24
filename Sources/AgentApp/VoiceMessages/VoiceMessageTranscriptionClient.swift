@@ -95,7 +95,7 @@ extension VoiceMessageTranscribing {
 /// workspace server's Bearer token and decodes the immediate transcript response.
 struct HerdrVoiceTranscriptionClient: VoiceMessageTranscribing, Sendable {
     static let endpointPath = "/api/voice/transcribe"
-    static let requestTimeout: TimeInterval = 120
+    static let requestTimeout: TimeInterval = 170
     /// Server limit: 10 MiB per transcription request.
     static let defaultMaxUploadBytes: Int = 10 * 1024 * 1024
 

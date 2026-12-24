@@ -382,7 +382,7 @@ extension WorkspaceAPI {
         audioURL: URL,
         durationSeconds: TimeInterval? = nil,
         language: String? = nil,
-        timeout: TimeInterval = 70
+        timeout: TimeInterval = 170
     ) async throws -> VoiceTranscriptionResponse {
         let boundary = "SwarmHubVoice-\(UUID().uuidString)"
         let body = try Self.buildVoiceTranscribeBody(

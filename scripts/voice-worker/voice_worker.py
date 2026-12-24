@@ -24,6 +24,7 @@ Security & privacy:
 from __future__ import annotations
 
 import argparse
+import array
 import hmac
 import http.client
 import ipaddress
@@ -41,13 +42,14 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
 DEFAULT_MAX_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_DURATION_SECS = 310.0  # 300 s app limit + 10 s tolerance
-DEFAULT_TIMEOUT_SECS = 55.0
+DEFAULT_TIMEOUT_SECS = 140.0  # a 5-minute recording takes about 50 s on a busy Mac mini
 DEFAULT_CONCURRENCY = 2
 ALLOWED_EXTS = frozenset({"m4a", "mp4", "wav", "ogg", "opus", "mp3", "flac", "webm", "caf", "aac"})
 TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
@@ -190,6 +192,51 @@ def convert_to_wav(ffmpeg_bin: str, src: Path, dst: Path, timeout: float) -> Non
         raise ValueError("Uploaded audio could not be decoded.")
 
 
+def split_wav_at_pauses(src: Path, max_secs: float = 28.0, min_secs: float = 20.0) -> list[Path]:
+    """Split 16-bit mono WAV into pieces of at most `max_secs`, each cut at the quietest moment.
+
+    Whisper reads 30 s at a time and drops whole sentences from longer recordings, so every piece fits one window.
+    Nothing is left out: the pieces joined together are exactly the original samples.
+    """
+    with wave.open(str(src), "rb") as reader:
+        if reader.getnchannels() != 1 or reader.getsampwidth() != 2:
+            raise ValueError("Converted audio is not 16-bit mono.")
+        rate = reader.getframerate()
+        samples = array.array("h")
+        samples.frombytes(reader.readframes(reader.getnframes()))
+    if sys.byteorder == "big":
+        samples.byteswap()
+    if len(samples) <= int(max_secs * rate):
+        return [src]
+
+    step = max(1, rate // 50)  # 20 ms
+    level = [sum(map(abs, samples[i : i + step])) for i in range(0, len(samples), step)]
+    around = 10  # 200 ms on each side
+    pieces = []
+    start = 0
+    while len(samples) - start > int(max_secs * rate):
+        first = (start + int(min_secs * rate)) // step
+        last = (start + int(max_secs * rate)) // step
+        cut = min(range(first, last), key=lambda i: sum(level[max(0, i - around) : i + around + 1])) * step
+        pieces.append((start, cut))
+        start = cut
+    pieces.append((start, len(samples)))
+
+    paths = []
+    for index, (begin, end) in enumerate(pieces):
+        path = src.with_name(f"{src.stem}-{index:03d}.wav")
+        part = samples[begin:end]
+        if sys.byteorder == "big":
+            part.byteswap()
+        with wave.open(str(path), "wb") as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(rate)
+            writer.writeframes(part.tobytes())
+        paths.append(path)
+    return paths
+
+
 class WhisperServerBackend:
     """Keeps whisper-server loaded warm in memory on a private loopback port."""
 
@@ -276,6 +323,20 @@ class WhisperServerBackend:
         raise TimeoutError("Timed out waiting for whisper-server to load model.")
 
     def transcribe_wav(self, wav_path: Path, language: str, timeout: float) -> Tuple[str, Optional[str]]:
+        deadline = time.monotonic() + timeout
+        texts = []
+        det_lang: Optional[str] = None
+        for piece in split_wav_at_pauses(wav_path):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Transcription timed out.")
+            text, piece_lang = self._transcribe_piece(piece, language, remaining)
+            if text:
+                texts.append(text)
+                det_lang = det_lang or piece_lang
+        return " ".join(texts), det_lang
+
+    def _transcribe_piece(self, wav_path: Path, language: str, timeout: float) -> Tuple[str, Optional[str]]:
         with self._lock:
             port = self._ensure_running_locked(ready_timeout=min(timeout, 30.0))
 

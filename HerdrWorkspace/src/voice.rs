@@ -40,7 +40,7 @@ pub(crate) const DEFAULT_MAX_DURATION_SECS: f64 = 300.0;
 /// (e.g. sampled in 250 ms timer ticks -> 300.25 s) is never rejected on send or retry.
 pub(crate) const DURATION_TOLERANCE_SECS: f64 = 10.0;
 /// Default wall-clock deadline for probing + transcoding + transcription.
-pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 60;
+pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 150;
 /// Default maximum concurrent transcriptions on this server.
 const DEFAULT_CONCURRENCY: usize = 2;
 
