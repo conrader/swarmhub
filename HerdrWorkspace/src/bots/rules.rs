@@ -1577,13 +1577,54 @@ pub(crate) fn expire(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     Ok(due.len())
 }
 
+const RETRY_BASE_MS: i64 = 5_000;
+const RETRY_MAX_MS: i64 = 300_000;
+
+/// Exponential retry backoff for repeated delivery failures of the same outbox item:
+/// 5s -> 10s -> 20s -> 40s -> 80s -> 160s -> 300s cap.
+fn next_retry_delay_ms(db: &rusqlite::Connection, id: i64) -> rusqlite::Result<i64> {
+    let prev: u32 = db
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='retry_count:'||?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let next = prev.saturating_add(1);
+    db.execute(
+        "INSERT OR REPLACE INTO bot_state(key,value) VALUES('retry_count:'||?1,?2)",
+        params![id, next.to_string()],
+    )?;
+    let shift = prev.min(6);
+    Ok(RETRY_BASE_MS.saturating_mul(1i64 << shift).min(RETRY_MAX_MS))
+}
+
 /// A transient transport failure retains its own retry clock without clobbering
 /// an active busy extension (`bot_outbox_busy`) or snapping `give_up_ms` into the past.
+/// Uses exponential backoff across retries and stops immediately once `give_up_ms` is reached.
 pub(super) fn retry_unavailable(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
-    ctx.db.execute(
-        "UPDATE bot_outbox SET retry_after_ms=?2+5000 WHERE id=?1 AND state='pending'",
-        params![id, ctx.now],
-    )?;
+    let overdue: Option<bool> = ctx
+        .db
+        .query_row(
+            "SELECT give_up_ms<=?2 FROM bot_outbox WHERE id=?1 AND state='pending'",
+            params![id, ctx.now],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match overdue {
+        Some(true) => {
+            let _ = expire_pending(ctx, id)?;
+        }
+        Some(false) => {
+            let delay = next_retry_delay_ms(ctx.db, id)?;
+            ctx.db.execute(
+                "UPDATE bot_outbox SET retry_after_ms=?2+?3 WHERE id=?1 AND state='pending'",
+                params![id, ctx.now, delay],
+            )?;
+        }
+        None => {}
+    }
     Ok(())
 }
 
@@ -1659,9 +1700,10 @@ pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<boo
                 "INSERT OR REPLACE INTO bot_state(key,value) VALUES('retry_task:'||?1,?2)",
                 params![id, task_id],
             )?;
+            let delay = next_retry_delay_ms(ctx.db, id)?;
             ctx.db.execute("UPDATE bot_outbox SET state='pending',task=NULL,delivery_receipt='unsent',
                 give_up_ms=coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='dispatch_until:'||?1),give_up_ms),
-                retry_after_ms=?2+5000,detail=NULL WHERE id=?1", params![id, ctx.now])?;
+                retry_after_ms=?2+?3,detail=NULL WHERE id=?1", params![id, ctx.now, delay])?;
             ctx.db.execute("UPDATE bot_messages SET deadline_ms=NULL WHERE delivered_ms IS NULL AND state='open'
                 AND id=(SELECT message FROM bot_outbox WHERE id=?1 AND cause='message')", [id])?;
             if ctx.db.query_row("SELECT give_up_ms<=?2 FROM bot_outbox WHERE id=?1", params![id,ctx.now], |r| r.get(0))?
@@ -1699,6 +1741,10 @@ pub(crate) fn typed(ctx: &Ctx<'_>, outbox: i64) -> rusqlite::Result<()> {
             seconds(ctx.set.ask_seconds),
             seconds(ctx.set.handoff_accept_seconds)
         ],
+    )?;
+    ctx.db.execute(
+        "DELETE FROM bot_state WHERE key IN ('retry_count:'||?1, 'retry_task:'||?1, 'dispatch_until:'||?1)",
+        [outbox],
     )?;
     super::todos::delivered(ctx.db, outbox)?;
     crate::triggers::batch_typed(ctx, outbox)?;
@@ -2039,7 +2085,7 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     )?;
     ctx.db.execute(
         "DELETE FROM bot_state WHERE (key GLOB 'dispatch_until:*' OR key GLOB 'retry_task:*'
-             OR key GLOB 'delivery_warned:*') AND NOT EXISTS (
+             OR key GLOB 'retry_count:*' OR key GLOB 'delivery_warned:*') AND NOT EXISTS (
              SELECT 1 FROM bot_outbox WHERE id=CAST(substr(bot_state.key,instr(bot_state.key,':')+1) AS INTEGER)
                AND state IN ('pending','typing','deferred'))",
         [],
@@ -2319,15 +2365,17 @@ pub(crate) fn refresh_pending_on_session_replace(ctx: &Ctx<'_>, bot: &str) -> ru
                      (SELECT original_deadline_ms FROM bot_outbox_busy WHERE outbox=bot_outbox.id),
                      give_up_ms), ?2))),
              retry_after_ms=0
-         WHERE bot=?1 AND state='pending'",
+         WHERE bot=?1 AND state='pending'
+           AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key IN ('retry_count:'||bot_outbox.id, 'retry_task:'||bot_outbox.id))",
         params![bot, ctx.now.saturating_add(window), HOLD_MS, SESSION_REPLACE_CAP_MS],
     )?;
     // Only stamp a fresh wake marker on rows that actually have at least `MIN_WAKE_GRACE_MS` left;
-    // never stamp `wake_ms = now` onto an already-capped/expired row.
+    // never stamp `wake_ms = now` onto an already-capped/expired or failed-retrying row.
     ctx.db.execute(
         "INSERT INTO bot_outbox_wake(outbox,wake_ms)
          SELECT id,?2 FROM bot_outbox
          WHERE bot=?1 AND state='pending' AND give_up_ms>=?2+?3
+           AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key IN ('retry_count:'||bot_outbox.id, 'retry_task:'||bot_outbox.id))
          ON CONFLICT(outbox) DO UPDATE SET wake_ms=excluded.wake_ms",
         params![bot, ctx.now, MIN_WAKE_GRACE_MS],
     )?;
@@ -8889,5 +8937,86 @@ mod tests {
         closed(&history, T0 + 7_000, &set, "Infra", unaccepted, Closing::Reply("DNS green")).unwrap();
         assert_eq!(state(&history, accepted), "answered");
         assert_eq!(state(&history, unaccepted), "answered");
+    }
+
+    #[test]
+    fn outbox_past_give_up_ms_expires_and_is_not_retried_even_after_session_replacement() {
+        let (_dir, history) = testing::journal(&["BotA", "BotB"]);
+        let set = Settings::default();
+        let bot_a = testing::bot(&history, "BotA");
+
+        // Case 1: retrying item reaches give_up_ms -> session replacement does not extend it,
+        // retry_unavailable expires it immediately, and later session replacement does not revive it.
+        let ask1 = sent(&history, T0, &set, "BotB", Kind::Ask, "BotA", "Status check").unwrap();
+        let (outbox1, give_up1): (i64, i64) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT id, give_up_ms FROM bot_outbox WHERE message=?1",
+                [ask1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        testing::at(&history, T0 + 1_000, &set, |ctx| retry_unavailable(ctx, outbox1));
+        testing::at(&history, give_up1 + 1_000, &set, |ctx| {
+            refresh_pending_on_session_replace(ctx, &bot_a.id)
+        });
+        let after_replace_give_up: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT give_up_ms FROM bot_outbox WHERE id=?1", [outbox1], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after_replace_give_up, give_up1, "session replace must not extend overdue/retrying row");
+
+        testing::at(&history, give_up1 + 1_000, &set, |ctx| retry_unavailable(ctx, outbox1));
+        let state1: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT state FROM bot_outbox WHERE id=?1", [outbox1], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state1, "failed");
+
+        testing::at(&history, give_up1 + 2_000, &set, |ctx| {
+            refresh_pending_on_session_replace(ctx, &bot_a.id)
+        });
+        let still_pending: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM bot_outbox WHERE id=?1 AND state='pending'",
+                [outbox1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_pending, 0, "expired item must never be retried after session replacement");
+
+        // Case 2: pending item past give_up_ms expires via give_up() and stays failed even
+        // after a subsequent session replacement.
+        let ask2 = sent(&history, give_up1 + 5_000, &set, "BotB", Kind::Ask, "BotA", "Second check").unwrap();
+        let (outbox2, give_up2): (i64, i64) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT id, give_up_ms FROM bot_outbox WHERE message=?1",
+                [ask2],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        testing::at(&history, give_up2 + 1_000, &set, |ctx| give_up(ctx));
+        let state2: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT state FROM bot_outbox WHERE id=?1", [outbox2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state2, "failed");
+        testing::at(&history, give_up2 + 2_000, &set, |ctx| {
+            refresh_pending_on_session_replace(ctx, &bot_a.id)
+        });
+        let state2_after: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT state FROM bot_outbox WHERE id=?1", [outbox2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state2_after, "failed", "expired item must not be revived by session replace");
     }
 }

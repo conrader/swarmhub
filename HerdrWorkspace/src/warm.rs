@@ -360,7 +360,7 @@ pub(crate) fn start(
 /// the session did not start warm, already has its first message, or has other rows by now (a reply to
 /// something typed in its terminal): the message is then recorded as a row of its own.
 pub(crate) fn take_first_task(
-    tx: &Transaction<'_>,
+    tx: &rusqlite::Connection,
     core_id: &str,
     agent: &Terminal,
     task: &str,
@@ -531,7 +531,7 @@ async fn ready_with_mcp_timeout(
         if matches!(wait, Wait::Background { .. } | Wait::Outbox { .. }) {
             wait.check_delivery(&w.history, agent)?;
         }
-        let current = w.core.agent(&agent.address, agent.created_ms).await?;
+        let current = w.refresh_agent(agent).await?;
         if current.launch_key() != agent.launch_key() {
             return Err(Failure::Missing);
         }
@@ -922,7 +922,7 @@ async fn end_idle(w: &Workspace, limit: i64) -> Result<(), Failure> {
         {
             continue;
         }
-        let column = match w.core.agent(&launch.address, launch.created).await {
+        let column = match w.agent(&launch.address, launch.created).await {
             Ok(agent)
                 if agent.launch_key() == Some(launch.key.as_str())
                     && agent.require_live().is_ok() =>
@@ -930,7 +930,7 @@ async fn end_idle(w: &Workspace, limit: i64) -> Result<(), Failure> {
                 if !untouched(&agent) {
                     // Someone used its terminal: it has had a task, so it stays.
                     "tried_ms"
-                } else if w.core.end(&agent).await.is_ok() {
+                } else if w.end_agent(&agent).await.is_ok() {
                     "ended_ms"
                 } else {
                     continue;

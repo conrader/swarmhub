@@ -514,15 +514,14 @@ impl HolderServer {
                 let req: ReapRequest = parse_params(params)?;
                 let session = self.lookup_session(&req.session_id).await?;
                 verify_capability(&session, &req.capability)?;
-                if session.state() == SessionState::Running {
+                if session.state() == SessionState::Running || session.has_live_pgrp() {
                     if !req.force {
                         return Err(RpcError::session_running(&req.session_id));
                     }
-                    let _ = session.signal("SIGKILL", true).await;
-                    let exited = session.wait_exited(FORCE_REAP_WAIT).await;
+                    let exited = session.kill_and_wait_pgrp(FORCE_REAP_WAIT).await;
                     if !exited {
                         return Err(RpcError::io_error(
-                            "timed out waiting for forced-killed child to exit",
+                            "timed out waiting for forced-killed process group to exit",
                         ));
                     }
                 }
