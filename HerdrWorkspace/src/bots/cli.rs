@@ -17,7 +17,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot rights set <gmail|gdrive|gcal|whatsapp|telegram|line|wechat|messenger> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]   main bot only: grant, update or revoke ('none') integration access
   swarmhub-herdr bot settings show [BOT]      show a bot's row settings, agent settings, own/inherited/effective values, helper policy and effective policy
   swarmhub-herdr bot settings models [TEMPLATE]   list valid templates, models, supported effort levels and reviewer bots
-  swarmhub-herdr bot settings set BOT [--name NAME] [--template T] [--model M] [--instructions TEXT|-] [--projects ID,...|none] [--helper-template T --helper-model M | --helper-template inherit] [--helper-review-template T --helper-review-model M | --helper-review-template inherit] [--command-reviewer off|haiku|sonnet|opus] [--reviewer-bot BOT|none] [--session-cap-cents N|none] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--reasoning-effort LEVEL] [--helper-reasoning-effort LEVEL] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   patch per-bot settings (main bot only except your own Codex effort)
+  swarmhub-herdr bot settings set BOT [--name NAME] [--template T|inherit] [--model M|inherit] [--instructions TEXT|-] [--projects ID,...|none] [--helper-template T --helper-model M | --helper-template inherit] [--helper-review-template T --helper-review-model M | --helper-review-template inherit] [--command-reviewer off|haiku|sonnet|opus|inherit] [--reviewer-bot BOT|none] [--session-cap-cents N|none] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--reasoning-effort LEVEL] [--helper-reasoning-effort LEVEL] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   patch per-bot settings (main bot only except your own Codex effort)
       LEVEL = a reasoning effort supported by the selected Codex model, or inherit to reset
   swarmhub-herdr bot inbox list [--max-age-hours N] [--bot BOT]               main bot only: list pending Inbox items
   swarmhub-herdr bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT]   main bot only: approve a pending Inbox item
@@ -698,8 +698,28 @@ fn parse(
                     };
                     match flag {
                         "--name" if edit.name.is_none() => edit.name = Some(value.to_owned()),
-                        "--template" if edit.template.is_none() => edit.template = Some(value.to_owned()),
-                        "--model" if edit.model.is_none() => edit.model = Some(value.to_owned()),
+                        "--template" if edit.template.is_none() => {
+                            let trimmed = value.trim();
+                            let normalized = if trimmed.eq_ignore_ascii_case("inherit")
+                                || trimmed.eq_ignore_ascii_case("none")
+                            {
+                                String::new()
+                            } else {
+                                value.to_owned()
+                            };
+                            edit.template = Some(normalized);
+                        }
+                        "--model" if edit.model.is_none() => {
+                            let trimmed = value.trim();
+                            let normalized = if trimmed.eq_ignore_ascii_case("inherit")
+                                || trimmed.eq_ignore_ascii_case("none")
+                            {
+                                String::new()
+                            } else {
+                                value.to_owned()
+                            };
+                            edit.model = Some(normalized);
+                        }
                         "--instructions" if edit.instructions.is_none() => {
                             let content = if value == "-" {
                                 text(&["-"], "Provide instructions text.")?
@@ -710,7 +730,10 @@ fn parse(
                         }
                         "--projects" if edit.projects.is_none() => {
                             let trimmed = value.trim();
-                            let list = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                            let list = if trimmed.is_empty()
+                                || trimmed.eq_ignore_ascii_case("none")
+                                || trimmed.eq_ignore_ascii_case("clear")
+                            {
                                 Vec::new()
                             } else {
                                 trimmed
@@ -744,6 +767,7 @@ fn parse(
                             if trimmed.is_empty()
                                 || trimmed.eq_ignore_ascii_case("none")
                                 || trimmed.eq_ignore_ascii_case("off")
+                                || trimmed.eq_ignore_ascii_case("inherit")
                             {
                                 edit.reviewer_bot_id = Some(None);
                             } else {
@@ -1421,6 +1445,7 @@ fn person_guidance(ask: &Ask) -> Option<Result<String, String>> {
                 | Ask::RightsShow { .. }
                 | Ask::RightsSet { .. }
                 | Ask::SettingsShow { .. }
+                | Ask::SettingsModels { .. }
                 | Ask::SettingsSet { .. }
                 | Ask::Playbook { .. }
                 | Ask::Breaker { .. }
@@ -2127,7 +2152,7 @@ mod tests {
             assert_eq!(decoded, cmd);
             let result = write(&history, |ctx| match decoded {
                 Ask::SettingsSet { bot, edit } => admin::settings_set(ctx, Some(&worker), &bot, edit, &[]),
-                Ask::SettingsShow { bot } => admin::settings_show(ctx, Some(&worker), bot.as_deref()),
+                Ask::SettingsShow { bot } => admin::settings_show(ctx, Some(&worker), bot.as_deref(), &[]),
                 _ => panic!(),
             }).unwrap().unwrap();
             serde_json::from_str::<Value>(&result).unwrap()["agent_settings"].clone()
@@ -2236,6 +2261,7 @@ mod tests {
                     takes_initiative: Some(false),
                     notifications: Some(true),
                     fallback: Some(false),
+                    ..Default::default()
                 },
             }
         );
@@ -2282,6 +2308,86 @@ mod tests {
         assert!(parsed("bot", "settings set Shop --sleeping yes").is_err());
         assert!(parsed("bot", "settings set Shop --model a --model b").is_err());
         assert!(parsed("bot", "settings set Shop --unknown x").is_err());
+        // Excluded settings must not be accepted as CLI flags.
+        for forbidden in [
+            "--main true",
+            "--hard-brakes x",
+            "--internal-spend-cap 10",
+            "--transport codex_rpc",
+            "--session-backend holder",
+        ] {
+            assert!(
+                parsed("bot", &format!("settings set Shop {forbidden}")).is_err(),
+                "expected `{forbidden}` to be rejected"
+            );
+        }
+        // Models listing command + all new flags + resets to inherited values.
+        assert_eq!(ask("bot", "settings models"), Ask::SettingsModels { template: None });
+        assert_eq!(
+            ask("bot", "settings models codex"),
+            Ask::SettingsModels { template: Some("codex".into()) }
+        );
+        assert_eq!(
+            ask(
+                "bot",
+                "settings set Shop --name NewShop --projects 1,2 --helper-template codex --helper-model gpt-5.4 --helper-review-template claude --helper-review-model haiku --command-reviewer sonnet --session-cap-cents 250"
+            ),
+            Ask::SettingsSet {
+                bot: "Shop".into(),
+                edit: super::super::admin::BotSettingsEdit {
+                    name: Some("NewShop".into()),
+                    projects: Some(vec![1, 2]),
+                    helper_choice: Some(crate::bot_agent_settings::TierPatch::Set(
+                        crate::helpers::policy::Tier {
+                            template: "codex".into(),
+                            model: "gpt-5.4".into(),
+                        },
+                    )),
+                    helper_review_choice: Some(crate::bot_agent_settings::TierPatch::Set(
+                        crate::helpers::policy::Tier {
+                            template: "claude".into(),
+                            model: "haiku".into(),
+                        },
+                    )),
+                    command_reviewer: Some("sonnet".into()),
+                    session_cap_cents: Some(crate::bot_agent_settings::SessionCapValue::Cents(250)),
+                    ..Default::default()
+                },
+            }
+        );
+        assert_eq!(
+            ask(
+                "bot",
+                "settings set Shop --template inherit --model inherit --projects none --helper-template inherit --helper-review-template inherit --command-reviewer inherit --reviewer-bot none --session-cap-cents none"
+            ),
+            Ask::SettingsSet {
+                bot: "Shop".into(),
+                edit: super::super::admin::BotSettingsEdit {
+                    template: Some(String::new()),
+                    model: Some(String::new()),
+                    projects: Some(Vec::new()),
+                    helper_choice: Some(crate::bot_agent_settings::TierPatch::Inherit),
+                    helper_review_choice: Some(crate::bot_agent_settings::TierPatch::Inherit),
+                    command_reviewer: Some("inherit".into()),
+                    reviewer_bot_id: Some(None),
+                    session_cap_cents: Some(crate::bot_agent_settings::SessionCapValue::Clear),
+                    ..Default::default()
+                },
+            }
+        );
+        assert_eq!(
+            ask("bot", "settings set Shop --helper-template codex"),
+            Ask::SettingsSet {
+                bot: "Shop".into(),
+                edit: super::super::admin::BotSettingsEdit {
+                    helper_choice: Some(crate::bot_agent_settings::TierPatch::Incomplete {
+                        template: Some("codex".into()),
+                        model: None,
+                    }),
+                    ..Default::default()
+                },
+            }
+        );
     }
 
     #[test]

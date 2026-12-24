@@ -58,9 +58,10 @@ impl EffortPatch {
 
     /// Validate before any DB mutations, checking `helper_reasoning_effort` against `helper_choice`
     /// when a helper template/model change is part of the same call.
+    /// `helper_choice`: `None` = unchanged (read DB), `Some(None)` = reset to inherit, `Some(Some(tier))` = newly set.
     pub(crate) fn validate_with_helper(
         &self, db: &Connection, bot: &str, template: Option<&str>, model: Option<&str>,
-        helper_choice: Option<&TierPatch>, templates: &[crate::core::Template],
+        helper_choice: Option<Option<&Tier>>, templates: &[crate::core::Template],
     ) -> rusqlite::Result<Result<(), String>> {
         if !self.needs_validation() {
             return Ok(Ok(()));
@@ -107,9 +108,8 @@ impl EffortPatch {
         if let Some(Some(level)) = &self.helper_reasoning_effort {
             let supports = |tier: &Tier| catalog.supports_effort(&tier.template, &tier.model, level.as_str());
             let effective_choice = match helper_choice {
-                Some(TierPatch::Set(tier)) => Some(tier.clone()),
-                Some(TierPatch::Inherit) => None,
-                Some(TierPatch::Incomplete { .. }) => None,
+                Some(Some(tier)) => Some(tier.clone()),
+                Some(None) => None,
                 None => for_bot(db, bot)?.choice,
             };
             let (valid, hint) = if let Some(choice) = effective_choice {
@@ -814,10 +814,30 @@ async fn save(
     };
     let mut choice_patch: Option<TierPatch> = None;
     if let Edit::Model(edit) = &body {
-        let parsed: Option<Tier> = serde_json::from_value(edit.choice.clone()).map_err(|_| {
-            Failure::Input("Choose a helper AI and model, or use the server settings.")
-        })?;
-        choice_patch = Some(parsed.map_or(TierPatch::Inherit, TierPatch::Set));
+        choice_patch = Some(match &edit.choice {
+            serde_json::Value::Null => TierPatch::Inherit,
+            serde_json::Value::Object(map) => {
+                let tmpl = map.get("template").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                let mdl = map.get("model").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                let only_known_keys = map.keys().all(|k| k == "template" || k == "model");
+                if !only_known_keys || (tmpl.is_none() && mdl.is_none()) {
+                    return Err(Failure::Input("Choose a helper AI and model, or use the server settings.").into());
+                }
+                match (tmpl, mdl) {
+                    (Some(template), Some(model)) => TierPatch::Set(Tier {
+                        template: template.to_owned(),
+                        model: model.to_owned(),
+                    }),
+                    (template, model) => TierPatch::Incomplete {
+                        template: template.map(str::to_owned),
+                        model: model.map(str::to_owned),
+                    },
+                }
+            }
+            _ => {
+                return Err(Failure::Input("Choose a helper AI and model, or use the server settings.").into());
+            }
+        });
     }
     if let Edit::BotReviewer(edit) = &body
         && (edit.reviewer_bot_id == bot || !bots::valid_id(&edit.reviewer_bot_id))
@@ -825,7 +845,7 @@ async fn save(
         return Err(Failure::Input("Choose another Claude bot on this workspace.").into());
     }
     let requires_templates = matches!(&body, Edit::BotReviewer(_))
-        || matches!(choice_patch, Some(TierPatch::Set(_)))
+        || matches!(choice_patch, Some(TierPatch::Set(_) | TierPatch::Incomplete { .. }))
         || matches!(&body, Edit::ReviewChoice(edit) if edit.review_choice.is_some());
     let optional_templates = matches!(&body, Edit::Effort(edit) if edit.needs_validation())
         || matches!(&body, Edit::Model(edit) if matches!(edit.helper_reasoning_effort, Some(Some(_))));
@@ -967,7 +987,7 @@ async fn save(
         .map_err(PatchError::into_api_error)?;
         if effort_patch != EffortPatch::default() {
             effort_patch
-                .validate_with_helper(&tx, &bot, None, None, patch.choice.as_ref(), &templates)
+                .validate_with_helper(&tx, &bot, None, None, validated.choice_override(), &templates)
                 .map_err(StoreError::from)?
                 .map_err(|msg| Failure::Rejected("invalid_params".into(), msg))?;
         }
@@ -1141,8 +1161,20 @@ pub(crate) struct ValidatedAgentSettingsPatch {
     has_changes: bool,
 }
 
+impl ValidatedAgentSettingsPatch {
+    /// Helper choice change in this validated patch (`None` = unchanged, `Some(None)` = inherit, `Some(Some(tier))` = set).
+    pub(crate) fn choice_override(&self) -> Option<Option<&Tier>> {
+        self.choice.as_ref().map(|opt| opt.as_ref())
+    }
+}
+
 fn format_valid_templates(catalog: &Catalog, templates: &[crate::core::Template]) -> String {
-    let names = catalog.valid_template_names(templates);
+    let helper_names = catalog.valid_helper_template_names(templates);
+    let names = if helper_names.is_empty() {
+        catalog.valid_template_names(templates)
+    } else {
+        helper_names
+    };
     if names.is_empty() {
         "No usable templates are available on this server.".into()
     } else {
@@ -1167,9 +1199,8 @@ fn validate_tier_patch(
             );
             if let Some(t) = template.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 && let Some(tmpl) = bots::desk::configured_template(t, templates, catalog)
-                && let Some(path) = journal
             {
-                let models = catalog.known_model_ids(path, tmpl);
+                let models = catalog.known_model_ids(journal, tmpl);
                 if !models.is_empty() {
                     msg.push_str(&format!(" Valid models for {}: {}.", tmpl.name, models.join(", ")));
                 }
@@ -1189,13 +1220,10 @@ fn validate_tier_patch(
                     format_valid_templates(catalog, templates)
                 ))),
                 Err(helpers::Unfit::Model) => {
-                    let known = journal
-                        .and_then(|path| {
-                            templates
-                                .iter()
-                                .find(|t| t.name == trimmed.template)
-                                .map(|t| catalog.known_model_ids(path, t))
-                        })
+                    let known = templates
+                        .iter()
+                        .find(|t| t.name == trimmed.template)
+                        .map(|t| catalog.known_model_ids(journal, t))
                         .unwrap_or_default();
                     let choices = if known.is_empty() {
                         String::new()
@@ -1294,13 +1322,13 @@ pub(crate) fn validate_settings_patch_with_context(
     let parsed_command_reviewer = match patch.command_reviewer.as_deref() {
         None => None,
         Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(crate::command_reviewer::Model::Off),
+            "off" | "inherit" | "none" => Some(crate::command_reviewer::Model::Off),
             "haiku" => Some(crate::command_reviewer::Model::Haiku),
             "sonnet" => Some(crate::command_reviewer::Model::Sonnet),
             "opus" => Some(crate::command_reviewer::Model::Opus),
             _ => {
                 return Ok(Err(PatchError::input(
-                    "Command reviewer must be one of: off, haiku, sonnet, opus.",
+                    "Command reviewer must be one of: off, haiku, sonnet, opus, inherit.",
                 )));
             }
         },
@@ -1965,7 +1993,7 @@ mod tests {
         let shop = crate::bots::testing::bot(&history, "Shop");
         crate::bots::write(&history, |ctx| {
             let db = ctx.db;
-            let validated = validate_settings_patch(
+            let validated = validate_settings_patch_with_context(
                 db,
                 &shop.id,
                 &AgentSettingsPatch {
@@ -1973,17 +2001,23 @@ mod tests {
                     review_every_tool: Some(true),
                     ..Default::default()
                 },
+                false,
+                &[],
+                None,
             )?
             .unwrap();
             apply_validated_settings_patch(ctx, &shop, &validated)?;
 
-            let patch = validate_settings_patch(
+            let patch = validate_settings_patch_with_context(
                 db,
                 &shop.id,
                 &AgentSettingsPatch {
                     review_every_tool: Some(false),
                     ..Default::default()
                 },
+                false,
+                &[],
+                None,
             )?
             .unwrap();
             assert!(!patch.next_review);
@@ -2003,42 +2037,311 @@ mod tests {
         crate::bots::write(&history, |ctx| {
             let db = ctx.db;
             // Currently false: passing document_read_only=false is a no-op success.
-            let noop = validate_settings_patch(
+            let noop = validate_settings_patch_with_context(
                 db,
                 &shop.id,
                 &AgentSettingsPatch {
                     document_read_only: Some(false),
                     ..Default::default()
                 },
+                false,
+                &[],
+                None,
             )?
             .unwrap();
             let after_noop = apply_validated_settings_patch(ctx, &shop, &noop)?;
             assert!(!after_noop.document_read_only);
 
             // Enable document_read_only=true, then disabling it is rejected.
-            let enable = validate_settings_patch(
+            let enable = validate_settings_patch_with_context(
                 db,
                 &shop.id,
                 &AgentSettingsPatch {
                     document_read_only: Some(true),
                     ..Default::default()
                 },
+                false,
+                &[],
+                None,
             )?
             .unwrap();
             let after_enable = apply_validated_settings_patch(ctx, &shop, &enable)?;
             assert!(after_enable.document_read_only);
 
-            let Err(err) = validate_settings_patch(
+            let Err(err) = validate_settings_patch_with_context(
                 db,
                 &shop.id,
                 &AgentSettingsPatch {
                     document_read_only: Some(false),
                     ..Default::default()
                 },
+                false,
+                &[],
+                None,
             )? else {
                 panic!("expected document_read_only=false to be rejected once set");
             };
-            assert!(err.contains("read-only document access"), "{err}");
+            assert!(err.message.contains("read-only document access"), "{err:?}");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn every_http_bot_agent_setting_is_exposed_or_explicitly_excepted() {
+        // Exhaustively destructure `Settings` (GET /api/bot-agent-settings/{bot}) and match
+        // `Edit` (POST /api/bot-agent-settings/{bot}) so adding a new per-bot setting fails to
+        // compile until it is wired into `AgentSettingsPatch`/`EffortPatch` (and main-bot admin)
+        // OR added to the short documented exception list below.
+        let sample = Settings::default();
+        let Settings {
+            reasoning_effort: _,
+            helper_reasoning_effort: _,
+            choice: _,
+            review_choice: _,
+            auto_mode: _,
+            session_cap_cents: _,
+            document_read_only: _,
+            review_every_tool: _,
+            command_reviewer: _,
+            reviewer_bot_id: _,
+            autonomy: _,
+            context_rotation_tokens: _,
+            // Exceptions (non-editable or metadata-only fields on GET /api/bot-agent-settings/{bot}):
+            // - supports_review_choice, supports_reasoning_effort, guarded_autonomy: HTTP capability flags
+            // - reviewed_role: person-locked per-tool review binding (Core wrapper hash)
+            // - reviewer_bots: computed candidate list (exposed via bot_settings_models)
+            // - auto_changed_ms: server-managed timestamp updated when auto_mode/review_every_tool changes
+            supports_review_choice: _,
+            supports_reasoning_effort: _,
+            guarded_autonomy: _,
+            reviewed_role: _,
+            reviewer_bots: _,
+            auto_changed_ms: _,
+        } = sample;
+
+        let check_edit_variant = |edit: Edit| -> &'static str {
+            match edit {
+                Edit::Autonomy(_) => "autonomy",
+                // Exception: optimistic-concurrency wrapper over `autonomy` (same field).
+                Edit::GuardedAutonomy(_) => "autonomy",
+                Edit::Model(_) => "choice+helper_reasoning_effort",
+                Edit::ReviewChoice(_) => "review_choice",
+                Edit::Auto(_) => "auto_mode",
+                Edit::SessionCap(_) => "session_cap_cents",
+                Edit::DocumentReview(_) => "document_read_only",
+                Edit::ToolReview(_) => "review_every_tool",
+                Edit::Reviewer(_) => "command_reviewer",
+                Edit::BotReviewer(_) => "reviewer_bot_id",
+                Edit::ContextRotation(_) => "context_rotation_tokens",
+                Edit::Effort(_) => "reasoning_effort+helper_reasoning_effort",
+            }
+        };
+        assert_eq!(
+            check_edit_variant(Edit::SessionCap(SessionCapEdit { session_cap_cents: 100 })),
+            "session_cap_cents"
+        );
+
+        // Verify AgentSettingsPatch + EffortPatch serialize every editable per-bot agent setting.
+        let full_patch = AgentSettingsPatch {
+            autonomy: Some("balanced".into()),
+            auto_mode: Some(true),
+            review_every_tool: Some(false),
+            document_read_only: Some(true),
+            context_rotation_tokens: Some(ContextRotationValue::Tokens(50_000)),
+            choice: Some(TierPatch::Inherit),
+            review_choice: Some(TierPatch::Inherit),
+            command_reviewer: Some("haiku".into()),
+            reviewer_bot_id: Some(None),
+            session_cap_cents: Some(SessionCapValue::Cents(500)),
+        };
+        let patch_json = serde_json::to_value(&full_patch).unwrap();
+        let patch_obj = patch_json.as_object().unwrap();
+        for key in [
+            "autonomy",
+            "auto_mode",
+            "review_every_tool",
+            "document_read_only",
+            "context_rotation_tokens",
+            "choice",
+            "review_choice",
+            "command_reviewer",
+            "reviewer_bot_id",
+            "session_cap_cents",
+        ] {
+            assert!(patch_obj.contains_key(key), "missing key {key} in AgentSettingsPatch");
+        }
+    }
+
+    #[test]
+    fn shared_validator_enforces_session_cap_tiers_and_reviewer_invariants() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis", "Shop", "Reviewer"]);
+        let shop = crate::bots::testing::bot(&history, "Shop");
+        let reviewer = crate::bots::testing::bot(&history, "Reviewer");
+        std::fs::write(
+            history.file().with_file_name("runtime-catalog.json"),
+            r#"{
+                "claude":{"harness":"Claude Code","models":[{"id":"haiku","label":"Haiku","provider":"Anthropic"}]},
+                "codex":{"harness":"Codex","models":[
+                    {"id":"gpt-5.4","label":"GPT-5.4","provider":"OpenAI","supported_efforts":["low","high"],"default_effort":"low"}
+                ]}
+            }"#,
+        )
+        .unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE bots SET template='claude' WHERE id=?1", [&reviewer.id])
+            .unwrap();
+        let templates = vec![
+            crate::core::Template {
+                name: "claude".into(),
+                description: "Claude".into(),
+                error: None,
+                command: "claude".into(),
+            },
+            crate::core::Template {
+                name: "codex".into(),
+                description: "Codex".into(),
+                error: None,
+                command: "codex".into(),
+            },
+        ];
+
+        crate::bots::write(&history, |ctx| {
+            let db = ctx.db;
+            // Incomplete tier names valid templates and valid models for the chosen template.
+            let err = validate_settings_patch_with_context(
+                db,
+                &shop.id,
+                &AgentSettingsPatch {
+                    choice: Some(TierPatch::Incomplete {
+                        template: Some("codex".into()),
+                        model: None,
+                    }),
+                    ..Default::default()
+                },
+                true,
+                &templates,
+                Some(history.file()),
+            )?
+            .unwrap_err();
+            assert!(err.message.contains("claude") && err.message.contains("codex"), "{}", err.message);
+            assert!(err.message.contains("gpt-5.4"), "{}", err.message);
+
+            // Unknown template names valid templates.
+            let err = validate_settings_patch_with_context(
+                db,
+                &shop.id,
+                &AgentSettingsPatch {
+                    review_choice: Some(TierPatch::Set(Tier {
+                        template: "bogus".into(),
+                        model: "x".into(),
+                    })),
+                    ..Default::default()
+                },
+                true,
+                &templates,
+                Some(history.file()),
+            )?
+            .unwrap_err();
+            assert!(err.message.contains("claude") && err.message.contains("codex"), "{}", err.message);
+
+            // Mutual exclusivity of command_reviewer != off and reviewer_bot_id.
+            let err = validate_settings_patch_with_context(
+                db,
+                &shop.id,
+                &AgentSettingsPatch {
+                    command_reviewer: Some("haiku".into()),
+                    reviewer_bot_id: Some(Some(reviewer.id.clone())),
+                    ..Default::default()
+                },
+                true,
+                &templates,
+                Some(history.file()),
+            )?
+            .unwrap_err();
+            assert!(err.message.contains("not both"), "{}", err.message);
+
+            // Session cap: bot actor may set when unset, lower it, never raise or clear.
+            let set = validate_settings_patch_with_context(
+                db,
+                &shop.id,
+                &AgentSettingsPatch {
+                    session_cap_cents: Some(SessionCapValue::Cents(500)),
+                    ..Default::default()
+                },
+                true,
+                &templates,
+                Some(history.file()),
+            )?
+            .unwrap();
+            apply_validated_settings_patch(ctx, &shop, &set)?;
+            assert_eq!(for_bot(db, &shop.id)?.session_cap_cents, Some(500));
+
+            let lower = validate_settings_patch_with_context(
+                db,
+                &shop.id,
+                &AgentSettingsPatch {
+                    session_cap_cents: Some(SessionCapValue::Cents(300)),
+                    ..Default::default()
+                },
+                true,
+                &templates,
+                Some(history.file()),
+            )?
+            .unwrap();
+            apply_validated_settings_patch(ctx, &shop, &lower)?;
+            assert_eq!(for_bot(db, &shop.id)?.session_cap_cents, Some(300));
+
+            // Bot actor cannot raise or clear.
+            for bad_cap in [SessionCapValue::Cents(400), SessionCapValue::Clear] {
+                let err = validate_settings_patch_with_context(
+                    db,
+                    &shop.id,
+                    &AgentSettingsPatch {
+                        session_cap_cents: Some(bad_cap),
+                        ..Default::default()
+                    },
+                    true,
+                    &templates,
+                    Some(history.file()),
+                )?
+                .unwrap_err();
+                assert!(err.conflict, "{err:?}");
+                assert!(err.message.contains("Only the person"), "{}", err.message);
+            }
+
+            // Person actor (is_bot_actor=false) may raise and clear.
+            let raise = validate_settings_patch_with_context(
+                db,
+                &shop.id,
+                &AgentSettingsPatch {
+                    session_cap_cents: Some(SessionCapValue::Cents(800)),
+                    ..Default::default()
+                },
+                false,
+                &templates,
+                Some(history.file()),
+            )?
+            .unwrap();
+            apply_validated_settings_patch(ctx, &shop, &raise)?;
+            assert_eq!(for_bot(db, &shop.id)?.session_cap_cents, Some(800));
+
+            let clear = validate_settings_patch_with_context(
+                db,
+                &shop.id,
+                &AgentSettingsPatch {
+                    session_cap_cents: Some(SessionCapValue::Clear),
+                    ..Default::default()
+                },
+                false,
+                &templates,
+                Some(history.file()),
+            )?
+            .unwrap();
+            apply_validated_settings_patch(ctx, &shop, &clear)?;
+            assert_eq!(for_bot(db, &shop.id)?.session_cap_cents, None);
             Ok(())
         })
         .unwrap();

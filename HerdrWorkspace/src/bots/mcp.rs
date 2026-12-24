@@ -634,6 +634,41 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             template: optional_str(args, "template"),
         },
         "bot_settings_set" => {
+            const ALLOWED_KEYS: &[&str] = &[
+                "bot",
+                "name",
+                "template",
+                "model",
+                "instructions",
+                "projects",
+                "helper_template",
+                "helper_model",
+                "helper_review_template",
+                "helper_review_model",
+                "command_reviewer",
+                "reviewer_bot_id",
+                "session_cap_cents",
+                "autonomy",
+                "auto_mode",
+                "review_every_tool",
+                "document_read_only",
+                "context_rotation_tokens",
+                "reasoning_effort",
+                "helper_reasoning_effort",
+                "sleeping",
+                "takes_messages",
+                "may_message",
+                "takes_initiative",
+                "notifications",
+                "fallback",
+            ];
+            if let Some(obj) = args.as_object() {
+                for key in obj.keys() {
+                    if !ALLOWED_KEYS.contains(&key.as_str()) {
+                        return Err(format!("Unknown or unsupported setting `{key}`."));
+                    }
+                }
+            }
             let bot = required_str(args, "bot")?.to_owned();
             let opt_bool = |key: &str| -> Result<Option<bool>, String> {
                 match args.get(key) {
@@ -649,6 +684,21 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                     None | Some(Value::Null) => Ok(None),
                     Some(Value::String(s)) => Ok(Some(s.clone())),
                     Some(_) => Err(format!("Argument `{key}` must be a string.")),
+                }
+            };
+            let opt_inheritable_text = |key: &str| -> Result<Option<String>, String> {
+                match args.get(key) {
+                    None => Ok(None),
+                    Some(Value::Null) => Ok(Some(String::new())),
+                    Some(Value::String(s)) => {
+                        let t = s.trim();
+                        if t.eq_ignore_ascii_case("inherit") || t.eq_ignore_ascii_case("none") {
+                            Ok(Some(String::new()))
+                        } else {
+                            Ok(Some(s.clone()))
+                        }
+                    }
+                    Some(_) => Err(format!("Argument `{key}` must be a string or null.")),
                 }
             };
             let projects = match args.get("projects") {
@@ -705,7 +755,14 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             let helper_choice = parse_tier_pair("helper_template", "helper_model")?;
             let helper_review_choice =
                 parse_tier_pair("helper_review_template", "helper_review_model")?;
-            let command_reviewer = opt_text("command_reviewer")?;
+            let command_reviewer = match args.get("command_reviewer") {
+                None => None,
+                Some(Value::Null) => Some("inherit".to_owned()),
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    return Err("Argument `command_reviewer` must be a string or null.".into());
+                }
+            };
             let reviewer_bot_id = match args.get("reviewer_bot_id") {
                 None => None,
                 Some(Value::Null) => Some(None),
@@ -714,6 +771,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                     if trimmed.is_empty()
                         || trimmed.eq_ignore_ascii_case("none")
                         || trimmed.eq_ignore_ascii_case("off")
+                        || trimmed.eq_ignore_ascii_case("inherit")
                     {
                         Some(None)
                     } else {
@@ -779,8 +837,8 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                     helper_reasoning_effort: effort("helper_reasoning_effort")?,
                 },
                 name: opt_text("name")?,
-                template: opt_text("template")?,
-                model: opt_text("model")?,
+                template: opt_inheritable_text("template")?,
+                model: opt_inheritable_text("model")?,
                 instructions: opt_text("instructions")?,
                 projects,
                 autonomy,
@@ -1807,8 +1865,8 @@ fn tool_definitions_for(
                 "properties": {
                     "bot": { "type": "string", "description": "Target bot name or id." },
                     "name": { "type": "string", "description": "Bot display name (1 to 40 characters on one line)." },
-                    "template": { "type": "string", "description": "Runtime template name (see bot_settings_models)." },
-                    "model": { "type": "string", "description": "Model identifier (or empty string to inherit workspace default)." },
+                    "template": { "type": ["string", "null"], "description": "Runtime template name (see bot_settings_models), or null/'inherit' to inherit the server default." },
+                    "model": { "type": ["string", "null"], "description": "Model identifier, or null/'inherit'/'' to inherit the workspace/template default." },
                     "instructions": { "type": "string", "description": "Standing instructions for this bot (or empty string to clear)." },
                     "projects": {
                         "type": "array",
@@ -1832,9 +1890,9 @@ fn tool_definitions_for(
                         "description": "Per-bot reviewer-after-helper model (pair with helper_review_template, or pass null/'inherit' to inherit server helper policy)."
                     },
                     "command_reviewer": {
-                        "type": "string",
-                        "enum": ["off", "haiku", "sonnet", "opus"],
-                        "description": "Built-in command reviewer model ('off', 'haiku', 'sonnet', or 'opus'). Mutually exclusive with reviewer_bot_id."
+                        "type": ["string", "null"],
+                        "enum": ["off", "haiku", "sonnet", "opus", "inherit", null],
+                        "description": "Built-in command reviewer model ('off', 'haiku', 'sonnet', 'opus', or null/'inherit' for 'off'). Mutually exclusive with reviewer_bot_id."
                     },
                     "reviewer_bot_id": {
                         "type": ["string", "null"],
@@ -3925,6 +3983,115 @@ mod tests {
         assert_eq!(shown_json["bot"]["instructions"], "Always route 2FA codes via Vault.");
         assert_eq!(shown_json["bot"]["sleeping"], true);
         assert_eq!(shown_json["agent_settings"]["autonomy"], "careful");
+
+        // Excluded settings must be rejected by MCP bot_settings_set.
+        for forbidden in [
+            json!({"bot": "Shop", "main": true}),
+            json!({"bot": "Shop", "hard_brakes": []}),
+            json!({"bot": "Shop", "internal_spend_cap": 100}),
+            json!({"bot": "Shop", "transport": "codex_rpc"}),
+            json!({"bot": "Shop", "session_backend": "holder"}),
+        ] {
+            assert!(
+                parse_tool_call("bot_settings_set", &forbidden).is_err(),
+                "expected {forbidden} to be rejected"
+            );
+        }
+
+        // New MCP fields + resets to inherited values + bot_settings_models parse cleanly.
+        assert_eq!(
+            parse_tool_call("bot_settings_models", &json!({"template": "codex"})).unwrap(),
+            Action::Bot(cli::Ask::SettingsModels {
+                template: Some("codex".into()),
+            })
+        );
+        let parsed_resets = parse_tool_call(
+            "bot_settings_set",
+            &json!({
+                "bot": "Shop",
+                "template": null,
+                "model": "inherit",
+                "helper_template": null,
+                "helper_review_template": "inherit",
+                "command_reviewer": null,
+                "reviewer_bot_id": null,
+                "session_cap_cents": null,
+                "projects": []
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed_resets,
+            Action::Bot(cli::Ask::SettingsSet { ref edit, .. })
+                if edit.template.as_deref() == Some("")
+                    && edit.model.as_deref() == Some("")
+                    && edit.projects.as_deref() == Some(&[][..])
+                    && edit.helper_choice == Some(crate::bot_agent_settings::TierPatch::Inherit)
+                    && edit.helper_review_choice == Some(crate::bot_agent_settings::TierPatch::Inherit)
+                    && edit.command_reviewer.as_deref() == Some("inherit")
+                    && edit.reviewer_bot_id == Some(None)
+                    && edit.session_cap_cents == Some(crate::bot_agent_settings::SessionCapValue::Clear)
+        ));
+
+        // Schema parity: every property in bot_settings_set inputSchema is accepted by parse_tool_call.
+        let schema_props = tool_definitions()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "bot_settings_set")
+            .unwrap()["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<String>>();
+        for expected in [
+            "bot",
+            "name",
+            "template",
+            "model",
+            "instructions",
+            "projects",
+            "helper_template",
+            "helper_model",
+            "helper_review_template",
+            "helper_review_model",
+            "command_reviewer",
+            "reviewer_bot_id",
+            "session_cap_cents",
+            "autonomy",
+            "auto_mode",
+            "review_every_tool",
+            "document_read_only",
+            "context_rotation_tokens",
+            "reasoning_effort",
+            "helper_reasoning_effort",
+            "sleeping",
+            "takes_messages",
+            "may_message",
+            "takes_initiative",
+            "notifications",
+            "fallback",
+        ] {
+            assert!(schema_props.contains(expected), "bot_settings_set schema missing `{expected}`");
+        }
+        for forbidden in ["main", "hard_brakes", "internal_spend_cap", "transport", "session_backend"] {
+            assert!(!schema_props.contains(forbidden), "bot_settings_set schema must not expose `{forbidden}`");
+        }
+
+        // Non-main bot cannot use any of the new settings on itself via MCP.
+        for bad_self in [
+            json!({"bot": "Shop", "name": "Nope"}),
+            json!({"bot": "Shop", "projects": []}),
+            json!({"bot": "Shop", "helper_template": null}),
+            json!({"bot": "Shop", "helper_review_template": null}),
+            json!({"bot": "Shop", "command_reviewer": "haiku"}),
+            json!({"bot": "Shop", "reviewer_bot_id": null}),
+            json!({"bot": "Shop", "session_cap_cents": 100}),
+        ] {
+            let res = call(&shop, "bot_settings_set", bad_self.clone());
+            assert_eq!(res["isError"], true, "expected non-main bot refusal for {bad_self}");
+        }
     }
 
     #[test]

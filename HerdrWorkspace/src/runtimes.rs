@@ -432,8 +432,22 @@ impl Catalog {
             .collect()
     }
 
+    /// Usable template names accepted for helper/review tier selection (`helpers::fit`).
+    pub(crate) fn valid_helper_template_names(&self, templates: &[Template]) -> Vec<String> {
+        let mut names = Vec::new();
+        for name in self.valid_template_names(templates) {
+            if let Some(tmpl) = templates.iter().find(|t| t.name == name)
+                && !crate::opencode_agent::first_task::OptIn::requested(tmpl)
+                && self.model_target(tmpl).is_some()
+            {
+                names.push(name);
+            }
+        }
+        names
+    }
+
     /// Known model IDs for `template` (catalog presets + any cached discovered models).
-    pub(crate) fn known_model_ids(&self, journal: &Path, template: &Template) -> Vec<String> {
+    pub(crate) fn known_model_ids(&self, journal: Option<&Path>, template: &Template) -> Vec<String> {
         let mut ids = Vec::new();
         if let Some((_, models)) = self.models(template) {
             for model in models {
@@ -442,16 +456,18 @@ impl Catalog {
                 }
             }
         }
-        for discovered in model_discovery::cached_models(journal, &template.name) {
-            if !ids.contains(&discovered.id) {
-                ids.push(discovered.id);
+        if let Some(journal) = journal {
+            for discovered in model_discovery::cached_models(journal, &template.name) {
+                if !ids.contains(&discovered.id) {
+                    ids.push(discovered.id);
+                }
             }
         }
         ids
     }
 
     /// Detailed model choices for `template` combining catalog presets with cached discovery.
-    pub(crate) fn detailed_models(&self, journal: &Path, template: &Template) -> Vec<serde_json::Value> {
+    pub(crate) fn detailed_models(&self, journal: Option<&Path>, template: &Template) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         if let Some((_, models)) = self.models(template) {
@@ -468,17 +484,19 @@ impl Catalog {
                 }));
             }
         }
-        for m in model_discovery::cached_models(journal, &template.name) {
-            if seen.insert(m.id.clone()) {
-                let efforts: Vec<&str> = m.effort.supported_efforts.iter().map(CodexEffort::as_str).collect();
-                let default_effort = m.effort.default_effort.as_ref().map(CodexEffort::as_str);
-                out.push(serde_json::json!({
-                    "id": m.id,
-                    "label": m.label,
-                    "provider": m.provider,
-                    "supported_efforts": efforts,
-                    "default_effort": default_effort,
-                }));
+        if let Some(journal) = journal {
+            for m in model_discovery::cached_models(journal, &template.name) {
+                if seen.insert(m.id.clone()) {
+                    let efforts: Vec<&str> = m.effort.supported_efforts.iter().map(CodexEffort::as_str).collect();
+                    let default_effort = m.effort.default_effort.as_ref().map(CodexEffort::as_str);
+                    out.push(serde_json::json!({
+                        "id": m.id,
+                        "label": m.label,
+                        "provider": m.provider,
+                        "supported_efforts": efforts,
+                        "default_effort": default_effort,
+                    }));
+                }
             }
         }
         out

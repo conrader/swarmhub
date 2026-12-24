@@ -538,6 +538,8 @@ fn render_settings_view(
             "helper_reasoning_effort": agent.helper_reasoning_effort,
             "helper_template": agent.choice.as_ref().map(|t| &t.template),
             "helper_model": agent.choice.as_ref().map(|t| &t.model),
+            "helper_review_template": agent.review_choice.as_ref().map(|t| &t.template),
+            "helper_review_model": agent.review_choice.as_ref().map(|t| &t.model),
             "helper_models": {
                 "choice": agent.choice,
                 "review_choice": agent.review_choice,
@@ -622,9 +624,7 @@ pub(crate) fn settings_models(
             continue;
         };
         let runtime = catalog.runtime(tmpl);
-        let models = journal_path
-            .map(|path| catalog.detailed_models(path, tmpl))
-            .unwrap_or_default();
+        let models = catalog.detailed_models(journal_path, tmpl);
         let default_model = super::desk::fleet_default(tmpl, &catalog, &defaults).or_else(|| {
             catalog
                 .models(tmpl)
@@ -758,22 +758,28 @@ pub(crate) fn settings_set(
             .as_deref()
             .map(str::trim)
             .unwrap_or(target.template.as_str());
-        if let Some(tmpl) = super::desk::configured_template(eff_template_name, templates, &catalog)
-            && let Some(model_target) = catalog.model_target(tmpl)
-            && !model_target.accepts(raw_model)
-        {
-            let known = journal_path
-                .map(|p| catalog.known_model_ids(p, tmpl))
-                .unwrap_or_default();
-            let choices = if known.is_empty() {
-                String::new()
-            } else {
-                format!(" Valid models for {}: {}.", tmpl.name, known.join(", "))
-            };
-            return Ok(Err(format!(
-                "Model {raw_model:?} is not valid for template {:?}.{choices}",
-                tmpl.name
-            )));
+        if let Some(tmpl) = super::desk::configured_template(eff_template_name, templates, &catalog) {
+            match catalog.model_target(tmpl) {
+                None => {
+                    return Ok(Err(format!(
+                        "Template {:?} does not accept a model override.",
+                        tmpl.name
+                    )));
+                }
+                Some(model_target) if !model_target.accepts(raw_model) => {
+                    let known = catalog.known_model_ids(journal_path, tmpl);
+                    let choices = if known.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Valid models for {}: {}.", tmpl.name, known.join(", "))
+                    };
+                    return Ok(Err(format!(
+                        "Model {raw_model:?} is not valid for template {:?}.{choices}",
+                        tmpl.name
+                    )));
+                }
+                Some(_) => {}
+            }
         }
     }
 
@@ -796,7 +802,7 @@ pub(crate) fn settings_set(
             &target.id,
             edit.template.as_deref(),
             edit.model.as_deref(),
-            edit.helper_choice.as_ref(),
+            validated_agent.choice_override(),
             templates,
         )?
     {
@@ -1616,5 +1622,500 @@ mod tests {
                 .context_rotation_tokens,
             None
         );
+    }
+
+    #[test]
+    fn main_bot_manages_all_new_settings_resets_efforts_show_and_models() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop", "Reviewer"]);
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shop = testing::bot(&history, "Shop");
+        let reviewer = testing::bot(&history, "Reviewer");
+
+        // Seed projects, runtime catalog, and server helper policy.
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO projects(id,name,machine,folder,note,created_ms)
+                 VALUES (101,'Alpha','local','/tmp/a','',1),
+                        (102,'Beta','local','/tmp/b','',2);",
+            )
+            .unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE bots SET template='claude' WHERE id=?1", [&reviewer.id])
+            .unwrap();
+        std::fs::write(
+            history.file().with_file_name("runtime-catalog.json"),
+            r#"{
+                "claude":{"harness":"Claude Code","models":[
+                    {"id":"sonnet","label":"Sonnet","provider":"Anthropic"},
+                    {"id":"haiku","label":"Haiku","provider":"Anthropic"}
+                ]},
+                "codex":{"harness":"Codex","models":[
+                    {"id":"model-a","label":"Model A","provider":"OpenAI","supported_efforts":["low","persistent"],"default_effort":"low"},
+                    {"id":"model-b","label":"Model B","provider":"OpenAI","supported_efforts":["low","ultra"],"default_effort":"low"}
+                ]}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            history.file().with_file_name("helper-policy.json"),
+            r#"{
+                "max_running": 4,
+                "difficulties": {
+                    "easy": {"template": "codex", "model": "model-a", "reasoning_effort": "low"},
+                    "hard": {"template": "claude", "model": "sonnet"}
+                },
+                "review": {"template": "claude", "model": "haiku"}
+            }"#,
+        )
+        .unwrap();
+        let templates = vec![
+            crate::core::Template {
+                name: "claude".into(),
+                description: "Claude Code".into(),
+                error: None,
+                command: "claude".into(),
+            },
+            crate::core::Template {
+                name: "codex".into(),
+                description: "Codex".into(),
+                error: None,
+                command: "codex".into(),
+            },
+        ];
+
+        // 5. `show` reports own, inherited, effective values + server helper policy.
+        let initial_str = write(&history, |ctx| {
+            settings_show(ctx, Some(&jarvis), Some("Shop"), &templates)
+        })
+        .unwrap()
+        .unwrap();
+        let initial: Value = serde_json::from_str(&initial_str).unwrap();
+        assert_eq!(initial["helper_policy"]["max_running"], 4);
+        assert_eq!(initial["resolved"]["template"]["own"], Value::Null);
+        assert_eq!(initial["resolved"]["template"]["inherited"], "claude");
+        assert_eq!(initial["resolved"]["template"]["effective"], "claude");
+        assert_eq!(initial["resolved"]["model"]["own"], Value::Null);
+        assert_eq!(initial["resolved"]["model"]["inherited"], "sonnet");
+        assert_eq!(initial["resolved"]["model"]["effective"], "sonnet");
+        assert_eq!(initial["resolved"]["helper_choice"]["own"], Value::Null);
+        assert_eq!(initial["resolved"]["helper_choice"]["inherited"]["easy"]["model"], "model-a");
+        assert_eq!(initial["resolved"]["helper_choice"]["effective"]["easy"]["model"], "model-a");
+        assert_eq!(initial["resolved"]["helper_review_choice"]["own"], Value::Null);
+        assert_eq!(initial["resolved"]["helper_review_choice"]["inherited"]["model"], "haiku");
+        assert_eq!(initial["resolved"]["helper_review_choice"]["effective"]["model"], "haiku");
+
+        // 6. `settings_models` lists valid templates, models, supported efforts, reviewer bots, helper policy.
+        let models_str = write(&history, |ctx| settings_models(ctx, None, &templates))
+            .unwrap()
+            .unwrap();
+        let models_json: Value = serde_json::from_str(&models_str).unwrap();
+        let tmpl_names: Vec<&str> = models_json["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tmpl_names, vec!["claude", "codex"]);
+        let codex_entry = models_json["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "codex")
+            .unwrap();
+        assert_eq!(codex_entry["models"][0]["supported_efforts"], json!(["low", "persistent"]));
+        assert_eq!(codex_entry["models"][0]["default_effort"], "low");
+        assert_eq!(models_json["reviewer_bots"][0]["id"], reviewer.id);
+        assert_eq!(models_json["server_helper_policy"]["max_running"], 4);
+        let filtered_err = write(&history, |ctx| settings_models(ctx, Some("nope"), &templates))
+            .unwrap()
+            .unwrap_err();
+        assert!(filtered_err.contains("claude") && filtered_err.contains("codex"), "{filtered_err}");
+
+        // 2. Helper model + helper effort in ONE call checked against the NEW model:
+        //    unsupported effort for model-a fails with zero writes.
+        let bad_combo = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                "Shop",
+                BotSettingsEdit {
+                    helper_choice: Some(TierPatch::Set(crate::helpers::policy::Tier {
+                        template: "codex".into(),
+                        model: "model-a".into(),
+                    })),
+                    effort: EffortPatch {
+                        helper_reasoning_effort: Some(Some(
+                            crate::runtimes::CodexEffort::try_from("ultra".to_owned()).unwrap(),
+                        )),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &templates,
+            )
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(bad_combo.contains("low") && bad_combo.contains("persistent"), "{bad_combo}");
+        assert!(bot_agent_settings::for_bot(&history.db().unwrap(), &shop.id).unwrap().choice.is_none());
+
+        //    supported effort for model-b succeeds in one call!
+        let good_combo = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                "Shop",
+                BotSettingsEdit {
+                    name: Some("Shop Renamed".into()),
+                    projects: Some(vec![101, 102]),
+                    template: Some("codex".into()),
+                    model: Some("model-a".into()),
+                    helper_choice: Some(TierPatch::Set(crate::helpers::policy::Tier {
+                        template: "codex".into(),
+                        model: "model-b".into(),
+                    })),
+                    helper_review_choice: Some(TierPatch::Set(crate::helpers::policy::Tier {
+                        template: "claude".into(),
+                        model: "sonnet".into(),
+                    })),
+                    effort: EffortPatch {
+                        helper_reasoning_effort: Some(Some(
+                            crate::runtimes::CodexEffort::try_from("ultra".to_owned()).unwrap(),
+                        )),
+                        ..Default::default()
+                    },
+                    reviewer_bot_id: Some(Some("Reviewer".into())),
+                    session_cap_cents: Some(SessionCapValue::Cents(500)),
+                    ..Default::default()
+                },
+                &templates,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let after: Value = serde_json::from_str(&good_combo).unwrap();
+        assert_eq!(after["bot"]["name"], "Shop Renamed");
+        assert_eq!(after["bot"]["projects"], json!([101, 102]));
+        assert_eq!(after["bot"]["template"], "codex");
+        assert_eq!(after["bot"]["model"], "model-a");
+        assert_eq!(after["agent_settings"]["helper_template"], "codex");
+        assert_eq!(after["agent_settings"]["helper_model"], "model-b");
+        assert_eq!(after["agent_settings"]["helper_review_template"], "claude");
+        assert_eq!(after["agent_settings"]["helper_review_model"], "sonnet");
+        assert_eq!(after["agent_settings"]["helper_reasoning_effort"], "ultra");
+        assert_eq!(after["agent_settings"]["reviewer_bot_id"], reviewer.id);
+        assert_eq!(after["agent_settings"]["command_reviewer"], "off");
+        assert_eq!(after["agent_settings"]["session_cap_cents"], 500);
+        assert_eq!(after["resolved"]["helper_choice"]["own"]["model"], "model-b");
+        assert_eq!(after["resolved"]["helper_choice"]["effective"]["model"], "model-b");
+        assert_eq!(after["resolved"]["helper_choice"]["inherited"]["easy"]["model"], "model-a");
+
+        // 3. Session cap: main bot may lower (500 -> 250), never raise (250 -> 400) or clear.
+        assert!(
+            write(&history, |ctx| {
+                settings_set(
+                    ctx,
+                    Some(&jarvis),
+                    &shop.id,
+                    BotSettingsEdit {
+                        session_cap_cents: Some(SessionCapValue::Cents(250)),
+                        ..Default::default()
+                    },
+                    &templates,
+                )
+            })
+            .unwrap()
+            .is_ok()
+        );
+        for refused_cap in [SessionCapValue::Cents(400), SessionCapValue::Clear] {
+            let err = write(&history, |ctx| {
+                settings_set(
+                    ctx,
+                    Some(&jarvis),
+                    &shop.id,
+                    BotSettingsEdit {
+                        session_cap_cents: Some(refused_cap),
+                        ..Default::default()
+                    },
+                    &templates,
+                )
+            })
+            .unwrap()
+            .unwrap_err();
+            assert!(err.contains("Only the person"), "{err}");
+        }
+        // Person (actor = None) can raise and clear.
+        assert!(
+            write(&history, |ctx| {
+                settings_set(
+                    ctx,
+                    None,
+                    &shop.id,
+                    BotSettingsEdit {
+                        session_cap_cents: Some(SessionCapValue::Clear),
+                        ..Default::default()
+                    },
+                    &templates,
+                )
+            })
+            .unwrap()
+            .is_ok()
+        );
+
+        // 1. Reset every new setting to inherited/default value.
+        let reset_str = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                &shop.id,
+                BotSettingsEdit {
+                    template: Some(String::new()),
+                    model: Some(String::new()),
+                    projects: Some(Vec::new()),
+                    helper_choice: Some(TierPatch::Inherit),
+                    helper_review_choice: Some(TierPatch::Inherit),
+                    command_reviewer: Some("inherit".into()),
+                    effort: EffortPatch {
+                        helper_reasoning_effort: Some(None),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &templates,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let reset: Value = serde_json::from_str(&reset_str).unwrap();
+        assert_eq!(reset["bot"]["template"], "");
+        assert_eq!(reset["bot"]["model"], "");
+        assert_eq!(reset["bot"]["projects"], json!([]));
+        assert!(reset["agent_settings"]["helper_template"].is_null());
+        assert!(reset["agent_settings"]["helper_review_template"].is_null());
+        assert!(reset["agent_settings"]["reviewer_bot_id"].is_null());
+        assert_eq!(reset["agent_settings"]["command_reviewer"], "off");
+        assert_eq!(reset["resolved"]["helper_choice"]["own"], Value::Null);
+        assert_eq!(reset["resolved"]["helper_choice"]["effective"]["easy"]["model"], "model-a");
+
+        // 4. document_read_only stays one-way; non-main bot cannot use any new field on itself.
+        assert!(
+            write(&history, |ctx| {
+                settings_set(
+                    ctx,
+                    Some(&jarvis),
+                    &shop.id,
+                    BotSettingsEdit {
+                        document_read_only: Some(true),
+                        ..Default::default()
+                    },
+                    &templates,
+                )
+            })
+            .unwrap()
+            .is_ok()
+        );
+        let dro_err = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                &shop.id,
+                BotSettingsEdit {
+                    document_read_only: Some(false),
+                    ..Default::default()
+                },
+                &templates,
+            )
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(dro_err.contains("read-only document access"), "{dro_err}");
+
+        let reloaded_shop = testing::bot(&history, "Shop Renamed");
+        for forbidden in [
+            BotSettingsEdit { name: Some("Hijack".into()), ..Default::default() },
+            BotSettingsEdit { projects: Some(vec![101]), ..Default::default() },
+            BotSettingsEdit { helper_choice: Some(TierPatch::Inherit), ..Default::default() },
+            BotSettingsEdit { helper_review_choice: Some(TierPatch::Inherit), ..Default::default() },
+            BotSettingsEdit { command_reviewer: Some("haiku".into()), ..Default::default() },
+            BotSettingsEdit { reviewer_bot_id: Some(Some("Reviewer".into())), ..Default::default() },
+            BotSettingsEdit { session_cap_cents: Some(SessionCapValue::Cents(100)), ..Default::default() },
+        ] {
+            let err = write(&history, |ctx| {
+                settings_set(ctx, Some(&reloaded_shop), &reloaded_shop.id, forbidden, &templates)
+            })
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(err, SETTINGS_MAIN_ONLY);
+        }
+
+        // Unknown bot template or invalid project ID is refused cleanly.
+        let unknown_tmpl = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                &shop.id,
+                BotSettingsEdit {
+                    template: Some("does-not-exist".into()),
+                    ..Default::default()
+                },
+                &templates,
+            )
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(unknown_tmpl.contains("claude") && unknown_tmpl.contains("codex"), "{unknown_tmpl}");
+
+        let bad_project = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                &shop.id,
+                BotSettingsEdit {
+                    projects: Some(vec![999_999]),
+                    ..Default::default()
+                },
+                &templates,
+            )
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(bad_project.contains("project"), "{bad_project}");
+    }
+
+    #[test]
+    fn every_app_route_per_bot_setting_is_available_to_main_bot_or_excepted() {
+        // Exhaustively destructure `Registration` (POST /api/bots/{id}) so adding a new field
+        // fails to compile until it is either wired into `BotSettingsEdit`+CLI+MCP+`show` OR
+        // explicitly added to the short exception list below with a reason.
+        //
+        // Route-level exceptions (not exposed to main bot):
+        // - `Registration.main`: moving the main-bot role is a human-only privilege boundary.
+        // - `/api/bot-effective-policy/{bot}` (`hard_brakes`, spend caps): human-only safety boundary.
+        // - `/api/bots/{id}/turn-transport`, `/api/bots/{id}/session-backend`: internal runtime plumbing.
+        //
+        // Field-level exceptions on `Registration`:
+        // - `id`: route path identifier (immutable primary key).
+        // - `agent_name`: immutable runtime journal identity after creation.
+        // - `main`: human-only role transfer (above).
+        // - `mission`: creation-only initial mission (managed via `bot mission set`).
+        // - `base_revision`, `base`: HTTP optimistic concurrency metadata for app sync.
+        // - `expected_tool_review`, `verified_role`: Core wrapper verification for reviewed role creation.
+        let Registration {
+            name: _,
+            template: _,
+            model: _,
+            instructions: _,
+            projects: _,
+            may_message: _,
+            takes_messages: _,
+            takes_initiative: _,
+            sleeping: _,
+            notifications: _,
+            fallback: _,
+            // Documented exceptions:
+            id: _,
+            agent_name: _,
+            main: _,
+            mission: _,
+            base_revision: _,
+            base: _,
+            expected_tool_review: _,
+            verified_role: _,
+        } = Registration::default();
+
+        // Populate every field on `BotSettingsEdit` and verify `resolved` in `settings_show`
+        // covers every per-bot setting from both `/api/bots/{id}` and `/api/bot-agent-settings/{bot}`.
+        let full = BotSettingsEdit {
+            effort: EffortPatch {
+                reasoning_effort: Some(None),
+                helper_reasoning_effort: Some(None),
+            },
+            name: Some("Bot".into()),
+            template: Some("codex".into()),
+            model: Some("gpt-5.4".into()),
+            instructions: Some("Hi".into()),
+            projects: Some(vec![]),
+            autonomy: Some("balanced".into()),
+            auto_mode: Some(true),
+            review_every_tool: Some(false),
+            document_read_only: Some(true),
+            context_rotation_tokens: Some(ContextRotationValue::Inherit),
+            helper_choice: Some(TierPatch::Inherit),
+            helper_review_choice: Some(TierPatch::Inherit),
+            command_reviewer: Some("off".into()),
+            reviewer_bot_id: Some(None),
+            session_cap_cents: Some(SessionCapValue::Cents(100)),
+            sleeping: Some(false),
+            takes_messages: Some(true),
+            may_message: Some(true),
+            takes_initiative: Some(true),
+            notifications: Some(true),
+            fallback: Some(true),
+        };
+        let edit_json = serde_json::to_value(&full).unwrap();
+        let edit_obj = edit_json.as_object().unwrap();
+
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shown = write(&history, |ctx| settings_show(ctx, Some(&jarvis), Some("Shop"), &[]))
+            .unwrap()
+            .unwrap();
+        let view: Value = serde_json::from_str(&shown).unwrap();
+        let resolved = view["resolved"].as_object().unwrap();
+
+        let required_settings = [
+            // From POST /api/bots/{id} (`Registration`)
+            "name",
+            "template",
+            "model",
+            "instructions",
+            "projects",
+            "sleeping",
+            "takes_messages",
+            "may_message",
+            "takes_initiative",
+            "notifications",
+            "fallback",
+            // From POST /api/bot-agent-settings/{bot} (`Settings` / `Edit`)
+            "autonomy",
+            "auto_mode",
+            "review_every_tool",
+            "document_read_only",
+            "context_rotation_tokens",
+            "reasoning_effort",
+            "helper_reasoning_effort",
+            "helper_choice",
+            "helper_review_choice",
+            "command_reviewer",
+            "reviewer_bot_id",
+            "session_cap_cents",
+        ];
+        for key in required_settings {
+            assert!(
+                edit_obj.contains_key(key),
+                "per-bot setting `{key}` missing from BotSettingsEdit"
+            );
+            let entry = resolved
+                .get(key)
+                .unwrap_or_else(|| panic!("per-bot setting `{key}` missing from settings_show resolved"));
+            assert!(
+                entry.get("own").is_some()
+                    && entry.get("inherited").is_some()
+                    && entry.get("effective").is_some(),
+                "settings_show resolved.{key} must include own, inherited, and effective"
+            );
+        }
+        // Excluded fields must NOT exist on BotSettingsEdit.
+        for forbidden in ["main", "hard_brakes", "internal_spend_cap", "transport", "session_backend"] {
+            assert!(!edit_obj.contains_key(forbidden), "forbidden setting `{forbidden}` exposed");
+            assert!(
+                serde_json::from_value::<BotSettingsEdit>(json!({ forbidden: true })).is_err(),
+                "BotSettingsEdit must reject `{forbidden}`"
+            );
+        }
     }
 }

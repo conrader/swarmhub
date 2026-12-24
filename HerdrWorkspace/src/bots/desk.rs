@@ -246,14 +246,23 @@ pub(crate) async fn answer(
         w.history.notify_changed();
     }
     if let Some((ref target_query, enabled_auto)) = reviewer_changed
-        && said.is_ok()
-        && let Ok(db) = w.history.db()
-        && let Ok(Ok(target_bot)) = super::admin::resolve_bot(&db, target_query)
+        && let Ok(ref payload) = said
     {
-        drop(db);
-        crate::codex_agent::stream::apply_saved_reviewer(&w.history, &target_bot.id).await;
-        if enabled_auto {
-            crate::bot_agent_settings::end_session_stuck_without_auto(w, &target_bot.id).await;
+        let resolved_id = serde_json::from_str::<serde_json::Value>(payload)
+            .ok()
+            .and_then(|v| v["bot"]["id"].as_str().map(str::to_owned))
+            .or_else(|| {
+                w.history
+                    .db()
+                    .ok()
+                    .and_then(|db| super::admin::resolve_bot(&db, target_query).ok()?.ok())
+                    .map(|b| b.id)
+            });
+        if let Some(bot_id) = resolved_id {
+            crate::codex_agent::stream::apply_saved_reviewer(&w.history, &bot_id).await;
+            if enabled_auto {
+                crate::bot_agent_settings::end_session_stuck_without_auto(w, &bot_id).await;
+            }
         }
     }
     if template_changed && said.is_ok() {
@@ -334,10 +343,37 @@ pub(super) async fn person_guidance(
         return Ok(axum::Json(Ok(report)));
     }
     let notify_change = matches!(&ask, Ask::RightsSet { .. } | Ask::SettingsSet { .. });
+    let template_changed = matches!(&ask, Ask::SettingsSet { edit, .. } if edit.template.is_some());
+    let reviewer_changed = match &ask {
+        Ask::SettingsSet { edit, .. }
+            if edit.auto_mode.is_some()
+                || edit.review_every_tool.is_some()
+                || edit.command_reviewer.is_some()
+                || edit.reviewer_bot_id.is_some() =>
+        {
+            Some(edit.auto_mode == Some(true))
+        }
+        _ => None,
+    };
     let templates = settings_templates(&w, &ask).await;
     let result = super::write(&w.history, |ctx| guidance(ctx, None, ask, &templates))?;
     if notify_change && result.is_ok() {
         w.history.notify_changed();
+    }
+    if let Some(enabled_auto) = reviewer_changed
+        && let Ok(ref payload) = result
+        && let Some(bot_id) = serde_json::from_str::<serde_json::Value>(payload)
+            .ok()
+            .and_then(|v| v["bot"]["id"].as_str().map(str::to_owned))
+    {
+        crate::codex_agent::stream::apply_saved_reviewer(&w.history, &bot_id).await;
+        if enabled_auto {
+            crate::bot_agent_settings::end_session_stuck_without_auto(&w, &bot_id).await;
+        }
+    }
+    if template_changed && result.is_ok() {
+        crate::fast_desk::invalidate_warm_acp();
+        rotate_idle_templates_now(w.clone());
     }
     Ok(axum::Json(result))
 }
