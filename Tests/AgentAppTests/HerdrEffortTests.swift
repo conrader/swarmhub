@@ -486,7 +486,7 @@ private func effortBody(_ request: URLRequest) -> [String: Any] {
         }
         return (200, ["auto_mode": true] as [String: Any])
     }
-    let legacyServer = HerdrServer(id: UUID(), name: "Legacy", kind: .address, address: "http://\(legacyBridge.host)")
+    let legacyServer = HerdrServer(id: UUID().uuidString, name: "Legacy", kind: .address, address: "http://\(legacyBridge.host)")
     store.saveHerdrServer(legacyServer, token: "t")
     store.bots.append(legacyBot)
     store.setHerdrServer(legacyServer.id, for: legacyBot)
