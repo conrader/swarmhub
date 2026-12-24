@@ -1289,9 +1289,9 @@ mod tests {
     fn claude_effort_options_cover_only_confirmed_models_and_preserve_exact_levels() {
         let five: Vec<&str> = ["low", "medium", "high", "xhigh", "max"].into();
         let four: Vec<&str> = ["low", "medium", "high", "max"].into();
-        let levels = |opts: &super::EffortOptions| -> Vec<&str> {
+        fn levels(opts: &super::EffortOptions) -> Vec<&str> {
             opts.supported_efforts.iter().map(super::CodexEffort::as_str).collect()
-        };
+        }
 
         for (id, label, expected_default) in [
             ("opus", Some("Opus 5.6"), "medium"),
