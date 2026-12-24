@@ -7,6 +7,7 @@
 - Lets you temporarily reveal or copy saved Vault secrets (auto-hiding after 30 seconds) and lets Browser Box generate and fill Vault passwords directly into password fields without exposing them in chat.
 - Improves Integrations with in-place Google account reconnection, a cleaner Bot Access manager for teams with many bots, and more reliable sender selection on email drafts.
 - Refreshes Claude model pickers with live model discovery and cleaner labels, renders Todo reminders as system notices, and fixes ordering when you send a follow-up while a bot is replying.
+- Improves workspace server reliability: failed bot starts are cleaned up and retried less often, nested hand-offs return to the right bot, and the main bot keeps its mission board and notes when a message is long.
 - Pairs with workspace server 0.2.156.
 
 ## 0.8.251 (build 285)
