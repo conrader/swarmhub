@@ -542,8 +542,8 @@ pub(crate) struct Boxes {
 
 impl Default for Boxes {
     fn default() -> Self {
-            daemon_check: std::sync::Mutex::new(None),
         Boxes {
+            daemon_check: std::sync::Mutex::new(None),
             running: Mutex::default(),
             cleanup_retry: Default::default(),
             starts: Mutex::default(),
