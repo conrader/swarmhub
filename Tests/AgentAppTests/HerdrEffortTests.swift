@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import AgentApp
 
@@ -497,4 +499,86 @@ private func effortBody(_ request: URLRequest) -> [String: Any] {
     #expect(!legacyReset)
     let legacyPosts = MockHTTPProtocol.recorded(legacyBridge.host).filter { $0.httpMethod == "POST" && $0.url?.path == "/api/bot-agent-settings/\(legacyID)" }
     #expect(legacyPosts.isEmpty)
+}
+
+@MainActor @Test func claudeEffortSettingsRendersLightAndDark() async throws {
+    let store = AppStore.forTesting()
+    let server = HerdrServer(id: UUID().uuidString, name: "Workspace", kind: .address, address: "http://127.0.0.1:9")
+    store.saveHerdrServer(server, token: "test")
+    let bot = Bot(name: "Opus Bot", backend: .herdr)
+    store.bots = [bot]
+    store.setHerdrServer(server.id, for: bot)
+    store.setHerdrTemplate("swarmhub-claude", for: bot)
+    store.setHerdrModel("opus", for: bot)
+
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let template = try decoder.decode(HerdrClient.Template.self, from: Data(#"""
+    {
+      "name": "swarmhub-claude",
+      "description": "Claude Code",
+      "model_agent": "Claude Code",
+      "runtime": { "harness": "Claude Code", "provider": "Anthropic", "display_name": "Claude" },
+      "models": [
+        {
+          "id": "opus",
+          "label": "Opus 5.6",
+          "provider": "Anthropic",
+          "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default_effort": "medium"
+        },
+        {
+          "id": "sonnet",
+          "label": "Sonnet 5.6",
+          "provider": "Anthropic",
+          "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default_effort": "medium"
+        }
+      ]
+    }
+    """#.utf8))
+    let settings = try decoder.decode(HerdrClient.BotAgentSettings.self, from: Data(#"""
+    {
+      "choice": { "template": "swarmhub-claude", "model": "opus" },
+      "auto_mode": true,
+      "supports_review_choice": true,
+      "supports_reasoning_effort": true,
+      "reasoning_effort": "high",
+      "helper_reasoning_effort": "xhigh",
+      "command_reviewer": "off",
+      "autonomy": "balanced"
+    }
+    """#.utf8))
+    let preset = HerdrAgentControls.Preset(
+        templates: [template],
+        models: template.models ?? [],
+        helper: settings
+    )
+
+    let size = NSSize(width: 420, height: 820)
+    let outDir = ProcessInfo.processInfo.environment["SWARMHUB_EFFORT_SNAPSHOT_DIR"]
+        .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+    if let outDir {
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+    }
+
+    var rendered: [ColorScheme: Data] = [:]
+    for (scheme, suffix) in [(ColorScheme.light, "light"), (ColorScheme.dark, "dark")] {
+        let view = ScrollView {
+            HerdrAgentControls(bot: bot, preset: preset)
+                .padding(16)
+        }
+        .frame(width: size.width, height: size.height)
+        .background(AppColor.panel)
+        .environmentObject(store)
+        let data = try #require(await SnapshotRenderer.png(view, size: size, scale: 2, scheme: scheme))
+        let image = try #require(NSBitmapImageRep(data: data))
+        #expect(image.pixelsWide == Int(size.width * 2))
+        #expect(image.pixelsHigh == Int(size.height * 2))
+        rendered[scheme] = data
+        if let outDir {
+            try data.write(to: outDir.appendingPathComponent("settings-effort-\(suffix).png"))
+        }
+    }
+    #expect(rendered[.light] != rendered[.dark])
 }
