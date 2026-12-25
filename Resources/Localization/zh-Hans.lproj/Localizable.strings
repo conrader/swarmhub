@@ -425,3 +425,14 @@
 "Change name or avatar" = "更改名称或头像";
 "Bring my Grok bot" = "导入我的 Grok 机器人";
 "Set up your own bots, or look around with sample bots first." = "设置自己的机器人，或先用示例机器人看看。";
+"Use a server instead" = "改用服务器";
+"Step %@ of %@" = "第 %@ 步，共 %@ 步";
+"The %@ service" = "%@ 服务";
+"Runs your bots, also while the app is closed. Starts when you log in. In your home folder, in .local/bin." = "运行你的机器人，应用关闭时也会运行。登录时启动。位于你的个人文件夹中的 .local/bin。";
+"Keeps each bot’s AI program running. Downloaded from Herdr (herdr.dev) and checked before it is installed." = "让每个机器人的 AI 程序保持运行。从 Herdr (herdr.dev) 下载，并在安装前校验。";
+"Already on this Mac." = "已在这台 Mac 上。";
+"A folder for your bots’ work" = "存放机器人工作的文件夹";
+"swarmhub-agents, in your home folder." = "个人文件夹中的 swarmhub-agents。";
+"What will be installed on this Mac" = "将在这台 Mac 上安装的内容";
+"You can remove the service later in Settings." = "你可以稍后在“设置”中移除该服务。";
+"Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "每个 AI 都会询问一次：是否可以在你的机器人文件夹中工作，以及是否可以运行 %@ 提供的命令来显示步骤并保存回复。%@ 会代你对这两个问题回答“是”。AI 还会使用在其信任的文件夹中找到的设置文件。其他任何问题仍由你回答。";

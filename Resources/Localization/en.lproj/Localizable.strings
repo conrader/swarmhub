@@ -425,3 +425,14 @@
 "Change name or avatar" = "Change name or avatar";
 "Bring my Grok bot" = "Bring my Grok bot";
 "Set up your own bots, or look around with sample bots first." = "Set up your own bots, or look around with sample bots first.";
+"Use a server instead" = "Use a server instead";
+"Step %@ of %@" = "Step %@ of %@";
+"The %@ service" = "The %@ service";
+"Runs your bots, also while the app is closed. Starts when you log in. In your home folder, in .local/bin." = "Runs your bots, also while the app is closed. Starts when you log in. In your home folder, in .local/bin.";
+"Keeps each bot’s AI program running. Downloaded from Herdr (herdr.dev) and checked before it is installed." = "Keeps each bot’s AI program running. Downloaded from Herdr (herdr.dev) and checked before it is installed.";
+"Already on this Mac." = "Already on this Mac.";
+"A folder for your bots’ work" = "A folder for your bots’ work";
+"swarmhub-agents, in your home folder." = "swarmhub-agents, in your home folder.";
+"What will be installed on this Mac" = "What will be installed on this Mac";
+"You can remove the service later in Settings." = "You can remove the service later in Settings.";
+"Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer.";

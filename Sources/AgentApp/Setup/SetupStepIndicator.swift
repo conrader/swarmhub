@@ -1,8 +1,7 @@
 import SwiftUI
 
-/// Visual step progression bar pinned at the top of the setup wizard.
-/// Shows the steps everyone goes through with completed checkmarks and the current one marked, and a quiet pill on the
-/// screens after them: the bot's own, More bots and Projects.
+/// The steps everyone goes through as numbers at the right of the setup window's header: done, current, to come. The
+/// header itself names the step.
 struct SetupStepIndicator: View {
     let flow: SetupFlow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -11,28 +10,18 @@ struct SetupStepIndicator: View {
         HStack(spacing: 0) {
             ForEach(Array(SetupFlow.Step.coreSteps.enumerated()), id: \.element) { index, step in
                 let state = flow.progressState(for: step)
-                stepItem(index: index, title: WizardCopy.steps[index], state: state)
+                stepItem(index: index, state: state)
                 if index < SetupFlow.Step.coreSteps.count - 1 {
                     connector(completed: state == .completed)
                 }
             }
-            if !SetupFlow.Step.coreSteps.contains(flow.step) {
-                optionalBadge
-                    .padding(.leading, 10)
-                    .transition(.opacity)
-            }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity)
-        .background(AppColor.panel)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: flow.step)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(WizardCopy.progress(flow))
     }
 
-    private func stepItem(index: Int, title: String, state: SetupFlow.StepProgressState) -> some View {
-        HStack(spacing: 6) {
+    private func stepItem(index: Int, state: SetupFlow.StepProgressState) -> some View {
             ZStack {
                 switch state {
                 case .completed:
@@ -59,30 +48,15 @@ struct SetupStepIndicator: View {
                 }
             }
             .accessibilityHidden(true)
-
-            Text(title)
-                .font(.caption.weight(state == .current ? .semibold : .medium))
-                .foregroundStyle(state == .current ? .primary : .secondary)
-                .lineLimit(1)
-        }
     }
 
     private func connector(completed: Bool) -> some View {
         Rectangle()
             .fill(completed ? AppColor.good.opacity(0.45) : AppColor.outline.opacity(0.5))
             .frame(height: 1.5)
-            .frame(minWidth: 12, maxWidth: 28)
+            .frame(width: 16)
             .padding(.horizontal, 6)
             .accessibilityHidden(true)
-    }
-
-    private var optionalBadge: some View {
-        Text(flow.step == .mainBot ? WizardCopy.mainStep : WizardCopy.optionalBadge)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Capsule().fill(Color.primary.opacity(0.07)))
     }
 }
 

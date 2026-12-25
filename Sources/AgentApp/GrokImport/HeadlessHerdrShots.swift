@@ -163,14 +163,13 @@ import SwiftUI
 
     /// The wizard's screens as presets: each is a state the window can be in, built without a server.
     static func wizardFlows(server: HerdrServer, thisMac: HerdrServer) -> [SetupFlow] {
-        var whereSSH = SetupFlow(); whereSSH.place = .ssh
         var local = SetupFlow(); local.apply(.pickHerdr(.local))
         var nothing = local; nothing.apply(.herdrTest(.nothingHere(port: HerdrServer.defaultPort))); nothing.apply(.localSetup(.offer(hasCore: false)))
         var localConnected = local; localConnected.apply(.herdrTest(.connected(server: thisMac, key: nil, offer: offer)))
-        var ssh = SetupFlow(); ssh.place = .ssh; ssh.apply(.pickHerdr(.ssh)); ssh.herdr.sshDestination = "deploy@studio.example.com"; ssh.herdr.sshKeyPath = "~/.ssh/id_ed25519"
+        var ssh = SetupFlow(); ssh.apply(.pickHerdr(.ssh)); ssh.herdr.sshDestination = "deploy@studio.example.com"; ssh.herdr.sshKeyPath = "~/.ssh/id_ed25519"
         var refused = ssh; refused.apply(.herdrTest(.failed(HerdrSetupProblem.sshFailed("deploy@studio.example.com: Permission denied (publickey).").line(for: server))))
         var noService = ssh; noService.apply(.herdrTest(.sshSetupAvailable(server, .sshNoService)))
-        var address = SetupFlow(); address.place = .address; address.apply(.pickHerdr(.address)); address.herdr.address = "http://127.0.0.1:8787"; address.herdr.key = "synthetic"
+        var address = SetupFlow(); address.apply(.pickHerdr(.address)); address.herdr.address = "http://127.0.0.1:8787"; address.herdr.key = "synthetic"
         let typed = HerdrServer(id: "typed", name: "127.0.0.1", kind: .address, address: "http://127.0.0.1:8787")
         var wrongKey = address; wrongKey.apply(.herdrTest(.failed(HerdrSetupProblem.wrongKey.line(for: typed))))
         var unreachable = address; unreachable.apply(.herdrTest(.failed(HerdrSetupProblem.unreachable.line(for: typed))))
@@ -186,7 +185,7 @@ import SwiftUI
         oneProgram.apply(.aiRows([HerdrAIRow(id: "codex", name: "Codex", template: "starter-two", state: .signedIn)])); oneProgram.apply(.advance)
         var more = mainBot; more.mainBot.instructions = "You run my projects and keep me posted."; more.apply(.advance)
         var ticked = more; ticked.moreBots = ["starter-two"]
-        return [SetupFlow(), whereSSH, local, nothing, localConnected, ssh, refused, noService, address, wrongKey, unreachable, noCore, noPrograms, ais,
+        return [.savedServer, SetupFlow(), local, nothing, localConnected, ssh, refused, noService, address, wrongKey, unreachable, noCore, noPrograms, ais,
                 mainBot, SetupFlow(saved: server), keep, taken, oneProgram, more, ticked]
     }
 

@@ -425,3 +425,14 @@
 "Change name or avatar" = "이름 또는 아바타 변경";
 "Bring my Grok bot" = "내 Grok 봇 가져오기";
 "Set up your own bots, or look around with sample bots first." = "나만의 봇을 설정하거나 먼저 샘플 봇으로 둘러보세요.";
+"Use a server instead" = "대신 서버 사용";
+"Step %@ of %@" = "%@/%@단계";
+"The %@ service" = "%@ 서비스";
+"Runs your bots, also while the app is closed. Starts when you log in. In your home folder, in .local/bin." = "앱이 닫혀 있어도 봇을 실행합니다. 로그인할 때 시작됩니다. 홈 폴더의 .local/bin에 있습니다.";
+"Keeps each bot’s AI program running. Downloaded from Herdr (herdr.dev) and checked before it is installed." = "각 봇의 AI 프로그램을 계속 실행합니다. Herdr(herdr.dev)에서 다운로드하고 설치 전에 확인합니다.";
+"Already on this Mac." = "이미 이 Mac에 있습니다.";
+"A folder for your bots’ work" = "봇 작업용 폴더";
+"swarmhub-agents, in your home folder." = "홈 폴더의 swarmhub-agents.";
+"What will be installed on this Mac" = "이 Mac에 설치되는 항목";
+"You can remove the service later in Settings." = "서비스는 나중에 설정에서 제거할 수 있습니다.";
+"Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "각 AI는 봇 폴더에서 작업해도 되는지, 단계를 보여 주고 답변을 저장하기 위해 %@이(가) 주는 명령을 실행해도 되는지 한 번 묻습니다. %@이(가) 이 두 질문에 대신 예라고 답합니다. AI는 신뢰하는 폴더에서 찾은 설정 파일도 사용합니다. 그 밖의 질문에는 직접 답합니다.";

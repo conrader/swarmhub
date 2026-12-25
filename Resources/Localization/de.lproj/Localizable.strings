@@ -425,3 +425,14 @@
 "Change name or avatar" = "Name oder Avatar ändern";
 "Bring my Grok bot" = "Meinen Grok-Bot mitbringen";
 "Set up your own bots, or look around with sample bots first." = "Richte eigene Bots ein oder sieh dich zuerst mit Beispiel-Bots um.";
+"Use a server instead" = "Stattdessen einen Server verwenden";
+"Step %@ of %@" = "Schritt %@ von %@";
+"The %@ service" = "Der %@-Dienst";
+"Runs your bots, also while the app is closed. Starts when you log in. In your home folder, in .local/bin." = "Führt deine Bots aus, auch wenn die App geschlossen ist. Startet bei der Anmeldung. In deinem Benutzerordner unter .local/bin.";
+"Keeps each bot’s AI program running. Downloaded from Herdr (herdr.dev) and checked before it is installed." = "Hält das KI-Programm jedes Bots am Laufen. Wird von Herdr (herdr.dev) geladen und vor der Installation geprüft.";
+"Already on this Mac." = "Schon auf diesem Mac.";
+"A folder for your bots’ work" = "Ein Ordner für die Arbeit deiner Bots";
+"swarmhub-agents, in your home folder." = "swarmhub-agents, in deinem Benutzerordner.";
+"What will be installed on this Mac" = "Was auf diesem Mac installiert wird";
+"You can remove the service later in Settings." = "Du kannst den Dienst später in den Einstellungen entfernen.";
+"Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "Jede KI fragt einmal, ob sie im Ordner deiner Bots arbeiten und die Befehle ausführen darf, die %@ ihr gibt, um ihre Schritte zu zeigen und ihre Antworten zu speichern. %@ beantwortet diese beiden Fragen für dich mit Ja. Eine KI verwendet auch Einstellungsdateien, die sie in einem Ordner findet, dem sie vertraut. Alles andere, was sie fragt, beantwortest du selbst.";

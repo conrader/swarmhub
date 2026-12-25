@@ -425,3 +425,14 @@
 "Change name or avatar" = "名前やアバターを変更";
 "Bring my Grok bot" = "Grokボットを取り込む";
 "Set up your own bots, or look around with sample bots first." = "自分のボットをセットアップするか、まずサンプルボットで試せます。";
+"Use a server instead" = "代わりにサーバーを使う";
+"Step %@ of %@" = "ステップ %@/%@";
+"The %@ service" = "%@ サービス";
+"Runs your bots, also while the app is closed. Starts when you log in. In your home folder, in .local/bin." = "アプリを閉じている間もボットを動かします。ログイン時に起動します。ホームフォルダの .local/bin にあります。";
+"Keeps each bot’s AI program running. Downloaded from Herdr (herdr.dev) and checked before it is installed." = "各ボットの AI プログラムを動かし続けます。Herdr (herdr.dev) からダウンロードし、インストール前に検証します。";
+"Already on this Mac." = "この Mac に既にあります。";
+"A folder for your bots’ work" = "ボットの作業用フォルダ";
+"swarmhub-agents, in your home folder." = "ホームフォルダ内の swarmhub-agents。";
+"What will be installed on this Mac" = "この Mac にインストールされるもの";
+"You can remove the service later in Settings." = "サービスは後から設定で削除できます。";
+"Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "各 AI は、ボットのフォルダで作業してよいか、手順の表示と返信の保存のために %@ が渡すコマンドを実行してよいかを一度だけ尋ねます。%@ はこの 2 つに代わりに「はい」と答えます。AI は信頼したフォルダにある設定ファイルも使います。それ以外の質問にはあなたが答えます。";

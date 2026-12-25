@@ -8,22 +8,21 @@ struct SetupLocalOffer: View {
     @Binding var answers: Bool
     /// The usual port led somewhere else and another was taken: said in one line, so the port is no surprise later.
     var portNote: String? = nil
-    @State private var showParts = false
 
     var body: some View {
         switch setup {
         case .offer(let hasCore):
             VStack(alignment: .leading, spacing: 14) {
-                SettingSwitch(title: WizardCopy.answersItem, detail: WizardCopy.answersShort, isOn: $answers)
-                if let portNote { Text(portNote).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                QuietFold(title: WizardCopy.partsFold, isOpen: $showParts) {
-                    VStack(alignment: .leading, spacing: 11) {
-                        item("gearshape.2.fill", AppColor.sky, WizardCopy.serviceItem, WizardCopy.serviceDetail)
-                        item("terminal.fill", AppColor.sage, WizardCopy.coreItem, hasCore ? WizardCopy.coreThere : WizardCopy.coreDetail, done: hasCore)
-                        item("folder.fill", AppColor.clay, WizardCopy.folderItem, WizardCopy.folderDetail)
-                        Text(WizardCopy.answersDetail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
+                // Everything "Set Up This Mac" agrees to is in view, none of it behind a fold.
+                Text(WizardCopy.partsTitle).font(.headline).accessibilityAddTraits(.isHeader)
+                VStack(alignment: .leading, spacing: 11) {
+                    item("gearshape.2.fill", AppColor.sky, WizardCopy.serviceItem, WizardCopy.serviceDetail)
+                    item("terminal.fill", AppColor.sage, WizardCopy.coreItem, hasCore ? WizardCopy.coreThere : WizardCopy.coreDetail, done: hasCore)
+                    item("folder.fill", AppColor.clay, WizardCopy.folderItem, WizardCopy.folderDetail)
                 }
+                Text(WizardCopy.removeLater).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                SettingSwitch(title: WizardCopy.answersItem, detail: WizardCopy.answersDetail, isOn: $answers)
+                if let portNote { Text(portNote).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
         case .working(let step):
             switch step {

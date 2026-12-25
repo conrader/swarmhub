@@ -425,3 +425,14 @@
 "Change name or avatar" = "Змінити ім’я або аватар";
 "Bring my Grok bot" = "Перенести мого бота Grok";
 "Set up your own bots, or look around with sample bots first." = "Налаштуйте власних ботів або спершу огляньтеся з прикладами.";
+"Use a server instead" = "Використати натомість сервер";
+"Step %@ of %@" = "Крок %@ з %@";
+"The %@ service" = "Служба %@";
+"Runs your bots, also while the app is closed. Starts when you log in. In your home folder, in .local/bin." = "Запускає ваших ботів, навіть коли програму закрито. Стартує під час входу. У вашій домашній папці, в .local/bin.";
+"Keeps each bot’s AI program running. Downloaded from Herdr (herdr.dev) and checked before it is installed." = "Підтримує роботу програми ШІ кожного бота. Завантажується з Herdr (herdr.dev) і перевіряється перед встановленням.";
+"Already on this Mac." = "Уже на цьому Mac.";
+"A folder for your bots’ work" = "Папка для роботи ваших ботів";
+"swarmhub-agents, in your home folder." = "swarmhub-agents, у вашій домашній папці.";
+"What will be installed on this Mac" = "Що буде встановлено на цьому Mac";
+"You can remove the service later in Settings." = "Службу можна пізніше видалити в Налаштуваннях.";
+"Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "Кожен ШІ один раз запитує, чи можна йому працювати в папці ваших ботів і виконувати команди, які дає %@, щоб показувати кроки та зберігати відповіді. %@ відповідає «так» на ці два запитання за вас. ШІ також використовує файли налаштувань, які знаходить у папці, якій довіряє. На все інше відповідаєте ви.";

@@ -425,3 +425,14 @@
 "Change name or avatar" = "Wijzig naam of avatar";
 "Bring my Grok bot" = "Mijn Grok-bot meenemen";
 "Set up your own bots, or look around with sample bots first." = "Stel je eigen bots in of kijk eerst rond met voorbeeldbots.";
+"Use a server instead" = "Liever een server gebruiken";
+"Step %@ of %@" = "Stap %@ van %@";
+"The %@ service" = "De %@-service";
+"Runs your bots, also while the app is closed. Starts when you log in. In your home folder, in .local/bin." = "Voert je bots uit, ook als de app gesloten is. Start wanneer je inlogt. In je thuismap, in .local/bin.";
+"Keeps each bot’s AI program running. Downloaded from Herdr (herdr.dev) and checked before it is installed." = "Houdt het AI-programma van elke bot actief. Gedownload van Herdr (herdr.dev) en gecontroleerd vóór installatie.";
+"Already on this Mac." = "Al op deze Mac.";
+"A folder for your bots’ work" = "Een map voor het werk van je bots";
+"swarmhub-agents, in your home folder." = "swarmhub-agents, in je thuismap.";
+"What will be installed on this Mac" = "Wat er op deze Mac wordt geïnstalleerd";
+"You can remove the service later in Settings." = "Je kunt de service later verwijderen in Instellingen.";
+"Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "Elke AI vraagt één keer of hij in de map van je bots mag werken en de opdrachten mag uitvoeren die %@ hem geeft om zijn stappen te tonen en zijn antwoorden op te slaan. %@ beantwoordt deze twee vragen voor je met ja. Een AI gebruikt ook instellingenbestanden die hij vindt in een map die hij vertrouwt. Al het andere beantwoord je zelf.";

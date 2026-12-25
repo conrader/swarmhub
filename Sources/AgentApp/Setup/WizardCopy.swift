@@ -24,20 +24,35 @@ enum WizardCopy {
     static func settingUpServer(_ host: String) -> String { "Setting up on " + host + "…" }
     static func serverSetupDetail(port: Int) -> String { "Install and start the workspace for this SSH account on port " + String(port) + "." }
 
-    /// The three steps everyone goes through, as the strip at the top of the window names them.
+    /// The two steps everyone goes through.
     // phase 2: remove (one server: the wizard no longer offers another host).
     static let addHost = "Add a host"
-    static var steps: [String] { [L10n.tr("Where"), SetupCopy.test, L10n.tr("Your AI")] }
+    static var steps: [String] { [SetupCopy.test, L10n.tr("Your AI")] }
     static var mainStep: String { L10n.tr("Your bot") }
     /// The optional step after the bots, on a server that can add project servers.
     static let projectsStep = "Projects"
     /// `name`: the step's own name where it is not one of them (the projects, which come last wherever they are offered).
-    static func stepLabel(_ index: Int, of count: Int = steps.count, name: String? = nil) -> String { "Step \(index + 1) of \(count): \(name ?? steps[min(max(index, 0), steps.count - 1)])" }
+    static func stepLabel(_ index: Int, of count: Int = steps.count, name: String? = nil) -> String { stepOf(index, count) + ": " + (name ?? steps[min(max(index, 0), steps.count - 1)]) }
+    static func stepOf(_ index: Int, _ count: Int = steps.count) -> String { L10n.tr("Step %@ of %@", String(index + 1), String(count)) }
+    /// The header of the window: the step's name, and under it which of the two it is.
+    static func frameTitle(_ flow: SetupFlow) -> String {
+        switch flow.step {
+        case .welcome: L10n.tr("Your server")
+        case .herdr: flow.managedCloudSelected ? ManagedHosting.cloudTitle : flow.herdr.kind == .local ? localHeader : sshHeader
+        case .ais: L10n.tr("Your AI")
+        case .mainBot: mainStep
+        case .moreBots: moreTitle
+        case .projects: projectsTitle
+        }
+    }
+    static func frameStep(_ flow: SetupFlow) -> String {
+        SetupFlow.Step.coreSteps.contains(flow.step) || flow.step == .welcome ? stepOf(flow.stepIndex) : optionalBadge
+    }
     static func progress(_ flow: SetupFlow) -> String {
         switch flow.step {
         case .mainBot: mainStep
-        case .moreBots: "Optional · More bots"
-        case .projects: "Optional · Projects"
+        case .moreBots: optionalBadge + " · " + moreTitle
+        case .projects: optionalBadge + " · " + projectsTitle
         default: stepLabel(flow.stepIndex)
         }
     }
@@ -49,7 +64,9 @@ enum WizardCopy {
     static let allowHelpers = "Give this bot instructions for starting helpers"
     static let allowHelpersDetail = "Lets this bot start helper sessions for longer or parallel tasks."
 
-    // 1 Where bots run. The four places keep the titles Settings uses for them (`SetupCopy.herdrLocalTitle` and the rest).
+    static var useServer: String { L10n.tr("Use a server instead") }
+
+    // 1 Where bots run. The places keep the titles Settings uses for them (`SetupCopy.herdrLocalTitle` and the rest).
     static var welcomeTitle: String { L10n.tr("Welcome to %@", AppConstants.name) }
     static var welcomeIntro: String { L10n.tr("Your bots answer in chats and work on tasks for you. You need an account with one AI service.") }
     static let welcomeSavedTitle = "Set up a bot"
@@ -58,7 +75,6 @@ enum WizardCopy {
     static var resumeTitle: String { L10n.tr("Resume setup") }
     static var resume: String { L10n.tr("Choose Connect to go on with the setup. Only your choice of computer was remembered.") }
     static var whereTitle: String { L10n.tr("Where should your bots run?") }
-    static var localDetail: String { L10n.tr("Run here while your Mac is awake. Start here if you’re unsure.") }
     static var sshDetail: String { L10n.tr("Connect to a server you already run over SSH or Tailscale.") }
     static let addressDetail = "For a server whose port you already forwarded to this Mac."
     /// The fold on the first step that holds the way few people need.
@@ -88,19 +104,19 @@ enum WizardCopy {
     static let nothingElse = "Or go back and choose a server that is already set up."
 
     // 2 Connect, on a Mac where nothing runs yet: the app sets it up after one clear yes.
-    static var serviceItem: String { "The \(AppConstants.name) service" }
-    static let serviceDetail = "Runs your bots, also while the app is closed. Starts when you log in. In your home folder, in .local/bin."
+    static var serviceItem: String { L10n.tr("The %@ service", AppConstants.name) }
+    static var serviceDetail: String { L10n.tr("Runs your bots, also while the app is closed. Starts when you log in. In your home folder, in .local/bin.") }
     static let coreItem = "Herdr Core"
-    static let coreDetail = "Keeps each bot’s AI program running. Downloaded from Herdr (herdr.dev) and checked before it is installed."
-    static let coreThere = "Already on this Mac."
-    static let folderItem = "A folder for your bots’ work"
-    static let folderDetail = "swarmhub-agents, in your home folder."
+    static var coreDetail: String { L10n.tr("Keeps each bot’s AI program running. Downloaded from Herdr (herdr.dev) and checked before it is installed.") }
+    static var coreThere: String { L10n.tr("Already on this Mac.") }
+    static var folderItem: String { L10n.tr("A folder for your bots’ work") }
+    static var folderDetail: String { L10n.tr("swarmhub-agents, in your home folder.") }
+    static var partsTitle: String { L10n.tr("What will be installed on this Mac") }
+    static var removeLater: String { L10n.tr("You can remove the service later in Settings.") }
     static var answersItem: String { L10n.tr("Answer my AI’s first questions for me") }
-    static var answersShort: String { L10n.tr("It may work in your bots’ folder and run the commands %@ gives it. Anything else it asks stays yours to answer.", AppConstants.name) }
-    static var partsFold: String { L10n.tr("What is installed") }
     static var macStopped: String { L10n.tr("The service is installed, but the part that runs your bots has stopped. Try again to start it.") }
     static var answersDetail: String {
-        "Each AI asks once whether it may work in your bots’ folder and run the commands \(AppConstants.name) gives it to show its steps and save its replies. \(AppConstants.name) answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer."
+        L10n.tr("Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer.", AppConstants.name, AppConstants.name)
     }
     static let whatWasDone = "What was set up"
     static var setUp: String { L10n.tr("Set Up This Mac") }
@@ -238,10 +254,10 @@ enum WizardCopy {
     /// Static strings plus the functions with sample arguments; checked by the tests.
     static var all: [String] {
         steps + [stepLabel(0), next, skipForNow, optionalBadge, trySamplesInstead, allowHelpers, allowHelpersDetail,
-                 welcomeTitle, welcomeIntro, welcomeSavedTitle, welcomeSavedIntro, whereTitle, localDetail, sshDetail, addressDetail, otherWays,
+                 welcomeTitle, welcomeIntro, welcomeSavedTitle, welcomeSavedIntro, whereTitle, useServer, sshDetail, addressDetail, otherWays,
                  localHeader, sshHeader, addressHeader, localIntro, localSetupIntro, sshIntro, addressIntro, details, connected("This Mac"), canRun("One", count: 1), canRun("One and Two", count: 2),
                  connectDetailsHint, localDownloadRecovery,
-                 nothingHere(port: 8787), nothingElse, serviceItem, serviceDetail, coreItem, coreDetail, coreThere, folderItem, folderDetail, answersItem, answersDetail, whatWasDone, answersShort, partsFold, macStopped, localSetupHeader,
+                 nothingHere(port: 8787), nothingElse, serviceItem, serviceDetail, coreItem, coreDetail, coreThere, folderItem, folderDetail, answersItem, answersDetail, whatWasDone, partsTitle, removeLater, macStopped, localSetupHeader,
                  setUp, settingUp, fetching, fetchingDetail, installing, installingDetail, setUpFailed, portBusy(8787), portMoved(from: 8787, to: 8788), aiTitle, aiIntro, aiOthers, aiNoAccount, aiNoAccountDetail, quickStart("Ada", ai: "One"), startChatting, customizeBot, mainStep, nextTitle, nextTools, nextBot, nextLook, bringGrok, aiChecking,
                  aiAgain, aiInstall, aiAdd, aiRetryPreparation, aiSignIn, aiUpdate, aiUpdating, aiCheckUpdates,
                  aiVersion("1.6.1"), aiUpdateAvailable(from: "1.5.25", to: "1.6.1"), aiUpdateAccessibility("One", to: "1.6.1"), aiUpdated("One"),

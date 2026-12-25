@@ -12,7 +12,6 @@ import SwiftUI
         var local = SetupFlow(); local.apply(.pickHerdr(.local))
         var nothing = local; nothing.apply(.herdrTest(.nothingHere(port: HerdrServer.defaultPort)))
         func setup(_ phase: HerdrLocalSetup) -> SetupFlow { var flow = nothing; flow.apply(.localSetup(phase)); return flow }
-        var cloud = SetupFlow(); cloud.managedCloudSelected = true
         var cloudPicked = SetupFlow(); cloudPicked.apply(.pickManagedCloud)
         var connected = local; connected.apply(.herdrTest(.connected(server: thisMac, key: nil, offer: offer)))
         var reading = connected; reading.apply(.advance)
@@ -32,10 +31,10 @@ import SwiftUI
         var noService = typed; noService.apply(.herdrTest(.sshSetupAvailable(server, .sshNoService)))
         var refused = typed; refused.apply(.herdrTest(.failed(HerdrSetupProblem.sshFailed("deploy@studio.example.com: Permission denied (publickey).").line(for: server))))
         var sshReady = typed; sshReady.apply(.herdrTest(.connected(server: server, key: nil, offer: offer)))
-        return [("where", SetupFlow()), ("where-cloud", cloud), ("cloud", cloudPicked),
+        return [("saved", .savedServer), ("mac-looking", SetupFlow()), ("cloud", cloudPicked),
                 ("mac-offer", setup(.offer(hasCore: false))), ("mac-release", setup(.working(.checkingRelease))), ("mac-installing", setup(.working(.installing))),
                 ("mac-download-failed", setup(.failedDownload("The internet connection appears to be offline."))),
-                ("mac-core-stopped", coreStopped(local, thisMac: thisMac)), ("mac-connected", connected), ("mac-resume", SetupFlow(resuming: .local)),
+                ("mac-core-stopped", coreStopped(local, thisMac: thisMac)), ("mac-connected", connected), ("server-resume", SetupFlow(resuming: .ssh)),
                 ("ai-reading", reading), ("ai-fresh", ais(fresh)), ("ai-signed-out", ais(signedOut)), ("ai-ready", ais(ready)), ("ai-failed", ais(failed)), ("ai-none", ais([])),
                 ("bot", mainBot), ("server", ssh), ("server-install", noService), ("server-refused", refused), ("server-connected", sshReady)]
     }
@@ -53,7 +52,7 @@ import SwiftUI
         for (name, flow) in flows(thisMac: store.herdrServers[0]) {
             write("onboarding-" + name, await png(AnyView(SetupView(preset: flow)), store, HeadlessSetup.size))
         }
-        for name in ["where", "mac-offer", "ai-fresh", "ai-ready"] {
+        for name in ["mac-offer", "server", "ai-fresh", "ai-ready"] {
             guard let flow = flows(thisMac: store.herdrServers[0]).first(where: { $0.name == name })?.flow else { continue }
             write("onboarding-small-" + name, await png(AnyView(SetupView(preset: flow, presetSize: SetupView.smallest)), store, SetupView.smallest))
         }

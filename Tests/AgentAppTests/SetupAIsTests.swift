@@ -43,7 +43,7 @@ private func account(_ state: HerdrClient.RuntimeAccount.State, signIn: Bool? = 
     var flow = SetupFlow(); flow.apply(.pickHerdr(.address)); flow.herdr.address = box.address; flow.herdr.key = "k"
     flow.apply(.herdrTest(.connected(server: box, key: "k", offer: HerdrOffer(programs: [claude, codex]))))
     #expect(flow.mainBot.template == "swarmhub-claude", "before the AIs are read, the server's first")
-    flow.apply(.advance); #expect(flow.step == .ais && flow.stepIndex == 2 && !flow.aisReady)
+    flow.apply(.advance); #expect(flow.step == .ais && flow.stepIndex == 1 && !flow.aisReady)
     let signedOut = HerdrAIRow(id: "claude", name: "Claude Code", template: "swarmhub-claude", state: .signedOut(canSignIn: true))
     let notInstalled = HerdrAIRow(id: "gemini", name: "Gemini CLI", state: .notInstalled(canInstall: true, how: ""))
     flow.apply(.aiRows([signedOut, HerdrAIRow(id: "codex", name: "Codex", template: "swarmhub-codex", state: .signedOut(canSignIn: true)), notInstalled]))
