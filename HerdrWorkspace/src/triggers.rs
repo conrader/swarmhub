@@ -13,6 +13,7 @@ pub(crate) mod email;
 pub(crate) mod github;
 pub(crate) mod health;
 pub(crate) mod page_watch;
+pub(crate) mod remote;
 pub(crate) mod webhooks;
 
 use crate::{
@@ -79,6 +80,9 @@ pub(crate) struct Trigger {
     pub waiting_dropped: i64,
     /// Waiting events dropped past the keep limits, ever.
     pub dropped_total: i64,
+    /// Remote requests to this trigger's path that were refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_refused: Option<remote::Refused>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -155,6 +159,7 @@ fn read_trigger(db: &Connection, row: &Row<'_>) -> rusqlite::Result<Trigger> {
         updated_ms: row.get(19)?,
         waiting_dropped: row.get(21)?,
         dropped_total: row.get(22)?,
+        remote_refused: remote::refusals(db, row.get(0)?)?,
     })
 }
 
@@ -204,6 +209,7 @@ pub(crate) fn source_config(config: &Value) -> Value {
         object.remove(ONLY_IF);
         object.remove(AUTH_ENTRY);
         object.remove(STEER);
+        object.remove(remote::REMOTE);
     }
     config
 }
@@ -334,6 +340,14 @@ fn validate_config_for_kind(kind: &str, config_val: &Value) -> Result<(), String
             return Err("steer must be a JSON boolean (true or false).".into());
         }
     }
+    match config_val.get(remote::REMOTE) {
+        None => {}
+        Some(_) if kind != "webhook" => return Err(remote::WEBHOOK_ONLY.into()),
+        Some(Value::Bool(_)) => {}
+        Some(_) => {
+            return Err("remote must be a JSON boolean (true or false).".into());
+        }
+    }
     let source_val = source_config(config_val);
     let auth = match config_val.get(AUTH_ENTRY) {
         None => None,
@@ -358,7 +372,7 @@ fn validate_config_for_kind(kind: &str, config_val: &Value) -> Result<(), String
         }
         "webhook" => {
             let parsed: webhooks::WebhookConfig = serde_json::from_value(source_val.clone())
-                .map_err(|_| "Invalid webhook config (expected {} or {filters?: [{field, equals}], accept_sources?: ['sb-codejob'], steer?: true|false}).".to_owned())?;
+                .map_err(|_| "Invalid webhook config (expected {} or {filters?: [{field, equals}], accept_sources?: ['sb-codejob'], steer?: true|false, remote?: true|false}).".to_owned())?;
             webhooks::validate_config(&parsed)?;
         }
         "email" => {
@@ -523,10 +537,20 @@ pub(crate) fn create(
     Ok(Ok((created, plain_secret)))
 }
 
-pub(crate) fn list_text(db: &Connection) -> rusqlite::Result<String> {
+pub(crate) fn list_text(db: &Connection, zone: chrono_tz::Tz) -> rusqlite::Result<String> {
+    let refused = |what: &str, refused: Option<remote::Refused>| {
+        refused.map_or_else(String::new, |r| {
+            let (first, last) = (notes::clock(r.first_ms, zone), notes::clock(r.last_ms, zone));
+            format!("{what}: {} (first {first}, last {last})", r.count)
+        })
+    };
+    let others = refused(
+        "\n  Refused remote requests to other /hooks/triggers paths",
+        remote::refusals(db, remote::OTHERS)?,
+    );
     let items = list(db)?;
     if items.is_empty() {
-        return Ok("No server triggers are registered.".into());
+        return Ok(format!("No server triggers are registered.{others}"));
     }
     let mut lines = vec![format!("Server triggers ({}):", items.len())];
     for t in items {
@@ -538,8 +562,9 @@ pub(crate) fn list_text(db: &Connection) -> rusqlite::Result<String> {
             "active".into()
         };
         let steer_tag = if config_steers(&t.config) { " · steer" } else { "" };
+        let remote_tag = if remote::config_remote(&t.config) { " · remote" } else { "" };
         lines.push(format!(
-            "  #{} [{}] {} · owner={} · source={} · scope={}{} · failures={}/{}",
+            "  #{} [{}] {} · owner={} · source={} · scope={}{}{} · failures={}/{}{}",
             t.id,
             status,
             t.name,
@@ -547,11 +572,13 @@ pub(crate) fn list_text(db: &Connection) -> rusqlite::Result<String> {
             t.source_kind,
             t.remediation_scope,
             steer_tag,
+            remote_tag,
             t.consecutive_failures,
-            t.max_consecutive_failures
+            t.max_consecutive_failures,
+            refused(" · refused remote requests", t.remote_refused)
         ));
     }
-    Ok(lines.join("\n"))
+    Ok(lines.join("\n") + &others)
 }
 
 /// Most events one wake lists; the rest are counted and read with `trigger_events`.
@@ -1744,6 +1771,7 @@ pub(crate) fn start_serving(w: Workspace) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
+            let _ = remote::save(&w.history, now());
             poll_due_once(&w, &client).await;
         }
     });
@@ -2131,6 +2159,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/triggers/{id}/enabled", post_route(api_enabled))
         .route("/api/triggers/{id}/limits", post_route(api_limits))
         .route("/api/triggers/{id}/steer", post_route(api_steer))
+        .route("/api/triggers/{id}/remote", post_route(api_remote))
         .route("/api/triggers/{id}/config", post_route(api_config))
         .route("/api/triggers/{id}/reset", post_route(api_reset))
         .route("/api/triggers/{id}/delete", post_route(api_delete))
@@ -2142,8 +2171,14 @@ async fn api_list(State(w): State<Workspace>) -> Response {
     let Ok(db) = w.history.db() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    match list(&db) {
-        Ok(items) => Json(json!({"triggers": items})).into_response(),
+    match list(&db).and_then(|items| Ok((items, remote::refusals(&db, remote::OTHERS)?))) {
+        Ok((items, others)) => {
+            let mut body = json!({"triggers": items});
+            if let Some(others) = others {
+                body["remote_refused_others"] = json!(others);
+            }
+            Json(body).into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -2165,6 +2200,7 @@ async fn api_create(State(w): State<Workspace>, bytes: Bytes) -> Response {
             if let Some(secret) = secret {
                 body["webhook_secret"] = json!(secret);
                 body["webhook_path"] = json!(format!("/hooks/triggers/{}", trigger.id));
+                body["webhook_note"] = json!(remote::reach(&trigger));
             }
             (StatusCode::CREATED, Json(body)).into_response()
         }
@@ -2241,6 +2277,30 @@ async fn api_steer(State(w): State<Workspace>, Path(id): Path<i64>, bytes: Bytes
 }
 
 #[derive(Deserialize)]
+struct ToggleRemote {
+    remote: bool,
+}
+
+async fn api_remote(State(w): State<Workspace>, Path(id): Path<i64>, bytes: Bytes) -> Response {
+    let Ok(req) = serde_json::from_slice::<ToggleRemote>(&bytes) else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": "Expected JSON object {\"remote\": true|false}."})),
+        )
+            .into_response();
+    };
+    let Ok(db) = w.history.db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match remote::set(&db, id, req.remote, now()) {
+        Ok(Ok(Some(t))) => Json(json!({"trigger": t})).into_response(),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(why)) => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": why}))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
 struct UpdateConfig {
     config: Value,
 }
@@ -2283,6 +2343,7 @@ async fn api_delete(State(w): State<Workspace>, Path(id): Path<i64>) -> Response
     if changed == 0 {
         return StatusCode::NOT_FOUND.into_response();
     }
+    remote::forget(&db, id);
     Json(json!({"deleted": id})).into_response()
 }
 
@@ -3567,7 +3628,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(config_steers(&wa_steer.config));
-        assert!(list_text(&history.db().unwrap()).unwrap().contains("· steer"));
+        assert!(list_text(&history.db().unwrap(), chrono_tz::UTC).unwrap().contains("· steer"));
 
         let ev_cfg = fire_with(
             &history,

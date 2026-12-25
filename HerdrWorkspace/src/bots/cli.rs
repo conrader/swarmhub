@@ -58,6 +58,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot fleet-note clear KEY      main bot: remove a fleet note
   swarmhub-herdr bot fleet-note list           the fleet notes
   swarmhub-herdr bot trigger-quiet [SECONDS [MAX]]   show; main bot: set the chat quiet period (0 off)
+  swarmhub-herdr bot trigger-remote ID on|off   its owner or the main bot: let a webhook trigger take signed events at the server's remote address (off by default)
   swarmhub-herdr bot park status ID         inspect your park and its receipt
   swarmhub-herdr bot park judge -           submit a delegated execute signature as JSON
   swarmhub-herdr bot park backstop -        submit a delegated auto_execute signature as JSON
@@ -285,6 +286,8 @@ pub(crate) enum Ask {
     FleetNoteList,
     /// `bot trigger-quiet [SECONDS [MAX]]`: show or set the chat quiet period of trigger events.
     TriggerQuiet { seconds: Option<u64>, max_seconds: Option<u64> },
+    /// `bot trigger-remote ID on|off`: whether a webhook trigger takes events at the remote address.
+    TriggerRemote { id: i64, on: bool },
     /// `bot card list|withdraw ID REASON|keep ID`: the bot's own `choices` and `draft` cards (`card_life`).
     CardList,
     CardWithdraw { id: i64, reason: String },
@@ -1079,6 +1082,10 @@ fn parse(
                 _ => return Err(QUIET.into()),
             }
         }
+        ("bot", "trigger-remote") => match rest {
+            [trigger, word @ ("on" | "off")] => Ask::TriggerRemote { id: id(Some(trigger))?, on: *word == "on" },
+            _ => return Err("Use bot trigger-remote ID on|off.".into()),
+        },
         ("bot", "fleet-note") => match rest {
             ["list"] => Ask::FleetNoteList,
             ["clear", key] => Ask::FleetNoteClear { key: (*key).into() },
@@ -1926,6 +1933,11 @@ mod tests {
         assert_eq!(quiet(&["trigger-quiet", "300"]), Ok(Command::Ask(Ask::TriggerQuiet { seconds: Some(300), max_seconds: None })));
         assert_eq!(quiet(&["trigger-quiet", "60", "900"]), Ok(Command::Ask(Ask::TriggerQuiet { seconds: Some(60), max_seconds: Some(900) })));
         assert!(quiet(&["trigger-quiet", "two"]).is_err());
+        assert_eq!(ask("bot", "trigger-remote 7 on"), Ask::TriggerRemote { id: 7, on: true });
+        assert_eq!(ask("bot", "trigger-remote #7 off"), Ask::TriggerRemote { id: 7, on: false });
+        for refused in ["trigger-remote", "trigger-remote 7", "trigger-remote 7 yes", "trigger-remote x on", "trigger-remote 7 on now"] {
+            assert!(parsed("bot", refused).is_err(), "{refused}");
+        }
         assert_eq!(parsed("bot", "--help"), Ok(Command::Help));
         // The command has no place for a sender: who asks is the launch that runs it.
         assert!(

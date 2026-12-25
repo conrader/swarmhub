@@ -335,6 +335,8 @@ SWARMHUB_REMOTE_HOSTS=yourserver.your-tailnet.ts.net:8444   # comma-separated ho
 
 A request on a listed address is let through only for `/api/` with the access token in `Authorization: Bearer` and no `Origin` header. A browser page can send neither, so this opens nothing to other sites, and the browser workspace stays on loopback. Without the setting nothing changes. `GET /api/workspace` lists the allowed addresses in `remote_hosts`, so SwarmHub for Mac can show a pairing QR code for the phone (**Settings → Servers → Connect your iPhone**). Don't use Tailscale Funnel for this: it would put the API on the internet with only the token in front of it.
 
+A webhook trigger's path, `/hooks/triggers/ID`, works only on the server itself by default. To let one trigger also take events at a listed address, its owner bot or the main bot runs `swarmhub-herdr bot trigger-remote ID on` (`off` closes it again); `"remote": true` in the trigger's config does the same. Such a request needs no access token, but it must be a `POST` to exactly that path, without an `Origin` header and with a valid signature. A wrong signature gets a 401 and every other remote request to a trigger the same empty 403; the trigger list shows how many were refused.
+
 ## Choose an agent and model
 
 **New agent** and **Start new session** list the templates installed in Herdr Core. Search by agent program, template, description, or configured provider or model. A template can set a fixed model or offer choices at launch. The agent program handles sign-in and provider access.

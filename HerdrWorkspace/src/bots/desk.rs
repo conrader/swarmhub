@@ -490,6 +490,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
         }
         Ask::FleetNoteList => Ok(crate::fleet_notes::list_text(ctx.db)?),
         Ask::TriggerQuiet { seconds, max_seconds } => crate::triggers::set_quiet_by_bot(ctx, &bot, seconds, max_seconds)?,
+        Ask::TriggerRemote { id, on } => crate::triggers::remote::set_by_bot(ctx, &bot, id, on)?,
         Ask::CardList => Ok(super::card_life::list_text(ctx, &bot)?),
         Ask::CardWithdraw { id, reason } => super::card_life::withdraw(ctx, &bot, id, &reason)?,
         Ask::CardKeep { id } => super::card_life::keep(ctx, &bot, id)?,
@@ -538,11 +539,12 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
         Ask::GoalContextRead { goal_id } => {
             super::subtasks::read_context(ctx.db, &bot, goal_id)?
         }
-        Ask::TriggerList => Ok(crate::triggers::list_text(ctx.db)?),
-        Ask::TriggerCreate { request } => match crate::triggers::create(ctx.db, &request, ctx.now)? {
+        Ask::TriggerList => Ok(crate::triggers::list_text(ctx.db, ctx.zone)?),
+        Ask::TriggerCreate { request } => match crate::triggers::remote::create_by_bot(ctx, &bot, &request)? {
             Ok((created, secret)) => {
                 let hook = secret.map_or_else(String::new, |s| {
-                    format!(" Webhook path: /hooks/triggers/{} · secret: {s}", created.id)
+                    let reach = crate::triggers::remote::reach(&created);
+                    format!(" Webhook path: /hooks/triggers/{} · secret: {s}\n{reach}", created.id)
                 });
                 Ok(format!(
                     "Created trigger #{} \"{}\" (source={}, owner={}, scope={}).{hook}",
@@ -6203,6 +6205,36 @@ mod tests {
         assert!(run(&jarvis, Ask::FleetNoteClear { key: "model".into() }).is_ok());
         assert_eq!(run(&infra, Ask::FleetNoteList).unwrap(), "There are no fleet notes.");
         assert_eq!(run(&jarvis, Ask::FleetNoteSet { key: "BAD".into(), text: "x".into() }).unwrap_err(), "A fleet note key is 1 to 32 lowercase letters, digits or dashes.");
+    }
+
+    #[test]
+    fn only_a_triggers_owner_and_the_main_bot_open_it_to_the_remote_address() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra", "Shop"]);
+        let [jarvis, infra, shop] =
+            [("Jarvis", "t7"), ("Infra", "t8"), ("Shop", "t9")].map(|(name, at)| testing::session(&history, name, at));
+        let set = Settings::default();
+        let run = |key: &str, ask: Ask| testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask, &[]));
+        let create = |config: &str| Ask::TriggerCreate {
+            request: Box::new(crate::triggers::CreateTrigger {
+                name: "Orders".into(), owner_bot: "Infra".into(), source_kind: "webhook".into(), config_json: config.into(),
+                remediation_scope: None, poll_interval_secs: None, cooldown_secs: None, max_consecutive_failures: None,
+                daily_action_cap: None, webhook_secret: Some("orders-secret-01".into()),
+            }),
+        };
+        let made = run(&shop, create("{}")).unwrap();
+        assert!(made.contains("Webhook path: /hooks/triggers/1 · secret: orders-secret-01\n"), "{made}");
+        assert!(made.contains("works only on the server itself unless remote is on"), "{made}");
+        assert!(made.contains("bot trigger-remote 1 on"), "{made}");
+        assert!(run(&shop, create(r#"{"remote":true}"#)).unwrap_err().contains("Only the main bot or the trigger's owner"));
+        assert!(run(&infra, create(r#"{"remote":true}"#)).unwrap().contains("Remote is on"));
+
+        let remote = |on| Ask::TriggerRemote { id: 1, on };
+        assert_eq!(run(&shop, remote(true)).unwrap_err(), "Only the main bot or Infra, the owner of trigger #1, can change this.");
+        assert!(!run(&shop, Ask::TriggerList).unwrap().contains("#1 [active] Orders · owner=Infra · source=webhook · scope=investigate_only · remote"));
+        assert!(run(&infra, remote(true)).unwrap().contains("at the server's remote address too: /hooks/triggers/1."));
+        assert!(run(&shop, Ask::TriggerList).unwrap().contains("#1 [active] Orders · owner=Infra · source=webhook · scope=investigate_only · remote"));
+        assert!(run(&jarvis, remote(false)).unwrap().contains("only on the server itself"));
+        assert!(run(&jarvis, Ask::TriggerRemote { id: 9, on: true }).is_err());
     }
 
     #[test]

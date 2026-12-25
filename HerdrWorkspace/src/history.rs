@@ -2331,6 +2331,7 @@ pub(crate) fn migrate(
     metadata.execute_batch(include_str!("migrate-dispatch-attempts.sql"))?;
     metadata.execute_batch(include_str!("migrate-helper-in-review-cleanup.sql"))?;
     metadata.execute_batch(include_str!("migrate-bot-board.sql"))?;
+    metadata.execute_batch(include_str!("migrate-trigger-refusals.sql"))?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;
     // Idempotent burst membership schema and hot-path indexes.

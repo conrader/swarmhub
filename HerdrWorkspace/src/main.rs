@@ -1025,7 +1025,12 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     if request.uri().path() == browser_box::chrome::SOCKET_PATH && !extension {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let forwarded = (authorized && ssh_forward(request.headers(), state.port))
+    // A webhook trigger opened to the remote address (`triggers::remote`). Its handler checks the signature.
+    let remote_trigger = request.method() == axum::http::Method::POST
+        && remote_client(request.headers(), &remote_hosts)
+        && triggers::remote::accepts(&state.history, request.uri().path());
+    let forwarded = remote_trigger
+        || (authorized && ssh_forward(request.headers(), state.port))
         || (authorized
             && !request.headers().contains_key(header::ORIGIN)
             && remote_client(request.headers(), &remote_hosts))
@@ -1049,6 +1054,9 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
                 && !local_hook
                 && !same_origin(request.headers(), state.port)))
     {
+        if !local_host(request.headers(), state.port) {
+            triggers::remote::refused(&state.history, request.uri().path(), history::now());
+        }
         return StatusCode::FORBIDDEN.into_response();
     }
     if api && !authorized && !extension {
@@ -1068,7 +1076,13 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     } else {
         None
     };
+    let trigger_path = remote_trigger.then(|| request.uri().path().to_owned());
     let mut response = next.run(request).await;
+    if let Some(path) = trigger_path
+        && response.status() == StatusCode::UNAUTHORIZED
+    {
+        triggers::remote::refused(&state.history, &path, history::now());
+    }
     let headers = response.headers_mut();
     if !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
