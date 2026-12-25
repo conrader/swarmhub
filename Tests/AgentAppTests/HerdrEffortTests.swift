@@ -502,7 +502,7 @@ private func effortBody(_ request: URLRequest) -> [String: Any] {
 }
 
 @MainActor @Test func claudeEffortSettingsRendersLightAndDark() async throws {
-    let store = AppStore.forTesting()
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let server = HerdrServer(id: UUID().uuidString, name: "Workspace", kind: .address, address: "http://127.0.0.1:9")
     store.saveHerdrServer(server, token: "test")
     let bot = Bot(name: "Opus Bot", backend: .herdr)
