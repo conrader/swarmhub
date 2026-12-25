@@ -431,7 +431,7 @@ private struct ChatTranscriptRows: View {
             if bot.showsReleaseNotesExample && !bot.isDemo && bot.backend == .herdr {
                 FirstTaskChoices(entry: store.drafts.entry(for: bot.id), intake: store.attachmentIntake(for: bot.id),
                                  server: store.herdrServer(for: bot),
-                                 openIntegrations: { store.showingIntegrations = true }) { store.draftFirstTask($0, for: bot) }
+                                 openIntegrations: { store.place = .integrations }) { store.draftFirstTask($0, for: bot) }
             } else if bot.showsReleaseNotesExample {
                 ReleaseNotesExampleButton(entry: store.drafts.entry(for: bot.id)) {
                     store.drafts.set(ReleaseNotesExample.prompt, for: bot.id)

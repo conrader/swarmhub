@@ -3,7 +3,6 @@ import SwiftUI
 
 struct FleetTodosView: View {
     @EnvironmentObject private var store: AppStore
-    @Environment(\.dismiss) private var dismiss
     @State private var loading = false
     @State private var loadedOnce = false
     private var unsupportedServers: Set<String> {
@@ -15,6 +14,7 @@ struct FleetTodosView: View {
     }
     @State private var updatingTodos: Set<String> = []
     @State private var actionError: String?
+    @State private var query = ""
 
     private struct ScopedItem<Item: Identifiable & Sendable>: Identifiable, Sendable {
         let server: HerdrServer
@@ -39,13 +39,14 @@ struct FleetTodosView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            Divider()
+        AppFrame(title: L10n.tr("Todos"), subtitle: L10n.tr("Open todos across your fleet"), symbol: "checklist") {
+            FrameRefreshButton(busy: loading) { Task { await refresh() } }
+                .accessibilityIdentifier("todos.refresh")
+        } bar: {
+            FrameSearchField(prompt: L10n.tr("Search todos"), text: $query).frame(maxWidth: 320)
+        } content: {
             content
         }
-        .frame(minWidth: 560, idealWidth: 620, minHeight: 460, idealHeight: 540)
-        .background(AppColor.chat)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workspace.todos")
         .task {
@@ -57,80 +58,38 @@ struct FleetTodosView: View {
         }
     }
 
-    private var header: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "checklist")
-                .font(.title3)
-                .foregroundStyle(.tint)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Todos")
-                    .font(.title2.bold())
-                    .accessibilityAddTraits(.isHeader)
-                Text("Open todos across your fleet")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if loading {
-                ProgressView()
-                    .controlSize(.small)
-                    .padding(.trailing, 2)
-            }
-            Button {
-                Task { await refresh() }
-            } label: {
-                Label("Refresh", systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(.appleSecondary)
-            .controlSize(.small)
-            .disabled(loading)
-            .help("Refresh fleet todos")
-            .accessibilityIdentifier("todos.refresh")
-
-            Button("Done") { dismiss() }
-                .buttonStyle(.appleSecondary)
-                .controlSize(.small)
-                .keyboardShortcut(.cancelAction)
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
-    }
-
     @ViewBuilder private var content: some View {
-        let todos = botTodos
+        let all = botTodos
+        let todos = Self.matching(query, in: all) { [$0.item.title, $0.item.botName] }
         if servers.isEmpty {
             emptyState(
                 symbol: "server.rack",
                 title: "No workspace server configured",
                 detail: "Connect a workspace server to view todos across your bots."
             )
-        } else if !loadedOnce && loading && todos.isEmpty {
-            VStack(spacing: 10) {
-                ProgressView()
-                Text("Loading fleet todos…")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if unsupportedServers.count == servers.count && todos.isEmpty {
+        } else if !loadedOnce && loading && all.isEmpty {
+            FrameStateView(kind: .loading, title: "Loading fleet todos…")
+        } else if unsupportedServers.count == servers.count && all.isEmpty {
             emptyState(
                 symbol: "arrow.up.circle",
                 title: "Fleet Todos not available on this workspace yet",
                 detail: "Update your workspace server to enable GET /api/fleet/todos."
             )
+        } else if todos.isEmpty, !all.isEmpty {
+            FrameStateView(kind: .empty, symbol: "magnifyingglass", title: L10n.tr("No results"),
+                           detail: L10n.tr("Nothing matches “%@”.", query),
+                           actionTitle: L10n.tr("Clear search")) { query = "" }
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let actionError {
-                        noticeBanner(icon: "exclamationmark.triangle.fill", color: AppColor.failure, text: actionError)
+                        FrameNotice(tone: .failure, text: actionError)
                     }
                     if !serverErrors.isEmpty {
                         ForEach(servers.filter { serverErrors[$0.id] != nil }) { server in
                             if let message = serverErrors[server.id] {
-                                noticeBanner(
-                                    icon: "wifi.exclamationmark",
-                                    color: AppColor.caution,
+                                FrameNotice(
+                                    tone: .caution,
                                     text: "\(server.name): \(message)"
                                 )
                             }
@@ -138,9 +97,8 @@ struct FleetTodosView: View {
                     }
                     if !unsupportedServers.isEmpty && unsupportedServers.count < servers.count {
                         let names = servers.filter { unsupportedServers.contains($0.id) }.map(\.name).joined(separator: ", ")
-                        noticeBanner(
-                            icon: "info.circle",
-                            color: .secondary,
+                        FrameNotice(
+                            tone: .info,
                             text: "Older workspace server without Fleet Todos: \(names)."
                         )
                     }
@@ -187,28 +145,25 @@ struct FleetTodosView: View {
                         }
                     }
                 }
-                .padding(18)
+                .frame(maxWidth: FrameMetrics.placeWidth, alignment: .leading)
+                .padding(FrameMetrics.contentPadding)
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-    }
-
-    private func noticeBanner(icon: String, color: Color, text: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .foregroundStyle(color)
-            Text(text)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(10)
-        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8))
-        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(AppColor.separator) }
     }
 
     private func emptyState(symbol: String, title: String, detail: String) -> some View {
-        SharedEmptyTodosView(symbol: symbol, title: title, detail: detail)
+        FrameStateView(kind: symbol == "exclamationmark.triangle" ? .failed : .empty, symbol: symbol, title: title, detail: detail)
+    }
+
+    /// Every word typed is somewhere in one of the item's texts, whatever its case or accents.
+    static func matching<Item>(_ query: String, in items: [Item], texts: (Item) -> [String]) -> [Item] {
+        let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !words.isEmpty else { return items }
+        return items.filter { item in
+            let texts = texts(item)
+            return words.allSatisfy { word in texts.contains { $0.localizedStandardContains(word) } }
+        }
     }
 
     private func sectionHeader(_ title: String, count: Int, symbol: String) -> some View {
@@ -233,7 +188,7 @@ struct FleetTodosView: View {
             }
         )
         .padding(10)
-        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8))
+        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: FrameMetrics.cardCorner, style: .continuous))
     }
 
     private func transitionTodo(_ scoped: ScopedItem<FleetBotTodo>, to status: String) async {

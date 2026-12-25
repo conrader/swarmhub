@@ -354,3 +354,15 @@
 "Saving…" = "Opslaan…";
 "Applies to new sessions." = "Geldt voor nieuwe sessies.";
 "Overrides the server effort for this bot’s helpers." = "Overschrijft de serverinspanning voor de helpers van deze bot.";
+"Search settings" = "Zoek in instellingen";
+"Search todos" = "Zoek taken";
+"Search integrations" = "Zoek integraties";
+"No results" = "Geen resultaten";
+"Nothing matches “%@”." = "Niets komt overeen met ‘%@’.";
+"Loading…" = "Laden…";
+"Open todos across your fleet" = "Open taken van alle bots";
+"Integrations" = "Integraties";
+"Connect your accounts once and choose which bots can use them" = "Koppel je accounts één keer en kies welke bots ze mogen gebruiken";
+"Connect another account" = "Nog een account koppelen";
+"Advanced integration options" = "Geavanceerde integratieopties";
+"Checking connections…" = "Verbindingen controleren…";

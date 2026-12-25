@@ -141,8 +141,10 @@ enum AppCommand: String, CaseIterable, Identifiable {
 
     @MainActor func isEnabled(in store: AppStore) -> Bool {
         if self == .settings || self == .keyboardShortcuts { return true }
-        guard !store.showingActivity, !store.showingTodos, !store.showingMessageBoard, !store.showingIntegrations, !store.showingNewBot, !store.showingNewGroup, !store.showingTemplateImport, !store.showingGrokImport,
+        guard !store.showingActivity, !store.showingNewBot, !store.showingNewGroup, !store.showingTemplateImport, !store.showingGrokImport,
               store.editingBot == nil, store.modalErrorMessage == nil else { return false }
+        // Details belong to a chat; a place has none beside it.
+        if store.place != nil, infoTab != nil { return false }
         switch self {
         case .agentSettings: return store.selectedGroup == nil && store.selectedBot != nil
         case .todos:
@@ -156,7 +158,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
             return store.infoTabs(for: bot).contains(tab)
         // A group has members to show; a chat with one bot has only the two of you.
         case .members: return store.selectedGroup != nil
-        case .toggleInfo: return store.selectedGroup != nil || store.selectedBot != nil
+        case .toggleInfo: return store.place == nil && (store.selectedGroup != nil || store.selectedBot != nil)
         case .liveTerminals: return store.selectedBot != nil || !store.herdrServers.isEmpty
         case .stopResponse: return store.openConversation.map(store.canStop(in:)) == true
         case .previousChat, .nextChat: return store.visibleChatCount > 1
@@ -197,7 +199,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .newGroup: store.showingNewGroup = true
         case .importTemplate: store.showingTemplateImport = true
         case .quickSwitcher: store.showingCommandPalette = true
-        case .integrations: store.showingIntegrations = true
+        case .integrations: store.place = .integrations
         case .activity: store.showOnlyAttention = false; store.showingActivity = true
         case .toggleSidebar:
             if compact { store.compactPane = store.compactPane == .sidebar ? nil : .sidebar }

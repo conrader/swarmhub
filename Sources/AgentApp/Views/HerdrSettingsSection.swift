@@ -24,13 +24,16 @@ struct HerdrSettingsSection: View {
     @State private var loginServer: HerdrServer?
     @State private var part: Part
     @Binding private var serverAIsRequest: HerdrServer?
+    @Binding private var partRequest: Part?
     @State private var localRemoval = false
 
     /// `chosen` and `part` (renders) open the section on one server's part, or on adding (`"+"`).
-    init(chosen: String? = nil, part: Part = .connection, serverAIsRequest: Binding<HerdrServer?> = .constant(nil)) {
+    init(chosen: String? = nil, part: Part = .connection, serverAIsRequest: Binding<HerdrServer?> = .constant(nil),
+         partRequest: Binding<Part?> = .constant(nil)) {
         _chosen = State(initialValue: chosen)
         _part = State(initialValue: part)
         _serverAIsRequest = serverAIsRequest
+        _partRequest = partRequest
     }
 
     var body: some View {
@@ -39,16 +42,10 @@ struct HerdrSettingsSection: View {
         // Optional blocks mount to load their capabilities. Only visible rows add group spacing.
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
-                SymbolTile(symbol: SettingsLayout.Pane.servers.icon, colour: SettingsLayout.Pane.servers.colour, size: 32)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Server")
-                        .font(.title2.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    Text("Where your bots run. From there they reach your other machines over SSH.")
-                        .font(.callout)
-                        .foregroundStyle(AppColor.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Text("Where your bots run. From there they reach your other machines over SSH.")
+                    .font(.callout)
+                    .foregroundStyle(AppColor.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 10)
                 if current == nil {
                     Button(addResult.isEmpty || addFailed ? "Cancel" : "Done") { chosen = nil; addResult = ""; addFailed = false }
@@ -66,7 +63,7 @@ struct HerdrSettingsSection: View {
                     // phase 2: remove — "Move bots to another server…" and the routine-move recovery are not offered with one server.
                     mainBotPicker(on: current)
                     SegmentedChoice(title: "Part of \(current.name)", options: Part.allCases.map { ($0, $0.rawValue) }, selection: $part)
-                        .frame(maxWidth: 500)
+                        .frame(maxWidth: 620)
                     switch part {
                     case .connection:
                         VStack(alignment: .leading, spacing: 0) {
@@ -90,21 +87,28 @@ struct HerdrSettingsSection: View {
                 }
             } else { addForm }
             // Known once a server was read (its Connection part does that when it shows, and on "Check connection").
-            if let current, current == templatesServer, !templates.isEmpty {
+            // What every bot runs on is with the AIs; what belongs to the machine is with its connection.
+            if part == .ais, let current, current == templatesServer, !templates.isEmpty {
                 SettingsSectionCard(title: "New bots run on") {
                     HerdrTemplatePicker(selection: $template, templates: templates, defaultName: templates.first?.name, defaultNote: "Default")
                 }
                 .padding(.top, SettingsMetrics.sectionSpacing)
             }
-            if let current { HerdrAllBotsModelBlock(server: current).id(current.id) }
-            if let current { BrowserBoxServerBlock(server: current).id(current.id) }
-            if let current { HerdrAlertAddressBlock(server: current).id(current.id) }
+            if part == .ais, let current { HerdrAllBotsModelBlock(server: current).id(current.id) }
+            if part == .connection, let current { BrowserBoxServerBlock(server: current).id(current.id) }
+            if part == .connection, let current { HerdrAlertAddressBlock(server: current).id(current.id) }
             // This Mac's own service is no longer used once THE server is elsewhere; it is never removed by itself.
-            if theServer.kind != .local, store.localService.isPlaced || localRemoval {
+            if part == .connection, theServer.kind != .local, store.localService.isPlaced || localRemoval {
                 LocalServiceRemoval(shown: $localRemoval).padding(.top, SettingsMetrics.sectionSpacing)
             }
         }
         .onChange(of: serverAIsRequest, initial: true) { showRequestedAIs() }
+        .onChange(of: partRequest, initial: true) { _, requested in
+            guard let requested else { return }
+            partRequest = nil
+            if !adding, loginServer == nil { chosen = nil }
+            part = requested
+        }
         .sheet(item: $loginServer) { server in
             SSHLoginSheet(server: server) { signedIn in
                 draft.sshDestination = signedIn.sshUser + "@" + signedIn.sshHost

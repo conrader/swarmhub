@@ -354,3 +354,15 @@
 "Saving…" = "保存中…";
 "Applies to new sessions." = "新しいセッションに適用されます。";
 "Overrides the server effort for this bot’s helpers." = "このボットのヘルパーのサーバー設定を上書きします。";
+"Search settings" = "設定を検索";
+"Search todos" = "タスクを検索";
+"Search integrations" = "連携を検索";
+"No results" = "結果なし";
+"Nothing matches “%@”." = "「%@」に一致する項目はありません。";
+"Loading…" = "読み込み中…";
+"Open todos across your fleet" = "すべてのボットの未完了タスク";
+"Integrations" = "連携";
+"Connect your accounts once and choose which bots can use them" = "アカウントを一度接続し、使用できるボットを選びます";
+"Connect another account" = "別のアカウントを接続";
+"Advanced integration options" = "連携の詳細オプション";
+"Checking connections…" = "接続を確認中…";

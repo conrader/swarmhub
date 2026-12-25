@@ -354,3 +354,15 @@
 "Saving…" = "Збереження…";
 "Applies to new sessions." = "Застосовується до нових сесій.";
 "Overrides the server effort for this bot’s helpers." = "Перевизначає рівень сервера для помічників цього бота.";
+"Search settings" = "Пошук у налаштуваннях";
+"Search todos" = "Пошук завдань";
+"Search integrations" = "Пошук інтеграцій";
+"No results" = "Немає результатів";
+"Nothing matches “%@”." = "Немає збігів для «%@».";
+"Loading…" = "Завантаження…";
+"Open todos across your fleet" = "Відкриті завдання всіх ботів";
+"Integrations" = "Інтеграції";
+"Connect your accounts once and choose which bots can use them" = "Під’єднайте облікові записи один раз і виберіть, які боти можуть ними користуватися";
+"Connect another account" = "Під’єднати інший обліковий запис";
+"Advanced integration options" = "Додаткові параметри інтеграції";
+"Checking connections…" = "Перевірка з’єднань…";

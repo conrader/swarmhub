@@ -71,11 +71,11 @@ extension AppStore {
     }
 
     func showsGroupChat(_ group: GroupChat) -> Bool {
-        !showOnlyAttention && workspaceIsFrontmost && selectedGroup?.id == group.id
+        !coversChat && workspaceIsFrontmost && selectedGroup?.id == group.id
     }
 
     func showsDirectChat(_ bot: Bot) -> Bool {
-        !showOnlyAttention && workspaceIsFrontmost && selectedBot?.id == bot.id && selectedGroup == nil && openHerdrHelper?.botID != bot.id
+        !coversChat && workspaceIsFrontmost && selectedBot?.id == bot.id && selectedGroup == nil && openHerdrHelper?.botID != bot.id
     }
 
     /// Selecting a chat clears both the automatic unread count and the manual flag.
@@ -83,8 +83,9 @@ extension AppStore {
     func open(_ bot: Bot, remember: Bool = true, helper: HerdrHelperSelection? = nil, revealInSidebar: Bool = true, preserveScrollTarget: Bool = false) {
         if inspectorTerminal != nil { inspectorTerminal = nil }
         // From the attention view the chat was off screen even when it is the selected one.
-        let wasAway = showOnlyAttention
+        let wasAway = coversChat
         if showOnlyAttention { showOnlyAttention = false }
+        if place != nil { place = nil }
         let switching = wasAway || selectedBot?.id != bot.id || selectedGroup != nil || openHerdrHelper != nil
         if selectedBot !== bot { selectedBot = bot }
         if selectedGroup != nil { selectedGroup = nil }
