@@ -52,8 +52,7 @@ import AppKit
             }
         }
     }
-    @Published var showingActivity = false
-    /// Todos, the message board or Integrations in the chat's room (`WorkspacePlace`), nil while a chat or the inbox shows.
+    /// Todos, the message board, Integrations or Activity in the chat's room (`WorkspacePlace`), nil while a chat or the inbox shows.
     var place: WorkspacePlace? {
         get { workspaceSelection.place }
         set {

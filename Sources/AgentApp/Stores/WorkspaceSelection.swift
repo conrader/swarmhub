@@ -4,7 +4,7 @@ import SwiftUI
 /// A place of the main window other than a chat: it takes the chat's room, beside the chat list, and choosing a chat
 /// leaves it. What is only looked at for a moment, or must be finished or cancelled, stays a sheet.
 enum WorkspacePlace: String, CaseIterable, Identifiable {
-    case todos, messageBoard, integrations
+    case todos, messageBoard, integrations, activity
     var id: String { rawValue }
 }
 

@@ -76,6 +76,7 @@ struct SidebarView: View {
                     }
                 SidebarTodosButton(store: store)
                 SidebarMessageBoardButton(store: store)
+                SidebarIntegrationsButton(store: store)
             }.padding(.horizontal, SidebarMetrics.listInset).padding(.vertical, 4)
             ReviewUpdatesButton()
             let layout = store.sidebarLayout
@@ -150,7 +151,6 @@ struct SidebarView: View {
     private var bottomBar: some View {
         Menu {
             SettingsLink { Label(L10n.tr("Settings…"), systemImage: "gearshape") }
-            SidebarIntegrationsButton(store: store)
             Button(L10n.tr("Activity"), systemImage: AppCommand.activity.icon) {
                 AppCommand.activity.performWorkspaceAction(in: store)
             }
@@ -268,6 +268,7 @@ private struct SidebarPinnedSection: View {
     }
 }
 
+/// The accounts the bots may use: a fixed row like Todos and Message board, which also says when something is connected.
 private struct SidebarIntegrationsButton: View {
     @ObservedObject var store: AppStore
 
@@ -276,15 +277,22 @@ private struct SidebarIntegrationsButton: View {
 
     var body: some View {
         Button {
-            AppCommand.integrations.performWorkspaceAction(in: store)
+            UIClickDiagnostics.shared.recordUIAction(action: "open_integrations", source: "sidebar_integrations_button")
+            store.place = .integrations
         } label: {
-            Label(connected ? "Integrations · Connected" : "Integrations", systemImage: AppCommand.integrations.icon)
-        }
-        .disabled(!AppCommand.integrations.isEnabled(in: store))
-        .accessibilityLabel("Integrations")
-        .accessibilityValue(connected ? "Connected" : "")
+            HStack(spacing: 7) {
+                Image(systemName: AppCommand.integrations.icon).foregroundStyle(.secondary)
+                Text(L10n.tr("Integrations")).font(.callout.weight(.medium)).lineLimit(1).layoutPriority(1)
+                Spacer(minLength: 4)
+                if connected { Text(L10n.tr("Connected")).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+            }
+            .modifier(SidebarPlaceRow(selected: store.workspaceSelection.place == .integrations))
+        }.buttonStyle(.plain)
+        .accessibilityAddTraits(store.workspaceSelection.place == .integrations ? .isSelected : [])
+        .accessibilityLabel(L10n.tr("Integrations"))
+        .accessibilityValue(connected ? L10n.tr("Connected") : "")
         .accessibilityIdentifier("sidebar.integrations")
-        .help("Integrations (\(AppCommand.integrations.shortcutText))")
+        .help(L10n.tr("Integrations") + " (" + AppCommand.integrations.shortcutText + ")")
     }
 }
 
@@ -401,7 +409,7 @@ private struct SidebarSessionScrollView<Content: View>: View {
     }
 }
 
-/// Inbox, Todos and Message board mark the open one the same way.
+/// Inbox, Todos, Message board and Integrations mark the open one the same way.
 private struct SidebarPlaceRow: ViewModifier {
     let selected: Bool
     func body(content: Content) -> some View {

@@ -450,3 +450,5 @@
 "The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "登录尚未完成。请重试代码，或选择“显示详情”查看 AI 的提示。";
 "Open the page on any device, sign in, and enter this code there." = "在任意设备上打开页面，登录并在那里输入此代码。";
 "Open the page and sign in. If it shows a code, paste it here." = "打开页面并登录。如果页面显示代码，请粘贴到这里。";
+"Chats with pending work or unread messages" = "有待处理工作或未读消息的聊天";
+"Connected" = "已连接";

@@ -450,3 +450,5 @@
 "The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "로그인이 아직 끝나지 않았습니다. 코드를 다시 시도하거나 세부사항 보기로 AI의 메시지를 확인하세요.";
 "Open the page on any device, sign in, and enter this code there." = "아무 기기에서나 페이지를 열고 로그인한 다음 이 코드를 입력하세요.";
 "Open the page and sign in. If it shows a code, paste it here." = "페이지를 열고 로그인하세요. 코드가 표시되면 여기에 붙여넣으세요.";
+"Chats with pending work or unread messages" = "진행 중인 작업이나 읽지 않은 메시지가 있는 채팅";
+"Connected" = "연결됨";

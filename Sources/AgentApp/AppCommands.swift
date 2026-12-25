@@ -141,7 +141,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
 
     @MainActor func isEnabled(in store: AppStore) -> Bool {
         if self == .settings || self == .keyboardShortcuts { return true }
-        guard !store.showingActivity, !store.showingNewBot, !store.showingNewGroup, !store.showingTemplateImport, !store.showingGrokImport,
+        guard !store.showingNewBot, !store.showingNewGroup, !store.showingTemplateImport, !store.showingGrokImport,
               store.editingBot == nil, store.modalErrorMessage == nil else { return false }
         // Details belong to a chat; a place has none beside it.
         if store.place != nil, infoTab != nil { return false }
@@ -200,7 +200,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .importTemplate: store.showingTemplateImport = true
         case .quickSwitcher: store.showingCommandPalette = true
         case .integrations: store.place = .integrations
-        case .activity: store.showOnlyAttention = false; store.showingActivity = true
+        case .activity: store.place = .activity
         case .toggleSidebar:
             if compact { store.compactPane = store.compactPane == .sidebar ? nil : .sidebar }
             else { store.sidebarHidden.toggle() }

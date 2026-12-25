@@ -25,7 +25,7 @@ struct ContentView: View {
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     private var hasCompetingVaultSheet: Bool {
         (store.showingNewBot && store.herdrConfigured) || store.showingTemplateImport || store.showingGrokImport
-            || store.showingNewGroup || store.editingBot != nil || store.missionEditor != nil || store.showingCommandPalette || store.showingActivity || store.place == .integrations || store.modalErrorMessage != nil || decisionTerminal != nil
+            || store.showingNewGroup || store.editingBot != nil || store.missionEditor != nil || store.showingCommandPalette || store.place == .integrations || store.modalErrorMessage != nil || decisionTerminal != nil
     }
 
     private func openDecisionTerminal(for bot: Bot) {
@@ -194,7 +194,6 @@ struct ContentView: View {
                 command.perform(in: store, openSettings: openSettings, openWindow: openWindow)
             }
         }) { CommandPaletteView(selectCommand: { pendingCommand = $0 }, openSetup: { store.openSetup(openWindow: openWindow) }) }
-        .sheet(isPresented: $store.showingActivity) { WorkspaceActivityView() }
         .modifier(WorkspaceApprovalReader())
         .modifier(HerdrVaultPrompts(anotherSheet: hasCompetingVaultSheet))
         .modifier(OneServerNotice())
@@ -279,6 +278,7 @@ struct WorkspacePlaceView: View {
             case .todos: FleetTodosView()
             case .messageBoard: FleetMessageBoardView()
             case .integrations: IntegrationsHubView()
+            case .activity: WorkspaceActivityView()
             }
         }
         .environment(\.framePresentation, .place)

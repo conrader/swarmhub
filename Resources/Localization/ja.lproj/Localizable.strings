@@ -450,3 +450,5 @@
 "The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "サインインはまだ終わっていません。コードをもう一度試すか、「詳細を表示」で AI の表示を確認してください。";
 "Open the page on any device, sign in, and enter this code there." = "どのデバイスでもよいのでページを開いてサインインし、このコードを入力してください。";
 "Open the page and sign in. If it shows a code, paste it here." = "ページを開いてサインインしてください。コードが表示されたら、ここに貼り付けます。";
+"Chats with pending work or unread messages" = "未完了の作業や未読メッセージのあるチャット";
+"Connected" = "接続済み";

@@ -37,6 +37,24 @@ import Testing
         #expect(!store.showOnlyAttention, "one of them at a time")
     }
 
+    @Test func activityIsAPlaceAndOpeningItLeavesTheInbox() {
+        let (store, _, second) = makeStore()
+        store.showOnlyAttention = true
+        AppCommand.activity.performWorkspaceAction(in: store)
+        #expect(store.place == .activity && !store.showOnlyAttention)
+        store.open(second)
+        #expect(store.place == nil && store.selectedBot === second)
+    }
+
+    /// Integrations has one home in the sidebar: its own row, not an entry of the Workspace menu too.
+    @Test func integrationsHasItsOwnRowInTheSidebar() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let sidebar = try String(contentsOf: root.appending(path: "Sources/AgentApp/Views/SidebarView.swift"), encoding: .utf8)
+        #expect(sidebar.components(separatedBy: "SidebarIntegrationsButton(store: store)").count == 2)
+        let row = try #require(sidebar.range(of: "SidebarIntegrationsButton(store: store)")), menu = try #require(sidebar.range(of: "private var bottomBar: some View {"))
+        #expect(row.upperBound < menu.lowerBound)
+    }
+
     @Test func commandsWorkFromAPlaceExceptDetails() {
         let (store, _, _) = makeStore()
         AppCommand.integrations.performWorkspaceAction(in: store)

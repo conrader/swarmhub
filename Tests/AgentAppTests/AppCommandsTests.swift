@@ -48,9 +48,7 @@ import Testing
         store.presentError("Could not connect to the server.", reason: .connection)
         #expect(store.connectionNotice != nil)
         AppCommand.activity.performWorkspaceAction(in: store)
-        #expect(store.showingActivity)
-        #expect(!AppCommand.nextChat.isEnabled(in: store))
-        store.showingActivity = false
+        #expect(store.place == .activity && AppCommand.nextChat.isEnabled(in: store), "Activity is beside the chats, not over them")
         AppCommand.nextChat.performWorkspaceAction(in: store)
         #expect(store.selectedBot === second)
         AppCommand.quickSwitcher.performWorkspaceAction(in: store)

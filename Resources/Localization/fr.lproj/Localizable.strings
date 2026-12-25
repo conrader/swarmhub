@@ -450,3 +450,5 @@
 "The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "La connexion n’est pas encore terminée. Réessayez le code ou choisissez Afficher les détails pour voir ce que dit l’IA.";
 "Open the page on any device, sign in, and enter this code there." = "Ouvrez la page sur n’importe quel appareil, connectez-vous et saisissez-y ce code.";
 "Open the page and sign in. If it shows a code, paste it here." = "Ouvrez la page et connectez-vous. Si elle affiche un code, collez-le ici.";
+"Chats with pending work or unread messages" = "Discussions avec du travail en cours ou des messages non lus";
+"Connected" = "Connecté";

@@ -251,6 +251,7 @@ struct WorkspaceActivityView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.workspaceApprovals) private var inboxes
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.frameClose) private var frameClose
     private var snapshot: WorkspaceAttentionSnapshot { store.attentionCache.snapshot(inboxes) }
     private var items: [WorkspaceActivityItem] { attentionOnly ? snapshot.attention : snapshot.activity }
     @State private var selectedReview: WorkspaceReview?
@@ -308,12 +309,15 @@ struct WorkspaceActivityView: View {
 
     private var servers: [HerdrServer] { store.herdrServers.filter { serverReadings[$0.id]?.server == $0 || inboxes[$0.id]?.server == $0 } }
 
+    /// Activity is a place of the main window, where `dismiss` would close the window. Opening a chat has left it already.
+    private func leave() { if let frameClose { frameClose() } else { dismiss() } }
+
     private func close() {
         if attentionOnly {
             if let group = store.selectedGroup { store.open(group) }
             else if let bot = store.selectedBot { store.open(bot, helper: store.openHerdrHelper) }
             else { store.showOnlyAttention = false }
-        } else { dismiss() }
+        } else { leave() }
     }
 
     private func completionRow(_ result: HerdrClient.JobCompletion, on server: HerdrServer) -> some View {
@@ -325,7 +329,7 @@ struct WorkspaceActivityView: View {
             Text([server.name, result.delivery, result.blocker].compactMap { $0 }.joined(separator: " · "))
                 .font(.callout).foregroundStyle(AppColor.secondaryText)
             if let bot {
-                Button("Open \(bot.name) chat") { store.open(bot); dismiss() }
+                Button("Open \(bot.name) chat") { store.open(bot); leave() }
                     .buttonStyle(.appleSecondary)
                     .controlSize(.small)
             }
@@ -370,7 +374,7 @@ struct WorkspaceActivityView: View {
             } else {
                 store.open(row.chat)
             }
-            if !attentionOnly { dismiss() }
+            if !attentionOnly { leave() }
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -403,7 +407,7 @@ struct WorkspaceActivityView: View {
         let subtitle = item.preview.map { "\(item.detail) · \($0)" } ?? item.detail
         return Button {
             store.open(item, in: row.chat)
-            if !attentionOnly { dismiss() }
+            if !attentionOnly { leave() }
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -524,16 +528,8 @@ struct WorkspaceActivityView: View {
                 .background(AppColor.chat)
                 Rectangle().fill(AppColor.separator).frame(height: 0.5)
             } else {
-                HStack {
-                    Text("Activity").font(WorkspaceType.title).accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Button("Done") { close() }
-                        .buttonStyle(.appleProminent)
-                        .controlSize(.small)
-                        .keyboardShortcut(.cancelAction)
-                }
-                .padding()
-                Divider()
+                FrameHeader(title: L10n.tr("Activity"), subtitle: L10n.tr("Chats with pending work or unread messages"), symbol: AppCommand.activity.icon) { EmptyView() }
+                Rectangle().fill(AppColor.separator).frame(height: 0.5).accessibilityHidden(true)
             }
             if coverage != .checking, let detail = coverage.detail {
                 Label(detail, systemImage: "exclamationmark.triangle")
@@ -562,7 +558,7 @@ struct WorkspaceActivityView: View {
                                     ForEach(emailDrafts(on: server)) { draft in
                                         WorkspacePendingEmailDraftCard(server: server, draft: draft) { bot in
                                             store.open(bot)
-                                            if !attentionOnly { dismiss() }
+                                            if !attentionOnly { leave() }
                                         }
                                         .attentionAction(.emailDraft(draft, on: server), store: store)
                                     }
@@ -680,7 +676,7 @@ struct WorkspaceActivityView: View {
                     .accessibilityIdentifier("workspace.activity.scroll")
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }.frame(width: attentionOnly ? nil : 440, height: attentionOnly ? nil : 420)
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppColor.chat)
         .accessibilityElement(children: .contain)
