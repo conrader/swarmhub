@@ -7,7 +7,7 @@ import Testing
 @Test @MainActor func everySettingHasOneHomeInOnePane() {
     // One Settings: General is what most people open it for, and each other pane is one thing. No "Advanced" behind it.
     #expect(SettingsLayout.Pane.allCases == [.general, .appearance, .notifications, .servers, .fleetNotes, .vault, .updates, .whatsNew, .about])
-    #expect(HerdrSettingsSection.Part.allCases == [.connection, .ais, .helpers, .skills, .projects])
+    #expect(HerdrSettingsSection.Part.allCases == [.connection, .bots, .ais, .helpers, .skills, .projects, .browser, .phone, .data])
     #expect(SettingsLayout.home(of: "servers.ais") == .servers && SettingsLayout.home(of: "ais.localPrograms") == nil)
     #expect(SettingsLayout.path(.servers, HerdrSettingsSection.Part.ais.rawValue) == "Settings → Servers → AIs")
     #expect(SettingsLayout.path(.servers, HerdrSettingsSection.Part.helpers.rawValue) == "Settings → Servers → Helpers")
@@ -53,6 +53,13 @@ import Testing
     #expect(SettingsLayout.search("servers projects").map(\.destination) == [.serverPart(.projects)])
     #expect(SettingsLayout.search("theme").first?.destination == .pane(.appearance))
     #expect(Set(SettingsLayout.search("notifications").map(\.id)).isSuperset(of: ["notifications.master", "alerts.recent"]))
+    // Each part of Servers is one subject; none is empty.
+    let parts = Dictionary(grouping: SettingsLayout.entries.filter { $0.home == .servers }) { $0.part }
+    #expect(Set(parts.keys.compactMap { $0 }) == Set(HerdrSettingsSection.Part.allCases))
+    #expect(parts[.connection]?.map(\.id) == ["servers.herdr", "servers.change", "servers.key", "servers.transport", "servers.localService"])
+    #expect(parts[.bots]?.map(\.id) == ["servers.mainBot", "servers.newBots", "servers.allBots"] && parts[.ais]?.map(\.id) == ["servers.ais"])
+    #expect(parts[.phone]?.map(\.id) == ["servers.phone", "servers.alertAddress"] && parts[.browser]?.map(\.id) == ["servers.browserBox"])
+    #expect(parts[.data]?.map(\.id) == ["servers.grokBot", "servers.backups"])
     // A result for Servers always says which of its parts to show.
     #expect(SettingsLayout.entries.allSatisfy { ($0.home == .servers) == ($0.part != nil) })
 }

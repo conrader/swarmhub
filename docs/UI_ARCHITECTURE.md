@@ -484,12 +484,13 @@ Implementation is deliberately deferred until Konrad approves this specification
 
 | Surface | Decision | Why |
 |---|---|---|
-| Todos, Message board, Integrations | Place (done) | Lists that are read and returned to; a sheet blocked the chats they are about |
-| Activity | Place, next | The same rows as the Inbox; becomes a second view of the Inbox with this frame |
+| Todos, Message board, Integrations | Place (done), each with its own row in the sidebar | Lists that are read and returned to; a sheet blocked the chats they are about |
+| Activity | Place (done) | The same rows as the Inbox; opened from the Workspace menu and the View menu |
 | New bot, Bot editor, New group, Mission | Sheet, next | One form with Save or Cancel; header from the frame, one footer: Cancel then the main button |
 | Import template, Import from Grok Bot | Sheet, next | One task with an end; same header and footer |
+| Sign-in to an AI | Sheet (done) | One task with an end; page and code as controls, its terminal behind Show details |
 | Quick switcher | Stays as it is | A momentary panel with no header |
 | Live terminals, Browser Box | Window | Watched beside the chat; take the frame's header buttons |
 | Keyboard Shortcuts | Window, next | Kept open while working; gets the frame's search |
-| Settings | Window (done) | A Mac app's own window; every pane has the frame's header |
-| First run | Window | Uses the frame as `page`; designed separately |
+| Settings | Window (done) | A Mac app's own window; every pane has the frame's header; each part of Servers is one subject |
+| First run | Window (done) | Uses the frame as `page`: two steps, this Mac and one AI; a server is one link away. What is agreed to is never folded |
