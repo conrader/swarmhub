@@ -284,6 +284,9 @@ pub(crate) const PULL_NOTE: Duration = Duration::from_secs(30);
 const GATE_WAIT: Duration = Duration::from_secs(360);
 const KNOCK_WAIT: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(15 * 60);
+/// How long a successful check of the selected Docker daemon stands for opening a running box's screen. The
+/// sweep renews it every `SWEEP_EVERY` while a box runs, so one slow probe in between is not felt.
+const DAEMON_CHECK_FRESH: Duration = Duration::from_secs(150);
 pub(crate) const REMOVED: &str = "This bot was removed.";
 /// The bot list could not be read: nothing is decided on it (a running box keeps running).
 const UNREADABLE: &str = "SwarmHub could not read its bot list; try again in a moment.";
@@ -329,6 +332,7 @@ impl std::fmt::Debug for Secrets {
     }
 }
 
+const SCREEN_ENDED: &str = "The browser session has ended.";
 const HELD_UNAVAILABLE: &str = "Browser Box is held for the person, but the original session is unavailable. Retry the connection or ask the person to check Desktop and explicitly stop the box if recovery is needed.";
 
 impl Secrets {
@@ -425,6 +429,13 @@ struct Running {
     generation: u64,
 }
 
+/// The last successful check of the selected daemon, and the settings it was made for.
+struct DaemonCheck {
+    set: Settings,
+    daemon: Option<String>,
+    at: Instant,
+}
+
 // A single startup or sweep may cross several lifecycle locks. Re-read settings
 // and the workspace marker under each lock. Runtime still checks daemon identity
 // on every command and the transport authenticates every connection.
@@ -478,6 +489,7 @@ fn daemon_unavailable(error: &str) -> bool {
 /// across an await (guards update it from `Drop`); starts and stops of one bot are serialized
 /// by that bot's own async lock.
 pub(crate) struct Boxes {
+    daemon_check: std::sync::Mutex<Option<DaemonCheck>>,
     running: Mutex<HashMap<String, Running>>,
     cleanup_retry: tokio::sync::Mutex<CleanupRetry>,
     starts: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -530,6 +542,7 @@ pub(crate) struct Boxes {
 
 impl Default for Boxes {
     fn default() -> Self {
+            daemon_check: std::sync::Mutex::new(None),
         Boxes {
             running: Mutex::default(),
             cleanup_retry: Default::default(),
@@ -986,6 +999,81 @@ impl Boxes {
     /// The box's door port and secrets, starting the box first when it is not running.
     /// The start runs in its own task holding the bot's lock: a caller that goes away mid-start
     /// leaves a recorded box (or a cleaned-up failure), never untracked containers.
+    /// The full check of the selected daemon, remembered for `checked_daemon`.
+    async fn check_daemon(&self, set: &Settings) -> Result<Runtime, String> {
+        let result = configured_runtime(&self.folders(), set).await;
+        let mut last = self.daemon_check.lock().unwrap();
+        match &result {
+            Ok(runtime) => {
+                *last = Some(DaemonCheck { set: set.clone(), daemon: runtime.daemon.clone(), at: Instant::now() });
+            }
+            // A daemon that did not answer in time says nothing; one that answered wrongly ends the old check.
+            Err(why) if !daemon_unavailable(why) => *last = None,
+            Err(_) => {}
+        }
+        drop(last);
+        result
+    }
+
+    /// The selected daemon's identity: from a recent successful check for exactly these settings, else checked now.
+    async fn checked_daemon(&self, set: &Settings) -> Result<Option<String>, String> {
+        if let Some(last) = &*self.daemon_check.lock().unwrap()
+            && last.set == *set
+            && last.at.elapsed() < DAEMON_CHECK_FRESH
+        {
+            return Ok(last.daemon.clone());
+        }
+        self.check_daemon(set).await.map(|runtime| runtime.daemon)
+    }
+
+    /// Everything that must hold before and after a screen is connected: the switch, the bot, this door, its
+    /// container's record on this daemon, and the hold for the person. Reads only; it takes no lock.
+    fn screen_allowed(&self, data: &Path, bot: &str, door: &[u8], daemon: Option<&str>) -> Result<(u16, Secrets), String> {
+        self.check_present(bot)?;
+        if !read_settings(data).map_err(|why| why.to_string())?.enabled {
+            return Err(OFF.into());
+        }
+        let (port, secrets) = self.running(bot).ok_or(SCREEN_ENDED)?;
+        if secrets.digest() != door {
+            return Err(SCREEN_ENDED.into());
+        }
+        let row = cleanup::record(data, bot)?.ok_or(SCREEN_ENDED)?;
+        if row.pending || row.deleted || daemon.is_none_or(|daemon| daemon != row.daemon) {
+            return Err(SCREEN_ENDED.into());
+        }
+        // Read-only: connecting a screen never releases a hold or cancels an armed page watch.
+        let key = crate::desktop::Screen::Box { bot: bot.to_string() }.key();
+        if cleanup::handoff(data, bot)?.is_some_and(|wait| {
+            (crate::desktop::controlled(&key) || !wait.is_expired(crate::history::now())) && wait.door_digest != door
+        }) {
+            return Err(HELD_UNAVAILABLE.into());
+        }
+        Ok((port, secrets))
+    }
+
+    /// Connects a screen to the running box behind `door`. It waits for no lock: a tool call, a sweep or a
+    /// cleanup may hold the bot's lock for as long as Docker hangs. Instead everything is checked again once
+    /// the viewer is counted: a stop that began before is seen then, and an idle stop that has not begun sees
+    /// the viewer under its own lock and leaves the box alone.
+    async fn open_screen(
+        self: &Arc<Self>, data: &Path, bot: &str, service: Service, door: &[u8],
+    ) -> Result<(TcpStream, ViewerHeld), String> {
+        let set = read_settings(data).map_err(|why| why.to_string())?;
+        if !set.enabled {
+            return Err(OFF.into());
+        }
+        let daemon = self.checked_daemon(&set).await?;
+        let (port, secrets) = self.screen_allowed(data, bot, door, daemon.as_deref())?;
+        let secret = secrets
+            .of(service)
+            .ok_or_else(|| "H.264 stream is not available on this Browser Box.".to_string())?;
+        // The door answers only to this start's own secret, so this also proves it is the right container.
+        let stream = knock(port, secret).await?;
+        let viewer = self.viewer(bot);
+        self.screen_allowed(data, bot, door, daemon.as_deref())?;
+        Ok((stream, viewer))
+    }
+
     pub(crate) async fn ensure(self: &Arc<Self>, data: &Path, bot: &str) -> Result<(u16, Secrets), String> {
         runtime::valid_bot(bot)?;
         // Turned off from the command line or the settings: a recorded box no longer serves calls.
@@ -1013,7 +1101,7 @@ impl Boxes {
         }
         // Checked again under the bot's lock: the removal's stop holds it while clearing the box away.
         self.check_present(bot)?;
-        let runtime = configured_runtime(&self.folders(), &set).await?;
+        let runtime = self.check_daemon(&set).await?;
         remember_runtime(data, &set, &runtime)?;
         let owner = runtime::Owner::existing(data, bot)?;
         let prior = cleanup::record(data, bot)?;
@@ -2136,6 +2224,22 @@ impl Boxes {
         Ok(())
     }
 
+    /// Asks Docker who it is before a bot's lock is taken, so nothing waits behind a slow probe: under the lock
+    /// `runtime_for_cleanup` reuses the pass's answer, and `cleanup_probe` does not ask again during an outage.
+    async fn probe_before_lock(&self, data: &Path, pass: &mut CleanupPass) -> bool {
+        !matches!(self.cleanup_probe(data, Some(pass)).await, Err(why) if why == CLEANUP_DEFERRED)
+    }
+
+    /// Keeps the daemon check fresh while a box runs, outside every lock.
+    async fn renew_daemon_check(&self, data: &Path) {
+        if self.running.lock().unwrap().is_empty() {
+            return;
+        }
+        if let Ok(set) = read_settings(data) && set.enabled {
+            let _ = self.check_daemon(&set).await;
+        }
+    }
+
     async fn retry_pending(&self, data: &Path, pass: &mut CleanupPass) {
         if self.cleanup_retry.lock().await.deferred() {
             return;
@@ -2148,6 +2252,9 @@ impl Boxes {
             }
         };
         for bot in bots {
+            if !self.probe_before_lock(data, pass).await {
+                break;
+            }
             let _guard = match self.lock_lifecycle_and_bot(data, &bot).await {
                 Ok(guard) => guard,
                 Err(why) => {
@@ -2178,6 +2285,9 @@ impl Boxes {
             }
         };
         for job in jobs.into_iter().filter(|job| only_bot.is_none_or(|bot| bot == job.bot.as_str())) {
+            if !self.probe_before_lock(data, pass).await {
+                break;
+            }
             let result = async {
                 let _guard = self.lock_lifecycle_and_bot(data, &job.bot).await?;
                 if self.chrome_tools.lock().unwrap().get(&job.bot)
@@ -2341,6 +2451,8 @@ impl Boxes {
             chrome::endpoint::revoke_all(&self.chrome);
         }
         for bot in candidates {
+            // Unreachable: `stop_on_binding` below still records the stop, and does not probe again.
+            self.probe_before_lock(data, &mut pass).await;
             let _guard = match self.lock_lifecycle_and_bot(data, &bot).await {
                 Ok(guard) => guard,
                 Err(why) => {
@@ -2653,36 +2765,7 @@ pub(crate) async fn connect_screen(
 ) -> Result<(TcpStream, ViewerHeld), String> {
     let boxes = &w.browser_boxes;
     let data = data(w);
-    let _guard = boxes.lock_lifecycle_and_bot(data, bot).await?;
-    boxes.check_present(bot)?;
-    let set = read_settings(data).map_err(|why| why.to_string())?;
-    if !set.enabled {
-        return Err(OFF.into());
-    }
-    let ended = "The browser session has ended.";
-    let (port, secrets) = boxes.running(bot).ok_or(ended)?;
-    if secrets.digest() != door {
-        return Err(ended.into());
-    }
-    let runtime = configured_runtime(&boxes.folders(), &set).await?;
-    let row = cleanup::record(data, bot)?.ok_or(ended)?;
-    if row.pending || row.deleted || runtime.daemon.as_ref() != Some(&row.daemon) {
-        return Err(ended.into());
-    }
-    // Read-only expiry check (already serialized by `lock_lifecycle_and_bot` / `start_lock`):
-    // connecting a screen never mutates SQLite or cancels armed page watches.
-    let key = crate::desktop::Screen::Box { bot: bot.to_string() }.key();
-    if cleanup::handoff(data, bot)?.is_some_and(|wait| {
-        (crate::desktop::controlled(&key) || !wait.is_expired(crate::history::now()))
-            && wait.door_digest != door
-    }) {
-        return Err(HELD_UNAVAILABLE.into());
-    }
-    let secret = secrets
-        .of(service)
-        .ok_or_else(|| "H.264 stream is not available on this Browser Box.".to_string())?;
-    let stream = knock(port, secret).await?;
-    Ok((stream, boxes.viewer(bot)))
+    boxes.open_screen(data, bot, service, door).await
 }
 
 pub(crate) async fn import_logins(w: &Workspace, bot: &str, logins: &[Login]) -> Result<Imported, String> {
@@ -2899,6 +2982,7 @@ pub(crate) fn start_serving(w: Workspace) {
         loop {
             tokio::time::sleep(SWEEP_EVERY).await;
             w.browser_boxes.sweep(data(&w)).await;
+            w.browser_boxes.renew_daemon_check(data(&w)).await;
         }
     });
 }
@@ -3943,6 +4027,86 @@ exec python3 -S '{fixture}' "$@"
             .unwrap_err();
         assert!(err.contains("Cannot connect to the Docker daemon"), "{err}");
         assert_eq!(f.boxes.state(&f.data(), "ana"), "stopped");
+    }
+
+    /// Docker's `info` hangs while the file `slow` exists.
+    const SLOW_INFO: &str = r#"if [ "$1" = info ] && [ -f "$(dirname "$0")/../slow" ]; then sleep 3; fi"#;
+
+    #[tokio::test]
+    async fn a_running_box_opens_its_screen_behind_a_tool_call_and_a_hanging_docker() {
+        let f = fake(true, SLOW_INFO).await;
+        let (_, secrets) = f.boxes.ensure(&f.data(), "ana").await.unwrap();
+        fs::write(f.dir.path().join("slow"), "").unwrap();
+        // A tool call, a sweep or a cleanup holds both.
+        let _call = f.boxes.lock_lifecycle_and_bot(&f.data(), "ana").await.unwrap();
+        let before = f.log().len();
+        let started = std::time::Instant::now();
+        let (_stream, viewer) =
+            f.boxes.open_screen(&f.data(), "ana", Service::View, &secrets.digest()).await.unwrap();
+        eprintln!("screen connected in {:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert_eq!(f.log().len(), before, "Docker is not asked again: {:#?}", &f.log()[before..]);
+        assert_eq!(f.boxes.viewers_for_test("ana"), 1);
+        drop(viewer);
+        assert_eq!(f.boxes.viewers_for_test("ana"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_screen_still_needs_the_right_door_daemon_record_and_switch() {
+        let f = fake(true, "").await;
+        let data = f.data();
+        let (_, secrets) = f.boxes.ensure(&data, "ana").await.unwrap();
+        let door = secrets.digest();
+        let open = |door: Vec<u8>| {
+            let (boxes, data) = (f.boxes.clone(), data.clone());
+            async move { boxes.open_screen(&data, "ana", Service::View, &door).await.map(|_| ()) }
+        };
+        open(door.clone()).await.unwrap();
+        assert_eq!(open(vec![0; 32]).await.unwrap_err(), SCREEN_ENDED, "another start's door");
+        // An old check is made again, and one for other settings never counts.
+        let infos = || f.log().iter().filter(|l| l.starts_with("info")).count();
+        let before = infos();
+        f.boxes.daemon_check.lock().unwrap().as_mut().unwrap().set.allow_lan_endpoints = "other".into();
+        open(door.clone()).await.unwrap();
+        assert!(infos() > before, "checked again");
+        // The box's record belongs to another daemon.
+        f.boxes.daemon_check.lock().unwrap().as_mut().unwrap().daemon = Some("other".into());
+        assert_eq!(open(door.clone()).await.unwrap_err(), SCREEN_ENDED);
+        *f.boxes.daemon_check.lock().unwrap() = None;
+        open(door.clone()).await.unwrap();
+        // A stop that began is seen although no lock is taken.
+        let daemon = cleanup::record(&data, "ana").unwrap().unwrap().daemon;
+        cleanup::begin(&data, "ana", &daemon, false, false).unwrap();
+        assert_eq!(open(door.clone()).await.unwrap_err(), SCREEN_ENDED);
+        assert_eq!(f.boxes.viewers_for_test("ana"), 0, "a refused screen is not counted");
+        cleanup::started(&data, "ana").unwrap();
+        open(door.clone()).await.unwrap();
+        update_settings(&data, |set| { set.enabled = false; true }).unwrap();
+        assert_eq!(open(door).await.unwrap_err(), OFF);
+    }
+
+    #[tokio::test]
+    async fn a_sweep_asks_docker_before_it_takes_the_bots_lock() {
+        let f = fake(true, SLOW_INFO).await;
+        let data = f.data();
+        f.boxes.ensure(&data, "ana").await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(IDLE * 2).await;
+        tokio::time::resume();
+        fs::write(f.dir.path().join("slow"), "").unwrap();
+        let asked = f.log().len();
+        let sweep = tokio::spawn({
+            let (boxes, data) = (f.boxes.clone(), data.clone());
+            async move { boxes.sweep(&data).await }
+        });
+        while !f.log()[asked..].iter().any(|l| l.starts_with("info")) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let started = std::time::Instant::now();
+        drop(f.boxes.lock_lifecycle_and_bot(&data, "ana").await.unwrap());
+        assert!(started.elapsed() < Duration::from_secs(1), "waited {:?} behind the probe", started.elapsed());
+        sweep.await.unwrap();
+        assert_eq!(f.boxes.state(&data, "ana"), "stopped", "the idle box still stops");
     }
 
     #[tokio::test]

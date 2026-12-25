@@ -112,8 +112,8 @@ before(async () => {
   await new Promise((r) => site.listen(0, "127.0.0.1", r));
   const chrome = spawn(CHROME, ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=9333", `--user-data-dir=${dir}/profile`,
     "--site-per-process", "--host-resolver-rules=MAP *.test 127.0.0.1", "--no-first-run", "about:blank"], { stdio: "ignore" });
-  for (let i = 0; i < 450; i++) { // A busy machine starts Chrome slowly.
-    if (await fetch("http://127.0.0.1:9333/json/version").then((r) => r.ok, () => false)) break;
+  for (let i = 0; !(await fetch("http://127.0.0.1:9333/json/version").then((r) => r.ok, () => false)); i++) {
+    assert.ok(i < 700, "Chrome did not start within 70 s"); // A busy machine reads it from disk slowly.
     await new Promise((r) => setTimeout(r, 100));
   }
   const visual = await startVisualProxy({ upstreamPort: 9333, listenPort: 0, controlPort: 0, filesDir: files, glideDelayMs: 0 });
