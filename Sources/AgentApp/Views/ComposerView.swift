@@ -51,6 +51,9 @@ struct ComposerView: View {
     var voiceMemo: QuickVoiceMemoController? = nil
     var voiceMemoTargetBotID: UUID? = nil
     var onDeliverVoiceMemo: ((QuickVoiceMemoResult) -> Void)? = nil
+    var voiceMessage: VoiceMessageController? = nil
+    var voiceMessageTarget: VoiceMessageTarget? = nil
+    var voiceMessageTargetName: ((VoiceMessageTarget) -> String?)? = nil
     /// Permanent compact bottom bar rendered inside the composer card (selected model + live AI quota).
     var statusBar: AnyView? = nil
     @State private var slashMenu = SlashMenu()
@@ -317,6 +320,13 @@ struct ComposerView: View {
                     }
                 }
             }
+            if let voiceMessage, let voiceMessageTarget {
+                VoiceMessageActiveBar(
+                    controller: voiceMessage,
+                    currentTarget: voiceMessageTarget,
+                    targetName: voiceMessageTargetName
+                )
+            }
             if let voiceMemo {
                 QuickVoiceMemoComposerControl(voiceMemo: voiceMemo, targetBotID: voiceMemoTargetBotID, onDeliver: onDeliverVoiceMemo)
             }
@@ -410,6 +420,9 @@ struct ComposerView: View {
 
     private var primaryActions: some View {
         HStack(spacing: ComposerMetrics.spacing) {
+            if let voiceMessage, let voiceMessageTarget {
+                VoiceMessageMicButton(controller: voiceMessage, target: voiceMessageTarget)
+            }
             if actions.showsFollowUpChoices {
                 if actions.showsSteerPill {
                     Button("Steer now") { submit() }
@@ -537,6 +550,7 @@ struct ComposerView: View {
         switch ComposerSubmission(draft: text, hasAttachments: !attachments.isEmpty) {
         case .message:
             if actions.routesToQueue(explicitQueue: explicitQueue), let queueFollowUp { queueFollowUp() } else { send() }
+            if text.isEmpty { ComposerComposition.discard(in: hostWindow) }
         case .edit(let draft, let hint):
             slashMenu.reset()
             text = draft
@@ -987,6 +1001,19 @@ private struct ComposerHostActiveObserver: View {
         for subview in node.subviews {
             collectEditableTextViews(in: subview, root: root, into: &result)
         }
+    }
+}
+
+/// Ends what a dictation or an input method still composes in the message editor once its message has been sent.
+/// Emptying the draft alone can leave those words in the editor, where the next key would make them a draft again.
+@MainActor enum ComposerComposition {
+    static func discard(in window: NSWindow?) {
+        guard let editor = (window ?? NSApp.keyWindow)?.firstResponder as? NSTextView,
+              editor.isEditable, !editor.isFieldEditor, editor.hasMarkedText() else { return }
+        editor.inputContext?.discardMarkedText()
+        editor.unmarkText()
+        editor.string = ""
+        editor.didChangeText()
     }
 }
 

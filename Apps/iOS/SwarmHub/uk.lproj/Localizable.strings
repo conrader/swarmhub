@@ -199,3 +199,35 @@
 /* Integrations */
 "Integrations" = "Інтеграції";
 "Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "Gmail, Google Диск, Google Календар і месенджери, якими можуть користуватися боти.";
+
+/* Voice messages */
+"Record voice message" = "Записати голосове повідомлення";
+"Slide left to cancel" = "Проведіть ліворуч, щоб скасувати";
+"Release to cancel" = "Відпустіть, щоб скасувати";
+"Cancel recording" = "Скасувати запис";
+"Send voice message" = "Надіслати голосове повідомлення";
+"Transcribing…" = "Транскрибування…";
+"Discard voice recording" = "Видалити голосовий запис";
+"Microphone access is turned off. Enable Microphone permission for SwarmHub in Settings." = "Доступ до мікрофона вимкнено. Увімкніть дозвіл на мікрофон для SwarmHub у Параметрах.";
+"Could not start voice recording." = "Не вдалося розпочати голосовий запис.";
+"No active voice recording." = "Немає активного голосового запису.";
+"The voice recording is empty." = "Голосовий запис порожній.";
+"No speech detected. Try again or discard this recording." = "Мовлення не виявлено. Спробуйте ще раз або видаліть цей запис.";
+"Connect to your SwarmHub server first." = "Спочатку підключіться до сервера SwarmHub.";
+"Voice recording exceeds the %lld MB limit." = "Голосовий запис перевищує ліміт %lld МБ.";
+"Could not read the voice recording." = "Не вдалося прочитати голосовий запис.";
+"Voice recording stopped unexpectedly." = "Голосовий запис несподівано зупинився.";
+"Voice recording failed due to an audio error." = "Не вдалося виконати голосовий запис через помилку аудіо.";
+"Voice transcription is not set up on this server." = "Транскрипція голосу не налаштована на цьому сервері.";
+"The server is busy transcribing another voice message. Try again in a moment." = "Сервер зайнятий транскрипцією іншого голосового повідомлення. Спробуйте за мить.";
+"Could not transcribe this voice recording. Try again or discard it." = "Не вдалося розшифрувати цей голосовий запис. Спробуйте ще раз або видаліть його.";
+"Voice transcription timed out. Try again or record a shorter message." = "Час очікування транскрипції голосу вичерпано. Спробуйте ще раз або запишіть коротше повідомлення.";
+"Voice recording is too large for the server." = "Голосовий запис завеликий для сервера.";
+"The server could not read this audio recording." = "Сервер не зміг прочитати цей аудіозапис.";
+"This server is too old for voice messages. Update SwarmHub on the server." = "Цей сервер застарий для голосових повідомлень. Оновіть SwarmHub на сервері.";
+"Could not queue this voice message. Try again or discard it." = "Не вдалося додати голосове повідомлення в чергу. Спробуйте ще раз або видаліть його.";
+"Voice recording was interrupted." = "Запис голосу було перервано.";
+"Voice recording stopped when you left this chat." = "Запис голосу зупинився, коли ви вийшли з чату.";
+"Voice recording stopped when SwarmHub moved to the background." = "Запис голосу зупинився, коли SwarmHub перейшов у фоновий режим.";
+"Voice recording stopped when you started recording in another chat." = "Запис голосу зупинився, коли ви почали запис в іншому чаті.";
+"Recovered an unsent voice recording." = "Відновлено невідправлений голосовий запис.";

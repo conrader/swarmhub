@@ -199,3 +199,35 @@
 /* Integrations */
 "Integrations" = "연동";
 "Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "봇이 사용할 수 있는 Gmail, Google Drive, Google Calendar 및 메시지 계정입니다.";
+
+/* Voice messages */
+"Record voice message" = "음성 메시지 녹음";
+"Slide left to cancel" = "왼쪽으로 밀어 취소";
+"Release to cancel" = "손을 떼면 취소";
+"Cancel recording" = "녹음 취소";
+"Send voice message" = "음성 메시지 보내기";
+"Transcribing…" = "전사 중…";
+"Discard voice recording" = "음성 녹음 삭제";
+"Microphone access is turned off. Enable Microphone permission for SwarmHub in Settings." = "마이크 접근이 꺼져 있습니다. 설정에서 SwarmHub의 마이크 권한을 켜세요.";
+"Could not start voice recording." = "음성 녹음을 시작할 수 없습니다.";
+"No active voice recording." = "진행 중인 음성 녹음이 없습니다.";
+"The voice recording is empty." = "음성 녹음이 비어 있습니다.";
+"No speech detected. Try again or discard this recording." = "음성이 감지되지 않았습니다. 다시 시도하거나 녹음을 삭제하세요.";
+"Connect to your SwarmHub server first." = "먼저 SwarmHub 서버에 연결하세요.";
+"Voice recording exceeds the %lld MB limit." = "음성 녹음이 %lld MB 제한을 초과했습니다.";
+"Could not read the voice recording." = "음성 녹음을 읽을 수 없습니다.";
+"Voice recording stopped unexpectedly." = "음성 녹음이 예기치 않게 중지되었습니다.";
+"Voice recording failed due to an audio error." = "오디오 오류로 인해 음성 녹음에 실패했습니다.";
+"Voice transcription is not set up on this server." = "이 서버에 음성 받아쓰기가 설정되어 있지 않습니다.";
+"The server is busy transcribing another voice message. Try again in a moment." = "서버가 다른 음성 메시지를 받아쓰는 중입니다. 잠시 후 다시 시도하세요.";
+"Could not transcribe this voice recording. Try again or discard it." = "이 음성 녹음을 받아쓰지 못했습니다. 다시 시도하거나 삭제하세요.";
+"Voice transcription timed out. Try again or record a shorter message." = "음성 받아쓰기 시간이 초과되었습니다. 다시 시도하거나 더 짧은 메시지를 녹음하세요.";
+"Voice recording is too large for the server." = "음성 녹음이 서버에서 허용하는 크기보다 큽니다.";
+"The server could not read this audio recording." = "서버가 이 오디오 녹음을 읽지 못했습니다.";
+"This server is too old for voice messages. Update SwarmHub on the server." = "이 서버 버전은 음성 메시지를 지원하지 않습니다. 서버의 SwarmHub를 업데이트하세요.";
+"Could not queue this voice message. Try again or discard it." = "이 음성 메시지를 대기열에 추가하지 못했습니다. 다시 시도하거나 삭제하세요.";
+"Voice recording was interrupted." = "음성 녹음이 중단되었습니다.";
+"Voice recording stopped when you left this chat." = "채팅을 나가면서 음성 녹음이 중지되었습니다.";
+"Voice recording stopped when SwarmHub moved to the background." = "SwarmHub가 백그라운드로 이동하여 음성 녹음이 중지되었습니다.";
+"Voice recording stopped when you started recording in another chat." = "다른 채팅에서 녹음을 시작하여 음성 녹음이 중지되었습니다.";
+"Recovered an unsent voice recording." = "보내지 않은 음성 녹음을 복구했습니다.";

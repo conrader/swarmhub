@@ -354,3 +354,42 @@
 "Saving…" = "Збереження…";
 "Applies to new sessions." = "Застосовується до нових сесій.";
 "Overrides the server effort for this bot’s helpers." = "Перевизначає рівень сервера для помічників цього бота.";
+
+/* Voice messages */
+
+/* Voice messages */
+"Voice Message" = "Голосове повідомлення";
+"Record voice message" = "Записати голосове повідомлення";
+"Record voice message (%@)" = "Записати голосове повідомлення (%@)";
+"Records your microphone and sends the transcript to this chat." = "Записує звук із мікрофона та надсилає розшифровку в цей чат.";
+"Recording duration %@" = "Тривалість запису %@";
+"For %@" = "Для %@";
+"Cancel voice message" = "Скасувати голосове повідомлення";
+"Send voice message" = "Надіслати голосове повідомлення";
+"Stop recording and send voice message" = "Зупинити запис і надіслати голосове повідомлення";
+"Transcribing…" = "Розшифрування…";
+"Retry voice message" = "Повторити надсилання голосового повідомлення";
+"Discard" = "Видалити";
+"Discard voice message" = "Видалити голосове повідомлення";
+"Voice recording is unavailable while a meeting is being recorded." = "Запис голосу недоступний під час запису зустрічі.";
+"Microphone access is denied. Enable Microphone permission for SwarmHub in System Settings → Privacy & Security." = "Доступ до мікрофона заборонено. Увімкніть дозвіл на мікрофон для SwarmHub у Системних параметрах → Конфіденційність і безпека.";
+"Voice transcription is not configured on this workspace server." = "Розшифрування голосу не налаштовано на цьому сервері робочого простору.";
+"Could not reach the workspace server. Check your connection and try again." = "Не вдалося підключитися до сервера робочого простору. Перевірте з’єднання та спробуйте ще раз.";
+"This workspace server does not support voice messages yet. Update the server and try again." = "Цей сервер робочого простору ще не підтримує голосові повідомлення. Оновіть сервер і спробуйте ще раз.";
+"The workspace server rejected the access key. Check Settings → Servers and try again." = "Сервер робочого простору відхилив ключ доступу. Перевірте Налаштування → Сервери та спробуйте ще раз.";
+"No speech was detected in the recording." = "У записі не виявлено мовлення.";
+"Could not send the voice message to this chat." = "Не вдалося надіслати голосове повідомлення в цей чат.";
+"The workspace server returned an unexpected voice transcription response." = "Сервер робочого простору повернув неочікувану відповідь розшифрування голосу.";
+"Voice transcription failed (HTTP %lld)." = "Помилка розшифрування голосу (HTTP %lld).";
+"Recording duration %@ of %@" = "Тривалість запису %@ з %@";
+"The recording is too large to upload (maximum %@)." = "Запис занадто великий для завантаження (максимум %@).";
+"Retry or discard the previous voice message before recording a new one." = "Повторіть або видаліть попереднє голосове повідомлення, перш ніж записувати нове.";
+"Could not finish processing the recording (%@). Your audio was saved — retry to send it or discard it." = "Не вдалося завершити обробку запису (%@). Ваше аудіо збережено — повторіть надсилання або видаліть його.";
+"Could not finish recording (%@). The audio could not be recovered." = "Не вдалося завершити запис (%@). Аудіо не вдалося відновити.";
+"The saved voice recording could not be prepared for upload." = "Не вдалося підготувати збережений голосовий запис до завантаження.";
+"Found an unsent voice message from an earlier session. Retry to send it or discard it." = "Знайдено невідправлене голосове повідомлення з попереднього сеансу. Повторіть надсилання або видаліть його.";
+"Removed an unfinished voice recording left over from an earlier session." = "Видалено незавершений голосовий запис, що залишився з попереднього сеансу.";
+"Voice transcription is busy right now. Wait a moment and retry." = "Розшифрування голосу зараз зайняте. Зачекайте мить і повторіть спробу.";
+"Voice transcription failed on the workspace server. Retry to try again." = "Помилка розшифрування голосу на сервері робочого простору. Повторіть спробу.";
+"Voice transcription timed out. Retry to try again." = "Час очікування розшифрування голосу вичерпано. Повторіть спробу.";
+"The recorded audio could not be transcribed." = "Не вдалося розшифрувати записане аудіо.";

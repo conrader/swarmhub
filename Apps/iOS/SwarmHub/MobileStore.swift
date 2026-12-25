@@ -110,6 +110,9 @@ import SwiftUI
     @ObservationIgnored private var backfilledSessions: [String: SessionRef] = [:]
     @ObservationIgnored private var fleetSSELastEntryID: Int64?
     @ObservationIgnored private var chatSSERunTokens: [String: UUID] = [:]
+    @ObservationIgnored private var voiceControllers: [String: VoiceMessageController] = [:]
+    @ObservationIgnored private let voiceRecordingsRoot: URL
+    @ObservationIgnored var voiceRecorderFactory: @MainActor () -> VoiceAudioRecording = { IOSVoiceAudioRecorder() }
     @ObservationIgnored var sseSleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     private(set) var connectionID = UUID()
 
@@ -144,6 +147,8 @@ import SwiftUI
         for timer in heldBurstTimers.values { timer.cancel() }
         heldBurstTimers.removeAll()
         heldBursts.removeAll()
+        for voice in voiceControllers.values { voice.keepRecordingForLater() }
+        voiceControllers.removeAll()
         chats.removeAll()
         activeChatBotIDs.removeAll()
         failedSendBots.removeAll()
@@ -223,6 +228,7 @@ import SwiftUI
         journals[file] = selected
         journal = selected
         restore(selected)
+        recoverLeftoverVoiceRecordings()
 
         let cacheFile = ChatHistoryCache.file(for: api, directory: journalDirectory)
         let cache = historyCaches[cacheFile] ?? ChatHistoryCache(file: cacheFile)
@@ -418,9 +424,11 @@ import SwiftUI
         defaults: UserDefaults = .standard,
         api given: WorkspaceAPI? = nil,
         journalDirectory: URL? = nil,
-        recordingsDirectory: URL? = nil
+        recordingsDirectory: URL? = nil,
+        voiceRecordingsDirectory: URL? = nil
     ) {
         self.journalDirectory = journalDirectory ?? URL.applicationSupportDirectory.appendingPathComponent("ChatJournal", isDirectory: true)
+        self.voiceRecordingsRoot = voiceRecordingsDirectory ?? VoiceMessageController.defaultDirectory()
         self.defaults = defaults
         let apiHolder = StoreAPIHolder()
         self.meetingRecorder = MeetingRecorderController(
@@ -1739,6 +1747,64 @@ import SwiftUI
         }
     }
 
+    // MARK: Voice Messages
+
+    /// Undelivered recordings stay with the server they were made for, like the drafts in its journal.
+    private var voiceRecordingsDirectory: URL {
+        let pairing = journal?.file.deletingPathExtension().lastPathComponent ?? "unpaired"
+        return voiceRecordingsRoot.appendingPathComponent(pairing, isDirectory: true)
+    }
+
+    func voiceController(for botID: String, in connection: UUID) -> VoiceMessageController {
+        guard connection == connectionID else {
+            return VoiceMessageController(
+                recorder: voiceRecorderFactory(),
+                recordingsDirectory: VoiceMessageController.directory(forBotID: botID, root: voiceRecordingsDirectory)
+            )
+        }
+        if let existing = voiceControllers[botID] {
+            return existing
+        }
+        let created = VoiceMessageController(
+            recorder: voiceRecorderFactory(),
+            recordingsDirectory: VoiceMessageController.directory(forBotID: botID, root: voiceRecordingsDirectory)
+        )
+        voiceControllers[botID] = created
+        return created
+    }
+
+    func stopOtherActiveVoiceRecordings(except botID: String) {
+        for (id, controller) in voiceControllers where id != botID && controller.phase.isRecording {
+            controller.handleUnexpectedStop(notice: L10n.tr("Voice recording stopped when you started recording in another chat."))
+        }
+    }
+
+    func handleAppDidBackgroundVoice() {
+        for controller in voiceControllers.values {
+            controller.handleAppDidBackground()
+        }
+    }
+
+    private func recoverLeftoverVoiceRecordings() {
+        let recovered = VoiceMessageController.scanLeftoverRecordings(in: voiceRecordingsDirectory)
+        for (botID, url) in recovered {
+            let controller = voiceController(for: botID, in: connectionID)
+            controller.recoverLeftoverRecording(audioURL: url)
+        }
+    }
+
+    /// Submits a transcribed voice message on its own without merging or clearing the chat's
+    /// typed draft or pending photos. Returns `true` only when accepted into the held burst or outbox.
+    @discardableResult
+    func submitVoiceTranscript(_ text: String, to bot: Bot, in connection: UUID) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if workspace?.botMessageQueue != true, workspace != nil || bots.isEmpty, burstQuiet > .zero {
+            return holdBurst(trimmed, attachments: [], to: bot, in: connection, clearMatchingDraft: false)
+        }
+        return dispatchImmediate(trimmed, attachments: [], to: bot, in: connection, clearMatchingDraft: false) != nil
+    }
+
     // MARK: Sending
 
     func setDraft(_ draft: String, attachments: [TaskAttachment]? = nil, for bot: Bot, in connection: UUID, immediately: Bool = true) {
@@ -1774,11 +1840,18 @@ import SwiftUI
         return dispatchImmediate(text, attachments: attachments, to: bot, in: connection)
     }
 
-    private func holdBurst(_ text: String, attachments: [TaskAttachment] = [], to bot: Bot, in connection: UUID) {
-        guard api(for: connection) != nil else { return }
+    @discardableResult
+    private func holdBurst(
+        _ text: String,
+        attachments: [TaskAttachment] = [],
+        to bot: Bot,
+        in connection: UUID,
+        clearMatchingDraft: Bool = true
+    ) -> Bool {
+        guard api(for: connection) != nil else { return false }
         retryChatStorage(in: connection)
         var chat = chats[bot.id] ?? Chat()
-        guard journal != nil, chat.canSend(text, attachments: attachments) else { return }
+        guard journal != nil, chat.canSend(text, attachments: attachments) else { return false }
         chat.clearStopProblem()
         chats[bot.id] = chat
         if var existing = heldBursts[bot.id], existing.connectionID == connection {
@@ -1817,7 +1890,7 @@ import SwiftUI
                 createdAt: .now
             )
         }
-        if chat.draft == text && chat.draftAttachments == attachments {
+        if clearMatchingDraft && chat.draft == text && chat.draftAttachments == attachments {
             chat.draft = ""
             chat.draftAttachments = []
             chat.draftRevision += 1
@@ -1826,6 +1899,7 @@ import SwiftUI
         }
         scheduleHeldBurstTimer(for: bot.id, delay: burstQuiet)
         syncChatListState()
+        return true
     }
 
     private func scheduleHeldBurstTimer(for botID: String, delay: Duration) {
@@ -1923,7 +1997,7 @@ import SwiftUI
 
     @discardableResult
     private func dispatchImmediate(_ text: String, attachments: [TaskAttachment] = [], to bot: Bot, in connection: UUID,
-                                   choiceLineID: String? = nil) -> Task<Void, Never>? {
+                                   choiceLineID: String? = nil, clearMatchingDraft: Bool = true) -> Task<Void, Never>? {
         guard let api = api(for: connection) else { return nil }
         let message = text
         retryChatStorage(in: connection)
@@ -1931,7 +2005,7 @@ import SwiftUI
         guard let journal, chat.canSend(message, attachments: attachments) else { return nil }
         chat.clearStopProblem()
         var clearedDraft = false
-        if choiceLineID == nil && chat.draft == message && chat.draftAttachments == attachments {
+        if clearMatchingDraft && choiceLineID == nil && chat.draft == message && chat.draftAttachments == attachments {
             chat.draft = ""
             chat.draftAttachments = []
             chat.draftRevision += 1

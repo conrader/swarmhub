@@ -240,7 +240,7 @@ struct HelperChatComposer: View {
                         }
                     }
                     .onKeyPress(.return, phases: .down) { press in
-                        guard !press.modifiers.contains(.shift) else { return .ignored }
+                        if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true || press.modifiers.contains(.shift) { return .ignored }
                         send(); return .handled
                     }
                 if (canStop || isStopping), let stop, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -275,6 +275,10 @@ struct HelperChatComposer: View {
     private func send() {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         error = !store.sendHelperMessage(text, to: target, of: bot)
-        if !error { text = ""; store.helperChatDrafts[target.id] = nil }
+        if !error {
+            text = ""
+            store.helperChatDrafts[target.id] = nil
+            ComposerComposition.discard(in: nil)
+        }
     }
 }

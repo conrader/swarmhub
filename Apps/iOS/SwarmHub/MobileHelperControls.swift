@@ -159,6 +159,7 @@ struct MobileHelperControlBar: View {
     let onActionCompleted: () -> Void
 
     @State private var draft = ""
+    @State private var box = ComposerBox()
     @State private var sending = false
     @State private var stopping = false
     @State private var stoppedLocally = false
@@ -224,21 +225,17 @@ struct MobileHelperControlBar: View {
                 }
 
                 HStack(alignment: .bottom, spacing: 8) {
-                    TextField(
-                        isWorking ? "Steer \(title)…" : "Send follow-up to \(title)…",
+                    ComposerTextBox(
+                        placeholder: isWorking ? String(localized: "Steer \(title)…") : String(localized: "Send follow-up to \(title)…"),
                         text: $draft,
-                        axis: .vertical
+                        lines: 1...4,
+                        identifier: "helper.steerInput",
+                        box: box
                     )
-                    .lineLimit(1...4)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
-                    .disabled(sending || stopping)
-                    .accessibilityIdentifier("helper.steerInput")
+                    .disabled(stopping)
 
-                    Button {
-                        Task { await sendInstruction() }
-                    } label: {
+                    Button(action: sendInstruction) {
                         Image(systemName: sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill")
                             .font(.system(size: 30))
                     }
@@ -276,20 +273,29 @@ struct MobileHelperControlBar: View {
         }
     }
 
-    private func sendInstruction() async {
+    /// Empties the box with the tap, so a second tap finds nothing to send. A refused instruction comes back into the
+    /// box, before anything typed since.
+    private func sendInstruction() {
+        guard !sending else { return }
+        if let settled = box.settle(), settled != draft { draft = settled }
+        let written = draft
         let text = trimmedDraft
         guard !text.isEmpty else { return }
         sending = true
         errorMessage = nil
         statusBanner = nil
-        defer { sending = false }
-        do {
-            let outcome = try await store.sendHelperInstruction(text, to: session, in: connection)
-            draft = ""
-            statusBanner = outcome.confirmationText
-            onActionCompleted()
-        } catch {
-            errorMessage = error.localizedDescription
+        box.clear(sent: written)
+        draft = ""
+        Task {
+            defer { sending = false }
+            do {
+                let outcome = try await store.sendHelperInstruction(text, to: session, in: connection)
+                statusBanner = outcome.confirmationText
+                onActionCompleted()
+            } catch {
+                draft = trimmedDraft.isEmpty ? written : written + "\n" + draft
+                errorMessage = error.localizedDescription
+            }
         }
     }
 

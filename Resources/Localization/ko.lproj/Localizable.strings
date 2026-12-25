@@ -354,3 +354,42 @@
 "Saving…" = "저장 중…";
 "Applies to new sessions." = "새 세션에 적용됩니다.";
 "Overrides the server effort for this bot’s helpers." = "이 봇의 도우미에 대한 서버 추론 수준 설정을 재정의합니다.";
+
+/* Voice messages */
+
+/* Voice messages */
+"Voice Message" = "음성 메시지";
+"Record voice message" = "음성 메시지 녹음";
+"Record voice message (%@)" = "음성 메시지 녹음 (%@)";
+"Records your microphone and sends the transcript to this chat." = "마이크를 녹음하고 변환된 텍스트를 이 채팅으로 보냅니다.";
+"Recording duration %@" = "녹음 시간 %@";
+"For %@" = "%@ 대상";
+"Cancel voice message" = "음성 메시지 취소";
+"Send voice message" = "음성 메시지 보내기";
+"Stop recording and send voice message" = "녹음을 중지하고 음성 메시지 보내기";
+"Transcribing…" = "음성 변환 중…";
+"Retry voice message" = "음성 메시지 다시 시도";
+"Discard" = "삭제";
+"Discard voice message" = "음성 메시지 삭제";
+"Voice recording is unavailable while a meeting is being recorded." = "회의가 녹음되는 동안에는 음성 녹음을 사용할 수 없습니다.";
+"Microphone access is denied. Enable Microphone permission for SwarmHub in System Settings → Privacy & Security." = "마이크 접근이 거부되었습니다. 시스템 설정 → 개인정보 보호 및 보안에서 SwarmHub의 마이크 권한을 허용하세요.";
+"Voice transcription is not configured on this workspace server." = "이 워크스페이스 서버에 음성 변환이 설정되어 있지 않습니다.";
+"Could not reach the workspace server. Check your connection and try again." = "워크스페이스 서버에 연결할 수 없습니다. 연결 상태를 확인하고 다시 시도하세요.";
+"This workspace server does not support voice messages yet. Update the server and try again." = "이 워크스페이스 서버는 아직 음성 메시지를 지원하지 않습니다. 서버를 업데이트한 후 다시 시도하세요.";
+"The workspace server rejected the access key. Check Settings → Servers and try again." = "워크스페이스 서버가 액세스 키를 거부했습니다. 설정 → 서버를 확인하고 다시 시도하세요.";
+"No speech was detected in the recording." = "녹음에서 음성이 감지되지 않았습니다.";
+"Could not send the voice message to this chat." = "이 채팅으로 음성 메시지를 보낼 수 없습니다.";
+"The workspace server returned an unexpected voice transcription response." = "워크스페이스 서버가 예상치 못한 음성 변환 응답을 반환했습니다.";
+"Voice transcription failed (HTTP %lld)." = "음성 변환에 실패했습니다 (HTTP %lld).";
+"Recording duration %@ of %@" = "녹음 시간 %@ / %@";
+"The recording is too large to upload (maximum %@)." = "녹음 파일이 너무 커서 업로드할 수 없습니다 (최대 %@).";
+"Retry or discard the previous voice message before recording a new one." = "새 음성 메시지를 녹음하기 전에 이전 음성 메시지를 다시 시도하거나 삭제하세요.";
+"Could not finish processing the recording (%@). Your audio was saved — retry to send it or discard it." = "녹음 처리를 완료할 수 없습니다(%@). 오디오가 저장되었습니다. 다시 시도하여 전송하거나 삭제하세요.";
+"Could not finish recording (%@). The audio could not be recovered." = "녹음을 완료할 수 없습니다(%@). 오디오를 복구할 수 없습니다.";
+"The saved voice recording could not be prepared for upload." = "저장된 음성 녹음을 업로드할 수 있도록 준비하지 못했습니다.";
+"Found an unsent voice message from an earlier session. Retry to send it or discard it." = "이전 세션에서 전송되지 않은 음성 메시지를 찾았습니다. 다시 시도하여 전송하거나 삭제하세요.";
+"Removed an unfinished voice recording left over from an earlier session." = "이전 세션에서 남아 있던 완료되지 않은 음성 녹음을 삭제했습니다.";
+"Voice transcription is busy right now. Wait a moment and retry." = "음성 변환이 현재 사용 중입니다. 잠시 후 다시 시도하세요.";
+"Voice transcription failed on the workspace server. Retry to try again." = "워크스페이스 서버에서 음성 변환에 실패했습니다. 다시 시도하세요.";
+"Voice transcription timed out. Retry to try again." = "음성 변환 시간이 초과되었습니다. 다시 시도하세요.";
+"The recorded audio could not be transcribed." = "녹음된 오디오를 변환할 수 없습니다.";

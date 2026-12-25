@@ -1,6 +1,6 @@
 /* SwarmHub localization (zh-Hans) — InfoPlist.strings */
 
-"NSMicrophoneUsageDescription" = "SwarmHub 仅在您明确开始录制时，才会在会议和语音备忘录期间录制您的麦克风。";
+"NSMicrophoneUsageDescription" = "SwarmHub 仅在您明确开始录制时，才会在会议、语音消息和语音备忘录期间录制您的麦克风。";
 "NSAudioCaptureUsageDescription" = "SwarmHub 仅在您明确开始通话录制时，才会使用纯音频 CoreAudio Process Tap（不录屏）捕获系统音频。";
 "NSBluetoothAlwaysUsageDescription" = "SwarmHub 使用蓝牙在 Browser Box 中进行 FIDO2“使用 iPhone 登录”通行密钥近距离验证。";
 "NSLocalNetworkUsageDescription" = "SwarmHub 仅在您在“设置”中添加后，才会连接到本地网络上的 Herdr 服务器。";

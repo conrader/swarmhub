@@ -354,3 +354,42 @@
 "Saving…" = "保存中…";
 "Applies to new sessions." = "新しいセッションに適用されます。";
 "Overrides the server effort for this bot’s helpers." = "このボットのヘルパーのサーバー設定を上書きします。";
+
+/* Voice messages */
+
+/* Voice messages */
+"Voice Message" = "音声メッセージ";
+"Record voice message" = "音声メッセージを録音";
+"Record voice message (%@)" = "音声メッセージを録音（%@）";
+"Records your microphone and sends the transcript to this chat." = "マイクを録音し、文字起こしをこのチャットに送信します。";
+"Recording duration %@" = "録音時間 %@";
+"For %@" = "%@ 宛て";
+"Cancel voice message" = "音声メッセージをキャンセル";
+"Send voice message" = "音声メッセージを送信";
+"Stop recording and send voice message" = "録音を停止して音声メッセージを送信";
+"Transcribing…" = "文字起こし中…";
+"Retry voice message" = "音声メッセージを再試行";
+"Discard" = "破棄";
+"Discard voice message" = "音声メッセージを破棄";
+"Voice recording is unavailable while a meeting is being recorded." = "会議の録音中は音声メッセージの録音を利用できません。";
+"Microphone access is denied. Enable Microphone permission for SwarmHub in System Settings → Privacy & Security." = "マイクへのアクセスが拒否されています。システム設定 → プライバシーとセキュリティで SwarmHub のマイク許可を有効にしてください。";
+"Voice transcription is not configured on this workspace server." = "このワークスペースサーバーでは音声文字起こしが設定されていません。";
+"Could not reach the workspace server. Check your connection and try again." = "ワークスペースサーバーに接続できませんでした。接続を確認してもう一度お試しください。";
+"This workspace server does not support voice messages yet. Update the server and try again." = "このワークスペースサーバーはまだ音声メッセージに対応していません。サーバーを更新してもう一度お試しください。";
+"The workspace server rejected the access key. Check Settings → Servers and try again." = "ワークスペースサーバーがアクセスキーを拒否しました。設定 → サーバーを確認してもう一度お試しください。";
+"No speech was detected in the recording." = "録音から音声が検出されませんでした。";
+"Could not send the voice message to this chat." = "このチャットに音声メッセージを送信できませんでした。";
+"The workspace server returned an unexpected voice transcription response." = "ワークスペースサーバーから予期しない音声文字起こし応答が返されました。";
+"Voice transcription failed (HTTP %lld)." = "音声文字起こしに失敗しました（HTTP %lld）。";
+"Recording duration %@ of %@" = "録音時間 %@ / %@";
+"The recording is too large to upload (maximum %@)." = "録音が大きすぎてアップロードできません（最大 %@）。";
+"Retry or discard the previous voice message before recording a new one." = "新しい音声メッセージを録音する前に、前の音声メッセージを再試行または破棄してください。";
+"Could not finish processing the recording (%@). Your audio was saved — retry to send it or discard it." = "録音の処理を完了できませんでした（%@）。音声は保存されています。再試行して送信するか破棄してください。";
+"Could not finish recording (%@). The audio could not be recovered." = "録音を完了できませんでした（%@）。音声を復元できませんでした。";
+"The saved voice recording could not be prepared for upload." = "保存された音声録音をアップロード用に準備できませんでした。";
+"Found an unsent voice message from an earlier session. Retry to send it or discard it." = "前回のセッションからの未送信の音声メッセージが見つかりました。再試行して送信するか破棄してください。";
+"Removed an unfinished voice recording left over from an earlier session." = "前回のセッションから残っていた未完了の音声録音を削除しました。";
+"Voice transcription is busy right now. Wait a moment and retry." = "音声文字起こしが現在混み合っています。しばらく待ってから再試行してください。";
+"Voice transcription failed on the workspace server. Retry to try again." = "ワークスペースサーバーで音声文字起こしに失敗しました。再試行してください。";
+"Voice transcription timed out. Retry to try again." = "音声文字起こしがタイムアウトしました。再試行してください。";
+"The recorded audio could not be transcribed." = "録音された音声を文字起こしできませんでした。";
