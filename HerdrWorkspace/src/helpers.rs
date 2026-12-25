@@ -555,7 +555,11 @@ async fn enforce_antigravity_budgets(
         match action {
             BudgetAction::None => {}
             BudgetAction::SoftWarn(steer) => {
-                let _ = w.core.send_if_working(item.terminal, &steer).await;
+                let sent = w.core.send_if_working(item.terminal, &steer).await;
+                // Not typed because of an open dialog: warn again on the next look.
+                if matches!(sent, Err(Failure::Rejected(kind, _)) if kind == "blocked") {
+                    SOFT_WARNED.lock().unwrap_or_else(|e| e.into_inner()).remove(item.key);
+                }
             }
             BudgetAction::HardStop(reason) => {
                 let (draft, screen, saved, edited) =
@@ -1101,7 +1105,7 @@ async fn manage(
                     w.history
                         .start_task(&core_id, &terminal, &text, None, false, &[]),
                 )?;
-            crate::deliver_task(w.clone(), terminal, record, text)
+            let held = crate::deliver_or_hold(w, &core_id, &terminal, record, text)
                 .await
                 .map_err(explain)?;
             if let Ok(db) = w.history.db() {
@@ -1113,9 +1117,14 @@ async fn manage(
             }
             let next = next_step(&name);
             Ok(Reply {
-                text: format!(
-                    "Sent to {name}. {next}"
-                ),
+                text: if held {
+                    format!(
+                        "Held for {name}, not typed: a window or prompt is open in its terminal ({}). It is typed by itself, in order, when the message box is back. Do not send it again. {next}",
+                        terminal.address
+                    )
+                } else {
+                    format!("Sent to {name}. {next}")
+                },
                 ..Reply::default()
             })
         }

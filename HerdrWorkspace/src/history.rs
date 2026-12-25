@@ -1732,7 +1732,10 @@ impl History {
     }
 
     fn expire_stale_person_pending_at(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
-        const EXPIRED: &str = "(bot_message=0 AND state = 'pending' AND created_at_ms <= ?1)
+        // A message held for an open window waits as long as that window is there.
+        const EXPIRED: &str = "(bot_message=0 AND state = 'pending' AND created_at_ms <= ?1
+                AND NOT EXISTS (SELECT 1 FROM journal held WHERE held.id=person_pending.task
+                    AND held.detail='Waiting for a window in the bot session to be closed.'))
             OR (state = 'delivering' AND COALESCE(claimed_at_ms, created_at_ms) <= ?2)";
         let waiting_cutoff = now_ms.saturating_sub(Self::PERSON_PENDING_TTL_MS);
         let delivery_cutoff = now_ms.saturating_sub(Self::PERSON_DELIVERING_TTL_MS);

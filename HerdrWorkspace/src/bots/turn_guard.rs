@@ -1166,6 +1166,10 @@ pub(crate) async fn interrupt_fast_desk_turn(
             Err(_) => return false,
         }
     }
+    // The stop key would answer an open dialog.
+    if w.core.dialog_open(&current).await {
+        return false;
+    }
     w.core.interrupt(&current).await.is_ok_and(|outcome| outcome == "stopped")
 }
 
@@ -2884,7 +2888,7 @@ mod tests {
                                     "terminal.send","terminal.interrupt","terminal.kill","terminal.keys"]}),
                             "terminal.get" => terminal.clone(),
                             "terminal.list" => json!({"terminals":[terminal]}),
-                            "terminal.read" => json!({"text":"running"}),
+                            "terminal.read" => json!({"text":">\n","complete":true}),
                             "terminal.keys" => {
                                 escape_tx.send(req["params"].clone()).unwrap();
                                 json!({})
@@ -3430,7 +3434,7 @@ Done — finished background report.\n\
                                     "terminal.interrupt", "terminal.kill", "terminal.keys"]
                             }}),
                             "terminal.get" => json!({"jsonrpc": "2.0", "id": id, "result": terminal.clone()}),
-                            "terminal.read" => json!({"jsonrpc": "2.0", "id": id, "result": {"text": "working", "complete": true}}),
+                            "terminal.read" => json!({"jsonrpc": "2.0", "id": id, "result": {"text": ">\n", "complete": true}}),
                             "terminal.send" => {
                                 sends.lock().unwrap().push(req["params"].clone());
                                 let mut body = responses

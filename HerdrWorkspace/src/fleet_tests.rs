@@ -758,7 +758,7 @@ mod job_delivery {
     impl FakeCore {
         pub(super) fn start(path: &Path) -> Self {
             let listener = UnixListener::bind(path).unwrap();
-            let state = Arc::new(Mutex::new(CoreState::default()));
+            let state = Arc::new(Mutex::new(CoreState { screen: ">".into(), ..Default::default() }));
             let wrote = Arc::new(Notify::new());
             let fake = state.clone();
             let signal = wrote.clone();

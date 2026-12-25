@@ -287,7 +287,10 @@ impl Workspace {
         group: Option<group_preview::Binding>,
     ) -> Result<core::Delivery, Failure> {
         let _turn = task_turn(self, &agent.address, agent.created_ms).await;
-        self.send_to_agent_waiting(agent, prompt, group, None, warm::Wait::Background { queued: false }).await
+        let sent = self
+            .send_to_agent_waiting(agent, prompt, group, None, warm::Wait::Background { queued: false })
+            .await?;
+        refuse_blocked(sent)
     }
 
     /// `wait`: who waits if the agent was started ahead of its first task and is not ready yet (`warm`).
@@ -3770,6 +3773,11 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
             }
             Err(err) => Err(err),
         };
+        if held_by_window(&sent)
+            && let Some(held) = hold_steer(&w, &hello.core.id, &agent, key, record, &text, &body.text, !files.is_empty(), &sent)
+        {
+            return Ok(held);
+        }
         let delivery = match finish_steer_task(&w.history, record, sent) {
             Ok(delivery) => delivery,
             Err(err) => {
@@ -3896,6 +3904,9 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
                 }
                 finish_steer_task(&w.history, record, recovered)
             }
+            Err(Failure::Rejected(kind, why)) if kind == "blocked" => {
+                Err(Failure::Rejected(kind, why))
+            }
             Err(Failure::Rejected(_, _)) if body.expected_human_task.is_none() => {
                 // Guard B: `if:"working"` rejected (409 / status_mismatch race). If the terminal
                 // is still live and idle (or idle with hanging background tasks), fall back to
@@ -3917,9 +3928,18 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         deliver_steer_fallback(&w, &agent, record, fallback_text).await
     };
 
+    if held_by_window(&outcome)
+        && let Some(held) = hold_steer(&w, &hello.core.id, &agent, key, record, &text, &body.text, !files.is_empty(), &outcome)
+    {
+        return Ok(held);
+    }
     let delivery = match outcome {
         Ok(delivery) => delivery,
         Err(err) => {
+            // The queue could not take it either, so the person sees it as not sent.
+            if matches!(&err, Failure::Rejected(kind, _) if kind == "blocked") {
+                let _ = set_steer_task_state(&w.history, record, "not_sent");
+            }
             rollback_person_delivery(&w.history, tracked_bot.as_deref(), record);
             return Err(err.into());
         }
@@ -3946,6 +3966,29 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         }
     }
     Ok(Json(json!({"delivered":delivered,"task_id":record})).into_response())
+}
+
+/// A steer that met a window waits in the queue of its session instead of being given back.
+#[allow(clippy::too_many_arguments)]
+fn hold_steer(
+    w: &Workspace,
+    core_id: &str,
+    agent: &core::Terminal,
+    key: &str,
+    record: i64,
+    text: &str,
+    shown: &str,
+    has_files: bool,
+    outcome: &Result<core::Delivery, Failure>,
+) -> Option<Response> {
+    let window = outcome.as_ref().ok().and_then(|delivery| delivery.blocked_window.as_ref());
+    if !hold_for_window(w, core_id, agent, record, text, window) {
+        return None;
+    }
+    if let Ok(db) = w.history.db() {
+        mirror_person_message_for_launch(&db, key, record, shown, has_files);
+    }
+    Some(Json(json!({"delivered":false,"queued":true,"task_id":record})).into_response())
 }
 
 fn track_person_delivery(
@@ -4509,6 +4552,82 @@ async fn deliver_task(
     prompt: String,
 ) -> Result<core::Delivery, Failure> {
     deliver_task_waiting(w, agent, record, prompt, warm::Wait::Held).await
+}
+
+/// For paths without a queue of their own: an open window is a refusal with its reason, never "sent".
+fn refuse_blocked(sent: core::Delivery) -> Result<core::Delivery, Failure> {
+    if sent.blocked_before_send {
+        return Err(Failure::Rejected("blocked".into(), core::WINDOW_OPEN.into()));
+    }
+    Ok(sent)
+}
+
+/// Whether nothing was typed because a window or prompt was open.
+fn held_by_window(outcome: &Result<core::Delivery, Failure>) -> bool {
+    match outcome {
+        Ok(delivery) => delivery.blocked_before_send,
+        Err(Failure::Rejected(kind, _)) => kind == "blocked",
+        Err(_) => false,
+    }
+}
+
+/// Keeps a recorded message in the queue of exactly this session. It stays there in order, through a
+/// restart too, and is typed when the message box is back (`desk::deliver_person`).
+fn hold_for_window(
+    w: &Workspace,
+    core_id: &str,
+    agent: &core::Terminal,
+    record: i64,
+    prompt: &str,
+    window: Option<&core::BlockedWindow>,
+) -> bool {
+    if w.history.enqueue_person_pending_with_triage(None, core_id, agent, record, prompt, false).is_err() {
+        return false;
+    }
+    if let Ok(db) = w.history.db() {
+        let _ = db.execute(
+            "UPDATE journal SET state='pending', detail=?2 WHERE id=?1 AND state IN ('pending','not_sent')",
+            rusqlite::params![record, bots::desk::BLOCKED_WINDOW_WAIT],
+        );
+    }
+    if let Some(key) = agent.launch_key() {
+        bots::desk::note_blocked_window_for_launch(
+            &w.history,
+            key,
+            &agent.address,
+            window.unwrap_or(&core::BlockedWindow::Unrecognised),
+            Some((record, true)),
+            None,
+        );
+    }
+    bots::desk::kick();
+    true
+}
+
+/// Types a follow-up into a helper, or holds it while a window is open there or older ones still wait.
+/// Says whether it was held.
+pub(crate) async fn deliver_or_hold(
+    w: &Workspace,
+    core_id: &str,
+    agent: &core::Terminal,
+    record: i64,
+    prompt: String,
+) -> Result<bool, Failure> {
+    let queued = w.history.db().is_ok_and(|db| {
+        History::has_person_pending_for_session(&db, None, core_id, &agent.address, agent.created_ms)
+            .unwrap_or(false)
+    });
+    if queued {
+        return if hold_for_window(w, core_id, agent, record, &prompt, None) { Ok(true) } else { Err(Failure::Uncertain) };
+    }
+    let outcome = deliver_task(w.clone(), agent.clone(), record, prompt.clone()).await;
+    if held_by_window(&outcome) {
+        let window = outcome.as_ref().ok().and_then(|delivery| delivery.blocked_window.as_ref());
+        if hold_for_window(w, core_id, agent, record, &prompt, window) {
+            return Ok(true);
+        }
+    }
+    outcome.and_then(refuse_blocked).map(|_| false)
 }
 
 /// Types a recorded task into its agent and records how that went.
@@ -5973,7 +6092,7 @@ Started background server.\n\
                                 }
                                 "terminal.read" => json!({
                                     "jsonrpc": "2.0", "id": id,
-                                    "result": {"text": "", "complete": false}
+                                    "result": {"text": ">\n", "complete": true}
                                 }),
                                 "terminal.send" => {
                                     if reject_working_then_idle

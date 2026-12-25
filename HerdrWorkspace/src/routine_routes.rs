@@ -824,7 +824,8 @@ async fn deliver(w: &Workspace, item: &Routine, run: i64, event: Option<&str>, p
         _ => String::new(),
     };
     let prompt = format!("{source}\n{report}\n{}{suffix}", item.task);
-    let outcome = w.send_to_agent_waiting(&agent, prompt, None, Some(task_id), crate::warm::Wait::Background { queued: false }).await;
+    let outcome = w.send_to_agent_waiting(&agent, prompt, None, Some(task_id), crate::warm::Wait::Background { queued: false }).await
+        .and_then(crate::refuse_blocked);
     let (state, journal, detail) = match &outcome {
         Ok(sent) if sent.started == Some(false) => (
             "start_not_observed",

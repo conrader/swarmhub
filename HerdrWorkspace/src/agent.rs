@@ -647,6 +647,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         own_status_line(&claude_config_dir()),
     );
     settings["statusLine"] = status_line;
+    settings["skillOverrides"] = no_setup_offer();
     claude_agent.add_effort_arg(&mut args, plain);
     // A one-time settings notice would hold the task at a dialog nobody sees (`first_time::NOTICES`).
     crate::first_time::answer_claude_notices(&journal);
@@ -689,6 +690,14 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         .args(args)
         .exec()
         .into())
+}
+
+/// Claude Code offers to set up auto mode in a dialog at the end of a turn, where nobody may be looking.
+/// This documented setting turns off that offer and its command (code.claude.com/docs/en/auto-mode-config).
+/// It goes in with `--settings`, so it holds for this session only and leaves auto mode's rules, the
+/// permissions and the person's own settings files as they are.
+fn no_setup_offer() -> serde_json::Value {
+    json!({"auto-mode-setup": "off"})
 }
 
 /// The person's own status line command, which SwarmHub's status line runs on the same input and shows.
@@ -1178,6 +1187,11 @@ mod auto_tests {
 mod status_line_tests {
     use super::{own_status_line, status_line_settings};
     use serde_json::json;
+
+    #[test]
+    fn the_setup_offer_is_off_and_nothing_else_is_overridden() {
+        assert_eq!(super::no_setup_offer(), serde_json::json!({"auto-mode-setup": "off"}));
+    }
 
     #[test]
     fn swarmhub_status_line_keeps_the_persons_own_line_and_its_options() {

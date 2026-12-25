@@ -2486,7 +2486,7 @@ mod tests {
             let listener = UnixListener::bind(&socket).unwrap();
             let key = pending.key;
             let rpc = tokio::spawn(async move {
-                for expected in ["terminal.get", "terminal.keys"] {
+                for expected in ["terminal.get", "terminal.read", "terminal.keys"] {
                     let (conn, _) = listener.accept().await.unwrap();
                     let mut conn = BufReader::new(conn);
                     let mut line = String::new();
@@ -2499,6 +2499,8 @@ mod tests {
                             "labels":{"swarmhub.workspace":"agent","swarmhub.launch":key},
                             "status":{"state":"working","app":"antigravity"}
                         })
+                    } else if expected == "terminal.read" {
+                        json!({"text":"⠋ Thinking...\n>\n","complete":true})
                     } else {
                         assert_eq!(req["params"]["keys"], json!(["esc"]));
                         json!({})
