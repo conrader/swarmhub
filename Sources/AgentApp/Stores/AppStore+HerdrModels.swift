@@ -494,7 +494,7 @@ extension AppStore {
     /// return the saved effort to Default (`nil`) so the UI and server stay aligned.
     @discardableResult
     func resetUnsupportedEffortIfNeeded(for bot: Bot, on server: HerdrServer, options: HerdrEffortOptions, notifyChoiceChanged: Bool = false) async -> Bool {
-        guard bots.contains(where: { $0 === bot }), herdrServer(for: bot) == server else { return false }
+        guard options.isKnown, bots.contains(where: { $0 === bot }), herdrServer(for: bot) == server else { return false }
         let box = herdrPolling.botBox(for: bot.id)
         if box.codexEffort?.server != server {
             guard (try? await loadCodexEffort(for: bot, on: server)) != nil else { return false }

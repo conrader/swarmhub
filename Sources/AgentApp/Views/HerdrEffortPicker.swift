@@ -4,10 +4,14 @@ import SwiftUI
 struct HerdrEffortOptions: Equatable, Sendable {
     let levels: [String]
     let defaultLevel: String?
+    /// False when the model itself is unknown (list not loaded, failed, or without this model).
+    /// That says nothing about its levels, unlike a known model without any.
+    let isKnown: Bool
 
     var isAvailable: Bool { !levels.isEmpty }
 
     init(models: [HerdrClient.Template.Model]) {
+        isKnown = !models.isEmpty
         // With server settings by difficulty a single override must work for every tier that reports effort options.
         // A model without a list imposes no restriction on the intersection (Catalog.supports_effort).
         let constraints = models.compactMap(\.supportedEfforts).filter { !$0.isEmpty }

@@ -692,7 +692,10 @@ struct MobileModelPickerSheet: View {
                 model: selectedModel,
                 in: connection
             )
-            if agentSettings?.supportsReasoningEffort == true {
+            // Without a model list (still loading, failed, older server) nothing is known about the
+            // levels, so a saved effort stays. The server ignores a level the model lacks.
+            let levelsKnown = activeTemplate?.takesModel != true || !offeredModels.isEmpty
+            if agentSettings?.supportsReasoningEffort == true, levelsKnown {
                 let resolved = MobileModelChoice.resolvedEffort(
                     selectedEffort,
                     for: selectedModel,

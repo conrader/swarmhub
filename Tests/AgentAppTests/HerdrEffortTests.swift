@@ -460,6 +460,11 @@ private func effortBody(_ request: URLRequest) -> [String: Any] {
     #expect(!kept)
     #expect(box.selectsCodexEffort("xhigh", on: server))
 
+    // A model that is not known (list still loading or failed) says nothing, so the saved effort stays.
+    let resetForUnknown = await store.resetUnsupportedEffortIfNeeded(for: bot, on: server, options: HerdrEffortOptions(models: []))
+    #expect(!resetForUnknown)
+    #expect(box.selectsCodexEffort("xhigh", on: server))
+
     // Switching to Opus 4.6 (does not support xhigh) returns to Default (nil) on server and locally.
     let resetForOpus46 = await store.resetUnsupportedEffortIfNeeded(for: bot, on: server, options: HerdrEffortOptions(models: [opus46]))
     #expect(resetForOpus46)
