@@ -68,7 +68,9 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot todo review --reviewer NAME [--detail DETAIL] ID  await verification by another bot, Jarvis, or review helper
   swarmhub-herdr bot todo done ID           mark a todo done
   swarmhub-herdr bot todo fail ID REASON    mark a todo failed with a reason
-  swarmhub-herdr bot todo dismiss ID        dismiss a todo
+  swarmhub-herdr bot todo dismiss ID [REASON]  dismiss a todo and say why
+  swarmhub-herdr bot todo wait ID --for \"WHAT\" --next DATE[TIME]  wait for a person, a date, another todo (start WHAT with #todo-N) or an event; you get it back on the date
+  swarmhub-herdr bot todo edit ID [--title T] [--detail D] [--eta E]  change its words; without an option, show the earlier ones
   swarmhub-herdr bot todo list              list your open todos
   swarmhub-herdr bot steps \"SENTENCE\" STEP STEP STEP...   show the person your plan: what they get, then 3-8 steps
   swarmhub-herdr bot steps done|failed|skipped|current N  mark step N (or `-` for JSON on stdin); the next one becomes current
@@ -365,6 +367,22 @@ pub(crate) enum Ask {
     },
     TodoDismiss {
         id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    TodoWait {
+        id: i64,
+        what: String,
+        next: String,
+    },
+    TodoEdit {
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eta: Option<String>,
     },
     TodoList,
     BoardPost {
@@ -544,6 +562,34 @@ fn id(word: Option<&&str>) -> Result<i64, String> {
     word.and_then(|word| word.trim_start_matches('#').parse::<i64>().ok())
         .filter(|id| *id > 0)
         .ok_or_else(|| "Give the number of the message, as in `bot reply 12 TEXT`.".to_owned())
+}
+
+/// One todo id and, in any order, each of `flags` at most once with its value.
+fn todo_flags<const N: usize>(
+    words: &[&str],
+    flags: [&str; N],
+    usage: &str,
+) -> Result<(i64, [Option<String>; N]), String> {
+    let mut id = None;
+    let mut values = [const { None }; N];
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if !word.starts_with("--") {
+            if id.replace(todo_id(Some(word))?).is_some() {
+                return Err(usage.into());
+            }
+            continue;
+        }
+        let (flag, value) = match word.split_once('=') {
+            Some((flag, value)) => (flag, value),
+            None => (*word, *words.next().ok_or(usage)?),
+        };
+        let at = flags.iter().position(|known| *known == flag).ok_or(usage)?;
+        if values[at].replace(value.to_owned()).is_some() {
+            return Err(usage.into());
+        }
+    }
+    Ok((id.ok_or(usage)?, values))
 }
 
 fn todo_id(word: Option<&&str>) -> Result<i64, String> {
@@ -1204,7 +1250,7 @@ fn parse(
             }
         }
         ("bot", "todo") => {
-            const TODO_USAGE: &str = "Use bot todo add [--eta ETA] [--active] [--parent ID] [--depends-on IDS] [--detail DETAIL] TITLE, plan -, start [--force] ID, review --reviewer NAME [--detail DETAIL] ID, done ID, fail ID REASON, dismiss ID, or list.";
+            const TODO_USAGE: &str = "Use bot todo add [--eta ETA] [--active] [--parent ID] [--depends-on IDS] [--detail DETAIL] TITLE, plan -, start [--force] ID, review --reviewer NAME [--detail DETAIL] ID, done ID, fail ID REASON, dismiss ID [REASON], wait ID --for \"WHAT\" --next DATE[TIME], edit ID [--title T] [--detail D] [--eta E], or list.";
             match rest {
                 ["list"] => Ask::TodoList,
                 ["plan", "-"] => {
@@ -1255,9 +1301,26 @@ fn parse(
                 ["done", number] => Ask::TodoDone {
                     id: todo_id(Some(number))?,
                 },
-                ["dismiss", number] => Ask::TodoDismiss {
+                ["dismiss", number, words @ ..] => Ask::TodoDismiss {
                     id: todo_id(Some(number))?,
+                    reason: match words {
+                        [] => None,
+                        words => Some(text(words, "Say why the todo is dismissed.")?),
+                    },
                 },
+                ["wait", tail @ ..] => {
+                    let (id, [what, next]) = todo_flags(tail, ["--for", "--next"], TODO_USAGE)?;
+                    Ask::TodoWait {
+                        id,
+                        what: what.ok_or("Say what the todo waits for with --for \"WHAT\".")?,
+                        next: next.ok_or("Give the next check with --next DATE[TIME], as in --next 2031-05-04T09:00.")?,
+                    }
+                }
+                ["edit", tail @ ..] => {
+                    let (id, [title, detail, eta]) =
+                        todo_flags(tail, ["--title", "--detail", "--eta"], TODO_USAGE)?;
+                    Ask::TodoEdit { id, title, detail, eta }
+                }
                 ["fail", number, words @ ..] => Ask::TodoFail {
                     id: todo_id(Some(number))?,
                     reason: text(words, "Say why the todo failed.")?,
@@ -2253,7 +2316,30 @@ mod tests {
             }
         );
         assert_eq!(ask("bot", "todo done #todo-4"), Ask::TodoDone { id: 4 });
-        assert_eq!(ask("bot", "todo dismiss #4"), Ask::TodoDismiss { id: 4 });
+        assert_eq!(ask("bot", "todo dismiss #4"), Ask::TodoDismiss { id: 4, reason: None });
+        assert_eq!(
+            ask("bot", "todo dismiss 4 The person dropped it"),
+            Ask::TodoDismiss { id: 4, reason: Some("The person dropped it".into()) }
+        );
+        let words = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        let waits = Ask::TodoWait { id: 4, what: "Alice's answer".into(), next: "2031-05-04T09:00".into() };
+        for given in [
+            &["todo", "wait", "#todo-4", "--for", "Alice's answer", "--next", "2031-05-04T09:00"][..],
+            &["todo", "wait", "--next=2031-05-04T09:00", "--for=Alice's answer", "4"][..],
+        ] {
+            let Command::Ask(got) = parse("bot", &words(given), || unreachable!()).unwrap() else { panic!("not an ask") };
+            assert_eq!(got, waits);
+        }
+        let given = words(&["todo", "edit", "4", "--title", "New words", "--eta", ""]);
+        let Command::Ask(got) = parse("bot", &given, || unreachable!()).unwrap() else { panic!("not an ask") };
+        assert_eq!(
+            got,
+            Ask::TodoEdit { id: 4, title: Some("New words".into()), detail: None, eta: Some(String::new()) }
+        );
+        // Both are required: a wait without a reason or a next check is refused.
+        for missing in [&["todo", "wait", "4", "--for", "Alice"][..], &["todo", "wait", "4", "--next", "2031-05-04"][..]] {
+            assert!(parse("bot", &words(missing), || unreachable!()).unwrap_err().contains("--"));
+        }
         assert_eq!(
             ask("bot", "todo fail todo-9 Timed out after 30m"),
             Ask::TodoFail {
@@ -2271,7 +2357,11 @@ mod tests {
             "todo start 0",
             "todo done abc",
             "todo fail 3",
-            "todo dismiss 1 extra",
+            "todo wait",
+            "todo wait 4 5 --for x --next 2031-05-04",
+            "todo edit --title x",
+            "todo edit 4 --title",
+            "todo edit 4 --owner x",
             "todo list extra",
         ] {
             assert!(parsed("bot", refused).is_err(), "{refused}");

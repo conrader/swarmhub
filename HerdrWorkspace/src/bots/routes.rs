@@ -3821,7 +3821,7 @@ mod tests {
         .await
         .unwrap();
         let second_id: i64 = second.trim_start_matches("#todo-").parse().unwrap();
-        crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoDismiss { id: second_id })
+        crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoDismiss { id: second_id, reason: None })
             .await
             .unwrap();
         let empty_again = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoList)

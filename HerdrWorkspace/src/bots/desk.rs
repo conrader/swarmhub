@@ -579,6 +579,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
         action @ (Ask::TodoStart { .. } | Ask::TodoReview { .. } | Ask::TodoDone { .. }
             | Ask::TodoFail { .. } | Ask::TodoDismiss { .. }) => {
             use super::todos::{TodoPatch, format_review_request, patch};
+            let mut dismissed = None;
             let (id, status, detail, force, message) = match action {
                 Ask::TodoStart { id, force } => (id, "in_progress", None, force, format!("Started #todo-{id}.")),
                 Ask::TodoReview { id, reviewer, detail } => {
@@ -600,14 +601,38 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
                 }
                 Ask::TodoDone { id } => (id, "done", None, false, format!("Completed #todo-{id}.")),
                 Ask::TodoFail { id, reason } => (id, "failed", Some(reason), false, format!("Marked #todo-{id} failed.")),
-                Ask::TodoDismiss { id } => (id, "dismissed", None, false, format!("Dismissed #todo-{id}.")),
+                Ask::TodoDismiss { id, reason } => {
+                    dismissed = Some(reason);
+                    (id, "dismissed", None, false, String::new())
+                }
                 _ => unreachable!(),
             };
-            patch(ctx.db, &bot.id, id, TodoPatch {
+            let changed = patch(ctx.db, &bot.id, id, TodoPatch {
                 status: Some(status.into()), detail, force, ..TodoPatch::default()
-            }, ctx.now)?.and_then(|changed| {
+            }, ctx.now)?;
+            let message = match dismissed {
+                Some(reason) if matches!(changed, Ok(Some(_))) => {
+                    super::todo_waits::dismissed(ctx, id, reason.as_deref())?
+                }
+                _ => message,
+            };
+            changed.and_then(|changed| {
                 changed.map(|changed| changed.append_completion(message))
                     .ok_or_else(|| format!("You have no todo #{id}. See yours with: {cmd} bot todo list"))
+            })
+        }
+        Ask::TodoWait { id, what, next } => {
+            super::todo_waits::wait(ctx, &bot.id, id, &what, &next)?.and_then(|todo| {
+                let wait = todo.and_then(|todo| todo.waiting)
+                    .ok_or_else(|| format!("You have no todo #{id}. See yours with: {cmd} bot todo list"))?;
+                let sooner = wait.todo_id
+                    .map_or_else(String::new, |other| format!(", or when #todo-{other} is finished"));
+                Ok(format!("#todo-{id} waits for: {}. You get it back on {}{sooner}.", wait.what, wait.next))
+            })
+        }
+        Ask::TodoEdit { id, title, detail, eta } => {
+            super::todo_waits::edit(ctx, &bot.id, id, title, detail, eta)?.and_then(|said| {
+                said.ok_or_else(|| format!("You have no todo #{id}. See yours with: {cmd} bot todo list"))
             })
         }
         Ask::TodoList => Ok(super::todos::list_text(ctx.db, &bot)?),

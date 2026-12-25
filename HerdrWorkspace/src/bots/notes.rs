@@ -36,7 +36,7 @@ const HANDOFF_TEMPLATE: &str = "delegate, reports back. <=900 chars: TASK | APPR
 const FAN_OUT: &str = "Keep main turns lean (<20 tool calls); reply <20s (no inline web/CLI scans): offload step 1 to parallel helpers (`--worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. --worktree for code, no git stash, ≤2 release builds/host.";
 
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME`. The merge still follows your autonomy rules; PASS is not permission to merge.\n\
-- Every `choices` card names `recommended: OPTION`. SwarmHub never clicks or auto-answers a card for the person — wait for their reply. When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply (incl. cancelled/replaced `draft`s): `bot card withdraw ID WHY` (`bot card list`); 24h expiry unless `bot card keep ID`.\n";
+- Every `choices` card names `recommended: OPTION`. SwarmHub never clicks or auto-answers a card for the person — wait for their reply. When your situation changes (new version, decided elsewhere), withdraw cards that no longer apply (incl. cancelled/replaced `draft`s): `bot card withdraw ID WHY` (`bot card list`); 24h expiry unless `bot card keep ID`.\n";
 
 /// A reply that holds a `choices` card with both a `default:` and a `deadline:` line: by the standing note, a
 /// question that blocks work. The app checks the default names an option; here the two lines are enough.
@@ -207,10 +207,10 @@ pub(crate) fn standing_with_playbooks(
     if bot.may_message {
         note.push_str(&format!(
             "- `swarmhub` MCP or shell (`{cmd} bot list`). Bot chat (including replies) is internal; it needs no yes from the person.\n  \
-             {cmd} bot ask NAME \"TEXT\"  ask; don't poll\n  \
-             {cmd} bot tell NAME \"TEXT\"  FYI, no answer\n  \
-             {cmd} bot handoff NAME \"TEXT\"  {HANDOFF_TEMPLATE}\n  \
-             {cmd} helper start --difficulty easy|medium|hard \"TASK\"  {FAN_OUT}\n  \
+             {cmd} bot ask NAME \"TEXT\" ask; don't poll\n  \
+             {cmd} bot tell NAME \"TEXT\" FYI, no answer\n  \
+             {cmd} bot handoff NAME \"TEXT\" {HANDOFF_TEMPLATE}\n  \
+             {cmd} helper start --difficulty easy|medium|hard \"TASK\" {FAN_OUT}\n  \
              Never answer a tell, not even with \"noted\".\n"
         ));
     } else {
@@ -220,11 +220,11 @@ pub(crate) fn standing_with_playbooks(
     }
     if bot.takes_initiative {
         note.push_str(&format!(
-            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, weekdays 9:00, `ci PR_URL`). Jobs (sb-codejob) and helpers report their end: plan no check-in for them, except one late backstop (~2x the expected time) for a long job. `checkin list|cancel ID`.\n"
+            "- Check-ins: MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, weekdays 9:00, `ci PR_URL`). Jobs (sb-codejob) and helpers report their end: no check-in for them, except one late backstop (~2x expected time) for a long job. `checkin list|cancel ID`.\n"
         ));
     }
     note.push_str(&format!(
-        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan`. Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Verify and close your own work with `todo_done`, `todo_dismiss` obsolete work, `todo_review` only for a check by a named bot, Jarvis or review helper, never the person, or `todo_fail` with a reason if blocked. After each closure or pause `todo_start` the next ready Todo until no actionable Todos remain. Daily when idle, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
+        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan`. Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Verify and close your own work with `todo_done`, `todo_dismiss` obsolete work, `todo_review` only for a check by a named bot, Jarvis or review helper, never the person, `todo_wait` (what for, next check date) if it must wait, or `todo_fail` with a reason if blocked. After each closure or pause `todo_start` the next ready Todo until no actionable Todos remain. Daily when idle, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
     ));
     note.push_str("\n- Given a secret or asked to remember one? Run `vault request` or `vault propose` AND `playbook_upsert` now. Chrome/Vault key names only, never values. `playbook_verify` after success.");
     note.push_str("\n- Board: `board_list`/`board_claim` for unrouted messages, `wait_register` for expected ones (no secrets/private content).");
@@ -430,6 +430,7 @@ pub(crate) fn todo_context_excluding(
     exclude_ids: &[i64],
 ) -> rusqlite::Result<String> {
     const SHOWN: usize = 6;
+    const WAITING_SHOWN: usize = 3;
     let mut items = super::todos::open_local(db, bot, 200)?;
     if !exclude_ids.is_empty() {
         items.retain(|t| !exclude_ids.contains(&t.id));
@@ -437,6 +438,11 @@ pub(crate) fn todo_context_excluding(
     if items.is_empty() {
         return Ok(String::new());
     }
+    let short = |value: &str, budget: usize| {
+        let single = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        super::rotation::clip_bytes(&single, budget)
+    };
+    let (waiting, items): (Vec<_>, Vec<_>) = items.into_iter().partition(|todo| todo.waiting.is_some());
     let mut text = format!("{TODO_LEAD} (use `todo_list` for the queue):");
     let blocked = items
         .iter()
@@ -446,10 +452,6 @@ pub(crate) fn todo_context_excluding(
         .iter()
         .filter(|todo| todo.status != "queued" || !todo.is_blocked());
     for todo in ready.take(SHOWN) {
-        let short = |value: &str, budget: usize| {
-            let single = value.split_whitespace().collect::<Vec<_>>().join(" ");
-            super::rotation::clip_bytes(&single, budget)
-        };
         text.push_str(&format!(
             "\n- #todo-{} [{}] {}",
             todo.id,
@@ -472,6 +474,12 @@ pub(crate) fn todo_context_excluding(
     }
     if items.len() - blocked > SHOWN {
         text.push_str("\n- More open tasks are available via `todo_list`.");
+    }
+    if !waiting.is_empty() {
+        text.push_str(&format!("\nWaiting ({}), not open work:", waiting.len()));
+        for todo in waiting.iter().take(WAITING_SHOWN) {
+            text.push_str(&format!("\n- {}", short(&super::todo_waits::line(todo, &short(&todo.title, 60)), 180)));
+        }
     }
     Ok(super::rotation::clip_bytes(
         &crate::secret_mask::mask(&text),
@@ -917,7 +925,7 @@ mod tests {
         let (_scratch, history) = testing::journal(&["Jarvis"]);
         let bot = testing::bot(&history, "Jarvis");
         let note = standing(&bot, "swarmhub-herdr", false, Autonomy::Balanced, &[]);
-        assert!(note.contains("Jobs (sb-codejob) and helpers report their end: plan no check-in for them, except one late backstop (~2x the expected time) for a long job."));
+        assert!(note.contains("Jobs (sb-codejob) and helpers report their end: no check-in for them, except one late backstop (~2x expected time) for a long job."));
         assert!(note.contains("checkin list|cancel ID"));
     }
 
@@ -1010,6 +1018,7 @@ mod tests {
             "in_progress first, then unblocked queued by sort_order and id",
             "`todo_dismiss` obsolete work",
             "`todo_review` only for a check by a named bot, Jarvis or review helper, never the person",
+            "`todo_wait` (what for, next check date) if it must wait",
             "`todo_fail` with a reason if blocked",
             "`todo_start` the next ready Todo",
             "until no actionable Todos remain",
@@ -1035,7 +1044,7 @@ mod tests {
         assert!(note.contains("Every `choices` card names `recommended: OPTION`"));
         assert!(note.contains("SwarmHub never clicks or auto-answers a card for the person — wait for their reply."));
         assert!(!note.contains("default:") && !note.contains("deadline: 45m") && !note.contains("SwarmHub sends"));
-        assert!(note.contains("When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply"));
+        assert!(note.contains("When your situation changes (new version, decided elsewhere), withdraw cards that no longer apply"));
         assert!(note.contains("bot card withdraw ID WHY") && note.contains("bot card keep ID"));
         assert!(note.contains("`draft`s") && note.contains("bot card list"));
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));

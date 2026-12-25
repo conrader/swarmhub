@@ -21,7 +21,7 @@ const ROLLUP_DETAIL_SUFFIX: &str =
 const CLEANUP_SETTLE_MS: i64 = 60_000;
 const CLEANUP_TODO_ID: i64 = 0;
 const CLEANUP_LEAD: &str = "Daily Todo cleanup:";
-const CLEANUP_PROMPT: &str = "[From SwarmHub] Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state). Mark completed or shipped items todo_done, todo_dismiss superseded, duplicate, or obsolete items, resolve any legacy in_review items that waited on person approval (verify and todo_done, todo_start to rework, or todo_review naming another bot, Jarvis, or a review helper), and keep only genuinely active work.";
+const CLEANUP_PROMPT: &str = "[From SwarmHub] Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state). Mark completed or shipped items todo_done, todo_dismiss superseded, duplicate, or obsolete items with a reason, todo_wait items that wait for a person, a date, another Todo or an event, resolve any legacy in_review items that waited on person approval (verify and todo_done, todo_start to rework, or todo_review naming another bot, Jarvis, or a review helper), and keep only genuinely active work.";
 pub(crate) const DONE_PER_BOT_LIMIT: i64 = 50;
 const FLEET_LIMIT: i64 = 1000;
 const LIST_TEXT_LIMIT: i64 = 200;
@@ -63,10 +63,15 @@ pub(crate) struct BotTodo {
     pub external_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
+    /// Set while the status is `waiting`, which the table stores as `queued` (`todo_waits`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<super::todo_waits::Wait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismiss_reason: Option<String>,
 }
 
 impl BotTodo {
-    fn is_open(&self) -> bool {
+    pub(super) fn is_open(&self) -> bool {
         !matches!(self.status.as_str(), "done" | "dismissed")
     }
 
@@ -75,7 +80,7 @@ impl BotTodo {
     }
 }
 
-fn read_todo(row: &Row<'_>) -> rusqlite::Result<BotTodo> {
+pub(super) fn read_todo(row: &Row<'_>) -> rusqlite::Result<BotTodo> {
     Ok(BotTodo {
         id: row.get(0)?,
         bot_id: row.get(1)?,
@@ -96,6 +101,8 @@ fn read_todo(row: &Row<'_>) -> rusqlite::Result<BotTodo> {
         blocked_by: Vec::new(),
         external_ref: row.get(15)?,
         source_url: row.get(16)?,
+        waiting: None,
+        dismiss_reason: None,
     })
 }
 
@@ -106,7 +113,7 @@ pub(crate) fn valid_status(status: &str) -> bool {
     )
 }
 
-fn collapse_line(raw: &str, max_chars: usize) -> String {
+pub(super) fn collapse_line(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut prev_space = false;
     let mut count = 0usize;
@@ -452,7 +459,7 @@ fn hydrate_many(db: &Connection, todos: &mut [BotTodo]) -> rusqlite::Result<()> 
             }
         }
     }
-    Ok(())
+    super::todo_waits::attach(db, todos)
 }
 
 pub(crate) fn one(db: &Connection, bot_id: &str, id: i64) -> rusqlite::Result<Option<BotTodo>> {
@@ -472,9 +479,9 @@ pub(crate) fn one(db: &Connection, bot_id: &str, id: i64) -> rusqlite::Result<Op
     Ok(todo)
 }
 
-type Checked<T> = rusqlite::Result<Result<T, String>>;
+pub(super) type Checked<T> = rusqlite::Result<Result<T, String>>;
 
-fn atomic<T>(db: &Connection, write: impl FnOnce() -> Checked<T>) -> Checked<T> {
+pub(super) fn atomic<T>(db: &Connection, write: impl FnOnce() -> Checked<T>) -> Checked<T> {
     db.execute_batch("SAVEPOINT bot_todo_write")?;
     let result = write();
     if !matches!(result, Ok(Ok(_))) {
@@ -954,7 +961,7 @@ pub(crate) fn patch(
                  ORDER BY t.sort_order, t.id",
             )?;
             for row in statement.query_map(params![id, bot], |r| r.get(0))? {
-                if let Some(child) = one(db, bot, row?)?.filter(|t| !t.is_blocked()) {
+                if let Some(child) = one(db, bot, row?)?.filter(|t| !t.is_blocked() && t.waiting.is_none()) {
                     unblocked.push(child);
                 }
             }
@@ -1031,8 +1038,11 @@ pub(crate) fn transition(
              detail = CASE
                  WHEN ?4 IS NOT NULL THEN ?4
                  -- A collected Todo names the file or helpers its bot has to read while working.
+                 -- So does one that waited: the bot goes on with it later, with nothing else to go by.
                  WHEN ?3 IN ('queued', 'in_progress')
-                      AND EXISTS (SELECT 1 FROM bot_todo_cleanup_added a WHERE a.todo_id = ?1) THEN detail
+                      AND (EXISTS (SELECT 1 FROM bot_todo_cleanup_added a WHERE a.todo_id = ?1)
+                           OR EXISTS (SELECT 1 FROM bot_todo_waits w WHERE w.todo_id = ?1)
+                           OR EXISTS (SELECT 1 FROM bot_todo_returns r WHERE r.todo_id = ?1)) THEN detail
                  WHEN ?3 IN ('queued', 'in_progress', 'done', 'dismissed') THEN NULL
                  ELSE detail
              END,
@@ -1049,6 +1059,7 @@ pub(crate) fn transition(
     if changed == 0 {
         return Ok(Ok(None));
     }
+    super::todo_waits::status_changed(db, id, status)?;
     Ok(Ok(one(db, bot_id, id)?))
 }
 
@@ -1122,6 +1133,7 @@ fn open_filtered(
     )?;
     let mut todos = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     hydrate_many(db, &mut todos)?;
+    todos.sort_by_key(|todo| todo.waiting.is_some());
     Ok(todos)
 }
 
@@ -1210,6 +1222,8 @@ fn grouped_todos(
     let rows = statement.query_map(params![cutoff, DONE_PER_BOT_LIMIT, bot, limit], read_todo)?;
     let mut todos = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     hydrate_many(db, &mut todos)?;
+    // Waiting ones are their own group between the open and the finished ones.
+    todos.sort_by_key(|todo| (!todo.is_open(), todo.waiting.is_some()));
     Ok(todos)
 }
 
@@ -1218,8 +1232,20 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
     let mut items = grouped_todos(db, Some(&bot.id), None, LIST_TEXT_LIMIT + 1)?;
     let truncated = items.len() > LIST_TEXT_LIMIT as usize;
     items.truncate(LIST_TEXT_LIMIT as usize);
+    let (waiting, mut items): (Vec<_>, Vec<_>) = items.into_iter().partition(|t| t.waiting.is_some());
+    let mut after = Vec::new();
+    if !waiting.is_empty() {
+        after.push(format!("Waiting ({}), not open work:", waiting.len()));
+        after.extend(waiting.iter().map(|todo| format!("  {}", super::todo_waits::line(todo, &todo.title))));
+    }
+    let dismissed = super::todo_waits::dismissed_lines(db, &bot.id, crate::history::now())?;
+    if !dismissed.is_empty() {
+        after.push("Dismissed in the last 24 h:".into());
+        after.extend(dismissed);
+    }
     if items.is_empty() {
-        return Ok("No open todos.".into());
+        after.insert(0, "No open todos.".into());
+        return Ok(after.join("\n"));
     }
     items.sort_by_key(|t| (t.sort_order, t.id));
     let ids: HashSet<_> = items.iter().map(|t| t.id).collect();
@@ -1314,6 +1340,7 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
     for todo in children.get(&None).into_iter().flatten() {
         render(todo, 0, &children, &progress, &legacy_review_ids, &mut lines);
     }
+    lines.extend(after);
     if truncated {
         lines.push(format!("Todo list truncated to {LIST_TEXT_LIMIT} items."));
     }
@@ -4393,6 +4420,12 @@ fn actionable_candidates(db: &Connection, bot: &str) -> rusqlite::Result<Vec<(i6
                SELECT 1 FROM bot_todo_cleanup_added a
                WHERE a.todo_id = t.id AND t.status = 'queued' AND t.updated_ms = a.created_ms
            )
+           AND NOT (t.status='queued' AND EXISTS (SELECT 1 FROM bot_todo_waits w WHERE w.todo_id=t.id))
+           -- One that is back from waiting is told about in a notice that does not wake the bot.
+           AND NOT EXISTS (
+               SELECT 1 FROM bot_todo_returns r JOIN bot_outbox o ON o.id=r.outbox
+               WHERE r.todo_id=t.id AND t.status='queued' AND t.updated_ms=r.returned_ms
+                 AND o.state IN ('deferred','pending','typing'))
            AND (t.status='in_progress' OR NOT EXISTS (
                SELECT 1 FROM bot_todo_deps d JOIN bot_todos p ON p.id=d.depends_on_id
                WHERE d.todo_id=t.id AND p.status NOT IN ('done','dismissed')))
@@ -4829,7 +4862,8 @@ fn has_open_non_helper_todos(db: &Connection, bot: &str) -> rusqlite::Result<boo
            AND NOT EXISTS (
                SELECT 1 FROM bot_todo_cleanup_added a
                WHERE a.todo_id = bot_todos.id AND bot_todos.status = 'queued' AND bot_todos.updated_ms = a.created_ms
-           ))",
+           )
+           AND NOT (status = 'queued' AND EXISTS (SELECT 1 FROM bot_todo_waits w WHERE w.todo_id = bot_todos.id)))",
     )?
     .query_row([bot], |r| r.get(0))
 }
@@ -4852,6 +4886,9 @@ fn prompt(db: &Connection, todo: &BotTodo, include_cleanup: bool) -> rusqlite::R
     if let Some(detail) = &todo.detail {
         text.push_str(&format!("\n{detail}"));
     }
+    if let Some(what) = super::todo_waits::waited_for(db, todo)? {
+        text.push_str(&format!("\nIt waited for: {what}"));
+    }
     if let Some(id) = todo.parent_id
         && let Some(parent) = one(db, &todo.bot_id, id)?
     {
@@ -4861,7 +4898,8 @@ fn prompt(db: &Connection, todo: &BotTodo, include_cleanup: bool) -> rusqlite::R
         "\nCheck todo_list and execute the current ready leaf. Use helpers for work over 30s. \
         Verify and close completed work with todo_done, todo_dismiss if obsolete, todo_review only \
         for verification by another bot, Jarvis, or a review helper (naming that reviewer; never for \
-        person approval), or todo_fail with a reason if blocked. After each closure or pause \
+        person approval), todo_wait with what for and the next check date while it waits for a person, \
+        a date, another Todo or an event, or todo_fail with a reason if blocked. After each closure or pause \
         immediately take the next ready Todo (in_progress first, then todo_start unblocked queued \
         by sort_order and id). Keep going until no actionable Todos remain.",
     );
@@ -4967,7 +5005,7 @@ fn next_count(
             Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
         })? {
         (Some(count), Some(last)) => Some((count, last)),
-        _ => None,
+        _ => super::todo_waits::told_ms(ctx.db, todo)?.map(|told| (1, told)),
     };
 
     if requested {
@@ -5039,6 +5077,7 @@ fn next_count(
 /// receipt commit together, including across simultaneous desk ticks.
 pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
     let db = ctx.db;
+    super::todo_waits::bring_back(ctx)?;
     let last_sweep: i64 = db
         .prepare_cached("SELECT value FROM bot_state WHERE key = ?1")?
         .query_row([STALE_HELPER_SWEEP_STATE_KEY], |r| r.get::<_, String>(0))
@@ -5089,7 +5128,8 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
                 AND NOT EXISTS (
                     SELECT 1 FROM bot_todo_cleanup_added a
                     WHERE a.todo_id = bot_todos.id AND bot_todos.status = 'queued' AND bot_todos.updated_ms = a.created_ms
-                )))
+                )
+                AND NOT (status = 'queued' AND EXISTS (SELECT 1 FROM bot_todo_waits w WHERE w.todo_id = bot_todos.id))))
          ORDER BY requested DESC,activity,b.id",
     )?;
     let mut posted = 0;
