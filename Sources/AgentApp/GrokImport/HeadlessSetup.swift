@@ -10,7 +10,7 @@ import SwiftUI
     static let settingsSize = NSSize(width: 760, height: 560)
     /// `--light` renders every shot in the light appearance; dark is the app's default.
     static var scheme = ColorScheme.dark
-    /// `--only <prefix>`: nil renders everything.
+    /// `--language <code>` renders in that language. `--only <prefix>`: nil renders everything.
     static var only: String?
 
     static func run(arguments: [String]) -> Int32 {
@@ -19,6 +19,7 @@ import SwiftUI
         }
         let directory = URL(fileURLWithPath: (arguments[flag + 1] as NSString).expandingTildeInPath, isDirectory: true)
         scheme = arguments.contains("--light") ? .light : .dark
+        L10n.renderLocale = arguments.firstIndex(of: "--language").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
         only = arguments.firstIndex(of: "--only").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
         return HeadlessRunLoop.wait { await render(to: directory, output: { print($0); fflush(stdout) }) }
     }
@@ -39,6 +40,9 @@ import SwiftUI
         func wanted(_ name: String, _ data: Data?) { if only.map(name.hasPrefix) ?? true { write(name, data) } }
         if only.map({ $0.hasPrefix("herdr") }) ?? true {
             await HeadlessHerdrShots.render(write: wanted) { view, shotStore, size in await png(view, store: shotStore, updater: updater, size: size) }
+        }
+        if only.map({ $0.hasPrefix("onboarding") }) ?? true {
+            await HeadlessOnboardingShots.render(write: wanted) { view, shotStore, size in await png(view, store: shotStore, updater: updater, size: size) }
         }
         if only.map({ $0.hasPrefix("polish") }) ?? true {
             await HeadlessPolishShots.render(write: wanted) { view, shotStore, size in await png(view, store: shotStore, updater: updater, size: size) }
