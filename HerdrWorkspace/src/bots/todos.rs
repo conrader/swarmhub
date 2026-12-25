@@ -9,10 +9,19 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) const DONE_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 pub(crate) const CLEANUP_INTERVAL_MS: i64 = 24 * 60 * 60 * 1_000;
+pub(crate) const STALE_HELPER_IN_REVIEW_MS: i64 = 48 * 60 * 60 * 1_000;
+pub(crate) const CLEANUP_CONCERNS_CUTOFF_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+const STALE_HELPER_SWEEP_INTERVAL_MS: i64 = 5 * 60 * 1_000;
+const STALE_HELPER_SWEEP_STATE_KEY: &str = "sweep:stale_helper_in_review_ms";
+pub(crate) const ABSORBED_BY_PARENT_REASON: &str = "absorbed by parent";
+pub(crate) const CLEANUP_HELPER_BATCH: &str = "cleanup_helper_in_review_v1";
+const SWEEP_HELPER_BATCH: &str = "sweep_48h_helper_in_review";
+const ROLLUP_DETAIL_SUFFIX: &str =
+    "; start with security, payments and production; reopen what is still broken";
 const CLEANUP_SETTLE_MS: i64 = 60_000;
 const CLEANUP_TODO_ID: i64 = 0;
 const CLEANUP_LEAD: &str = "Daily Todo cleanup:";
-const CLEANUP_PROMPT: &str = "[From SwarmHub] Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state). Mark completed or shipped items todo_done, todo_dismiss superseded, duplicate, or obsolete items, and keep only genuinely active work.";
+const CLEANUP_PROMPT: &str = "[From SwarmHub] Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state). Mark completed or shipped items todo_done, todo_dismiss superseded, duplicate, or obsolete items, resolve any legacy in_review items that waited on person approval (verify and todo_done, todo_start to rework, or todo_review naming another bot, Jarvis, or a review helper), and keep only genuinely active work.";
 pub(crate) const DONE_PER_BOT_LIMIT: i64 = 50;
 const FLEET_LIMIT: i64 = 1000;
 const LIST_TEXT_LIMIT: i64 = 200;
@@ -187,6 +196,206 @@ fn validate_eta(raw: Option<&str>) -> Result<Option<String>, String> {
         return Err(format!("Keep the ETA to at most {ETA_MAX_CHARS} characters."));
     }
     Ok(Some(cleaned))
+}
+
+fn is_person_approval_target(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "person"
+            | "human"
+            | "user"
+            | "owner"
+            | "person approval"
+            | "human approval"
+            | "user approval"
+            | "the person"
+            | "the user"
+            | "the owner"
+    ) || lower.contains("person approval")
+        || lower.contains("human approval")
+        || lower.contains("user approval")
+        || lower.contains("awaiting person")
+        || lower.contains("for person")
+}
+
+fn is_review_helper_label(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "review helper"
+            | "review-helper"
+            | "reviewer helper"
+            | "reviewer-helper"
+            | "review_helper"
+    )
+}
+
+fn extract_explicit_reviewer(detail: &str) -> Option<&str> {
+    let trimmed = detail.trim();
+    // `get` and not an index: byte 9 can be inside a letter such as "ż".
+    let prefix = "reviewer:".len();
+    if !trimmed.get(..prefix)?.eq_ignore_ascii_case("reviewer:") {
+        return None;
+    }
+    let rest = &trimmed[prefix..];
+    let rest = rest.trim_start();
+    let end = rest
+        .find(['—', '\n', ',', ';'])
+        .into_iter()
+        .chain(rest.find(" - "))
+        .min()
+        .unwrap_or(rest.len());
+    Some(rest[..end].trim())
+}
+
+fn resolve_reviewer_target(
+    db: &Connection,
+    caller_bot_id: Option<&str>,
+    raw: &str,
+) -> rusqlite::Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_person_approval_target(trimmed) {
+        return Ok(None);
+    }
+    if is_review_helper_label(trimmed) {
+        return Ok(Some("review helper".to_owned()));
+    }
+
+    let mut stmt = db.prepare_cached("SELECT id, name FROM bots WHERE removed_ms IS NULL")?;
+    let bots = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut caller_is_jarvis = caller_bot_id.is_some_and(|cid| cid.eq_ignore_ascii_case("jarvis"));
+    for (id, name) in &bots {
+        let is_caller = caller_bot_id.is_some_and(|cid| cid.eq_ignore_ascii_case(id));
+        if is_caller && name.eq_ignore_ascii_case("jarvis") {
+            caller_is_jarvis = true;
+        }
+        if name.eq_ignore_ascii_case(trimmed) || id.eq_ignore_ascii_case(trimmed) {
+            return Ok((!is_caller).then(|| name.clone()));
+        }
+    }
+
+    if trimmed.eq_ignore_ascii_case("jarvis") {
+        return Ok((!caller_is_jarvis).then(|| "Jarvis".to_owned()));
+    }
+
+    let helper_name: Option<String> = db
+        .prepare_cached(
+            "SELECT name FROM helpers
+             WHERE is_review = 1 AND lower(name) = lower(?1)
+             ORDER BY launch DESC
+             LIMIT 1",
+        )?
+        .query_row([trimmed], |r| r.get(0))
+        .optional()?;
+    Ok(helper_name)
+}
+
+fn resolve_reviewer_from_detail(
+    db: &Connection,
+    caller_bot_id: Option<&str>,
+    detail: &str,
+) -> rusqlite::Result<Option<String>> {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() || is_person_approval_target(trimmed) {
+        return Ok(None);
+    }
+    if let Some(target) = extract_explicit_reviewer(trimmed) {
+        return resolve_reviewer_target(db, caller_bot_id, target);
+    }
+    if contains_delimited_phrase(trimmed, "review helper")
+        || contains_delimited_phrase(trimmed, "review-helper")
+        || contains_delimited_phrase(trimmed, "reviewer helper")
+        || contains_delimited_phrase(trimmed, "reviewer-helper")
+    {
+        return Ok(Some("review helper".to_owned()));
+    }
+    let mut stmt = db.prepare_cached("SELECT id, name FROM bots WHERE removed_ms IS NULL")?;
+    let bots = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut caller_is_jarvis = caller_bot_id.is_some_and(|cid| cid.eq_ignore_ascii_case("jarvis"));
+    for (id, name) in &bots {
+        let is_caller = caller_bot_id.is_some_and(|cid| cid.eq_ignore_ascii_case(id));
+        if is_caller {
+            if name.eq_ignore_ascii_case("jarvis") {
+                caller_is_jarvis = true;
+            }
+            continue;
+        }
+        if contains_delimited_phrase(trimmed, name) {
+            return Ok(Some(name.clone()));
+        }
+    }
+    if !caller_is_jarvis && contains_delimited_phrase(trimmed, "jarvis") {
+        return Ok(Some("Jarvis".to_owned()));
+    }
+    Ok(None)
+}
+
+fn has_named_agent_reviewer(
+    db: &Connection,
+    caller_bot_id: Option<&str>,
+    detail: &str,
+) -> rusqlite::Result<bool> {
+    Ok(resolve_reviewer_from_detail(db, caller_bot_id, detail)?.is_some())
+}
+
+/// Validates and formats a `todo_review` request.
+/// `in_review` is only for verification by another bot, Jarvis, or a review helper — never person approval.
+pub(crate) fn format_review_request(
+    db: &Connection,
+    caller_bot_id: &str,
+    reviewer: Option<&str>,
+    detail: Option<&str>,
+) -> rusqlite::Result<Result<(String, String), String>> {
+    const REJECT_PERSON: &str = "in_review is only for verification by another bot, Jarvis, or a review helper — never person approval. Verify and close your own work with `todo_done`, or name a peer bot, Jarvis, or review helper via `reviewer`.";
+    const REQUIRE_REVIEWER: &str = "todo_review must name a reviewer (another bot, Jarvis, or a review helper) via `reviewer` or `detail` — never person approval. Verify and close your own work with `todo_done`.";
+    const UNKNOWN_REVIEWER: &str = "todo_review `reviewer` must be another active bot, Jarvis, or a review helper (not yourself, an unknown name, or the person). Verify and close your own work with `todo_done`.";
+
+    let reviewer = reviewer
+        .map(|s| collapse_line(s, 80))
+        .filter(|s| !s.is_empty());
+    let detail = detail
+        .map(|s| collapse_line(s, DETAIL_MAX_CHARS))
+        .filter(|s| !s.is_empty());
+
+    if let Some(rev) = reviewer {
+        if is_person_approval_target(&rev) {
+            return Ok(Err(REJECT_PERSON.into()));
+        }
+        if detail
+            .as_deref()
+            .is_some_and(is_person_approval_target)
+        {
+            return Ok(Err(REJECT_PERSON.into()));
+        }
+        let Some(canonical) = resolve_reviewer_target(db, Some(caller_bot_id), &rev)? else {
+            return Ok(Err(UNKNOWN_REVIEWER.into()));
+        };
+        let formatted = match detail {
+            Some(det) => collapse_line(&format!("Reviewer: {canonical} — {det}"), DETAIL_MAX_CHARS),
+            None => collapse_line(&format!("Reviewer: {canonical}"), DETAIL_MAX_CHARS),
+        };
+        return Ok(Ok((canonical, formatted)));
+    }
+
+    let Some(det) = detail else {
+        return Ok(Err(REQUIRE_REVIEWER.into()));
+    };
+    if is_person_approval_target(&det) {
+        return Ok(Err(REJECT_PERSON.into()));
+    }
+    let Some(label) = resolve_reviewer_from_detail(db, Some(caller_bot_id), &det)? else {
+        return Ok(Err(REQUIRE_REVIEWER.into()));
+    };
+    Ok(Ok((label, det)))
 }
 
 fn validate_detail(raw: Option<&str>) -> Result<Option<String>, String> {
@@ -877,7 +1086,21 @@ fn open_filtered(
          FROM bot_todos t
          JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
          WHERE t.bot = ?1
-           AND (?2 OR t.source IN ('user', 'bot') OR (?3 AND t.source = 'external'))
+           AND (
+               ?2
+               OR t.source IN ('user', 'bot')
+               OR (?3 AND t.source = 'external')
+               OR (
+                   t.source = 'helper'
+                   AND t.status = 'in_progress'
+                   AND EXISTS (
+                       SELECT 1 FROM bot_todo_status_cleanups c
+                       WHERE c.todo_id = t.id
+                         AND c.new_status = 'in_progress'
+                         AND c.batch != 'sweep_48h_helper_in_review'
+                   )
+               )
+           )
            AND t.status IN ('failed', 'in_review', 'in_progress', 'queued')
          ORDER BY
            CASE t.status
@@ -915,7 +1138,20 @@ fn grouped_todos(
         "WITH RECURSIVE open_todos AS (
              SELECT t.id FROM bot_todos t
              JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
-             WHERE (?3 IS NULL OR t.bot = ?3) AND t.source IN ('user', 'bot', 'external')
+             WHERE (?3 IS NULL OR t.bot = ?3)
+               AND (
+                   t.source IN ('user', 'bot', 'external')
+                   OR (
+                       t.source = 'helper'
+                       AND t.status = 'in_progress'
+                       AND EXISTS (
+                           SELECT 1 FROM bot_todo_status_cleanups c
+                           WHERE c.todo_id = t.id
+                             AND c.new_status = 'in_progress'
+                             AND c.batch != 'sweep_48h_helper_in_review'
+                       )
+                   )
+               )
                AND t.status NOT IN ('done', 'dismissed')
          ),
          visible(id) AS (
@@ -1005,6 +1241,7 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         depth: usize,
         children: &BTreeMap<Option<i64>, Vec<&BotTodo>>,
         progress: &BTreeMap<i64, (usize, usize)>,
+        legacy_review_ids: &HashSet<i64>,
         lines: &mut Vec<String>,
     ) {
         let status = match todo.status.as_str() {
@@ -1044,6 +1281,9 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         if let Some(detail) = &todo.detail {
             line.push_str(&format!(" — {detail}"));
         }
+        if todo.status == "in_review" && legacy_review_ids.contains(&todo.id) {
+            line.push_str(" [legacy in_review: no person Approve button — verify & todo_done, todo_start, or todo_review --reviewer NAME]");
+        }
         if todo.source == "external"
             && let Some(url) = &todo.source_url
         {
@@ -1051,11 +1291,25 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         }
         lines.push(line);
         for child in nested {
-            render(child, depth + 1, children, progress, lines);
+            render(child, depth + 1, children, progress, legacy_review_ids, lines);
+        }
+    }
+    let mut legacy_review_ids = HashSet::new();
+    for todo in &items {
+        if todo.status == "in_review" && matches!(todo.source.as_str(), "bot" | "user") {
+            let named = todo
+                .detail
+                .as_deref()
+                .map(|d| has_named_agent_reviewer(db, Some(&bot.id), d))
+                .transpose()?
+                .unwrap_or(false);
+            if !named {
+                legacy_review_ids.insert(todo.id);
+            }
         }
     }
     for todo in children.get(&None).into_iter().flatten() {
-        render(todo, 0, &children, &progress, &mut lines);
+        render(todo, 0, &children, &progress, &legacy_review_ids, &mut lines);
     }
     if truncated {
         lines.push(format!("Todo list truncated to {LIST_TEXT_LIMIT} items."));
@@ -1650,7 +1904,7 @@ fn apply_review_verdict(
 
     let (status, detail, completed_ms) = match verdict {
         ReviewVerdict::Pass => ("done", REVIEW_PASS_DETAIL, Some(now_ms)),
-        ReviewVerdict::Concerns => ("in_review", REVIEW_CONCERNS_DETAIL, None),
+        ReviewVerdict::Concerns => ("in_progress", REVIEW_CONCERNS_DETAIL, None),
         ReviewVerdict::Fail => ("failed", REVIEW_FAIL_DETAIL, None),
     };
     let changed = db.execute(
@@ -1704,6 +1958,1157 @@ pub(crate) fn on_helper_replied(
         )?
     };
     Ok(changed > 0)
+}
+
+/// Returns the stored review verdict for a helper todo, consulting both the latest chained
+/// review helper's reply in `helper_replies` (parsed via `parse_review_verdict`) and the todo's
+/// `detail` text. A `CONCERNS` or `FAIL` verdict from either source is returned conservatively.
+fn stored_helper_review_verdict(
+    db: &Connection,
+    helper_launch: i64,
+    detail: Option<&str>,
+) -> rusqlite::Result<Option<ReviewVerdict>> {
+    let chain_reply: Option<String> = db
+        .prepare_cached(
+            "SELECT r.text
+             FROM helper_review_chains c
+             JOIN journal j ON j.id = c.review_launch
+             JOIN helper_replies r ON r.reply_for = j.launch_key
+             WHERE c.source_launch = ?1
+               AND c.review_launch IS NOT NULL
+             ORDER BY r.id DESC
+             LIMIT 1",
+        )?
+        .query_row([helper_launch], |r| r.get(0))
+        .optional()?;
+    let chain_verdict = chain_reply.as_deref().and_then(parse_review_verdict);
+    let detail_lower = detail.unwrap_or("").to_ascii_lowercase();
+    let detail_fail = detail_lower.contains("review fail");
+    let detail_concerns = detail_lower.contains("review concerns");
+
+    if matches!(chain_verdict, Some(ReviewVerdict::Fail)) || detail_fail {
+        Ok(Some(ReviewVerdict::Fail))
+    } else if matches!(chain_verdict, Some(ReviewVerdict::Concerns)) || detail_concerns {
+        Ok(Some(ReviewVerdict::Concerns))
+    } else {
+        Ok(chain_verdict)
+    }
+}
+
+fn reopen_detail_for_verdict(verdict: ReviewVerdict, current: Option<&str>) -> String {
+    let trimmed = current.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() || trimmed == REVIEW_AWAITING_DETAIL {
+        match verdict {
+            ReviewVerdict::Fail => REVIEW_FAIL_DETAIL.to_owned(),
+            ReviewVerdict::Concerns => REVIEW_CONCERNS_DETAIL.to_owned(),
+            ReviewVerdict::Pass => trimmed.to_owned(),
+        }
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn notify_dismissal_unblocks(
+    db: &Connection,
+    bot_id: &str,
+    todo_id: i64,
+    parent_id: Option<i64>,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let unblocks_dependent: bool = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM bot_todo_deps d
+             JOIN bot_todos t ON t.id = d.todo_id
+             WHERE d.depends_on_id = ?1 AND t.bot = ?2 AND t.status = 'queued'
+               AND NOT EXISTS (
+                   SELECT 1 FROM bot_todo_deps d2
+                   JOIN bot_todos p ON p.id = d2.depends_on_id
+                   WHERE d2.todo_id = t.id AND p.status NOT IN ('done', 'dismissed')
+               )
+         )",
+        params![todo_id, bot_id],
+        |r| r.get(0),
+    )?;
+    let unblocks_parent = if let Some(pid) = parent_id {
+        let open_child: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_todos WHERE bot = ?1 AND parent_id = ?2
+             AND status NOT IN ('done', 'dismissed'))",
+            params![bot_id, pid],
+            |r| r.get(0),
+        )?;
+        !open_child && one(db, bot_id, pid)?.is_some_and(|p| actionable(&p))
+    } else {
+        false
+    };
+    if unblocks_dependent || unblocks_parent {
+        let _ = super::missions::reset_backoff(db, bot_id, now_ms);
+    }
+    Ok(())
+}
+
+/// Handles a helper's `in_review` todo when the parent bot has processed the helper's answer
+/// (`bot_outbox.state = 'typed' AND outcome = 'replied'`), unless the parent reopened or flagged
+/// the todo during that turn or a newer followup/review chain is still open:
+/// - If the review verdict is `CONCERNS` or `FAIL` (from stored review reply or detail), the todo
+///   is NEVER closed; it moves `in_review` -> `in_progress` back to the owning bot.
+/// - Otherwise it closes as `dismissed` with detail `"absorbed by parent"` (not `done`).
+pub(crate) fn on_helper_followup_replied(
+    db: &Connection,
+    outbox_id: i64,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    let turn_start_ms: Option<i64> = db
+        .prepare_cached(
+            "SELECT coalesce(typed_ms, created_ms) FROM bot_outbox
+             WHERE id = ?1 AND state = 'typed' AND outcome = 'replied'",
+        )?
+        .query_row([outbox_id], |r| r.get(0))
+        .optional()?;
+    let Some(turn_start_ms) = turn_start_ms else {
+        return Ok(0);
+    };
+    let mut stmt = db.prepare_cached(
+        "SELECT id, bot, helper_launch, detail, parent_id
+         FROM bot_todos
+         WHERE source = 'helper'
+           AND status = 'in_review'
+           AND helper_launch IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM helper_review_chains c
+               WHERE c.source_launch = bot_todos.helper_launch
+                 AND c.state IN ('pending', 'running')
+           )
+           AND (
+               EXISTS (
+                   SELECT 1 FROM helper_followups f
+                   WHERE f.launch = bot_todos.helper_launch
+                     AND f.cancelled = 0
+                     AND f.outbox = ?1
+                     AND NOT EXISTS (
+                         SELECT 1 FROM helper_followups f2
+                         WHERE f2.launch = bot_todos.helper_launch
+                           AND f2.cancelled = 0
+                           AND f2.task > f.task
+                     )
+               )
+               OR EXISTS (
+                   SELECT 1 FROM helper_review_chains c
+                   JOIN helper_followups f ON f.launch = c.review_launch
+                   WHERE c.source_launch = bot_todos.helper_launch
+                     AND c.state = 'completed'
+                     AND f.cancelled = 0
+                     AND f.outbox = ?1
+                     AND NOT EXISTS (
+                         SELECT 1 FROM helper_followups f2
+                         WHERE f2.launch = c.review_launch
+                           AND f2.cancelled = 0
+                           AND f2.task > f.task
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM helper_followups fd
+                         LEFT JOIN bot_outbox od ON od.id = fd.outbox
+                         WHERE fd.launch = bot_todos.helper_launch
+                           AND fd.cancelled = 0
+                           AND (fd.outbox IS NULL OR od.state != 'typed' OR coalesce(od.outcome, '') != 'replied')
+                     )
+               )
+           )
+           AND (
+               updated_ms < ?2
+               OR (updated_ms = ?2 AND coalesce(detail, '') IN ('', ?3, ?4, ?5))
+           )",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![
+                outbox_id,
+                turn_start_ms,
+                REVIEW_AWAITING_DETAIL,
+                REVIEW_CONCERNS_DETAIL,
+                REVIEW_FAIL_DETAIL
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut changed = 0;
+    for (id, bot_id, helper_launch, detail, parent_id) in rows {
+        let verdict = stored_helper_review_verdict(db, helper_launch, detail.as_deref())?;
+        if let Some(v @ (ReviewVerdict::Concerns | ReviewVerdict::Fail)) = verdict {
+            let next_detail = reopen_detail_for_verdict(v, detail.as_deref());
+            changed += db.execute(
+                "UPDATE bot_todos
+                 SET status = 'in_progress', detail = ?2, updated_ms = ?3, completed_ms = NULL
+                 WHERE id = ?1 AND status = 'in_review'",
+                params![id, next_detail, now_ms],
+            )?;
+        } else {
+            let updated = db.execute(
+                "UPDATE bot_todos
+                 SET status = 'dismissed', detail = ?2, updated_ms = ?3
+                 WHERE id = ?1 AND status = 'in_review'",
+                params![id, ABSORBED_BY_PARENT_REASON, now_ms],
+            )?;
+            if updated > 0 {
+                changed += updated;
+                notify_dismissal_unblocks(db, &bot_id, id, parent_id, now_ms)?;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HelperInReviewOutcome {
+    DismissAbsorbedByParent {
+        reason: &'static str,
+    },
+    DismissByAge {
+        reason: &'static str,
+        detail: String,
+    },
+    ReopenReviewToBot {
+        verdict: ReviewVerdict,
+        next_detail: String,
+        reason: &'static str,
+    },
+    LeaveOpen {
+        reason: &'static str,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HelperCleanupMode {
+    Sweep48h { window_cutoff_ms: i64 },
+    OneTime { concerns_cutoff_ms: i64, run_ms: i64 },
+}
+
+#[derive(Clone, Debug)]
+struct HelperInReviewRow {
+    id: i64,
+    bot: String,
+    status: String,
+    detail: Option<String>,
+    updated_ms: i64,
+    completed_ms: Option<i64>,
+    parent_id: Option<i64>,
+    outcome: HelperInReviewOutcome,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HelperCleanupReport {
+    pub cutoff_ms: i64,
+    pub total_helper_in_review: usize,
+    pub outcomes: BTreeMap<String, Vec<i64>>,
+    pub counts: BTreeMap<String, usize>,
+    pub row_updated_ms: BTreeMap<i64, i64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct HelperCleanupExpect {
+    cutoff_ms: i64,
+    row_updated_ms: BTreeMap<i64, i64>,
+    #[serde(default)]
+    outcomes: BTreeMap<String, Vec<i64>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CleanupAddedTodo {
+    pub bot: String,
+    pub todo_id: i64,
+    pub title: String,
+    pub count: usize,
+    pub dismissed_ids: Vec<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HelperCleanupUndoResult {
+    pub restored: usize,
+    pub removed_added: usize,
+    pub kept_added: usize,
+}
+
+fn format_utc_date(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap_or_default()
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+fn dismiss_by_age_detail(run_ms: i64) -> String {
+    format!(
+        "review CONCERNS, closed by age {}, fix not verified",
+        format_utc_date(run_ms)
+    )
+}
+
+fn rollup_todo_title(count: usize) -> String {
+    format!("Check {count} old review findings")
+}
+
+fn format_rollup_todo_detail(ids: &[i64], ids_out_path: &std::path::Path) -> String {
+    let tokens: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+    let full = format!("ids {}{ROLLUP_DETAIL_SUFFIX}", tokens.join(", "));
+    if full.chars().count() <= DETAIL_MAX_CHARS {
+        return full;
+    }
+
+    let full_label = ids_out_path.display().to_string();
+    let short_label = ids_out_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| full_label.clone());
+
+    for label in [full_label.as_str(), short_label.as_str()] {
+        let mut shown = Vec::new();
+        for (idx, tok) in tokens.iter().enumerate() {
+            shown.push(tok.as_str());
+            let rest = tokens.len() - (idx + 1);
+            let candidate = if rest == 0 {
+                format!("ids {}{ROLLUP_DETAIL_SUFFIX}", shown.join(", "))
+            } else {
+                format!(
+                    "ids {}, +{rest} more in {label}{ROLLUP_DETAIL_SUFFIX}",
+                    shown.join(", ")
+                )
+            };
+            if candidate.chars().count() > DETAIL_MAX_CHARS {
+                shown.pop();
+                break;
+            }
+        }
+        if !shown.is_empty() {
+            let rest = tokens.len() - shown.len();
+            return format!(
+                "ids {}, +{rest} more in {label}{ROLLUP_DETAIL_SUFFIX}",
+                shown.join(", ")
+            );
+        }
+    }
+
+    let fallback = format!(
+        "ids: all {} in {short_label}{ROLLUP_DETAIL_SUFFIX}",
+        tokens.len()
+    );
+    if fallback.chars().count() <= DETAIL_MAX_CHARS {
+        fallback
+    } else {
+        collapse_line(&fallback, DETAIL_MAX_CHARS)
+    }
+}
+
+fn outcome_key(outcome: &HelperInReviewOutcome) -> String {
+    match outcome {
+        HelperInReviewOutcome::DismissAbsorbedByParent { reason } => {
+            format!("dismiss_absorbed_by_parent:{reason}")
+        }
+        HelperInReviewOutcome::DismissByAge { reason, .. } => {
+            format!("dismiss_by_age:{reason}")
+        }
+        HelperInReviewOutcome::ReopenReviewToBot { reason, .. } => {
+            format!("reopen_to_bot:{reason}")
+        }
+        HelperInReviewOutcome::LeaveOpen { reason } => format!("leave_open:{reason}"),
+    }
+}
+
+fn classify_helper_in_review_rows(
+    db: &Connection,
+    mode: HelperCleanupMode,
+) -> rusqlite::Result<Vec<HelperInReviewRow>> {
+    let mut stmt = db.prepare_cached(
+        "WITH candidate AS (
+             SELECT
+                 t.id,
+                 t.bot,
+                 t.status,
+                 t.helper_launch,
+                 t.detail,
+                 t.updated_ms,
+                 t.completed_ms,
+                 t.parent_id,
+                 EXISTS (
+                     SELECT 1 FROM helper_review_chains c
+                     WHERE c.source_launch = t.helper_launch
+                       AND c.state IN ('pending', 'running')
+                 ) AS chain_in_flight,
+                 (
+                     SELECT f.task FROM helper_followups f
+                     WHERE f.launch = t.helper_launch AND f.cancelled = 0
+                     ORDER BY f.task DESC LIMIT 1
+                 ) AS latest_direct_task,
+                 (
+                     SELECT f.task FROM helper_review_chains c
+                     JOIN helper_followups f ON f.launch = c.review_launch AND f.cancelled = 0
+                     WHERE c.source_launch = t.helper_launch AND c.state = 'completed'
+                     ORDER BY f.task DESC LIMIT 1
+                 ) AS latest_chain_task,
+                 EXISTS (
+                     SELECT 1 FROM helper_review_chains c
+                     WHERE c.source_launch = t.helper_launch AND c.state = 'completed'
+                 ) AS has_completed_chain
+             FROM bot_todos t
+             WHERE t.source = 'helper'
+               AND t.status = 'in_review'
+         )
+         SELECT
+             c.id,
+             c.bot,
+             c.status,
+             c.helper_launch,
+             c.detail,
+             c.updated_ms,
+             c.completed_ms,
+             c.parent_id,
+             c.chain_in_flight,
+             c.latest_direct_task,
+             c.latest_chain_task,
+             c.has_completed_chain,
+             od.state,
+             od.outcome,
+             coalesce(od.typed_ms, od.created_ms),
+             oc.state,
+             oc.outcome,
+             coalesce(oc.typed_ms, oc.created_ms)
+         FROM candidate c
+         LEFT JOIN helper_followups fd ON fd.task = c.latest_direct_task
+         LEFT JOIN bot_outbox od ON od.id = fd.outbox
+         LEFT JOIN helper_followups fc ON fc.task = c.latest_chain_task
+         LEFT JOIN bot_outbox oc ON oc.id = fc.outbox
+         ORDER BY c.id",
+    )?;
+    let raw_rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, bool>(8)?,
+                r.get::<_, Option<i64>>(9)?,
+                r.get::<_, Option<i64>>(10)?,
+                r.get::<_, bool>(11)?,
+                r.get::<_, Option<String>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, Option<i64>>(14)?,
+                r.get::<_, Option<String>>(15)?,
+                r.get::<_, Option<String>>(16)?,
+                r.get::<_, Option<i64>>(17)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut out = Vec::with_capacity(raw_rows.len());
+    for (
+        id,
+        bot,
+        status,
+        helper_launch,
+        detail,
+        updated_ms,
+        completed_ms,
+        parent_id,
+        chain_in_flight,
+        latest_direct_task,
+        latest_chain_task,
+        has_completed_chain,
+        direct_state,
+        direct_outcome,
+        direct_ts,
+        chain_state,
+        chain_outcome,
+        chain_ts,
+    ) in raw_rows
+    {
+        let outcome = 'classify: {
+            let Some(launch) = helper_launch else {
+                break 'classify HelperInReviewOutcome::LeaveOpen {
+                    reason: "no_helper_launch",
+                };
+            };
+            if chain_in_flight {
+                break 'classify HelperInReviewOutcome::LeaveOpen {
+                    reason: "review_chain_in_flight",
+                };
+            }
+            let direct_replied = latest_direct_task.is_some()
+                && direct_state.as_deref() == Some("typed")
+                && direct_outcome.as_deref() == Some("replied");
+            let chain_replied = latest_chain_task.is_some()
+                && chain_state.as_deref() == Some("typed")
+                && chain_outcome.as_deref() == Some("replied");
+            let reply_ts = match (direct_ts, chain_ts) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+
+            let all_followups_replied = (latest_direct_task.is_some() || latest_chain_task.is_some())
+                && (latest_direct_task.is_none() || direct_replied)
+                && (!has_completed_chain || chain_replied)
+                && reply_ts.is_some();
+
+            let verdict = stored_helper_review_verdict(db, launch, detail.as_deref())?;
+
+            if !all_followups_replied {
+                let reason = if matches!(direct_state.as_deref(), Some("failed" | "dropped"))
+                    || (has_completed_chain
+                        && matches!(chain_state.as_deref(), Some("failed" | "dropped")))
+                {
+                    "delivery_failed_or_dropped"
+                } else if direct_state.as_deref() == Some("deferred")
+                    || (has_completed_chain && chain_state.as_deref() == Some("deferred"))
+                {
+                    "delivery_deferred"
+                } else if (latest_direct_task.is_some()
+                    && direct_state.as_deref() == Some("typed")
+                    && direct_outcome.is_none())
+                    || (has_completed_chain
+                        && latest_chain_task.is_some()
+                        && chain_state.as_deref() == Some("typed")
+                        && chain_outcome.is_none())
+                {
+                    "parent_never_replied"
+                } else {
+                    "no_active_followup_or_cancelled"
+                };
+                break 'classify HelperInReviewOutcome::LeaveOpen { reason };
+            }
+
+            let reply_ts = reply_ts.unwrap();
+            if let HelperCleanupMode::Sweep48h { window_cutoff_ms } = mode
+                && (updated_ms > window_cutoff_ms || reply_ts > window_cutoff_ms)
+            {
+                break 'classify HelperInReviewOutcome::LeaveOpen {
+                    reason: "within_48h_window",
+                };
+            }
+
+            if let Some(v @ (ReviewVerdict::Concerns | ReviewVerdict::Fail)) = verdict {
+                if v == ReviewVerdict::Concerns
+                    && let HelperCleanupMode::OneTime {
+                        concerns_cutoff_ms,
+                        run_ms,
+                    } = mode
+                    && updated_ms < concerns_cutoff_ms
+                {
+                    break 'classify HelperInReviewOutcome::DismissByAge {
+                        reason: "review_concerns",
+                        detail: dismiss_by_age_detail(run_ms),
+                    };
+                }
+                let reason = match v {
+                    ReviewVerdict::Concerns => "review_concerns",
+                    ReviewVerdict::Fail => "review_fail",
+                    ReviewVerdict::Pass => unreachable!(),
+                };
+                let next_detail = reopen_detail_for_verdict(v, detail.as_deref());
+                break 'classify HelperInReviewOutcome::ReopenReviewToBot {
+                    verdict: v,
+                    next_detail,
+                    reason,
+                };
+            }
+
+            let detail_untouched = matches!(
+                detail.as_deref().unwrap_or(""),
+                "" | REVIEW_AWAITING_DETAIL
+            );
+            if updated_ms > reply_ts || (updated_ms == reply_ts && !detail_untouched) {
+                break 'classify HelperInReviewOutcome::LeaveOpen {
+                    reason: "updated_or_flagged_after_reply",
+                };
+            }
+
+            let reason = if latest_direct_task.is_some() {
+                "parent_followup_replied"
+            } else {
+                "parent_chain_review_replied"
+            };
+            HelperInReviewOutcome::DismissAbsorbedByParent { reason }
+        };
+
+        out.push(HelperInReviewRow {
+            id,
+            bot,
+            status,
+            detail,
+            updated_ms,
+            completed_ms,
+            parent_id,
+            outcome,
+        });
+    }
+    Ok(out)
+}
+
+fn build_cleanup_report(rows: &[HelperInReviewRow], cutoff_ms: i64) -> HelperCleanupReport {
+    let mut outcomes: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let mut row_updated_ms: BTreeMap<i64, i64> = BTreeMap::new();
+    for row in rows {
+        outcomes
+            .entry(outcome_key(&row.outcome))
+            .or_default()
+            .push(row.id);
+        row_updated_ms.insert(row.id, row.updated_ms);
+    }
+    let counts = outcomes
+        .iter()
+        .map(|(k, ids)| (k.clone(), ids.len()))
+        .collect();
+    HelperCleanupReport {
+        cutoff_ms,
+        total_helper_in_review: rows.len(),
+        outcomes,
+        counts,
+        row_updated_ms,
+    }
+}
+
+fn apply_helper_in_review_rows(
+    db: &Connection,
+    rows: &[HelperInReviewRow],
+    batch: &str,
+    now_ms: i64,
+    notify_unblocks: bool,
+) -> rusqlite::Result<(usize, BTreeMap<String, Vec<i64>>)> {
+    let mut changed = 0;
+    let mut dismissed_by_age_by_bot: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for row in rows {
+        let (new_status, new_detail, audit_reason, clear_completed, is_dismiss_by_age) =
+            match &row.outcome {
+                HelperInReviewOutcome::DismissAbsorbedByParent { reason } => (
+                    "dismissed",
+                    ABSORBED_BY_PARENT_REASON,
+                    format!("{ABSORBED_BY_PARENT_REASON} ({reason})"),
+                    false,
+                    false,
+                ),
+                HelperInReviewOutcome::DismissByAge { reason, detail } => (
+                    "dismissed",
+                    detail.as_str(),
+                    format!("dismissed by age ({reason})"),
+                    false,
+                    true,
+                ),
+                HelperInReviewOutcome::ReopenReviewToBot {
+                    next_detail,
+                    reason,
+                    ..
+                } => (
+                    "in_progress",
+                    next_detail.as_str(),
+                    format!("reopened to owning bot ({reason})"),
+                    true,
+                    false,
+                ),
+                HelperInReviewOutcome::LeaveOpen { .. } => continue,
+            };
+        let inserted = db.execute(
+            "INSERT OR IGNORE INTO bot_todo_status_cleanups (
+                 todo_id, batch, prev_status, new_status, prev_detail,
+                 prev_updated_ms, prev_completed_ms, reason, cleaned_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                row.id,
+                batch,
+                row.status,
+                new_status,
+                row.detail,
+                row.updated_ms,
+                row.completed_ms,
+                audit_reason,
+                now_ms
+            ],
+        )?;
+        // Never overwrite saved old values or re-apply to a row already tracked in the audit table.
+        if inserted == 0 {
+            continue;
+        }
+        let updated = if clear_completed {
+            db.execute(
+                "UPDATE bot_todos
+                 SET status = ?2, detail = ?3, updated_ms = ?4, completed_ms = NULL
+                 WHERE id = ?1 AND status = 'in_review' AND updated_ms = ?5",
+                params![row.id, new_status, new_detail, now_ms, row.updated_ms],
+            )?
+        } else {
+            db.execute(
+                "UPDATE bot_todos
+                 SET status = ?2, detail = ?3, updated_ms = ?4
+                 WHERE id = ?1 AND status = 'in_review' AND updated_ms = ?5",
+                params![row.id, new_status, new_detail, now_ms, row.updated_ms],
+            )?
+        };
+        if updated > 0 {
+            changed += updated;
+            if is_dismiss_by_age {
+                dismissed_by_age_by_bot
+                    .entry(row.bot.clone())
+                    .or_default()
+                    .push(row.id);
+            }
+            if notify_unblocks && new_status == "dismissed" {
+                notify_dismissal_unblocks(db, &row.bot, row.id, row.parent_id, now_ms)?;
+            }
+        }
+    }
+    Ok((changed, dismissed_by_age_by_bot))
+}
+
+/// Sweeps `source = 'helper'` `in_review` todos older than 48 h whose parent processed the
+/// helper's answer (`state = 'typed' AND outcome = 'replied'`) more than 48 h ago:
+/// - `CONCERNS` / `FAIL` review results are NEVER closed; they reopen to `in_progress` for the
+///   owning bot.
+/// - Other eligible rows close as `dismissed` with recorded reason `"absorbed by parent"`.
+/// Records audit/undo metadata in `bot_todo_status_cleanups` via `INSERT OR IGNORE` so a second
+/// run never overwrites saved old values.
+pub(crate) fn sweep_stale_helper_in_review(
+    db: &Connection,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    let cutoff = now_ms.saturating_sub(STALE_HELPER_IN_REVIEW_MS);
+    // Tasks from before this feature wait for the manual command (backup and id list first).
+    let after_todo_id: i64 = db.query_row(
+        "SELECT after_todo_id FROM bot_todo_sweep_start WHERE id = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut rows = classify_helper_in_review_rows(
+        db,
+        HelperCleanupMode::Sweep48h {
+            window_cutoff_ms: cutoff,
+        },
+    )?;
+    rows.retain(|row| row.id > after_todo_id);
+    let (changed, _) = apply_helper_in_review_rows(db, &rows, SWEEP_HELPER_BATCH, now_ms, true)?;
+    Ok(changed)
+}
+
+/// Dry-run classification for the standalone one-time cleanup command (read-only).
+pub(crate) fn cleanup_helper_in_review_dry_run(
+    db: &Connection,
+    cutoff_ms: i64,
+    now_ms: i64,
+) -> rusqlite::Result<HelperCleanupReport> {
+    let rows = classify_helper_in_review_rows(
+        db,
+        HelperCleanupMode::OneTime {
+            concerns_cutoff_ms: cutoff_ms,
+            run_ms: now_ms,
+        },
+    )?;
+    Ok(build_cleanup_report(&rows, cutoff_ms))
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct HelperCleanupApplyResult {
+    pub batch: String,
+    pub applied_ms: i64,
+    pub cutoff_ms: i64,
+    pub backup_path: String,
+    pub ids_path: String,
+    pub changed: usize,
+    pub added_todos: Vec<CleanupAddedTodo>,
+    pub skipped_ids: Vec<i64>,
+    pub report: HelperCleanupReport,
+}
+
+/// Applies the one-time helper `in_review` cleanup:
+/// 1. Creates a full SQLite backup via `VACUUM INTO` BEFORE modifying any rows.
+/// 2. Ensures cleanup audit tables exist and applies transitions in a transaction using
+///    `INSERT OR IGNORE` so a second run never overwrites saved old values.
+/// 3. For each bot with rows dismissed by age (`dismiss_by_age:review_concerns`), inserts at most
+///    ONE passive queued rollup todo tracked in `bot_todo_cleanup_added` (never wakes the bot).
+/// 4. Writes the affected ID list per outcome (no message texts) to `ids_out_path`.
+pub(crate) fn cleanup_helper_in_review_apply(
+    db_path: &std::path::Path,
+    backup_path: &std::path::Path,
+    ids_out_path: &std::path::Path,
+    batch: &str,
+    cutoff_ms: Option<i64>,
+    expect_path: Option<&std::path::Path>,
+    now_ms: i64,
+) -> Result<HelperCleanupApplyResult, Box<dyn std::error::Error>> {
+    if batch == SWEEP_HELPER_BATCH {
+        return Err(format!("Batch name {SWEEP_HELPER_BATCH:?} is reserved for the 48h sweep.").into());
+    }
+    let expect: Option<HelperCleanupExpect> = match expect_path {
+        Some(path) => {
+            let raw = std::fs::read_to_string(path)?;
+            Some(serde_json::from_str(&raw)?)
+        }
+        None => None,
+    };
+    let effective_cutoff_ms = match (cutoff_ms, &expect) {
+        (Some(c), Some(exp)) if c != exp.cutoff_ms => {
+            return Err(format!(
+                "--cutoff-ms ({c}) does not match --expect-file cutoff_ms ({}).",
+                exp.cutoff_ms
+            )
+            .into());
+        }
+        (Some(c), _) => c,
+        (None, Some(exp)) => exp.cutoff_ms,
+        (None, None) => now_ms.saturating_sub(CLEANUP_CONCERNS_CUTOFF_MS),
+    };
+
+    if let Some(parent) = backup_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = ids_out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    if backup_path.exists() {
+        return Err(format!(
+            "Refusing to overwrite existing backup file: {}",
+            backup_path.display()
+        )
+        .into());
+    }
+
+    let db = Connection::open(db_path)?;
+    db.busy_timeout(std::time::Duration::from_secs(30))?;
+    db.pragma_update(None, "foreign_keys", "ON")?;
+    // Step 1: backup FIRST before any write.
+    let backup_str = backup_path
+        .to_str()
+        .ok_or("Backup path must be valid UTF-8.")?;
+    db.execute("VACUUM INTO ?1", [backup_str])?;
+    if !backup_path.exists() || std::fs::metadata(backup_path)?.len() == 0 {
+        return Err("Database backup failed to produce a non-empty file.".into());
+    }
+
+    // Step 2: ensure audit tables exist and apply inside an immediate transaction.
+    db.execute_batch(include_str!("../migrate-helper-in-review-cleanup.sql"))?;
+    let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
+    let classified = classify_helper_in_review_rows(
+        &tx,
+        HelperCleanupMode::OneTime {
+            concerns_cutoff_ms: effective_cutoff_ms,
+            run_ms: now_ms,
+        },
+    )?;
+
+    let mut skipped_ids = Vec::new();
+    let rows = if let Some(exp) = &expect {
+        let mut kept = Vec::with_capacity(classified.len());
+        let mut kept_actionable_ids = HashSet::new();
+        for row in classified {
+            if matches!(row.outcome, HelperInReviewOutcome::LeaveOpen { .. }) {
+                kept.push(row);
+                continue;
+            }
+            if exp.row_updated_ms.get(&row.id) == Some(&row.updated_ms) {
+                kept_actionable_ids.insert(row.id);
+                kept.push(row);
+            } else {
+                skipped_ids.push(row.id);
+            }
+        }
+        for (key, ids) in &exp.outcomes {
+            if key.starts_with("leave_open:") {
+                continue;
+            }
+            for &id in ids {
+                if !kept_actionable_ids.contains(&id) {
+                    skipped_ids.push(id);
+                }
+            }
+        }
+        skipped_ids.sort_unstable();
+        skipped_ids.dedup();
+        kept
+    } else {
+        classified
+    };
+
+    let report = build_cleanup_report(&rows, effective_cutoff_ms);
+    let (changed, dismissed_by_age_by_bot) =
+        apply_helper_in_review_rows(&tx, &rows, batch, now_ms, false)?;
+
+    let mut added_todos = Vec::new();
+    for (bot, mut ids) in dismissed_by_age_by_bot {
+        ids.sort_unstable();
+        let already_added: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_todo_cleanup_added WHERE batch = ?1 AND bot = ?2)",
+            params![batch, bot],
+            |r| r.get(0),
+        )?;
+        if already_added {
+            continue;
+        }
+        let title = rollup_todo_title(ids.len());
+        let detail = format_rollup_todo_detail(&ids, ids_out_path);
+        let order = next_order(&tx, &bot, None, None, None)?;
+        let todo_id: i64 = tx.query_row(
+            "INSERT INTO bot_todos (bot, title, status, source, detail, created_ms, updated_ms, sort_order)
+             VALUES (?1, ?2, 'queued', 'bot', ?3, ?4, ?4, ?5)
+             RETURNING id",
+            params![bot, title, detail, now_ms, order],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO bot_todo_cleanup_added (todo_id, batch, bot, title, detail, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![todo_id, batch, bot, title, detail, now_ms],
+        )?;
+        added_todos.push(CleanupAddedTodo {
+            bot,
+            todo_id,
+            title,
+            count: ids.len(),
+            dismissed_ids: ids,
+        });
+    }
+    tx.commit()?;
+
+    // Step 3: write affected ID list per outcome (counts + IDs only, never message texts).
+    let result = HelperCleanupApplyResult {
+        batch: batch.to_owned(),
+        applied_ms: now_ms,
+        cutoff_ms: effective_cutoff_ms,
+        backup_path: backup_path.display().to_string(),
+        ids_path: ids_out_path.display().to_string(),
+        changed,
+        added_todos,
+        skipped_ids,
+        report,
+    };
+    let json = serde_json::to_string_pretty(&result)?;
+    std::fs::write(ids_out_path, json)?;
+    Ok(result)
+}
+
+/// Undoes a cleanup or sweep batch by restoring `status`, `detail`, `updated_ms`, and
+/// `completed_ms` from `bot_todo_status_cleanups`, then removing those restored audit rows,
+/// and removing any added rollup todos from `bot_todo_cleanup_added` only if nobody touched them.
+/// A task that changed after the cleanup keeps its newer state and its audit row.
+pub(crate) fn cleanup_helper_in_review_undo(
+    db: &Connection,
+    batch: &str,
+) -> rusqlite::Result<HelperCleanupUndoResult> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    const UNCHANGED: &str = "SELECT c.todo_id FROM bot_todo_status_cleanups c
+         JOIN bot_todos t ON t.id = c.todo_id
+         WHERE c.batch = ?1 AND t.status = c.new_status AND t.updated_ms = c.cleaned_ms";
+    let ids = tx
+        .prepare(UNCHANGED)?
+        .query_map([batch], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut restored = 0;
+    for id in ids {
+        restored += tx.execute(
+            "UPDATE bot_todos
+             SET status = (SELECT prev_status FROM bot_todo_status_cleanups WHERE todo_id = bot_todos.id AND batch = ?1),
+                 detail = (SELECT prev_detail FROM bot_todo_status_cleanups WHERE todo_id = bot_todos.id AND batch = ?1),
+                 updated_ms = (SELECT prev_updated_ms FROM bot_todo_status_cleanups WHERE todo_id = bot_todos.id AND batch = ?1),
+                 completed_ms = (SELECT prev_completed_ms FROM bot_todo_status_cleanups WHERE todo_id = bot_todos.id AND batch = ?1)
+             WHERE id = ?2",
+            params![batch, id],
+        )?;
+        tx.execute(
+            "DELETE FROM bot_todo_status_cleanups WHERE batch = ?1 AND todo_id = ?2",
+            params![batch, id],
+        )?;
+    }
+
+    let has_added_table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_todo_cleanup_added')",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut removed_added = 0;
+    let mut kept_added = 0;
+    if has_added_table {
+        let total_added: usize = tx.query_row(
+            "SELECT count(*) FROM bot_todo_cleanup_added WHERE batch = ?1",
+            [batch],
+            |r| r.get(0),
+        )?;
+        let untouched_added: Vec<i64> = tx
+            .prepare(
+                "SELECT a.todo_id FROM bot_todo_cleanup_added a
+                 JOIN bot_todos t ON t.id = a.todo_id
+                 WHERE a.batch = ?1
+                   AND t.status = 'queued'
+                   AND t.updated_ms = a.created_ms
+                   AND t.title = a.title
+                   AND coalesce(t.detail, '') = coalesce(a.detail, '')
+                   AND t.eta IS NULL
+                   AND t.parent_id IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM bot_todo_deps d WHERE d.todo_id = t.id OR d.depends_on_id = t.id)
+                   AND NOT EXISTS (SELECT 1 FROM bot_todos c WHERE c.parent_id = t.id)",
+            )?
+            .query_map([batch], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in untouched_added {
+            removed_added += tx.execute("DELETE FROM bot_todos WHERE id = ?1", [id])?;
+            tx.execute(
+                "DELETE FROM bot_todo_cleanup_added WHERE batch = ?1 AND todo_id = ?2",
+                params![batch, id],
+            )?;
+        }
+        kept_added = total_added.saturating_sub(removed_added);
+    }
+    tx.commit()?;
+    Ok(HelperCleanupUndoResult {
+        restored,
+        removed_added,
+        kept_added,
+    })
+}
+
+/// Standalone CLI command: `swarmhub-herdr cleanup-helper-todos --dry-run | --apply | --undo`.
+/// Never runs automatically on server startup or inside migrations.
+pub(crate) fn cleanup_cli() -> Result<(), Box<dyn std::error::Error>> {
+    const USAGE: &str = "Usage:\n  swarmhub-herdr cleanup-helper-todos --dry-run [--db PATH] [--cutoff-ms N]\n  swarmhub-herdr cleanup-helper-todos --apply [--db PATH] [--cutoff-ms N] [--expect-file PATH] [--backup PATH] [--ids-out PATH] [--batch NAME]\n  swarmhub-herdr cleanup-helper-todos --undo [--db PATH] [--batch NAME]";
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let mut mode: Option<&str> = None;
+    let mut db_path: Option<std::path::PathBuf> = None;
+    let mut backup_path: Option<std::path::PathBuf> = None;
+    let mut ids_out_path: Option<std::path::PathBuf> = None;
+    let mut expect_path: Option<std::path::PathBuf> = None;
+    let mut cutoff_ms: Option<i64> = None;
+    let mut batch = CLEANUP_HELPER_BATCH.to_owned();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dry-run" => mode = Some("dry-run"),
+            "--apply" => mode = Some("apply"),
+            "--undo" => mode = Some("undo"),
+            "--db" => {
+                i += 1;
+                db_path = Some(std::path::PathBuf::from(
+                    args.get(i).ok_or("--db requires a path")?,
+                ));
+            }
+            "--cutoff-ms" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--cutoff-ms requires an integer")?;
+                cutoff_ms = Some(
+                    raw.parse::<i64>()
+                        .map_err(|_| format!("Invalid --cutoff-ms value: {raw}"))?,
+                );
+            }
+            "--expect-file" => {
+                i += 1;
+                expect_path = Some(std::path::PathBuf::from(
+                    args.get(i).ok_or("--expect-file requires a path")?,
+                ));
+            }
+            "--backup" => {
+                i += 1;
+                backup_path = Some(std::path::PathBuf::from(
+                    args.get(i).ok_or("--backup requires a path")?,
+                ));
+            }
+            "--ids-out" => {
+                i += 1;
+                ids_out_path = Some(std::path::PathBuf::from(
+                    args.get(i).ok_or("--ids-out requires a path")?,
+                ));
+            }
+            "--batch" => {
+                i += 1;
+                batch = args.get(i).ok_or("--batch requires a name")?.clone();
+            }
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            other => return Err(format!("Unknown argument: {other}\n{USAGE}").into()),
+        }
+        i += 1;
+    }
+
+    let Some(mode) = mode else {
+        return Err(format!("Specify one of --dry-run, --apply, or --undo.\n{USAGE}").into());
+    };
+    let db_path = match db_path {
+        Some(p) => p,
+        None => crate::history::History::default_db_path()?,
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+
+    match mode {
+        "dry-run" => {
+            let db = Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let effective_cutoff_ms =
+                cutoff_ms.unwrap_or_else(|| now_ms.saturating_sub(CLEANUP_CONCERNS_CUTOFF_MS));
+            let report = cleanup_helper_in_review_dry_run(&db, effective_cutoff_ms, now_ms)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        "apply" => {
+            let base_dir = db_path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let backup_path = backup_path.unwrap_or_else(|| {
+                base_dir
+                    .join("backups")
+                    .join(format!("workspace-before-helper-todo-cleanup-{now_ms}.sqlite3"))
+            });
+            let ids_out_path = ids_out_path.unwrap_or_else(|| {
+                base_dir
+                    .join("backups")
+                    .join(format!("helper-todo-cleanup-{now_ms}-ids.json"))
+            });
+            let result = cleanup_helper_in_review_apply(
+                &db_path,
+                &backup_path,
+                &ids_out_path,
+                &batch,
+                cutoff_ms,
+                expect_path.as_deref(),
+                now_ms,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        "undo" => {
+            let db = Connection::open(&db_path)?;
+            db.busy_timeout(std::time::Duration::from_secs(30))?;
+            db.pragma_update(None, "foreign_keys", "ON")?;
+            let undo = cleanup_helper_in_review_undo(&db, &batch)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "batch": batch,
+                    "restored": undo.restored,
+                    "removed_added": undo.removed_added,
+                    "kept_added": undo.kept_added,
+                }))?
+            );
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
 }
 
 /// Re-opens a helper's auto-tracked todo to `in_progress` if a follow-up task is sent via `helper send`.
@@ -2176,6 +3581,7 @@ fn close_handoff_todos(
 
 /// Marks the bot's open linked hand-off todo(s) `done` when the hand-off is replied to.
 /// Clean idempotent no-op if already closed or never created.
+#[cfg(test)]
 pub(crate) fn on_handoff_replied(
     db: &Connection,
     bot_id: &str,
@@ -2271,6 +3677,10 @@ fn actionable_candidates(db: &Connection, bot: &str) -> rusqlite::Result<Vec<(i6
     db.prepare_cached(
         "SELECT t.id, t.status FROM bot_todos t WHERE t.bot=?1 AND t.source IN ('user','bot')
            AND t.status IN ('in_progress','queued')
+           AND NOT EXISTS (
+               SELECT 1 FROM bot_todo_cleanup_added a
+               WHERE a.todo_id = t.id AND t.status = 'queued' AND t.updated_ms = a.created_ms
+           )
            AND (t.status='in_progress' OR NOT EXISTS (
                SELECT 1 FROM bot_todo_deps d JOIN bot_todos p ON p.id=d.depends_on_id
                WHERE d.todo_id=t.id AND p.status NOT IN ('done','dismissed')))
@@ -2703,7 +4113,11 @@ fn last_cleanup_ms(db: &Connection, bot: &str) -> rusqlite::Result<i64> {
 fn has_open_non_helper_todos(db: &Connection, bot: &str) -> rusqlite::Result<bool> {
     db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM bot_todos
-         WHERE bot=?1 AND source IN ('user','bot') AND status IN ('queued','in_progress','in_review','failed'))",
+         WHERE bot=?1 AND source IN ('user','bot') AND status IN ('queued','in_progress','in_review','failed')
+           AND NOT EXISTS (
+               SELECT 1 FROM bot_todo_cleanup_added a
+               WHERE a.todo_id = bot_todos.id AND bot_todos.status = 'queued' AND bot_todos.updated_ms = a.created_ms
+           ))",
     )?
     .query_row([bot], |r| r.get(0))
 }
@@ -2733,10 +4147,11 @@ fn prompt(db: &Connection, todo: &BotTodo, include_cleanup: bool) -> rusqlite::R
     }
     text.push_str(
         "\nCheck todo_list and execute the current ready leaf. Use helpers for work over 30s. \
-        Use todo_done after verification, todo_dismiss if obsolete, todo_review for person approval, \
-        or todo_fail with a reason if blocked. After each closure or pause immediately take the next \
-        ready Todo (in_progress first, then todo_start unblocked queued by sort_order and id). \
-        Keep going until no actionable Todos remain.",
+        Verify and close completed work with todo_done, todo_dismiss if obsolete, todo_review only \
+        for verification by another bot, Jarvis, or a review helper (naming that reviewer; never for \
+        person approval), or todo_fail with a reason if blocked. After each closure or pause \
+        immediately take the next ready Todo (in_progress first, then todo_start unblocked queued \
+        by sort_order and id). Keep going until no actionable Todos remain.",
     );
     Ok(text)
 }
@@ -2876,7 +4291,9 @@ fn next_count(
     let progress: i64 = ctx
         .db
         .prepare_cached(
-            "SELECT max(coalesce((SELECT max(updated_ms) FROM bot_todos WHERE bot=b.id AND source!='external'),0),
+            "SELECT max(coalesce((SELECT max(updated_ms) FROM bot_todos WHERE bot=b.id AND source!='external'
+                    AND NOT EXISTS (SELECT 1 FROM bot_todo_cleanup_added a WHERE a.todo_id = bot_todos.id AND bot_todos.updated_ms = a.created_ms)
+                    AND NOT EXISTS (SELECT 1 FROM bot_todo_status_cleanups c WHERE c.todo_id = bot_todos.id AND bot_todos.updated_ms = c.cleaned_ms)),0),
                     coalesce((SELECT max(j.at_ms) FROM journal p CROSS JOIN helpers h ON h.parent_key=p.launch_key
                         CROSS JOIN journal j ON j.id=h.launch WHERE p.agent=b.agent_name
                         AND p.launch_key IS NOT NULL AND j.state!='not_sent'),0))
@@ -2893,7 +4310,9 @@ fn next_count(
         && ctx
             .db
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM bot_todos WHERE bot=?1 AND source!='external' AND updated_ms=?2 AND updated_ms>created_ms)",
+                "SELECT EXISTS(SELECT 1 FROM bot_todos WHERE bot=?1 AND source!='external' AND updated_ms=?2 AND updated_ms>created_ms
+                    AND NOT EXISTS (SELECT 1 FROM bot_todo_cleanup_added a WHERE a.todo_id = bot_todos.id AND bot_todos.updated_ms = a.created_ms)
+                    AND NOT EXISTS (SELECT 1 FROM bot_todo_status_cleanups c WHERE c.todo_id = bot_todos.id AND bot_todos.updated_ms = c.cleaned_ms))",
             )?
             .query_row(params![todo.bot_id, progress], |r| r.get::<_, bool>(0))?
     {
@@ -2908,6 +4327,20 @@ fn next_count(
 /// receipt commit together, including across simultaneous desk ticks.
 pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
     let db = ctx.db;
+    let last_sweep: i64 = db
+        .prepare_cached("SELECT value FROM bot_state WHERE key = ?1")?
+        .query_row([STALE_HELPER_SWEEP_STATE_KEY], |r| r.get::<_, String>(0))
+        .optional()?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    if last_sweep == 0 || ctx.now.saturating_sub(last_sweep) >= STALE_HELPER_SWEEP_INTERVAL_MS {
+        let _ = sweep_stale_helper_in_review(db, ctx.now)?;
+        db.execute(
+            "INSERT INTO bot_state(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![STALE_HELPER_SWEEP_STATE_KEY, ctx.now.to_string()],
+        )?;
+    }
     let pending = db
         .prepare_cached(
             "SELECT o.id FROM bot_outbox o JOIN bot_todo_nudges n ON n.outbox=o.id WHERE o.state='pending'",
@@ -2940,7 +4373,11 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
          FROM bots b LEFT JOIN bot_todo_wakes w ON w.bot=b.id
          WHERE b.removed_ms IS NULL AND NOT b.sleeping AND b.takes_initiative AND b.takes_messages
            AND (w.bot IS NOT NULL OR EXISTS (SELECT 1 FROM bot_todos WHERE bot=b.id
-                AND status IN ('queued','in_progress','in_review','failed') AND source IN ('user','bot')))
+                AND status IN ('queued','in_progress','in_review','failed') AND source IN ('user','bot')
+                AND NOT EXISTS (
+                    SELECT 1 FROM bot_todo_cleanup_added a
+                    WHERE a.todo_id = bot_todos.id AND bot_todos.status = 'queued' AND bot_todos.updated_ms = a.created_ms
+                )))
          ORDER BY requested DESC,activity,b.id",
     )?;
     let mut posted = 0;
@@ -5354,7 +6791,7 @@ mod tests {
             assert!(pass.completed_ms.is_some());
 
             let concerns = one(&db, "alpha", todo_concerns).unwrap().unwrap();
-            assert_eq!(concerns.status, "in_review");
+            assert_eq!(concerns.status, "in_progress");
             assert_eq!(concerns.detail.as_deref(), Some("Review CONCERNS — fix & verify"));
             assert_eq!(concerns.completed_ms, None);
 
@@ -5368,11 +6805,11 @@ mod tests {
             assert_eq!(beta.status, "in_review");
             assert_eq!(beta.detail.as_deref(), Some("Awaiting review"));
 
-            // Priority order in open_for_bot for alpha: failed -> in_review.
+            // Priority order in open_for_bot for alpha: failed -> in_progress.
             let alpha_open = open_for_bot(&db, "alpha").unwrap();
             assert_eq!(alpha_open.len(), 2);
             assert_eq!(alpha_open[0].status, "failed");
-            assert_eq!(alpha_open[1].status, "in_review");
+            assert_eq!(alpha_open[1].status, "in_progress");
 
             // Parent bot or user can still explicitly close `in_review` with `done` anytime;
             // clearing stale prior detail when no new explicit detail is supplied.
@@ -6155,5 +7592,1258 @@ mod tests {
         .unwrap();
         delivered(&db, 9002).unwrap();
         assert_eq!(last_cleanup_ms(&db, "alpha").unwrap(), 5_000);
+    }
+
+    #[test]
+    fn a_reviewer_is_read_from_text_with_letters_of_several_bytes() {
+        for detail in ["Sprawdź żółty przycisk", "12345678ż dalej", "12345678🙂", "ż", "", "Reviewer"] {
+            assert_eq!(extract_explicit_reviewer(detail), None, "{detail}");
+        }
+        assert_eq!(extract_explicit_reviewer("REVIEWER: Żaneta — sprawdź"), Some("Żaneta"));
+        assert_eq!(extract_explicit_reviewer("reviewer:"), Some(""));
+    }
+
+    #[test]
+    fn todo_review_requires_named_agent_reviewer_and_legacy_queue_does_not_get_stuck() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+
+        // Add a removed bot and both a coding helper (is_review=0) and review helper (is_review=1).
+        db.execute_batch(
+            "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms,removed_ms) VALUES
+                ('retired','RetiredBot','retired-1',1,1,50);
+             INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                (900,'p','c','t0',1,'alpha-1','task','sent','root',1),
+                (901,'h-code','c','t1',1,'helper','task','sent','code',1),
+                (902,'h-rev','c','t2',2,'helper','task','sent','review',2);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review) VALUES
+                (901,'p','worker-code','easy','code','m',0),
+                (902,'p','diff-checker','easy','code','m',1);",
+        )
+        .unwrap();
+
+        // Reject missing reviewer, person-approval targets, unknown names, self-review,
+        // removed bots, non-review coding helpers, and details that merely contain "helper".
+        assert!(format_review_request(&db, "alpha", None, None).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", Some("person"), None).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", Some("Human"), Some("check")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", Some("Alex"), Some("check")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", Some("UnknownBot"), Some("check")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", Some("Alpha"), Some("self review")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", Some("RetiredBot"), Some("check")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", Some("helper"), Some("check")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", Some("worker-code"), Some("check")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", Some("Jarvis"), Some("awaiting person approval")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", None, Some("Awaiting person approval")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", None, Some("Approve deploy")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", None, Some("Fixed the helper function")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", None, Some("Waiting on helper to wrap up")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", None, Some("Reviewer: Unknown — check this")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", None, Some("Reviewer: Alex — check this")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", None, Some("Reviewer: helper — check this")).unwrap().is_err());
+        assert!(format_review_request(&db, "alpha", None, Some("Alpha please check this")).unwrap().is_err());
+
+        // Accept explicit reviewer (Jarvis, active peer bot, generic review helper, or real is_review helper)
+        // and detail naming one.
+        let (label, detail) = format_review_request(&db, "alpha", Some("Jarvis"), Some("Verify rollout"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(label, "Jarvis");
+        assert_eq!(detail, "Reviewer: Jarvis — Verify rollout");
+
+        let (label_peer, detail_peer) = format_review_request(&db, "alpha", Some("beta"), Some("Check schema"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(label_peer, "Beta");
+        assert_eq!(detail_peer, "Reviewer: Beta — Check schema");
+
+        let (label2, detail2) = format_review_request(&db, "alpha", None, Some("Beta please verify schema"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(label2, "Beta");
+        assert_eq!(detail2, "Beta please verify schema");
+
+        let (label3, detail3) = format_review_request(&db, "alpha", Some("review helper"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(label3, "review helper");
+        assert_eq!(detail3, "Reviewer: review helper");
+
+        let (label4, detail4) = format_review_request(&db, "alpha", Some("diff-checker"), Some("Check diff"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(label4, "diff-checker");
+        assert_eq!(detail4, "Reviewer: diff-checker — Check diff");
+
+        let (label5, detail5) = format_review_request(&db, "alpha", None, Some("Ask review helper to verify"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(label5, "review helper");
+        assert_eq!(detail5, "Ask review helper to verify");
+
+        // Legacy in_review queue items (without a valid named reviewer, including one that merely
+        // contains the word "helper") blocking a downstream task: list_text surfaces the legacy
+        // hint, and todo_done unblocks the dependent task cleanly.
+        let ids = plan(
+            &db,
+            serde_json::json!([
+                {"key": "legacy", "title": "Legacy review step"},
+                {"key": "next", "title": "Follow-up step", "depends_on": ["legacy"]}
+            ]),
+        )
+        .unwrap()
+        .keys;
+        db.execute(
+            "UPDATE bot_todos SET status='in_review', detail='Updated helper script' WHERE id=?1",
+            [ids["legacy"]],
+        )
+        .unwrap();
+        let alpha = db
+            .query_row(
+                &format!("SELECT {} FROM bots WHERE id = 'alpha'", crate::bots::BOT),
+                [],
+                crate::bots::read_bot,
+            )
+            .unwrap();
+        let listed = list_text(&db, &alpha).unwrap();
+        assert!(
+            listed.contains("legacy in_review: no person Approve button"),
+            "{listed}"
+        );
+
+        // Prompt & cleanup prompt never instruct person approval.
+        assert!(!CLEANUP_PROMPT.contains("todo_review for person approval"));
+        assert!(CLEANUP_PROMPT.contains("legacy in_review"));
+        let next_todo = one(&db, "alpha", ids["next"]).unwrap().unwrap();
+        let nudge = prompt(&db, &next_todo, false).unwrap();
+        assert!(!nudge.contains("todo_review for person approval"));
+        assert!(nudge.contains("never for person approval"));
+
+        // Closing the legacy in_review todo unblocks the dependent queued todo.
+        let changed = patch(
+            &db,
+            "alpha",
+            ids["legacy"],
+            TodoPatch {
+                status: Some("done".into()),
+                ..TodoPatch::default()
+            },
+            50_000,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(changed.todo.status, "done");
+        assert_eq!(changed.unblocked.len(), 1);
+        assert_eq!(changed.unblocked[0].id, ids["next"]);
+    }
+
+    #[test]
+    fn helper_in_review_reply_hook_dismisses_absorbed_and_reopens_concerns_or_fail_without_blocking_dependents() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                (10,'parent-k','c','t0',100,'alpha-1','task','sent','root',100),
+                (11,'h-close','c','t1',101,'helper','task','sent','work 1',101),
+                (12,'h-reopen','c','t2',102,'helper','task','sent','work 2',102),
+                (13,'h-flag','c','t3',103,'helper','task','sent','work 3',103),
+                (14,'h-unreplied','c','t4',104,'helper','task','sent','work 4',104),
+                (15,'h-chain-pass','c','t5',105,'helper','task','sent','work 5',105),
+                (16,'h-chain-pass-rev','c','t6',106,'helper','task','sent','review 5',106),
+                (17,'h-failed-deliv','c','t7',107,'helper','task','sent','work 7',107),
+                (18,'h-flag-samems','c','t8',108,'helper','task','sent','work 8',108),
+                (19,'h-chain-pending','c','t9',109,'helper','task','sent','work 9',109),
+                (20,'h-newer-unreplied','c','t10',110,'helper','task','sent','work 10a',110),
+                (21,'h-newer-unreplied-2','c','t11',111,'helper','task','sent','work 10b',111),
+                (22,'h-chain-concerns','c','t12',112,'helper','task','sent','work 12',112),
+                (23,'h-chain-concerns-rev','c','t13',113,'helper','task','sent','review 12',113),
+                (24,'h-chain-fail','c','t14',114,'helper','task','sent','work 14',114),
+                (25,'h-chain-fail-rev','c','t15',115,'helper','task','sent','review 14',115);
+             INSERT INTO journal(id,reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                (31,'h-chain-pass-rev','c','t6',116,'helper','reply','saved','PASS\nLooks clean.',116),
+                (32,'h-chain-concerns-rev','c','t13',117,'helper','reply','saved','CONCERNS\nCheck null case.',117),
+                (33,'h-chain-fail-rev','c','t15',118,'helper','reply','saved','FAIL\nBroken migration.',118);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review) VALUES
+                (11,'parent-k','w1','easy','code','m',0),
+                (12,'parent-k','w2','easy','code','m',0),
+                (13,'parent-k','w3','easy','code','m',0),
+                (14,'parent-k','w4','easy','code','m',0),
+                (15,'parent-k','w5','easy','code','m',0),
+                (16,'parent-k','r5','easy','code','m',1),
+                (17,'parent-k','w7','easy','code','m',0),
+                (18,'parent-k','w8','easy','code','m',0),
+                (19,'parent-k','w9','easy','code','m',0),
+                (20,'parent-k','w10','easy','code','m',0),
+                (22,'parent-k','w12','easy','code','m',0),
+                (23,'parent-k','r12','easy','code','m',1),
+                (24,'parent-k','w14','easy','code','m',0),
+                (25,'parent-k','r14','easy','code','m',1);
+             INSERT INTO bot_todos(id,bot,title,status,source,helper_launch,helper_name,detail,created_ms,updated_ms,parent_id) VALUES
+                (100,'alpha','Parent Task','queued','bot',NULL,NULL,NULL,900,900,NULL),
+                (101,'alpha','Work 1','in_review','helper',11,'w1','Awaiting review',1000,1000,100),
+                (102,'alpha','Work 2','in_review','helper',12,'w2','Awaiting review',1000,1000,NULL),
+                (103,'alpha','Work 3','in_review','helper',13,'w3','Awaiting review',1000,1000,NULL),
+                (104,'alpha','Work 4','in_review','helper',14,'w4','Awaiting review',1000,1000,NULL),
+                (105,'alpha','Work 5 PASS','in_review','helper',15,'w5','Awaiting review',1000,1000,NULL),
+                (106,'alpha','Downstream Dependent','queued','bot',NULL,NULL,NULL,1000,1000,NULL),
+                (107,'alpha','Work 7','in_review','helper',17,'w7','Awaiting review',1000,1000,NULL),
+                (108,'alpha','Work 8','in_review','helper',18,'w8','Awaiting review',1000,1000,NULL),
+                (109,'alpha','Work 9','in_review','helper',19,'w9','Awaiting review',1000,1000,NULL),
+                (110,'alpha','Work 10','in_review','helper',20,'w10','Awaiting review',1000,1000,NULL),
+                (112,'alpha','Work 12 CONCERNS','in_review','helper',22,'w12','Awaiting review',1000,1000,NULL),
+                (114,'alpha','Work 14 FAIL','in_review','helper',24,'w14','Awaiting review',1000,1000,NULL);
+             INSERT INTO bot_todo_deps(todo_id, depends_on_id) VALUES (106, 101);
+             INSERT INTO bot_outbox(id,bot,cause,text,state,outcome,created_ms,typed_ms,give_up_ms) VALUES
+                (201,'alpha','outcome','w1 done','typed','replied',1100,1200,999999),
+                (202,'alpha','outcome','w2 done','typed','replied',1100,1200,999999),
+                (203,'alpha','outcome','w3 done','typed','replied',1100,1200,999999),
+                (204,'alpha','outcome','w4 done','typed',NULL,1100,1200,999999),
+                (205,'alpha','outcome','w5+r5 done','typed','replied',1100,1200,999999),
+                (207,'alpha','outcome','w7 failed','failed',NULL,1100,NULL,999999),
+                (208,'alpha','outcome','w8 done','typed','replied',1100,1200,999999),
+                (209,'alpha','outcome','w9 done','typed','replied',1100,1200,999999),
+                (210,'alpha','outcome','w10a done','typed','replied',1100,1200,999999),
+                (211,'alpha','outcome','w10b pending','typed',NULL,1250,1260,999999),
+                (212,'alpha','outcome','w12+r12 concerns','typed','replied',1100,1200,999999),
+                (214,'alpha','outcome','w14+r14 fail','typed','replied',1100,1200,999999);
+             INSERT INTO helper_followups(task,launch,bot,instruction,outbox,cancelled) VALUES
+                (11,11,'alpha','',201,0),
+                (12,12,'alpha','',202,0),
+                (13,13,'alpha','',203,0),
+                (14,14,'alpha','',204,0),
+                (16,16,'alpha','',205,0),
+                (17,17,'alpha','',207,0),
+                (18,18,'alpha','',208,0),
+                (19,19,'alpha','',209,0),
+                (20,20,'alpha','',210,0),
+                (21,20,'alpha','',211,0),
+                (23,23,'alpha','',212,0),
+                (25,25,'alpha','',214,0);
+             INSERT INTO helper_review_chains(source_launch,source_task,bot,base,source_name,source_summary,instruction,review_launch,review_name,state,created_ms) VALUES
+                (15,15,'alpha','main','w5','summary','',16,'r5','completed',1050),
+                (19,19,'alpha','main','w9','summary','',NULL,NULL,'running',1050),
+                (22,22,'alpha','main','w12','summary','',23,'r12','completed',1050),
+                (24,24,'alpha','main','w14','summary','',25,'r14','completed',1050);",
+        )
+        .unwrap();
+
+        // Dependent task 106 is initially blocked by helper todo 101.
+        assert!(one(&db, "alpha", 106).unwrap().unwrap().is_blocked());
+
+        // Parent reopens todo 102 during turn (t=1250 > typed_ms 1200).
+        assert!(on_helper_reopened(&db, "h-reopen", 1250).unwrap());
+        // Parent explicitly flags todo 103 in_review during turn (t=1250 > typed_ms 1200).
+        transition(
+            &db,
+            "alpha",
+            103,
+            "in_review",
+            Some("Reviewer: Jarvis — check edge case"),
+            None,
+            1250,
+        )
+        .unwrap()
+        .unwrap();
+        // Parent flags todo 108 at the exact same ms as typed_ms (t=1200).
+        transition(
+            &db,
+            "alpha",
+            108,
+            "in_review",
+            Some("Reviewer: Beta — verify"),
+            None,
+            1200,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(on_helper_followup_replied(&db, 201, 1300).unwrap(), 1);
+        assert_eq!(on_helper_followup_replied(&db, 202, 1300).unwrap(), 0);
+        assert_eq!(on_helper_followup_replied(&db, 203, 1300).unwrap(), 0);
+        assert_eq!(on_helper_followup_replied(&db, 204, 1300).unwrap(), 0);
+        assert_eq!(on_helper_followup_replied(&db, 205, 1300).unwrap(), 1);
+        assert_eq!(on_helper_followup_replied(&db, 207, 1300).unwrap(), 0);
+        assert_eq!(on_helper_followup_replied(&db, 208, 1300).unwrap(), 0);
+        assert_eq!(on_helper_followup_replied(&db, 209, 1300).unwrap(), 0);
+        assert_eq!(on_helper_followup_replied(&db, 210, 1300).unwrap(), 0);
+        assert_eq!(on_helper_followup_replied(&db, 212, 1300).unwrap(), 1);
+        assert_eq!(on_helper_followup_replied(&db, 214, 1300).unwrap(), 1);
+
+        let status = |id: i64| -> String {
+            db.query_row("SELECT status FROM bot_todos WHERE id=?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        let detail = |id: i64| -> Option<String> {
+            db.query_row("SELECT detail FROM bot_todos WHERE id=?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(status(101), "dismissed", "direct replied helper closes as dismissed");
+        assert_eq!(detail(101).as_deref(), Some(ABSORBED_BY_PARENT_REASON));
+        assert_eq!(status(102), "in_progress", "reopened todo stays in_progress");
+        assert_eq!(status(103), "in_review", "parent-flagged todo stays in_review");
+        assert_eq!(status(104), "in_review", "parent never replied stays in_review");
+        assert_eq!(status(105), "dismissed", "chained PASS replied helper closes as dismissed");
+        assert_eq!(detail(105).as_deref(), Some(ABSORBED_BY_PARENT_REASON));
+        assert_eq!(status(107), "in_review", "failed delivery stays in_review");
+        assert_eq!(status(108), "in_review", "same-ms flagged todo stays in_review");
+        assert_eq!(status(109), "in_review", "running review chain stays in_review");
+        assert_eq!(status(110), "in_review", "newer unreplied followup keeps todo in_review");
+
+        // Stored CONCERNS and FAIL review verdicts NEVER close automatically even when detail was
+        // still "Awaiting review"; they reopen to in_progress back to the owning bot.
+        assert_eq!(status(112), "in_progress", "stored CONCERNS verdict reopens to owning bot");
+        assert_eq!(detail(112).as_deref(), Some(REVIEW_CONCERNS_DETAIL));
+        assert_eq!(status(114), "in_progress", "stored FAIL verdict reopens to owning bot");
+        assert_eq!(detail(114).as_deref(), Some(REVIEW_FAIL_DETAIL));
+
+        // Dismissed helper todo unblocks dependent queued task and keeps parent open & actionable.
+        let dep = one(&db, "alpha", 106).unwrap().unwrap();
+        assert_eq!(dep.status, "queued", "dependent task is not cancelled");
+        assert!(!dep.is_blocked(), "dismissed dependency unblocks dependent task");
+        let parent = one(&db, "alpha", 100).unwrap().unwrap();
+        assert_eq!(parent.status, "queued", "parent task stays open and is not cancelled");
+        assert!(actionable(&parent), "parent task becomes actionable after child is dismissed");
+    }
+
+    #[test]
+    fn sweep_48h_and_standalone_cleanup_command_backup_id_file_undo_and_no_startup_mutation() {
+        let (dir, history) = setup();
+        // A connection of its own: the sweep below locks the shared one.
+        let db = Connection::open(history.file()).unwrap();
+        let now = 500 * 3_600_000_i64;
+        let old = now - 50 * 3_600_000;
+        let fresh = now - 10 * 3_600_000;
+
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                (20,'p','c','t0',1,'alpha-1','task','sent','root',1),
+                (21,'s-old-replied','c','t1',2,'helper','task','sent','a',2),
+                (22,'s-fresh-replied','c','t2',3,'helper','task','sent','b',3),
+                (23,'s-old-unreplied','c','t3',4,'helper','task','sent','c',4),
+                (24,'s-old-concerns-detail','c','t4',5,'helper','task','sent','d',5),
+                (25,'s-old-chain-pass','c','t5',6,'helper','task','sent','e',6),
+                (26,'s-old-chain-pass-rev','c','t6',7,'helper','task','sent','f',7),
+                (27,'s-old-failed','c','t7',8,'helper','task','sent','g',8),
+                (28,'s-old-newer-unreplied','c','t8',9,'helper','task','sent','h1',9),
+                (29,'s-old-newer-unreplied-2','c','t9',10,'helper','task','sent','h2',10),
+                (30,'s-old-recent-reply','c','t10',11,'helper','task','sent','i',11),
+                (31,'s-old-chain-fail','c','t11',12,'helper','task','sent','j',12),
+                (32,'s-old-chain-fail-rev','c','t12',13,'helper','task','sent','k',13),
+                (33,'s-old-flagged-peer','c','t13',14,'helper','task','sent','l',14);
+             INSERT INTO journal(id,reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                (40,'s-old-chain-pass-rev','c','t6',15,'helper','reply','saved','PASS\nClean.',15),
+                (41,'s-old-chain-fail-rev','c','t12',16,'helper','reply','saved','FAIL\nSecurity issue.',16);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review) VALUES
+                (21,'p','a','easy','code','m',0),
+                (22,'p','b','easy','code','m',0),
+                (23,'p','c','easy','code','m',0),
+                (24,'p','d','easy','code','m',0),
+                (25,'p','e','easy','code','m',0),
+                (26,'p','f','easy','code','m',1),
+                (27,'p','g','easy','code','m',0),
+                (28,'p','h','easy','code','m',0),
+                (30,'p','i','easy','code','m',0),
+                (31,'p','j','easy','code','m',0),
+                (32,'p','k','easy','code','m',1),
+                (33,'p','l','easy','code','m',0);
+             INSERT INTO bot_todos(id,bot,title,status,source,helper_launch,helper_name,detail,created_ms,updated_ms) VALUES
+                (201,'alpha','Old replied','in_review','helper',21,'a','Awaiting review',{old},{old}),
+                (202,'alpha','Fresh replied','in_review','helper',22,'b','Awaiting review',{fresh},{fresh}),
+                (203,'alpha','Old unreplied','in_review','helper',23,'c','Awaiting review',{old},{old}),
+                (204,'alpha','Old CONCERNS detail','in_review','helper',24,'d','Review CONCERNS — fix & verify',{old},{old} + 5000),
+                (205,'alpha','Old chain PASS replied','in_review','helper',25,'e','Awaiting review',{old},{old}),
+                (206,'alpha','Non-helper in_review','in_review','bot',NULL,NULL,'Reviewer: Jarvis',{old},{old}),
+                (207,'alpha','Old failed delivery','in_review','helper',27,'g','Awaiting review',{old},{old}),
+                (208,'alpha','Old replied then newer unreplied','in_review','helper',28,'h','Awaiting review',{old},{old}),
+                (209,'alpha','Old todo but fresh parent reply','in_review','helper',30,'i','Awaiting review',{old},{old}),
+                (210,'alpha','Old chain FAIL (detail Awaiting review)','in_review','helper',31,'j','Awaiting review',{old},{old}),
+                (211,'alpha','Old flagged for peer after reply','in_review','helper',33,'l','Reviewer: Beta — verify',{old},{old} + 5000);
+             INSERT INTO bot_outbox(id,bot,cause,text,state,outcome,created_ms,typed_ms,give_up_ms) VALUES
+                (301,'alpha','outcome','a','typed','replied',{old}+100,{old}+200,{now}),
+                (302,'alpha','outcome','b','typed','replied',{fresh}+100,{fresh}+200,{now}),
+                (303,'alpha','outcome','c','typed',NULL,{old}+100,{old}+200,{now}),
+                (304,'alpha','outcome','d','typed','replied',{old}+100,{old}+200,{now}),
+                (305,'alpha','outcome','e+f','typed','replied',{old}+100,{old}+200,{now}),
+                (307,'alpha','outcome','g','failed',NULL,{old}+100,NULL,{now}),
+                (308,'alpha','outcome','h1','typed','replied',{old}+100,{old}+200,{now}),
+                (309,'alpha','outcome','h2','typed',NULL,{old}+300,{old}+400,{now}),
+                (310,'alpha','outcome','i','typed','replied',{fresh}+100,{fresh}+200,{now}),
+                (311,'alpha','outcome','j+k','typed','replied',{old}+100,{old}+200,{now}),
+                (312,'alpha','outcome','l','typed','replied',{old}+100,{old}+200,{now});
+             INSERT INTO helper_followups(task,launch,bot,instruction,outbox,cancelled) VALUES
+                (21,21,'alpha','',301,0),
+                (22,22,'alpha','',302,0),
+                (23,23,'alpha','',303,0),
+                (24,24,'alpha','',304,0),
+                (26,26,'alpha','',305,0),
+                (27,27,'alpha','',307,0),
+                (28,28,'alpha','',308,0),
+                (29,28,'alpha','',309,0),
+                (30,30,'alpha','',310,0),
+                (32,32,'alpha','',311,0),
+                (33,33,'alpha','',312,0);
+             INSERT INTO helper_review_chains(source_launch,source_task,bot,base,source_name,source_summary,instruction,review_launch,review_name,state,created_ms) VALUES
+                (25,25,'alpha','main','e','sum','',26,'f','completed',{old}+50),
+                (31,31,'alpha','main','j','sum','',32,'k','completed',{old}+50);"
+        ))
+        .unwrap();
+
+        let status = |id: i64| -> String {
+            db.query_row("SELECT status FROM bot_todos WHERE id=?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        let detail = |id: i64| -> Option<String> {
+            db.query_row("SELECT detail FROM bot_todos WHERE id=?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+
+        // 0. Running migration SQL again must NOT automatically mutate any rows at startup/migration.
+        db.execute_batch(include_str!("../migrate-helper-in-review-cleanup.sql"))
+            .unwrap();
+        assert_eq!(status(201), "in_review", "migration must not run cleanup automatically");
+        assert_eq!(status(204), "in_review", "migration must not run cleanup automatically");
+
+        // Tasks from before the feature are never swept; only the manual command handles them.
+        db.execute("UPDATE bot_todo_sweep_start SET after_todo_id = 211", []).unwrap();
+        assert_eq!(sweep_stale_helper_in_review(&db, now).unwrap(), 0);
+        assert_eq!(status(201), "in_review", "older tasks wait for the manual command");
+        db.execute_batch(include_str!("../migrate-helper-in-review-cleanup.sql")).unwrap();
+        let start: i64 = db
+            .query_row("SELECT after_todo_id FROM bot_todo_sweep_start", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(start, 211, "a restart must not move the starting point");
+        db.execute("UPDATE bot_todo_sweep_start SET after_todo_id = 0", []).unwrap();
+
+        // 1. Test 48h sweep via todos::advance (verifies scheduled tick wiring).
+        let _ = crate::bots::testing::at(&history, now, &Default::default(), advance);
+        assert_eq!(status(201), "dismissed", "old replied dismisses as absorbed by parent");
+        assert_eq!(detail(201).as_deref(), Some(ABSORBED_BY_PARENT_REASON));
+        assert_eq!(status(202), "in_review", "<48h not swept");
+        assert_eq!(status(203), "in_review", "unreplied not swept");
+        assert_eq!(status(204), "in_progress", "old CONCERNS reopens to owning bot, never closed");
+        assert_eq!(status(205), "dismissed", "old chain PASS dismisses as absorbed by parent");
+        assert_eq!(status(206), "in_review", "non-helper not swept");
+        assert_eq!(status(207), "in_review", "failed delivery not swept");
+        assert_eq!(status(208), "in_review", "newer unreplied followup not swept");
+        assert_eq!(status(209), "in_review", "reply <48h ago not swept");
+        assert_eq!(status(210), "in_progress", "stored chain FAIL verdict reopens to owning bot, never closed");
+        assert_eq!(detail(210).as_deref(), Some(REVIEW_FAIL_DETAIL));
+        assert_eq!(status(211), "in_review", "flagged for peer reviewer after reply not swept");
+
+        // Second sweep run must be a no-op and never overwrite saved old values even if 201 is reset.
+        let saved_before: (String, Option<String>, i64, i64) = db
+            .query_row(
+                "SELECT batch, prev_detail, prev_updated_ms, cleaned_ms FROM bot_todo_status_cleanups WHERE todo_id=201",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        db.execute("UPDATE bot_todos SET status='in_review', updated_ms=?1 WHERE id=201", [old])
+            .unwrap();
+        assert_eq!(sweep_stale_helper_in_review(&db, now + 10_000).unwrap(), 0);
+        let saved_after: (String, Option<String>, i64, i64) = db
+            .query_row(
+                "SELECT batch, prev_detail, prev_updated_ms, cleaned_ms FROM bot_todo_status_cleanups WHERE todo_id=201",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(saved_after, saved_before, "second sweep must never overwrite saved old values");
+
+        db.execute("UPDATE bot_todos SET status='dismissed', updated_ms=?1 WHERE id=201", [now])
+            .unwrap();
+        // 2. Undo sweep cleanly, then test the standalone cleanup command (dry-run, apply twice,
+        // backup + id file verification, and undo).
+        let undone_sweep = cleanup_helper_in_review_undo(&db, SWEEP_HELPER_BATCH).unwrap();
+        assert_eq!(undone_sweep.restored, 4);
+        assert_eq!(undone_sweep.removed_added, 0);
+        assert_eq!(status(201), "in_review");
+        assert_eq!(detail(201).as_deref(), Some("Awaiting review"));
+        assert_eq!(status(204), "in_review");
+        assert_eq!(status(205), "in_review");
+        assert_eq!(status(210), "in_review");
+        assert_eq!(detail(210).as_deref(), Some("Awaiting review"));
+
+        // Dry run lists affected IDs per outcome without mutating the DB (default 7d cutoff:
+        // 204 is 72h old >= cutoff so it reopens).
+        let cutoff_7d = now - CLEANUP_CONCERNS_CUTOFF_MS;
+        let dry = cleanup_helper_in_review_dry_run(&db, cutoff_7d, now).unwrap();
+        assert_eq!(dry.cutoff_ms, cutoff_7d);
+        assert_eq!(dry.total_helper_in_review, 10);
+        assert_eq!(dry.row_updated_ms.get(&201), Some(&old));
+        assert_eq!(dry.row_updated_ms.get(&204), Some(&(old + 5000)));
+        assert_eq!(
+            dry.outcomes.get("dismiss_absorbed_by_parent:parent_followup_replied"),
+            Some(&vec![201, 202, 209])
+        );
+        assert_eq!(
+            dry.outcomes.get("dismiss_absorbed_by_parent:parent_chain_review_replied"),
+            Some(&vec![205])
+        );
+        assert_eq!(
+            dry.outcomes.get("reopen_to_bot:review_concerns"),
+            Some(&vec![204])
+        );
+        assert_eq!(
+            dry.outcomes.get("reopen_to_bot:review_fail"),
+            Some(&vec![210])
+        );
+        assert_eq!(
+            dry.outcomes.get("leave_open:parent_never_replied"),
+            Some(&vec![203, 208])
+        );
+        assert_eq!(
+            dry.outcomes.get("leave_open:delivery_failed_or_dropped"),
+            Some(&vec![207])
+        );
+        assert_eq!(
+            dry.outcomes.get("leave_open:updated_or_flagged_after_reply"),
+            Some(&vec![211])
+        );
+        assert_eq!(status(201), "in_review", "dry run must not write");
+
+        // Apply creates backup first, writes ID list JSON, and applies transitions.
+        let backup1 = dir.path().join("backup-1.sqlite3");
+        let ids1 = dir.path().join("ids-1.json");
+        let applied1 = cleanup_helper_in_review_apply(
+            history.file(),
+            &backup1,
+            &ids1,
+            CLEANUP_HELPER_BATCH,
+            Some(cutoff_7d),
+            None,
+            now + 1,
+        )
+        .unwrap();
+        assert!(backup1.exists() && std::fs::metadata(&backup1).unwrap().len() > 0);
+        assert!(ids1.exists());
+        assert_eq!(applied1.changed, 6);
+        assert!(applied1.added_todos.is_empty());
+        assert!(applied1.skipped_ids.is_empty());
+        let ids_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ids1).unwrap()).unwrap();
+        assert_eq!(
+            ids_json["report"]["outcomes"]["dismiss_absorbed_by_parent:parent_followup_replied"],
+            serde_json::json!([201, 202, 209])
+        );
+        assert_eq!(
+            ids_json["report"]["outcomes"]["reopen_to_bot:review_fail"],
+            serde_json::json!([210])
+        );
+
+        // Verify backup captured the pre-cleanup in_review state.
+        let backup_db = Connection::open(&backup1).unwrap();
+        let backup_status_201: String = backup_db
+            .query_row("SELECT status FROM bot_todos WHERE id=201", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(backup_status_201, "in_review", "backup must be taken before writes");
+
+        // Verify live DB rows after apply.
+        let total_rows: i64 = db
+            .query_row("SELECT count(*) FROM bot_todos WHERE id BETWEEN 201 AND 211", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_rows, 11, "cleanup must never delete rows");
+        assert_eq!(status(201), "dismissed");
+        assert_eq!(detail(201).as_deref(), Some(ABSORBED_BY_PARENT_REASON));
+        assert_eq!(status(202), "dismissed");
+        assert_eq!(status(203), "in_review");
+        assert_eq!(status(204), "in_progress");
+        assert_eq!(status(205), "dismissed");
+        assert_eq!(status(206), "in_review");
+        assert_eq!(status(207), "in_review");
+        assert_eq!(status(208), "in_review");
+        assert_eq!(status(209), "dismissed");
+        assert_eq!(status(210), "in_progress");
+        assert_eq!(detail(210).as_deref(), Some(REVIEW_FAIL_DETAIL));
+        assert_eq!(status(211), "in_review");
+
+        // Second apply run (even if 201 is manually reset to in_review) is a no-op and never
+        // overwrites saved old values.
+        db.execute("UPDATE bot_todos SET status='in_review', updated_ms=?1 WHERE id=201", [old + 1])
+            .unwrap();
+        let backup2 = dir.path().join("backup-2.sqlite3");
+        let ids2 = dir.path().join("ids-2.json");
+        let applied2 = cleanup_helper_in_review_apply(
+            history.file(),
+            &backup2,
+            &ids2,
+            CLEANUP_HELPER_BATCH,
+            Some(cutoff_7d),
+            None,
+            now + 2,
+        )
+        .unwrap();
+        assert_eq!(applied2.changed, 0, "second apply must not re-touch tracked rows");
+        let preserved_prev: (i64, Option<String>) = db
+            .query_row(
+                "SELECT prev_updated_ms, prev_detail FROM bot_todo_status_cleanups WHERE todo_id=201",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(preserved_prev, (old, Some("Awaiting review".into())));
+
+        // Undo restores the 5 untouched rows; one the bot finished meanwhile keeps its new state.
+        db.execute("UPDATE bot_todos SET status='dismissed', updated_ms=?1 WHERE id=201", [now + 1])
+            .unwrap();
+        db.execute("UPDATE bot_todos SET status='done', updated_ms=?1 WHERE id=204", [now + 5])
+            .unwrap();
+        let undone = cleanup_helper_in_review_undo(&db, CLEANUP_HELPER_BATCH).unwrap();
+        assert_eq!(undone.restored, 5);
+        assert_eq!(undone.removed_added, 0);
+        assert_eq!(status(204), "done", "undo must not overwrite later work");
+        for id in [201, 202, 205, 209, 210] {
+            assert_eq!(status(id), "in_review", "undo restored #{id}");
+        }
+        assert_eq!(detail(201).as_deref(), Some("Awaiting review"));
+        assert_eq!(detail(210).as_deref(), Some("Awaiting review"));
+        let restored_201: (i64, Option<i64>) = db
+            .query_row(
+                "SELECT updated_ms, completed_ms FROM bot_todos WHERE id=201",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(restored_201, (old, None));
+
+        // Rollback check: user_version stayed at latest_version() (176).
+        let uv: usize = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(uv, crate::history::latest_version());
+    }
+
+    fn seed_helper_review_case(
+        db: &Connection,
+        todo_id: i64,
+        launch_id: i64,
+        outbox_id: i64,
+        bot: &str,
+        title: &str,
+        detail: &str,
+        updated_ms: i64,
+        reply_ts: i64,
+        chain_reply_text: Option<&str>,
+    ) {
+        db.execute(
+            "INSERT OR IGNORE INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES (1,'root-p','c','t0',1,'alpha-1','task','sent','root',1)",
+            [],
+        )
+        .unwrap();
+        let key = format!("h-{launch_id}");
+        let addr = format!("t-{launch_id}");
+        let name = format!("w{launch_id}");
+        db.execute(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES (?1,?2,'c',?3,?4,'helper','task','sent',?5,?4)",
+            params![launch_id, key, addr, updated_ms, title],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review)
+             VALUES (?1,'root-p',?2,'easy','code','m',0)",
+            params![launch_id, name],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_todos(id,bot,title,status,source,helper_launch,helper_name,detail,created_ms,updated_ms)
+             VALUES (?1,?2,?3,'in_review','helper',?4,?5,?6,?7,?8)",
+            params![todo_id, bot, title, launch_id, name, detail, updated_ms, updated_ms],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_outbox(id,bot,cause,text,state,outcome,created_ms,typed_ms,give_up_ms)
+             VALUES (?1,?2,'outcome','done','typed','replied',?3,?4,?5)",
+            params![outbox_id, bot, reply_ts - 100, reply_ts, reply_ts + 1000],
+        )
+        .unwrap();
+        if let Some(reply_text) = chain_reply_text {
+            let rev_launch = launch_id + 100_000;
+            let rev_key = format!("rev-{rev_launch}");
+            let rev_addr = format!("tr-{rev_launch}");
+            db.execute(
+                "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES (?1,?2,'c',?3,?4,'helper','task','sent','review',?4)",
+                params![rev_launch, rev_key, rev_addr, updated_ms + 10],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review)
+                 VALUES (?1,'root-p',?2,'easy','code','m',1)",
+                params![rev_launch, format!("r{rev_launch}")],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO journal(id,reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES (?1,?2,'c',?3,?4,'helper','reply','saved',?5,?4)",
+                params![rev_launch + 100_000, rev_key, rev_addr, updated_ms + 20, reply_text],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO helper_followups(task,launch,bot,instruction,outbox,cancelled)
+                 VALUES (?1,?1,?2,'',?3,0)",
+                params![rev_launch, bot, outbox_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO helper_review_chains(source_launch,source_task,bot,base,source_name,source_summary,instruction,review_launch,review_name,state,created_ms)
+                 VALUES (?1,?1,?2,'main','s','sum','',?3,'r','completed',?4)",
+                params![launch_id, bot, rev_launch, updated_ms + 5],
+            )
+            .unwrap();
+        } else {
+            db.execute(
+                "INSERT INTO helper_followups(task,launch,bot,instruction,outbox,cancelled)
+                 VALUES (?1,?1,?2,'',?3,0)",
+                params![launch_id, bot, outbox_id],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn one_time_cleanup_policy_rules_rollup_second_apply_and_undo() {
+        let (dir, history) = setup();
+        // Fixed run timestamp: 2026-12-24T12:00:00Z
+        let now: i64 = chrono::DateTime::parse_from_rfc3339("2026-12-24T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let cutoff = now - CLEANUP_CONCERNS_CUTOFF_MS;
+        let older = cutoff - 60_000;
+        let exact = cutoff;
+        let newer = cutoff + 60_000;
+
+        {
+            let db = history.db().unwrap();
+            // Alpha:
+            // 1001: old FAIL -> always reopen
+            seed_helper_review_case(
+                &db, 1001, 1001, 2001, "alpha", "Old FAIL", "Awaiting review",
+                older, older + 500, Some("FAIL\nBroken auth"),
+            );
+            // 1002: CONCERNS updated exactly at cutoff -> reopen
+            seed_helper_review_case(
+                &db, 1002, 1002, 2002, "alpha", "Boundary CONCERNS", "Review CONCERNS — fix",
+                exact, exact + 500, None,
+            );
+            // 1003: CONCERNS updated after cutoff -> reopen
+            seed_helper_review_case(
+                &db, 1003, 1003, 2003, "alpha", "Fresh CONCERNS", "Awaiting review",
+                newer, newer + 500, Some("CONCERNS\nNeeds follow-up"),
+            );
+            // 1004 & 1005: old CONCERNS -> dismiss by age + 1 rollup todo for alpha
+            seed_helper_review_case(
+                &db, 1004, 1004, 2004, "alpha", "Old CONCERNS 1", "Review CONCERNS — old",
+                older - 10_000, older - 9_000, None,
+            );
+            seed_helper_review_case(
+                &db, 1005, 1005, 2005, "alpha", "Old CONCERNS 2", "Awaiting review",
+                older - 5_000, older - 4_000, Some("CONCERNS\nMinor race"),
+            );
+            // 1006: absorbed PASS -> unchanged absorbed dismissal
+            seed_helper_review_case(
+                &db, 1006, 1006, 2006, "alpha", "Old PASS", "Awaiting review",
+                older, older + 500, Some("PASS\nLooks good"),
+            );
+            // Beta: 100 old CONCERNS to test real DETAIL_MAX_CHARS overflow handling
+            for i in 0..100i64 {
+                let id = 1100 + i;
+                seed_helper_review_case(
+                    &db, id, id, 2100 + i, "beta", &format!("Beta old concerns {i}"),
+                    "Review CONCERNS — old", older - (i * 1000), older - (i * 1000) + 200, None,
+                );
+            }
+        }
+
+        // Dry run uses the exact same classification code and prints cutoff_ms + updated_ms per id.
+        let dry = {
+            let db = history.db().unwrap();
+            cleanup_helper_in_review_dry_run(&db, cutoff, now).unwrap()
+        };
+        assert_eq!(dry.cutoff_ms, cutoff);
+        assert_eq!(dry.total_helper_in_review, 106);
+        assert_eq!(dry.outcomes.get("reopen_to_bot:review_fail"), Some(&vec![1001]));
+        assert_eq!(dry.outcomes.get("reopen_to_bot:review_concerns"), Some(&vec![1002, 1003]));
+        assert_eq!(
+            dry.outcomes.get("dismiss_absorbed_by_parent:parent_chain_review_replied"),
+            Some(&vec![1006])
+        );
+        let age_ids = dry.outcomes.get("dismiss_by_age:review_concerns").unwrap();
+        assert_eq!(age_ids.len(), 102);
+        assert!(age_ids.contains(&1004) && age_ids.contains(&1005));
+        assert_eq!(dry.row_updated_ms.len(), 106);
+        assert_eq!(dry.row_updated_ms.get(&1004), Some(&(older - 10_000)));
+
+        // Apply once
+        let backup1 = dir.path().join("b1.sqlite3");
+        let ids1 = dir.path().join("ids1.json");
+        let res1 = cleanup_helper_in_review_apply(
+            history.file(),
+            &backup1,
+            &ids1,
+            CLEANUP_HELPER_BATCH,
+            Some(cutoff),
+            None,
+            now,
+        )
+        .unwrap();
+        assert_eq!(res1.changed, 106);
+        assert_eq!(res1.added_todos.len(), 2);
+
+        {
+            let db = history.db().unwrap();
+            let row = |id: i64| -> (String, Option<String>) {
+                db.query_row("SELECT status, detail FROM bot_todos WHERE id=?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap()
+            };
+            assert_eq!(row(1001).0, "in_progress");
+            assert_eq!(row(1002).0, "in_progress");
+            assert_eq!(row(1003).0, "in_progress");
+            assert_eq!(
+                row(1004),
+                ("dismissed".into(), Some("review CONCERNS, closed by age 2026-12-24, fix not verified".into()))
+            );
+            assert_eq!(
+                row(1005),
+                ("dismissed".into(), Some("review CONCERNS, closed by age 2026-12-24, fix not verified".into()))
+            );
+            assert_eq!(row(1006), ("dismissed".into(), Some(ABSORBED_BY_PARENT_REASON.into())));
+
+            // Audit reason for rule 3 must NEVER say "absorbed by parent".
+            let audit_1004: String = db
+                .query_row("SELECT reason FROM bot_todo_status_cleanups WHERE todo_id=1004", [], |r| r.get(0))
+                .unwrap();
+            assert!(!audit_1004.contains(ABSORBED_BY_PARENT_REASON));
+
+            // Alpha's rollup todo fits all ids cleanly.
+            let alpha_added = res1.added_todos.iter().find(|a| a.bot == "alpha").unwrap();
+            let alpha_todo = one(&db, "alpha", alpha_added.todo_id).unwrap().unwrap();
+            assert_eq!(alpha_todo.status, "queued");
+            assert_eq!(alpha_todo.title, "Check 2 old review findings");
+            assert_eq!(
+                alpha_todo.detail.as_deref(),
+                Some("ids #1004, #1005; start with security, payments and production; reopen what is still broken")
+            );
+
+            // Beta's rollup todo overflows DETAIL_MAX_CHARS -> capped at real limit and names ids file.
+            let beta_added = res1.added_todos.iter().find(|a| a.bot == "beta").unwrap();
+            let beta_todo = one(&db, "beta", beta_added.todo_id).unwrap().unwrap();
+            assert_eq!(beta_todo.status, "queued");
+            assert_eq!(beta_todo.title, "Check 100 old review findings");
+            let beta_detail = beta_todo.detail.as_deref().unwrap();
+            assert!(beta_detail.chars().count() <= DETAIL_MAX_CHARS);
+            assert!(beta_detail.contains("more in "));
+            assert!(beta_detail.contains("ids1.json"));
+            assert!(beta_detail.ends_with(ROLLUP_DETAIL_SUFFIX));
+
+            // All 100 beta ids are preserved in ids1.json (no id lost silently).
+            let ids_file_json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&ids1).unwrap()).unwrap();
+            let beta_recorded = ids_file_json["added_todos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["bot"] == "beta")
+                .unwrap()["dismissed_ids"]
+                .as_array()
+                .unwrap();
+            assert_eq!(beta_recorded.len(), 100);
+        }
+
+        // Second apply must not re-touch rows or add a second rollup todo.
+        let backup2 = dir.path().join("b2.sqlite3");
+        let ids2 = dir.path().join("ids2.json");
+        let res2 = cleanup_helper_in_review_apply(
+            history.file(),
+            &backup2,
+            &ids2,
+            CLEANUP_HELPER_BATCH,
+            Some(cutoff),
+            None,
+            now + 1000,
+        )
+        .unwrap();
+        assert_eq!(res2.changed, 0);
+        assert!(res2.added_todos.is_empty());
+
+        // Touch beta's rollup todo; leave alpha's untouched. Undo must remove alpha's and keep beta's.
+        let alpha_added_id = res1.added_todos.iter().find(|a| a.bot == "alpha").unwrap().todo_id;
+        let beta_added_id = res1.added_todos.iter().find(|a| a.bot == "beta").unwrap().todo_id;
+        {
+            let db = history.db().unwrap();
+            transition(&db, "beta", beta_added_id, "in_progress", None, None, now + 5_000)
+                .unwrap()
+                .unwrap();
+            let undone = cleanup_helper_in_review_undo(&db, CLEANUP_HELPER_BATCH).unwrap();
+            assert_eq!(undone.restored, 106);
+            assert_eq!(undone.removed_added, 1);
+            assert_eq!(undone.kept_added, 1);
+            assert!(one(&db, "alpha", alpha_added_id).unwrap().is_none());
+            assert_eq!(one(&db, "beta", beta_added_id).unwrap().unwrap().status, "in_progress");
+            let status_1004: String = db
+                .query_row("SELECT status FROM bot_todos WHERE id=1004", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(status_1004, "in_review");
+        }
+    }
+
+    #[test]
+    fn one_time_cleanup_triggers_no_wake_and_surfaces_on_next_turn() {
+        let (dir, history) = setup();
+        // Daytime timestamp (12:00 UTC) so quiet-hours gate does not mask wakes.
+        let now: i64 = chrono::DateTime::parse_from_rfc3339("2026-12-24T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let cutoff = now - CLEANUP_CONCERNS_CUTOFF_MS;
+        let older = cutoff - 60_000;
+        let newer = cutoff + 60_000;
+        let backoff_until = now + 48 * 3_600_000;
+
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(&format!(
+                "UPDATE bots SET takes_initiative = 1, takes_messages = 1 WHERE id IN ('alpha', 'beta');
+                 INSERT INTO bot_missions(bot,objective,state,interval_seconds,next_ms,report_due_ms,created_ms,updated_ms,wake_mode,consecutive_low_value,backoff_until_ms)
+                 VALUES
+                   ('alpha','Chief patrol','active',3600,{now},{now}+86400000,{older},{older},'self_timer',0,NULL),
+                   ('beta','Worker mission','active',3600,{now},{now}+86400000,{older},{older},'main_directed',2,{backoff_until});
+                 INSERT INTO bot_todos(id,bot,title,status,source,created_ms,updated_ms)
+                 VALUES (5000,'beta','Parent task waiting on child','in_review','bot',{older},{older});"
+            ))
+            .unwrap();
+            // Alpha (main): old CONCERNS (adds rollup todo) + FAIL (reopens)
+            seed_helper_review_case(
+                &db, 5001, 5001, 6001, "alpha", "Alpha old concerns", "Review CONCERNS — old",
+                older, older + 500, None,
+            );
+            seed_helper_review_case(
+                &db, 5002, 5002, 6002, "alpha", "Alpha FAIL review", "Awaiting review",
+                older, older + 500, Some("FAIL\nRegression"),
+            );
+            // Beta (worker): fresh CONCERNS (reopens), old CONCERNS (adds rollup todo),
+            // and absorbed row with parent_id=5000 (tests unblock-after-dismissal does not reset backoff).
+            seed_helper_review_case(
+                &db, 5003, 5003, 6003, "beta", "Beta fresh concerns", "Review CONCERNS — recent",
+                newer, newer + 500, None,
+            );
+            seed_helper_review_case(
+                &db, 5004, 5004, 6004, "beta", "Beta old concerns", "Review CONCERNS — old",
+                older, older + 500, None,
+            );
+            seed_helper_review_case(
+                &db, 5005, 5005, 6005, "beta", "Beta absorbed child", "Awaiting review",
+                older, older + 500, None,
+            );
+            db.execute("UPDATE bot_todos SET parent_id = 5000 WHERE id = 5005", []).unwrap();
+            // Put beta's parent in queued state so if notify_dismissal_unblocks ran it would reset backoff.
+            db.execute("UPDATE bot_todos SET status = 'queued' WHERE id = 5000", []).unwrap();
+            // Also make beta's parent depend on a still-open dummy? Actually keep 5000 done-blocked?
+            // Wait: 5000 itself is queued so to isolate beta wakes, put 5000 as blocked by an open todo?
+            // Better: keep 5000 as 'done' is not actionable; put 5000 as 'in_review' with a child?
+            // Wait: actionable(&p) requires status queued/in_progress; to test notify_dismissal_unblocks
+            // without 5000 itself causing a todo nudge, set beta's parent 5000 to queued ONLY for
+            // backoff check, OR test a separate bot? Even cleaner: remove 5000 after verifying backoff!
+        }
+
+        // First verify apply itself does NOT reset beta's mission backoff via notify_dismissal_unblocks.
+        let backup = dir.path().join("nw-backup.sqlite3");
+        let ids_out = dir.path().join("nw-ids.json");
+        let res = cleanup_helper_in_review_apply(
+            history.file(),
+            &backup,
+            &ids_out,
+            CLEANUP_HELPER_BATCH,
+            Some(cutoff),
+            None,
+            now,
+        )
+        .unwrap();
+        assert_eq!(res.changed, 5);
+        assert_eq!(res.added_todos.len(), 2);
+
+        {
+            let db = history.db().unwrap();
+            // Path 5: unblocks after dismissal must NOT have reset beta's backoff.
+            let beta_backoff: Option<i64> = db
+                .query_row("SELECT backoff_until_ms FROM bot_missions WHERE bot='beta'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(beta_backoff, Some(backoff_until), "apply must not reset mission backoff on dismissal");
+            // Mark helper test parent 5000 done so it doesn't count as an unrelated user/bot todo.
+            db.execute("UPDATE bot_todos SET status='done', updated_ms=?1 WHERE id=5000", [older]).unwrap();
+        }
+
+        // Path 1 & 2: Todo nudges & daily cleanup (immediately and +2h later) -> 0 wakes.
+        assert_eq!(tick(&history, now + 120_000), 0, "no todo nudge or daily cleanup right after apply");
+        assert_eq!(tick(&history, now + 2 * 3_600_000), 0, "no todo nudge or daily cleanup 2h later");
+
+        // Path 3 & 4: Mission digest, backoff reset, all-quiet skip, and stalled todos (>24h later -> +30h).
+        let later = now + 30 * 3_600_000;
+        {
+            let db = history.db().unwrap();
+            let digest = super::super::missions::fleet_digest(&db, "alpha", later).unwrap();
+            assert_eq!(digest.main_ready_todos, 0, "passive rollup & reopened rows must not count as main_ready_todos");
+            assert_eq!(digest.main_stale_todos, 0, "passive rollup & reopened rows must not count as main_stale_todos");
+            assert_eq!(digest.cleanup_due_count, 0, "passive rollup & reopened rows must not trigger cleanup_due");
+            assert_eq!(digest.eligible_count, 0, "backed-off worker must remain skipped");
+            let beta_entry = digest.entries.iter().find(|e| e.bot == "Beta").unwrap();
+            assert_eq!(beta_entry.ready_todos, 0);
+            assert_eq!(beta_entry.stale_todos, 0);
+            assert_eq!(beta_entry.new_delta.todos_new, 0);
+            assert!(!beta_entry.cleanup_due);
+        }
+
+        // Run missions::advance on main bot (alpha) — must skip as all_quiet and enqueue 0 outbox items.
+        let admitted = crate::bots::testing::at(&history, later, &crate::bots::Settings::default(), |ctx| {
+            super::super::missions::advance(ctx, Some(&[]), false)
+        });
+        assert_eq!(admitted, 0, "main mission must skip all-quiet, not wake");
+
+        {
+            let db = history.db().unwrap();
+            let pending_outbox: i64 = db
+                .query_row("SELECT count(*) FROM bot_outbox WHERE state='pending'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(pending_outbox, 0, "no outbox wakes may be queued by apply");
+            let beta_backoff_after: Option<i64> = db
+                .query_row("SELECT backoff_until_ms FROM bot_missions WHERE bot='beta'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(beta_backoff_after, Some(backoff_until), "mission backoff must remain intact");
+
+            // Visibility on next normal turn: BOTH reopened rows AND the new queued rollup todos
+            // appear in notes::todo_context (Turn-1 / with_live_todos) and list_text (todo_list).
+            let alpha_ctx = super::super::notes::todo_context(&db, "alpha").unwrap();
+            assert!(alpha_ctx.contains("Alpha FAIL review"), "reopened FAIL must appear on next turn: {alpha_ctx}");
+            assert!(alpha_ctx.contains("Check 1 old review findings"), "rollup todo must appear on next turn: {alpha_ctx}");
+
+            let beta_ctx = super::super::notes::todo_context(&db, "beta").unwrap();
+            assert!(beta_ctx.contains("Beta fresh concerns"), "reopened fresh CONCERNS must appear on next turn: {beta_ctx}");
+            assert!(beta_ctx.contains("Check 1 old review findings"), "rollup todo must appear on next turn: {beta_ctx}");
+
+            let alpha_bot = super::super::one(&db, "alpha").unwrap().unwrap();
+            let alpha_list = list_text(&db, &alpha_bot).unwrap();
+            assert!(alpha_list.contains("Alpha FAIL review") && alpha_list.contains("Check 1 old review findings"));
+        }
+    }
+
+    #[test]
+    fn one_time_cleanup_expect_file_skips_changed_and_polish_review_text() {
+        let (dir, history) = setup();
+        let now: i64 = chrono::DateTime::parse_from_rfc3339("2026-12-24T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let cutoff = now - CLEANUP_CONCERNS_CUTOFF_MS;
+        let older = cutoff - 60_000;
+
+        {
+            let db = history.db().unwrap();
+            // Polish review texts including multi-byte chars crossing byte 8.
+            seed_helper_review_case(
+                &db, 7001, 7001, 8001, "alpha", "Płatności — stary przegląd", "Awaiting review",
+                older, older + 500, Some("CONCERNS\nBłąd w płatnościach: żółć gęślą jaźń"),
+            );
+            seed_helper_review_case(
+                &db, 7002, 7002, 8002, "alpha", "Bezpieczeństwo — awaria", "Awaiting review",
+                older, older + 500, Some("FAIL\nKrytyczny błąd w żądaniu — ążśźęćńół"),
+            );
+            seed_helper_review_case(
+                &db, 7003, 7003, 8003, "alpha", "Zwykły tekst po polsku", "Awaiting review",
+                older, older + 500, Some("Żółć gęślą jaźń — brak słowa werdyktu"),
+            );
+            seed_helper_review_case(
+                &db, 7004, 7004, 8004, "alpha", "Row that will change updated_ms", "Review CONCERNS — old",
+                older, older + 500, None,
+            );
+            seed_helper_review_case(
+                &db, 7005, 7005, 8005, "alpha", "Row that will move to done", "Awaiting review",
+                older, older + 500, None,
+            );
+        }
+
+        // Freeze dry-run report to expect.json.
+        let expect_path = dir.path().join("expect.json");
+        {
+            let db = history.db().unwrap();
+            let dry = cleanup_helper_in_review_dry_run(&db, cutoff, now).unwrap();
+            assert_eq!(dry.outcomes.get("dismiss_by_age:review_concerns"), Some(&vec![7001, 7004]));
+            assert_eq!(dry.outcomes.get("reopen_to_bot:review_fail"), Some(&vec![7002]));
+            assert_eq!(
+                dry.outcomes.get("dismiss_absorbed_by_parent:parent_chain_review_replied"),
+                Some(&vec![7003])
+            );
+            std::fs::write(&expect_path, serde_json::to_string_pretty(&dry).unwrap()).unwrap();
+
+            // Mutate DB after dry-run:
+            // - 7004 changes updated_ms
+            db.execute("UPDATE bot_todos SET updated_ms = ?1 WHERE id = 7004", [older + 123]).unwrap();
+            // - 7005 moves out of in_review
+            db.execute("UPDATE bot_todos SET status = 'done', updated_ms = ?1 WHERE id = 7005", [now - 10]).unwrap();
+            // - 7006 is a brand-new row missing from expect.json
+            seed_helper_review_case(
+                &db, 7006, 7006, 8006, "alpha", "Brand new after dry run", "Review CONCERNS — old",
+                older, older + 500, None,
+            );
+        }
+
+        let backup = dir.path().join("exp-backup.sqlite3");
+        let ids_out = dir.path().join("exp-ids.json");
+        let res = cleanup_helper_in_review_apply(
+            history.file(),
+            &backup,
+            &ids_out,
+            CLEANUP_HELPER_BATCH,
+            None, // derived from expect_path
+            Some(&expect_path),
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(res.cutoff_ms, cutoff);
+        assert_eq!(res.skipped_ids, vec![7004, 7005, 7006]);
+        assert_eq!(res.changed, 3); // 7001, 7002, 7003
+        assert_eq!(res.added_todos.len(), 1);
+        assert_eq!(res.added_todos[0].dismissed_ids, vec![7001]);
+
+        let db = history.db().unwrap();
+        let status = |id: i64| -> String {
+            db.query_row("SELECT status FROM bot_todos WHERE id=?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(status(7001), "dismissed");
+        assert_eq!(status(7002), "in_progress");
+        assert_eq!(status(7003), "dismissed");
+        assert_eq!(status(7004), "in_review", "changed updated_ms must be skipped");
+        assert_eq!(status(7005), "done", "moved row stays done");
+        assert_eq!(status(7006), "in_review", "row missing from expect-file must be skipped");
+    }
+
+    #[test]
+    fn one_time_cleanup_synthetic_800_rows_dry_run_and_apply() {
+        let (dir, history) = setup();
+        let now: i64 = chrono::DateTime::parse_from_rfc3339("2026-12-24T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let cutoff = now - CLEANUP_CONCERNS_CUTOFF_MS;
+        let older = cutoff - 86_400_000;
+        let newer = cutoff + 86_400_000;
+
+        {
+            let db = history.db().unwrap();
+            db.execute_batch(
+                "INSERT INTO bots (id, name, agent_name, main, created_ms, updated_ms)
+                 VALUES ('gamma', 'Gamma', 'gamma-3', 0, 1000, 1000),
+                        ('delta', 'Delta', 'delta-4', 0, 1000, 1000);",
+            )
+            .unwrap();
+            let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate).unwrap();
+            let bots = ["alpha", "beta", "gamma", "delta"];
+            // Seed 800 synthetic helper in_review rows:
+            // - 0..240: old CONCERNS (60 per bot -> triggers detail overflow on every bot!)
+            // - 240..320: fresh CONCERNS (reopen)
+            // - 320..360: old FAIL (reopen)
+            // - 360..720: absorbed direct replied (dismiss_absorbed_by_parent)
+            // - 720..800: unreplied (leave_open)
+            for i in 0..800i64 {
+                let id = 10_000 + i;
+                let bot = bots[(i as usize) % bots.len()];
+                if i < 240 {
+                    seed_helper_review_case(
+                        &tx, id, id, 20_000 + i, bot, &format!("Old concerns #{i}"),
+                        "Review CONCERNS — old", older - i * 100, older - i * 100 + 50, None,
+                    );
+                } else if i < 320 {
+                    seed_helper_review_case(
+                        &tx, id, id, 20_000 + i, bot, &format!("Fresh concerns #{i}"),
+                        "Review CONCERNS — fresh", newer + i * 100, newer + i * 100 + 50, None,
+                    );
+                } else if i < 360 {
+                    seed_helper_review_case(
+                        &tx, id, id, 20_000 + i, bot, &format!("Fail #{i}"),
+                        "Awaiting review", older - i * 100, older - i * 100 + 50,
+                        Some("FAIL\nCheck failed"),
+                    );
+                } else if i < 720 {
+                    seed_helper_review_case(
+                        &tx, id, id, 20_000 + i, bot, &format!("Absorbed #{i}"),
+                        "Awaiting review", older - i * 100, older - i * 100 + 50, None,
+                    );
+                } else {
+                    // Unreplied followup -> leave_open:parent_never_replied
+                    let key = format!("h-{id}");
+                    let addr = format!("t-{id}");
+                    tx.execute(
+                        "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                         VALUES (?1,?2,'c',?3,?4,'helper','task','sent','open',?4)",
+                        params![id, key, addr, older],
+                    ).unwrap();
+                    tx.execute(
+                        "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review)
+                         VALUES (?1,'root-p',?2,'easy','code','m',0)",
+                        params![id, format!("w{id}")],
+                    ).unwrap();
+                    tx.execute(
+                        "INSERT INTO bot_todos(id,bot,title,status,source,helper_launch,helper_name,detail,created_ms,updated_ms)
+                         VALUES (?1,?2,?3,'in_review','helper',?4,'w','Awaiting review',?5,?5)",
+                        params![id, bot, format!("Open #{i}"), id, older],
+                    ).unwrap();
+                    tx.execute(
+                        "INSERT INTO bot_outbox(id,bot,cause,text,state,outcome,created_ms,typed_ms,give_up_ms)
+                         VALUES (?1,?2,'outcome','u','typed',NULL,?3,?4,?5)",
+                        params![20_000 + i, bot, older + 10, older + 20, now],
+                    ).unwrap();
+                    tx.execute(
+                        "INSERT INTO helper_followups(task,launch,bot,instruction,outbox,cancelled)
+                         VALUES (?1,?1,?2,'',?3,0)",
+                        params![id, bot, 20_000 + i],
+                    ).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        let expect_path = dir.path().join("dry-800.json");
+        let dry = {
+            let db = history.db().unwrap();
+            cleanup_helper_in_review_dry_run(&db, cutoff, now).unwrap()
+        };
+        assert_eq!(dry.total_helper_in_review, 800);
+        assert_eq!(dry.counts.get("dismiss_by_age:review_concerns"), Some(&240));
+        assert_eq!(dry.counts.get("reopen_to_bot:review_concerns"), Some(&80));
+        assert_eq!(dry.counts.get("reopen_to_bot:review_fail"), Some(&40));
+        assert_eq!(dry.counts.get("dismiss_absorbed_by_parent:parent_followup_replied"), Some(&360));
+        assert_eq!(dry.counts.get("leave_open:parent_never_replied"), Some(&80));
+        assert_eq!(dry.row_updated_ms.len(), 800);
+        std::fs::write(&expect_path, serde_json::to_string_pretty(&dry).unwrap()).unwrap();
+
+        let backup = dir.path().join("backup-800.sqlite3");
+        let ids_out = dir.path().join("ids-800.json");
+        let applied = cleanup_helper_in_review_apply(
+            history.file(),
+            &backup,
+            &ids_out,
+            CLEANUP_HELPER_BATCH,
+            None,
+            Some(&expect_path),
+            now,
+        )
+        .unwrap();
+        assert_eq!(applied.changed, 720);
+        assert_eq!(applied.skipped_ids.len(), 0);
+        assert_eq!(applied.added_todos.len(), 4);
+        {
+            let db = history.db().unwrap();
+            for added in &applied.added_todos {
+                assert_eq!(added.count, 60);
+                let todo = one(&db, &added.bot, added.todo_id).unwrap().unwrap();
+                assert_eq!(todo.title, "Check 60 old review findings");
+                let det = todo.detail.as_deref().unwrap();
+                assert!(det.chars().count() <= DETAIL_MAX_CHARS);
+                assert!(det.contains("ids-800.json"));
+            }
+            let undone = cleanup_helper_in_review_undo(&db, CLEANUP_HELPER_BATCH).unwrap();
+            assert_eq!(undone.restored, 720);
+            assert_eq!(undone.removed_added, 4);
+            assert_eq!(undone.kept_added, 0);
+        }
     }
 }

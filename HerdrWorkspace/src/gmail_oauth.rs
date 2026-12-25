@@ -14,7 +14,7 @@ use axum::{
     Json, Router,
     extract::{Query, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::get,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -45,6 +45,7 @@ pub(crate) const CONNECTED_PATH: &str = "/gmail/oauth/connected";
 pub(crate) const INCOMPLETE_PATH: &str = "/gmail/oauth/incomplete";
 pub(crate) const SCOPE_READONLY: &str = "readonly";
 pub(crate) const SCOPE_READ_SEND: &str = "read_send";
+pub(crate) const SCOPE_READ_SEND_COMPOSE: &str = "read_send_compose";
 
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -53,6 +54,7 @@ const GMAIL_PROFILE_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me/
 
 const SCOPE_GMAIL_READONLY: &str = "https://www.googleapis.com/auth/gmail.readonly";
 const SCOPE_GMAIL_SEND: &str = "https://www.googleapis.com/auth/gmail.send";
+const SCOPE_GMAIL_COMPOSE: &str = "https://www.googleapis.com/auth/gmail.compose";
 const SCOPE_USERINFO_EMAIL: &str = "https://www.googleapis.com/auth/userinfo.email";
 
 const PENDING_TTL: Duration = Duration::from_secs(600);
@@ -247,18 +249,36 @@ fn random_hex_16() -> Result<String, ApiError> {
 }
 
 pub(crate) fn scope_string(send: bool) -> String {
+    scope_string_for(send, send)
+}
+
+pub(crate) fn scope_string_for(send: bool, compose: bool) -> String {
+    let mut parts = vec![SCOPE_GMAIL_READONLY, SCOPE_USERINFO_EMAIL];
     if send {
-        format!("{SCOPE_GMAIL_READONLY} {SCOPE_USERINFO_EMAIL} {SCOPE_GMAIL_SEND}")
-    } else {
-        format!("{SCOPE_GMAIL_READONLY} {SCOPE_USERINFO_EMAIL}")
+        parts.push(SCOPE_GMAIL_SEND);
     }
+    if compose {
+        parts.push(SCOPE_GMAIL_COMPOSE);
+    }
+    parts.join(" ")
 }
 
 pub(crate) fn scopes_allow_send(scopes: &str) -> bool {
     scopes == SCOPE_READ_SEND
-        || scopes
-            .split(|c: char| c.is_whitespace() || c == ',')
-            .any(|part| part == "send" || part == SCOPE_READ_SEND || part == SCOPE_GMAIL_SEND)
+        || scopes == SCOPE_READ_SEND_COMPOSE
+        || scopes.split(|c: char| c.is_whitespace() || c == ',').any(|part| {
+            part == "send"
+                || part == SCOPE_READ_SEND
+                || part == SCOPE_READ_SEND_COMPOSE
+                || part == SCOPE_GMAIL_SEND
+        })
+}
+
+pub(crate) fn scopes_allow_draft(scopes: &str) -> bool {
+    scopes == SCOPE_READ_SEND_COMPOSE
+        || scopes.split(|c: char| c.is_whitespace() || c == ',').any(|part| {
+            part == "compose" || part == SCOPE_READ_SEND_COMPOSE || part == SCOPE_GMAIL_COMPOSE
+        })
 }
 
 pub(crate) fn sanitize_label(label: &str) -> Result<String, ApiError> {
@@ -496,8 +516,11 @@ pub(crate) async fn refresh_access_token(
             "Google OAuth returned an empty access token.",
         ));
     }
-    let consent = crate::google_scopes::Grant::Gmail { send: scopes_allow_send(&scopes) }
-        .validate(refreshed.scope.as_deref());
+    let consent = crate::google_scopes::Grant::Gmail {
+        send: scopes_allow_send(&scopes),
+        compose: scopes_allow_draft(&scopes),
+    }
+    .validate(refreshed.scope.as_deref());
     let rotation = refreshed.refresh_token.filter(|v| v != &bundle.refresh_token);
     let rotated = rotation.is_some();
     if let Some(new_refresh) = rotation {
@@ -587,9 +610,12 @@ pub(crate) async fn complete_pending_with_endpoints(
         return Err(ApiError::ConnectedFiles("Google OAuth returned no access token."));
     }
 
-    crate::google_scopes::Grant::Gmail { send: pending.send }
-        .validate(grant.scope.as_deref())
-        .map_err(ApiError::ConnectedFiles)?;
+    crate::google_scopes::Grant::Gmail {
+        send: pending.send,
+        compose: pending.send,
+    }
+    .validate(grant.scope.as_deref())
+    .map_err(ApiError::ConnectedFiles)?;
 
     // 2. Discover account email & initial historyId via Gmail profile (fallback: userinfo).
     let (email, history_id) = fetch_account_identity(&client, endpoints, &grant.access_token).await?;
@@ -598,7 +624,13 @@ pub(crate) async fn complete_pending_with_endpoints(
         return Err(ApiError::ConnectedFiles("Google returned an invalid Gmail address."));
     }
 
-    let scopes = if pending.send {
+    let granted_scopes = grant.scope.as_deref().unwrap_or_default();
+    let scopes = if pending.send
+        && scopes_allow_send(granted_scopes)
+        && scopes_allow_draft(granted_scopes)
+    {
+        SCOPE_READ_SEND_COMPOSE.to_owned()
+    } else if pending.send && scopes_allow_send(granted_scopes) {
         SCOPE_READ_SEND.to_owned()
     } else {
         SCOPE_READONLY.to_owned()
@@ -818,7 +850,9 @@ async fn oauth_start(
     };
     let send = match query.send.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => parse_send_flag(Some(raw))?,
-        None => existing_account.as_ref().is_some_and(|(_, scopes)| scopes_allow_send(scopes)),
+        None => existing_account
+            .as_ref()
+            .is_some_and(|(_, scopes)| scopes_allow_send(scopes) || scopes_allow_draft(scopes)),
     };
     let login_hint = query
         .login_hint
@@ -840,23 +874,8 @@ async fn oauth_start(
     Ok(Json(serde_json::json!({
         "url": url.as_str(),
         "redirect_uri": redirect_uri,
-        "scopes": if send { SCOPE_READ_SEND } else { SCOPE_READONLY },
+        "scopes": if send { SCOPE_READ_SEND_COMPOSE } else { SCOPE_READONLY },
     })))
-}
-
-fn html_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn sanitize_error_token(raw: &str) -> String {
@@ -894,23 +913,12 @@ fn safe_callback_error(err: &ApiError) -> &'static str {
 }
 
 fn render_callback_error(reason: &str) -> Response {
-    let html = format!(
-        "<!doctype html><meta charset=utf-8><title>Gmail setup incomplete</title>\
-         <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}}h1{{font-size:22px}}p{{color:#515154;line-height:1.5}}</style>\
-         <h1>Gmail setup incomplete</h1>\
-         <p>{}</p><p>Return to SwarmHub Integrations and click Reconnect to try again.</p>",
-        html_escape(reason)
-    );
-    let mut response = (StatusCode::OK, Html(html)).into_response();
-    response.headers_mut().insert(
-        HeaderName::from_static("cache-control"),
-        HeaderValue::from_static("no-store"),
-    );
-    response.headers_mut().insert(
-        HeaderName::from_static("referrer-policy"),
-        HeaderValue::from_static("no-referrer"),
-    );
-    response
+    crate::integration_page::incomplete(
+        crate::integration_page::Service::Gmail,
+        "Gmail setup incomplete",
+        reason,
+        "Close this tab, return to Integrations in SwarmHub and choose Reconnect to try again.",
+    )
 }
 
 fn redirect_connected() -> Response {
@@ -1001,18 +1009,21 @@ async fn oauth_callback(
     finish_oauth_callback(w, pending, query.code.as_deref(), query.error.as_deref()).await
 }
 
-async fn connected() -> Html<&'static str> {
-    Html(
-        "<!doctype html><meta charset=utf-8><title>Gmail connected</title><h1>Gmail connected</h1><p>Return to SwarmHub Integrations to manage bot permissions.</p>",
+async fn connected() -> Response {
+    crate::integration_page::connected(
+        crate::integration_page::Service::Gmail,
+        "Gmail connected",
+        None,
+        "You can close this tab. In SwarmHub, open Integrations to choose which bots can use it.",
     )
 }
 
-async fn incomplete() -> (StatusCode, Html<&'static str>) {
-    (
-        StatusCode::OK,
-        Html(
-            "<!doctype html><meta charset=utf-8><title>Gmail setup incomplete</title><h1>Gmail setup incomplete</h1><p>Return to SwarmHub Integrations and try connecting again.</p>",
-        ),
+async fn incomplete() -> Response {
+    crate::integration_page::incomplete(
+        crate::integration_page::Service::Gmail,
+        "Gmail setup incomplete",
+        "The sign-in did not finish.",
+        "Close this tab, return to Integrations in SwarmHub and try again.",
     )
 }
 
@@ -1153,6 +1164,7 @@ mod tests {
         assert_eq!(params["state"], state);
         assert!(params["scope"].contains(SCOPE_GMAIL_READONLY));
         assert!(params["scope"].contains(SCOPE_GMAIL_SEND));
+        assert!(params["scope"].contains(SCOPE_GMAIL_COMPOSE));
         assert!(params["scope"].contains(SCOPE_USERINFO_EMAIL));
         let taken = store.take(Path::new("workspace"), &state).unwrap().unwrap();
         assert!(taken.send);
@@ -1320,7 +1332,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(connected.email, "alice@example.com");
-        assert_eq!(connected.scopes, SCOPE_READ_SEND);
+        assert_eq!(connected.scopes, SCOPE_READ_SEND_COMPOSE);
 
         // Verify token is stored in Vault and DB has vault_token_key only (not raw token).
         let (token_key, label, history_id): (String, String, Option<String>) = history
@@ -1822,6 +1834,88 @@ mod tests {
         assert!(!html.contains("visit"));
         assert!(!html.contains("evil"));
         assert!(take_pending(history.file(), &state_spoof).unwrap().is_none());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_read_send_account_refreshes_without_compose_and_cannot_draft() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        vault
+            .put_connector(
+                &history,
+                OAUTH_CLIENT_VAULT_KEY,
+                r#"{"client_id":"cid","client_secret":"csec"}"#.into(),
+            )
+            .unwrap();
+
+        let legacy_scope = scope_string_for(true, false);
+        assert!(!legacy_scope.contains(SCOPE_GMAIL_COMPOSE));
+        assert!(scope_string(true).contains(SCOPE_GMAIL_COMPOSE));
+
+        let legacy_scope_for_srv = legacy_scope.clone();
+        let mock_app = Router::new().route(
+            "/token",
+            post(move |Form(form): Form<HashMap<String, String>>| {
+                let s = legacy_scope_for_srv.clone();
+                async move {
+                    assert_eq!(form.get("grant_type").map(String::as_str), Some("refresh_token"));
+                    Json(json!({
+                        "scope": s,
+                        "access_token": "legacy-fresh-token",
+                        "expires_in": 3600
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+
+        let endpoints = OAuthEndpoints {
+            auth_url: format!("http://{addr}/auth"),
+            token_url: format!("http://{addr}/token"),
+            profile_url: format!("http://{addr}/profile"),
+            userinfo_url: format!("http://{addr}/userinfo"),
+            https_only: false,
+        };
+
+        let token_key = "gmail token acc_legacy";
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO gmail_accounts
+                 (id, email, label, scopes, enabled, vault_token_key, created_ms, updated_ms)
+                 VALUES ('acc_legacy', 'legacy@example.com', 'Legacy', 'read_send', 1, ?1, 100, 100)",
+                [token_key],
+            )
+            .unwrap();
+        save_token_bundle(
+            &vault,
+            &history,
+            token_key,
+            &TokenBundle {
+                issuer: load_client_config(&history, Some(&vault)).unwrap().unwrap().issuer(),
+                refresh_token: "legacy-refresh".into(),
+                access_token: None,
+                expires_at_ms: 0,
+            },
+        )
+        .unwrap();
+
+        assert!(scopes_allow_send(SCOPE_READ_SEND));
+        assert!(!scopes_allow_draft(SCOPE_READ_SEND));
+        assert!(scopes_allow_send(SCOPE_READ_SEND_COMPOSE));
+        assert!(scopes_allow_draft(SCOPE_READ_SEND_COMPOSE));
+        assert!(!scopes_allow_draft(SCOPE_READONLY));
+
+        let refreshed = refresh_access_token(&history, &vault, &endpoints, token_key, true)
+            .await
+            .unwrap();
+        assert_eq!(refreshed, "legacy-fresh-token");
 
         server.abort();
     }

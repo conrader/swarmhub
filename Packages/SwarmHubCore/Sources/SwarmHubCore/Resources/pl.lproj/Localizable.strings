@@ -94,3 +94,8 @@
 "Fold the message" = "Zwiń wiadomość";
 "Folded" = "Zwinięto";
 "Unfolded" = "Rozwinięto";
+"Reopen" = "Otwórz ponownie";
+"Reopen %@" = "Otwórz ponownie: %@";
+"Dismiss" = "Odrzuć";
+"Dismiss %@" = "Odrzuć: %@";
+"More" = "Więcej";

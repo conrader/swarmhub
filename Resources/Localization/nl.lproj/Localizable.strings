@@ -327,6 +327,15 @@
 "By Integration" = "Per integratie";
 "By Bot" = "Per bot";
 "Reconnect" = "Opnieuw verbinden";
+"The bot is answering now. Try again when it finishes." = "De bot is nu aan het antwoorden. Probeer het opnieuw zodra hij klaar is.";
+"A helper (%@) is still working. Try again when it finishes." = "Een helper (%@) is nog bezig. Probeer het opnieuw zodra die klaar is.";
+"A helper is still working. Try again when it finishes." = "Een helper is nog bezig. Probeer het opnieuw zodra die klaar is.";
+"The connection to the server was lost. Try again once it reconnects." = "De verbinding met de server is verbroken. Probeer het opnieuw zodra de verbinding is hersteld.";
+"New messages kept arriving while preparing the summary. Try again when the chat is quiet." = "Er bleven nieuwe berichten binnenkomen tijdens het maken van de samenvatting. Probeer het opnieuw wanneer de chat rustig is.";
+"This chat is no longer on the same server." = "Deze chat staat niet meer op dezelfde server.";
+"This chat has no completed exchanges to summarize." = "Deze chat heeft geen afgeronde berichten om samen te vatten.";
+"A chat summary is already in progress." = "Er wordt al een chatsamenvatting gemaakt.";
+"The summary timed out. Try again." = "De samenvatting heeft een time-out gekregen. Probeer het opnieuw.";
 "Effort" = "Inspanning";
 "Reasoning effort" = "Redeneerinspanning";
 "Bot reasoning effort" = "Redeneerinspanning van bot";

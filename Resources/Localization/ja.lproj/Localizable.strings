@@ -327,6 +327,15 @@
 "By Integration" = "連携別";
 "By Bot" = "ボット別";
 "Reconnect" = "再接続";
+"The bot is answering now. Try again when it finishes." = "ボットが現在応答中です。完了してからもう一度お試しください。";
+"A helper (%@) is still working. Try again when it finishes." = "ヘルパー（%@）がまだ作業中です。完了してからもう一度お試しください。";
+"A helper is still working. Try again when it finishes." = "ヘルパーがまだ作業中です。完了してからもう一度お試しください。";
+"The connection to the server was lost. Try again once it reconnects." = "サーバーへの接続が切れました。再接続してからもう一度お試しください。";
+"New messages kept arriving while preparing the summary. Try again when the chat is quiet." = "要約の作成中に新しいメッセージが届き続けました。チャットが落ち着いてからもう一度お試しください。";
+"This chat is no longer on the same server." = "このチャットはもう同じサーバーにありません。";
+"This chat has no completed exchanges to summarize." = "このチャットには要約できる完了済みのやり取りがありません。";
+"A chat summary is already in progress." = "チャットの要約はすでに進行中です。";
+"The summary timed out. Try again." = "要約がタイムアウトしました。もう一度お試しください。";
 "Effort" = "推論の深さ";
 "Reasoning effort" = "推論の深さ";
 "Bot reasoning effort" = "ボットの推論の深さ";

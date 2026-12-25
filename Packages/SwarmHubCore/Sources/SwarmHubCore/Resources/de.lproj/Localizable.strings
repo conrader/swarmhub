@@ -94,3 +94,8 @@
 "Fold the message" = "Nachricht einklappen";
 "Folded" = "Eingeklappt";
 "Unfolded" = "Aufgeklappt";
+"Reopen" = "Wieder öffnen";
+"Reopen %@" = "%@ wieder öffnen";
+"Dismiss" = "Verwerfen";
+"Dismiss %@" = "%@ verwerfen";
+"More" = "Mehr";

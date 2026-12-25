@@ -327,6 +327,15 @@
 "By Integration" = "By Integration";
 "By Bot" = "By Bot";
 "Reconnect" = "Reconnect";
+"The bot is answering now. Try again when it finishes." = "The bot is answering now. Try again when it finishes.";
+"A helper (%@) is still working. Try again when it finishes." = "A helper (%@) is still working. Try again when it finishes.";
+"A helper is still working. Try again when it finishes." = "A helper is still working. Try again when it finishes.";
+"The connection to the server was lost. Try again once it reconnects." = "The connection to the server was lost. Try again once it reconnects.";
+"New messages kept arriving while preparing the summary. Try again when the chat is quiet." = "New messages kept arriving while preparing the summary. Try again when the chat is quiet.";
+"This chat is no longer on the same server." = "This chat is no longer on the same server.";
+"This chat has no completed exchanges to summarize." = "This chat has no completed exchanges to summarize.";
+"A chat summary is already in progress." = "A chat summary is already in progress.";
+"The summary timed out. Try again." = "The summary timed out. Try again.";
 "Effort" = "Effort";
 "Reasoning effort" = "Reasoning effort";
 "Bot reasoning effort" = "Bot reasoning effort";

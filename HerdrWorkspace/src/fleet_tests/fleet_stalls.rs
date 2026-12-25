@@ -94,7 +94,7 @@ async fn rotation_handoff_shows_the_current_todo_queue() {
         .unwrap().unwrap();
     let (dir, _) = rotation::stage_handoff(&db, "infra-id", f.tmp.path()).unwrap().unwrap();
     let text = std::fs::read_to_string(dir.path().join("1-conversation-so-far.md")).unwrap();
-    assert!(text.contains(&format!("#todo-{} [queued] Finish OAuth setup", task.id)));
+    assert!(text.contains(&format!("#todo-{} [queued] <1m Finish OAuth setup", task.id)));
     assert!(text.contains("Fixture first task"));
     assert!(!text.contains("Old helper"));
 }

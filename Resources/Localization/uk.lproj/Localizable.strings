@@ -327,6 +327,15 @@
 "By Integration" = "За інтеграцією";
 "By Bot" = "За ботом";
 "Reconnect" = "Перепідключити";
+"The bot is answering now. Try again when it finishes." = "Бот зараз відповідає. Спробуйте ще раз, коли він завершить.";
+"A helper (%@) is still working. Try again when it finishes." = "Помічник (%@) усе ще працює. Спробуйте ще раз, коли він завершить.";
+"A helper is still working. Try again when it finishes." = "Помічник усе ще працює. Спробуйте ще раз, коли він завершить.";
+"The connection to the server was lost. Try again once it reconnects." = "З’єднання із сервером втрачено. Спробуйте ще раз після відновлення підключення.";
+"New messages kept arriving while preparing the summary. Try again when the chat is quiet." = "Під час підготовки підсумку продовжували надходити нові повідомлення. Спробуйте ще раз, коли чат буде спокійним.";
+"This chat is no longer on the same server." = "Цей чат більше не на тому самому сервері.";
+"This chat has no completed exchanges to summarize." = "У цьому чаті немає завершених обмінів повідомленнями для підсумку.";
+"A chat summary is already in progress." = "Підсумок чату вже готується.";
+"The summary timed out. Try again." = "Час очікування підсумку вичерпано. Спробуйте ще раз.";
 "Effort" = "Рівень";
 "Reasoning effort" = "Рівень міркування";
 "Bot reasoning effort" = "Рівень міркування бота";

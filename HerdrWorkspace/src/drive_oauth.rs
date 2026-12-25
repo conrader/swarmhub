@@ -7,8 +7,8 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Query, State},
-    http::{HeaderName, HeaderValue, StatusCode},
-    response::{Html, IntoResponse, Redirect, Response},
+    http::{HeaderName, HeaderValue},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -213,18 +213,21 @@ async fn callback(State(w): State<Workspace>, Query(query): Query<Callback>) -> 
     response
 }
 
-async fn connected() -> Html<&'static str> {
-    Html(
-        "<!doctype html><meta charset=utf-8><title>Google Drive connected</title><h1>Google Drive connected</h1><p>Return to the SwarmHub tab and choose Check connection.</p>",
+async fn connected() -> Response {
+    crate::integration_page::connected(
+        crate::integration_page::Service::Drive,
+        "Google Drive connected",
+        None,
+        "You can close this tab. In SwarmHub, choose Check connection.",
     )
 }
 
-async fn incomplete() -> (StatusCode, Html<&'static str>) {
-    (
-        StatusCode::OK,
-        Html(
-            "<!doctype html><meta charset=utf-8><title>Google Drive setup incomplete</title><h1>Google Drive setup incomplete</h1><p>Return to SwarmHub and try again. Use a Google account that has access to the configured folder.</p>",
-        ),
+async fn incomplete() -> Response {
+    crate::integration_page::incomplete(
+        crate::integration_page::Service::Drive,
+        "Google Drive setup incomplete",
+        "The sign-in did not finish. Use a Google account that has access to the configured folder.",
+        "Close this tab, return to Integrations in SwarmHub and try again.",
     )
 }
 

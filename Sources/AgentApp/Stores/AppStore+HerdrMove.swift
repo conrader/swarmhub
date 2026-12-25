@@ -84,8 +84,52 @@ extension AppStore {
     func herdrBotIsBusy(_ bot: Bot) -> Bool {
         herdrStreaming.contains(bot.id) || runningTurns.values.contains { $0.botID == bot.id }
             || herdrPresence(for: bot)?.isActive == true && herdrReadiness[bot.id]?.isStarting != true
-            || bot.messages.contains { $0.deliveryReceipt?.personQueued == true && herdrDelivery(for: $0, in: bot) == .queued }
-            || herdrHasUnansweredHelpers(bot)
+            || hasActiveQueuedReceipt(in: bot)
+            || herdrHasWorkingHelpers(bot)
+    }
+
+    /// True when a message has a live, non-retired server-queued receipt on the bot's current server.
+    /// Ignores stale receipts left behind by cancelled, stopped, finished, errored, or old-core turns.
+    func hasActiveQueuedReceipt(in bot: Bot, workspace: HerdrClient.Workspace? = nil) -> Bool {
+        let serverID = herdrServer(for: bot).id
+        let activeTaskIDs: Set<Int>? = workspace?.taskStatuses.map { statuses in
+            Set(statuses.compactMap { status in
+                guard !status.final, UUID(uuidString: status.bot) == bot.id else { return nil }
+                return status.taskId
+            })
+        }
+        return bot.messages.contains { row in
+            guard let receipt = row.deliveryReceipt, receipt.personQueued == true,
+                  receipt.server == serverID,
+                  row.turnState == .incomplete,
+                  row.metadata[TurnKey.why] != "error",
+                  row.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let user = trigger(of: row, in: bot),
+                  !user.workspaceRetired,
+                  HerdrMessageDelivery(user) == .queued else { return false }
+            if let core = workspace?.core, !receipt.core.isEmpty, receipt.core != core { return false }
+            if let activeTaskIDs, let taskID = receipt.taskID, !activeTaskIDs.contains(taskID) { return false }
+            return true
+        }
+    }
+
+    /// True when the bot's current direct session has a helper that is actively working (not an old
+    /// unanswered helper that already went idle/done/error, nor a helper from an archived or group session).
+    func herdrHasWorkingHelpers(_ bot: Bot) -> Bool {
+        let liveSession = herdrPresence(for: bot)?.session
+        return herdrHelpers.contains { key, list in
+            guard key.botID == bot.id, key.groupRuntime == nil, key.archive == nil else { return false }
+            if let liveSession, list.parent != liveSession { return false }
+            if list.nativeThreads.contains(where: \.isWorking) { return true }
+            return list.helpers.contains { helper in
+                guard helper.isLive, helper.answered != true else { return false }
+                switch helper.status?.state {
+                case "working", "running", "blocked": return true
+                case "idle", "done", "error": return false
+                default: return helper.openTask == true
+                }
+            }
+        }
     }
 
     func herdrMoveWorkspace(on server: HerdrServer, key: String? = nil) async throws -> HerdrClient.Workspace {

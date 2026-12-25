@@ -656,7 +656,7 @@ pub(crate) mod fixture {
         .await
         .unwrap();
         assert_eq!(gm_connected.id, "gm-studio");
-        assert_eq!(gm_connected.scopes, "read_send");
+        assert_eq!(gm_connected.scopes, "read_send_compose");
 
         // Verify Drive reconnect preserves id, label, root_folder_id, grants, clears last_error
         let gd_store = gdrive_oauth::FlowStore::default();
@@ -706,7 +706,7 @@ pub(crate) mod fixture {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .unwrap();
-        assert_eq!((gm_label.as_str(), gm_scopes.as_str(), gm_enabled, gm_err), ("Example Studio", "read_send", 1, None));
+        assert_eq!((gm_label.as_str(), gm_scopes.as_str(), gm_enabled, gm_err), ("Example Studio", "read_send_compose", 1, None));
         let gm_grant: String = db.query_row("SELECT access FROM gmail_bot_grants WHERE account_id = 'gm-studio' AND bot_name = 'Studio'", [], |r| r.get(0)).unwrap();
         assert_eq!(gm_grant, "read_send");
 

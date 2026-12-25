@@ -2088,6 +2088,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-codex-reasoning-effort.sql"),
         include_str!("migrate-bot-episode-search-events.sql"),
         include_str!("migrate-email-drafts-from.sql"),
+        include_str!("migrate-gmail-drafts.sql"),
     ]
 }
 
@@ -2328,6 +2329,7 @@ pub(crate) fn migrate(
     metadata.execute_batch(include_str!("history/reply-boundaries.sql"))?;
     // Keep the journal layout readable by the previous release on rollback.
     metadata.execute_batch(include_str!("migrate-dispatch-attempts.sql"))?;
+    metadata.execute_batch(include_str!("migrate-helper-in-review-cleanup.sql"))?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;
     // Idempotent burst membership schema and hot-path indexes.

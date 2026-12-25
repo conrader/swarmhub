@@ -90,10 +90,11 @@ struct SwarmHubUITests {
 
     @Test func todoPresentationAccessibilityLabelsDetailsAndTreeHelpers() {
         let parent = makeTodo(id: 10, title: "Phase 2", status: "in_progress")
-        let child = makeTodo(id: 11, title: "Verify simulator", status: "in_review", detail: "Ready to sign off", parentID: 10)
+        let child = makeTodo(id: 11, title: "Verify simulator", status: "in_review", detail: "Reviewer: Jarvis — verify build", parentID: 10)
         #expect(SharedTodoPresentation.accessibilityTitleLabel(for: child, parent: parent) == "Phase 2 · Verify simulator, In review")
-        #expect(SharedTodoPresentation.approvalAccessibilityLabel(for: child, parent: parent) == "Approve Phase 2 · Verify simulator")
-        #expect(SharedTodoPresentation.visibleDetail(for: child) == "Ready to sign off")
+        #expect(SharedTodoPresentation.reopenAccessibilityLabel(for: child, parent: parent) == "Reopen Phase 2 · Verify simulator")
+        #expect(SharedTodoPresentation.dismissAccessibilityLabel(for: child, parent: parent) == "Dismiss Phase 2 · Verify simulator")
+        #expect(SharedTodoPresentation.visibleDetail(for: child) == "Reviewer: Jarvis — verify build")
 
         let failedWithDetail = makeTodo(status: "failed", detail: "  Build failed  ")
         #expect(SharedTodoPresentation.visibleDetail(for: failedWithDetail, includeFailed: true) == "Build failed")

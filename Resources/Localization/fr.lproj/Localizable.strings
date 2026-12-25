@@ -327,6 +327,15 @@
 "By Integration" = "Par intégration";
 "By Bot" = "Par bot";
 "Reconnect" = "Reconnecter";
+"The bot is answering now. Try again when it finishes." = "Le bot est en train de répondre. Réessayez lorsqu’il aura terminé.";
+"A helper (%@) is still working. Try again when it finishes." = "Un assistant (%@) est encore au travail. Réessayez lorsqu’il aura terminé.";
+"A helper is still working. Try again when it finishes." = "Un assistant est encore au travail. Réessayez lorsqu’il aura terminé.";
+"The connection to the server was lost. Try again once it reconnects." = "La connexion au serveur a été perdue. Réessayez une fois la connexion rétablie.";
+"New messages kept arriving while preparing the summary. Try again when the chat is quiet." = "De nouveaux messages ont continué d’arriver pendant la préparation du résumé. Réessayez quand la discussion sera calme.";
+"This chat is no longer on the same server." = "Cette discussion n’est plus sur le même serveur.";
+"This chat has no completed exchanges to summarize." = "Cette discussion n’a aucun échange terminé à résumer.";
+"A chat summary is already in progress." = "Un résumé de la discussion est déjà en cours.";
+"The summary timed out. Try again." = "Le délai du résumé a expiré. Réessayez.";
 "Effort" = "Effort";
 "Reasoning effort" = "Effort de raisonnement";
 "Bot reasoning effort" = "Effort de raisonnement du bot";

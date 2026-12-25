@@ -559,10 +559,26 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
         }
         action @ (Ask::TodoStart { .. } | Ask::TodoReview { .. } | Ask::TodoDone { .. }
             | Ask::TodoFail { .. } | Ask::TodoDismiss { .. }) => {
-            use super::todos::{TodoPatch, patch};
+            use super::todos::{TodoPatch, format_review_request, patch};
             let (id, status, detail, force, message) = match action {
                 Ask::TodoStart { id, force } => (id, "in_progress", None, force, format!("Started #todo-{id}.")),
-                Ask::TodoReview { id, detail } => (id, "in_review", detail, false, format!("#todo-{id} is awaiting person approval.")),
+                Ask::TodoReview { id, reviewer, detail } => {
+                    match format_review_request(
+                        ctx.db,
+                        &bot.id,
+                        reviewer.as_deref(),
+                        detail.as_deref(),
+                    )? {
+                        Ok((reviewer_label, formatted_detail)) => (
+                            id,
+                            "in_review",
+                            Some(formatted_detail),
+                            false,
+                            format!("#todo-{id} is in_review awaiting verification by {reviewer_label}."),
+                        ),
+                        Err(why) => return Ok(Err(why)),
+                    }
+                }
                 Ask::TodoDone { id } => (id, "done", None, false, format!("Completed #todo-{id}.")),
                 Ask::TodoFail { id, reason } => (id, "failed", Some(reason), false, format!("Marked #todo-{id} failed.")),
                 Ask::TodoDismiss { id } => (id, "dismissed", None, false, format!("Dismissed #todo-{id}.")),
@@ -778,6 +794,9 @@ fn notice_queued_people(ctx: &super::Ctx<'_>) -> rusqlite::Result<()> {
         r.get::<_,i64>(0)?, r.get::<_,Option<String>>(1)?, r.get::<_,i64>(2)?, r.get::<_,String>(3)?,
     )))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (task, bot, created, detail) in waiting {
+        if detail == BLOCKED_WINDOW_WAIT {
+            continue;
+        }
         let age = notes::span(ctx.now.saturating_sub(created) as u64 / 1000);
         let reason = if detail.starts_with("Model switch") || detail.contains("selected model") {
             "Waiting for the model switch to finish."
@@ -1633,6 +1652,16 @@ const NUDGE_LAUNCHES: &str = "SELECT DISTINCT l.launch_key
             AND NOT EXISTS (SELECT 1 FROM bot_state bs WHERE bs.key = 'unanswered_nudge:' || t.id)
       )";
 
+fn on_turn_ready(
+    ctx: &super::Ctx<'_>,
+    target: &str,
+    launch: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let requeued = super::todo_autotrack::requeue_uncovered_steers_on_ready(ctx, target, launch)?;
+    let nudged = maybe_nudge_unanswered(ctx, target, launch)?;
+    Ok(requeued > 0 || nudged)
+}
+
 /// Follow terminals holding queued outcomes or delivered handoffs and asks. Core signals a change on subscription
 /// too, closing the gap between the status read and subscribing. The clock also polls
 /// for older Cores and lost connections. No database lock is held across a Core call.
@@ -1647,7 +1676,10 @@ pub(crate) async fn observe_turns(
          UNION SELECT receiver FROM bot_messages WHERE kind IN ('handoff','ask') AND state='open' AND delivered_ms IS NOT NULL
          UNION SELECT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot JOIN bot_state s ON s.key='held_outcome:'||o.id
          WHERE o.state='deferred' AND NOT b.sleeping
-         UNION SELECT p.bot FROM person_pending p WHERE p.state='pending' AND p.bot IS NOT NULL",
+         UNION SELECT p.bot FROM person_pending p WHERE p.state='pending' AND p.bot IS NOT NULL
+         UNION SELECT ts.bot FROM task_status ts JOIN bots b ON b.id=ts.bot
+         WHERE ts.state='steer_accepted' AND NOT b.sleeping AND b.removed_ms IS NULL
+           AND NOT EXISTS (SELECT 1 FROM bot_state s WHERE s.key='steer_redelivered:'||ts.task)",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     {
         let db = w.history.reader()?;
@@ -1690,7 +1722,15 @@ pub(crate) async fn observe_turns(
                             Turn::Ready
                         }
                     }
-                    (Some("idle" | "done"), Some(false)) => Turn::Ready,
+                    (Some("idle" | "done"), Some(false)) => {
+                        if a.launch_key()
+                            .is_some_and(|key| has_blocked_window(&w.history, key))
+                        {
+                            Turn::Prompt
+                        } else {
+                            Turn::Ready
+                        }
+                    }
                     _ => Turn::Unknown,
                 },
             };
@@ -1698,7 +1738,7 @@ pub(crate) async fn observe_turns(
                 observe_handoff_turn(ctx, &target, turn, agent.and_then(Terminal::launch_key))?;
                 update_turn(ctx, &target, turn)?;
                 if turn == Turn::Ready {
-                    maybe_nudge_unanswered(ctx, &target, agent.and_then(Terminal::launch_key))?;
+                    let _ = on_turn_ready(ctx, &target, agent.and_then(Terminal::launch_key))?;
                 }
                 Ok(())
             })?;
@@ -2103,6 +2143,7 @@ pub(crate) fn with_person_riders_for_task(
         let Ok(Who::Bot(bot)) = super::of_launch(&db, key) else { return None };
         if crate::History::has_person_pending_for_bot(&db, &bot.id).ok()?
             || structured_busy
+            || has_blocked_window_on(&db, key)
             || agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running" | "blocked"))
         {
             return None;
@@ -2162,6 +2203,21 @@ pub(crate) fn person_rode(history: &crate::history::History, rows: &[i64], task:
 /// Settle reserved person-rider sections after a refused/failed delivery attempt.
 pub(crate) fn settle_person_riders(history: &crate::history::History) {
     let _ = super::write(history, rules::settle_sections);
+}
+
+/// Release `riding:<id>` markers and settle any reserved sections when a direct person send
+/// was stopped before typing (e.g. blocked modal window) and queued without riders.
+pub(crate) fn release_person_riders(history: &crate::history::History, rows: &[i64]) {
+    if rows.is_empty() {
+        return;
+    }
+    let _ = super::write(history, |ctx| {
+        for id in rows {
+            ctx.db
+                .execute("DELETE FROM bot_state WHERE key='riding:'||?1", [id])?;
+        }
+        rules::settle_sections(ctx)
+    });
 }
 
 fn drain_people(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
@@ -2479,6 +2535,25 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     } else {
         agent
     };
+    if let Some(key) = agent.launch_key()
+        && has_blocked_window(&w.history, key)
+    {
+        match w.core.probe_blocked_window(&agent).await {
+            Ok(Some(window)) => {
+                note_blocked_window_for_launch(
+                    &w.history,
+                    key,
+                    &agent.address,
+                    &window,
+                    Some((item.task, true)),
+                    None,
+                );
+                return waiting(BLOCKED_WINDOW_WAIT);
+            }
+            Ok(None) => clear_blocked_window(&w.history, key),
+            Err(()) => return waiting(BLOCKED_WINDOW_WAIT),
+        }
+    }
     if crate::bot_agent_settings::delivery(w, &agent, Some(&hello.core.id), item.bot.as_deref()).is_err() {
         return waiting("Waiting for the bot’s reviewed session.");
     }
@@ -2536,9 +2611,115 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         return false;
     }
     // Deferred rows retain their own receipts until a background carrier can take them.
-    let prompt = staged.unwrap_or(prompt);
+    let mut prompt = staged.unwrap_or(prompt);
+    let mut tracked_person: Option<(String, Vec<i64>)> = None;
+    let mut tracked_todo_ids: Vec<i64> = Vec::new();
+    if let Ok(db) = w.history.db() {
+        let resolved_bot = item.bot.clone().or_else(|| {
+            agent.launch_key().and_then(|key| match super::of_launch(&db, key) {
+                Ok(super::Who::Bot(bot)) => Some(bot.id),
+                _ => None,
+            })
+        });
+        if let Some(bot_id) = resolved_bot {
+            let mut tracked_tasks = Vec::new();
+            let now_ms = crate::history::now();
+            for pending in &batch {
+                let task_id = pending.task;
+                let raw_text: String = db
+                    .query_row("SELECT text FROM journal WHERE id=?1", [task_id], |r| r.get(0))
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| prompt.clone());
+                if let Ok(Some((todo_id, _))) = super::todo_autotrack::track_person_task(
+                    &db,
+                    &bot_id,
+                    task_id,
+                    &raw_text,
+                    now_ms,
+                ) {
+                    tracked_tasks.push(task_id);
+                    if !tracked_todo_ids.contains(&todo_id) {
+                        tracked_todo_ids.push(todo_id);
+                    }
+                }
+            }
+            if !tracked_tasks.is_empty() {
+                tracked_person = Some((bot_id, tracked_tasks));
+            }
+        }
+    }
+    for todo_id in tracked_todo_ids {
+        let tagged = super::todo_autotrack::append_tracking_tag(&prompt, todo_id);
+        let fits = agent
+            .launch_key()
+            .is_none_or(|key| warm::task_fits(&w.history, key, &tagged).unwrap_or(true));
+        if fits {
+            prompt = tagged;
+        }
+    }
+    let rollback_tracked = |db: &rusqlite::Connection| {
+        if let Some((ref bot_id, ref tasks)) = tracked_person {
+            for &task_id in tasks {
+                let _ = super::todo_autotrack::rollback_person_task(db, bot_id, task_id);
+            }
+        }
+    };
     let wait = if durable.is_some() { warm::Wait::BotMessage { task: item.task } } else if starting { warm::Wait::Queued } else { warm::Wait::Held };
     let sent = w.send_to_agent_waiting(&agent, prompt, None, Some(item.task), wait).await;
+    // Blocked modal window: when detected before typing (`blocked_before_send`), nothing was typed
+    // into the terminal (`precheck_idle_send` already tried Escape once for `/auto-mode-setup`).
+    // Release the person burst back to pending for automatic FIFO delivery once the window closes
+    // and record/update the single notice. When detected only after a send attempt, never requeue.
+    if let Ok(ref delivery) = sent
+        && delivery.started == Some(false)
+        && let Some(ref window) = delivery.blocked_window
+    {
+        if delivery.blocked_before_send {
+            let released = w.history.db().is_ok_and(|mut db| {
+                if History::release_person_burst(&mut db, &batch, agent.launch_key(), active).is_err()
+                {
+                    return false;
+                }
+                for entry in &batch {
+                    let _ = db.execute(
+                        "UPDATE journal SET detail=?2 WHERE id=?1 AND state='pending'",
+                        params![entry.task, BLOCKED_WINDOW_WAIT],
+                    );
+                }
+                true
+            });
+            if released {
+                let _ = waiting(BLOCKED_WINDOW_WAIT);
+                if let Some(key) = agent.launch_key() {
+                    for entry in &batch {
+                        note_blocked_window_for_launch(
+                            &w.history,
+                            key,
+                            &agent.address,
+                            window,
+                            Some((entry.task, true)),
+                            None,
+                        );
+                    }
+                }
+                return false;
+            }
+        }
+        if let Some(key) = agent.launch_key() {
+            for entry in &batch {
+                note_blocked_window_for_launch(
+                    &w.history,
+                    key,
+                    &agent.address,
+                    window,
+                    Some((entry.task, false)),
+                    None,
+                );
+            }
+        }
+    }
     // Kill-race recovery for durable bot messages: only release back to `pending` when Core
     // proves the exact terminal incarnation died without advancing `turn` AND Antigravity's
     // bound transcript still ends at the exact pre-send `after_step` (see safety invariant in
@@ -2565,6 +2746,7 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     if proven_dead_unstarted
         && History::release_person_burst(&mut db, &batch, agent.launch_key(), active).is_ok()
     {
+        rollback_tracked(&db);
         kick();
         return false;
     }
@@ -2577,10 +2759,12 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
             || matches!(error, Failure::Rejected(kind, _) if matches!(kind.as_str(), "blocked" | "status_mismatch")) =>
         {
             // These failures prove that the terminal write did not happen.
+            rollback_tracked(&db);
             let _ = History::release_person_burst(&mut db, &batch, agent.launch_key(), active);
             return false;
         }
         Err(error) => {
+            rollback_tracked(&db);
             let (state, detail) = crate::delivery_failure(error);
             ("failed", state, detail)
         }
@@ -3376,6 +3560,27 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         return Outcome::Deferred;
     }
     let working = effectively_working(w, &agent).await;
+    if !working && has_blocked_window(&w.history, launch) {
+        match w.core.probe_blocked_window(&agent).await {
+            Ok(Some(window)) => {
+                note_blocked_window_for_launch(
+                    &w.history,
+                    launch,
+                    &agent.address,
+                    &window,
+                    None,
+                    Some(item.id),
+                );
+                hold_outbox_for_blocked_window(&w.history, &item.bot, item.id);
+                return Outcome::Deferred;
+            }
+            Ok(None) => clear_blocked_window(&w.history, launch),
+            Err(()) => {
+                hold_outbox_for_blocked_window(&w.history, &item.bot, item.id);
+                return Outcome::Deferred;
+            }
+        }
+    }
     if item.todo && working { return Outcome::Deferred; }
     if item.trigger_steer && working {
         let matches_active = w
@@ -3606,17 +3811,38 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     };
     sent_full_notes &= full;
     if let Some(dynamic) = dynamic_note.as_deref().filter(|_| sent_full_notes) {
-        let candidate = notes::append_dynamic(&text, dynamic);
-        if crate::core::validate_task(&candidate).is_ok()
-            && warm::task_fits(&w.history, &key, &candidate).unwrap_or(false)
-        {
-            text = candidate;
+        let deduped;
+        let dynamic = if text.contains(super::todo_autotrack::BOOT_TODOS_LEAD) {
+            deduped = super::todo_autotrack::strip_boot_todos_section(dynamic);
+            deduped.as_str()
+        } else {
+            dynamic
+        };
+        if !dynamic.is_empty() {
+            let candidate = notes::append_dynamic(&text, dynamic);
+            if crate::core::validate_task(&candidate).is_ok()
+                && warm::task_fits(&w.history, &key, &candidate).unwrap_or(false)
+            {
+                text = candidate;
+            }
         }
     }
-    let with_todos = super::with_live_todos(&w.history, &bot.agent_name, text.clone());
+    let with_todos = super::with_live_todos_for_session(
+        &w.history,
+        &bot.agent_name,
+        Some((&agent.address, agent.created_ms)),
+        None,
+        text.clone(),
+    );
     if with_todos != text && warm::task_fits(&w.history, &key, &with_todos).unwrap_or(false) {
         text = with_todos;
     }
+    let tag_fits_warm = warm::task_fits(
+        &w.history,
+        &key,
+        &super::todo_autotrack::append_tracking_tag(&text, 999_999_999),
+    )
+    .unwrap_or(true);
     let blocked_check = lane_blocked_sql("bot_outbox", "?2");
     let blocked = lane_blocked_sql("bot_outbox", "?3");
     let claimed = match super::write(&w.history, |ctx| {
@@ -3640,12 +3866,19 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         if !ready {
             return Ok(None);
         }
+        let mut delivery_text = text.clone();
+        if let Some(todo_id) =
+            super::todo_autotrack::ensure_outbox_message_todo(ctx.db, item.id, ctx.now)?
+            && tag_fits_warm
+        {
+            delivery_text = super::todo_autotrack::append_tracking_tag(&delivery_text, todo_id);
+        }
         let record = crate::history::History::start_outbox_task_on(
             ctx.db,
             item.id,
             &hello.core.id,
             &agent,
-            &text,
+            &delivery_text,
         )?;
         let changed = ctx.db.execute(
             &format!(
@@ -3668,16 +3901,16 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             for row in &riding {
                 rules::reserve_section(ctx, *row, item.id, record, None)?;
             }
-            Ok(Some(record))
+            Ok(Some((record, delivery_text)))
         } else {
             Ok(None)
         }
     }) {
-        Ok(Some(record)) => record,
+        Ok(Some(claimed)) => claimed,
         Ok(None) => return Outcome::Typed,
         Err(_) => return Outcome::Later,
     };
-    let record = claimed;
+    let (record, text) = claimed;
     // type_recorded_task installs the active target under the terminal turn
     // lock. Doing it before that lock can steal a pending user's reply.
     let wait = if item.recoverable || item.todo {
@@ -3685,7 +3918,55 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     } else {
         warm::Wait::Background { queued: true }
     };
-    let sent = crate::deliver_task_waiting(w.clone(), agent, record, text, wait).await;
+    let sent = crate::deliver_task_waiting(w.clone(), agent.clone(), record, text, wait).await;
+    if let Ok(ref delivery) = sent
+        && let Some(ref window) = delivery.blocked_window
+    {
+        if delivery.blocked_before_send {
+            // Nothing was typed: release carrier and any merged/riding sections back to waiting,
+            // extend retry/deadline so it never fails with deadline-passed, and update the notice.
+            if !merging.is_empty() || !riding.is_empty() {
+                let _ = super::write(&w.history, rules::settle_sections);
+            }
+            let _ = super::write(&w.history, |ctx| {
+                restore_outbox_for_blocked_window(
+                    ctx,
+                    &bot.id,
+                    item.id,
+                    record,
+                    item.recoverable,
+                )
+            });
+            note_blocked_window_for_launch(
+                &w.history,
+                &key,
+                &agent.address,
+                window,
+                None,
+                Some(item.id),
+            );
+            for (merged_id, _) in &merging {
+                note_blocked_window_for_launch(
+                    &w.history,
+                    &key,
+                    &agent.address,
+                    window,
+                    None,
+                    Some(*merged_id),
+                );
+            }
+            return Outcome::Deferred;
+        }
+        // A send was already issued before the blocked window was observed: never auto-resend.
+        note_blocked_window_for_launch(
+            &w.history,
+            &key,
+            &agent.address,
+            window,
+            None,
+            Some(item.id),
+        );
+    }
     if sent.is_ok() && carry.is_some() {
         let _ = w.history.db().map(|db| super::quota_fallback::carried(&db, &bot.id));
     }
@@ -4160,6 +4441,318 @@ fn helper_answered(db: &rusqlite::Connection, launch: i64, core_id: &str) -> rus
     .query_row(params![launch, core_id], |row| row.get(0))
 }
 
+pub(crate) const BLOCKED_WINDOW_WAIT: &str = "Waiting for a window in the bot session to be closed.";
+const BLOCKED_WINDOW_STATE_PREFIX: &str = "blocked_window:";
+const BLOCKED_WINDOW_BOT_PREFIX: &str = "blocked_window_bot:";
+const AUTO_MODE_ESC_PREFIX: &str = "auto_mode_esc:";
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct BlockedWindowRecord {
+    signature: String,
+    notice_id: i64,
+    person_tasks: Vec<i64>,
+    bot_outbox: Vec<i64>,
+    #[serde(default)]
+    queued_person: bool,
+    #[serde(default)]
+    unqueued_person: bool,
+}
+
+fn format_blocked_window_notice(
+    bot: &Bot,
+    address: &str,
+    person_count: usize,
+    bot_count: usize,
+    queued_person: bool,
+) -> String {
+    let name = notes::line(&bot.name);
+    let bot_phrase = match bot_count {
+        0 => String::new(),
+        1 => "1 message from another bot".to_owned(),
+        n => format!("{n} messages from other bots"),
+    };
+    if person_count > 0 {
+        let person_subject = if person_count == 1 {
+            "Your message".to_owned()
+        } else {
+            format!("Your {person_count} messages")
+        };
+        let subject = if bot_count == 0 {
+            person_subject
+        } else {
+            format!("{person_subject} (and {bot_phrase})")
+        };
+        let action = if queued_person {
+            "Open the terminal to answer or close it; waiting messages will be delivered automatically once the message field is back."
+        } else {
+            "Open the terminal to answer or close it, then resend your message."
+        };
+        format!(
+            "{subject} could not be delivered because a window is waiting in {name}'s session ({address}). {action}"
+        )
+    } else {
+        let subject = if bot_count == 1 {
+            "1 message from another bot".to_owned()
+        } else {
+            format!("{} messages from other bots", bot_count.max(1))
+        };
+        format!(
+            "{subject} could not be delivered because a window is waiting in {name}'s session ({address}). Open the terminal to answer or close it so waiting messages can be delivered."
+        )
+    }
+}
+
+fn has_blocked_window_on(db: &rusqlite::Connection, launch_key: &str) -> bool {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key=?1)",
+        [format!("{BLOCKED_WINDOW_STATE_PREFIX}{launch_key}")],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+pub(crate) fn has_blocked_window(history: &crate::History, launch_key: &str) -> bool {
+    history
+        .reader()
+        .is_ok_and(|db| has_blocked_window_on(&db, launch_key))
+}
+
+fn tracked_blocked_windows(history: &crate::History) -> Vec<String> {
+    let Ok(db) = history.reader() else {
+        return Vec::new();
+    };
+    let pattern = format!("{BLOCKED_WINDOW_STATE_PREFIX}%");
+    db.prepare_cached("SELECT key FROM bot_state WHERE key LIKE ?1")
+        .and_then(|mut stmt| {
+            stmt.query_map([pattern], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|k| k.strip_prefix(BLOCKED_WINDOW_STATE_PREFIX).map(str::to_owned))
+        .collect()
+}
+
+fn hold_outbox_for_blocked_window(history: &crate::History, bot: &str, outbox_id: i64) {
+    let _ = super::write(history, |ctx| {
+        update_turn(ctx, bot, Turn::Prompt)?;
+        let grace = ctx
+            .now
+            .saturating_add(rules::seconds(ctx.set.deliver_seconds).max(rules::MIN_WAKE_GRACE_MS));
+        ctx.db.execute(
+            "UPDATE bot_outbox
+             SET retry_after_ms=max(retry_after_ms,max(coalesce_hold_until_ms,?2+5000)),
+                 give_up_ms=max(give_up_ms,?3)
+             WHERE id=?1 AND state='pending'",
+            params![outbox_id, ctx.now, grace],
+        )?;
+        Ok(())
+    });
+}
+
+fn restore_outbox_for_blocked_window(
+    ctx: &super::Ctx<'_>,
+    bot: &str,
+    outbox_id: i64,
+    record: i64,
+    recoverable: bool,
+) -> rusqlite::Result<()> {
+    ctx.db.execute(
+        "INSERT OR REPLACE INTO bot_state(key,value) VALUES('retry_task:'||?1,?2)",
+        params![outbox_id, record],
+    )?;
+    let grace = ctx
+        .now
+        .saturating_add(rules::seconds(ctx.set.deliver_seconds).max(rules::MIN_WAKE_GRACE_MS));
+    if recoverable {
+        ctx.db.execute(
+            "UPDATE bot_outbox
+             SET state='pending',
+                 task=NULL,
+                 delivery_receipt='unsent',
+                 detail=NULL,
+                 retry_after_ms=max(coalesce_hold_until_ms,?2+5000),
+                 give_up_ms=max(
+                     coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='dispatch_until:'||?1), give_up_ms),
+                     ?3
+                 )
+             WHERE id=?1 AND task=?4 AND state='typing'",
+            params![outbox_id, ctx.now, grace, record],
+        )?;
+        ctx.db.execute(
+            "UPDATE bot_messages SET deadline_ms=NULL
+             WHERE delivered_ms IS NULL AND state='open'
+               AND id=(SELECT message FROM bot_outbox WHERE id=?1 AND cause='message')",
+            [outbox_id],
+        )?;
+    } else {
+        ctx.db.execute(
+            "UPDATE bot_outbox
+             SET state='pending',
+                 task=NULL,
+                 detail=NULL,
+                 retry_after_ms=max(coalesce_hold_until_ms,?2+5000),
+                 give_up_ms=max(give_up_ms,?3)
+             WHERE id=?1 AND task=?4 AND state='typing'",
+            params![outbox_id, ctx.now, grace, record],
+        )?;
+    }
+    update_turn(ctx, bot, Turn::Prompt)?;
+    Ok(())
+}
+
+pub(crate) fn clear_blocked_window(history: &crate::History, launch_key: &str) {
+    if let Ok(db) = history.db() {
+        let bot_ids: Vec<String> = db
+            .prepare_cached("SELECT substr(key, ?1) FROM bot_state WHERE key LIKE ?2 AND value=?3")
+            .and_then(|mut stmt| {
+                stmt.query_map(
+                    params![
+                        (BLOCKED_WINDOW_BOT_PREFIX.len() + 1) as i64,
+                        format!("{BLOCKED_WINDOW_BOT_PREFIX}%"),
+                        launch_key,
+                    ],
+                    |r| r.get(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap_or_default();
+        let _ = db.execute(
+            "DELETE FROM bot_state WHERE key=?1 OR key LIKE ?2 OR (key LIKE ?3 AND value=?4)",
+            params![
+                format!("{BLOCKED_WINDOW_STATE_PREFIX}{launch_key}"),
+                format!("{AUTO_MODE_ESC_PREFIX}{launch_key}:%"),
+                format!("{BLOCKED_WINDOW_BOT_PREFIX}%"),
+                launch_key,
+            ],
+        );
+        let at = now();
+        let grace = at.saturating_add(rules::MIN_WAKE_GRACE_MS);
+        for bot_id in bot_ids {
+            let _ = db.execute(
+                "UPDATE bot_outbox
+                 SET retry_after_ms=CASE
+                         WHEN coalesce_hold_until_ms>?2 THEN coalesce_hold_until_ms
+                         ELSE 0
+                     END,
+                     give_up_ms=max(give_up_ms,?3)
+                 WHERE bot=?1 AND state='pending'",
+                params![bot_id, at, grace],
+            );
+        }
+    }
+}
+
+pub(crate) fn note_blocked_window_for_launch(
+    history: &crate::History,
+    launch_key: &str,
+    address: &str,
+    window: &crate::core::BlockedWindow,
+    person_task: Option<(i64, bool)>,
+    bot_outbox: Option<i64>,
+) {
+    let _ = super::write(history, |ctx| {
+        let Who::Bot(bot) = super::of_launch(ctx.db, launch_key)? else {
+            return Ok(());
+        };
+        let state_key = format!("{BLOCKED_WINDOW_STATE_PREFIX}{launch_key}");
+        let existing: Option<BlockedWindowRecord> = ctx
+            .db
+            .query_row(
+                "SELECT value FROM bot_state WHERE key=?1",
+                [&state_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let mut record = match existing {
+            Some(rec) if rec.signature == window.signature() => rec,
+            _ => BlockedWindowRecord {
+                signature: window.signature().to_owned(),
+                notice_id: 0,
+                person_tasks: Vec::new(),
+                bot_outbox: Vec::new(),
+                queued_person: false,
+                unqueued_person: false,
+            },
+        };
+        let mut changed = record.notice_id == 0;
+        if let Some((task, queued)) = person_task {
+            if !record.person_tasks.contains(&task) {
+                record.person_tasks.push(task);
+                changed = true;
+            }
+            if queued && !record.queued_person {
+                record.queued_person = true;
+                changed = true;
+            }
+            if !queued && !record.unqueued_person {
+                record.unqueued_person = true;
+                changed = true;
+            }
+        }
+        if let Some(outbox) = bot_outbox
+            && !record.bot_outbox.contains(&outbox)
+        {
+            record.bot_outbox.push(outbox);
+            changed = true;
+        }
+        ctx.db.execute(
+            "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,?2)",
+            params![format!("{BLOCKED_WINDOW_BOT_PREFIX}{}", bot.id), launch_key],
+        )?;
+        if !changed {
+            return Ok(());
+        }
+        let all_queued = record.queued_person && !record.unqueued_person;
+        let text = format_blocked_window_notice(
+            &bot,
+            address,
+            record.person_tasks.len(),
+            record.bot_outbox.len(),
+            all_queued,
+        );
+        if record.notice_id == 0 {
+            let journal_id = person_task.map(|(t, _)| t).or_else(|| {
+                ctx.db
+                    .query_row(
+                        "SELECT id FROM journal WHERE launch_key=?1",
+                        [launch_key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+            });
+            record.notice_id = rules::entry(
+                ctx,
+                &bot.id,
+                "notice",
+                &text,
+                rules::About {
+                    code: Some("session_blocked"),
+                    journal: journal_id,
+                    ..rules::About::default()
+                },
+                true,
+                true,
+            )?;
+        } else {
+            ctx.db.execute(
+                "UPDATE bot_history SET text=?2, unread=1 WHERE id=?1 AND bot=?3",
+                params![record.notice_id, text, bot.id],
+            )?;
+        }
+        if let Ok(raw) = serde_json::to_string(&record) {
+            ctx.db.execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,?2)",
+                params![state_key, raw],
+            )?;
+        }
+        Ok(())
+    });
+}
+
 fn format_error_recovery_note(bot: &Bot, reason: &str, paused: bool) -> String {
     let name = notes::line(&bot.name);
     let detail = super::quota_fallback::one_line(reason);
@@ -4395,6 +4988,42 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
             crate::antigravity_agent::recover_footer_if_free(w, agent).await;
         } else if super::rotation::ready(agent) {
             let _ = super::rotation::rotate_if_due(w, &hello.core.id, agent).await;
+        }
+    }
+    let tracked_blocked = tracked_blocked_windows(&w.history);
+    if !tracked_blocked.is_empty() {
+        let mut cleared_any = false;
+        for key in tracked_blocked {
+            let live = agents
+                .iter()
+                .find(|a| a.require_live().is_ok() && a.launch_key() == Some(key.as_str()));
+            let should_clear = match live {
+                None => true,
+                Some(agent) => {
+                    if agent
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
+                    {
+                        true
+                    } else if agent
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
+                    {
+                        matches!(w.core.probe_blocked_window(agent).await, Ok(None))
+                    } else {
+                        false
+                    }
+                }
+            };
+            if should_clear {
+                clear_blocked_window(&w.history, &key);
+                cleared_any = true;
+            }
+        }
+        if cleared_any {
+            kick();
         }
     }
     let mut flags: Vec<(&str, String, String)> = Vec::new();
@@ -12702,5 +13331,866 @@ Done — finished background check-in.\n\
         let _ = backend.end_session(&other_term).await;
         core_srv.abort();
         let _ = htx.send(true);
+    }
+
+    #[tokio::test]
+    async fn deliver_person_autotracks_tasks_injects_tag_skips_acks_and_appends_followup_detail() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let bot = testing::bot(&history, "Alpha");
+        let launch_key = testing::session(&history, "Alpha", "t1");
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address": "t1",
+            "created_ms": 42,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "fixture",
+            "status": {"state": "idle"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": launch_key}
+        })]));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("person-autotrack.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, Default::default(), sends.clone());
+        let w = test_workspace(&history, socket);
+        let submit = |text: &str, client_id: &str| {
+            crate::bot_messages::admit(
+                &history,
+                &bot.id,
+                serde_json::from_value(json!({"text": text, "client_message_id": client_id})).unwrap(),
+                &[],
+            )
+            .unwrap()
+        };
+        let head = || crate::History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+
+        // 1. Real Polish task creates 1 in_progress todo and injects its number into the prompt.
+        let t1 = submit("Sprawdź certyfikat SSL na bramce API", "p1");
+        assert!(deliver_person(&w, &head()).await);
+        let todos_after_1 = super::super::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(todos_after_1.len(), 1);
+        let todo1 = &todos_after_1[0];
+        assert_eq!(todo1.status, "in_progress");
+        assert_eq!(todo1.external_ref.as_deref(), Some(format!("journal:{t1}").as_str()));
+        let first_prompt = sends.lock().unwrap()[0].to_string();
+        assert!(
+            first_prompt.contains(&format!("[Tracked as #todo-{}", todo1.id)),
+            "delivered prompt must include tracking tag: {first_prompt}"
+        );
+
+        // 2. Retry / restart for same task_id creates NO duplicate todo.
+        let (dup_id, dup_created) = super::super::todo_autotrack::track_person_task(
+            &history.db().unwrap(),
+            &bot.id,
+            t1,
+            "Sprawdź certyfikat SSL na bramce API",
+            now(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(dup_id, todo1.id);
+        assert!(!dup_created);
+
+        // 3. Ack, plain yes/no, and automatic messages create NO todo and get NO tracking tag.
+        let _ = submit("Dzięki, super!", "p2");
+        assert!(deliver_person(&w, &head()).await);
+        let _ = submit("Tak, dawaj", "p3");
+        assert!(deliver_person(&w, &head()).await);
+        let _ = submit("[From SwarmHub] status heartbeat", "p4");
+        assert!(deliver_person(&w, &head()).await);
+        assert_eq!(super::super::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap().len(), 1);
+        for idx in 1..=3 {
+            let p = sends.lock().unwrap()[idx].to_string();
+            assert!(!p.contains("[Tracked as #todo-"), "non-task must not get tag: {p}");
+        }
+
+        // 4. Same-topic follow-up reuses todo1, adds new request to detail, injects #todo1 tag.
+        let _ = submit("Na bramce API sprawdź też datę wygaśnięcia certyfikatu SSL", "p5");
+        assert!(deliver_person(&w, &head()).await);
+        let todos_after_5 = super::super::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(todos_after_5.len(), 1);
+        assert!(
+            todos_after_5[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("datę wygaśnięcia certyfikatu SSL"),
+            "follow-up detail must include new request: {:?}",
+            todos_after_5[0].detail
+        );
+        assert!(sends.lock().unwrap()[4].to_string().contains(&format!("[Tracked as #todo-{}", todo1.id)));
+
+        // 5. Unrelated follow-up starting with "Przy okazji ..." creates a NEW todo.
+        let _ = submit("Przy okazji zaktualizuj zależności w frontendzie", "p6");
+        assert!(deliver_person(&w, &head()).await);
+        let todos_after_6 = super::super::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(todos_after_6.len(), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deliver_outbox_ask_and_handoff_track_inject_tag_and_close_with_issue_guard() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Sender", "Worker"]);
+        let sender = testing::bot(&history, "Sender");
+        let worker = testing::bot(&history, "Worker");
+        let launch_key = testing::session(&history, "Worker", "t1");
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address": "t1",
+            "created_ms": 42,
+            "name": worker.agent_name,
+            "state": "live",
+            "template": "fixture",
+            "status": {"state": "idle"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": launch_key}
+        })]));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("outbox-autotrack.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, Default::default(), sends.clone());
+        let w = test_workspace(&history, socket);
+        let set = Settings::default();
+        let at = now();
+
+        // 1. Inter-bot ask delivered -> tracked as in_progress todo, #todo-<id> in prompt.
+        let ask_id = testing::at(&history, at, &set, |ctx| {
+            rules::send(ctx, &sender, None, rules::Kind::Ask, "Worker", "What is current queue depth?", "cli")
+        })
+        .unwrap()
+        .id;
+        let ready = ready_outbox_at(&history.db().unwrap(), at + 1);
+        assert_eq!(ready.len(), 1);
+        assert!(matches!(deliver(&w, &ready[0]).await, Outcome::Typed));
+        let ask_todo_id: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM bot_todos WHERE bot=?1 AND external_ref=?2",
+                params![worker.id, format!("message:{ask_id}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            sends.lock().unwrap()[0]
+                .to_string()
+                .contains(&format!("[Tracked as #todo-{ask_todo_id}")),
+            "ask delivery prompt must include tracking tag"
+        );
+
+        // Clean answer closes ask todo as "Closed because answered" (never verified without evidence).
+        testing::at(&history, at + 2_000, &set, |ctx| {
+            rules::close(ctx, &worker, ask_id, rules::Closing::Reply("Queue depth is 7."), "cli")
+        })
+        .unwrap();
+        let ask_row = super::super::todos::one(&history.db().unwrap(), &worker.id, ask_todo_id).unwrap().unwrap();
+        assert_eq!(ask_row.status, "done");
+        assert_eq!(ask_row.detail.as_deref(), Some("Closed because answered"));
+
+        // 2. Inter-bot handoff delivered -> tracked once, #todo-<id> in prompt, Accept makes NO 2nd todo.
+        let ho_id = testing::at(&history, at + 3_000, &set, |ctx| {
+            rules::send(ctx, &sender, None, rules::Kind::Handoff, "Worker", "Migrate billing tables", "cli")
+        })
+        .unwrap()
+        .id;
+        let ready2: Vec<_> = ready_outbox_at(&history.db().unwrap(), at + 3_001)
+            .into_iter()
+            .filter(|w| w.bot == worker.id)
+            .collect();
+        assert_eq!(ready2.len(), 1);
+        assert!(matches!(deliver(&w, &ready2[0]).await, Outcome::Typed));
+        let ho_todo_id: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM bot_todos WHERE bot=?1 AND external_ref=?2",
+                params![worker.id, format!("handoff:{ho_id}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            sends.lock().unwrap()[1]
+                .to_string()
+                .contains(&format!("[Tracked as #todo-{ho_todo_id}")),
+            "handoff delivery prompt must include tracking tag"
+        );
+        testing::at(&history, at + 4_000, &set, |ctx| {
+            rules::close(ctx, &worker, ho_id, rules::Closing::Accept, "cli")
+        })
+        .unwrap();
+        let ho_count: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM bot_todos WHERE bot=?1 AND status!='done'",
+                [&worker.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ho_count, 1, "accepting delivered handoff must not create a second todo");
+
+        // Blocker reply keeps the handoff todo OPEN with the owning bot.
+        testing::at(&history, at + 5_000, &set, |ctx| {
+            rules::close(
+                ctx,
+                &worker,
+                ho_id,
+                rules::Closing::Reply("Zablokowane: brak dostępu do bazy produkcyjnej."),
+                "cli",
+            )
+        })
+        .unwrap();
+        let ho_row = super::super::todos::one(&history.db().unwrap(), &worker.id, ho_todo_id).unwrap().unwrap();
+        assert_eq!(ho_row.status, "in_progress");
+        assert!(ho_row.detail.as_deref().unwrap_or("").contains("Kept open"));
+
+        server.abort();
+    }
+
+    #[test]
+    fn uncovered_steer_after_5409_preserved_reply_is_requeued_on_turn_ready() {
+        let (_dir, history) = testing::journal(&["Alpha"]);
+        let bot = testing::bot(&history, "Alpha");
+        let key = testing::session(&history, "Alpha", "t1");
+        let set = Settings::default();
+        let t0 = 1_700_000_000_000_i64;
+
+        let (t1, steer_id) = {
+            let db = history.db().unwrap();
+            let (core, addr, created): (String, String, i64) = db
+                .query_row(
+                    "SELECT core_id, address, created_ms FROM journal WHERE launch_key = ?1",
+                    [&key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let t1: i64 = db
+                .query_row(
+                    "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, task_origin, at_ms)
+                     VALUES (?1, ?2, ?3, ?4, 'task', 'sent', 'Initial user task', 'user', ?5) RETURNING id",
+                    params![core, addr, created, bot.agent_name, t0],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let s1: i64 = db
+                .query_row(
+                    "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                     VALUES (?1, ?2, ?3, ?4, 'task', 'sent', 'Also rotate the staging key', 'steer', ?5) RETURNING id",
+                    params![core, addr, created, bot.agent_name, t0 + 100],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO task_status(task, bot, client_id, state)
+                 VALUES (?1, ?2, 'c-steer-5409', 'steer_accepted')",
+                params![s1, bot.id],
+            )
+            .unwrap();
+            // Prior turn's delayed/captured reply arrives with boundary `after_id = t1 < s1`.
+            // #todo-5409 intentionally preserves `s1` as `steer_accepted` because the reply predates `s1`.
+            assert!(
+                crate::history::publish_recovered_reply_on(
+                    &db,
+                    &key,
+                    "Codex",
+                    "Answer to initial task only.",
+                    "r:delayed-t1",
+                    t1,
+                )
+                .unwrap()
+            );
+            let state: String = db
+                .query_row("SELECT state FROM task_status WHERE task = ?1", [s1], |r| r.get(0))
+                .unwrap();
+            assert_eq!(state, "steer_accepted", "#todo-5409 preserves uncovered steer_accepted");
+            (t1, s1)
+        };
+        let _ = t1;
+
+        // When the turn reaches Turn::Ready, desk must requeue the uncovered steer into person_pending.
+        let acted = testing::at(&history, t0 + 500, &set, |ctx| {
+            on_turn_ready(ctx, &bot.id, Some(&key))
+        });
+        assert!(acted);
+
+        {
+            let db = history.db().unwrap();
+            let queued: Vec<i64> = db
+                .prepare("SELECT task FROM person_pending WHERE bot = ?1 AND state = 'pending'")
+                .unwrap()
+                .query_map([&bot.id], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(queued, vec![steer_id], "uncovered steer must be requeued into person_pending on Turn::Ready");
+
+            // Simulate the redelivered steer finishing; even if task_status were somehow still/again
+            // steer_accepted, at most one redelivery per steer is permitted.
+            db.execute("UPDATE person_pending SET state = 'delivered' WHERE task = ?1", [steer_id])
+                .unwrap();
+            db.execute("UPDATE task_status SET state = 'steer_accepted' WHERE task = ?1", [steer_id])
+                .unwrap();
+        }
+        testing::at(&history, t0 + 10_000, &set, |ctx| {
+            on_turn_ready(ctx, &bot.id, Some(&key))
+        });
+        {
+            let db = history.db().unwrap();
+            let pending_after: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM person_pending WHERE bot = ?1 AND state = 'pending'",
+                    [&bot.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pending_after, 0, "steer must be redelivered at most once");
+        }
+
+        // A steer that WAS answered by a covering reply must never be delivered again on Turn::Ready.
+        let answered_steer = {
+            let db = history.db().unwrap();
+            let (core, addr, created): (String, String, i64) = db
+                .query_row(
+                    "SELECT core_id, address, created_ms FROM journal WHERE launch_key = ?1",
+                    [&key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let s2: i64 = db
+                .query_row(
+                    "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                     VALUES (?1, ?2, ?3, ?4, 'task', 'sent', 'Already answered steer', 'steer', ?5) RETURNING id",
+                    params![core, addr, created, bot.agent_name, t0 + 11_000],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO task_status(task, bot, client_id, state)
+                 VALUES (?1, ?2, 'c-steer-answered', 'steer_accepted')",
+                params![s2, bot.id],
+            )
+            .unwrap();
+            s2
+        };
+        assert!(
+            crate::history::publish_reply(
+                history.file(),
+                &key,
+                "Codex",
+                "Handled the steer request.",
+                None,
+            )
+            .unwrap()
+        );
+        testing::at(&history, t0 + 20_000, &set, |ctx| {
+            on_turn_ready(ctx, &bot.id, Some(&key))
+        });
+        let db = history.db().unwrap();
+        let redelivered_answered: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM person_pending WHERE task = ?1)",
+                [answered_steer],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!redelivered_answered, "answered steer must never be redelivered");
+    }
+
+    #[tokio::test]
+    async fn normal_start_and_quota_fallback_deliver_boot_todos_once_within_size_limit() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Alpha", "Beta"]);
+        let alpha = testing::bot(&history, "Alpha");
+        let beta = testing::bot(&history, "Beta");
+        let lead = super::super::todo_autotrack::BOOT_TODOS_LEAD;
+        let max_bytes = super::super::todo_autotrack::BOOT_TODOS_MAX_BYTES;
+        let at = now();
+
+        let (alpha_todo1, beta_todo1) = {
+            let db = history.db().unwrap();
+            let mut a1 = 0;
+            let mut b1 = 0;
+            for i in 1..=20 {
+                let id_a: i64 = db
+                    .query_row(
+                        "INSERT INTO bot_todos(bot, title, status, source, created_ms, updated_ms, sort_order)
+                         VALUES (?1, ?2, 'in_progress', 'bot', ?3, ?3, ?4) RETURNING id",
+                        params![
+                            alpha.id,
+                            format!("Alpha boot todo {i} with enough text to enforce the boot size limit"),
+                            at - i * 60_000,
+                            i
+                        ],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let id_b: i64 = db
+                    .query_row(
+                        "INSERT INTO bot_todos(bot, title, status, source, created_ms, updated_ms, sort_order)
+                         VALUES (?1, ?2, 'in_progress', 'bot', ?3, ?3, ?4) RETURNING id",
+                        params![
+                            beta.id,
+                            format!("Beta fallback todo {i} with enough text to enforce the boot size limit"),
+                            at - i * 60_000,
+                            i
+                        ],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if i == 1 {
+                    a1 = id_a;
+                    b1 = id_b;
+                }
+            }
+            (a1, b1)
+        };
+
+        let alpha_key = testing::session(&history, "Alpha", "t1");
+        let beta_key = testing::session(&history, "Beta", "t2");
+        {
+            let db = history.db().unwrap();
+            // A freshly launched fallback session has an empty launch row (`text = ''`) until Turn 1.
+            db.execute("UPDATE journal SET text = '' WHERE launch_key = ?1", [&beta_key])
+                .unwrap();
+            // Seed a prior chat message and active quota_fallback carry flag on Beta.
+            db.execute(
+                "INSERT INTO journal(launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms)
+                 VALUES ('beta-prev', 'core', 't9', 10, ?1, 'task', 'sent', 'Earlier task before quota switch', ?2)",
+                params![beta.agent_name, at - 120_000],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_state(key, value) VALUES (?1, ?2)",
+                params![
+                    format!("quota_fallback:{}", beta.id),
+                    serde_json::json!({
+                        "from": {"template": "antigravity", "model": ""},
+                        "to": {"template": "fixture", "model": ""},
+                        "provider": "Antigravity",
+                        "since_ms": at - 60_000,
+                        "until_ms": at + 3_600_000,
+                        "reason": "quota",
+                        "strikes": 1,
+                        "carry": true,
+                        "stop_noticed": false
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+        }
+
+        let terminals = Arc::new(Mutex::new(vec![
+            json!({
+                "address": "t1",
+                "created_ms": 42,
+                "name": alpha.agent_name,
+                "state": "live",
+                "template": "fixture",
+                "status": {"state": "idle"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": alpha_key}
+            }),
+            json!({
+                "address": "t2",
+                "created_ms": 42,
+                "name": beta.agent_name,
+                "state": "live",
+                "template": "fixture",
+                "status": {"state": "idle"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": beta_key}
+            }),
+        ]));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("boot-todos-paths.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, Default::default(), sends.clone());
+        let w = test_workspace(&history, socket);
+        let set = Settings::default();
+
+        // 1. Normal direct start (main.rs path): launch_dynamic_note + first_message_with_playbook.
+        let dyn_note = super::super::launch_dynamic_note(&w, &alpha.agent_name)
+            .unwrap()
+            .expect("normal start dynamic note");
+        let normal_turn1 = crate::warm::first_message_with_playbook(
+            "Check staging health",
+            "",
+            "Be brief.",
+            &[],
+            Some(&dyn_note),
+            false,
+            notes::STANDING_LEAD,
+        )
+        .unwrap();
+        let normal_body = serde_json::from_str::<serde_json::Value>(&normal_turn1)
+            .ok()
+            .and_then(|v| v["current_task"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| normal_turn1.clone());
+        assert_eq!(normal_body.matches(lead).count(), 1, "normal start must include boot todos once");
+        assert!(normal_body.contains(&format!("#todo-{alpha_todo1} [in_progress]")));
+        assert!(normal_body.contains("more; call todo_list"));
+        let normal_section = normal_body[normal_body.find(lead).unwrap()..]
+            .split("\n\n")
+            .next()
+            .unwrap();
+        assert!(normal_section.len() <= max_bytes, "normal boot todos {} > {max_bytes}", normal_section.len());
+        assert!(
+            super::super::launch_dynamic_note(&w, "Alpha-helper-1").unwrap().is_none(),
+            "helpers must not receive launch_dynamic_note"
+        );
+
+        // 2. Normal unread outbox session start -> boot todos once on Turn 1, omitted on Turn 2.
+        testing::at(&history, at, &set, |ctx| {
+            rules::send(ctx, &beta, None, rules::Kind::Ask, "Alpha", "First ping for Alpha", "cli")
+        })
+        .unwrap();
+        let ready_a1: Vec<_> = ready_outbox_at(&history.db().unwrap(), at + 1)
+            .into_iter()
+            .filter(|item| item.bot == alpha.id)
+            .collect();
+        assert_eq!(ready_a1.len(), 1);
+        let out_a1 = deliver(&w, &ready_a1[0]).await;
+        assert!(matches!(out_a1, Outcome::Typed), "a1 deliver failed: {out_a1:?}");
+
+        testing::at(&history, at + 5_000, &set, |ctx| {
+            rules::send(ctx, &beta, None, rules::Kind::Ask, "Alpha", "Second ping for Alpha", "cli")
+        })
+        .unwrap();
+        let ready_a2: Vec<_> = ready_outbox_at(&history.db().unwrap(), at + 5_001)
+            .into_iter()
+            .filter(|item| item.bot == alpha.id)
+            .collect();
+        assert_eq!(ready_a2.len(), 1);
+        let out_a2 = deliver(&w, &ready_a2[0]).await;
+        assert!(matches!(out_a2, Outcome::Typed), "a2 deliver failed: {out_a2:?}");
+
+        // 3. Quota fallback start on unread session: carry_for + launch_dynamic_note must NOT duplicate boot todos.
+        testing::at(&history, at + 10_000, &set, |ctx| {
+            rules::send(ctx, &alpha, None, rules::Kind::Ask, "Beta", "Resume after quota switch", "cli")
+        })
+        .unwrap();
+        let ready_b1: Vec<_> = ready_outbox_at(&history.db().unwrap(), at + 10_001)
+            .into_iter()
+            .filter(|item| item.bot == beta.id)
+            .collect();
+        assert_eq!(ready_b1.len(), 1);
+        let out_b1 = deliver(&w, &ready_b1[0]).await;
+        assert!(matches!(out_b1, Outcome::Typed), "b1 deliver failed: {out_b1:?}");
+
+        let sent = sends.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        let a_turn1 = sent[0]["text"].as_str().unwrap();
+        let a_turn2 = sent[1]["text"].as_str().unwrap();
+        let b_fallback = sent[2]["text"].as_str().unwrap();
+
+        assert_eq!(a_turn1.matches(lead).count(), 1, "unread normal session Turn 1 must get boot todos once");
+        assert!(a_turn1.contains(&format!("#todo-{alpha_todo1} [in_progress]")));
+        let a1_section = a_turn1[a_turn1.find(lead).unwrap()..].split("\n\n").next().unwrap();
+        assert!(a1_section.len() <= max_bytes, "turn1 boot todos {} > {max_bytes}", a1_section.len());
+
+        assert!(!a_turn2.contains(lead), "Turn 2 must not repeat boot todos");
+
+        assert_eq!(
+            b_fallback.matches(lead).count(),
+            1,
+            "quota fallback Turn 1 must include boot todos exactly once (no double injection)"
+        );
+        assert!(
+            b_fallback.contains("Earlier task before quota switch"),
+            "quota fallback carry-over must be present"
+        );
+        assert!(b_fallback.contains(&format!("#todo-{beta_todo1} [in_progress]")));
+        let fb_section = b_fallback[b_fallback.find(lead).unwrap()..].split("\n\n").next().unwrap();
+        assert!(fb_section.len() <= max_bytes, "fallback boot todos {} > {max_bytes}", fb_section.len());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn blocked_window_queues_direct_person_and_bot_messages_updates_one_notice_and_delivers_in_order() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Main", "Operator"]);
+        let sender = testing::bot(&history, "Main");
+        let bot = testing::bot(&history, "Operator");
+        let key = testing::session(&history, "Operator", "t1");
+        super::super::noted(&history, &bot.id, &key).unwrap();
+
+        let polish_permission_screen = "\
+────────────────────────────────────────\n\
+  Czy uruchomić skrypt wdrożenia 🚀?\n\
+  ❯ 1. Tak (żółć)\n\
+    2. Nie\n\
+  Enter to confirm · Esc to cancel\n";
+        let agent = serde_json::json!({
+            "address": "t1",
+            "created_ms": 42,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "claude",
+            "status": {"state": "idle"},
+            "turn": 1,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key},
+            "test_screen": polish_permission_screen,
+        });
+        let terminals = Arc::new(Mutex::new(vec![agent]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let send_calls = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("blocked.sock");
+        let server = spawn_mock_error_core(
+            socket.clone(),
+            terminals.clone(),
+            killed.clone(),
+            send_calls.clone(),
+        );
+        let w = test_workspace(&history, socket);
+
+        let notices = || -> Vec<String> {
+            let db = history.db().unwrap();
+            let mut stmt = db
+                .prepare("SELECT text FROM bot_history WHERE bot=?1 AND kind='notice' AND code='session_blocked' ORDER BY id")
+                .unwrap();
+            stmt.query_map([&bot.id], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        // 1. Direct person message #1 (Polish + emoji) hits the blocked window BEFORE typing -> 202 queued, 0 sends, 1 notice.
+        let msg1: crate::Message =
+            serde_json::from_value(serde_json::json!({"text": "Sprawdź certyfikat SSL zażółć 🚀"})).unwrap();
+        let resp1 = crate::send_message(w.clone(), "t1".into(), 42, msg1, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), axum::http::StatusCode::ACCEPTED);
+        assert_eq!(send_calls.lock().unwrap().len(), 0);
+        let list = notices();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].contains("Your message could not be delivered"), "{}", list[0]);
+        assert!(
+            list[0].contains("waiting messages will be delivered automatically"),
+            "{}",
+            list[0]
+        );
+
+        // The waiting request is one Todo already, and its delivery later joins the same one.
+        let todos = || {
+            super::super::todos::open_for_bot(&history.db().unwrap(), &bot.id)
+                .unwrap()
+                .into_iter()
+                .filter_map(|t| t.external_ref.filter(|r| r.starts_with("journal:")).map(|r| (r, t.id)))
+                .collect::<Vec<_>>()
+        };
+        let waiting_todos = todos();
+        assert_eq!(waiting_todos.len(), 1);
+
+        // 2. Direct person message #2 while blocked -> 202 queued, 0 sends, STILL 1 notice with updated text.
+        let msg2: crate::Message =
+            serde_json::from_value(serde_json::json!({"text": "Druga wiadomość gęślą ✨"})).unwrap();
+        let resp2 = crate::send_message(w.clone(), "t1".into(), 42, msg2, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), axum::http::StatusCode::ACCEPTED);
+        assert_eq!(send_calls.lock().unwrap().len(), 0);
+        let list = notices();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].contains("Your 2 messages could not be delivered"), "{}", list[0]);
+
+        // 3. Another bot sends a message (bot_outbox) -> stays pending (Deferred), counted in the SAME notice, 0 sends.
+        let outbox1_id = super::super::write(&history, |ctx| {
+            rules::send(
+                ctx,
+                &sender,
+                None,
+                rules::Kind::Handoff,
+                "Operator",
+                "Wiadomość od innego bota 🛠️",
+                "command",
+            )?
+            .unwrap();
+            ctx.db.query_row("SELECT max(id) FROM bot_outbox WHERE bot=?1", [&bot.id], |r| r.get::<_, i64>(0))
+        })
+        .unwrap();
+        let ready = {
+            let db = history.db().unwrap();
+            db.execute("UPDATE person_pending SET state='failed' WHERE 0", []).unwrap();
+            // Load Waiting directly even while person_pending exists, to verify deliver() handles blocked_window too.
+            ready_outbox_ignoring_person(&db, &bot.id)
+        };
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].id, outbox1_id);
+        // Simulate bot_outbox hitting the blocked session when no person_pending preempts it:
+        // first verify notice updates with bot_outbox count and give_up does not expire it.
+        note_blocked_window_for_launch(
+            &history,
+            &key,
+            "t1",
+            &crate::core::detect_blocked_window(polish_permission_screen).unwrap(),
+            None,
+            Some(outbox1_id),
+        );
+        let list = notices();
+        assert_eq!(list.len(), 1);
+        assert!(
+            list[0].contains("Your 2 messages (and 1 message from another bot) could not be delivered"),
+            "{}",
+            list[0]
+        );
+        let original_give_up: i64 = {
+            let db = history.db().unwrap();
+            db.query_row("SELECT give_up_ms FROM bot_outbox WHERE id=?1", [outbox1_id], |r| r.get(0)).unwrap()
+        };
+        let set = super::super::Settings::default();
+        // Never hold history.db() across testing::at!
+        super::super::testing::at(&history, original_give_up + 60_000, &set, |ctx| {
+            let _ = rules::give_up(ctx)?;
+            Ok(())
+        });
+        let (outbox_state, outbox_detail): (String, Option<String>) = {
+            let db = history.db().unwrap();
+            db.query_row(
+                "SELECT state, detail FROM bot_outbox WHERE id=?1",
+                [outbox1_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(outbox_state, "pending", "bot_outbox must stay waiting, detail={outbox_detail:?}");
+
+        // 4. Window closes -> watch_at clears blocked-window state -> person messages deliver once and in order, then bot message delivers.
+        terminals.lock().unwrap()[0]["test_screen"] = serde_json::json!(">\n");
+        let mut seen = Seen::default();
+        watch_at(&w, &mut seen, now()).await;
+        assert!(!has_blocked_window(&history, &key));
+
+        loop {
+            let head = {
+                let db = history.db().unwrap();
+                crate::history::History::pending_person_messages(&db).unwrap()
+            };
+            let Some(item) = head.into_iter().next() else {
+                break;
+            };
+            assert!(deliver_person(&w, &item).await);
+        }
+        {
+            let sends = send_calls.lock().unwrap();
+            let person_combined: String = sends
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let pos1 = person_combined.find("Sprawdź certyfikat SSL zażółć 🚀").expect("msg1 delivered");
+            let pos2 = person_combined.find("Druga wiadomość gęślą ✨").expect("msg2 delivered");
+            assert!(pos1 < pos2, "person messages must be delivered in order: {person_combined}");
+            assert_eq!(person_combined.matches("Sprawdź certyfikat SSL zażółć 🚀").count(), 1);
+            assert_eq!(person_combined.matches("Druga wiadomość gęślą ✨").count(), 1);
+        }
+        let delivered_todos = todos();
+        assert!(delivered_todos.contains(&waiting_todos[0]), "{delivered_todos:?} lost {waiting_todos:?}");
+        let refs: std::collections::HashSet<_> = delivered_todos.iter().map(|(r, _)| r).collect();
+        assert_eq!(refs.len(), delivered_todos.len(), "one Todo per message: {delivered_todos:?}");
+        {
+            let sends = send_calls.lock().unwrap();
+            let tag = format!("[Tracked as #todo-{} ", waiting_todos[0].1);
+            assert_eq!(sends[0].to_string().matches(&tag).count(), 1, "{}", sends[0]);
+        }
+        let sends_before_bot = send_calls.lock().unwrap().len();
+        let waiting_bot = {
+            let db = history.db().unwrap();
+            ready_outbox(&db)
+        };
+        assert_eq!(waiting_bot.len(), 1);
+        assert!(matches!(deliver(&w, &waiting_bot[0]).await, Outcome::Typed));
+        {
+            let sends = send_calls.lock().unwrap();
+            assert_eq!(sends.len(), sends_before_bot + 1);
+            let bot_text = sends.last().unwrap()["text"].as_str().unwrap();
+            assert!(bot_text.contains("Wiadomość od innego bota 🛠️"), "{bot_text}");
+        }
+
+        // 5. A new window opens later -> bot_outbox hits it BEFORE typing -> stays pending & creates a SECOND notice!
+        let trust_screen = "\
+────────────────────────────────────────\n\
+  Do you trust the files in this folder?\n\
+  ❯ 1. Yes, proceed\n\
+    2. No, exit\n\
+  Enter to confirm · Esc to cancel\n";
+        terminals.lock().unwrap()[0]["test_screen"] = serde_json::json!(trust_screen);
+        let outbox2_id = super::super::write(&history, |ctx| {
+            rules::send(
+                ctx,
+                &sender,
+                None,
+                rules::Kind::Ask,
+                "Operator",
+                "Kolejna wiadomość bota 🔁",
+                "command",
+            )?
+            .unwrap();
+            ctx.db.query_row("SELECT max(id) FROM bot_outbox WHERE bot=?1", [&bot.id], |r| r.get::<_, i64>(0))
+        })
+        .unwrap();
+        let sends_before_window2 = send_calls.lock().unwrap().len();
+        let waiting2 = {
+            let db = history.db().unwrap();
+            ready_outbox(&db)
+        };
+        assert_eq!(waiting2.len(), 1);
+        assert_eq!(waiting2[0].id, outbox2_id);
+        assert!(matches!(deliver(&w, &waiting2[0]).await, Outcome::Deferred));
+        assert_eq!(send_calls.lock().unwrap().len(), sends_before_window2, "zero sends into second window");
+        assert!(has_blocked_window(&history, &key));
+        let state2: String = {
+            let db = history.db().unwrap();
+            db.query_row("SELECT state FROM bot_outbox WHERE id=?1", [outbox2_id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(state2, "pending");
+        let list = notices();
+        assert_eq!(list.len(), 2, "new window after clear must create a new notice");
+        assert!(list[1].contains("1 message from another bot could not be delivered"), "{}", list[1]);
+
+        // Close second window -> watch_at clears state & resets retry_after_ms -> bot message #2 delivers!
+        terminals.lock().unwrap()[0]["test_screen"] = serde_json::json!(">\n");
+        watch_at(&w, &mut seen, now()).await;
+        assert!(!has_blocked_window(&history, &key));
+        let waiting2_after = {
+            let db = history.db().unwrap();
+            ready_outbox(&db)
+        };
+        assert_eq!(waiting2_after.len(), 1);
+        assert!(matches!(deliver(&w, &waiting2_after[0]).await, Outcome::Typed));
+        assert_eq!(send_calls.lock().unwrap().len(), sends_before_window2 + 1);
+        let bot_text2 = send_calls.lock().unwrap().last().unwrap()["text"].as_str().unwrap().to_owned();
+        assert!(bot_text2.contains("Kolejna wiadomość bota 🔁"), "{bot_text2}");
+
+        server.abort();
+    }
+
+    fn ready_outbox_ignoring_person(db: &rusqlite::Connection, bot: &str) -> Vec<Waiting> {
+        let mut stmt = db
+            .prepare("SELECT id, bot, text, cause, mission FROM bot_outbox WHERE bot=?1 AND state='pending' ORDER BY id")
+            .unwrap();
+        stmt.query_map([bot], |r| {
+            let cause: String = r.get(3)?;
+            Ok(Waiting {
+                id: r.get(0)?,
+                bot: r.get(1)?,
+                text: r.get(2)?,
+                outcome: cause == "outcome",
+                completion: false,
+                background_outcome: false,
+                trigger_steer: false,
+                recoverable: matches!(cause.as_str(), "message" | "outcome" | "checkin"),
+                todo: false,
+                mission: r.get(4)?,
+                merged: Vec::new(),
+            })
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
     }
 }

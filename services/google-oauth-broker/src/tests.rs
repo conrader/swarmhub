@@ -623,3 +623,140 @@ async fn rejects_unapproved_returned_scopes_and_strict_start_scopes() {
         );
     }
 }
+
+#[tokio::test]
+async fn accepts_gmail_compose_and_legacy_sets_and_blocks_escalation() {
+    const GMAIL_SEND: &str =
+        "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/userinfo.email";
+    const GMAIL_COMPOSE: &str =
+        "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.compose";
+
+    let challenge = B64.encode([42; 32]);
+
+    // 1. Both legacy (readonly, read+send) and new (read+send+compose) sets complete /start -> /callback -> /token + refresh.
+    for (requested, returned) in [
+        (GMAIL, "https://www.googleapis.com/auth/gmail.readonly email openid"),
+        (
+            GMAIL_SEND,
+            "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send email openid",
+        ),
+        (
+            GMAIL_COMPOSE,
+            "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.compose https://www.googleapis.com/auth/userinfo.email openid",
+        ),
+        (
+            GMAIL_COMPOSE,
+            "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.compose email openid",
+        ),
+    ] {
+        let (http, base) = fixture(Some(returned)).await;
+        let google = location(
+            http.get(format!("{base}/start"))
+                .query(&[
+                    ("redirect_uri", REDIRECT),
+                    ("state", STATE),
+                    ("code_challenge", challenge.as_str()),
+                    ("code_challenge_method", "S256"),
+                    ("scope", requested),
+                    ("service", "gmail"),
+                ])
+                .send()
+                .await
+                .unwrap(),
+        );
+        let pairs: HashMap<_, _> = google.query_pairs().collect();
+        let cb = location(
+            http.get(format!("{base}/callback"))
+                .query(&[("state", pairs["state"].as_ref()), ("code", "x&y")])
+                .send()
+                .await
+                .unwrap(),
+        );
+        let back: HashMap<_, _> = cb.query_pairs().collect();
+        let ticket = back["code"].to_string();
+        for (req, expected) in [
+            (
+                json!({"grant_type": "authorization_code", "code": ticket, "code_verifier": "v".repeat(43)}),
+                "initial",
+            ),
+            (
+                json!({"grant_type": "refresh_token", "refresh_token": "rotating"}),
+                "fresh",
+            ),
+        ] {
+            let res = http
+                .post(format!("{base}/token"))
+                .json(&req)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), Status::OK, "expected OK for {requested} -> {returned}");
+            let body: serde_json::Value = res.json().await.unwrap();
+            assert_eq!(body["access_token"], expected);
+        }
+    }
+
+    // 2. Unapproved compose combinations are rejected at /start and /token.
+    for bad in [
+        "https://www.googleapis.com/auth/gmail.compose",
+        "https://www.googleapis.com/auth/gmail.compose https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/gmail.compose https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/userinfo.email",
+    ] {
+        let (http, base) = fixture(Some(bad)).await;
+        let res = http
+            .get(format!("{base}/start"))
+            .query(&[
+                ("redirect_uri", REDIRECT),
+                ("state", STATE),
+                ("code_challenge", challenge.as_str()),
+                ("code_challenge_method", "S256"),
+                ("scope", bad),
+                ("service", "gmail"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), BAD, "expected /start 400 for {bad}");
+
+        let refresh_res = http
+            .post(format!("{base}/token"))
+            .json(&json!({"grant_type": "refresh_token", "refresh_token": "rotating"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refresh_res.status(), BAD, "expected refresh 400 for {bad}");
+    }
+
+    // 3. Escalating an old read+send or readonly request to gmail.compose on exchange is rejected.
+    let key = hmac::Key::new(hmac::HMAC_SHA256, b"key");
+    for lower_requested in [GMAIL, GMAIL_SEND] {
+        let ticket = sign(
+            &key,
+            &Claims {
+                service: "gmail".into(),
+                scopes: lower_requested.into(),
+                client_state: STATE.into(),
+                redirect_uri: REDIRECT.into(),
+                code: Some("x&y".into()),
+                exp: now() + 120,
+            },
+        );
+        let (http, base) = fixture(Some(GMAIL_COMPOSE)).await;
+        let res = http
+            .post(format!("{base}/token"))
+            .json(&json!({
+                "grant_type": "authorization_code",
+                "code": ticket,
+                "code_verifier": "v".repeat(43)
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            BAD,
+            "expected escalation from {lower_requested} to compose to be rejected"
+        );
+    }
+}

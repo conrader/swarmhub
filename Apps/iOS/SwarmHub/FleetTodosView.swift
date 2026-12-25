@@ -9,7 +9,7 @@ struct FleetTodosView: View {
     let openBot: (String) -> Void
 
     @Environment(MobileStore.self) private var store
-    @State private var approvingTodoIDs: Set<Int> = []
+    @State private var updatingTodoIDs: Set<Int> = []
 
     private var snapshot: FleetTodosSnapshot { store.fleetTodos }
 
@@ -17,11 +17,11 @@ struct FleetTodosView: View {
 
     private var todoLookup: [Int: FleetBotTodo] { snapshot.todoLookup }
 
-    private func approve(_ todo: FleetBotTodo) {
-        guard approvingTodoIDs.insert(todo.id).inserted else { return }
+    private func transition(_ todo: FleetBotTodo, to status: String) {
+        guard updatingTodoIDs.insert(todo.id).inserted else { return }
         Task {
-            await store.updateTodo(todo, status: "done", in: connection)
-            approvingTodoIDs.remove(todo.id)
+            await store.updateTodo(todo, status: status, in: connection)
+            updatingTodoIDs.remove(todo.id)
         }
     }
 
@@ -48,13 +48,13 @@ struct FleetTodosView: View {
                                 todo: todo,
                                 parent: parent,
                                 rowIdentifier: "todos.botTodo.\(todo.id)",
-                                approving: approvingTodoIDs.contains(todo.id),
+                                updating: updatingTodoIDs.contains(todo.id),
                                 highlightAllStatuses: true,
                                 showETA: true,
                                 showFailedDetail: true,
-                                borderedApproveButton: true,
                                 onTap: { openBot(todo.botID) },
-                                onApprove: { approve(todo) }
+                                onReopen: { transition(todo, to: "in_progress") },
+                                onDismiss: { transition(todo, to: "dismissed") }
                             )
                             .padding(.vertical, 2)
                         }

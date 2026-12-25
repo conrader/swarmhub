@@ -804,7 +804,8 @@ fn shadow_does_not_infer_consumption_from_ambiguous_results() {
         assert_eq!(
             shadow_decision(&Ok(Delivery {
                 status: None,
-                started
+                started,
+                ..Delivery::default()
             })),
             "reconcile"
         );

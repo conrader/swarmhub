@@ -51,6 +51,15 @@ final class HandoffBridge: @unchecked Sendable {
     /// The template's agent program when it starts on a chosen model (`Template.modelAgent`); it then offers `gpt-x`.
     var modelAgent: String? = nil
     var agentState: String? = nil
+    var coreID = "c"
+    var advertiseEndIfIdle = false
+    var rejectEndIfIdleForUnknownState = false
+    /// An exchange which arrives in the instant before the first `end-if-idle`, which is then refused.
+    var exchangeBeforeFirstEnd: (task: String, reply: String)?
+    var workspaceFailuresRemaining = 0
+    var workspaceFailureStatus = 503
+    var taskStatuses: [[String: Any]]? = nil
+    var onWorkspaceRead: (@Sendable () -> Void)? = nil
     var answers: @Sendable (String) -> String? = { _ in "ok" }
     /// The agent names this server refuses to start.
     var refusesLaunch: @Sendable (String) -> Bool = { _ in false }
@@ -118,6 +127,47 @@ final class HandoffBridge: @unchecked Sendable {
         lock.withLock {
             let key = add(name: name, template: template, warm: warm)
             for entry in seeded { rows[key, default: []].append(row(entry.kind, entry.text, in: key)) }
+        }
+    }
+
+    func agentRef(named name: String) -> HerdrClient.AgentRef? {
+        lock.withLock {
+            guard let agent = agents.first(where: { $0["name"] as? String == name }),
+                  let address = agent["address"] as? String,
+                  let created = agent["created_ms"] as? Int else { return nil }
+            return HerdrClient.AgentRef(address: address, createdMs: UInt64(created))
+        }
+    }
+
+    func seedHelper(name: String, parent: HerdrClient.AgentRef, statusState: String? = nil) {
+        lock.withLock {
+            started += 1
+            var agent: [String: Any] = [
+                "address": "t\(started)", "created_ms": started, "name": name, "state": "live",
+                "template": "tpl-one", "ready": true, "warm": false,
+                "parent": ["address": parent.address, "created_ms": Int(parent.createdMs)],
+            ]
+            if let statusState { agent["status"] = ["state": statusState] }
+            agents.append(agent)
+            rows["t\(started)/\(started)"] = []
+        }
+    }
+
+    func restartCore(newCore: String, keepAgents: Bool = false, clearStatus: Bool = false) {
+        lock.withLock {
+            coreID = newCore
+            if !keepAgents {
+                agents.removeAll()
+            } else if clearStatus {
+                for index in agents.indices { agents[index].removeValue(forKey: "status") }
+            }
+        }
+    }
+
+    func setWorkspaceFailures(_ count: Int, status: Int = 503) {
+        lock.withLock {
+            workspaceFailuresRemaining = count
+            workspaceFailureStatus = status
         }
     }
 
@@ -202,6 +252,11 @@ final class HandoffBridge: @unchecked Sendable {
             log.append(method + " " + path)
             if method == "POST", path.hasPrefix("/api/runtime-models/") { return (200, ["models": [["id": "gpt-x", "label": "GPT X"]]]) }
             if method == "GET", path == "/api/workspace" {
+                let hook = onWorkspaceRead
+                if workspaceFailuresRemaining > 0 {
+                    workspaceFailuresRemaining -= 1
+                    return (workspaceFailureStatus, ["error": "Server restarting"])
+                }
                 if let name = relaunchesOnWorkspaceRead, agents.contains(where: { $0["name"] as? String == name }) {
                     let template = agents.last { $0["name"] as? String == name }?["template"] ?? "tpl-one"
                     agents.removeAll { $0["name"] as? String == name }
@@ -211,8 +266,11 @@ final class HandoffBridge: @unchecked Sendable {
                 if let modelAgent {
                     template["model_agent"] = modelAgent; template["models"] = [["id": "gpt-x", "label": "GPT X"]]; template["discover_models"] = true
                 }
-                let workspace: [String: Any] = ["core": "c", "version": "1", "attachments": attachments, "launch_attachments": launchAttachments,
+                var workspace: [String: Any] = ["core": coreID, "version": "1", "attachments": attachments, "launch_attachments": launchAttachments,
                                                 "codex_turn_steer": codexSteer, "bot_workspaces": true, "relaunch_preserves_handoffs": true, "agents": agents, "templates": [template]]
+                if advertiseEndIfIdle { workspace["end_if_idle"] = true }
+                if let taskStatuses { workspace["task_statuses"] = taskStatuses }
+                if let hook { lock.unlock(); hook(); lock.lock() }
                 return (200, workspace)
             }
             if method == "POST", suggestRoute, pieces.count == 4, pieces[1] == "bots", pieces[3] == "suggest" {
@@ -269,6 +327,20 @@ final class HandoffBridge: @unchecked Sendable {
                     return (200, ["delivered": true])
                 }
                 if action == "end" || action == "end-if-idle" {
+                    if action == "end-if-idle", let late = exchangeBeforeFirstEnd {
+                        exchangeBeforeFirstEnd = nil
+                        rows[key, default: []].append(row("task", late.task, in: key))
+                        rows[key, default: []].append(row("reply", late.reply, in: key))
+                        return (409, ["error": "The existing session is busy or waiting for a decision."])
+                    }
+                    if action == "end-if-idle", rejectEndIfIdleForUnknownState,
+                       let target = agents.first(where: { Self.key($0) == key }) {
+                        let st = (target["status"] as? [String: String])?["state"]
+                        let warm = target["warm"] as? Bool == true
+                        if st != "idle" && st != "done" && !(st == nil && warm) {
+                            return (409, ["error": "The existing session is busy or waiting for a decision."])
+                        }
+                    }
                     // A restart says so, so the server keeps the bot's hand-offs open.
                     let relaunch = Self.parts(request).message["relaunch"] as? Bool == true
                     posts.append(Sent(route: "end", agent: agent, text: relaunch ? "relaunch" : ""))

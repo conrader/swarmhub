@@ -250,7 +250,7 @@ import Testing
 }
 
 @MainActor
-@Test func mobileStoreApproveTodoCallsPatchEndpointAndUpdatesSnapshot() async throws {
+@Test func mobileStoreTodoUpdatesCallPatchEndpointAndUpdateSnapshot() async throws {
     let fixture = TodoStoreFixture()
     let initialTodosJSON = """
     {
@@ -291,7 +291,32 @@ import Testing
     let target = try #require(fixture.store.fleetTodos.openTrackedTodos.first { $0.id == 42 })
     #expect(target.isApprovalGate)
 
-    let approveTask = Task { await fixture.store.updateTodo(target, status: "done", in: fixture.connection) }
+    let reopenTask = Task { await fixture.store.updateTodo(target, status: "in_progress", in: fixture.connection) }
+    let reopenRequest = try await fixture.next("/api/bots/bot-1/todos/42", method: "PATCH")
+    let reopenBody = try #require(JSONSerialization.jsonObject(with: reopenRequest.requestBodyData) as? [String: Any])
+    #expect(reopenBody["status"] as? String == "in_progress")
+    reopenRequest.finish("""
+    {
+      "todo": {
+        "id": 42,
+        "bot_id": "bot-1",
+        "bot_name": "SwarmHub",
+        "title": "Ship Phase 0",
+        "status": "in_progress",
+        "source": "bot",
+        "created_ms": 100,
+        "updated_ms": 250
+      }
+    }
+    """)
+    // The store reloads the list after every change.
+    try await fixture.next("/api/fleet/todos", method: "GET").finish(
+        initialTodosJSON.replacingOccurrences(of: "\"in_review\"", with: "\"in_progress\"")
+    )
+    await reopenTask.value
+    #expect(fixture.store.fleetTodos.openTrackedTodos.first { $0.id == 42 }?.status == "in_progress")
+
+    let closeTask = Task { await fixture.store.updateTodo(target, status: "done", in: fixture.connection) }
     let patchRequest = try await fixture.next("/api/bots/bot-1/todos/42", method: "PATCH")
     let patchBodyData = patchRequest.requestBodyData
     let patchBody = try #require(JSONSerialization.jsonObject(with: patchBodyData) as? [String: Any])
@@ -357,7 +382,7 @@ import Testing
       ]
     }
     """)
-    await approveTask.value
+    await closeTask.value
 
     #expect(fixture.store.fleetTodosProblem == nil)
     #expect(fixture.store.fleetTodos.openBadgeCount == 1)

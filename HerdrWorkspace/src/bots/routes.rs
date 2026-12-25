@@ -3657,7 +3657,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bot_todo_cli_and_mcp_commands_execute_end_to_end() {
         let scratch = tempfile::tempdir().unwrap();
-        let (_journal, history) = testing::journal(&["Jarvis"]);
+        let (_journal, history) = testing::journal(&["Jarvis", "Beta"]);
         let key = testing::session(&history, "Jarvis", "t1");
         let w = crate::Workspace {
             core: crate::Core(scratch.path().join("core.sock")),
@@ -3817,9 +3817,9 @@ mod tests {
             assert_ne!(result["isError"], true, "{reply}");
             result["content"][0]["text"].as_str().unwrap().to_owned()
         };
-        mcp_call("todo_review", json!({"id":voice,"detail":"Approve the read"}));
+        mcp_call("todo_review", json!({"id":voice,"reviewer":"Beta","detail":"Check the read"}));
         let listed = mcp_call("todo_list", json!({}));
-        assert!(listed.contains(&format!("  #todo-{voice} [in_review] Voice — Approve the read")));
+        assert!(listed.contains(&format!("  #todo-{voice} [in_review] Voice — Reviewer: Beta — Check the read")));
         let completed = mcp_call("todo_done", json!({"id":voice}));
         assert!(completed.contains(&format!("Newly unblocked: #todo-{stills} Stills")));
         let listed = mcp_call("todo_list", json!({}));

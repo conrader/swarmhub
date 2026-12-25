@@ -1342,7 +1342,7 @@ fn iphone_ceremony_pauses_virtual_webauthn_and_unconditionally_restores_persiste
         id: "persisted-cred-1".into(),
         rp_id: "github.com".into(),
         user_handle: Some("dXNlcjE=".into()),
-        user_name: Some("konrad@example.com".into()),
+        user_name: Some("alex@example.com".into()),
         private_key: "PERSISTED_PRIVATE_KEY_DO_NOT_TOUCH".into(),
         is_resident_key: true,
         sign_count: 4,

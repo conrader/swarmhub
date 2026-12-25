@@ -57,6 +57,7 @@ mod antigravity_reaper;
 mod github_project;
 mod grok_import;
 mod group_forms;
+mod integration_page;
 mod group_handoffs;
 mod group_preview;
 mod group_routes;
@@ -394,6 +395,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if command == "holder" {
             return holder::cli();
+        }
+        if command == "cleanup-helper-todos" {
+            return bots::todos::cleanup_cli();
         }
         if let Some(program) = command.to_str().and_then(|s| s.strip_prefix("run-")) {
             ai_accounts::apply_template_home(program)?;
@@ -961,21 +965,12 @@ async fn google_oauth_callback(
             Ok(PendingTake::NotFound) | Err(_) => {}
         }
     }
-    let mut response = (
-        StatusCode::OK,
-        Html(
-            "<!doctype html><meta charset=utf-8><title>Google sign-in incomplete</title>\
-             <style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1d1d1f}h1{font-size:22px}p{color:#515154;line-height:1.5}</style>\
-             <h1>Google sign-in incomplete</h1>\
-             <p>This Google OAuth link has expired, was cancelled, or was already used. Return to SwarmHub Integrations and try connecting again.</p>",
-        ),
+    integration_page::incomplete(
+        integration_page::Service::Google,
+        "Google sign-in incomplete",
+        "This sign-in link has expired, was cancelled, or was already used.",
+        "Close this tab, return to Integrations in SwarmHub and try again.",
     )
-        .into_response();
-    response.headers_mut().insert(
-        header::REFERRER_POLICY,
-        header::HeaderValue::from_static("no-referrer"),
-    );
-    response
 }
 
 async fn local_browser(State(state): State<Workspace>, request: Request, next: Next) -> Response {
@@ -3557,7 +3552,9 @@ fn finish_steer_task(
 ) -> Result<core::Delivery, Failure> {
     match outcome {
         Ok(mut delivery) => {
-            let state = if delivery.started == Some(false) {
+            let state = if delivery.blocked_before_send {
+                DeliveryState::NotSent
+            } else if delivery.started == Some(false) {
                 DeliveryState::StartNotObserved
             } else {
                 DeliveryState::Sent
@@ -3702,11 +3699,14 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
 
     let on_outbox_turn = steering_bot_outbox_turn(&w.history, key, &hello.core.id, &agent)?;
     let mut prompt = steer_runtime_text(&text, on_outbox_turn);
+    let mut steer_bot_id: Option<String> = None;
     if let Ok(db) = w.history.db()
         && let Ok(bots::Who::Bot(bot)) = bots::of_launch(&db, key)
-        && let Ok(playbook) = bots::playbooks::match_turn(&db, &bot.id, &body.text, &[])
     {
-        bots::playbooks::prepend(&mut prompt, &playbook, 0);
+        if let Ok(playbook) = bots::playbooks::match_turn(&db, &bot.id, &body.text, &[]) {
+            bots::playbooks::prepend(&mut prompt, &playbook, 0);
+        }
+        steer_bot_id = Some(bot.id);
     }
     let masked = secret_mask::mask(&body.text);
 
@@ -3721,6 +3721,8 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     if let Some(role) = reviewed {
         bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), Some(&role.bot))?;
         let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
+        let (prompt, tracked_bot) =
+            track_person_delivery(&w.history, steer_bot_id.as_deref(), record, &body.text, prompt);
         let sent = match w.core.send_reviewed(&role, &agent, &prompt, Some("working")).await {
             Ok(delivery) => {
                 if delivery.started == Some(true) {
@@ -3751,9 +3753,25 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         };
         let delivery = match finish_steer_task(&w.history, record, sent) {
             Ok(delivery) => delivery,
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                rollback_person_delivery(&w.history, tracked_bot.as_deref(), record);
+                return Err(err.into());
+            }
         };
+        if let Some(ref window) = delivery.blocked_window {
+            bots::desk::note_blocked_window_for_launch(
+                &w.history,
+                key,
+                &agent.address,
+                window,
+                Some((record, false)),
+                None,
+            );
+        }
         let delivered = delivery.started != Some(false);
+        if !delivered {
+            rollback_person_delivery(&w.history, tracked_bot.as_deref(), record);
+        }
         if let Ok(db) = w.history.db() {
             let _ = bots::rules::note_person_steer(&db, key);
             if delivered {
@@ -3781,8 +3799,19 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         }
         transport.task = Some(record);
         transport.reference = Some(body.reference.clone());
+        let (prompt, tracked_bot) =
+            track_person_delivery(&w.history, steer_bot_id.as_deref(), record, &body.text, prompt);
         let result = transport.steer(&agent, &prompt).await.map(|s| s.delivery);
-        let delivery = finish_steer_task(&w.history, record, result)?;
+        let delivery = match finish_steer_task(&w.history, record, result) {
+            Ok(delivery) => delivery,
+            Err(err) => {
+                rollback_person_delivery(&w.history, tracked_bot.as_deref(), record);
+                return Err(err.into());
+            }
+        };
+        if delivery.started == Some(false) {
+            rollback_person_delivery(&w.history, tracked_bot.as_deref(), record);
+        }
         fast_desk::steer_accepted(&w.history, record);
         if let Ok(db) = w.history.db() {
             let _ = bots::rules::note_person_steer(&db, key);
@@ -3794,8 +3823,11 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     }
     if is_codex {
         let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
+        let (prompt, tracked_bot) =
+            track_person_delivery(&w.history, steer_bot_id.as_deref(), record, &body.text, prompt);
         if let Err(err) = codex_agent::stream::steer(w.history.file(), key, &body.reference, &prompt).await {
             let _ = set_steer_task_state(&w.history, record, "not_sent");
+            rollback_person_delivery(&w.history, tracked_bot.as_deref(), record);
             return Err(err.into());
         }
         set_steer_task_state(&w.history, record, "sent")?;
@@ -3817,6 +3849,12 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     }
 
     let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
+    let (prompt, tracked_bot) =
+        track_person_delivery(&w.history, steer_bot_id.as_deref(), record, &body.text, prompt);
+    // The fallback's normal send path adds rules and playbooks itself, so it gets the original text
+    // with the tag only. Tracking the same record again returns the same todo.
+    let (fallback_text, _) =
+        track_person_delivery(&w.history, steer_bot_id.as_deref(), record, &body.text, text.clone());
     let outcome: Result<core::Delivery, Failure> = if can_steer_working {
         let probe = antigravity_agent::Dispatch::begin(&w.history, &agent, Some(record), &prompt);
         match w.core.steer(&agent, &prompt).await {
@@ -3844,9 +3882,10 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
                 // is still live and idle (or idle with hanging background tasks), fall back to
                 // normal delivery using the same recorded journal row instead of dropping the steer.
                 match fallback_steerable_agent(&w, &address, created, key).await {
-                    Some(current) => deliver_steer_fallback(&w, &current, record, text).await,
+                    Some(current) => deliver_steer_fallback(&w, &current, record, fallback_text).await,
                     None => {
                         let _ = set_steer_task_state(&w.history, record, "not_sent");
+                        rollback_person_delivery(&w.history, tracked_bot.as_deref(), record);
                         return Err(ApiError::Conflict("The intended turn is no longer available."));
                     }
                 }
@@ -3856,14 +3895,31 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     } else {
         // Guard B: terminal is already live and idle/done; deliver via the normal send path
         // using this single recorded journal task row instead of dropping the user's steer.
-        deliver_steer_fallback(&w, &agent, record, text).await
+        deliver_steer_fallback(&w, &agent, record, fallback_text).await
     };
 
     let delivery = match outcome {
         Ok(delivery) => delivery,
-        Err(err) => return Err(err.into()),
+        Err(err) => {
+            rollback_person_delivery(&w.history, tracked_bot.as_deref(), record);
+            return Err(err.into());
+        }
     };
+    if let Some(ref window) = delivery.blocked_window {
+        bots::desk::note_blocked_window_for_launch(
+            &w.history,
+            key,
+            &agent.address,
+            window,
+            Some((record, false)),
+            None,
+        );
+    }
     let delivered = delivery.started != Some(false);
+    if !delivered {
+        // Nothing delivers it later: the person sees it as not started and sends it again.
+        rollback_person_delivery(&w.history, tracked_bot.as_deref(), record);
+    }
     if let Ok(db) = w.history.db() {
         let _ = bots::rules::note_person_steer(&db, key);
         if delivered {
@@ -3871,6 +3927,40 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         }
     }
     Ok(Json(json!({"delivered":delivered,"task_id":record})).into_response())
+}
+
+fn track_person_delivery(
+    history: &History,
+    bot_id: Option<&str>,
+    task_id: i64,
+    raw_text: &str,
+    prompt: String,
+) -> (String, Option<String>) {
+    let Some(bot_id) = bot_id else {
+        return (prompt, None);
+    };
+    let todo_id = history.db().ok().and_then(|db| {
+        bots::todo_autotrack::track_person_task(&db, bot_id, task_id, raw_text, history::now())
+            .ok()
+            .flatten()
+            .map(|(id, _)| id)
+    });
+    if let Some(todo_id) = todo_id {
+        (
+            bots::todo_autotrack::append_tracking_tag(&prompt, todo_id),
+            Some(bot_id.to_owned()),
+        )
+    } else {
+        (prompt, None)
+    }
+}
+
+fn rollback_person_delivery(history: &History, bot_id: Option<&str>, task_id: i64) {
+    if let Some(bot_id) = bot_id
+        && let Ok(db) = history.db()
+    {
+        let _ = bots::todo_autotrack::rollback_person_task(&db, bot_id, task_id);
+    }
 }
 
 fn mirror_person_message_for_launch(
@@ -4021,7 +4111,7 @@ async fn send_message_inner(
         })?
     {
         bots::desk::kick();
-        return message_receipt(record, Ok(core::Delivery { status: None, started: None }));
+        return message_receipt(record, Ok(core::Delivery::default()));
     }
     fast_desk::TaskStatus::resume(&w, record, arrival, &agent);
     // Only the winning admission may upload files. A refused or duplicate POST
@@ -4166,6 +4256,7 @@ async fn send_message_inner(
         }
     }
     // The journal keeps the person's own words; a bot's agent is typed the person's message first with any waiting quiet tells below a separator.
+    let base_prompt = prompt.clone();
     let (prompt, riding) = bots::desk::with_person_riders_for_task(&w.history, &agent, Some(record), prompt);
     let queued = warm::starting(&w.history, &agent);
     if queued && body.client_message_id.is_some() {
@@ -4181,7 +4272,14 @@ async fn send_message_inner(
     {
         mirror_person_message_for_launch(&db, key, record, &body.text, has_files);
     }
+    let (prompt, tracked_bot) =
+        track_person_delivery(&w.history, bot_id.as_deref(), record, &body.text, prompt);
+    enum DirectOutcome {
+        Sent(core::Delivery),
+        Queued,
+    }
     let person_text = body.text;
+    let core_id = hello.core.id.clone();
     let action = tokio::spawn(async move {
         let _turn = task_turn(&w, &agent.address, agent.created_ms).await;
         let wait = if queued {
@@ -4189,8 +4287,143 @@ async fn send_message_inner(
         } else {
             warm::Wait::Held
         };
-        let sent =
-            type_recorded_task_with_riders(&w, &agent, record, prompt, wait, riding.clone()).await;
+        let enqueue_for_blocked = |window: Option<&core::BlockedWindow>| -> bool {
+            bots::desk::release_person_riders(&w.history, &riding);
+            if w.history
+                .enqueue_person_pending_with_triage(
+                    bot_id.as_deref(),
+                    &core_id,
+                    &agent,
+                    record,
+                    &base_prompt,
+                    false,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            if let Ok(db) = w.history.db() {
+                let _ = db.execute(
+                    "UPDATE journal SET detail=?2 WHERE id=?1 AND state='pending'",
+                    rusqlite::params![record, bots::desk::BLOCKED_WINDOW_WAIT],
+                );
+                if !queued
+                    && let Some(ref key) = bot_launch_key
+                {
+                    mirror_person_message_for_launch(&db, key, record, &person_text, has_files);
+                }
+            }
+            if let Some(window) = window
+                && let Some(ref key) = bot_launch_key
+            {
+                bots::desk::note_blocked_window_for_launch(
+                    &w.history,
+                    key,
+                    &agent.address,
+                    window,
+                    Some((record, true)),
+                    None,
+                );
+            }
+            bots::desk::kick();
+            true
+        };
+        // Preserve FIFO order behind any already-pending person message (e.g. from an earlier
+        // blocked-window send) so a second direct message never overtakes the first.
+        let already_pending = w.history.db().is_ok_and(|db| {
+            let _ = History::expire_stale_person_pending(&db);
+            History::has_person_pending_for_session(
+                &db,
+                bot_id.as_deref(),
+                &core_id,
+                &agent.address,
+                agent.created_ms,
+            )
+            .unwrap_or(false)
+        });
+        if already_pending {
+            let probed = if let Some(ref key) = bot_launch_key
+                && bots::desk::has_blocked_window(&w.history, key)
+            {
+                w.core.probe_blocked_window(&agent).await.ok().flatten()
+            } else {
+                None
+            };
+            if enqueue_for_blocked(probed.as_ref()) {
+                return Ok(DirectOutcome::Queued);
+            }
+        }
+        if let Some(ref key) = bot_launch_key
+            && bots::desk::has_blocked_window(&w.history, key)
+        {
+            match w.core.probe_blocked_window(&agent).await {
+                Ok(Some(window)) => {
+                    if enqueue_for_blocked(Some(&window)) {
+                        return Ok(DirectOutcome::Queued);
+                    }
+                }
+                Ok(None) => bots::desk::clear_blocked_window(&w.history, key),
+                Err(()) => {
+                    if enqueue_for_blocked(None) {
+                        return Ok(DirectOutcome::Queued);
+                    }
+                }
+            }
+        }
+        let previous_active = agent.launch_key().and_then(|key| {
+            w.history.db().ok().and_then(|db| {
+                db.query_row(
+                    "SELECT task_id,is_user,dispatched_ms FROM session_active_task WHERE launch_key=?1",
+                    [key],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+                )
+                .ok()
+            })
+        });
+        if let Some(key) = agent.launch_key() {
+            let _ = w.history.set_active_task_from_journal(key, record);
+        }
+        let outcome = w
+            .send_to_agent_waiting_with_riders(&agent, prompt, None, Some(record), wait, riding.clone())
+            .await;
+        if let Ok(ref delivery) = outcome
+            && delivery.blocked_before_send
+            && let Some(ref window) = delivery.blocked_window
+        {
+            if let Some(key) = agent.launch_key()
+                && let Ok(db) = w.history.db()
+            {
+                if let Some((prev_task, is_user, dispatched)) = previous_active {
+                    let _ = db.execute(
+                        "UPDATE session_active_task SET task_id=?3,is_user=?4,dispatched_ms=?5
+                         WHERE launch_key=?1 AND task_id=?2",
+                        rusqlite::params![key, record, prev_task, is_user, dispatched],
+                    );
+                } else {
+                    let _ = db.execute(
+                        "DELETE FROM session_active_task WHERE launch_key=?1 AND task_id=?2",
+                        rusqlite::params![key, record],
+                    );
+                }
+            }
+            if enqueue_for_blocked(Some(window)) {
+                return Ok(DirectOutcome::Queued);
+            }
+        }
+        let sent = finish_task(&w.history, record, outcome);
+        if let Ok(ref delivery) = sent
+            && let Some(ref window) = delivery.blocked_window
+            && let Some(ref key) = bot_launch_key
+        {
+            bots::desk::note_blocked_window_for_launch(
+                &w.history,
+                key,
+                &agent.address,
+                window,
+                Some((record, false)),
+                None,
+            );
+        }
         if sent.is_ok() {
             bots::desk::person_rode(&w.history, &riding, record);
             if !queued
@@ -4200,6 +4433,7 @@ async fn send_message_inner(
                 mirror_person_message_for_launch(&db, key, record, &person_text, has_files);
             }
         } else {
+            rollback_person_delivery(&w.history, tracked_bot.as_deref(), record);
             if !riding.is_empty() {
                 bots::desk::settle_person_riders(&w.history);
             }
@@ -4209,7 +4443,7 @@ async fn send_message_inner(
                 let _ = bots::rules::delete_person_message(&db, record);
             }
         }
-        sent
+        sent.map(DirectOutcome::Sent)
     });
     if queued {
         return Ok((
@@ -4217,7 +4451,15 @@ async fn send_message_inner(
             Json(json!({"task_id":record,"status":null,"started":null,"queued":true})),
         ).into_response());
     }
-    message_receipt(record, action.await.unwrap_or(Err(Failure::Uncertain)))
+    match action.await.unwrap_or(Err(Failure::Uncertain)) {
+        Ok(DirectOutcome::Queued) => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"task_id": record, "queued": true, "priority": "person"})),
+        )
+            .into_response()),
+        Ok(DirectOutcome::Sent(delivery)) => message_receipt(record, Ok(delivery)),
+        Err(err) => message_receipt(record, Err(err)),
+    }
 }
 
 fn duplicate_message_receipt(receipt: history::MessageReceipt) -> Response {
@@ -4299,12 +4541,14 @@ fn finish_task(
 ) -> Result<core::Delivery, Failure> {
     match outcome {
         Ok(mut delivery) => {
-            let state = if delivery.started == Some(false) {
-                DeliveryState::StartNotObserved
+            let (state, detail) = if delivery.blocked_before_send {
+                (DeliveryState::NotSent, Some(bots::desk::BLOCKED_WINDOW_WAIT))
+            } else if delivery.started == Some(false) {
+                (DeliveryState::StartNotObserved, None)
             } else {
-                DeliveryState::Sent
+                (DeliveryState::Sent, None)
             };
-            let saved = history.finish_state(record, state, None, None).map_err(|_| Failure::Uncertain)?;
+            let saved = history.finish_state(record, state, detail, None).map_err(|_| Failure::Uncertain)?;
             if delivery.started == Some(false) && saved == "sent" {
                 delivery.started = Some(true);
             }
@@ -5155,7 +5399,13 @@ mod steer_turn_tests {
             serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
         assert_eq!(body["delivered"], json!(true));
         let task_id = body["task_id"].as_i64().unwrap();
-        assert_eq!(sent.lock().unwrap().as_slice(), ["Quick question"]);
+        {
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].starts_with("Quick question\n\n[Tracked as #todo-"), "{}", sent[0]);
+            assert_eq!(sent[0].matches("[Tracked as #todo-").count(), 1);
+            assert_eq!(person_profile::strip_prompt_context(sent[0].clone()), "Quick question");
+        }
         let hello = serde_json::from_value(json!({
             "generation":1, "version":"test", "methods":[], "core":{"id":"core"}
         })).unwrap();
@@ -5213,10 +5463,14 @@ mod steer_turn_tests {
             serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
         assert_eq!(body["delivered"], json!(true));
         let outbox_steer_id = body["task_id"].as_i64().unwrap();
-        assert_eq!(
-            sent.lock().unwrap().last().unwrap(),
-            &format!("{STEER_OUTBOX_PREFIX}Did the build pass?")
-        );
+        {
+            let last = sent.lock().unwrap().last().unwrap().clone();
+            assert_eq!(last.matches("[Tracked as #todo-").count(), 1, "{last}");
+            assert_eq!(
+                person_profile::strip_prompt_context(last),
+                format!("{STEER_OUTBOX_PREFIX}Did the build pass?")
+            );
+        }
         {
             let db = history.db().unwrap();
             let row: (String, String, String, Option<String>) = db
@@ -5636,6 +5890,227 @@ Started background server.\n\
             assert_eq!(row, ("task".into(), "sent".into(), Some("steer".into())));
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_turn_start_not_observed_rolls_back_todo_across_transports_and_fallback() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        async fn spawn_start_not_observed_core(
+            socket: &std::path::Path,
+            initial_state: &str,
+            reject_working_then_idle: bool,
+            agent_name: String,
+            key: String,
+        ) -> tokio::task::JoinHandle<()> {
+            let listener = UnixListener::bind(socket).unwrap();
+            let state = Arc::new(Mutex::new(initial_state.to_owned()));
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let state = state.clone();
+                    let agent_name = agent_name.clone();
+                    let key = key.clone();
+                    tokio::spawn(async move {
+                        let (reader, mut writer) = stream.into_split();
+                        let mut lines = BufReader::new(reader).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                            let id = req["id"].clone();
+                            let method = req["method"].as_str().unwrap_or("");
+                            let p = &req["params"];
+                            let labels = json!({
+                                "swarmhub.workspace": "agent",
+                                "swarmhub.launch": key
+                            });
+                            let resp = match method {
+                                "hello" => json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": {
+                                        "generation": 1, "version": "test", "core": {"id": "core"},
+                                        "methods": [
+                                            "templates.list", "terminal.get", "terminal.list",
+                                            "terminal.run", "terminal.read", "terminal.send",
+                                            "terminal.interrupt", "terminal.kill",
+                                            "terminal.keys"
+                                        ]
+                                    }
+                                }),
+                                "templates.list" => json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": {"templates": [{"name": "fixture", "description": "test"}]}
+                                }),
+                                "terminal.get" => {
+                                    let cur = state.lock().unwrap().clone();
+                                    json!({
+                                        "jsonrpc": "2.0", "id": id,
+                                        "result": {
+                                            "address": "t1", "created_ms": 1, "name": agent_name,
+                                            "state": "live", "template": "fixture",
+                                            "status": {"state": cur}, "turn": 2,
+                                            "labels": labels
+                                        }
+                                    })
+                                }
+                                "terminal.read" => json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": {"text": "", "complete": false}
+                                }),
+                                "terminal.send" => {
+                                    if reject_working_then_idle
+                                        && p.get("if").and_then(|v| v.as_str()) == Some("working")
+                                    {
+                                        *state.lock().unwrap() = "idle".to_owned();
+                                        json!({
+                                            "jsonrpc": "2.0", "id": id,
+                                            "error": {"message": "Terminal is idle", "data": {"kind": "status_mismatch"}}
+                                        })
+                                    } else {
+                                        json!({
+                                            "jsonrpc": "2.0", "id": id,
+                                            "result": {"status": "idle", "started": false, "turn": 2}
+                                        })
+                                    }
+                                }
+                                other => panic!("unexpected mock core method: {other}"),
+                            };
+                            let line = format!("{resp}\n");
+                            let _ = writer.write_all(line.as_bytes()).await;
+                        }
+                    });
+                }
+            })
+        }
+
+        // 1. Legacy working steer with started=false -> start_not_observed, nothing delivers later, todo rolled back.
+        {
+            let (root, history) = bots::testing::journal(&["Main"]);
+            let key = bots::testing::session(&history, "Main", "t1");
+            let bot = bots::testing::bot(&history, "Main");
+            let sock = root.path().join("legacy-working.sock");
+            let srv = spawn_start_not_observed_core(&sock, "working", false, bot.agent_name.clone(), key.clone()).await;
+            let w = test_workspace(sock, history.clone());
+
+            let resp = steer_turn(
+                w,
+                ("t1".into(), 1),
+                Steer {
+                    expected_human_task: None,
+                    client_message_id: None,
+                    expected_core: "core".into(),
+                    reference: CURRENT_TURN.into(),
+                    text: "Fix staging webhook timeout".into(),
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+            assert_eq!(body["delivered"], json!(false));
+            let task_id = body["task_id"].as_i64().unwrap();
+
+            // Confirm task state is start_not_observed + steer_requested and nothing delivers it later.
+            {
+                let db = history.db().unwrap();
+                let jstate: String = db
+                    .query_row("SELECT state FROM journal WHERE id=?1", [task_id], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(jstate, "start_not_observed");
+                let ts_state: String = db
+                    .query_row("SELECT state FROM task_status WHERE task=?1", [task_id], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(ts_state, "steer_requested");
+                let pending: i64 = db
+                    .query_row("SELECT count(*) FROM person_pending WHERE task=?1", [task_id], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(pending, 0);
+            }
+            let requeued = bots::testing::at(
+                &history,
+                history::now() + bots::todo_autotrack::STEER_SETTLE_GRACE_MS + 10_000,
+                &bots::Settings::default(),
+                |ctx| bots::todo_autotrack::requeue_uncovered_steers_on_ready(ctx, &bot.id, Some(&key)),
+            );
+            assert_eq!(requeued, 0, "steer_requested/start_not_observed is not redelivered later");
+            let todo_count: i64 = history
+                .db()
+                .unwrap()
+                .query_row("SELECT count(*) FROM bot_todos WHERE bot=?1", [&bot.id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(todo_count, 0, "legacy working steer with started=false must roll back todo");
+            srv.abort();
+        }
+
+        // 2. Idle fallback (deliver_steer_fallback) with started=false -> todo rolled back.
+        {
+            let (root, history) = bots::testing::journal(&["Main"]);
+            let key = bots::testing::session(&history, "Main", "t1");
+            let bot = bots::testing::bot(&history, "Main");
+            let sock = root.path().join("idle-fallback.sock");
+            let srv = spawn_start_not_observed_core(&sock, "idle", false, bot.agent_name.clone(), key.clone()).await;
+            let w = test_workspace(sock, history.clone());
+
+            let resp = steer_turn(
+                w,
+                ("t1".into(), 1),
+                Steer {
+                    expected_human_task: None,
+                    client_message_id: None,
+                    expected_core: "core".into(),
+                    reference: CURRENT_TURN.into(),
+                    text: "Audit database migrations".into(),
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+            assert_eq!(body["delivered"], json!(false));
+            let todo_count: i64 = history
+                .db()
+                .unwrap()
+                .query_row("SELECT count(*) FROM bot_todos WHERE bot=?1", [&bot.id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(todo_count, 0, "idle fallback steer with started=false must roll back todo");
+            srv.abort();
+        }
+
+        // 3. 409 status_mismatch race fallback (deliver_steer_fallback) with started=false -> todo rolled back.
+        {
+            let (root, history) = bots::testing::journal(&["Main"]);
+            let key = bots::testing::session(&history, "Main", "t1");
+            let bot = bots::testing::bot(&history, "Main");
+            let sock = root.path().join("race-fallback.sock");
+            let srv = spawn_start_not_observed_core(&sock, "working", true, bot.agent_name.clone(), key.clone()).await;
+            let w = test_workspace(sock, history.clone());
+
+            let resp = steer_turn(
+                w,
+                ("t1".into(), 1),
+                Steer {
+                    expected_human_task: None,
+                    client_message_id: None,
+                    expected_core: "core".into(),
+                    reference: CURRENT_TURN.into(),
+                    text: "Investigate cache eviction spikes".into(),
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+            assert_eq!(body["delivered"], json!(false));
+            let todo_count: i64 = history
+                .db()
+                .unwrap()
+                .query_row("SELECT count(*) FROM bot_todos WHERE bot=?1", [&bot.id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(todo_count, 0, "409 race fallback with started=false must roll back todo");
+            srv.abort();
+        }
     }
 
     #[tokio::test]

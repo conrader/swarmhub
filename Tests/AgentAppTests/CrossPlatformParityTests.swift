@@ -188,7 +188,8 @@ struct CrossPlatformParityTests {
             #expect(!source.contains("struct BotPlaybook:"), "Duplicated BotPlaybook must not exist in \(path)")
         }
 
-        // iOS FleetTodosView must have zero obsolete Promise/Handoff tabs/sections/filters and support tracked todos + 1-tap Approve.
+        // iOS FleetTodosView must have zero obsolete Promise/Handoff tabs/sections/filters,
+        // keep tracked todos + Reopen/Dismiss, and NEVER show a person-facing Approve button.
         for forbidden in [
             "case promises",
             "case handoffs",
@@ -197,8 +198,10 @@ struct CrossPlatformParityTests {
             "PromiseRow",
             "HandoffRow",
             "enum Filter",
+            "onApprove",
+            "Approve",
         ] {
-            #expect(!iosView.contains(forbidden), "Obsolete Todos UI '\(forbidden)' must not exist in iOS FleetTodosView.swift")
+            #expect(!iosView.contains(forbidden), "Forbidden Todos UI '\(forbidden)' must not exist in iOS FleetTodosView.swift")
         }
         for required in [
             "groupedOpenSections()",
@@ -206,17 +209,33 @@ struct CrossPlatformParityTests {
             "SharedTodoSectionHeader",
             "SharedEmptyTodosView",
             "store.updateTodo(",
+            "onReopen:",
+            "onDismiss:",
         ] {
             #expect(iosView.contains(required), "iOS FleetTodosView.swift missing tracked-todo feature '\(required)'")
         }
         let sharedTodoViews = try readRepoFile("Packages/SwarmHubUI/Sources/SwarmHubUI/SharedTodoViews.swift")
         for required in [
             "isBlocked",
-            "isApprovalGate",
-            "Button(\"Approve\"",
+            "onReopen",
+            "onDismiss",
+            "reopenButton",
+            "dismissButton",
         ] {
             #expect(sharedTodoViews.contains(required), "SwarmHubUI SharedTodoViews.swift missing tracked-todo feature '\(required)'")
         }
+        #expect(!sharedTodoViews.contains("Button(SwarmHubL10n.tr(\"Approve\")"), "SharedTodoViews must not render a person-facing Approve button")
+        #expect(!sharedTodoViews.contains("onApprove"), "SharedTodoViews must not expose onApprove")
+        let macFleetTodos = try readRepoFile("Sources/AgentApp/Views/FleetTodosView.swift")
+        #expect(!macFleetTodos.contains("onApprove"), "macOS FleetTodosView must not expose onApprove")
+        #expect(macFleetTodos.contains("onReopen:") && macFleetTodos.contains("onDismiss:"))
+        let macBotTodosPanel = try readRepoFile("Sources/AgentApp/Views/BotTodosPanel.swift")
+        #expect(!macBotTodosPanel.contains("title: \"Approve\""), "macOS BotTodosPanel must not render a person-facing Approve button")
+        #expect(!macBotTodosPanel.contains("Failed / In review"), "Review by a bot must not ask for the person's attention")
+        for key in ["Reopen", "Dismiss", "More"] {
+            #expect(SwarmHubL10n.tr(key, locale: "pl") != key, "\(key) needs a translation")
+        }
+        #expect(!macBotTodosPanel.contains("Needs Approval"), "macOS BotTodosPanel must not label in_review as Needs Approval")
 
         let domainHelpers = try readRepoFile("Packages/SwarmHubCore/Sources/SwarmHubCore/DomainStateHelpers.swift")
         #expect(domainHelpers.contains("priorityRank"))
