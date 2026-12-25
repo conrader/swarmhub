@@ -63,7 +63,7 @@ Xvnc :1 -geometry 1280x800 -depth 24 -nolisten tcp -auth "$XAUTHORITY" \
   -rfbport 5901 -interface "$BOX_IP" -UseIPv6=0 \
   -SecurityTypes None -AlwaysShared=1 \
   -AcceptCutText=1 -SendCutText=1 -SetPrimary=0 -SendPrimary=0 \
-  -FrameRate=45 -CompareFB=2 &
+  -FrameRate=30 -CompareFB=2 &
 pids+=($!)
 for _ in $(seq 1 1200); do
   [ -S /tmp/.X11-unix/X1 ] && break
@@ -127,6 +127,11 @@ CHROME_FLAGS=(
   # these a page has no WebGL at all, which a captcha (Cloudflare Turnstile) takes for a bot.
   --use-angle=swiftshader
   --enable-unsafe-swiftshader
+  # WebGL stays, but ordinary pages are put together by the plain software compositor: drawing every frame
+  # of an animated page through SwiftShader took more than one processor.
+  --disable-gpu-compositing
+  # `rest_drawing` stops the drawing process for a while; its own watchdog must not take that for a hang.
+  --disable-gpu-watchdog
   # Load the internal WebAuthn proxy MV3 extension (detached by default so virtual CTAP2
   # passkeys stay untouched; only attached during explicit iPhone passkey ceremonies).
   --enable-unsafe-extension-debugging
@@ -161,6 +166,49 @@ run_chrome() {
   done
 }
 run_chrome &
+pids+=($!)
+
+# Nobody sees a page while no screen is connected and no bot has called a tool for a while, but an animated
+# one would still be drawn all the time. Only Chrome's drawing process is stopped then, and it goes on within
+# a quarter of a second: scripts, timers, connections and `visibilityState` of the pages stay as they are, so
+# a page that waits for the person is not frozen, reloaded or told anything.
+export SWARMHUB_USE_FILE="$HOME/.browser-use"
+: > "$SWARMHUB_USE_FILE"
+watched() { # An open connection from outside to a screen port: 5900, 5901, 5903 or 5904.
+  local at from state rest
+  while read -r _ at from state rest; do
+    # The stream bridge keeps a connection of its own from the box's address to 5901.
+    [[ "$state" == 01 && "${at%:*}" != "${from%:*}" && "$at" =~ :(170C|170D|170F|1710)$ ]] && return 0
+  done < /proc/net/tcp
+  return 1
+}
+drawing_process() {
+  local dir args
+  for dir in /proc/[0-9]*; do
+    args="$(tr '\0' ' ' < "$dir/cmdline" 2>/dev/null)" || continue
+    [[ "$args" == *" --type=gpu-process "* ]] && { echo "${dir#/proc/}"; return 0; }
+  done
+  return 1
+}
+rest_drawing() {
+  local quiet=${SWARMHUB_REST_AFTER:-20} last=$SECONDS stopped="" used="" now
+  trap '[ -n "$stopped" ] && kill -CONT "$stopped" 2>/dev/null; exit 0' TERM INT
+  while :; do
+    now="$(stat -c %Y.%s "$SWARMHUB_USE_FILE" 2>/dev/null)"
+    if [ "$now" != "$used" ] || watched; then
+      used="$now"
+      last=$SECONDS
+      [ -n "$stopped" ] && { kill -CONT "$stopped" 2>/dev/null; stopped=""; }
+    elif [ -z "$stopped" ] && (( SECONDS - last >= quiet )); then
+      stopped="$(drawing_process)" && kill -STOP "$stopped" 2>/dev/null || stopped=""
+    elif [ -n "$stopped" ] && ! [ -d "/proc/$stopped" ]; then
+      stopped="" # Chrome started again: its new drawing process rests after the same wait.
+      last=$SECONDS
+    fi
+    sleep 0.25
+  done
+}
+rest_drawing &
 pids+=($!)
 
 DOOR_IP=""

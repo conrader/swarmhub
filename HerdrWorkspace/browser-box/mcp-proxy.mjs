@@ -677,6 +677,15 @@ export function startMcpProxy(options = {}) {
   const ownCalls = new Map(); // Calls this proxy made itself.
   let ownSeq = 0;
 
+  /** Tells box-init that a bot is using the browser, so the pages are drawn (`rest_drawing`). */
+  function markUse() {
+    const file = process.env.SWARMHUB_USE_FILE;
+    if (file) fs.appendFile(file, ".", () => {});
+  }
+  const using = setInterval(() => calls.size > 0 && markUse(), 5000); // A long call is a use too.
+  using.unref();
+  child.on("exit", () => clearInterval(using));
+
   /** Asks Playwright itself, so the tabs are numbered as the bot sees them. */
   function listTabs(timeoutMs = 4000) {
     return new Promise((resolve) => {
@@ -856,6 +865,7 @@ export function startMcpProxy(options = {}) {
     if (msg && msg.method === "tools/call") {
       const name = msg.params?.name;
       const toolArgs = msg.params?.arguments || {};
+      markUse();
       if (msg.id !== undefined && msg.id !== null) {
         calls.set(JSON.stringify(msg.id), {
           tool: String(name || ""),
