@@ -436,3 +436,17 @@
 "What will be installed on this Mac" = "将在这台 Mac 上安装的内容";
 "You can remove the service later in Settings." = "你可以稍后在“设置”中移除该服务。";
 "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "每个 AI 都会询问一次：是否可以在你的机器人文件夹中工作，以及是否可以运行 %@ 提供的命令来显示步骤并保存回复。%@ 会代你对这两个问题回答“是”。AI 还会使用在其信任的文件夹中找到的设置文件。其他任何问题仍由你回答。";
+"Sign in to %@" = "登录 %@";
+"Open page" = "打开页面";
+"Copy code" = "复制代码";
+"Show details" = "显示详情";
+"Hide details" = "隐藏详情";
+"Getting the sign-in page…" = "正在获取登录页面…";
+"Code from the page" = "页面上的代码";
+"Checking the code…" = "正在检查代码…";
+"%@ could not read this sign-in. Choose Show details and follow it there." = "%@ 无法读取此登录。请选择“显示详情”并在那里继续。";
+"That does not look like a sign-in code. Copy it from the page again." = "这看起来不像登录代码。请重新从页面复制。";
+"The code could not be passed on. Choose Show details and paste it there." = "无法传递代码。请选择“显示详情”并粘贴到那里。";
+"The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "登录尚未完成。请重试代码，或选择“显示详情”查看 AI 的提示。";
+"Open the page on any device, sign in, and enter this code there." = "在任意设备上打开页面，登录并在那里输入此代码。";
+"Open the page and sign in. If it shows a code, paste it here." = "打开页面并登录。如果页面显示代码，请粘贴到这里。";

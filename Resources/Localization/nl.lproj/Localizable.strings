@@ -436,3 +436,17 @@
 "What will be installed on this Mac" = "Wat er op deze Mac wordt geïnstalleerd";
 "You can remove the service later in Settings." = "Je kunt de service later verwijderen in Instellingen.";
 "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "Elke AI vraagt één keer of hij in de map van je bots mag werken en de opdrachten mag uitvoeren die %@ hem geeft om zijn stappen te tonen en zijn antwoorden op te slaan. %@ beantwoordt deze twee vragen voor je met ja. Een AI gebruikt ook instellingenbestanden die hij vindt in een map die hij vertrouwt. Al het andere beantwoord je zelf.";
+"Sign in to %@" = "Inloggen bij %@";
+"Open page" = "Pagina openen";
+"Copy code" = "Code kopiëren";
+"Show details" = "Toon details";
+"Hide details" = "Verberg details";
+"Getting the sign-in page…" = "Inlogpagina ophalen…";
+"Code from the page" = "Code van de pagina";
+"Checking the code…" = "Code controleren…";
+"%@ could not read this sign-in. Choose Show details and follow it there." = "%@ kon deze aanmelding niet lezen. Kies Toon details en volg die daar.";
+"That does not look like a sign-in code. Copy it from the page again." = "Dat lijkt geen inlogcode. Kopieer hem opnieuw van de pagina.";
+"The code could not be passed on. Choose Show details and paste it there." = "De code kon niet worden doorgegeven. Kies Toon details en plak hem daar.";
+"The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "Het inloggen is nog niet klaar. Probeer de code opnieuw of kies Toon details om te zien wat de AI zegt.";
+"Open the page on any device, sign in, and enter this code there." = "Open de pagina op een willekeurig apparaat, log in en voer daar deze code in.";
+"Open the page and sign in. If it shows a code, paste it here." = "Open de pagina en log in. Als er een code verschijnt, plak die dan hier.";

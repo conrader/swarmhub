@@ -436,3 +436,17 @@
 "What will be installed on this Mac" = "Ce qui sera installé sur ce Mac";
 "You can remove the service later in Settings." = "Vous pourrez supprimer le service plus tard dans les réglages.";
 "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "Chaque IA demande une fois si elle peut travailler dans le dossier de vos bots et exécuter les commandes que %@ lui donne pour montrer ses étapes et enregistrer ses réponses. %@ répond oui à ces deux questions pour vous. Une IA utilise aussi les fichiers de réglages qu’elle trouve dans un dossier auquel elle fait confiance. Tout le reste, c’est à vous d’y répondre.";
+"Sign in to %@" = "Se connecter à %@";
+"Open page" = "Ouvrir la page";
+"Copy code" = "Copier le code";
+"Show details" = "Afficher les détails";
+"Hide details" = "Masquer les détails";
+"Getting the sign-in page…" = "Récupération de la page de connexion…";
+"Code from the page" = "Code de la page";
+"Checking the code…" = "Vérification du code…";
+"%@ could not read this sign-in. Choose Show details and follow it there." = "%@ n’a pas pu lire cette connexion. Choisissez Afficher les détails et suivez-la là.";
+"That does not look like a sign-in code. Copy it from the page again." = "Cela ne ressemble pas à un code de connexion. Copiez-le à nouveau depuis la page.";
+"The code could not be passed on. Choose Show details and paste it there." = "Le code n’a pas pu être transmis. Choisissez Afficher les détails et collez-le là.";
+"The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "La connexion n’est pas encore terminée. Réessayez le code ou choisissez Afficher les détails pour voir ce que dit l’IA.";
+"Open the page on any device, sign in, and enter this code there." = "Ouvrez la page sur n’importe quel appareil, connectez-vous et saisissez-y ce code.";
+"Open the page and sign in. If it shows a code, paste it here." = "Ouvrez la page et connectez-vous. Si elle affiche un code, collez-le ici.";

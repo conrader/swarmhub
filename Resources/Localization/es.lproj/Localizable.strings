@@ -436,3 +436,17 @@
 "What will be installed on this Mac" = "Qué se instalará en este Mac";
 "You can remove the service later in Settings." = "Puedes quitar el servicio más tarde en Ajustes.";
 "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "Cada IA pregunta una vez si puede trabajar en la carpeta de tus bots y ejecutar los comandos que %@ le da para mostrar sus pasos y guardar sus respuestas. %@ responde que sí a estas dos preguntas por ti. Una IA también usa los archivos de ajustes que encuentra en una carpeta en la que confía. Todo lo demás que pregunte lo respondes tú.";
+"Sign in to %@" = "Iniciar sesión en %@";
+"Open page" = "Abrir página";
+"Copy code" = "Copiar código";
+"Show details" = "Mostrar detalles";
+"Hide details" = "Ocultar detalles";
+"Getting the sign-in page…" = "Obteniendo la página de inicio de sesión…";
+"Code from the page" = "Código de la página";
+"Checking the code…" = "Comprobando el código…";
+"%@ could not read this sign-in. Choose Show details and follow it there." = "%@ no pudo leer este inicio de sesión. Elige Mostrar detalles y síguelo allí.";
+"That does not look like a sign-in code. Copy it from the page again." = "Eso no parece un código de inicio de sesión. Cópialo de nuevo de la página.";
+"The code could not be passed on. Choose Show details and paste it there." = "No se pudo pasar el código. Elige Mostrar detalles y pégalo allí.";
+"The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "El inicio de sesión aún no ha terminado. Prueba el código de nuevo o elige Mostrar detalles para ver qué dice la IA.";
+"Open the page on any device, sign in, and enter this code there." = "Abre la página en cualquier dispositivo, inicia sesión e introduce allí este código.";
+"Open the page and sign in. If it shows a code, paste it here." = "Abre la página e inicia sesión. Si muestra un código, pégalo aquí.";

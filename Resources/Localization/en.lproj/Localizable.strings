@@ -436,3 +436,17 @@
 "What will be installed on this Mac" = "What will be installed on this Mac";
 "You can remove the service later in Settings." = "You can remove the service later in Settings.";
 "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer.";
+"Sign in to %@" = "Sign in to %@";
+"Open page" = "Open page";
+"Copy code" = "Copy code";
+"Show details" = "Show details";
+"Hide details" = "Hide details";
+"Getting the sign-in page…" = "Getting the sign-in page…";
+"Code from the page" = "Code from the page";
+"Checking the code…" = "Checking the code…";
+"%@ could not read this sign-in. Choose Show details and follow it there." = "%@ could not read this sign-in. Choose Show details and follow it there.";
+"That does not look like a sign-in code. Copy it from the page again." = "That does not look like a sign-in code. Copy it from the page again.";
+"The code could not be passed on. Choose Show details and paste it there." = "The code could not be passed on. Choose Show details and paste it there.";
+"The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says.";
+"Open the page on any device, sign in, and enter this code there." = "Open the page on any device, sign in, and enter this code there.";
+"Open the page and sign in. If it shows a code, paste it here." = "Open the page and sign in. If it shows a code, paste it here.";

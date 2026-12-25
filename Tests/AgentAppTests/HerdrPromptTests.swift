@@ -847,3 +847,18 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
     store.saveHerdrServer(moved, token: "changed")
     #expect(store.approvals(for: bot, in: group, inboxes: inboxes).isEmpty)
 }
+
+/// A pasted code is typed into the AI's own program, so it must be one plain word: nothing in it may press a key.
+@Test func aSignInCodeIsOnePlainWord() {
+    #expect(AISignInSheet.code(from: "  abc#DEF-123_x\n") == "abc#DEF-123_x")
+    for text in ["", "  \n", "two words", "a\nb", "a\u{1b}[A", "a\rb", "a\tb", "ko\u{0142}o", String(repeating: "a", count: 4097)] { #expect(AISignInSheet.code(from: text) == nil) }
+    #expect(AISignInSheet.hint(code: true) != AISignInSheet.hint(code: false))
+}
+
+/// A code opens an account: the sheet and what types it write it to no log, setting or error text.
+@Test func aSignInCodeIsNeitherLoggedNorStored() throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let source = try String(contentsOf: root.appending(path: "Sources/AgentApp/Views/HerdrTerminalSheet.swift"), encoding: .utf8)
+    for word in ["print(", "NSLog", "Logger", "os_log", "UserDefaults", "AppStorage", "SceneStorage", "UIClickDiagnostics"] { #expect(!source.contains(word), "\(word)") }
+    #expect(source.contains("SecureField(L10n.tr(\"Code from the page\"), text: $entered)") && source.contains("arguments: [\"line\": line]"))
+}

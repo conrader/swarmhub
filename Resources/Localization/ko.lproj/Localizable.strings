@@ -436,3 +436,17 @@
 "What will be installed on this Mac" = "이 Mac에 설치되는 항목";
 "You can remove the service later in Settings." = "서비스는 나중에 설정에서 제거할 수 있습니다.";
 "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "각 AI는 봇 폴더에서 작업해도 되는지, 단계를 보여 주고 답변을 저장하기 위해 %@이(가) 주는 명령을 실행해도 되는지 한 번 묻습니다. %@이(가) 이 두 질문에 대신 예라고 답합니다. AI는 신뢰하는 폴더에서 찾은 설정 파일도 사용합니다. 그 밖의 질문에는 직접 답합니다.";
+"Sign in to %@" = "%@에 로그인";
+"Open page" = "페이지 열기";
+"Copy code" = "코드 복사";
+"Show details" = "세부사항 보기";
+"Hide details" = "세부사항 숨기기";
+"Getting the sign-in page…" = "로그인 페이지를 가져오는 중…";
+"Code from the page" = "페이지의 코드";
+"Checking the code…" = "코드 확인 중…";
+"%@ could not read this sign-in. Choose Show details and follow it there." = "%@이(가) 이 로그인을 읽지 못했습니다. 세부사항 보기를 선택해 계속하세요.";
+"That does not look like a sign-in code. Copy it from the page again." = "로그인 코드가 아닌 것 같습니다. 페이지에서 다시 복사하세요.";
+"The code could not be passed on. Choose Show details and paste it there." = "코드를 전달하지 못했습니다. 세부사항 보기를 선택해 붙여넣으세요.";
+"The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "로그인이 아직 끝나지 않았습니다. 코드를 다시 시도하거나 세부사항 보기로 AI의 메시지를 확인하세요.";
+"Open the page on any device, sign in, and enter this code there." = "아무 기기에서나 페이지를 열고 로그인한 다음 이 코드를 입력하세요.";
+"Open the page and sign in. If it shows a code, paste it here." = "페이지를 열고 로그인하세요. 코드가 표시되면 여기에 붙여넣으세요.";

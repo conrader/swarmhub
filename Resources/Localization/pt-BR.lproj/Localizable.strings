@@ -436,3 +436,17 @@
 "What will be installed on this Mac" = "O que será instalado neste Mac";
 "You can remove the service later in Settings." = "Você pode remover o serviço depois em Ajustes.";
 "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "Cada IA pergunta uma vez se pode trabalhar na pasta dos seus bots e executar os comandos que %@ dá a ela para mostrar suas etapas e salvar suas respostas. %@ responde sim a essas duas perguntas por você. Uma IA também usa arquivos de ajustes que encontra em uma pasta em que confia. Qualquer outra pergunta continua sendo sua.";
+"Sign in to %@" = "Entrar em %@";
+"Open page" = "Abrir página";
+"Copy code" = "Copiar código";
+"Show details" = "Mostrar detalhes";
+"Hide details" = "Ocultar detalhes";
+"Getting the sign-in page…" = "Obtendo a página de login…";
+"Code from the page" = "Código da página";
+"Checking the code…" = "Verificando o código…";
+"%@ could not read this sign-in. Choose Show details and follow it there." = "O %@ não conseguiu ler este login. Escolha Mostrar detalhes e siga por lá.";
+"That does not look like a sign-in code. Copy it from the page again." = "Isso não parece um código de login. Copie-o da página novamente.";
+"The code could not be passed on. Choose Show details and paste it there." = "Não foi possível enviar o código. Escolha Mostrar detalhes e cole-o lá.";
+"The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "O login ainda não terminou. Tente o código de novo ou escolha Mostrar detalhes para ver o que a IA diz.";
+"Open the page on any device, sign in, and enter this code there." = "Abra a página em qualquer dispositivo, entre e digite este código lá.";
+"Open the page and sign in. If it shows a code, paste it here." = "Abra a página e entre. Se ela mostrar um código, cole-o aqui.";

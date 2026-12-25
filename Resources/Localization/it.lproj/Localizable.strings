@@ -436,3 +436,17 @@
 "What will be installed on this Mac" = "Cosa verrà installato su questo Mac";
 "You can remove the service later in Settings." = "Puoi rimuovere il servizio più tardi nelle Impostazioni.";
 "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "Ogni IA chiede una volta se può lavorare nella cartella dei tuoi bot ed eseguire i comandi che %@ le dà per mostrare i suoi passaggi e salvare le risposte. %@ risponde sì a queste due domande per te. Un’IA usa anche i file di impostazioni che trova in una cartella di cui si fida. A tutto il resto rispondi tu.";
+"Sign in to %@" = "Accedi a %@";
+"Open page" = "Apri pagina";
+"Copy code" = "Copia codice";
+"Show details" = "Mostra dettagli";
+"Hide details" = "Nascondi dettagli";
+"Getting the sign-in page…" = "Recupero della pagina di accesso…";
+"Code from the page" = "Codice dalla pagina";
+"Checking the code…" = "Controllo del codice…";
+"%@ could not read this sign-in. Choose Show details and follow it there." = "%@ non è riuscito a leggere questo accesso. Scegli Mostra dettagli e seguilo lì.";
+"That does not look like a sign-in code. Copy it from the page again." = "Non sembra un codice di accesso. Copialo di nuovo dalla pagina.";
+"The code could not be passed on. Choose Show details and paste it there." = "Non è stato possibile inoltrare il codice. Scegli Mostra dettagli e incollalo lì.";
+"The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "L’accesso non è ancora completato. Riprova il codice o scegli Mostra dettagli per vedere cosa dice l’IA.";
+"Open the page on any device, sign in, and enter this code there." = "Apri la pagina su qualsiasi dispositivo, accedi e inserisci lì questo codice.";
+"Open the page and sign in. If it shows a code, paste it here." = "Apri la pagina e accedi. Se mostra un codice, incollalo qui.";

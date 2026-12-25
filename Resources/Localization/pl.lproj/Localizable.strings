@@ -436,3 +436,17 @@
 "What will be installed on this Mac" = "Co zostanie zainstalowane na tym Macu";
 "You can remove the service later in Settings." = "Usługę można później usunąć w Ustawieniach.";
 "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "Każda AI pyta raz, czy może pracować w folderze Twoich botów i uruchamiać polecenia, które %@ jej daje, aby pokazywać swoje kroki i zapisywać odpowiedzi. %@ odpowiada za Ciebie „tak” na te dwa pytania. AI używa też plików ustawień znalezionych w folderze, któremu ufa. Na wszystko inne odpowiadasz Ty.";
+"Sign in to %@" = "Zaloguj się do %@";
+"Open page" = "Otwórz stronę";
+"Copy code" = "Kopiuj kod";
+"Show details" = "Pokaż szczegóły";
+"Hide details" = "Ukryj szczegóły";
+"Getting the sign-in page…" = "Pobieranie strony logowania…";
+"Code from the page" = "Kod ze strony";
+"Checking the code…" = "Sprawdzanie kodu…";
+"%@ could not read this sign-in. Choose Show details and follow it there." = "%@ nie może odczytać tego logowania. Wybierz „Pokaż szczegóły” i dokończ je tam.";
+"That does not look like a sign-in code. Copy it from the page again." = "To nie wygląda na kod logowania. Skopiuj go ze strony jeszcze raz.";
+"The code could not be passed on. Choose Show details and paste it there." = "Nie udało się przekazać kodu. Wybierz „Pokaż szczegóły” i wklej go tam.";
+"The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "Logowanie jeszcze się nie zakończyło. Spróbuj ponownie z kodem albo wybierz „Pokaż szczegóły”, aby zobaczyć, co pisze AI.";
+"Open the page on any device, sign in, and enter this code there." = "Otwórz stronę na dowolnym urządzeniu, zaloguj się i wpisz tam ten kod.";
+"Open the page and sign in. If it shows a code, paste it here." = "Otwórz stronę i zaloguj się. Jeśli pokaże kod, wklej go tutaj.";

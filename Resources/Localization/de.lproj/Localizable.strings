@@ -436,3 +436,17 @@
 "What will be installed on this Mac" = "Was auf diesem Mac installiert wird";
 "You can remove the service later in Settings." = "Du kannst den Dienst später in den Einstellungen entfernen.";
 "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "Jede KI fragt einmal, ob sie im Ordner deiner Bots arbeiten und die Befehle ausführen darf, die %@ ihr gibt, um ihre Schritte zu zeigen und ihre Antworten zu speichern. %@ beantwortet diese beiden Fragen für dich mit Ja. Eine KI verwendet auch Einstellungsdateien, die sie in einem Ordner findet, dem sie vertraut. Alles andere, was sie fragt, beantwortest du selbst.";
+"Sign in to %@" = "Bei %@ anmelden";
+"Open page" = "Seite öffnen";
+"Copy code" = "Code kopieren";
+"Show details" = "Details zeigen";
+"Hide details" = "Details ausblenden";
+"Getting the sign-in page…" = "Anmeldeseite wird geholt…";
+"Code from the page" = "Code von der Seite";
+"Checking the code…" = "Code wird geprüft…";
+"%@ could not read this sign-in. Choose Show details and follow it there." = "%@ konnte diese Anmeldung nicht lesen. Wähle „Details zeigen“ und folge ihr dort.";
+"That does not look like a sign-in code. Copy it from the page again." = "Das sieht nicht wie ein Anmeldecode aus. Kopiere ihn noch einmal von der Seite.";
+"The code could not be passed on. Choose Show details and paste it there." = "Der Code konnte nicht weitergegeben werden. Wähle „Details zeigen“ und füge ihn dort ein.";
+"The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "Die Anmeldung ist noch nicht fertig. Versuche den Code noch einmal oder wähle „Details zeigen“, um zu sehen, was die KI sagt.";
+"Open the page on any device, sign in, and enter this code there." = "Öffne die Seite auf einem beliebigen Gerät, melde dich an und gib dort diesen Code ein.";
+"Open the page and sign in. If it shows a code, paste it here." = "Öffne die Seite und melde dich an. Wenn sie einen Code zeigt, füge ihn hier ein.";

@@ -436,3 +436,17 @@
 "What will be installed on this Mac" = "Що буде встановлено на цьому Mac";
 "You can remove the service later in Settings." = "Службу можна пізніше видалити в Налаштуваннях.";
 "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "Кожен ШІ один раз запитує, чи можна йому працювати в папці ваших ботів і виконувати команди, які дає %@, щоб показувати кроки та зберігати відповіді. %@ відповідає «так» на ці два запитання за вас. ШІ також використовує файли налаштувань, які знаходить у папці, якій довіряє. На все інше відповідаєте ви.";
+"Sign in to %@" = "Увійти в %@";
+"Open page" = "Відкрити сторінку";
+"Copy code" = "Копіювати код";
+"Show details" = "Показати подробиці";
+"Hide details" = "Сховати подробиці";
+"Getting the sign-in page…" = "Отримання сторінки входу…";
+"Code from the page" = "Код зі сторінки";
+"Checking the code…" = "Перевірка коду…";
+"%@ could not read this sign-in. Choose Show details and follow it there." = "%@ не вдалося прочитати цей вхід. Виберіть «Показати подробиці» і продовжте там.";
+"That does not look like a sign-in code. Copy it from the page again." = "Це не схоже на код входу. Скопіюйте його зі сторінки ще раз.";
+"The code could not be passed on. Choose Show details and paste it there." = "Не вдалося передати код. Виберіть «Показати подробиці» і вставте його там.";
+"The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "Вхід ще не завершено. Спробуйте код ще раз або виберіть «Показати подробиці», щоб побачити, що пише ШІ.";
+"Open the page on any device, sign in, and enter this code there." = "Відкрийте сторінку на будь-якому пристрої, увійдіть і введіть там цей код.";
+"Open the page and sign in. If it shows a code, paste it here." = "Відкрийте сторінку та увійдіть. Якщо вона покаже код, вставте його сюди.";

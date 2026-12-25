@@ -436,3 +436,17 @@
 "What will be installed on this Mac" = "この Mac にインストールされるもの";
 "You can remove the service later in Settings." = "サービスは後から設定で削除できます。";
 "Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer." = "各 AI は、ボットのフォルダで作業してよいか、手順の表示と返信の保存のために %@ が渡すコマンドを実行してよいかを一度だけ尋ねます。%@ はこの 2 つに代わりに「はい」と答えます。AI は信頼したフォルダにある設定ファイルも使います。それ以外の質問にはあなたが答えます。";
+"Sign in to %@" = "%@ にサインイン";
+"Open page" = "ページを開く";
+"Copy code" = "コードをコピー";
+"Show details" = "詳細を表示";
+"Hide details" = "詳細を隠す";
+"Getting the sign-in page…" = "サインインページを取得中…";
+"Code from the page" = "ページのコード";
+"Checking the code…" = "コードを確認中…";
+"%@ could not read this sign-in. Choose Show details and follow it there." = "%@ はこのサインインを読み取れませんでした。「詳細を表示」を選んで続けてください。";
+"That does not look like a sign-in code. Copy it from the page again." = "サインインコードではないようです。ページからもう一度コピーしてください。";
+"The code could not be passed on. Choose Show details and paste it there." = "コードを渡せませんでした。「詳細を表示」を選んでそこに貼り付けてください。";
+"The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says." = "サインインはまだ終わっていません。コードをもう一度試すか、「詳細を表示」で AI の表示を確認してください。";
+"Open the page on any device, sign in, and enter this code there." = "どのデバイスでもよいのでページを開いてサインインし、このコードを入力してください。";
+"Open the page and sign in. If it shows a code, paste it here." = "ページを開いてサインインしてください。コードが表示されたら、ここに貼り付けます。";
