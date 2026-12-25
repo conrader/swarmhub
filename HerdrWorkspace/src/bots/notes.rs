@@ -206,7 +206,7 @@ pub(crate) fn standing_with_playbooks(
     note.push_str(&STEPS.replace("{cmd}", cmd));
     if bot.may_message {
         note.push_str(&format!(
-            "- `swarmhub` MCP or shell (`{cmd} bot list`). Bot chat (including replies) is internal and needs no yes from the person.\n  \
+            "- `swarmhub` MCP or shell (`{cmd} bot list`). Bot chat (including replies) is internal; it needs no yes from the person.\n  \
              {cmd} bot ask NAME \"TEXT\"  ask; don't poll\n  \
              {cmd} bot tell NAME \"TEXT\"  FYI, no answer\n  \
              {cmd} bot handoff NAME \"TEXT\"  {HANDOFF_TEMPLATE}\n  \
@@ -917,7 +917,7 @@ mod tests {
         let bot = testing::bot(&history, "Jarvis");
         let note = standing(&bot, "swarmhub-herdr", false, Autonomy::Balanced, &[]);
         assert!(note.contains("Jobs (sb-codejob) and helpers tell you when they end: plan no check-in for them, except one late backstop (~2x the expected time) for a long job."));
-        assert!(note.contains("checkin cancel ID"));
+        assert!(note.contains("checkin list|cancel ID"));
     }
 
     #[test]
@@ -933,7 +933,7 @@ mod tests {
                 "Keep main turns lean (<20 tool calls)",
                 "reply <20s",
                 "offload step 1",
-                "parallel `--worktree` helpers",
+                "parallel helpers",
                 "--worktree --after \"NEXT STEP\"",
                 "end turn",
                 "avoid `helper wait` in chat",
