@@ -1720,6 +1720,7 @@ fn is_safe_swarmhub_mcp_tool(name: &str) -> bool {
             | "todo_dismiss"
             | "todo_wait"
             | "todo_edit"
+            | "steps"
             | "note_list"
             | "note_search"
             | "note_get"
