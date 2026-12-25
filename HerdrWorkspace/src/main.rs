@@ -3567,6 +3567,7 @@ fn set_steer_task_state(history: &History, id: i64, state: &str) -> Result<(), S
          WHERE id = ?2",
         rusqlite::params![state, id],
     )?;
+    episodic_memory::task_delivered(&db, id, Some("steer"), state);
     Ok(())
 }
 

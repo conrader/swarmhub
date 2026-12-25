@@ -6,6 +6,10 @@ use regex::Regex;
 static ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bhand[- ]?off\s*#\s*(\d+)\b").unwrap());
 
+/// How `ingest` stores the header of a delivered hand-off: `Name (hand-off #12):`.
+static DELIVERED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\S.* \(handoff #\d+\):").unwrap());
+
 static OUTCOME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(resolved|completed|shipped|fixed|verified|closed|deployed|merged|declined|blocked|outcome|result|done)\b").unwrap()
 });
@@ -31,11 +35,13 @@ impl Handoff {
         }
         let dispatch = header.contains("open handoff")
             || header.contains("you were working on handoff")
-            || (header.contains("[message from the bot") && header.contains("handoff"));
+            || (header.contains("[message from the bot") && header.contains("handoff"))
+            || DELIVERED.is_match(&header);
         if !dispatch && id.is_none() {
             return None;
         }
         let outcome = header.contains("[report from the bot")
+            || header.contains("(report on your handoff #")
             || OUTCOME.is_match(if dispatch { reply } else { body });
         let mut words = HashSet::new();
         if dispatch {

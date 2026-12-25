@@ -7,8 +7,10 @@
 pub(crate) mod embed;
 mod handoff;
 pub(crate) mod ingest;
+mod repair;
 mod response;
 pub(crate) mod search;
+mod steers;
 mod telemetry;
 
 use crate::{
@@ -45,7 +47,7 @@ pub(crate) const CONFLICT_RULE: &str = "Episodic memory reflects past session tu
 /// Standing guidance line injected ONLY for pilot bots in `bots::launch_dynamic_note`.
 pub(crate) const PILOT_PROMPT_NOTE: &str = "- Episodic Memory (this bot only): After a session rotation or when recalling prior exchanges not in `conversation-so-far.md`, call `memory_search` instead of re-reading raw logs or asking the user to repeat context. Canonical Second Brain (`note_context_pack`) and live state always override episodic memory.";
 
-pub(crate) const CLI_USAGE: &str = "memory search '{\"query\":\"...\"}' | memory search --query TEXT [--kind all|turn_pair|rotation_summary] [--since-days N] [--limit N] [--max-chars N] | memory backfill [--days 14] [--bot NAME|--all] [--db PATH] | memory status [--bot NAME] [--db PATH]";
+pub(crate) const CLI_USAGE: &str = "memory search '{\"query\":\"...\"}' | memory search --query TEXT [--kind all|turn_pair|rotation_summary] [--since-days N] [--limit N] [--max-chars N] | memory backfill [--days 14] [--bot NAME|--all] [--db PATH] | memory repair [--dry-run] [--days 14] [--backup PATH] [--db PATH] | memory repair --undo [--backup PATH] [--db PATH] | memory status [--bot NAME] [--db PATH]";
 
 const ENV_FEATURE_FLAG: &str = "SWARMHUB_EPISODIC_MEMORY";
 const ENV_PILOT_BOTS: &str = "SWARMHUB_EPISODIC_PILOT_BOTS";
@@ -456,6 +458,33 @@ pub(crate) async fn bot_command_async_with_embedder(
     Ok(text)
 }
 
+/// Called when the delivery state of a task is known. Best effort: never fails the delivery.
+pub(crate) fn task_delivered(db: &Connection, task: i64, detail: Option<&str>, state: &str) {
+    if !is_feature_enabled() {
+        return;
+    }
+    if detail == Some("steer") {
+        let _ = steers::sync(db, task, state);
+    }
+    if state != "not_sent" && matches!(pilot_of_task(db, task), Ok(Some(_))) {
+        embed::note_activity();
+    }
+}
+
+/// The pilot bot a delivered task went to, for its own session or one of its helpers.
+fn pilot_of_task(db: &Connection, task: i64) -> rusqlite::Result<Option<Bot>> {
+    let (agent, key): (String, Option<String>) =
+        db.query_row("SELECT agent, launch_key FROM journal WHERE id=?1", [task], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let bot = match key {
+        Some(key) => resolve_caller_bot(db, &key)?.ok().map(|(bot, _)| bot),
+        None => None,
+    };
+    Ok(match bot {
+        Some(bot) => Some(bot),
+        None => bots::of_agent(db, &agent)?,
+    }.filter(is_pilot_bot))
+}
+
 /// Starts the background episodic memory backfill + async `bge-m3` embedding batcher + TTL prune loop.
 pub(crate) fn start_serving(history: History) {
     if !is_feature_enabled() {
@@ -553,6 +582,48 @@ fn parse_search_cli_args(
     Ok(cmd)
 }
 
+fn repair_cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut opts = repair::Options::default();
+    let (mut undo, mut db_path, mut backup_path) = (false, None, None);
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--dry-run") => opts.dry_run = true,
+            Some("--undo") => undo = true,
+            Some("--days") => {
+                opts.days = args.next().and_then(|v| v.into_string().ok()).and_then(|v| v.parse().ok())
+                    .filter(|d| (1..=90).contains(d)).ok_or("`--days` must be between 1 and 90.")?;
+            }
+            Some("--db") => db_path = Some(PathBuf::from(args.next().ok_or("Provide a SQLite path after --db.")?)),
+            Some("--backup") => backup_path = Some(PathBuf::from(args.next().ok_or("Provide a path after --backup.")?)),
+            _ => return Err(format!("Usage: swarmhub-herdr {CLI_USAGE}").into()),
+        }
+    }
+    let path = resolve_cli_db_path(db_path)?;
+    if opts.dry_run {
+        if undo {
+            return Err("Use --dry-run or --undo, not both.".into());
+        }
+        let report = repair::run(&mut repair::open_read_only(&path)?, None, history::now(), &opts)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    let backup_path = backup_path.unwrap_or_else(|| path.with_file_name("bot-memory-repair-backup.sqlite3"));
+    if undo && !backup_path.exists() {
+        return Err(format!("There is no backup at {}.", backup_path.display()).into());
+    }
+    let mut backup = repair::open_backup(&backup_path)?;
+    let mut db = history::connection(&path)?;
+    if undo {
+        let (restored, removed) = repair::undo(&mut db, &backup, &opts)?;
+        println!("{}", json!({"restored": restored, "steers_removed": removed}));
+        return Ok(());
+    }
+    eprintln!("Original rows are kept in {}", backup_path.display());
+    let report = repair::run(&mut db, Some(&mut backup), history::now(), &opts)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
 /// CLI entrypoint for `swarmhub-herdr memory ...`.
 pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(2);
@@ -618,6 +689,7 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
+        Some("repair") => repair_cli(args),
         Some("status") => {
             let mut bot_filter: Option<String> = None;
             let mut db_path: Option<PathBuf> = None;
@@ -648,5 +720,9 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+#[cfg(test)]
+mod bench;
+#[cfg(test)]
+mod repair_tests;
 #[cfg(test)]
 mod tests;

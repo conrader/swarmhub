@@ -876,6 +876,7 @@ impl History {
         if saved == "not_sent" {
             let _ = crate::bots::rules::delete_person_message(&db, id);
         }
+        crate::episodic_memory::task_delivered(&db, id, detail, &saved);
         Ok(saved)
     }
 
