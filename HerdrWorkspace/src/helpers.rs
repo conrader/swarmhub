@@ -59,6 +59,12 @@ pub(crate) mod fixture {
         spool::listen_at(w, folder).unwrap()
     }
 
+    /// What `helper read NAME` finds for a bot whose helpers have all ended.
+    pub(crate) fn read_ended(history: &crate::history::History, core_id: &str, key: &str, agent: &str, name: &str) -> Option<String> {
+        let helpers = bot_helpers(history, core_id, key, agent, &[], Some(name)).ok().unwrap();
+        helpers.iter().find(|helper| helper.name == name).map(|helper| read_text(helper, None, 1800))
+    }
+
     pub(crate) async fn ask(dir: &std::path::Path, launch: &str, action: Action) -> Result<String, String> {
         let dir = dir.to_owned();
         let launch = launch.to_owned();
@@ -931,6 +937,24 @@ async fn registered_for(w: &Workspace, key: &str, own_delivery: bool) -> Result<
     Ok(core_id)
 }
 
+/// The bot's newest helpers. When `read` names none of them, every helper it ever had: an old result
+/// stays readable by name after many newer helpers.
+fn bot_helpers(
+    history: &crate::history::History,
+    core_id: &str,
+    key: &str,
+    agent: &str,
+    agents: &[Terminal],
+    read: Option<&str>,
+) -> Result<Vec<View>, StoreError> {
+    let load = |launches| views_for_bot(history, core_id, key, agent, agents, READ_REPLY_CHARS, launches);
+    let recent = load(RECENT_LAUNCHES)?;
+    match read {
+        Some(name) if !recent.iter().any(|helper| helper.name == name) => load(i64::MAX as usize),
+        _ => Ok(recent),
+    }
+}
+
 /// Everything an agent can do with the helpers it has.
 async fn manage(
     w: &Workspace,
@@ -950,15 +974,13 @@ async fn manage(
         None
     };
     let mut helpers = match bot_agent.as_deref() {
-        Some(agent) => stored(views_for_bot(
-            &w.history,
-            &core_id,
-            &key,
-            agent,
-            &agents,
-            READ_REPLY_CHARS,
-            RECENT_LAUNCHES,
-        ))?,
+        Some(agent) => {
+            let read = match &action {
+                Action::Read { name, .. } => Some(name.as_str()),
+                _ => None,
+            };
+            stored(bot_helpers(&w.history, &core_id, &key, agent, &agents, read))?
+        }
         None => stored(views(
             &w.history,
             &core_id,
