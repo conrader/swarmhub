@@ -354,3 +354,42 @@
 "Saving…" = "Opslaan…";
 "Applies to new sessions." = "Geldt voor nieuwe sessies.";
 "Overrides the server effort for this bot’s helpers." = "Overschrijft de serverinspanning voor de helpers van deze bot.";
+
+/* Voice messages */
+
+/* Voice messages */
+"Voice Message" = "Spraakbericht";
+"Record voice message" = "Spraakbericht opnemen";
+"Record voice message (%@)" = "Spraakbericht opnemen (%@)";
+"Records your microphone and sends the transcript to this chat." = "Neemt je microfoon op en stuurt het transcript naar deze chat.";
+"Recording duration %@" = "Opnameduur %@";
+"For %@" = "Voor %@";
+"Cancel voice message" = "Spraakbericht annuleren";
+"Send voice message" = "Spraakbericht versturen";
+"Stop recording and send voice message" = "Opname stoppen en spraakbericht versturen";
+"Transcribing…" = "Transcriberen…";
+"Retry voice message" = "Spraakbericht opnieuw proberen";
+"Discard" = "Verwijderen";
+"Discard voice message" = "Spraakbericht verwijderen";
+"Voice recording is unavailable while a meeting is being recorded." = "Spraakopname is niet beschikbaar tijdens het opnemen van een vergadering.";
+"Microphone access is denied. Enable Microphone permission for SwarmHub in System Settings → Privacy & Security." = "Toegang tot de microfoon is geweigerd. Schakel microfoontoegang voor SwarmHub in via Systeeminstellingen → Privacy en beveiliging.";
+"Voice transcription is not configured on this workspace server." = "Spraaktranscriptie is niet geconfigureerd op deze werkruimteserver.";
+"Could not reach the workspace server. Check your connection and try again." = "Kan de werkruimteserver niet bereiken. Controleer je verbinding en probeer het opnieuw.";
+"This workspace server does not support voice messages yet. Update the server and try again." = "Deze werkruimteserver ondersteunt nog geen spraakberichten. Werk de server bij en probeer het opnieuw.";
+"The workspace server rejected the access key. Check Settings → Servers and try again." = "De werkruimteserver heeft de toegangssleutel geweigerd. Controleer Instellingen → Servers en probeer het opnieuw.";
+"No speech was detected in the recording." = "Er is geen spraak gedetecteerd in de opname.";
+"Could not send the voice message to this chat." = "Kan het spraakbericht niet naar deze chat sturen.";
+"The workspace server returned an unexpected voice transcription response." = "De werkruimteserver gaf een onverwacht antwoord op de spraaktranscriptie.";
+"Voice transcription failed (HTTP %lld)." = "Spraaktranscriptie mislukt (HTTP %lld).";
+"Recording duration %@ of %@" = "Opnameduur %@ van %@";
+"The recording is too large to upload (maximum %@)." = "De opname is te groot om te uploaden (maximum %@).";
+"Retry or discard the previous voice message before recording a new one." = "Probeer het vorige spraakbericht opnieuw of verwijder het voordat je een nieuw bericht opneemt.";
+"Could not finish processing the recording (%@). Your audio was saved — retry to send it or discard it." = "Kan het verwerken van de opname niet voltooien (%@). Je audio is opgeslagen — probeer opnieuw te verzenden of verwijder de opname.";
+"Could not finish recording (%@). The audio could not be recovered." = "Kan de opname niet voltooien (%@). De audio kon niet worden hersteld.";
+"The saved voice recording could not be prepared for upload." = "De opgeslagen spraakopname kon niet worden voorbereid voor upload.";
+"Found an unsent voice message from an earlier session. Retry to send it or discard it." = "Er is een niet-verzonden spraakbericht uit een eerdere sessie gevonden. Probeer opnieuw te verzenden of verwijder het.";
+"Removed an unfinished voice recording left over from an earlier session." = "Een onvoltooide spraakopname uit een eerdere sessie is verwijderd.";
+"Voice transcription is busy right now. Wait a moment and retry." = "Spraaktranscriptie is momenteel bezet. Wacht even en probeer het opnieuw.";
+"Voice transcription failed on the workspace server. Retry to try again." = "Spraaktranscriptie is mislukt op de werkruimteserver. Probeer het opnieuw.";
+"Voice transcription timed out. Retry to try again." = "Time-out bij spraaktranscriptie. Probeer het opnieuw.";
+"The recorded audio could not be transcribed." = "De opgenomen audio kon niet worden getranscribeerd.";

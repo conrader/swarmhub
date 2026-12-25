@@ -143,7 +143,10 @@ struct GroupChatView: View {
                                      Task { @MainActor in
                                          _ = await store.deliverVoiceMemo(result, to: group, recorder: store.meetingRecorder)
                                      }
-                                 })
+                                 },
+                                 voiceMessage: store.voiceMessage,
+                                 voiceMessageTarget: .group(group.id),
+                                 voiceMessageTargetName: { store.voiceMessageTargetName(for: $0) })
                     }
                 }
             }

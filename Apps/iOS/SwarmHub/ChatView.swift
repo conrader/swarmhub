@@ -28,6 +28,10 @@ struct ChatView: View {
     @State private var initialNoticesScope: NoticesFetchScope?
     @State private var box = ComposerBox()
 
+    private var voice: VoiceMessageController {
+        store.voiceController(for: bot.id, in: connection)
+    }
+
     struct PendingPhoto: Identifiable, Equatable {
         enum State: Equatable {
             case encoding
@@ -336,6 +340,7 @@ struct ChatView: View {
         .onDisappear {
             initialNoticesScope = nil
             store.chatDidDisappear(bot.id)
+            voice.handleViewDisappear()
             photoLoadTask?.cancel()
             syncDraftToStore(immediately: false)
             store.flushHeldBurst(for: bot.id)
@@ -346,6 +351,9 @@ struct ChatView: View {
             loadPickedPhotos(next)
         }
         .onChange(of: phase) { _, next in
+            if next == .background {
+                voice.handleAppDidBackground()
+            }
             if next != .active {
                 syncDraftToStore(immediately: true)
                 store.flushHeldBurst(for: bot.id)
@@ -603,6 +611,23 @@ struct ChatView: View {
         }
     }
 
+    private var voiceTranscriber: WorkspaceVoiceTranscriber {
+        WorkspaceVoiceTranscriber { [store, connection] in
+            connection == store.connectionID ? store.api : nil
+        }
+    }
+
+    /// Captures store + originating bot + connection so a transcription that finishes after
+    /// leaving this chat still submits to the chat where it started and never touches typed drafts/photos.
+    private func makeVoiceTranscriptHandler() -> @MainActor (String) -> Bool {
+        let targetStore = store
+        let targetBot = bot
+        let targetConnection = connection
+        return { transcript in
+            targetStore.submitVoiceTranscript(transcript, to: targetBot, in: targetConnection)
+        }
+    }
+
     private var composer: some View {
         VStack(spacing: 6) {
             if connection == store.connectionID, let problem = store.journalProblem {
@@ -619,6 +644,74 @@ struct ChatView: View {
                     .foregroundStyle(.red)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if case .readyToSend(_, let duration, let notice) = voice.phase {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(notice, systemImage: "waveform")
+                            .font(.footnote)
+                            .foregroundStyle(.primary)
+                        if duration > 0 {
+                            Text(VoiceMessageController.formattedElapsed(duration))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Button(L10n.tr("Send")) {
+                        voice.sendPendingRecording(
+                            transcriber: voiceTranscriber,
+                            onTranscript: makeVoiceTranscriptHandler()
+                        )
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("chat.voiceSendPending")
+                    Button {
+                        voice.discardRetainedRecording()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.tr("Discard voice recording"))
+                    .accessibilityIdentifier("chat.voiceDiscardPending")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
+                .accessibilityIdentifier("chat.voicePending")
+            }
+            if case .failed(let audioURL, _, let voiceError) = voice.phase {
+                HStack(spacing: 8) {
+                    Label(voiceError, systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if audioURL != nil {
+                        Button(L10n.tr("Retry")) {
+                            voice.retryTranscription(
+                                transcriber: voiceTranscriber,
+                                onTranscript: makeVoiceTranscriptHandler()
+                            )
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("chat.voiceRetry")
+                    }
+                    Button {
+                        voice.discardFailedRecording()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.tr("Discard voice recording"))
+                    .accessibilityIdentifier("chat.voiceDiscard")
+                }
+                .accessibilityIdentifier("chat.voiceError")
+            }
             if !pendingPhotos.isEmpty {
                 attachmentPreviewStrip
             }
@@ -632,36 +725,97 @@ struct ChatView: View {
                     Spacer(minLength: 0)
                 }
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                let working = store.isBotWorking(bot, in: connection)
-                let hasDraft = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !readyAttachments.isEmpty
-                let stopping = store.isStopping(bot)
-                let slotsLeft = max(0, TaskAttachment.maxCount - pendingPhotos.count)
-                PhotosPicker(
-                    selection: $pickedPhotos,
-                    maxSelectionCount: max(1, slotsLeft),
-                    matching: .images,
-                    photoLibrary: .shared()
-                ) {
-                    Image(systemName: "photo.badge.plus")
-                        .font(.system(size: 22))
-                        .foregroundStyle(slotsLeft == 0 ? .tertiary : .secondary)
-                        .frame(width: 32, height: 34)
-                }
-                .disabled(slotsLeft == 0)
-                .accessibilityLabel("Attach photos")
-                .accessibilityIdentifier("chat.attachPhotos")
-                ComposerTextBox(placeholder: String(localized: "Message \(bot.name)"), text: $draft, identifier: "chat.input", box: box)
-                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
-                if working && !hasDraft {
+            switch voice.phase {
+            case .recording(let elapsed, let level):
+                HStack(spacing: 10) {
                     Button {
-                        Task { await store.stop(bot, in: connection) }
+                        voice.cancelRecording()
                     } label: {
-                        Image(systemName: "stop.circle.fill").font(.system(size: 30))
+                        Image(systemName: "trash")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(.red)
+                            .frame(width: 34, height: 34)
                     }
-                    .disabled(stopping)
-                    .accessibilityLabel("Stop").accessibilityIdentifier("chat.stop")
-                } else {
+                    .accessibilityLabel(L10n.tr("Cancel recording"))
+                    .accessibilityIdentifier("chat.voiceCancel")
+
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 8, height: 8)
+                        Text(VoiceMessageController.formattedElapsed(elapsed))
+                            .font(.subheadline.monospacedDigit().weight(.medium))
+                            .accessibilityIdentifier("chat.voiceElapsed")
+                        GeometryReader { proxy in
+                            let fraction = CGFloat(max(0.08, min(1.0, level)))
+                            Capsule()
+                                .fill(Color.red.opacity(0.22))
+                                .overlay(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.red)
+                                        .frame(width: max(6, proxy.size.width * fraction))
+                                }
+                        }
+                        .frame(height: 6)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
+
+                    Button {
+                        voice.sendRecording(
+                            transcriber: voiceTranscriber,
+                            onTranscript: makeVoiceTranscriptHandler()
+                        )
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 30))
+                    }
+                    .accessibilityLabel(L10n.tr("Send voice message"))
+                    .accessibilityIdentifier("chat.voiceSend")
+                }
+            case .transcribing:
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(L10n.tr("Transcribing…"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("chat.voiceTranscribing")
+                    Spacer(minLength: 0)
+                    Button(L10n.tr("Cancel")) {
+                        voice.cancelRecording()
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("chat.voiceCancelTranscribing")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
+            case .idle, .readyToSend, .failed:
+                HStack(alignment: .bottom, spacing: 8) {
+                    let working = store.isBotWorking(bot, in: connection)
+                    let hasDraft = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !readyAttachments.isEmpty
+                    let stopping = store.isStopping(bot)
+                    let slotsLeft = max(0, TaskAttachment.maxCount - pendingPhotos.count)
+                    let canStartVoice = connection == store.connectionID && store.api != nil && voice.phase.canStartNewRecording
+                    PhotosPicker(
+                        selection: $pickedPhotos,
+                        maxSelectionCount: max(1, slotsLeft),
+                        matching: .images,
+                        photoLibrary: .shared()
+                    ) {
+                        Image(systemName: "photo.badge.plus")
+                            .font(.system(size: 22))
+                            .foregroundStyle(slotsLeft == 0 ? .tertiary : .secondary)
+                            .frame(width: 32, height: 34)
+                    }
+                    .disabled(slotsLeft == 0)
+                    .accessibilityLabel("Attach photos")
+                    .accessibilityIdentifier("chat.attachPhotos")
+                    ComposerTextBox(placeholder: String(localized: "Message \(bot.name)"), text: $draft, identifier: "chat.input", box: box)
+                        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
                     if working {
                         Button {
                             Task { await store.stop(bot, in: connection) }
@@ -671,11 +825,30 @@ struct ChatView: View {
                         .disabled(stopping)
                         .accessibilityLabel("Stop").accessibilityIdentifier("chat.stop")
                     }
-                    Button(action: sendDraft) {
-                        Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
+                    Button {
+                        box.endEditing()
+                        store.stopOtherActiveVoiceRecordings(except: bot.id)
+                        Task {
+                            await voice.startRecording(
+                                transcriber: voiceTranscriber,
+                                onTranscript: makeVoiceTranscriptHandler()
+                            )
+                        }
+                    } label: {
+                        Image(systemName: "mic.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(canStartVoice ? Color.accentColor : Color.secondary.opacity(0.4))
                     }
-                    .disabled(isEncodingPhotos || hasInvalidAttachmentBatch || !chat.canSend(draft, attachments: readyAttachments))
-                    .accessibilityLabel("Send").accessibilityIdentifier("chat.send")
+                    .disabled(!canStartVoice)
+                    .accessibilityLabel(L10n.tr("Record voice message"))
+                    .accessibilityIdentifier("chat.voiceRecord")
+                    if hasDraft {
+                        Button(action: sendDraft) {
+                            Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
+                        }
+                        .disabled(isEncodingPhotos || hasInvalidAttachmentBatch || !chat.canSend(draft, attachments: readyAttachments))
+                        .accessibilityLabel("Send").accessibilityIdentifier("chat.send")
+                    }
                 }
             }
         }
