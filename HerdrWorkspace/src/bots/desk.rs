@@ -13915,8 +13915,7 @@ Done — finished background check-in.\n\
             super::super::todos::open_for_bot(&history.db().unwrap(), &bot.id)
                 .unwrap()
                 .into_iter()
-                .filter(|t| t.external_ref.as_deref().is_some_and(|r| r.starts_with("journal:")))
-                .map(|t| t.id)
+                .filter_map(|t| t.external_ref.filter(|r| r.starts_with("journal:")).map(|r| (r, t.id)))
                 .collect::<Vec<_>>()
         };
         let waiting_todos = todos();
@@ -14024,10 +14023,13 @@ Done — finished background check-in.\n\
             assert_eq!(person_combined.matches("Sprawdź certyfikat SSL zażółć 🚀").count(), 1);
             assert_eq!(person_combined.matches("Druga wiadomość gęślą ✨").count(), 1);
         }
-        assert_eq!(todos()[0], waiting_todos[0]);
+        let delivered_todos = todos();
+        assert!(delivered_todos.contains(&waiting_todos[0]), "{delivered_todos:?} lost {waiting_todos:?}");
+        let refs: std::collections::HashSet<_> = delivered_todos.iter().map(|(r, _)| r).collect();
+        assert_eq!(refs.len(), delivered_todos.len(), "one Todo per message: {delivered_todos:?}");
         {
             let sends = send_calls.lock().unwrap();
-            let tag = format!("[Tracked as #todo-{}", waiting_todos[0]);
+            let tag = format!("[Tracked as #todo-{} ", waiting_todos[0].1);
             assert_eq!(sends[0].to_string().matches(&tag).count(), 1, "{}", sends[0]);
         }
         let sends_before_bot = send_calls.lock().unwrap().len();
