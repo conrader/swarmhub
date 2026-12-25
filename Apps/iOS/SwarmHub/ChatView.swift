@@ -26,7 +26,7 @@ struct ChatView: View {
     @State private var photoLoadTask: Task<Void, Never>?
     @State private var photoProblem: String?
     @State private var initialNoticesScope: NoticesFetchScope?
-    @FocusState private var typing: Bool
+    @State private var box = ComposerBox()
 
     struct PendingPhoto: Identifiable, Equatable {
         enum State: Equatable {
@@ -582,6 +582,27 @@ struct ChatView: View {
         }
     }
 
+    private func sendDraft() {
+        // What stands in the box is what goes out, also while a dictation or a correction is still open.
+        if let settled = box.settle(), settled != draft { draft = settled }
+        let text = draft
+        let attachments = readyAttachments
+        syncDraftToStore(immediately: false)
+        store.submit(text, attachments: attachments, to: bot, in: connection)
+        let clearedText = connection == store.connectionID && store.chats[bot.id]?.draft.isEmpty == true
+        let clearedFiles = connection == store.connectionID && store.chats[bot.id]?.draftAttachments.isEmpty == true
+        if clearedText && !text.isEmpty {
+            box.clear(sent: text)
+            draft = ""
+            lastSyncedDraft = ""
+        }
+        if clearedFiles && !pendingPhotos.isEmpty {
+            pendingPhotos = []
+            lastSyncedAttachments = []
+            photoProblem = nil
+        }
+    }
+
     private var composer: some View {
         VStack(spacing: 6) {
             if connection == store.connectionID, let problem = store.journalProblem {
@@ -630,11 +651,8 @@ struct ChatView: View {
                 .disabled(slotsLeft == 0)
                 .accessibilityLabel("Attach photos")
                 .accessibilityIdentifier("chat.attachPhotos")
-                TextField("Message \(bot.name)", text: $draft, axis: .vertical)
-                    .lineLimit(1...6).focused($typing)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
+                ComposerTextBox(placeholder: String(localized: "Message \(bot.name)"), text: $draft, identifier: "chat.input", box: box)
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
-                    .accessibilityIdentifier("chat.input")
                 if working && !hasDraft {
                     Button {
                         Task { await store.stop(bot, in: connection) }
@@ -653,23 +671,7 @@ struct ChatView: View {
                         .disabled(stopping)
                         .accessibilityLabel("Stop").accessibilityIdentifier("chat.stop")
                     }
-                    Button {
-                        let text = draft
-                        let attachments = readyAttachments
-                        syncDraftToStore(immediately: false)
-                        store.submit(text, attachments: attachments, to: bot, in: connection)
-                        let clearedText = connection == store.connectionID && store.chats[bot.id]?.draft.isEmpty == true
-                        let clearedFiles = connection == store.connectionID && store.chats[bot.id]?.draftAttachments.isEmpty == true
-                        if clearedText && !draft.isEmpty {
-                            draft = ""
-                            lastSyncedDraft = ""
-                        }
-                        if clearedFiles && !pendingPhotos.isEmpty {
-                            pendingPhotos = []
-                            lastSyncedAttachments = []
-                            photoProblem = nil
-                        }
-                    } label: {
+                    Button(action: sendDraft) {
                         Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
                     }
                     .disabled(isEncodingPhotos || hasInvalidAttachmentBatch || !chat.canSend(draft, attachments: readyAttachments))
