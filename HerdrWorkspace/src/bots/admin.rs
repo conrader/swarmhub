@@ -2,7 +2,7 @@
 //! (Gmail, Google Drive, Google Calendar, WhatsApp).
 //!
 //! Only the main bot or operator may administer settings and rights. A bot can also change
-//! its own Codex effort settings. Updates reuse canonical validators, emit non-notifying audit rows
+//! its own reasoning effort settings. Updates reuse canonical validators, emit non-notifying audit rows
 //! in `bot_history`, and trigger `History::notify_changed()` in `bots::desk`.
 
 use super::{Bot, Ctx, Registration, notes};
@@ -691,7 +691,7 @@ pub(crate) fn settings_show(
 }
 
 /// Patches a bot's row settings (`bots`) and/or agent settings (`bot_agent_settings`).
-/// Self-service edits are restricted to Codex effort.
+/// Self-service edits are restricted to reasoning effort.
 pub(crate) fn settings_set(
     ctx: &Ctx<'_>,
     actor: Option<&Bot>,

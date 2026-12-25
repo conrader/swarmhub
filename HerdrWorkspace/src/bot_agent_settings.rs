@@ -37,9 +37,11 @@ fn effort_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<
 
 impl EffortPatch {
     pub(crate) fn level(value: &str) -> Result<Option<CodexEffort>, String> {
-        match value {
-            "inherit" | "default" => Ok(None),
-            _ => CodexEffort::try_from(value.to_owned()).map(Some).map_err(str::to_owned),
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("default") {
+            Ok(None)
+        } else {
+            CodexEffort::try_from(trimmed.to_owned()).map(Some).map_err(str::to_owned)
         }
     }
 
