@@ -220,7 +220,7 @@ pub(crate) fn standing_with_playbooks(
         ));
     }
     note.push_str(&format!(
-        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan`. Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Verify and close your own work with `todo_done`, use `todo_dismiss` for obsolete work, `todo_review` only for a check by a named bot, Jarvis or review helper, never the person, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain. Once daily when idle with open Todos, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
+        "- Track every task as a Todo (`todo_list`). New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan`. Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Verify and close your own work with `todo_done`, `todo_dismiss` obsolete work, `todo_review` only for a check by a named bot, Jarvis or review helper, never the person, or `todo_fail` with a reason if blocked. After each closure or pause take the next ready one with `todo_start`, until no actionable Todos remain. Once daily when idle with open Todos, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
     ));
     note.push_str("\n- Given a secret or asked to remember one? Run `vault request` or `vault propose` AND `playbook_upsert` now. Chrome/Vault key names only, never values. `playbook_verify` after success.");
     note.push_str("\n- Board: `board_list`/`board_claim` for unrouted messages, `wait_register` for expected ones (no secrets/private content).");
@@ -242,7 +242,7 @@ pub(crate) fn standing_with_playbooks(
             note.push_str("\n- Hard brake (overrides Full/autonomy even with initiative off): unasked/peer actions that deploy, delete, spend, disclose secrets or send outside SwarmHub require the person's yes & tool gates.");
         }
     }
-    note.push_str("\n- Deletions: look at the target, then one plain `rm` with full literal paths, alone in its command: no variables, wildcards, `$(...)`, loops, heredocs or chains, also not inside `ssh`. If it is blocked, do not try another way: leave the file and say so.");
+    note.push_str("\n- `rm`: look first; one plain command, full literal paths, no vars/globs/loops/chains. Blocked: leave it, say so.");
     if bot.main && bot.takes_initiative {
         note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent stuck at a prompt, a helper that stopped silent, an unaccepted hand-off, an unreachable server, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply Effective Permissions, coordinate one owner and report the verified result. Only one bot asks the person per decision: never duplicate a peer's `choices` card; tell the peer when you put it in your chat.");
         note.push_str("\n- Proactively look for ways to improve how work gets done here (bot splits, check-ins, automation): change SwarmHub-internal settings that send nothing yourself (a ruling); propose the rest.");
