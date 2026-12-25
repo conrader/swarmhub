@@ -204,6 +204,16 @@ impl Workspace {
         Ok(agents)
     }
 
+    /// False when this workspace has holder sessions and the holder does not list them, so that a session
+    /// missing from `agents` can still run.
+    pub(crate) async fn holder_answers(&self) -> bool {
+        !sessions::holder::holder_active_for(&self.history)
+            || matches!(
+                tokio::time::timeout(HOLDER_LOOKUP_TIMEOUT, sessions::holder_for(&self.history).list()).await,
+                Ok(Ok(_))
+            )
+    }
+
     /// Looks up a single terminal by `(id, created)` from Holder or Core.
     pub(crate) async fn agent(&self, id: &str, created: u64) -> Result<core::Terminal, Failure> {
         if sessions::is_holder_session(&self.history, id, created).await {
@@ -2801,16 +2811,12 @@ async fn launch_agent(
             return Err(ApiError::Conflict("The owner changed before the fixture launch."));
         }
     }
-    let transport = dispatch::structured::configured(&*w.history.reader().map_err(StoreError::from)?, owner.as_deref())
-        .map_err(StoreError::from)?;
-    if let Some(protocol) = transport {
-        use dispatch::structured::Protocol;
-        use runtimes::{ModelTarget::Builtin, ModelAgent};
-        if reviewed.is_some() || fixture.is_some() || !matches!((protocol, catalog.model_target(&template)),
-            (Protocol::Codex, Some(Builtin(ModelAgent::Codex))) |
-            (Protocol::Acp, Some(Builtin(ModelAgent::Antigravity)))) {
-            return Err(ApiError::Conflict("The selected turn transport requires a compatible built-in template."));
-        }
+    let route = dispatch::structured::launch_route(
+        &*w.history.reader().map_err(StoreError::from)?, owner.as_deref(), catalog.model_target(&template).as_ref(),
+    ).map_err(StoreError::from)?.map_err(ApiError::Conflict)?;
+    let transport = route.transport;
+    if transport.is_some() && (reviewed.is_some() || fixture.is_some()) {
+        return Err(ApiError::Conflict("The selected turn transport requires a compatible built-in template."));
     }
     if let Some(bot_id) = owner.as_deref() {
         use rusqlite::OptionalExtension;
@@ -2992,12 +2998,7 @@ async fn launch_agent(
             antigravity_agent::record_launch_dispatch(&w.history, &key, record, &message);
         }
         gemini_agent::startup::watch(&w.core, w.history.file(), &key, &template);
-        let session_backend_policy = w
-            .history
-            .reader()
-            .ok()
-            .and_then(|db| sessions::effective_session_backend(&db, owner.as_deref()).ok())
-            .unwrap_or_default();
+        let session_backend_policy = route.backend;
         let launch_source = if let Some(role) = reviewed.clone() {
             core::LaunchSource::Reviewed { role, task: (!body.warm).then_some(message) }
         } else if api_first_task {

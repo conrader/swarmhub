@@ -19,6 +19,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot settings models [TEMPLATE]   list valid templates, models, supported effort levels and reviewer bots
   swarmhub-herdr bot settings set BOT [--name NAME] [--template T|inherit] [--model M|inherit] [--instructions TEXT|-] [--projects ID,...|none] [--helper-template T --helper-model M | --helper-template inherit] [--helper-review-template T --helper-review-model M | --helper-review-template inherit] [--command-reviewer off|haiku|sonnet|opus|inherit] [--reviewer-bot BOT|none] [--session-cap-cents N|none] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--reasoning-effort LEVEL] [--helper-reasoning-effort LEVEL] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   patch per-bot settings (main bot only except your own reasoning effort)
       LEVEL = a reasoning effort supported by the selected model, or inherit to reset
+  swarmhub-herdr bot renew BOT                main bot only: end a bot's idle session; its next message starts a new one with the saved settings
   swarmhub-herdr bot inbox list [--max-age-hours N] [--bot BOT]               main bot only: list pending Inbox items
   swarmhub-herdr bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT]   main bot only: approve a pending Inbox item
   swarmhub-herdr bot inbox dismiss KIND ID [--revision N] [--reason TEXT]     main bot only: dismiss a pending Inbox item
@@ -174,6 +175,7 @@ pub(crate) enum Ask {
         template: Option<String>,
     },
     SettingsSet { bot: String, edit: super::admin::BotSettingsEdit },
+    SessionRenew { bot: String },
     InboxList {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_age_hours: Option<u64>,
@@ -755,6 +757,10 @@ fn parse(
                         .into(),
                 );
             }
+        },
+        ("bot", "renew") => match rest {
+            [bot] => Ask::SessionRenew { bot: (*bot).into() },
+            _ => return Err("Use bot renew BOT.".into()),
         },
         ("bot", "settings") => match rest {
             ["show"] => Ask::SettingsShow { bot: None },
@@ -2646,6 +2652,8 @@ mod tests {
             }
         );
         assert!(parsed("bot", "settings set Shop").is_err());
+        assert_eq!(ask("bot", "renew Shop"), Ask::SessionRenew { bot: "Shop".into() });
+        assert!(parsed("bot", "renew").is_err() && parsed("bot", "renew Shop now").is_err());
         assert!(parsed("bot", "settings set Shop --sleeping yes").is_err());
         assert!(parsed("bot", "settings set Shop --model a --model b").is_err());
         assert!(parsed("bot", "settings set Shop --unknown x").is_err());

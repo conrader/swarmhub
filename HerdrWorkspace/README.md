@@ -520,6 +520,10 @@ swarmhub-herdr bot settings set Builder --reasoning-effort high --helper-reasoni
 swarmhub-herdr bot settings set Builder --reasoning-effort inherit --helper-reasoning-effort inherit
 ```
 
+After a change of a bot’s program (its template), its next message ends the idle session of the old program and goes to a new session. A turn transport or session backend that was set for the old program is skipped while it does not fit and applies again when the bot returns to that program. A bot that is pinned strictly to the session holder keeps its old session. A message that the old session surely never took goes to the new one. One that may have arrived is not sent again; its sender is told once.
+
+The main bot can end another bot’s idle session itself with `swarmhub-herdr bot renew Builder` or `bot_session_renew`. The chat, open work and waiting messages stay, and the next session gets the recent exchanges. It is refused while the bot or one of its helpers works, a message is on its way, an approval waits, or the session’s message box is not on its screen.
+
 A bot may edit its own two effort settings. The main bot can edit any bot’s settings. The main session uses its override before adaptive effort. For global helper defaults, add `reasoning_effort` to individual Codex difficulty tiers in `helper-policy.json` or the policy posted to `/api/helper-policy`. For example, set `difficulties.hard` to `{"template":"swarmhub-codex","model":"gpt-6.3-astra","reasoning_effort":"high"}`. Send `null` to clear it. Ordinary helpers, including `--worktree` helpers, use the parent bot’s helper override first, then the matching tier’s setting. A pinned Codex reviewer uses only its own optional `review.reasoning_effort` for direct and chained reviews. Other runtimes ignore Codex effort. If the selected model changes, the workspace skips incompatible overrides at launch.
 
 ## Bots on the server

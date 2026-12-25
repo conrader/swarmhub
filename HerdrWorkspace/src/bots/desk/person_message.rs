@@ -165,7 +165,6 @@ impl Request {
     ) -> Result<Terminal, Hold> {
         let bot = self.current(w, task)?;
         let mut agents = w
-            .core
             .agents()
             .await
             .map_err(|_| hold("Waiting for Herdr Core."))?;

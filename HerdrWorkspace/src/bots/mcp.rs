@@ -643,6 +643,9 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         "bot_settings_show" => cli::Ask::SettingsShow {
             bot: optional_str(args, "bot"),
         },
+        "bot_session_renew" => cli::Ask::SessionRenew {
+            bot: required_str(args, "bot")?.to_owned(),
+        },
         "bot_settings_models" => cli::Ask::SettingsModels {
             template: optional_str(args, "template"),
         },
@@ -2776,25 +2779,35 @@ fn tool_definitions_for(
             }
         }
     ]);
-    // Added here: one more entry above would reach the recursion limit of `json!`.
-    if let Some(tools) = tools.as_array_mut() {
-        tools.push(json!({
-            "name": "steps",
-            "description": "Show the person your plan as a live list in the chat: for work with 3+ parts or longer than a minute, not for a quick answer. Start with `intro` and `steps`, in the language of the person's last message and in plain words: what they get, no commands, files, code words or secrets. Step 1 becomes current. Then one call per change: `done` makes the next step current. Mark a step done only when it really is. When the plan changes, send `steps` again: finished steps with the same words stay finished.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "intro": {"type": "string", "description": "One sentence: what the person gets."},
-                    "steps": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 8},
-                    "done": {"type": "array", "items": {"type": "integer"}},
-                    "failed": {"type": "array", "items": {"type": "integer"}},
-                    "skipped": {"type": "array", "items": {"type": "integer"}},
-                    "current": {"type": "integer"}
-                },
-                "additionalProperties": false
-            }
-        }));
-    }
+    // Outside the list above, which is at the recursion limit of `json!`.
+    tools.as_array_mut().unwrap().push(json!({
+        "name": "steps",
+        "description": "Show the person your plan as a live list in the chat: for work with 3+ parts or longer than a minute, not for a quick answer. Start with `intro` and `steps`, in the language of the person's last message and in plain words: what they get, no commands, files, code words or secrets. Step 1 becomes current. Then one call per change: `done` makes the next step current. Mark a step done only when it really is. When the plan changes, send `steps` again: finished steps with the same words stay finished.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "intro": {"type": "string", "description": "One sentence: what the person gets."},
+                "steps": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 8},
+                "done": {"type": "array", "items": {"type": "integer"}},
+                "failed": {"type": "array", "items": {"type": "integer"}},
+                "skipped": {"type": "array", "items": {"type": "integer"}},
+                "current": {"type": "integer"}
+            },
+            "additionalProperties": false
+        }
+    }));
+    tools.as_array_mut().unwrap().push(json!({
+        "name": "bot_session_renew",
+        "description": "Main bot only: end a bot's idle session so that its next message starts a new one with the saved settings, for example after a change of template. The chat, open work and queued messages stay. Refused while the bot works or a dialog is open.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bot": { "type": "string", "description": "Bot name or id." }
+            },
+            "required": ["bot"],
+            "additionalProperties": false
+        }
+    }));
     tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
     if include_episodic_memory {
         tools
@@ -2974,7 +2987,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 128);
+        assert_eq!(tools.len(), 129);
 
         let listed_none = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
@@ -2991,7 +3004,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(none_names.len(), 122);
+        assert_eq!(none_names.len(), 123);
         for omitted in [
             "gmail_search",
             "gmail_read",
@@ -3018,7 +3031,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 123);
+        assert_eq!(draft_names.len(), 124);
         assert!(draft_names.contains(&"gmail_draft"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
@@ -3039,7 +3052,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 124);
+        assert_eq!(send_only_names.len(), 125);
         assert!(send_only_names.contains(&"gmail_draft"));
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
@@ -3115,6 +3128,7 @@ mod tests {
             "bot_rights_set",
             "bot_settings_show",
             "bot_settings_models",
+            "bot_session_renew",
             "bot_settings_set",
             "bot_delivery_read",
             "bot_ask",
@@ -4176,6 +4190,11 @@ mod tests {
 
         // Parse validation tests.
         assert!(parse_tool_call("bot_settings_set", &json!({"bot": "Shop"})).is_err());
+        assert!(parse_tool_call("bot_session_renew", &json!({})).is_err());
+        assert_eq!(
+            parse_tool_call("bot_session_renew", &json!({"bot": "Shop"})).unwrap(),
+            Action::Bot(cli::Ask::SessionRenew { bot: "Shop".into() })
+        );
         assert!(
             parse_tool_call("bot_settings_set", &json!({"bot": "Shop", "sleeping": "yes"})).is_err()
         );

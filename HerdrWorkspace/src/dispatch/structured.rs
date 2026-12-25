@@ -243,6 +243,38 @@ pub(crate) fn configured(db: &Connection, bot: Option<&str>) -> rusqlite::Result
         .optional()?;
     parse(value.as_deref().unwrap_or("core"))
 }
+
+/// How the next session of a bot is started: its turn transport and where it runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LaunchRoute {
+    pub transport: Option<Protocol>,
+    pub backend: crate::sessions::BotSessionBackend,
+}
+
+pub(crate) const STRICT_HOLDER_UNFIT: &str = "This bot is pinned to the session holder, which cannot take messages for its new program. Set its session backend to core.";
+
+/// A bot keeps its transport override when its program changes. An override made for another program is
+/// skipped for the launch, not refused: a refusal would hold every message of the bot until it expires. The
+/// override stays saved and applies again when the bot returns to that program. A session without a
+/// structured transport is typed into through Core only, so the fallback leaves the holder as well.
+pub(crate) fn launch_route(
+    db: &Connection,
+    bot: Option<&str>,
+    target: Option<&crate::runtimes::ModelTarget>,
+) -> rusqlite::Result<Result<LaunchRoute, &'static str>> {
+    let backend = crate::sessions::effective_session_backend(db, bot)?;
+    let Some(protocol) = configured(db, bot)? else {
+        return Ok(Ok(LaunchRoute { transport: None, backend }));
+    };
+    if protocol.fits(target) {
+        return Ok(Ok(LaunchRoute { transport: Some(protocol), backend }));
+    }
+    if backend.strict {
+        return Ok(Err(STRICT_HOLDER_UNFIT));
+    }
+    Ok(Ok(LaunchRoute { transport: None, backend: Default::default() }))
+}
+
 pub(crate) fn pinned(db: &Connection, key: &str) -> rusqlite::Result<Option<Protocol>> {
     let value = db
         .query_row(
@@ -254,6 +286,15 @@ pub(crate) fn pinned(db: &Connection, key: &str) -> rusqlite::Result<Option<Prot
     parse(value.as_deref().unwrap_or("core"))
 }
 impl Protocol {
+    /// Whether a session of this program speaks the protocol.
+    pub(crate) fn fits(self, target: Option<&crate::runtimes::ModelTarget>) -> bool {
+        use crate::runtimes::{ModelAgent, ModelTarget::Builtin};
+        matches!(
+            (self, target),
+            (Self::Codex, Some(Builtin(ModelAgent::Codex)))
+                | (Self::Acp, Some(Builtin(ModelAgent::Antigravity)))
+        )
+    }
     pub(crate) fn pin(self, db: &Connection, key: &str) -> rusqlite::Result<()> {
         db.execute(
             "INSERT INTO structured_launches(launch_key,turn_transport) VALUES(?1,?2)",
@@ -614,16 +655,21 @@ impl Direct<'_> {
         a.require_live()?;
         let (endpoint, session) = self.endpoint(a).map_err(|_| Failure::Unreachable)?;
         private_socket(Path::new(&endpoint)).map_err(|_| Failure::Unreachable)?;
-        let mut stream = UnixStream::connect(endpoint)
-            .await
-            .map_err(|_| Failure::Unreachable)?;
+        // The wrapper drops a connection that sends no command within 2 seconds, and the claim and the
+        // transcript check below can wait longer than that for the database. So this connection only
+        // proves that the wrapper is there; the finished command gets one of its own.
+        drop(
+            UnixStream::connect(&endpoint)
+                .await
+                .map_err(|_| Failure::Unreachable)?,
+        );
         let r = if op == "interrupt" {
             None
         } else {
-            Some(
-                self.claim(a, &session, text)
-                    .map_err(|_| Failure::Uncertain)?,
-            )
+            Some(match self.claim(a, &session, text) {
+                Ok(receipt) => receipt,
+                Err(_) => return Err(self.unclaimed()),
+            })
         };
         let claim_started = Instant::now();
         let probe = if self.protocol == Protocol::Acp && op == "submit" {
@@ -658,6 +704,7 @@ impl Direct<'_> {
             "target": target,
         });
         let result = timeout(CALL_TIMEOUT, async {
+            let mut stream = UnixStream::connect(&endpoint).await?;
             stream.write_all(format!("{frame}\n").as_bytes()).await?;
             stream.read_u8().await
         })
@@ -713,6 +760,10 @@ impl Direct<'_> {
                     return Ok("working".into());
                 }
             }
+            // The wrapper takes an intent by raising its revision, and only from `submitting`. An
+            // unchanged revision under this write lock means that it never took this one. Leaving
+            // `submitting` here also stops a late take, so nothing was sent and nothing will be.
+            let untaken = current.phase == "submitting" && current.revision == r.revision;
             let (change, refusal) = match result {
                 Ok(Ok(STATUS_MISMATCH)) => (
                     Change::ZeroWrite,
@@ -725,6 +776,10 @@ impl Direct<'_> {
                 Ok(Ok(STEER_REFUSED)) => {
                     (Change::Refused, Some("The provider rejected the steer."))
                 }
+                _ if untaken => (
+                    Change::ZeroWrite,
+                    Some("The bot session did not take the message. It was not sent."),
+                ),
                 _ => (Change::Lost, None),
             };
             let changed =
@@ -742,6 +797,23 @@ impl Direct<'_> {
             return Ok("stopped".into());
         }
         Err(Failure::Uncertain)
+    }
+    /// A claim that failed handed nothing to the wrapper. Only an earlier attempt that is still open
+    /// can have been sent.
+    fn unclaimed(&self) -> Failure {
+        let open = self.task.is_none_or(|task| {
+            self.history
+                .reader()
+                .and_then(|db| latest(&db, &format!("task:{task}")))
+                .map_or(true, |found| {
+                    found.is_some_and(|r| !matches!(r.phase.as_str(), "not_sent" | "stopped"))
+                })
+        });
+        if open {
+            Failure::Uncertain
+        } else {
+            Failure::Input("The message could not be queued for the bot session. It was not sent.")
+        }
     }
     pub(crate) fn reconcile_sync(&self, a: &Terminal) -> Result<Terminal, Failure> {
         let (endpoint, _) = self.endpoint(a).map_err(|_| Failure::Missing)?;
@@ -3506,6 +3578,136 @@ mod tests {
             assert_eq!(r2.turn.as_deref(), Some("t-retry"));
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_waits_for_the_database_does_not_lose_the_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (task, key) = history
+            .start_launch("core", "bot", "first", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let a: Terminal = serde_json::from_value(json!({"address":"t1","created_ms":12,"state":"live","name":"bot","template":"codex","labels":{"swarmhub.launch":key}})).unwrap();
+        Protocol::Acp.pin(&history.db().unwrap(), &key).unwrap();
+        let (out, mut frames) = mpsc::channel(8);
+        let (replies, input) = mpsc::channel(8);
+        // The wrapper is a process of its own: it keeps running while the server waits.
+        let (file, launch) = (history.file().to_owned(), key.clone());
+        let wrapper = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(serve(Fixture(out, input), Protocol::Acp, &file, &launch, "root"))
+                .is_err()
+        });
+        bind(&history, &a, &key).await.unwrap();
+        let direct = route(&history, &a, Some(task)).unwrap().unwrap();
+
+        // Longer than the wrapper waits for a command, shorter than the 3 seconds a claim waits.
+        let (locked, held) = std::sync::mpsc::channel();
+        let file = history.file().to_owned();
+        let other = std::thread::spawn(move || {
+            let mut db = history::connection(&file).unwrap();
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(2400));
+            drop(tx);
+        });
+        held.recv().unwrap();
+        let provider = tokio::spawn(async move {
+            if let Some(frame) = frames.recv().await {
+                assert_eq!(frame["method"], "session/prompt");
+                replies
+                    .send(json!({"jsonrpc":"2.0","id":frame["id"],"result":{"stopReason":"end_turn"}}))
+                    .await
+                    .unwrap();
+            }
+        });
+        let sent = direct.submit(&a, "first", Some("idle")).await;
+        other.join().unwrap();
+        let sent = sent.map(|sent| sent.delivery.started);
+        assert!(matches!(sent, Ok(Some(true))), "the wrapper must get the message: {sent:?}");
+        let r = receipt(&direct);
+        assert_eq!((r.attempt, r.phase.as_str()), (1, "acknowledged"));
+        provider.await.unwrap();
+        assert!(wrapper.join().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_message_the_wrapper_never_took_is_not_sent_and_the_next_attempt_goes_through() {
+        with_writer(Protocol::Codex, async |d, a, mut frames, replies| {
+            let endpoint = |path: &str| {
+                d.history.db().unwrap().execute(
+                    "UPDATE structured_launches SET endpoint=?2 WHERE launch_key=?1",
+                    params![d.key, path],
+                ).unwrap();
+            };
+            // The wrapper hangs up before it takes the intent.
+            let (real, _) = d.endpoint(a).unwrap();
+            let dir = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+            let decoy = dir.path().join("turn");
+            let listener = UnixListener::bind(&decoy).unwrap();
+            std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o600)).unwrap();
+            endpoint(decoy.to_str().unwrap());
+            let hang_up = async {
+                // The first connection only asks whether the wrapper is there.
+                for _ in 0..2 {
+                    drop(listener.accept().await.unwrap());
+                }
+            };
+            let (first, ()) = tokio::join!(d.submit(a, "first", Some("idle")), hang_up);
+            assert!(matches!(first, Err(Failure::Input(_))), "the attempt must be known as not sent");
+            assert_eq!(receipt(&d).phase, "not_sent");
+
+            // Too early for another attempt: still known as not sent.
+            endpoint(&real);
+            assert!(matches!(d.submit(a, "first", Some("idle")).await, Err(Failure::Input(_))));
+            assert!(frames.is_empty());
+
+            d.history.db().unwrap()
+                .execute("UPDATE dispatch_attempts SET updated_ms=updated_ms-6000", []).unwrap();
+            start_codex(&d, a, &mut frames, &replies).await;
+            let sent = receipt(&d);
+            assert_eq!((sent.attempt, sent.phase.as_str()), (2, "acknowledged"));
+        })
+        .await;
+    }
+
+    #[test]
+    fn a_transport_of_another_program_is_skipped_for_the_launch_and_stays_saved() {
+        use crate::{
+            runtimes::{ModelAgent, ModelTarget},
+            sessions::{BotSessionBackend, SessionBackendKind, set_bot_session_backend},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let db = history.db().unwrap();
+        let on = |agent| Some(ModelTarget::Builtin(agent));
+        let route = |target: Option<ModelTarget>| launch_route(&db, Some("b"), target.as_ref()).unwrap();
+        let holder = |strict| {
+            set_bot_session_backend(&db, "b", SessionBackendKind::Holder, strict).unwrap();
+            BotSessionBackend { session_backend: SessionBackendKind::Holder, strict }
+        };
+        let plain = LaunchRoute { transport: None, backend: BotSessionBackend::default() };
+        assert_eq!(route(on(ModelAgent::Claude)), Ok(plain));
+
+        let backend = holder(false);
+        set_bot_transport(&db, "b", "agy_acp").unwrap();
+        let acp = LaunchRoute { transport: Some(Protocol::Acp), backend };
+        assert_eq!(route(on(ModelAgent::Antigravity)), Ok(acp));
+        for other in [on(ModelAgent::Claude), on(ModelAgent::Codex), None] {
+            assert_eq!(route(other), Ok(plain));
+        }
+        assert_eq!(get_bot_transport(&db, "b").unwrap(), "agy_acp");
+        // Strict means that the bot never runs outside the holder.
+        holder(true);
+        assert_eq!(route(on(ModelAgent::Claude)), Err(STRICT_HOLDER_UNFIT));
+        assert!(route(on(ModelAgent::Antigravity)).is_ok());
     }
 
     #[tokio::test]

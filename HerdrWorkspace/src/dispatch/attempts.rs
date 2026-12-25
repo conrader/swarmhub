@@ -168,6 +168,14 @@ pub(crate) fn enqueue(
         params![req.logical,lead.task,lead.outbox,req.client_id,req.launch,req.backend,req.address,req.created_ms,
             req.epoch,&digest[..],req.session,now,req.deadline_ms])?;
     for (pos, s) in req.sections.iter().enumerate() {
+        // A row whose last attempt was never sent can move to a new task, for example in the session
+        // that replaced the old one. Any other attempt keeps the row, so it is never sent twice.
+        sp.execute(
+            "DELETE FROM dispatch_sections AS d WHERE d.outbox=?1 AND d.logical_delivery<>?2
+             AND (SELECT a.phase FROM dispatch_attempts a WHERE a.logical_delivery=d.logical_delivery
+                  ORDER BY a.attempt DESC LIMIT 1)='not_sent'",
+            params![s.outbox, req.logical],
+        )?;
         if sp.execute(
             "INSERT INTO dispatch_sections VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",
             params![req.logical, pos, s.task, s.outbox],

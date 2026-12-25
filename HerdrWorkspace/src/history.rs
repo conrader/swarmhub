@@ -607,6 +607,10 @@ impl History {
                        AND NOT EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=journal.id)
                        AND NOT EXISTS (SELECT 1 FROM journal WHERE answers_task=journal.id)
                        AND NOT EXISTS (SELECT 1 FROM bot_outbox WHERE task=journal.id)
+                       -- A recorded attempt is bound to its session and text. Another session or
+                       -- text needs a task of its own.
+                       AND ((address IS ?3 AND created_ms IS ?4 AND text=?6) OR NOT EXISTS (
+                            SELECT 1 FROM dispatch_attempts WHERE logical_delivery='task:'||journal.id))
                      RETURNING id",
                     params![
                         id,
