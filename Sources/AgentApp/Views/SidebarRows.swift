@@ -43,9 +43,12 @@ struct RowMarks {
 private struct RowText: View {
     let name: String; let standing: ChatStanding; let place: ListPlace; let marks: RowMarks; let now: Date
     var headerInset: CGFloat = 0
+    var selected = false
+    /// Quiet text would fall under 4.5:1 on a tinted row.
+    private var quiet: Color { selected ? AppColor.secondaryText : AppColor.quietText }
 
     private func mark(_ symbol: String, _ label: String) -> some View {
-        Image(systemName: symbol).font(.system(size: 9, weight: .medium)).foregroundStyle(AppColor.quietText).help(label).accessibilityLabel(label)
+        Image(systemName: symbol).font(.system(size: 9, weight: .medium)).foregroundStyle(quiet).help(label).accessibilityLabel(label)
     }
 
     var body: some View {
@@ -62,7 +65,7 @@ private struct RowText: View {
                 Spacer(minLength: 2)
                 if marks.draft { mark("pencil", L10n.tr("Unsent draft")) }
                 if let since = standing.since {
-                    Text(verbatim: ListTime.text(since, now: now)).font(.system(size: 11).monospacedDigit()).foregroundStyle(AppColor.quietText)
+                    Text(verbatim: ListTime.text(since, now: now)).font(.system(size: 11).monospacedDigit()).foregroundStyle(quiet)
                         .lineLimit(1).fixedSize().help(since.formatted(date: .complete, time: .shortened))
                 }
             }.padding(.trailing, headerInset)
@@ -87,7 +90,7 @@ private struct ListRow<Face: View>: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: card ? .top : .center, spacing: SidebarMetrics.markGap) {
                 face()
-                RowText(name: name, standing: standing, place: place, marks: marks, now: now, headerInset: headerInset)
+                RowText(name: name, standing: standing, place: place, marks: marks, now: now, headerInset: headerInset, selected: selected)
             }
             if card, !selected {
                 Text((standing.action ?? .lookFirst).title).font(.system(size: 12, weight: .medium)).foregroundStyle(AppColor.onMain)

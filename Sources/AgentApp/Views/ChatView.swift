@@ -148,8 +148,11 @@ struct PooledChatView: View {
         VStack(spacing: 0) {
             HStack(spacing: 11) {
                 ShowSidebarItem()
-                BotAvatar(bot: bot, size: 28, motion: .focus, isWorking: answering, probe: "chat_header",
-                          hasActiveCodingAgent: coding, isBrowserBot: store.isBrowserBot(bot), mainBotLabel: store.herdrMainBotLabel(bot))
+                // The bot stands on the message box; an archive has no message box.
+                if bot.isReadOnlyArchive {
+                    BotAvatar(bot: bot, size: 28, motion: .focus, isWorking: answering, probe: "chat_header",
+                              hasActiveCodingAgent: coding, isBrowserBot: store.isBrowserBot(bot), mainBotLabel: store.herdrMainBotLabel(bot))
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(bot.name).font(.system(size: 15, weight: .semibold))
                     if let reading = store.herdrPolling.botBox(for: bot.id).reading, let pending = reading.pendingTarget {

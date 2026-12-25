@@ -12,6 +12,7 @@ import Testing
         let selection = MessageSelection()
         let row = MessageView(message: message, reply: {})
             .selectableMessage(message.id, in: selection).messageSelectionContent(selection)
+            .environment(\.chatBotTint, BotTint.of((light: RGB(0x0A84FF), dark: RGB(0x0A84FF))))
             .environmentObject(store).defaultAppStorage(defaults)
         let data = try #require(await SnapshotRenderer.png(row, size: .init(width: width, height: 280), scale: 1, scheme: .dark))
         let image = try #require(NSBitmapImageRep(data: data))

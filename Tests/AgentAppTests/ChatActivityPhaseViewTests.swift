@@ -32,7 +32,7 @@ import Testing
     var activity = ToolActivity()
     activity.apply(.init(phase: .started, name: "execute_code"), at: start)
     reply.activity = activity; store.objectWillChange.send()
-    #expect(try await phaseLabels(in: host, named: "Working") >= 3)
+    #expect(try await phaseLabels(in: host, named: "Working") >= 1, "the chat says it; in the list the place Working and the pose do")
 
     activity.apply(.init(phase: .completed, name: "execute_code"), at: start.addingTimeInterval(1))
     reply.activity = activity; store.objectWillChange.send()

@@ -370,7 +370,7 @@ import Testing
         store.herdrPrompts[bots[0].id] = .init(since: .now)
         try await withAccessibleBlock(BotRow(bot: bots[0], drafts: store.drafts, pinned: true, botToDelete: .constant(nil)), fixture: fixture) { host in
             _ = try await mountedText(host)
-            let tile = try #require(accessibilityElement("sidebar.bot.Member 1", in: host))
+            let tile = try #require(element("sidebar.bot.Member 1", in: host))
             let value: String? = tile.accessibilityValue?()
             #expect(value?.contains("Needs you") == true && value?.contains("Sleeping") == true)
         }

@@ -53,6 +53,12 @@ struct ChatStanding: Equatable {
     var since: Date?
     var action: Action?
 
+    /// "Working… · Reading a file · notes.md" is "Reading a file · notes.md": the place and the pose already say that it works.
+    static func withoutPhase(_ line: String) -> String {
+        let phase = ChatActivityPhase.working.label + " · "
+        return line.hasPrefix(phase) ? String(line.dropFirst(phase.count)) : line
+    }
+
     /// Only the place, for sorting: it needs none of the words.
     static func place(need: Bool, works: Bool, unread: Bool) -> ListPlace {
         if need { return .needsYou }
@@ -83,7 +89,7 @@ struct ChatStanding: Equatable {
                 (sentence, since) = (facts.lastLine, facts.lastDate)
             }
         case .working:
-            sentence = facts.workingLine.flatMap { $0.isEmpty ? nil : $0 } ?? L10n.tr("Working")
+            sentence = facts.workingLine.map(Self.withoutPhase).flatMap { $0.isEmpty ? nil : $0 } ?? L10n.tr("Working")
             since = facts.workingSince ?? facts.lastDate
         case .finished, .resting:
             let draft = SidebarFragment.plain(facts.draft)

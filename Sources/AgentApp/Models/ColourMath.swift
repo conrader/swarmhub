@@ -101,6 +101,13 @@ struct BotTintPair: Equatable, Sendable {
     /// which carries the arrow of the Send button.
     static func words(dark: Bool) -> Double { dark ? 0.20 : 0.11 }
     static func row(dark: Bool) -> Double { dark ? 0.24 : 0.15 }
+    /// `share`, or as much of it as leaves second text readable: a cream or white bot would wash it out on dark.
+    func wash(_ share: Double, on surface: RGB, dark: Bool) -> RGB {
+        let ink = Palette.rgb(Palette.secondaryText, dark: dark)
+        var share = share
+        while share > 0.02, ink.contrast(with: fill.over(surface, opacity: share)) < 4.55 { share -= 0.01 }
+        return fill.over(surface, opacity: share)
+    }
     /// The Send button's fill: the bot's colour, moved until the arrow on it reads at 4.5:1.
     func send(dark: Bool) -> RGB { fill.readable(on: Palette.rgb(Palette.onMain, dark: dark), ratio: 4.55) }
 }

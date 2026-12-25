@@ -80,7 +80,7 @@ struct SidebarView: View {
                                                                  askNewSection: { sectionPrompt = .new($0) }, askRename: { sectionPrompt = .rename($0) },
                                                                  askDelete: askDeleteSection))
             ReviewUpdatesButton()
-            bottomBar.layoutPriority(1)
+            bottomBar.layoutPriority(1).overlay(alignment: .top) { Rectangle().fill(AppColor.separator).frame(height: 0.5) }
         }
         }.background(AppColor.sidebar)
         .modifier(SidebarSectionPrompts(prompt: $sectionPrompt, sectionToDelete: $sectionToDelete))

@@ -84,7 +84,7 @@ enum FactChipTone: CaseIterable {
         switch self {
         case .neutral: Palette.graphite
         case .update: (0x6F9BC0, 0x86AED0)
-        case .good: (0x1F7A4A, 0x7FCF9F)
+        case .good: (0x1B7044, 0x7FCF9F)
         case .caution: (0x9A5B0A, 0xE8B25C)
         case .olive: (0x5C5F4C, 0x8C8F78)
         case .failure: (0xB3261E, 0xFF9A92)
@@ -160,8 +160,8 @@ struct BotTint: Equatable {
 
     init(light: BotTintPair, dark: BotTintPair) {
         func wash(_ surface: Palette.Pair, _ share: (Bool) -> Double) -> Color {
-            AppColor.adaptive(light: light.fill.over(Palette.rgb(surface, dark: false), opacity: share(false)).hex,
-                              dark: dark.fill.over(Palette.rgb(surface, dark: true), opacity: share(true)).hex)
+            AppColor.adaptive(light: light.wash(share(false), on: Palette.rgb(surface, dark: false), dark: false).hex,
+                              dark: dark.wash(share(true), on: Palette.rgb(surface, dark: true), dark: true).hex)
         }
         words = wash(Palette.chat, BotTintPair.words); selectedRow = wash(Palette.sidebar, BotTintPair.row)
         selectedCard = wash(Palette.raised) { _ in 0.10 }

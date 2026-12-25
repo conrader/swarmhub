@@ -80,7 +80,7 @@ import Testing
             #expect(calm.state == normal.state)
             #expect(calm.speed > 0 && calm.speed < normal.speed)
             #expect(calm.jump.every == 0 && calm.reaction == 0)
-            #expect(calm.jump.height == BotAvatarJumpConfig.defaults.height)
+            #expect(calm.jump == normal.jump)
         }
     }
 

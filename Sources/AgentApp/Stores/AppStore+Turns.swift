@@ -291,8 +291,8 @@ extension AppStore {
                 var activity = owner.activity ?? ToolActivity()
                 let running = activity.steps.count(where: \.isRunning)
                 activity.apply(tool, at: now(), textOffset: owner.content.utf16.count)
-                if tool.phase != .started, activity.steps.count(where: \.isRunning) < running, let botID = row.authorID ?? turn.botID {
-                    AvatarReactions.shared.stepFinished(botID)
+                if tool.phase != .started, activity.steps.count(where: \.isRunning) < running, activity.total > 0 {
+                    AvatarReactions.shared.stepFinished(bot.id)
                 }
                 if owner !== row, activity.current == nil { activity.finish(at: now()) }
                 if activity.total > 0 { owner.activity = activity; chatChanged() }

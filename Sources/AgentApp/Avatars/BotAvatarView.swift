@@ -216,14 +216,16 @@ struct ShowcaseMark: View {
     }
 }
 
-/// An empty chat's welcome: the bot's mark large, in the showcase context.
+/// An empty chat's welcome. The bot itself stands on the message box; only an archive, which has none, shows it here.
 struct ChatWelcome: View {
     let bot: Bot
     var body: some View {
         BotStoreAware(bot: bot) { relay in
             let store = relay.store
             VStack(spacing: 10) {
-                BotAvatar(bot: bot, size: 72, motion: .showcase, isWorking: store.isWorking(bot), probe: "showcase", facing: .down, isSelected: true)
+                if bot.isReadOnlyArchive {
+                    BotAvatar(bot: bot, size: 72, motion: .showcase, isWorking: store.isWorking(bot), probe: "showcase", facing: .down, isSelected: true)
+                }
                 Text("Say hello to \(bot.name)").font(.system(size: 17, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 if bot.showsReleaseNotesExample && !bot.isDemo && bot.backend == .herdr {

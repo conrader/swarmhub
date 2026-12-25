@@ -35,6 +35,9 @@ private let cpuSeconds = Double(ProcessInfo.processInfo.environment["SWARMHUB_FL
                 }
             }
         }
+        // Tall enough to show the whole list: folders under Resting, a pinned chat and the long names.
+        let whole = try #require(await SnapshotRenderer.contentPNG(store: Self.store(40, arranged: true), size: NSSize(width: 900, height: 2400), scheme: .light))
+        try whole.write(to: directory.appending(path: "list-40-whole-light.png"))
         L10n.renderLocale = "de"
         defer { L10n.renderLocale = nil }
         let german = try #require(await SnapshotRenderer.contentPNG(store: Self.store(40, arranged: true), size: NSSize(width: 900, height: 600), scheme: .light))

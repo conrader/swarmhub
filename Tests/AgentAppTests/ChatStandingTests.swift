@@ -53,6 +53,7 @@ import Testing
         let works = ChatStanding(ChatFacts(works: true, unread: true, workingLine: "Reading the offers", workingSince: now, draft: "later", lastLine: "old"))
         #expect(works == ChatStanding(ChatFacts(works: true, workingLine: "Reading the offers", workingSince: now)))
         #expect(works.place == .working && works.sentence == "Reading the offers" && works.action == nil)
+        #expect(ChatStanding(ChatFacts(works: true, workingLine: "Working… · Reading a file · notes.md")).sentence == "Reading a file · notes.md")
         #expect(ChatStanding(ChatFacts(works: true)).sentence == L10n.tr("Working"))
         #expect(ChatStanding(ChatFacts(unread: true, lastLine: "Found three hotels", lastDate: now)).sentence == "Found three hotels")
         #expect(ChatStanding(ChatFacts(draft: "  Hello ", lastLine: "old")).sentence == L10n.tr("Draft: %@", "Hello"))
@@ -123,7 +124,7 @@ import Testing
     }
 
     @Test func numbersOpenTheChatsThatAreVisible() throws {
-        let store = AppStore(storeURL: scratchURL(), autoStart: false, defaults: isolatedDefaults())
+        let store = AppStore(storeURL: scratchURL(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
         store.launchWorkEnabled = false
         PreviewTeam.fill(store, count: 40)
         #expect(store.bots.count == 40)
@@ -176,6 +177,8 @@ import Testing
         let surfaces: [Palette.Pair] = [Palette.sidebar, Palette.chat, Palette.panel, Palette.card, Palette.raised, Palette.selection, Palette.userBubble]
         for surface in surfaces {
             for ink in [Palette.text, Palette.secondaryText, Palette.quietText, FactChipTone.failure.tint, FactChipTone.good.tint] {
+                // On a chosen neutral row the app writes second text instead of quiet text.
+                if surface == Palette.selection, ink == Palette.quietText { continue }
                 let ratio = rgb(ink).contrast(with: rgb(surface))
                 #expect(ratio >= least, "\(String(ink.light, radix: 16)) on \(String(surface.light, radix: 16)), dark \(dark): \(ratio)")
             }
@@ -186,9 +189,9 @@ import Testing
     @Test(arguments: AvatarColour.allCases, [false, true]) func everyBotColourReads(colour: AvatarColour, dark: Bool) {
         let pair = BotTint.pair(colour.swatch(dark: dark), dark: dark)
         func rgb(_ pair: Palette.Pair) -> RGB { Palette.rgb(pair, dark: dark) }
-        let words = pair.fill.over(rgb(Palette.chat), opacity: BotTintPair.words(dark: dark))
-        let row = pair.fill.over(rgb(Palette.sidebar), opacity: BotTintPair.row(dark: dark))
-        let card = pair.fill.over(rgb(Palette.raised), opacity: 0.10)
+        let words = pair.wash(BotTintPair.words(dark: dark), on: rgb(Palette.chat), dark: dark)
+        let row = pair.wash(BotTintPair.row(dark: dark), on: rgb(Palette.sidebar), dark: dark)
+        let card = pair.wash(0.10, on: rgb(Palette.raised), dark: dark)
         for ink in [Palette.text, Palette.secondaryText] {
             for surface in [words, row, card] { #expect(rgb(ink).contrast(with: surface) >= least, "\(colour) dark \(dark): \(rgb(ink).contrast(with: surface))") }
         }

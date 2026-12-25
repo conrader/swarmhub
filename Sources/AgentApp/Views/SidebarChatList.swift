@@ -235,7 +235,7 @@ struct SidebarPlace: View {
             Text(verbatim: count).font(.system(size: 11, weight: .semibold).monospacedDigit()).foregroundStyle(AppColor.onMain)
                 .padding(.horizontal, 5).frame(minWidth: 18, minHeight: 18).background(AppColor.main, in: Capsule())
         } else {
-            Text(verbatim: count).font(.system(size: 11).monospacedDigit()).foregroundStyle(AppColor.quietText).lineLimit(1)
+            Text(verbatim: count).font(.system(size: 11).monospacedDigit()).foregroundStyle(selected ? AppColor.secondaryText : AppColor.quietText).lineLimit(1)
         }
     }
 }

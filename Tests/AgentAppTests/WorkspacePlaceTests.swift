@@ -50,9 +50,10 @@ import Testing
     @Test func integrationsHasItsOwnRowInTheSidebar() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let sidebar = try String(contentsOf: root.appending(path: "Sources/AgentApp/Views/SidebarView.swift"), encoding: .utf8)
-        #expect(sidebar.components(separatedBy: "SidebarIntegrationsButton(store: store)").count == 2)
-        let row = try #require(sidebar.range(of: "SidebarIntegrationsButton(store: store)")), menu = try #require(sidebar.range(of: "private var bottomBar: some View {"))
-        #expect(row.upperBound < menu.lowerBound)
+        #expect(sidebar.components(separatedBy: "SidebarIntegrationsButton(store: store, low: low)").count == 2)
+        let row = try #require(sidebar.range(of: "SidebarIntegrationsButton(store: store, low: low)"))
+        let places = try #require(sidebar.range(of: "@ViewBuilder private var places: some View {"))
+        #expect(places.upperBound < row.lowerBound)
     }
 
     @Test func commandsWorkFromAPlaceExceptDetails() {

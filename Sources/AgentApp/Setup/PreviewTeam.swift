@@ -77,7 +77,7 @@ import Foundation
          """, createdAt: at.addingTimeInterval(-700))]
     }
 
-    static let jobs = ["Looking for places that write titles", "Reading the export", "Comparing both paths", "Running the tests"]
+    static let jobs = ["export.swift", "titles.csv", "import-report.csv", "notes.md"]
 
     private static func startWork(_ bot: Bot, in store: AppStore, now: Date) {
         let reply = ChatMessage(role: .assistant, content: "", createdAt: now, isStreaming: true)
