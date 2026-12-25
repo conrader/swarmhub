@@ -404,7 +404,7 @@ struct VoiceMessageTests {
     }
 
     // Fix 7: Crash leftover rule — recent attributed audio surfaces as readyToSend; stale/empty/unattributed is swept.
-    private static func pairingFolder(for api: WorkspaceAPI, voiceRoot: URL, journalDir: URL) -> URL {
+    @MainActor private static func pairingFolder(for api: WorkspaceAPI, voiceRoot: URL, journalDir: URL) -> URL {
         let journal = ChatJournal.file(for: api, directory: journalDir)
         return voiceRoot.appendingPathComponent(journal.deletingPathExtension().lastPathComponent, isDirectory: true)
     }
