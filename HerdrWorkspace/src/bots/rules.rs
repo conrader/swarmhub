@@ -1161,7 +1161,11 @@ pub(crate) fn close(
     };
     let asker = notes::line(&super::name_of(ctx.db, &about.sender));
     let kind = word(&about.kind).to_owned();
-    let work = work(ctx.db, about.work)?;
+    let mut work = work(ctx.db, about.work)?;
+    // An ended sub-hand-off may have left the work with its receiver. Its parent can then be closed now.
+    if repair_stranded_accepted_handoff(ctx, &about, &work)?.is_some() {
+        work.owner = about.receiver.clone();
+    }
     let ended = |how: &str| Ok(Err(format!("The {kind} #{id} {how}, so nothing was sent.")));
     match about.state.as_str() {
         "open" | "accepted" if work.state == "open" => {}
@@ -8919,12 +8923,6 @@ mod tests {
             .unwrap()
             .execute("UPDATE bot_work SET owner='comms-id' WHERE id=?1", [work_id])
             .unwrap();
-        assert!(
-            closed(&history, T0 + 7_000, &set, "Oskar", parent, Closing::Reply("Done"))
-                .unwrap_err()
-                .contains("reassigned")
-        );
-
         // Next session rotation triggers give_back_all: repairs owner back to Oskar, logs it,
         // and queues a single resume so Oskar can now close the parent hand-off.
         testing::at(&history, T0 + 8_000, &set, |ctx| give_back_all(ctx, &oskar));
@@ -8957,6 +8955,19 @@ mod tests {
         closed(&history, T0 + 10_000, &set, "Oskar", parent, Closing::Reply("Reactor bike done"))
             .unwrap();
         assert_eq!(state(&history, parent), "answered");
+
+        // The receiver's own answer repairs the same stranding without waiting for a new session.
+        history
+            .db()
+            .unwrap()
+            .execute_batch(&format!(
+                "UPDATE bot_work SET owner='comms-id',state='open',ended_why=NULL WHERE id={work_id};
+                 UPDATE bot_messages SET state='accepted',ended_ms=NULL WHERE id={parent};"
+            ))
+            .unwrap();
+        closed(&history, T0 + 10_500, &set, "Oskar", parent, Closing::Reply("Done")).unwrap();
+        assert_eq!(state(&history, parent), "answered");
+        assert_eq!(owner(work_id), "oskar-id");
 
         // Subsequent rotations queue nothing further.
         testing::at(&history, T0 + 11_000, &set, |ctx| give_back_all(ctx, &oskar));

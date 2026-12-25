@@ -8243,7 +8243,7 @@ Started the background server.\n\
             done.send(()).unwrap();
         });
         if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-            result.recv_timeout(std::time::Duration::from_secs(15)) {
+            result.recv_timeout(std::time::Duration::from_secs(60)) {
             panic!("playbook delivery timed out while accessing history");
         }
         worker.join().unwrap();

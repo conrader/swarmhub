@@ -2977,10 +2977,60 @@ pub(crate) fn cleanup_helper_in_review_undo(
     })
 }
 
-/// Standalone CLI command: `swarmhub-herdr cleanup-helper-todos --dry-run | --apply | --undo`.
+/// Opens the Todos of a cleanup batch again that the cleanup had returned to their bots and an old
+/// helper answer then put back to "Awaiting review". A Todo that anything else touched, or whose
+/// helper answered since, stays as it is.
+pub(crate) fn cleanup_helper_restore_reopened(
+    db: &Connection,
+    batch: &str,
+    now_ms: i64,
+) -> rusqlite::Result<Vec<i64>> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let rows = tx
+        .prepare(
+            "SELECT t.id, t.helper_launch, c.prev_detail
+             FROM bot_todo_status_cleanups c JOIN bot_todos t ON t.id = c.todo_id
+             WHERE c.batch = ?1 AND c.new_status = 'in_progress'
+               AND t.source = 'helper' AND t.helper_launch IS NOT NULL
+               AND t.status = 'in_review' AND t.detail = ?2 AND t.updated_ms > c.cleaned_ms
+               AND NOT EXISTS (
+                   SELECT 1 FROM journal j JOIN helper_replies r ON r.reply_for = j.launch_key
+                   WHERE j.id = t.helper_launch AND r.at_ms > c.cleaned_ms
+               )
+             ORDER BY t.id",
+        )?
+        .query_map(params![batch, REVIEW_AWAITING_DETAIL], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut restored = Vec::new();
+    for (id, launch, prev_detail) in rows {
+        let Some(verdict @ (ReviewVerdict::Concerns | ReviewVerdict::Fail)) =
+            stored_helper_review_verdict(&tx, launch, prev_detail.as_deref())?
+        else {
+            continue;
+        };
+        let detail = reopen_detail_for_verdict(verdict, prev_detail.as_deref());
+        tx.execute(
+            "UPDATE bot_todos SET status = 'in_progress', detail = ?2, updated_ms = ?3, completed_ms = NULL
+             WHERE id = ?1",
+            params![id, detail, now_ms],
+        )?;
+        // Keep the batch's undo valid for this row.
+        tx.execute(
+            "UPDATE bot_todo_status_cleanups SET cleaned_ms = ?3 WHERE todo_id = ?1 AND batch = ?2",
+            params![id, batch, now_ms],
+        )?;
+        restored.push(id);
+    }
+    tx.commit()?;
+    Ok(restored)
+}
+
+/// Standalone CLI command: `swarmhub-herdr cleanup-helper-todos --dry-run | --apply | --undo | --restore-reopened`.
 /// Never runs automatically on server startup or inside migrations.
 pub(crate) fn cleanup_cli() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "Usage:\n  swarmhub-herdr cleanup-helper-todos --dry-run [--db PATH] [--cutoff-ms N]\n  swarmhub-herdr cleanup-helper-todos --apply [--db PATH] [--cutoff-ms N] [--expect-file PATH] [--backup PATH] [--ids-out PATH] [--batch NAME]\n  swarmhub-herdr cleanup-helper-todos --undo [--db PATH] [--batch NAME]";
+    const USAGE: &str = "Usage:\n  swarmhub-herdr cleanup-helper-todos --dry-run [--db PATH] [--cutoff-ms N]\n  swarmhub-herdr cleanup-helper-todos --apply [--db PATH] [--cutoff-ms N] [--expect-file PATH] [--backup PATH] [--ids-out PATH] [--batch NAME]\n  swarmhub-herdr cleanup-helper-todos --undo [--db PATH] [--batch NAME]\n  swarmhub-herdr cleanup-helper-todos --restore-reopened [--db PATH] [--batch NAME]";
     let args: Vec<String> = std::env::args().skip(2).collect();
     let mut mode: Option<&str> = None;
     let mut db_path: Option<std::path::PathBuf> = None;
@@ -2996,6 +3046,7 @@ pub(crate) fn cleanup_cli() -> Result<(), Box<dyn std::error::Error>> {
             "--dry-run" => mode = Some("dry-run"),
             "--apply" => mode = Some("apply"),
             "--undo" => mode = Some("undo"),
+            "--restore-reopened" => mode = Some("restore-reopened"),
             "--db" => {
                 i += 1;
                 db_path = Some(std::path::PathBuf::from(
@@ -3042,7 +3093,7 @@ pub(crate) fn cleanup_cli() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let Some(mode) = mode else {
-        return Err(format!("Specify one of --dry-run, --apply, or --undo.\n{USAGE}").into());
+        return Err(format!("Specify one of --dry-run, --apply, --undo, or --restore-reopened.\n{USAGE}").into());
     };
     let db_path = match db_path {
         Some(p) => p,
@@ -3104,6 +3155,18 @@ pub(crate) fn cleanup_cli() -> Result<(), Box<dyn std::error::Error>> {
                     "removed_added": undo.removed_added,
                     "kept_added": undo.kept_added,
                 }))?
+            );
+        }
+        "restore-reopened" => {
+            let db = Connection::open(&db_path)?;
+            db.busy_timeout(std::time::Duration::from_secs(30))?;
+            db.pragma_update(None, "foreign_keys", "ON")?;
+            let ids = cleanup_helper_restore_reopened(&db, &batch, now_ms)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"batch": batch, "restored": ids.len(), "ids": ids})
+                )?
             );
         }
         _ => unreachable!(),
@@ -3642,17 +3705,30 @@ pub(crate) fn reconcile_gone_helpers(
             [launch],
             |row| row.get(0),
         )?;
-        let reply_row: Option<(Option<String>, String)> = db
+        let reply_row: Option<(Option<String>, String, i64)> = db
             .query_row(
-                "SELECT detail, text FROM helper_replies
+                "SELECT detail, text, at_ms FROM helper_replies
                  WHERE reply_for = ?1 AND id > ?2 AND boundary >= ?2
                  ORDER BY boundary DESC, captured_ns DESC, id DESC LIMIT 1",
                 params![key, latest_task],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
+        // A Todo changed after the helper's last answer was opened again on purpose (review
+        // findings, the cleanup, a person). That old answer must not settle it a second time.
+        if let Some((_, _, replied_ms)) = &reply_row {
+            let reopened: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_todos WHERE helper_launch = ?1
+                     AND status = 'in_progress' AND updated_ms > ?2)",
+                params![launch, replied_ms],
+                |row| row.get(0),
+            )?;
+            if reopened {
+                continue;
+            }
+        }
         match reply_row {
-            Some((detail, text))
+            Some((detail, text, _))
                 if detail.as_deref() != Some(crate::helpers::STOPPED_SOURCE)
                     && detail.as_deref() != Some(crate::helpers::CLOSED_SOURCE) =>
             {
@@ -6534,6 +6610,74 @@ mod tests {
             "SELECT status FROM bot_todos WHERE helper_launch=11", [], |r| r.get(0),
         ).unwrap();
         assert_eq!(status, "failed");
+    }
+
+    #[test]
+    fn a_todo_reopened_after_the_helpers_answer_is_not_settled_by_that_answer_again() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES
+                (10,'parent-key','core','alpha-1','task','sent','parent',1000),
+                (11,'wt-key','core','wt','task','sent','Fix it',2000),
+                (12,'plain-key','core','plain','task','sent','Look it up',2000);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES
+                (11,'parent-key','wt','hard','code','big'),
+                (12,'parent-key','plain','easy','code','small');
+             INSERT INTO helper_worktrees(launch,repo,dir,branch,created_ms)
+                VALUES(11,'/repo','wt-aaa','feat/x',2000);",
+        ).unwrap();
+        let wt = on_helper_started(&db, "parent-key", 11, "wt", "Fix it", 2000).unwrap().unwrap();
+        let plain = on_helper_started(&db, "parent-key", 12, "plain", "Look it up", 2000).unwrap().unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(id,reply_for,core_id,agent,kind,state,text,detail,at_ms) VALUES
+                (13,'wt-key','core','wt','reply','received','Done','Codex',3000),
+                (14,'plain-key','core','plain','reply','received','Found','Codex',3000);
+             INSERT INTO journal_reply_boundaries VALUES(13,11),(14,12);",
+        ).unwrap();
+        let sweep = |at| {
+            reconcile_gone_helpers(&db, vec![(11, "wt-key".into()), (12, "plain-key".into())], &[], at).unwrap()
+        };
+        let state = |id| {
+            let t = one(&db, "alpha", id).unwrap().unwrap();
+            (t.status, t.detail.unwrap_or_default())
+        };
+
+        // A missed answer is still settled, as before.
+        assert_eq!(sweep(4000), 2);
+        assert_eq!(state(wt), ("in_review".into(), REVIEW_AWAITING_DETAIL.into()));
+        assert_eq!(state(plain).0, "done");
+
+        // Opened again afterwards: the same old answer settles neither, however often it runs.
+        db.execute(
+            "UPDATE bot_todos SET status='in_progress', detail=?1, updated_ms=5000, completed_ms=NULL",
+            [REVIEW_CONCERNS_DETAIL],
+        ).unwrap();
+        for at in [6000, 7000] {
+            assert_eq!(sweep(at), 0);
+        }
+        assert_eq!(state(wt), ("in_progress".into(), REVIEW_CONCERNS_DETAIL.into()));
+        assert_eq!(state(plain).0, "in_progress");
+
+        // Rows an earlier version already put back: only the untouched one is opened again.
+        db.execute(
+            "INSERT INTO bot_todo_status_cleanups(todo_id,batch,prev_status,new_status,prev_detail,prev_updated_ms,reason,cleaned_ms)
+             VALUES(?1,'b','in_review','in_progress',?2,3000,'review_concerns',5000)",
+            params![wt, REVIEW_CONCERNS_DETAIL],
+        ).unwrap();
+        db.execute(
+            "UPDATE bot_todos SET status='in_review', detail=?2, updated_ms=5020 WHERE id=?1",
+            params![wt, REVIEW_AWAITING_DETAIL],
+        ).unwrap();
+        assert!(cleanup_helper_restore_reopened(&db, "other", 8000).unwrap().is_empty());
+        assert_eq!(cleanup_helper_restore_reopened(&db, "b", 8000).unwrap(), vec![wt]);
+        assert_eq!(state(wt), ("in_progress".into(), REVIEW_CONCERNS_DETAIL.into()));
+        assert!(cleanup_helper_restore_reopened(&db, "b", 8001).unwrap().is_empty());
+        assert_eq!(sweep(9000), 0);
+        assert_eq!(state(wt).0, "in_progress");
+        // The batch can still be undone for it.
+        assert_eq!(cleanup_helper_in_review_undo(&db, "b").unwrap().restored, 1);
+        assert_eq!(state(wt).0, "in_review");
     }
 
     #[test]
