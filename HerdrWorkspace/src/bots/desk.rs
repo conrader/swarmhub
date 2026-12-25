@@ -190,10 +190,37 @@ pub(crate) async fn answer(
         | Ask::BoardClaim { .. }
         | Ask::BoardRelease { .. }
         | Ask::BoardClose { .. }
+        | Ask::BoardSuggest { .. }
+        | Ask::BoardMode { .. }
+        | Ask::BoardRouteAdd { .. }
+        | Ask::BoardRouteList
+        | Ask::BoardRouteRemove { .. }
         | Ask::WaitRegister { .. } => {
-            // Board tools never wake the whole fleet on post/claim/wait.
-            return super::write(&w.history, |ctx| perform(ctx, key, ask, &templates))
-                .map_err(|_| STORAGE.to_owned())?;
+            // Board tools never wake the whole fleet on post/claim/wait: at most the bots an entry names.
+            let (said, delivers) = super::write(&w.history, |ctx| {
+                let said = perform(ctx, key, ask, &templates)?;
+                Ok((said, super::board::inbound::mode(ctx.db)? == super::board::inbound::Mode::Only))
+            })
+            .map_err(|_| STORAGE.to_owned())?;
+            if delivers {
+                kick();
+            }
+            return said;
+        }
+        Ask::BoardCompare { hours } => {
+            super::write(&w.history, |ctx| perform(ctx, key, ask, &templates)).map_err(|_| STORAGE.to_owned())??;
+            let history = w.history.clone();
+            let span = i64::try_from(hours.clamp(1, 24 * 90)).unwrap_or(24) * 3_600_000;
+            // It reads every private entry as every bot, so it must not hold the writer.
+            return tokio::task::spawn_blocking(move || {
+                let at = now();
+                history.read_snapshot(|db| super::board::compare::report(db, at - span, at + 1))
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|report| serde_json::to_string_pretty(&report).unwrap_or_default())
+            .ok_or_else(|| STORAGE.to_owned());
         }
         Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } => {
             completion_command(w, &core_id, key, ask).await
@@ -613,7 +640,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
                 Ok(label) => label,
                 Err(why) => return Ok(Err(why)),
             };
-            match super::board::list_entries(ctx.db, &filter, "open")? {
+            match super::board::list_entries(ctx.db, &filter, "open", super::board::Viewer::Bot(&bot.id))? {
                 Ok(entries) => Ok(super::board::format_list(&entries, state_label)),
                 Err(why) => Err(why),
             }
@@ -630,12 +657,19 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
                 Err(why) => Err(why),
             }
         }
-        Ask::BoardClose { id, reason } => {
-            match super::board::close_entry(ctx, &bot, id, reason.as_deref())? {
+        Ask::BoardClose { id, reason, outcome } => {
+            match super::board::close_entry(ctx, &bot, id, reason.as_deref(), outcome.as_deref())? {
                 Ok(entry) => Ok(super::board::format_closed(&entry)),
                 Err(why) => Err(why),
             }
         }
+        Ask::BoardSuggest { id, bots } => super::board::inbound::suggest_command(ctx, &bot, id, &bots)?,
+        Ask::BoardMode { mode } => super::board::inbound::mode_command(ctx, &bot, mode.as_deref())?,
+        Ask::BoardRouteAdd { request } => super::board::inbound::route_add(ctx, &bot, &request)?,
+        Ask::BoardRouteList => Ok(super::board::inbound::route_list(ctx, &bot)?),
+        Ask::BoardRouteRemove { id } => super::board::inbound::route_remove(ctx, &bot, id)?,
+        // Only the caller is checked here; `answer` reads the report outside the write transaction.
+        Ask::BoardCompare { .. } => Ok(String::new()),
         Ask::WaitRegister { request } => {
             match super::board::register_wait(ctx, &bot, &request)? {
                 Ok(wait) => Ok(super::board::format_wait_registered(&wait)),
@@ -990,6 +1024,7 @@ async fn tick(
             crate::triggers::tell_quiet_change(ctx)?;
             rules::given_back_waiting(ctx)?;
             super::board::escalate_overdue(ctx)?;
+            super::board::inbound::tick(ctx);
             plans::note_main(ctx)?;
             super::todos::advance(ctx)?;
             let wa_drafts = crate::whatsapp_integration::ready_approved_draft_ids(ctx.db)?;

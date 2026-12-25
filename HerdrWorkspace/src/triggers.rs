@@ -628,6 +628,19 @@ fn record_event(
         params![trigger.id, dedupe_key, severity, summary, payload_str, ctx.now],
         |row| row.get(0),
     )?;
+    // Every inbound message goes on the message board. A failure there leaves the delivery below as it is.
+    let board = crate::bots::board::inbound::mode(ctx.db).unwrap_or_default();
+    let on_board = |mode| {
+        crate::bots::board::inbound::on_event(ctx, mode, trigger, event_id, dedupe_key, severity, summary, payload)
+    };
+    if board == crate::bots::board::inbound::Mode::Only && on_board(board) {
+        ctx.db.execute(
+            "UPDATE trigger_events SET state='remediated',outcome_summary='On the message board, which delivers it.' WHERE id=?1",
+            [event_id],
+        )?;
+        ctx.db.execute("UPDATE triggers SET last_fired_ms=?2,updated_ms=?2 WHERE id=?1", params![trigger.id, ctx.now])?;
+        return Ok(Some((event_id, true)));
+    }
     ctx.db.execute("INSERT INTO trigger_event_batches(event) VALUES (?1)", [event_id])?;
     ctx.db.execute(
         "UPDATE triggers SET last_fired_ms=?2,updated_ms=?2 WHERE id=?1",
@@ -661,6 +674,10 @@ fn record_event(
             CAPPED.to_owned()
         };
         ctx.db.execute("UPDATE trigger_events SET outcome_summary=?2 WHERE id=?1", params![event_id, why])?;
+    }
+    // Beside: last, so nothing of the present delivery waits for it or changes with it.
+    if board == crate::bots::board::inbound::Mode::Beside {
+        on_board(board);
     }
     Ok(Some((event_id, true)))
 }

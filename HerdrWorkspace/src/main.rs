@@ -403,6 +403,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if command == "import-board" {
             return bots::board::import_cli();
         }
+        if command == "board-compare" {
+            return bots::board::compare::cli();
+        }
         if let Some(program) = command.to_str().and_then(|s| s.strip_prefix("run-")) {
             ai_accounts::apply_template_home(program)?;
         }

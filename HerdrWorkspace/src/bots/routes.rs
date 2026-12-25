@@ -916,6 +916,7 @@ struct FleetBoardQuery {
     channel: Option<String>,
     bot: Option<String>,
     limit: Option<usize>,
+    query: Option<String>,
 }
 
 async fn fleet_board_list(
@@ -930,14 +931,20 @@ async fn fleet_board_list(
         channel: query.channel,
         bot: query.bot,
         limit: query.limit,
+        query: query.query,
+        reserved: false,
     };
     let generated_ms = crate::history::now();
     crate::history_http::read(&w.history, move |db| {
         let counts = super::board::counts(db)?;
-        let entries = super::board::list_entries(db, &filter, "all")?.unwrap_or_default();
+        let entries = super::board::list_entries(db, &filter, "all", super::board::Viewer::Person)?.unwrap_or_default();
         Ok(json!({
             "generated_ms": generated_ms,
             "counts": counts,
+            // What each filter (`?state=`) shows.
+            "filters": {
+                "new": counts.open, "claimed": counts.claimed, "done": counts.closed, "no_action": counts.no_action,
+            },
             "entries": entries,
         }))
     })
@@ -951,7 +958,7 @@ async fn fleet_board_entry(State(w): State<Workspace>, Path(id): Path<i64>) -> R
         return invalid("Board entry id must be a positive integer.").into_response();
     }
     match crate::history_http::read(&w.history, move |db| {
-        super::board::get_entry_with_history(db, id)
+        super::board::get_entry_with_history(db, id, super::board::Viewer::Person)
     })
     .await
     {
@@ -5665,6 +5672,7 @@ mod tests {
             link: format!("gmail://ref-{sender}"),
             urgency: "normal".into(),
             suggested_bots: vec!["Alpha".into()],
+            private: false,
         };
 
         let open_id = testing::at(&history, t0, &set, |ctx| {
@@ -5694,7 +5702,7 @@ mod tests {
         })
         .unwrap();
         testing::at(&history, t0 + 5_000, &set, |ctx| {
-            super::super::board::close_entry(ctx, &alpha, closed_id, Some("Done"))
+            super::super::board::close_entry(ctx, &alpha, closed_id, Some("Done"), None)
         })
         .unwrap();
 

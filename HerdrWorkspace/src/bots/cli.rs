@@ -70,7 +70,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot todo dismiss ID        dismiss a todo
   swarmhub-herdr bot todo list              list your open todos
   swarmhub-herdr bot board post --channel CH --sender S --summary TEXT [--account A] [--message-ref REF] [--thread-id TID] [--subject SUBJ] [--link URL] [--urgency normal|urgent] [--suggested BOT,...]  (or `-` for JSON on stdin; one-line summary + link only, never secrets or private message contents)
-  swarmhub-herdr bot board list [--state open|claimed|closed|all] [--channel CH] [--limit N]
+  swarmhub-herdr bot board list [--state new|claimed|done|no_action|all] [--channel CH] [--bot B] [--query WORDS] [--reserved yes] [--limit N]
   swarmhub-herdr bot board claim ID         atomically claim an open board entry (first claim wins)
   swarmhub-herdr bot board release ID [--reason TEXT]   release your claimed entry back to open
   swarmhub-herdr bot board close ID [--reason TEXT]     close an entry you own (or main bot)
@@ -380,6 +380,25 @@ pub(crate) enum Ask {
         id: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<String>,
+    },
+    BoardSuggest {
+        id: i64,
+        bots: Vec<String>,
+    },
+    BoardMode {
+        mode: Option<String>,
+    },
+    BoardCompare {
+        hours: u64,
+    },
+    BoardRouteAdd {
+        request: Box<super::board::inbound::RouteRequest>,
+    },
+    BoardRouteList,
+    BoardRouteRemove {
+        id: i64,
     },
     WaitRegister {
         request: Box<super::board::WaitRequest>,
@@ -1299,7 +1318,7 @@ fn parse(
             }
         }
         ("bot", "board") => {
-            const BOARD_USAGE: &str = "Use bot board post --channel CH --sender S --summary TEXT [--account A] [--message-ref REF] [--thread-id TID] [--subject SUBJ] [--link URL] [--urgency normal|urgent] [--suggested BOT,...] (or post -), list [--state open|claimed|closed|all] [--channel CH] [--limit N], claim ID, release ID [--reason TEXT], or close ID [--reason TEXT].";
+            const BOARD_USAGE: &str = "Use bot board post --channel CH --sender S --summary TEXT [--account A] [--message-ref REF] [--thread-id TID] [--subject SUBJ] [--link URL] [--urgency normal|urgent] [--suggested BOT,...] (or post -), list [--state open|claimed|closed|all] [--channel CH] [--limit N], claim ID, release ID [--reason TEXT], close ID [--no-action] [--reason TEXT], suggest ID BOT,..., mode [off|beside|only], compare [HOURS], route list, route remove ID, or route add - (JSON on stdin).";
             let board_id = |word: Option<&&str>| -> Result<i64, String> {
                 word.and_then(|w| w.trim_start_matches('#').parse::<i64>().ok())
                     .filter(|n| *n > 0)
@@ -1364,6 +1383,7 @@ fn parse(
                             link,
                             urgency,
                             suggested_bots,
+                            private: false,
                         }),
                     }
                 }
@@ -1380,6 +1400,8 @@ fn parse(
                             "--state" if filter.state.is_none() => filter.state = Some(val.to_owned()),
                             "--channel" if filter.channel.is_none() => filter.channel = Some(val.to_owned()),
                             "--bot" if filter.bot.is_none() => filter.bot = Some(val.to_owned()),
+                            "--query" if filter.query.is_none() => filter.query = Some(val.to_owned()),
+                            "--reserved" => filter.reserved = val == "yes",
                             "--limit" if filter.limit.is_none() => {
                                 let n = val.parse::<usize>().ok().filter(|n| *n > 0)
                                     .ok_or("--limit must be a positive integer.")?;
@@ -1400,13 +1422,35 @@ fn parse(
                     };
                     Ask::BoardRelease { id: board_id(Some(number))?, reason }
                 }
+                ["mode"] => Ask::BoardMode { mode: None },
+                ["mode", mode] => Ask::BoardMode { mode: Some((*mode).to_owned()) },
+                ["compare"] => Ask::BoardCompare { hours: 24 },
+                ["compare", hours] => Ask::BoardCompare {
+                    hours: hours.parse().ok().filter(|n| *n > 0).ok_or(BOARD_USAGE)?,
+                },
+                ["suggest", number, bots] => Ask::BoardSuggest {
+                    id: board_id(Some(number))?,
+                    bots: bots.split(',').map(str::trim).filter(|b| !b.is_empty()).map(str::to_owned).collect(),
+                },
+                ["route", "list"] => Ask::BoardRouteList,
+                ["route", "remove", number] => Ask::BoardRouteRemove { id: board_id(Some(number))? },
+                ["route", "add", "-"] => {
+                    let raw = text(&["-"], "Send a JSON route on stdin.")?;
+                    Ask::BoardRouteAdd {
+                        request: Box::new(serde_json::from_str(&raw).map_err(|e| format!("Invalid route JSON: {e}"))?),
+                    }
+                }
                 ["close", number, tail @ ..] => {
+                    let (outcome, tail) = match tail {
+                        ["--no-action", tail @ ..] => (Some("no_action".to_owned()), tail),
+                        tail => (None, tail),
+                    };
                     let reason = match tail {
                         [] => None,
                         ["--reason", words @ ..] => Some(text(words, "Write the reason after --reason.")?),
                         _ => return Err(BOARD_USAGE.into()),
                     };
-                    Ask::BoardClose { id: board_id(Some(number))?, reason }
+                    Ask::BoardClose { id: board_id(Some(number))?, reason, outcome }
                 }
                 _ => return Err(BOARD_USAGE.into()),
             }
@@ -2654,6 +2698,7 @@ mod tests {
                     link: String::new(),
                     urgency: "urgent".into(),
                     suggested_bots: vec!["Alpha".into(), "Beta".into()],
+                    private: false,
                 })
             }
         );
@@ -2665,6 +2710,8 @@ mod tests {
                     channel: Some("email".into()),
                     bot: None,
                     limit: Some(25),
+                    query: None,
+                    reserved: false,
                 }
             }
         );
@@ -2675,7 +2722,7 @@ mod tests {
         );
         assert_eq!(
             ask("bot", "board close 7 --reason handled"),
-            Ask::BoardClose { id: 7, reason: Some("handled".into()) }
+            Ask::BoardClose { id: 7, reason: Some("handled".into()), outcome: None }
         );
         assert_eq!(
             ask("bot", "wait register --company Acme --order-or-thread ORD-9 --expires-days 7"),
