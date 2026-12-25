@@ -1,0 +1,74 @@
+#if os(macOS)
+import AppKit
+import SwarmHubCore
+import SwiftUI
+import Testing
+@testable import SwarmHubUI
+
+private struct SampleTransport: SwarmHubHTTPTransport {
+    func execute(_ endpoint: SwarmHubEndpoint) async throws -> SwarmHubHTTPResponse {
+        let grants = (1...12).map { #"{"bot_name":"Bot \#($0)","access":"read"}"# }.joined(separator: ",")
+        let json = switch endpoint.path {
+        case let path where path.contains("/gmail/"):
+            """
+            {"oauth_mode":"broker","vault_configured":true,"accounts":[
+            {"id":"a1","email":"person@example.com","can_send":true,"last_error":"Google sign-in expired.","grants":[\(grants)]},
+            {"id":"a2","email":"team@example.com","can_send":false,"enabled":false,"grants":[]}]}
+            """
+        case let path where path.contains("/whatsapp/"):
+            #"{"bridge_ready":true,"bots":["Bot 1"],"accounts":[{"id":"w1","label":"Office","status":"connected","jid":"1","chat_count":4,"message_count":90,"grants":[]}]}"#
+        default:
+            #"{"oauth_mode":"broker","vault_configured":true,"bots":[],"accounts":[]}"#
+        }
+        return SwarmHubHTTPResponse(data: Data(json.utf8), statusCode: 200)
+    }
+}
+
+/// Lays the phone screens out in light, dark and large text; saves pictures when SWARMHUB_RENDER_DIR is set.
+@MainActor @Suite(.serialized) struct IntegrationsRenderTests {
+    private func render(_ name: String, height: CGFloat, dark: Bool, @ViewBuilder _ view: () -> some View) throws {
+        let size = CGSize(width: 390, height: height)
+        let host = NSHostingView(rootView: view()
+            .frame(width: size.width, height: size.height)
+            .background(dark ? Color.black : Color.white)
+            .environment(\.colorScheme, dark ? .dark : .light))
+        host.frame = CGRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let png = try #require(bitmap.representation(using: .png, properties: [:]))
+        #expect(png.count > 10_000, "\(name) looks empty")
+        if let folder = ProcessInfo.processInfo.environment["SWARMHUB_RENDER_DIR"] {
+            try png.write(to: URL(fileURLWithPath: folder).appendingPathComponent("\(name).png"))
+        }
+    }
+
+    @Test func listDetailAndBotAccessRender() async throws {
+        let model = IntegrationsViewModel(
+            backend: SwarmHubIntegrationsClient(transport: SampleTransport()),
+            extraBotNames: (1...50).map { "Bot \($0)" }
+        )
+        await model.loadAll()
+        #expect(model.allAccounts.count == 3)
+        for dark in [false, true] {
+            let suffix = dark ? "dark" : "light"
+            try render("integrations-list-\(suffix)", height: 1500, dark: dark) {
+                MobileIntegrationsListContent(viewModel: model, onSelectAccount: { _ in }, onConnectGoogle: { _, _ in })
+            }
+            try render("integrations-detail-\(suffix)", height: 1000, dark: dark) {
+                MobileIntegrationDetailContent(
+                    viewModel: model, provider: .gmail, accountID: "a1",
+                    onReconnectGoogle: { _, _ in }, onManageBotAccess: { _ in })
+            }
+            try render("integrations-bots-\(suffix)", height: 800, dark: dark) {
+                MobileBotAccessContent(viewModel: model, provider: .gmail, accountID: "a1")
+            }
+        }
+    }
+}
+#endif

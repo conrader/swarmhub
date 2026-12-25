@@ -195,3 +195,7 @@
 "Default (%@)" = "За замовчуванням (%@)";
 "%@ (unavailable)" = "%@ (недоступно)";
 "Applies to new sessions. Default is %@." = "Застосовується до нових сесій. За замовчуванням: %@.";
+
+/* Integrations */
+"Integrations" = "Інтеграції";
+"Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "Gmail, Google Диск, Google Календар і месенджери, якими можуть користуватися боти.";

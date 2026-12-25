@@ -66,7 +66,7 @@ const GCAL_REDIRECT_ENV: &str = "SWARMHUB_GCAL_REDIRECT_URI";
 
 static PENDING: LazyLock<PendingStore> = LazyLock::new(PendingStore::default);
 
-static PROD_HTTP: LazyLock<Client> = LazyLock::new(|| {
+pub(crate) static PROD_HTTP: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
         .https_only(true)
         .no_proxy()
@@ -206,6 +206,13 @@ impl PendingStore {
             return Ok(crate::PendingTake::Rejected);
         }
         Ok(crate::PendingTake::Taken(guard.remove(idx)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire(&self, state: &str) {
+        let mut attempts = self.attempts.lock().unwrap();
+        attempts.iter_mut().find(|entry| entry.state == state).unwrap().until =
+            Instant::now() - Duration::from_secs(1);
     }
 
     pub(crate) fn take(&self, candidate_state: &str) -> Result<Option<PendingAttempt>, ApiError> {
@@ -575,6 +582,18 @@ async fn complete_attempt_from_workspace(
     let code = code
         .filter(|c| valid_credential(c))
         .ok_or_else(|| "Missing or invalid authorization code.".to_owned())?;
+    complete_handover(w, attempt, &PROD_HTTP, &OAuthEndpoints::default(), code).await
+}
+
+/// Completes an attempt already taken from the pending store. Shared by the browser callback and the
+/// JSON hand-over from the iPhone app. Returns the account email.
+pub(crate) async fn complete_handover(
+    w: &Workspace,
+    attempt: PendingAttempt,
+    http: &Client,
+    endpoints: &OAuthEndpoints,
+    code: &str,
+) -> Result<String, String> {
     let vault = w
         .vault
         .as_ref()
@@ -582,8 +601,7 @@ async fn complete_attempt_from_workspace(
     let creds = load_client_credentials(&w.history, Some(vault))
         .map_err(|_| "Could not read Google OAuth client credentials.".to_owned())?
         .ok_or_else(|| "Google OAuth client credentials are not configured.".to_owned())?;
-    let endpoints = OAuthEndpoints::default();
-    exchange_attempt(&w.history, vault, &PROD_HTTP, &endpoints, &creds, attempt, code).await
+    exchange_attempt(&w.history, vault, http, endpoints, &creds, attempt, code).await
 }
 
 #[allow(clippy::too_many_arguments)]

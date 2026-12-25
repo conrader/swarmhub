@@ -38,6 +38,7 @@ mod gdrive_oauth;
 mod gmail_integration;
 mod gmail_oauth;
 mod google_oauth_broker;
+mod google_oauth_handover;
 mod google_scopes;
 mod email_drafts;
 mod episodic_memory;
@@ -706,6 +707,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(gmail_oauth::routes())
         .merge(gmail_integration::routes())
         .route(gmail_oauth::CALLBACK_PATH, get(google_oauth_callback))
+        .merge(google_oauth_handover::routes())
         .merge(github_project::routes())
         .merge(vault::routes())
         .merge(whatsapp_integration::routes())

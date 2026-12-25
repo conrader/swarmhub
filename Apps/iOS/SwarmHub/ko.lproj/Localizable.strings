@@ -195,3 +195,7 @@
 "Default (%@)" = "기본값(%@)";
 "%@ (unavailable)" = "%@(사용 불가)";
 "Applies to new sessions. Default is %@." = "새 세션에 적용됩니다. 기본값은 %@입니다.";
+
+/* Integrations */
+"Integrations" = "연동";
+"Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "봇이 사용할 수 있는 Gmail, Google Drive, Google Calendar 및 메시지 계정입니다.";

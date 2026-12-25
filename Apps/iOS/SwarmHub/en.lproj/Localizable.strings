@@ -195,3 +195,7 @@
 "Default (%@)" = "Default (%@)";
 "%@ (unavailable)" = "%@ (unavailable)";
 "Applies to new sessions. Default is %@." = "Applies to new sessions. Default is %@.";
+
+/* Integrations */
+"Integrations" = "Integrations";
+"Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use.";

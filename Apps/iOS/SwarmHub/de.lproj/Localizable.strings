@@ -195,3 +195,7 @@
 "Default (%@)" = "Standard (%@)";
 "%@ (unavailable)" = "%@ (nicht verfügbar)";
 "Applies to new sessions. Default is %@." = "Gilt für neue Sitzungen. Standard ist %@.";
+
+/* Integrations */
+"Integrations" = "Integrationen";
+"Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "Gmail, Google Drive, Google Kalender und Messenger-Konten, die deine Bots nutzen können.";

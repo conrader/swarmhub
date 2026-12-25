@@ -195,3 +195,7 @@
 "Default (%@)" = "デフォルト（%@）";
 "%@ (unavailable)" = "%@（利用不可）";
 "Applies to new sessions. Default is %@." = "新しいセッションに適用されます。デフォルトは %@ です。";
+
+/* Integrations */
+"Integrations" = "連携";
+"Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "ボットが使えるGmail、Google ドライブ、Google カレンダー、メッセージアカウント。";

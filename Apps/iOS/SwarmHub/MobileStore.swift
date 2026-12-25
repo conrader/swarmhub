@@ -124,6 +124,15 @@ import SwiftUI
         connection == connectionID ? api : nil
     }
 
+    /// Integrations of the server `connection` stands for, or nil once this iPhone moved to another one.
+    func integrationsModel(for connection: UUID) -> IntegrationsViewModel? {
+        guard let api = api(for: connection) else { return nil }
+        return IntegrationsViewModel(
+            backend: SwarmHubIntegrationsClient(transport: api),
+            extraBotNames: bots.map(\.name)
+        )
+    }
+
     private func resetPairing() {
         connectionID = UUID()
         activeRefresh = nil
