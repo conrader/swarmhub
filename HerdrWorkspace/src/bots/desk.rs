@@ -5698,6 +5698,22 @@ mod tests {
     }
 
     #[test]
+    fn followup_lookup_never_walks_every_stored_reply() {
+        let (_scratch, history) = testing::journal(&["GameDev"]);
+        let db = history.db().unwrap();
+        let plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", include_str!("direct-followups.sql")))
+            .unwrap()
+            .query_map(params![1, 2], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let line = |table: &str| plan.iter().find(|line| line.contains(&format!(" {table} "))).unwrap();
+        assert!(line("prior").contains("by_reply (reply_for=?"), "{plan:#?}");
+        assert!(line("late").contains("rowid>? AND rowid<?"), "{plan:#?}");
+    }
+
+    #[test]
     fn replayed_first_answer_recovers_a_followup_past_the_cursor() {
         let (_scratch, history) = testing::journal(&["GameDev"]);
         let key = testing::session(&history, "GameDev", "t7");
