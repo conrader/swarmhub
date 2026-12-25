@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.swarmhub.voice-worker</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/Users/__USER__/swarmhub/scripts/voice-worker/voice_worker.py</string>
+        <string>--host</string>
+        <string>__TAILSCALE_IPV4__</string>
+        <string>--port</string>
+        <string>8791</string>
+        <string>--token-file</string>
+        <string>/Users/__USER__/.config/swarmhub/voice-worker.token</string>
+        <string>--model</string>
+        <string>/Users/__USER__/.local/share/swarmhub/models/ggml-large-v3-turbo-q5_0.bin</string>
+        <string>--whisper-server-bin</string>
+        <string>/opt/homebrew/bin/whisper-server</string>
+        <string>--ffmpeg-bin</string>
+        <string>/opt/homebrew/bin/ffmpeg</string>
+        <string>--ffprobe-bin</string>
+        <string>/opt/homebrew/bin/ffprobe</string>
+        <string>--threads</string>
+        <string>4</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/__USER__/Library/Logs/swarmhub-voice-worker.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/__USER__/Library/Logs/swarmhub-voice-worker.log</string>
+</dict>
+</plist>

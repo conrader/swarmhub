@@ -20,7 +20,7 @@
 		<string>zh-Hans</string>
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Record voice notes and meetings to transcribe and save to your Second Brain.</string>
+	<string>Record voice messages in chat and meetings for transcription.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

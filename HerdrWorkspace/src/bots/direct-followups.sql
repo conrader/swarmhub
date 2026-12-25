@@ -21,9 +21,10 @@ JOIN journal task ON task.id=(
 WHERE r.id IN (
     SELECT id FROM journal WHERE id>?1 AND id<=?2 AND kind='reply'
     UNION
+    -- CROSS JOIN keeps this order. Left to itself SQLite starts from every reply ever stored.
     SELECT prior.id FROM journal_reply_boundaries late
-    JOIN journal answer ON answer.id=late.reply_id
-    JOIN journal prior ON prior.reply_for=answer.reply_for AND prior.kind='reply'
+    CROSS JOIN journal answer ON answer.id=late.reply_id
+    CROSS JOIN journal prior ON prior.reply_for=answer.reply_for AND prior.kind='reply'
         AND prior.id>late.after_id AND prior.id<=?1
     WHERE late.reply_id>?1 AND late.reply_id<=?2
 )

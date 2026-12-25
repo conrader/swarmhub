@@ -19,6 +19,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot settings models [TEMPLATE]   list valid templates, models, supported effort levels and reviewer bots
   swarmhub-herdr bot settings set BOT [--name NAME] [--template T|inherit] [--model M|inherit] [--instructions TEXT|-] [--projects ID,...|none] [--helper-template T --helper-model M | --helper-template inherit] [--helper-review-template T --helper-review-model M | --helper-review-template inherit] [--command-reviewer off|haiku|sonnet|opus|inherit] [--reviewer-bot BOT|none] [--session-cap-cents N|none] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--reasoning-effort LEVEL] [--helper-reasoning-effort LEVEL] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   patch per-bot settings (main bot only except your own reasoning effort)
       LEVEL = a reasoning effort supported by the selected model, or inherit to reset
+  swarmhub-herdr bot renew BOT                main bot only: end a bot's idle session; its next message starts a new one with the saved settings
   swarmhub-herdr bot inbox list [--max-age-hours N] [--bot BOT]               main bot only: list pending Inbox items
   swarmhub-herdr bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT]   main bot only: approve a pending Inbox item
   swarmhub-herdr bot inbox dismiss KIND ID [--revision N] [--reason TEXT]     main bot only: dismiss a pending Inbox item
@@ -58,6 +59,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot fleet-note clear KEY      main bot: remove a fleet note
   swarmhub-herdr bot fleet-note list           the fleet notes
   swarmhub-herdr bot trigger-quiet [SECONDS [MAX]]   show; main bot: set the chat quiet period (0 off)
+  swarmhub-herdr bot trigger-remote ID on|off   its owner or the main bot: let a webhook trigger take signed events at the server's remote address (off by default)
   swarmhub-herdr bot park status ID         inspect your park and its receipt
   swarmhub-herdr bot park judge -           submit a delegated execute signature as JSON
   swarmhub-herdr bot park backstop -        submit a delegated auto_execute signature as JSON
@@ -67,8 +69,12 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot todo review --reviewer NAME [--detail DETAIL] ID  await verification by another bot, Jarvis, or review helper
   swarmhub-herdr bot todo done ID           mark a todo done
   swarmhub-herdr bot todo fail ID REASON    mark a todo failed with a reason
-  swarmhub-herdr bot todo dismiss ID        dismiss a todo
+  swarmhub-herdr bot todo dismiss ID [REASON]  dismiss a todo and say why
+  swarmhub-herdr bot todo wait ID --for \"WHAT\" --next DATE[TIME]  wait for a person, a date, another todo (start WHAT with #todo-N) or an event; you get it back on the date
+  swarmhub-herdr bot todo edit ID [--title T] [--detail D] [--eta E]  change its words; without an option, show the earlier ones
   swarmhub-herdr bot todo list              list your open todos
+  swarmhub-herdr bot steps \"SENTENCE\" STEP STEP STEP...   show the person your plan: what they get, then 3-8 steps
+  swarmhub-herdr bot steps done|failed|skipped|current N  mark step N (or `-` for JSON on stdin); the next one becomes current
   swarmhub-herdr bot board post --channel CH --sender S --summary TEXT [--account A] [--message-ref REF] [--thread-id TID] [--subject SUBJ] [--link URL] [--urgency normal|urgent] [--suggested BOT,...]  (or `-` for JSON on stdin; one-line summary + link only, never secrets or private message contents)
   swarmhub-herdr bot board list [--state open|claimed|closed|all] [--channel CH] [--limit N]
   swarmhub-herdr bot board claim ID         atomically claim an open board entry (first claim wins)
@@ -169,6 +175,7 @@ pub(crate) enum Ask {
         template: Option<String>,
     },
     SettingsSet { bot: String, edit: super::admin::BotSettingsEdit },
+    SessionRenew { bot: String },
     InboxList {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_age_hours: Option<u64>,
@@ -285,6 +292,8 @@ pub(crate) enum Ask {
     FleetNoteList,
     /// `bot trigger-quiet [SECONDS [MAX]]`: show or set the chat quiet period of trigger events.
     TriggerQuiet { seconds: Option<u64>, max_seconds: Option<u64> },
+    /// `bot trigger-remote ID on|off`: whether a webhook trigger takes events at the remote address.
+    TriggerRemote { id: i64, on: bool },
     /// `bot card list|withdraw ID REASON|keep ID`: the bot's own `choices` and `draft` cards (`card_life`).
     CardList,
     CardWithdraw { id: i64, reason: String },
@@ -360,6 +369,22 @@ pub(crate) enum Ask {
     },
     TodoDismiss {
         id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    TodoWait {
+        id: i64,
+        what: String,
+        next: String,
+    },
+    TodoEdit {
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eta: Option<String>,
     },
     TodoList,
     BoardPost {
@@ -383,6 +408,10 @@ pub(crate) enum Ask {
     },
     WaitRegister {
         request: Box<super::board::WaitRequest>,
+    },
+    /// The list of steps of the bot's running turn.
+    Steps {
+        change: Box<crate::turn_steps::Change>,
     },
 }
 
@@ -535,6 +564,34 @@ fn id(word: Option<&&str>) -> Result<i64, String> {
     word.and_then(|word| word.trim_start_matches('#').parse::<i64>().ok())
         .filter(|id| *id > 0)
         .ok_or_else(|| "Give the number of the message, as in `bot reply 12 TEXT`.".to_owned())
+}
+
+/// One todo id and, in any order, each of `flags` at most once with its value.
+fn todo_flags<const N: usize>(
+    words: &[&str],
+    flags: [&str; N],
+    usage: &str,
+) -> Result<(i64, [Option<String>; N]), String> {
+    let mut id = None;
+    let mut values = [const { None }; N];
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if !word.starts_with("--") {
+            if id.replace(todo_id(Some(word))?).is_some() {
+                return Err(usage.into());
+            }
+            continue;
+        }
+        let (flag, value) = match word.split_once('=') {
+            Some((flag, value)) => (flag, value),
+            None => (*word, *words.next().ok_or(usage)?),
+        };
+        let at = flags.iter().position(|known| *known == flag).ok_or(usage)?;
+        if values[at].replace(value.to_owned()).is_some() {
+            return Err(usage.into());
+        }
+    }
+    Ok((id.ok_or(usage)?, values))
 }
 
 fn todo_id(word: Option<&&str>) -> Result<i64, String> {
@@ -700,6 +757,10 @@ fn parse(
                         .into(),
                 );
             }
+        },
+        ("bot", "renew") => match rest {
+            [bot] => Ask::SessionRenew { bot: (*bot).into() },
+            _ => return Err("Use bot renew BOT.".into()),
         },
         ("bot", "settings") => match rest {
             ["show"] => Ask::SettingsShow { bot: None },
@@ -1079,6 +1140,10 @@ fn parse(
                 _ => return Err(QUIET.into()),
             }
         }
+        ("bot", "trigger-remote") => match rest {
+            [trigger, word @ ("on" | "off")] => Ask::TriggerRemote { id: id(Some(trigger))?, on: *word == "on" },
+            _ => return Err("Use bot trigger-remote ID on|off.".into()),
+        },
         ("bot", "fleet-note") => match rest {
             ["list"] => Ask::FleetNoteList,
             ["clear", key] => Ask::FleetNoteClear { key: (*key).into() },
@@ -1191,7 +1256,7 @@ fn parse(
             }
         }
         ("bot", "todo") => {
-            const TODO_USAGE: &str = "Use bot todo add [--eta ETA] [--active] [--parent ID] [--depends-on IDS] [--detail DETAIL] TITLE, plan -, start [--force] ID, review --reviewer NAME [--detail DETAIL] ID, done ID, fail ID REASON, dismiss ID, or list.";
+            const TODO_USAGE: &str = "Use bot todo add [--eta ETA] [--active] [--parent ID] [--depends-on IDS] [--detail DETAIL] TITLE, plan -, start [--force] ID, review --reviewer NAME [--detail DETAIL] ID, done ID, fail ID REASON, dismiss ID [REASON], wait ID --for \"WHAT\" --next DATE[TIME], edit ID [--title T] [--detail D] [--eta E], or list.";
             match rest {
                 ["list"] => Ask::TodoList,
                 ["plan", "-"] => {
@@ -1242,9 +1307,26 @@ fn parse(
                 ["done", number] => Ask::TodoDone {
                     id: todo_id(Some(number))?,
                 },
-                ["dismiss", number] => Ask::TodoDismiss {
+                ["dismiss", number, words @ ..] => Ask::TodoDismiss {
                     id: todo_id(Some(number))?,
+                    reason: match words {
+                        [] => None,
+                        words => Some(text(words, "Say why the todo is dismissed.")?),
+                    },
                 },
+                ["wait", tail @ ..] => {
+                    let (id, [what, next]) = todo_flags(tail, ["--for", "--next"], TODO_USAGE)?;
+                    Ask::TodoWait {
+                        id,
+                        what: what.ok_or("Say what the todo waits for with --for \"WHAT\".")?,
+                        next: next.ok_or("Give the next check with --next DATE[TIME], as in --next 2031-05-04T09:00.")?,
+                    }
+                }
+                ["edit", tail @ ..] => {
+                    let (id, [title, detail, eta]) =
+                        todo_flags(tail, ["--title", "--detail", "--eta"], TODO_USAGE)?;
+                    Ask::TodoEdit { id, title, detail, eta }
+                }
                 ["fail", number, words @ ..] => Ask::TodoFail {
                     id: todo_id(Some(number))?,
                     reason: text(words, "Say why the todo failed.")?,
@@ -1297,6 +1379,37 @@ fn parse(
                 }
                 _ => return Err(TODO_USAGE.into()),
             }
+        }
+        ("bot", "steps") => {
+            const STEPS_USAGE: &str = "Use bot steps \"SENTENCE\" STEP STEP STEP..., bot steps done|failed|skipped N [N...], bot steps current N, or bot steps - (JSON on stdin).";
+            let change = match rest {
+                ["-"] => serde_json::from_str(&text(&["-"], "Send the steps as JSON on stdin.")?)
+                    .map_err(|e| format!("Invalid steps JSON: {e}"))?,
+                [mark @ ("done" | "failed" | "skipped" | "current"), numbers @ ..] => {
+                    let numbers = numbers
+                        .iter()
+                        .map(|n| n.trim_start_matches('#').parse::<usize>().ok().filter(|n| *n > 0))
+                        .collect::<Option<Vec<_>>>()
+                        .filter(|numbers| !numbers.is_empty())
+                        .ok_or(STEPS_USAGE)?;
+                    let mut change = crate::turn_steps::Change::default();
+                    match (*mark, numbers.as_slice()) {
+                        ("done", _) => change.done = numbers,
+                        ("failed", _) => change.failed = numbers,
+                        ("skipped", _) => change.skipped = numbers,
+                        (_, [number]) => change.current = Some(*number),
+                        _ => return Err(STEPS_USAGE.into()),
+                    }
+                    change
+                }
+                [intro, steps @ ..] if !steps.is_empty() => crate::turn_steps::Change {
+                    intro: Some((*intro).to_owned()),
+                    steps: Some(steps.iter().map(|step| (*step).to_owned()).collect()),
+                    ..Default::default()
+                },
+                _ => return Err(STEPS_USAGE.into()),
+            };
+            Ask::Steps { change: Box::new(change) }
         }
         ("bot", "board") => {
             const BOARD_USAGE: &str = "Use bot board post --channel CH --sender S --summary TEXT [--account A] [--message-ref REF] [--thread-id TID] [--subject SUBJ] [--link URL] [--urgency normal|urgent] [--suggested BOT,...] (or post -), list [--state open|claimed|closed|all] [--channel CH] [--limit N], claim ID, release ID [--reason TEXT], or close ID [--reason TEXT].";
@@ -1926,6 +2039,11 @@ mod tests {
         assert_eq!(quiet(&["trigger-quiet", "300"]), Ok(Command::Ask(Ask::TriggerQuiet { seconds: Some(300), max_seconds: None })));
         assert_eq!(quiet(&["trigger-quiet", "60", "900"]), Ok(Command::Ask(Ask::TriggerQuiet { seconds: Some(60), max_seconds: Some(900) })));
         assert!(quiet(&["trigger-quiet", "two"]).is_err());
+        assert_eq!(ask("bot", "trigger-remote 7 on"), Ask::TriggerRemote { id: 7, on: true });
+        assert_eq!(ask("bot", "trigger-remote #7 off"), Ask::TriggerRemote { id: 7, on: false });
+        for refused in ["trigger-remote", "trigger-remote 7", "trigger-remote 7 yes", "trigger-remote x on", "trigger-remote 7 on now"] {
+            assert!(parsed("bot", refused).is_err(), "{refused}");
+        }
         assert_eq!(parsed("bot", "--help"), Ok(Command::Help));
         // The command has no place for a sender: who asks is the launch that runs it.
         assert!(
@@ -2204,7 +2322,30 @@ mod tests {
             }
         );
         assert_eq!(ask("bot", "todo done #todo-4"), Ask::TodoDone { id: 4 });
-        assert_eq!(ask("bot", "todo dismiss #4"), Ask::TodoDismiss { id: 4 });
+        assert_eq!(ask("bot", "todo dismiss #4"), Ask::TodoDismiss { id: 4, reason: None });
+        assert_eq!(
+            ask("bot", "todo dismiss 4 The person dropped it"),
+            Ask::TodoDismiss { id: 4, reason: Some("The person dropped it".into()) }
+        );
+        let words = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        let waits = Ask::TodoWait { id: 4, what: "Alice's answer".into(), next: "2031-05-04T09:00".into() };
+        for given in [
+            &["todo", "wait", "#todo-4", "--for", "Alice's answer", "--next", "2031-05-04T09:00"][..],
+            &["todo", "wait", "--next=2031-05-04T09:00", "--for=Alice's answer", "4"][..],
+        ] {
+            let Command::Ask(got) = parse("bot", &words(given), || unreachable!()).unwrap() else { panic!("not an ask") };
+            assert_eq!(got, waits);
+        }
+        let given = words(&["todo", "edit", "4", "--title", "New words", "--eta", ""]);
+        let Command::Ask(got) = parse("bot", &given, || unreachable!()).unwrap() else { panic!("not an ask") };
+        assert_eq!(
+            got,
+            Ask::TodoEdit { id: 4, title: Some("New words".into()), detail: None, eta: Some(String::new()) }
+        );
+        // Both are required: a wait without a reason or a next check is refused.
+        for missing in [&["todo", "wait", "4", "--for", "Alice"][..], &["todo", "wait", "4", "--next", "2031-05-04"][..]] {
+            assert!(parse("bot", &words(missing), || unreachable!()).unwrap_err().contains("--"));
+        }
         assert_eq!(
             ask("bot", "todo fail todo-9 Timed out after 30m"),
             Ask::TodoFail {
@@ -2222,7 +2363,11 @@ mod tests {
             "todo start 0",
             "todo done abc",
             "todo fail 3",
-            "todo dismiss 1 extra",
+            "todo wait",
+            "todo wait 4 5 --for x --next 2031-05-04",
+            "todo edit --title x",
+            "todo edit 4 --title",
+            "todo edit 4 --owner x",
             "todo list extra",
         ] {
             assert!(parsed("bot", refused).is_err(), "{refused}");
@@ -2507,6 +2652,8 @@ mod tests {
             }
         );
         assert!(parsed("bot", "settings set Shop").is_err());
+        assert_eq!(ask("bot", "renew Shop"), Ask::SessionRenew { bot: "Shop".into() });
+        assert!(parsed("bot", "renew").is_err() && parsed("bot", "renew Shop now").is_err());
         assert!(parsed("bot", "settings set Shop --sleeping yes").is_err());
         assert!(parsed("bot", "settings set Shop --model a --model b").is_err());
         assert!(parsed("bot", "settings set Shop --unknown x").is_err());
@@ -2633,6 +2780,26 @@ mod tests {
         assert!(parsed("bot", "inbox list --max-age-hours nope").is_err());
         assert!(parsed("bot", "inbox approve email_draft 0").is_err());
         assert!(parsed("bot", "inbox dismiss").is_err());
+    }
+
+    #[test]
+    fn reads_bot_steps_commands() {
+        use crate::turn_steps::Change;
+        let steps = |change| Ask::Steps { change: Box::new(change) };
+        assert_eq!(ask("bot", "steps done 2 3"), steps(Change { done: vec![2, 3], ..Default::default() }));
+        assert_eq!(ask("bot", "steps failed #2"), steps(Change { failed: vec![2], ..Default::default() }));
+        assert_eq!(ask("bot", "steps current 4"), steps(Change { current: Some(4), ..Default::default() }));
+        assert_eq!(
+            ask("bot", "steps Plan one two three"),
+            steps(Change {
+                intro: Some("Plan".into()),
+                steps: Some(vec!["one".into(), "two".into(), "three".into()]),
+                ..Default::default()
+            })
+        );
+        for wrong in ["steps", "steps done", "steps done 0", "steps current 1 2", "steps Plan"] {
+            assert!(parsed("bot", wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

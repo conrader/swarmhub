@@ -354,3 +354,42 @@
 "Saving…" = "Guardando…";
 "Applies to new sessions." = "Se aplica a nuevas sesiones.";
 "Overrides the server effort for this bot’s helpers." = "Anula el nivel del servidor para los asistentes de este bot.";
+
+/* Voice messages */
+
+/* Voice messages */
+"Voice Message" = "Mensaje de voz";
+"Record voice message" = "Grabar mensaje de voz";
+"Record voice message (%@)" = "Grabar mensaje de voz (%@)";
+"Records your microphone and sends the transcript to this chat." = "Graba tu micrófono y envía la transcripción a este chat.";
+"Recording duration %@" = "Duración de la grabación %@";
+"For %@" = "Para %@";
+"Cancel voice message" = "Cancelar mensaje de voz";
+"Send voice message" = "Enviar mensaje de voz";
+"Stop recording and send voice message" = "Detener la grabación y enviar el mensaje de voz";
+"Transcribing…" = "Transcribiendo…";
+"Retry voice message" = "Reintentar mensaje de voz";
+"Discard" = "Descartar";
+"Discard voice message" = "Descartar mensaje de voz";
+"Voice recording is unavailable while a meeting is being recorded." = "La grabación de voz no está disponible mientras se está grabando una reunión.";
+"Microphone access is denied. Enable Microphone permission for SwarmHub in System Settings → Privacy & Security." = "Se denegó el acceso al micrófono. Activa el permiso de Micrófono para SwarmHub en Ajustes del Sistema → Privacidad y seguridad.";
+"Voice transcription is not configured on this workspace server." = "La transcripción de voz no está configurada en este servidor de espacio de trabajo.";
+"Could not reach the workspace server. Check your connection and try again." = "No se pudo conectar con el servidor del espacio de trabajo. Comprueba tu conexión e inténtalo de nuevo.";
+"This workspace server does not support voice messages yet. Update the server and try again." = "Este servidor de espacio de trabajo aún no admite mensajes de voz. Actualiza el servidor e inténtalo de nuevo.";
+"The workspace server rejected the access key. Check Settings → Servers and try again." = "El servidor del espacio de trabajo rechazó la clave de acceso. Revisa Ajustes → Servidores e inténtalo de nuevo.";
+"No speech was detected in the recording." = "No se detectó voz en la grabación.";
+"Could not send the voice message to this chat." = "No se pudo enviar el mensaje de voz a este chat.";
+"The workspace server returned an unexpected voice transcription response." = "El servidor del espacio de trabajo devolvió una respuesta inesperada de transcripción de voz.";
+"Voice transcription failed (HTTP %lld)." = "Error en la transcripción de voz (HTTP %lld).";
+"Recording duration %@ of %@" = "Duración de la grabación %@ de %@";
+"The recording is too large to upload (maximum %@)." = "La grabación es demasiado grande para subirla (máximo %@).";
+"Retry or discard the previous voice message before recording a new one." = "Reintenta o descarta el mensaje de voz anterior antes de grabar uno nuevo.";
+"Could not finish processing the recording (%@). Your audio was saved — retry to send it or discard it." = "No se pudo terminar de procesar la grabación (%@). Tu audio se guardó: reintenta enviarlo o descártalo.";
+"Could not finish recording (%@). The audio could not be recovered." = "No se pudo finalizar la grabación (%@). No se pudo recuperar el audio.";
+"The saved voice recording could not be prepared for upload." = "No se pudo preparar la grabación de voz guardada para subirla.";
+"Found an unsent voice message from an earlier session. Retry to send it or discard it." = "Se encontró un mensaje de voz sin enviar de una sesión anterior. Reintenta enviarlo o descártalo.";
+"Removed an unfinished voice recording left over from an earlier session." = "Se eliminó una grabación de voz sin terminar que quedó de una sesión anterior.";
+"Voice transcription is busy right now. Wait a moment and retry." = "La transcripción de voz está ocupada en este momento. Espera un momento y reintenta.";
+"Voice transcription failed on the workspace server. Retry to try again." = "Error en la transcripción de voz en el servidor del espacio de trabajo. Reintenta de nuevo.";
+"Voice transcription timed out. Retry to try again." = "Se agotó el tiempo de espera de la transcripción de voz. Reintenta de nuevo.";
+"The recorded audio could not be transcribed." = "No se pudo transcribir el audio grabado.";

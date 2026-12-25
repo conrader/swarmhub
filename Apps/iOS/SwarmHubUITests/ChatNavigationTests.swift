@@ -6,12 +6,15 @@ private final class ChatServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "chat.ui.fixture")
     private let listener: NWListener
     private let exchangeFixture: Bool
+    private let takesMessages: Bool
     private var revision = 0
     private var failedPageReads = 0
     private var pageAvailable: Bool
+    private var sentTexts: [String] = []
     let firstPageFailure = XCTestExpectation(description: "Automatic backfill requested the earlier page")
 
-    init(exchangeFixture: Bool = false, simulatePagingOutage: Bool = false) throws {
+    init(exchangeFixture: Bool = false, simulatePagingOutage: Bool = false, takesMessages: Bool = false) throws {
+        self.takesMessages = takesMessages
         pageAvailable = !simulatePagingOutage
         self.exchangeFixture = exchangeFixture
         let parameters = NWParameters.tcp
@@ -36,6 +39,8 @@ private final class ChatServer: @unchecked Sendable {
 
     func update(to value: Int) { queue.sync { revision = value } }
     func stop() { listener.cancel() }
+    /// The text of every message the app has posted to a bot.
+    var messages: [String] { queue.sync { sentTexts } }
 
     // Initial backfill and scrolling near the top both request the older page automatically.
     // Simulate an outage until the reader can retry from the visible paging button.
@@ -45,24 +50,40 @@ private final class ChatServer: @unchecked Sendable {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, complete, error in
             guard let data, error == nil else { connection.cancel(); return }
             let request = prefix + data
-            guard let end = request.range(of: Data("\r\n".utf8)) else {
+            guard let end = request.range(of: Data("\r\n\r\n".utf8)) else {
                 if complete || request.count > 16384 { connection.cancel() }
                 else { self.respond(to: connection, prefix: request) }
                 return
             }
-            let parts = String(decoding: request[..<end.lowerBound], as: UTF8.self).split(separator: " ")
-            let isGet = parts.count == 3 && parts[0] == "GET"
+            let head = String(decoding: request[..<end.lowerBound], as: UTF8.self)
+            let body = request[end.upperBound...]
+            let length = head.split(separator: "\r\n").first { $0.lowercased().hasPrefix("content-length:") }
+                .flatMap { Int($0.drop { $0 != ":" }.dropFirst().trimmingCharacters(in: .whitespaces)) } ?? 0
+            if body.count < length {
+                if complete || request.count > 65536 { connection.cancel() }
+                else { self.respond(to: connection, prefix: request) }
+                return
+            }
+            let parts = head.split(separator: " ")
+            let isGet = parts.first == "GET"
             let unavailable = isGet && !self.pageAvailable && parts[1].hasPrefix("/api/history/") &&
                 parts[1].contains("before=")
             if unavailable {
                 self.failedPageReads += 1
                 if self.failedPageReads == 1 { self.firstPageFailure.fulfill() }
             }
-            let response = isGet && !unavailable ? self.answer(String(parts[1])) : [:]
-            let body = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
-            let status = unavailable ? "503 Service Unavailable" : "200 OK"
-            let headers = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-            connection.send(content: Data(headers.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
+            var response = isGet && !unavailable ? self.answer(String(parts[1])) : [:]
+            if parts.first == "POST", parts[1].hasSuffix("/messages"),
+               let message = (try? JSONSerialization.jsonObject(with: Data(body))) as? [String: Any] {
+                self.sentTexts.append(message["text"] as? String ?? "")
+                response = ["task_id": self.sentTexts.count]
+            }
+            let noVoice = parts.first == "POST" && parts[1] == "/api/voice/transcribe"
+            if noVoice { response = ["code": "voice_not_configured", "error": "Voice transcription is not set up."] }
+            let status = unavailable || noVoice ? "503 Service Unavailable" : "200 OK"
+            let answer = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
+            let headers = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(answer.count)\r\nConnection: close\r\n\r\n"
+            connection.send(content: Data(headers.utf8) + answer, completion: .contentProcessed { _ in connection.cancel() })
         }
     }
 
@@ -72,7 +93,7 @@ private final class ChatServer: @unchecked Sendable {
             return ["bots": names.map { ["id": $0, "name": $0, "agent_name": $0, "main": false, "template": "", "model": "", "instructions": "", "projects": [], "unread": 0, "read_through": 0] as [String: Any] }]
         }
         if path.hasPrefix("/api/workspace") {
-            return ["core": "fixture", "agents": names.map { ["address": $0, "name": $0, "state": "live", "created_ms": 1] as [String: Any] }, "templates": []]
+            return ["core": "fixture", "bot_message_queue": takesMessages, "agents": names.map { ["address": $0, "name": $0, "state": "live", "created_ms": 1] as [String: Any] }, "templates": []]
         }
         if path.hasPrefix("/api/history/") {
             if exchangeFixture { return ["items": [], "before": NSNull()] }
@@ -223,5 +244,87 @@ final class ChatNavigationTests: XCTestCase {
         open("Beta")
         visible(app.staticTexts["Beta row 51"])
         XCTAssertFalse(jump.isHittable)
+    }
+
+    /// Dictation and input methods leave marked text in the box. `-ComposerMarkedText` opens some when the box gets the
+    /// keyboard, because a simulator cannot dictate.
+    @MainActor func testSendingWhileACompositionIsOpenEmptiesTheBox() throws {
+        continueAfterFailure = false
+        let server = try ChatServer(takesMessages: true)
+        defer { server.stop() }
+        let port = try server.start()
+        let dictated = "Please check the staging server before the next release and tell me what you found there"
+        let app = XCUIApplication()
+        app.launchArguments = ["-ServerAddress", "http://127.0.0.1:\(port)", "-ServerToken", "fixture", "-OpenBot", "Alpha",
+                               "-ComposerMarkedText", dictated]
+        app.launch()
+        defer { app.terminate() }
+
+        let input = app.textViews["chat.input"]
+        XCTAssertTrue(input.wait(for: \.isHittable, toEqual: true, timeout: 12))
+        let microphone = app.buttons["chat.voiceRecord"]
+        XCTAssertTrue(microphone.isHittable, "The microphone stands beside the empty box")
+        input.tap()
+        let composed = expectation(for: NSPredicate(format: "value == %@", dictated), evaluatedWith: input)
+        wait(for: [composed], timeout: 5)
+        let height = input.frame.height
+
+        app.buttons["chat.send"].doubleTap()
+        XCTAssertTrue(app.staticTexts[dictated].waitForExistence(timeout: 5), "The message shows as a bubble")
+        XCTAssertEqual(input.value as? String, "", "The box is empty when the bubble shows")
+        XCTAssertLessThan(input.frame.height, height, "The empty box is one line again")
+        XCTAssertTrue(microphone.isHittable)
+        XCTAssertFalse(app.buttons["chat.voiceCancel"].exists, "The second tap does not start a recording")
+
+        // The box still has the keyboard: typing needs no tap.
+        input.typeText("Next")
+        XCTAssertEqual(input.value as? String, "Next")
+        Thread.sleep(forTimeInterval: 2)
+        XCTAssertEqual(server.messages, [dictated], "A quick double tap sends once")
+        XCTAssertEqual(input.value as? String, "Next", "Nothing puts the sent words back")
+
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Message box after sending"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+    }
+
+    @MainActor func testARecordingWaitsWhenTheServerCannotTranscribe() throws {
+        continueAfterFailure = false
+        let server = try ChatServer(takesMessages: true)
+        defer { server.stop() }
+        let port = try server.start()
+        let app = XCUIApplication()
+        app.launchArguments = ["-ServerAddress", "http://127.0.0.1:\(port)", "-ServerToken", "fixture", "-OpenBot", "Alpha"]
+        app.launch()
+        defer { app.terminate() }
+        let microphone = app.buttons["chat.voiceRecord"]
+        let cancel = app.buttons["chat.voiceCancel"]
+        XCTAssertTrue(microphone.wait(for: \.isHittable, toEqual: true, timeout: 12))
+
+        microphone.tap()
+        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons.element(boundBy: 1)
+        if allow.waitForExistence(timeout: 2) { allow.tap() }
+        guard cancel.waitForExistence(timeout: 5) else { throw XCTSkip("This machine has no microphone to record from") }
+        cancel.tap()
+        XCTAssertTrue(microphone.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.textViews["chat.input"].isHittable)
+
+        // Held for two seconds: letting go sends. The server has no transcription, so the recording waits.
+        microphone.press(forDuration: 2)
+        let retry = app.buttons["chat.voiceRetry"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Voice transcription is not set up on this server."].exists)
+        XCTAssertTrue(app.textViews["chat.input"].isHittable, "Writing stays possible")
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Voice message without transcription"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["chat.voiceSendPending"].waitForExistence(timeout: 12), "The recording is kept")
+        app.buttons["chat.voiceDiscardPending"].tap()
+        XCTAssertTrue(microphone.wait(for: \.isEnabled, toEqual: true, timeout: 3))
     }
 }

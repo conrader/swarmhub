@@ -196,6 +196,15 @@ async fn a_warm_ticket_defers_docker_verification_to_the_upgrade() {
     let unavailable = cli.with_extension("unavailable");
     std::fs::rename(&cli, &unavailable).unwrap();
 
+    // The daemon was checked a moment ago, and the box's own door proves the rest: Docker is not needed to watch.
+    assert!(r.upgrade(&r.ticket(false).await).await.is_ok());
+    // Without a recent check the upgrade asks Docker, and refuses when it does not answer.
+    *r.w.browser_boxes.daemon_check.lock().unwrap() = None;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while r.w.browser_boxes.viewers_for_test(&r.bot) > 0 {
+        assert!(tokio::time::Instant::now() < deadline, "the viewer was never released");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let ticket = r.ticket(true).await;
     assert_eq!(r.upgrade(&ticket).await.err(), Some(409));
     assert_eq!(r.upgrade(&ticket).await.err(), Some(401));

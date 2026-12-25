@@ -44,7 +44,7 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>SwarmHub records your microphone during meetings and voice notes only when you explicitly start a recording.</string>
+	<string>SwarmHub records your microphone during meetings, voice messages, and voice notes only when you explicitly start a recording.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>SwarmHub captures system audio during calls using audio-only CoreAudio Process Tap (no screen recording) only when you explicitly start a call recording.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>

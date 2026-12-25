@@ -150,6 +150,12 @@ impl Desk {
         TestApprovalHold(rx)
     }
 
+    /// Makes the pending test approval one of the session with this launch key.
+    #[cfg(test)]
+    pub(crate) fn assign_test_pending(&self, id: i64, launch: &str) {
+        self.pending.lock().unwrap().get_mut(&id).unwrap().launch = launch.to_owned();
+    }
+
     #[cfg(test)]
     pub(crate) fn clear_test_pending(&self, id: i64) {
         self.pending.lock().unwrap().remove(&id);

@@ -22,6 +22,7 @@ const DETAIL_CHARS: usize = 200;
 const NAME_LIMIT: usize = 64;
 const CALL_LIMIT: usize = 128;
 const CALLS: usize = 32;
+const COMMAND_LIMIT: usize = 16 * 1024;
 const SESSIONS: usize = 256;
 const KEEP: Duration = Duration::from_secs(30 * 60);
 
@@ -46,6 +47,66 @@ struct Hook {
     #[serde(rename = "toolCall")]
     tool_call: Option<AntigravityToolCall>,
     error: Option<Value>,
+    #[serde(default)]
+    tool_response: MadeTask,
+}
+
+/// The id of a task that `TaskCreate` made. Any other tool result is skipped while parsing, never held.
+#[derive(Default)]
+struct MadeTask(Option<String>);
+
+impl<'de> Deserialize<'de> for MadeTask {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Id {
+            Text(String),
+            Number(u64),
+            Other(serde::de::IgnoredAny),
+        }
+        struct Look(bool);
+        impl<'de> serde::de::Visitor<'de> for Look {
+            type Value = Option<String>;
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                out.write_str("a tool result")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut found = None;
+                while let Some(name) = map.next_key::<String>()? {
+                    if self.0 && name == "task" {
+                        found = map.next_value_seed(Look(false))?;
+                    } else if !self.0 && name == "id" {
+                        found = match map.next_value::<Id>()? {
+                            Id::Text(id) => Some(id),
+                            Id::Number(id) => Some(id.to_string()),
+                            Id::Other(_) => None,
+                        };
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(found)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(None) }
+        }
+        impl<'de> serde::de::DeserializeSeed<'de> for Look {
+            type Value = Option<String>;
+            fn deserialize<D: serde::Deserializer<'de>>(self, input: D) -> Result<Self::Value, D::Error> {
+                input.deserialize_any(self)
+            }
+        }
+        input.deserialize_any(Look(true)).map(Self)
+    }
 }
 
 fn hook_failed(error: Option<&Value>) -> bool {
@@ -96,6 +157,10 @@ struct Event {
     tool: String,
     detail: Option<String>,
     call: Option<String>,
+    /// The whole command of a shell call, which the terminal cuts off in a prompt. Kept in memory only, and
+    /// only until the call ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
 }
 
 /// One line on the live socket. `activity` tells it apart from the reply previews that share the socket.
@@ -106,6 +171,9 @@ pub(crate) struct Frame {
     activity: Event,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<crate::todo_steps::TodoStep>>,
+    /// One change of Claude's own task list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<crate::turn_steps::NativeTask>,
 }
 
 impl Frame {
@@ -140,8 +208,10 @@ impl Frame {
                 tool: "exec_command".to_owned(),
                 detail: Some(command),
                 call: Some(id.to_owned()),
+                command: None,
             },
             steps: None,
+            task: None,
         };
         frame.valid().then_some(frame)
     }
@@ -163,10 +233,12 @@ impl Frame {
                 .call
                 .as_deref()
                 .is_none_or(|call| call.len() <= CALL_LIMIT && plain(call))
+            && self.activity.command.as_deref().is_none_or(|command| command.len() <= COMMAND_LIMIT)
             && self
                 .steps
                 .as_deref()
                 .is_none_or(crate::todo_steps::valid_steps)
+            && self.task.as_ref().is_none_or(crate::turn_steps::NativeTask::valid)
     }
 }
 
@@ -182,6 +254,8 @@ pub(crate) struct Call {
     completed_ms: Option<u64>,
     #[serde(skip)]
     call: Option<String>,
+    #[serde(skip)]
+    command: Option<String>,
     #[serde(skip)]
     at: Instant,
 }
@@ -287,6 +361,7 @@ impl Activity {
             if event.phase != Phase::Started {
                 call.completed_ms.get_or_insert(now_ms);
                 call.finished = true;
+                call.command = None;
                 call.failed |= event.phase == Phase::Failed;
                 call.at = now;
             }
@@ -326,6 +401,7 @@ impl Activity {
             seq: self.last_seq,
             tool: event.tool,
             detail: event.detail,
+            command: event.command.filter(|_| event.phase == Phase::Started),
             finished: event.phase != Phase::Started,
             failed: event.phase == Phase::Failed,
             started_ms: (event.phase == Phase::Started).then_some(now_ms),
@@ -357,6 +433,13 @@ impl Activity {
         // Hooks can overlap. A quick operation can finish while an older one still runs.
         let call = if latest.finished { recent.find(|c| !c.finished).unwrap_or(latest) } else { latest };
         Some(HelperActivity { label: sidebar_label(&call.tool, call.detail.as_deref()), running: !call.finished })
+    }
+
+    /// The whole commands of the shell calls of `key` that have not ended, newest last.
+    pub(crate) fn open_commands(&self, key: &str) -> Vec<(u64, String)> {
+        self.sessions.get(key).map_or_else(Vec::new, |calls| {
+            calls.iter().filter(|c| !c.finished).filter_map(|c| Some((c.seq, c.command.clone()?))).collect()
+        })
     }
 
     /// How many tool calls the launch made since the workspace started, when any was seen.
@@ -438,7 +521,11 @@ fn report(decision: &mut Option<&'static str>) {
         }
         return;
     }
-    send(&journal, key, phase, &tool, input, call_id);
+    let made = hook.tool_response.0.as_deref();
+    let task = input
+        .filter(|_| phase == Phase::Finished)
+        .and_then(|input| crate::turn_steps::NativeTask::read(&tool, input, made));
+    send_with_task(&journal, key, phase, &tool, input, call_id, task);
 }
 
 /// Tells the running workspace that a tool call of launch `key` started or ended. Gives up at once when the
@@ -450,6 +537,18 @@ pub(crate) fn send(
     tool: &str,
     input: Option<&Value>,
     call: Option<String>,
+) {
+    send_with_task(journal, key, phase, tool, input, call, None);
+}
+
+fn send_with_task(
+    journal: &std::path::Path,
+    key: String,
+    phase: Phase,
+    tool: &str,
+    input: Option<&Value>,
+    call: Option<String>,
+    task: Option<crate::turn_steps::NativeTask>,
 ) {
     let detail = if phase == Phase::Started {
         input.and_then(|input| detail(tool, input))
@@ -468,8 +567,14 @@ pub(crate) fn send(
             tool: clean(tool, NAME_LIMIT),
             detail,
             call: call.filter(|id| id.len() <= CALL_LIMIT),
+            command: input
+                .filter(|_| phase == Phase::Started && tool == "Bash")
+                .and_then(|input| input.get("command")?.as_str())
+                .filter(|command| command.len() <= COMMAND_LIMIT)
+                .map(str::to_owned),
         },
         steps,
+        task,
     };
     if !frame.valid() {
         return;
@@ -569,6 +674,25 @@ mod tests {
             json!({"key":KEY,"activity":{"phase":phase,"tool":tool,"detail":null,"call":call}}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn reads_only_the_id_of_a_made_task_from_a_tool_result() {
+        for (result, id) in [
+            (r#"{"task":{"id":"7","subject":"Read"}}"#, Some("7")),
+            (r#"{"task":{"id":7}}"#, Some("7")),
+            (r#"{"id":"3","task":"no"}"#, None),
+            (r#"{"stdout":"x","task":[1]}"#, None),
+            (r#""a whole file""#, None),
+            (r#"[{"task":{"id":"1"}}]"#, None),
+            ("null", None),
+            ("12.5", None),
+        ] {
+            let hook = format!(r#"{{"hook_event_name":"PostToolUse","tool_name":"TaskCreate","tool_response":{result}}}"#);
+            let hook: Hook = serde_json::from_str(&hook).unwrap();
+            assert_eq!(hook.tool_response.0.as_deref(), id, "{result}");
+        }
+        assert!(serde_json::from_str::<Hook>(r#"{"hook_event_name":"PreToolUse"}"#).unwrap().tool_response.0.is_none());
     }
 
     #[test]

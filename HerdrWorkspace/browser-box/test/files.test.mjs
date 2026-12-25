@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -102,11 +103,18 @@ rl.on("line", (line) => {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
+  // Stands in for the check for protected values, which finds none here. Without it every answer is held back.
+  const check = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    res.end(JSON.stringify({ ok: true, texts: JSON.parse(body).texts }));
+  });
+  await new Promise((resolve) => check.listen(0, "127.0.0.1", resolve));
   const child = startMcpProxy({
     command: process.execPath,
     args: [fakeScript],
     filesDir,
-    controlPort: 1,
+    controlPort: check.address().port,
     stdin,
     stdout,
     stderr,
@@ -173,6 +181,8 @@ rl.on("line", (line) => {
   } finally {
     stdin.end();
     child.kill("SIGTERM");
+    check.closeAllConnections();
+    check.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

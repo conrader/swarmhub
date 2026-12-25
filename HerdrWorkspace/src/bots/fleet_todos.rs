@@ -76,6 +76,9 @@ pub(crate) struct LiveChecklist {
     pub bot_name: String,
     pub launch_key: String,
     pub steps: Vec<TodoStep>,
+    /// The same list with its sentence and whether it waits for a helper (`turn_steps`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::turn_steps::View>,
 }
 
 pub(crate) async fn route(State(w): State<Workspace>) -> Response {
@@ -226,6 +229,7 @@ pub(crate) fn collect(
             live_checklists.push(LiveChecklist {
                 bot_id,
                 bot_name,
+                plan: drafts.plans(|plans| plans.view(&launch_key)).flatten(),
                 launch_key,
                 steps,
             });

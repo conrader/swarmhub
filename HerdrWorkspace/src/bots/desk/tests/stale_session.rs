@@ -1,0 +1,646 @@
+//! A bot whose program changed while its old session still runs: the next message goes to a new session of
+//! the right kind, once, and the main bot can renew an idle session.
+use super::*;
+use crate::{
+    dispatch::structured::{self, Protocol},
+    holder::{
+        auth::bind_private_socket,
+        protocol::SessionMode,
+        server::{HolderConfig, HolderServer},
+    },
+    sessions::{
+        SessionBackend, SessionBackendKind,
+        holder::{HolderBackend, set_bot_session_backend, set_holder_for_test},
+    },
+};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixListener,
+    sync::watch,
+};
+
+const OLD: &str = "swarmhub-antigravity";
+const NEW: &str = "swarmhub-claude";
+const TEXT: &str = "Please check the build of the sample project.";
+/// A dialog Core reports as an idle session.
+const DIALOG: &str = "● Done.\n\n────────────────\n  Teach auto mode about your environment?\n\n  ❯ 1. Yes\n    2. Not now\n";
+const BOX: &str = "────────\n❯ \n────────\n";
+
+/// What the old session's wrapper does with a prompt.
+#[derive(Clone, Copy, PartialEq)]
+enum Wrapper {
+    /// Hangs up before it takes the message, as one that cannot open the database does.
+    Refuses,
+    /// Takes the message, so it may reach the provider, then hangs up without an acknowledgement.
+    TakesAndDies,
+}
+
+struct Desk {
+    w: Workspace,
+    history: crate::History,
+    holder: Option<HolderBackend>,
+    /// Where the wrapper of a structured session listens.
+    endpoint: Option<std::path::PathBuf>,
+    terminals: Arc<Mutex<Vec<Value>>>,
+    sends: Arc<Mutex<Vec<String>>>,
+    bot: Bot,
+    old: Terminal,
+    old_key: String,
+    chief_key: String,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    stop: Option<watch::Sender<bool>>,
+    _dirs: Vec<tempfile::TempDir>,
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        self.tasks.iter().for_each(|task| task.abort());
+    }
+}
+
+/// A Core that starts, lists, types into and ends terminals. `test_screen` is what a terminal shows, null for a
+/// screen that cannot be read. `test_kill` is what goes wrong when it is ended: "refused", or "unanswered" for
+/// a terminal that ends although the answer is an error.
+fn core(
+    socket: std::path::PathBuf,
+    terminals: Arc<Mutex<Vec<Value>>>,
+    sends: Arc<Mutex<Vec<String>>>,
+) -> tokio::task::JoinHandle<()> {
+    let listener = UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (terminals, sends) = (terminals.clone(), sends.clone());
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let params = &req["params"];
+                    let find = |list: &[Value]| {
+                        list.iter().position(|t| t["address"] == params["terminal"])
+                    };
+                    let result = match req["method"].as_str().unwrap_or("") {
+                        "hello" => Ok(json!({"generation":1,"version":"test","core":{"id":"core"},"methods":[
+                            "templates.list","terminal.get","terminal.list","terminal.run","terminal.read",
+                            "terminal.send","terminal.interrupt","terminal.kill","terminal.keys","terminal.put"]})),
+                        "templates.list" => Ok(json!({"templates":[
+                            {"name":OLD,"description":"test","command":"/usr/bin/swarmhub-herdr run-antigravity"},
+                            {"name":NEW,"description":"test","command":"/usr/bin/swarmhub-herdr run-claude"}]})),
+                        "terminal.list" => Ok(json!({"terminals": terminals.lock().unwrap().clone()})),
+                        "terminal.get" => {
+                            let list = terminals.lock().unwrap();
+                            find(&list).map(|i| list[i].clone()).ok_or(())
+                        }
+                        "terminal.read" => {
+                            let list = terminals.lock().unwrap();
+                            let screen = find(&list).and_then(|i| list[i].get("test_screen").cloned()).unwrap_or(json!(">\n"));
+                            screen.as_str().map(|text| json!({"text": text, "complete": true})).ok_or(())
+                        }
+                        "terminal.run" => {
+                            let mut list = terminals.lock().unwrap();
+                            let started = json!({
+                                "address": format!("t{}", list.len() + 11), "created_ms": now(),
+                                "name": params["name"], "state": "live", "template": params["argv"][0],
+                                "turn": 0, "labels": params["labels"],
+                                "status": {"state": "idle", "app": "claude", "msg": ""}
+                            });
+                            list.push(started.clone());
+                            Ok(started)
+                        }
+                        "terminal.send" => {
+                            sends.lock().unwrap().push(params.to_string());
+                            Ok(json!({"status": "working", "started": true, "turn": 1}))
+                        }
+                        "terminal.kill" => {
+                            let mut list = terminals.lock().unwrap();
+                            match find(&list) {
+                                Some(i) if list[i]["test_kill"] == "refused" => Err(()),
+                                Some(i) => {
+                                    let mut ended = list.remove(i);
+                                    ended["state"] = json!("ended");
+                                    if ended["test_kill"] == "unanswered" { Err(()) } else { Ok(ended) }
+                                }
+                                None => Err(()),
+                            }
+                        }
+                        "terminal.put" => Ok(json!({"bytes": 0, "path": ""})),
+                        _ => Ok(json!({})),
+                    };
+                    let reply = match result {
+                        Ok(result) => json!({"jsonrpc":"2.0","id":req["id"],"result":result}),
+                        Err(()) if req["method"] == "terminal.get" => json!({"jsonrpc":"2.0","id":req["id"],
+                            "error":{"code":-32000,"message":"terminal not found","data":{"kind":"not_found"}}}),
+                        Err(()) => json!({"jsonrpc":"2.0","id":req["id"],
+                            "error":{"code":-32000,"message":"not possible now","data":{"kind":"unavailable"}}}),
+                    };
+                    let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
+                }
+            });
+        }
+    })
+}
+
+/// "Worker" has a live, idle session of the old program on the holder, with the structured transport of that
+/// program. "Chief" is the main bot.
+async fn desk(wrapper: Wrapper, strict: bool) -> Desk {
+    let hdir = tempfile::Builder::new().prefix("shld-stale-").tempdir_in("/tmp").unwrap();
+    let hsock = hdir.path().join("st").join("h.sock");
+    let hlistener = bind_private_socket(&hsock).unwrap();
+    let server = HolderServer::new(HolderConfig::default()).unwrap();
+    let (stop, stopped) = watch::channel(false);
+    let mut tasks = vec![tokio::spawn(async move {
+        let _ = server.serve(hlistener, stopped).await;
+    })];
+
+    let (scratch, history) = testing::journal(&["Chief", "Worker"]);
+    let chief_key = testing::session(&history, "Chief", "t1");
+    let old_key = testing::session(&history, "Worker", "t2");
+    let bot = testing::bot(&history, "Worker");
+    {
+        let db = history.db().unwrap();
+        db.execute("UPDATE bots SET template=?1", [OLD]).unwrap();
+        set_bot_session_backend(&db, &bot.id, SessionBackendKind::Holder, strict).unwrap();
+        structured::set_bot_transport(&db, &bot.id, "agy_acp").unwrap();
+        Protocol::Acp.pin(&db, &old_key).unwrap();
+    }
+    let holder = HolderBackend::new(hsock, 1, "ws-stale", Some(history.clone()));
+    set_holder_for_test(&history, holder.clone());
+    let old = holder
+        .spawn_direct(
+            bot.agent_name.clone(),
+            old_key.clone(),
+            "/bin/sh".into(),
+            vec!["-c".into(), "sleep 120".into()],
+            None,
+            BTreeMap::new(),
+            SessionMode::Pipe,
+            BTreeMap::from([("swarmhub.template".to_owned(), OLD.to_owned())]),
+        )
+        .await
+        .unwrap();
+
+    let endpoint = hdir.path().join("st").join("turn");
+    let turns = bind_private_socket(&endpoint).unwrap();
+    {
+        let db = history.db().unwrap();
+        db.execute(
+            "UPDATE structured_launches SET endpoint=?2,provider_session='old-session',address=?3,created_ms=?4
+             WHERE launch_key=?1",
+            params![old_key, endpoint.to_str().unwrap(), old.address, old.created_ms],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE journal SET address=?2,created_ms=?3 WHERE launch_key=?1",
+            params![old_key, old.address, old.created_ms],
+        )
+        .unwrap();
+        db.execute("UPDATE bots SET noted_launch=?2 WHERE id=?1", params![bot.id, old_key]).unwrap();
+    }
+    let journal = history.clone();
+    tasks.push(tokio::spawn(async move {
+        while let Ok((stream, _)) = turns.accept().await {
+            let mut line = String::new();
+            let _ = BufReader::new(stream).read_line(&mut line).await;
+            // A connection without a command only asks whether the wrapper is there.
+            if line.is_empty() {
+                continue;
+            }
+            if wrapper == Wrapper::TakesAndDies {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let taken = journal.db().unwrap().execute(
+                    "UPDATE dispatch_attempts SET revision=revision+1
+                     WHERE logical_delivery=?1 AND revision=?2 AND phase='submitting'",
+                    params![frame["logical"].as_str(), frame["revision"].as_i64()],
+                );
+                assert_eq!(taken.unwrap(), 1);
+            }
+        }
+    }));
+
+    let (terminals, sends) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+    let socket = scratch.path().join("core.sock");
+    tasks.push(core(socket.clone(), terminals.clone(), sends.clone()));
+    let w = test_workspace(&history, socket);
+    let bot = testing::bot(&history, "Worker");
+    Desk {
+        w, history, terminals, sends, bot, old, old_key, chief_key, tasks,
+        holder: Some(holder),
+        endpoint: Some(endpoint),
+        stop: Some(stop),
+        _dirs: vec![hdir, scratch],
+    }
+}
+
+/// The same with the old session in a Core terminal that shows `screen`, typed into as usual.
+async fn core_desk(screen: Value) -> Desk {
+    let (scratch, history) = testing::journal(&["Chief", "Worker"]);
+    let chief_key = testing::session(&history, "Chief", "t1");
+    let old_key = testing::session(&history, "Worker", "t2");
+    {
+        let db = history.db().unwrap();
+        db.execute("UPDATE bots SET template=?1", [OLD]).unwrap();
+        db.execute("UPDATE bots SET noted_launch=?1 WHERE name='Worker'", [&old_key]).unwrap();
+    }
+    let bot = testing::bot(&history, "Worker");
+    let old = json!({
+        "address": "t2", "created_ms": 42, "name": bot.agent_name, "state": "live", "template": OLD, "turn": 1,
+        "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": old_key},
+        "status": {"state": "idle", "app": "antigravity", "msg": ""}, "test_screen": screen,
+    });
+    let (terminals, sends) = (Arc::new(Mutex::new(vec![old.clone()])), Arc::new(Mutex::new(Vec::new())));
+    let socket = scratch.path().join("core.sock");
+    let tasks = vec![core(socket.clone(), terminals.clone(), sends.clone())];
+    Desk {
+        w: test_workspace(&history, socket),
+        old: serde_json::from_value(old).unwrap(),
+        history, terminals, sends, bot, old_key, chief_key, tasks,
+        holder: None,
+        endpoint: None,
+        stop: None,
+        _dirs: vec![scratch],
+    }
+}
+
+impl Desk {
+    fn change_program(&self) {
+        self.history.db().unwrap()
+            .execute("UPDATE bots SET template=?2 WHERE id=?1", params![self.bot.id, NEW]).unwrap();
+    }
+
+    /// A hand-off from "Chief", as `bot handoff` queues it.
+    fn hand_off(&self) -> i64 {
+        let chief = testing::bot(&self.history, "Chief");
+        crate::bots::write(&self.history, |ctx| {
+            rules::send(ctx, &chief, None, rules::Kind::Handoff, "Worker", TEXT, "command")
+        })
+        .unwrap()
+        .unwrap();
+        self.history.db().unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE bot=?1", [&self.bot.id], |r| r.get(0)).unwrap()
+    }
+
+    async fn deliver(&self) -> Outcome {
+        let ready = ready_outbox_at(&self.history.db().unwrap(), now() + 10);
+        assert_eq!(ready.len(), 1, "one message is ready to go");
+        deliver(&self.w, &ready[0]).await
+    }
+
+    fn row(&self, outbox: i64) -> (String, Option<String>) {
+        self.history.db().unwrap()
+            .query_row("SELECT state,delivery_receipt FROM bot_outbox WHERE id=?1", [outbox], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    }
+
+    fn phases(&self) -> Vec<String> {
+        self.history.db().unwrap()
+            .prepare("SELECT phase FROM dispatch_attempts ORDER BY task,attempt").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    async fn old_runs(&self) -> bool {
+        let sessions = match &self.holder {
+            Some(holder) => holder.list().await.unwrap(),
+            None => self.w.core.agents().await.unwrap(),
+        };
+        sessions.iter().any(|t| t.address == self.old.address && t.state == "live")
+    }
+
+    async fn renew(&self) -> Result<String, String> {
+        answer(&self.w, Ok("core".into()), &self.chief_key, Ask::SessionRenew { bot: "Worker".into() }).await
+    }
+
+    /// The next try is due now.
+    fn due(&self) {
+        self.history.db().unwrap().execute("UPDATE bot_outbox SET retry_after_ms=0", []).unwrap();
+    }
+
+    fn set_old(&self, field: &str, value: Value) {
+        let mut list = self.terminals.lock().unwrap();
+        list.iter_mut().find(|t| t["address"] == self.old.address.as_str()).unwrap()[field] = value;
+    }
+
+    /// The hand-over notes for the next session.
+    fn notes(&self) -> Vec<String> {
+        self.history.db().unwrap()
+            .prepare("SELECT handoff FROM bot_context_rotations WHERE bot=?1").unwrap()
+            .query_map([&self.bot.id], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    fn old_session_replied(&self, text: &str) {
+        self.history.db().unwrap().execute(
+            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,reply_for)
+             VALUES('core',?1,?2,?3,'reply','received',?4,?5,?6)",
+            params![self.old.address, self.old.created_ms, self.bot.agent_name, text, now(), self.old_key],
+        ).unwrap();
+    }
+
+    fn sent(&self) -> usize {
+        self.sends.lock().unwrap().iter().filter(|send| send.contains(TEXT)).count()
+    }
+
+    /// The message reached one new session of the new program, once, and the old session is gone.
+    async fn assert_moved(&self, outbox: i64) {
+        assert!(!self.old_runs().await, "the old session must be gone");
+        let started = self.terminals.lock().unwrap().clone();
+        assert_eq!(started.len(), 1, "one new session: {started:?}");
+        assert_eq!(started[0]["template"], NEW);
+        assert_eq!(self.sent(), 1, "the message is typed once");
+        assert_eq!(self.row(outbox), ("typed".into(), Some("acknowledged".into())));
+        // An override is skipped for the new program, not lost.
+        let transport = structured::get_bot_transport(&self.history.db().unwrap(), &self.bot.id).unwrap();
+        assert_eq!(transport, if self.holder.is_some() { "agy_acp" } else { "core" });
+    }
+}
+
+#[tokio::test]
+async fn a_changed_program_sends_the_next_message_to_a_new_session_of_that_program() {
+    let d = desk(Wrapper::Refuses, false).await;
+    d.change_program();
+    let outbox = d.hand_off();
+    let first = d.deliver().await;
+    assert!(matches!(first, Outcome::Rotated), "the idle old session is replaced first, got {first:?}");
+    assert!(d.phases().is_empty(), "nothing goes to the old session");
+    let second = d.deliver().await;
+    assert!(matches!(second, Outcome::Typed), "{second:?}");
+    d.assert_moved(outbox).await;
+}
+
+#[tokio::test]
+async fn a_message_the_old_session_never_took_is_sent_again_to_the_new_one() {
+    let d = desk(Wrapper::Refuses, false).await;
+    let outbox = d.hand_off();
+    let first = d.deliver().await;
+    assert!(matches!(first, Outcome::Deferred), "{first:?}");
+    assert_eq!(d.phases(), ["not_sent"]);
+    assert_eq!(d.row(outbox), ("pending".into(), Some("unsent".into())));
+
+    d.change_program();
+    d.due();
+    assert!(matches!(d.deliver().await, Outcome::Rotated));
+    d.due();
+    assert!(matches!(d.deliver().await, Outcome::Typed));
+    d.assert_moved(outbox).await;
+}
+
+#[tokio::test]
+async fn a_message_that_may_have_been_sent_is_never_repeated_and_is_reported_once() {
+    let d = desk(Wrapper::TakesAndDies, false).await;
+    let outbox = d.hand_off();
+    d.deliver().await;
+    assert_eq!(d.phases(), ["uncertain"]);
+    assert_eq!(d.row(outbox), ("typing".into(), Some("uncertain".into())));
+
+    // Neither a new program nor a renewed session sends it again.
+    d.change_program();
+    assert!(ready_outbox_at(&d.history.db().unwrap(), now() + 60_000).is_empty());
+    answer(&d.w, Ok("core".into()), &d.chief_key, Ask::SessionRenew { bot: "Worker".into() }).await.unwrap();
+    assert!(!d.old_runs().await);
+    assert!(ready_outbox_at(&d.history.db().unwrap(), now() + 60_000).is_empty());
+
+    let told = || -> i64 {
+        d.history.db().unwrap().query_row(
+            "SELECT count(*) FROM bot_outbox o JOIN bot_messages m ON m.id=o.message
+             WHERE o.bot=m.sender AND o.cause='outcome'", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(told(), 0);
+    let set = crate::bots::Settings::load(&d.history.db().unwrap()).unwrap();
+    for minutes in [11, 12, 60] {
+        testing::at(&d.history, now() + minutes * 60_000, &set, |ctx| {
+            rules::give_up(ctx)?;
+            rules::expire(ctx)
+        });
+    }
+    assert_eq!(told(), 1, "the sender hears about it once");
+    assert_eq!(d.row(outbox), ("failed".into(), Some("uncertain".into())));
+    assert_eq!((d.sent(), d.terminals.lock().unwrap().len()), (0, 0));
+}
+
+#[tokio::test]
+async fn a_strict_holder_bot_keeps_its_session_when_the_new_program_cannot_run_there() {
+    let d = desk(Wrapper::Refuses, true).await;
+    d.change_program();
+    let bot = testing::bot(&d.history, "Worker");
+    assert!(!rotate_idle_if_template_mismatched(&d.w, "core", &bot, &d.old).await);
+    assert!(d.old_runs().await);
+}
+
+#[tokio::test]
+async fn a_person_message_also_replaces_the_idle_session_of_the_old_program() {
+    let d = desk(Wrapper::Refuses, false).await;
+    d.change_program();
+    let agent = resolve_bot_agent_for_person(&d.w, "core", &d.bot.id).await.unwrap().unwrap();
+    assert_eq!(agent.template.as_deref(), Some(NEW));
+    assert!(!d.old_runs().await);
+    assert_eq!(d.terminals.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_main_bot_renews_only_an_idle_session() {
+    let d = desk(Wrapper::Refuses, false).await;
+    let ask = |key: &str, bot: &str| {
+        let (w, key, bot) = (d.w.clone(), key.to_owned(), bot.to_owned());
+        async move { answer(&w, Ok("core".into()), &key, Ask::SessionRenew { bot }).await.unwrap_err() }
+    };
+    let busy = |logical: Option<&str>| {
+        d.history.db().unwrap().execute("UPDATE structured_launches SET active_logical=?1", [logical]).unwrap();
+    };
+
+    assert!(ask(&d.old_key, "Worker").await.contains("Only the main bot"));
+    assert!(ask(&d.chief_key, "Chief").await.contains("your own session"));
+    busy(Some("task:1"));
+    assert!(d.renew().await.unwrap_err().contains(SESSION_BUSY), "refused while it works");
+    busy(None);
+    let _approval = d.w.approvals.push_test_pending(1, &d.bot.agent_name, "Bash", "{}");
+    d.w.approvals.assign_test_pending(1, &d.old_key);
+    assert!(d.renew().await.unwrap_err().contains(SESSION_BUSY), "refused while an approval waits");
+    d.change_program();
+    assert!(!rotate_idle_if_template_mismatched(&d.w, "core", &testing::bot(&d.history, "Worker"), &d.old).await);
+    d.w.approvals.clear_test_pending(1);
+    assert!(d.old_runs().await, "a refusal leaves the session alone");
+    assert!(d.notes().is_empty());
+
+    d.old_session_replied("The sample build is green.");
+    let said = d.renew().await.unwrap();
+    assert!(said.contains("was ended"), "{said}");
+    assert!(!d.old_runs().await);
+    let notes = d.notes();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("The sample build is green."), "the next session reads the recent exchanges");
+    assert!(d.renew().await.unwrap().contains("no running session"));
+}
+
+/// Core says "idle" for each of these. A dialog, a panel nobody knows and a screen that cannot be read.
+#[tokio::test]
+async fn a_dialog_or_an_unread_screen_keeps_the_old_session_until_its_message_box_is_back() {
+    for screen in [json!(DIALOG), json!("  Some new panel\n\n  Loading\n"), Value::Null] {
+        let d = core_desk(screen.clone()).await;
+        d.change_program();
+        let outbox = d.hand_off();
+
+        let refused = d.renew().await.unwrap_err();
+        assert!(refused.contains(SESSION_DIALOG), "{screen}: {refused}");
+        retired_gemini(&d.w, "core", &d.w.agents().await.unwrap()).await;
+        let held = d.deliver().await;
+        assert!(matches!(held, Outcome::Deferred), "{screen}: {held:?}");
+        assert!(d.old_runs().await, "{screen}: the session with the question stays");
+        assert!(d.sends.lock().unwrap().is_empty(), "{screen}: nothing is typed");
+        assert_eq!(d.row(outbox).0, "pending");
+        assert!(d.notes().is_empty());
+
+        d.set_old("test_screen", json!(BOX));
+        d.due();
+        let ended = d.deliver().await;
+        assert!(matches!(ended, Outcome::Rotated), "{screen}: {ended:?}");
+        d.due();
+        assert!(matches!(d.deliver().await, Outcome::Typed));
+        d.assert_moved(outbox).await;
+    }
+}
+
+#[tokio::test]
+async fn a_message_on_its_way_or_a_working_helper_keeps_the_session() {
+    let d = core_desk(json!(BOX)).await;
+    let turn = crate::task_turn(&d.w, &d.old.address, d.old.created_ms).await;
+    assert!(d.renew().await.unwrap_err().contains("a message is on its way"));
+    drop(turn);
+
+    // Written down for this session, not typed yet.
+    let run = |sql: &str| {
+        d.history.db().unwrap().execute(sql, []).unwrap();
+    };
+    run("INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+         VALUES('core','t2',42,'worker','task','pending','waiting',1)");
+    assert!(d.renew().await.unwrap_err().contains(SESSION_BUSY));
+    run("UPDATE journal SET state='sent' WHERE text='waiting'");
+
+    d.history.db().unwrap().execute_batch(&format!(
+        "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+         VALUES('helper-launch','core','t9',42,'helper','task','sent','work',1);
+         INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+         VALUES(last_insert_rowid(),'{}','sub','easy','claude','default');", d.old_key,
+    )).unwrap();
+    d.terminals.lock().unwrap().push(json!({
+        "address": "t9", "created_ms": 42, "name": "helper", "state": "live", "template": NEW, "turn": 1,
+        "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": "helper-launch"},
+        "status": {"state": "working", "app": "claude", "msg": ""},
+    }));
+    d.change_program();
+    assert!(d.renew().await.unwrap_err().contains(SESSION_BUSY));
+    assert!(!rotate_idle_if_template_mismatched(&d.w, "core", &testing::bot(&d.history, "Worker"), &d.old).await);
+    assert!(d.old_runs().await);
+    assert!(d.notes().is_empty());
+
+    d.terminals.lock().unwrap()[1]["status"]["state"] = json!("idle");
+    assert!(d.renew().await.unwrap().contains("was ended"));
+    let left = d.terminals.lock().unwrap().clone();
+    assert_eq!(left.len(), 1, "the helper's own session stays: {left:?}");
+    assert_eq!(left[0]["address"], "t9");
+}
+
+#[tokio::test]
+async fn a_session_that_could_not_be_ended_loses_nothing_and_leaves_one_hand_over_note() {
+    let d = core_desk(json!(BOX)).await;
+    d.old_session_replied("The sample build is green.");
+    d.set_old("test_kill", json!("refused"));
+    let outbox = d.hand_off();
+    for _ in 0..2 {
+        assert!(d.renew().await.unwrap_err().contains("could not be ended"));
+        assert!(d.old_runs().await);
+        assert!(d.notes().is_empty(), "the session goes on, so it hands nothing over");
+        assert_eq!(d.row(outbox).0, "pending");
+    }
+
+    // It ends, but the answer is an error. The next session still gets the note, and only one.
+    d.old_session_replied("The sample release is out.");
+    d.set_old("test_kill", json!("unanswered"));
+    d.change_program();
+    let said = d.renew().await.unwrap();
+    assert!(said.contains("was ended"), "{said}");
+    let notes = d.notes();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("The sample release is out."), "the note is up to date: {notes:?}");
+    assert!(matches!(d.deliver().await, Outcome::Typed));
+    d.assert_moved(outbox).await;
+    assert_eq!(d.notes().len(), 1);
+}
+
+#[tokio::test]
+async fn the_saved_transport_applies_again_when_the_bot_returns_to_its_program() {
+    let d = desk(Wrapper::Refuses, false).await;
+    d.change_program();
+    let moved = resolve_bot_agent_for_person(&d.w, "core", &d.bot.id).await.unwrap().unwrap();
+    assert_eq!((moved.template.as_deref(), moved.is_holder()), (Some(NEW), false));
+    let pinned = |agent: &Terminal| structured::pinned(&d.history.db().unwrap(), agent.launch_key().unwrap()).unwrap();
+    assert_eq!(pinned(&moved), None);
+
+    // The next session of the old program finds a wrapper that listens.
+    let holder = d.holder.as_ref().unwrap();
+    holder.register_template_command(OLD, vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]).await;
+    let (history, endpoint) = (d.history.clone(), d.endpoint.clone().unwrap());
+    let publish = tokio::spawn(async move {
+        loop {
+            let _ = history.db().unwrap().execute(
+                "UPDATE structured_launches SET endpoint=?1,provider_session='new-session' WHERE endpoint IS NULL",
+                [endpoint.to_str().unwrap()],
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    d.history.db().unwrap().execute("UPDATE bots SET template=?2 WHERE id=?1", params![d.bot.id, OLD]).unwrap();
+    let back = resolve_bot_agent_for_person(&d.w, "core", &d.bot.id).await.unwrap().unwrap();
+    publish.abort();
+    assert_eq!((back.template.as_deref(), back.is_holder()), (Some(OLD), true));
+    assert_eq!(pinned(&back), Some(Protocol::Acp));
+    assert!(d.terminals.lock().unwrap().is_empty(), "the session of the other program is gone");
+    holder.end_session(&back).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_holder_session_is_kept_when_nobody_can_tell_what_it_shows() {
+    let d = desk(Wrapper::Refuses, false).await;
+    assert!(no_dialog(&d.w, &d.old).await, "the questions of a structured session are approvals");
+    // Without a structured transport the holder has only the raw output of the terminal.
+    d.history.db().unwrap().execute("DELETE FROM structured_launches", []).unwrap();
+    assert!(!no_dialog(&d.w, &d.old).await);
+    assert!(d.renew().await.unwrap_err().contains("was not renewed"));
+    assert!(d.old_runs().await);
+
+    // A holder that does not answer is no proof that the session is gone.
+    d.stop.as_ref().unwrap().send(true).unwrap();
+    let mut said = d.renew().await;
+    for _ in 0..50 {
+        if said.as_ref().is_err_and(|why| why.contains(SESSION_CHANGED)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        said = d.renew().await;
+    }
+    panic!("{said:?}");
+}
+
+/// The two other places that end an idle session on their own.
+#[tokio::test]
+async fn context_rotation_and_the_end_of_a_retired_program_wait_for_the_message_box_too() {
+    let d = core_desk(json!(DIALOG)).await;
+    d.history.db().unwrap().execute(
+        "UPDATE journal SET session_usage='{\"context_tokens\":5000000}' WHERE launch_key=?1", [&d.old_key],
+    ).unwrap();
+    let rotate = || crate::bots::rotation::rotate_if_due(&d.w, "core", &d.old);
+    assert!(matches!(rotate().await, Ok(false)));
+    assert!(d.old_runs().await);
+    assert!(d.notes().is_empty());
+    d.set_old("test_screen", json!(BOX));
+    assert!(matches!(rotate().await, Ok(true)));
+    assert!(!d.old_runs().await);
+    assert_eq!(d.notes().len(), 1);
+
+    let d = core_desk(json!(DIALOG)).await;
+    d.set_old("template", json!("swarmhub-gemini"));
+    retired_gemini(&d.w, "core", &d.w.agents().await.unwrap()).await;
+    assert!(d.old_runs().await);
+    d.set_old("test_screen", json!(BOX));
+    retired_gemini(&d.w, "core", &d.w.agents().await.unwrap()).await;
+    assert!(!d.old_runs().await);
+}

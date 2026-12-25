@@ -128,8 +128,10 @@ mod todo_steps;
 mod tool_activity;
 mod transcripts;
 mod triggers;
+mod turn_steps;
 mod update;
 mod vault;
+mod voice;
 mod warm;
 mod webdav;
 mod whatsapp_bridge;
@@ -201,6 +203,16 @@ impl Workspace {
             }
         }
         Ok(agents)
+    }
+
+    /// False when this workspace has holder sessions and the holder does not list them, so that a session
+    /// missing from `agents` can still run.
+    pub(crate) async fn holder_answers(&self) -> bool {
+        !sessions::holder::holder_active_for(&self.history)
+            || matches!(
+                tokio::time::timeout(HOLDER_LOOKUP_TIMEOUT, sessions::holder_for(&self.history).list()).await,
+                Ok(Ok(_))
+            )
     }
 
     /// Looks up a single terminal by `(id, created)` from Holder or Core.
@@ -287,7 +299,10 @@ impl Workspace {
         group: Option<group_preview::Binding>,
     ) -> Result<core::Delivery, Failure> {
         let _turn = task_turn(self, &agent.address, agent.created_ms).await;
-        self.send_to_agent_waiting(agent, prompt, group, None, warm::Wait::Background { queued: false }).await
+        let sent = self
+            .send_to_agent_waiting(agent, prompt, group, None, warm::Wait::Background { queued: false })
+            .await?;
+        refuse_blocked(sent)
     }
 
     /// `wait`: who waits if the agent was started ahead of its first task and is not ready yet (`warm`).
@@ -541,6 +556,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             "SwarmHub live reply previews unavailable; final replies can still be saved: {error}"
         );
     }
+    turn_steps::start(workspace.clone());
     antigravity_agent::start_step_polling(workspace.clone());
     antigravity_agent::start_quota_probe(workspace.clone());
     codex_agent::start_quota_probe(workspace.clone());
@@ -668,6 +684,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(desktop::routes())
         .merge(browser_box::routes())
         .merge(approvals::routes())
+        .merge(bots::dialogs::routes())
         .merge(parks::routes())
         .merge(job_reviews::routes())
         .merge(outbound::routes())
@@ -690,6 +707,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(pages::routes())
         .merge(project_notes::routes())
         .merge(meetings::routes())
+        .merge(voice::routes())
         .merge(page_share::routes())
         .merge(pdf_assets::routes())
         .merge(search::routes())
@@ -1025,7 +1043,12 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     if request.uri().path() == browser_box::chrome::SOCKET_PATH && !extension {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let forwarded = (authorized && ssh_forward(request.headers(), state.port))
+    // A webhook trigger opened to the remote address (`triggers::remote`). Its handler checks the signature.
+    let remote_trigger = request.method() == axum::http::Method::POST
+        && remote_client(request.headers(), &remote_hosts)
+        && triggers::remote::accepts(&state.history, request.uri().path());
+    let forwarded = remote_trigger
+        || (authorized && ssh_forward(request.headers(), state.port))
         || (authorized
             && !request.headers().contains_key(header::ORIGIN)
             && remote_client(request.headers(), &remote_hosts))
@@ -1049,6 +1072,9 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
                 && !local_hook
                 && !same_origin(request.headers(), state.port)))
     {
+        if !local_host(request.headers(), state.port) {
+            triggers::remote::refused(&state.history, request.uri().path(), history::now());
+        }
         return StatusCode::FORBIDDEN.into_response();
     }
     if api && !authorized && !extension {
@@ -1068,7 +1094,13 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     } else {
         None
     };
+    let trigger_path = remote_trigger.then(|| request.uri().path().to_owned());
     let mut response = next.run(request).await;
+    if let Some(path) = trigger_path
+        && response.status() == StatusCode::UNAUTHORIZED
+    {
+        triggers::remote::refused(&state.history, &path, history::now());
+    }
     let headers = response.headers_mut();
     if !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -2781,16 +2813,12 @@ async fn launch_agent(
             return Err(ApiError::Conflict("The owner changed before the fixture launch."));
         }
     }
-    let transport = dispatch::structured::configured(&*w.history.reader().map_err(StoreError::from)?, owner.as_deref())
-        .map_err(StoreError::from)?;
-    if let Some(protocol) = transport {
-        use dispatch::structured::Protocol;
-        use runtimes::{ModelTarget::Builtin, ModelAgent};
-        if reviewed.is_some() || fixture.is_some() || !matches!((protocol, catalog.model_target(&template)),
-            (Protocol::Codex, Some(Builtin(ModelAgent::Codex))) |
-            (Protocol::Acp, Some(Builtin(ModelAgent::Antigravity)))) {
-            return Err(ApiError::Conflict("The selected turn transport requires a compatible built-in template."));
-        }
+    let route = dispatch::structured::launch_route(
+        &*w.history.reader().map_err(StoreError::from)?, owner.as_deref(), catalog.model_target(&template).as_ref(),
+    ).map_err(StoreError::from)?.map_err(ApiError::Conflict)?;
+    let transport = route.transport;
+    if transport.is_some() && (reviewed.is_some() || fixture.is_some()) {
+        return Err(ApiError::Conflict("The selected turn transport requires a compatible built-in template."));
     }
     if let Some(bot_id) = owner.as_deref() {
         use rusqlite::OptionalExtension;
@@ -2972,12 +3000,7 @@ async fn launch_agent(
             antigravity_agent::record_launch_dispatch(&w.history, &key, record, &message);
         }
         gemini_agent::startup::watch(&w.core, w.history.file(), &key, &template);
-        let session_backend_policy = w
-            .history
-            .reader()
-            .ok()
-            .and_then(|db| sessions::effective_session_backend(&db, owner.as_deref()).ok())
-            .unwrap_or_default();
+        let session_backend_policy = route.backend;
         let launch_source = if let Some(role) = reviewed.clone() {
             core::LaunchSource::Reviewed { role, task: (!body.warm).then_some(message) }
         } else if api_first_task {
@@ -3756,6 +3779,11 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
             }
             Err(err) => Err(err),
         };
+        if held_by_window(&sent)
+            && let Some(held) = hold_steer(&w, &hello.core.id, &agent, key, record, &text, &body.text, !files.is_empty(), &sent)
+        {
+            return Ok(held);
+        }
         let delivery = match finish_steer_task(&w.history, record, sent) {
             Ok(delivery) => delivery,
             Err(err) => {
@@ -3882,6 +3910,9 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
                 }
                 finish_steer_task(&w.history, record, recovered)
             }
+            Err(Failure::Rejected(kind, why)) if kind == "blocked" => {
+                Err(Failure::Rejected(kind, why))
+            }
             Err(Failure::Rejected(_, _)) if body.expected_human_task.is_none() => {
                 // Guard B: `if:"working"` rejected (409 / status_mismatch race). If the terminal
                 // is still live and idle (or idle with hanging background tasks), fall back to
@@ -3903,9 +3934,18 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         deliver_steer_fallback(&w, &agent, record, fallback_text).await
     };
 
+    if held_by_window(&outcome)
+        && let Some(held) = hold_steer(&w, &hello.core.id, &agent, key, record, &text, &body.text, !files.is_empty(), &outcome)
+    {
+        return Ok(held);
+    }
     let delivery = match outcome {
         Ok(delivery) => delivery,
         Err(err) => {
+            // The queue could not take it either, so the person sees it as not sent.
+            if matches!(&err, Failure::Rejected(kind, _) if kind == "blocked") {
+                let _ = set_steer_task_state(&w.history, record, "not_sent");
+            }
             rollback_person_delivery(&w.history, tracked_bot.as_deref(), record);
             return Err(err.into());
         }
@@ -3932,6 +3972,29 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         }
     }
     Ok(Json(json!({"delivered":delivered,"task_id":record})).into_response())
+}
+
+/// A steer that met a window waits in the queue of its session instead of being given back.
+#[allow(clippy::too_many_arguments)]
+fn hold_steer(
+    w: &Workspace,
+    core_id: &str,
+    agent: &core::Terminal,
+    key: &str,
+    record: i64,
+    text: &str,
+    shown: &str,
+    has_files: bool,
+    outcome: &Result<core::Delivery, Failure>,
+) -> Option<Response> {
+    let window = outcome.as_ref().ok().and_then(|delivery| delivery.blocked_window.as_ref());
+    if !hold_for_window(w, core_id, agent, record, text, window) {
+        return None;
+    }
+    if let Ok(db) = w.history.db() {
+        mirror_person_message_for_launch(&db, key, record, shown, has_files);
+    }
+    Some(Json(json!({"delivered":false,"queued":true,"task_id":record})).into_response())
 }
 
 fn track_person_delivery(
@@ -4495,6 +4558,82 @@ async fn deliver_task(
     prompt: String,
 ) -> Result<core::Delivery, Failure> {
     deliver_task_waiting(w, agent, record, prompt, warm::Wait::Held).await
+}
+
+/// For paths without a queue of their own: an open window is a refusal with its reason, never "sent".
+fn refuse_blocked(sent: core::Delivery) -> Result<core::Delivery, Failure> {
+    if sent.blocked_before_send {
+        return Err(Failure::Rejected("blocked".into(), core::WINDOW_OPEN.into()));
+    }
+    Ok(sent)
+}
+
+/// Whether nothing was typed because a window or prompt was open.
+fn held_by_window(outcome: &Result<core::Delivery, Failure>) -> bool {
+    match outcome {
+        Ok(delivery) => delivery.blocked_before_send,
+        Err(Failure::Rejected(kind, _)) => kind == "blocked",
+        Err(_) => false,
+    }
+}
+
+/// Keeps a recorded message in the queue of exactly this session. It stays there in order, through a
+/// restart too, and is typed when the message box is back (`desk::deliver_person`).
+fn hold_for_window(
+    w: &Workspace,
+    core_id: &str,
+    agent: &core::Terminal,
+    record: i64,
+    prompt: &str,
+    window: Option<&core::BlockedWindow>,
+) -> bool {
+    if w.history.enqueue_person_pending_with_triage(None, core_id, agent, record, prompt, false).is_err() {
+        return false;
+    }
+    if let Ok(db) = w.history.db() {
+        let _ = db.execute(
+            "UPDATE journal SET state='pending', detail=?2 WHERE id=?1 AND state IN ('pending','not_sent')",
+            rusqlite::params![record, bots::desk::BLOCKED_WINDOW_WAIT],
+        );
+    }
+    if let Some(key) = agent.launch_key() {
+        bots::desk::note_blocked_window_for_launch(
+            &w.history,
+            key,
+            &agent.address,
+            window.unwrap_or(&core::BlockedWindow::Unrecognised),
+            Some((record, true)),
+            None,
+        );
+    }
+    bots::desk::kick();
+    true
+}
+
+/// Types a follow-up into a helper, or holds it while a window is open there or older ones still wait.
+/// Says whether it was held.
+pub(crate) async fn deliver_or_hold(
+    w: &Workspace,
+    core_id: &str,
+    agent: &core::Terminal,
+    record: i64,
+    prompt: String,
+) -> Result<bool, Failure> {
+    let queued = w.history.db().is_ok_and(|db| {
+        History::has_person_pending_for_session(&db, None, core_id, &agent.address, agent.created_ms)
+            .unwrap_or(false)
+    });
+    if queued {
+        return if hold_for_window(w, core_id, agent, record, &prompt, None) { Ok(true) } else { Err(Failure::Uncertain) };
+    }
+    let outcome = deliver_task(w.clone(), agent.clone(), record, prompt.clone()).await;
+    if held_by_window(&outcome) {
+        let window = outcome.as_ref().ok().and_then(|delivery| delivery.blocked_window.as_ref());
+        if hold_for_window(w, core_id, agent, record, &prompt, window) {
+            return Ok(true);
+        }
+    }
+    outcome.and_then(refuse_blocked).map(|_| false)
 }
 
 /// Types a recorded task into its agent and records how that went.
@@ -5246,6 +5385,60 @@ mod steer_turn_tests {
         server.abort();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn voice_transcribe_route_requires_workspace_token() {
+        let (root, history) = crate::bots::testing::journal(&[]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut workspace = test_workspace(root.path().join("core.sock"), history);
+        workspace.port = address.port();
+        workspace.token = "voice-test-token".into();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, workspace_router(workspace)).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{address}/api/voice/transcribe");
+        let origin = format!("http://127.0.0.1:{}", address.port());
+        // Without Origin or remote-client auth, middleware refuses with 403.
+        let no_origin = client
+            .post(&url)
+            .header("Content-Type", "multipart/form-data; boundary=B")
+            .body("--B--\r\n")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_origin.status(), StatusCode::FORBIDDEN);
+
+        // With same-origin header but no Bearer token, middleware refuses with 401.
+        let unauth = client
+            .post(&url)
+            .header("Origin", &origin)
+            .header("Content-Type", "multipart/form-data; boundary=B")
+            .body("--B--\r\n")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // With same-origin header and valid Bearer token, request reaches the voice handler.
+        let authed = client
+            .post(&url)
+            .header("Origin", &origin)
+            .bearer_auth("voice-test-token")
+            .header("Content-Type", "multipart/form-data; boundary=B")
+            .body("--B--\r\n")
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            authed.status() == StatusCode::SERVICE_UNAVAILABLE
+                || authed.status() == StatusCode::BAD_REQUEST,
+            "unexpected status: {}",
+            authed.status()
+        );
+        server.abort();
+    }
+
     pub(super) fn spawn_mock_core(
         socket: &std::path::Path,
         agent: serde_json::Value,
@@ -5720,6 +5913,9 @@ mod steer_turn_tests {
                                     })
                                 }
                             }
+                            "terminal.read" => json!({
+                                "jsonrpc": "2.0", "id": id, "result": {"text": ">\n", "complete": true}
+                            }),
                             other => panic!("unexpected mock core method: {other}"),
                         };
                         let line = format!("{resp}\n");
@@ -5911,9 +6107,11 @@ Started background server.\n\
         ) -> tokio::task::JoinHandle<()> {
             let listener = UnixListener::bind(socket).unwrap();
             let state = Arc::new(Mutex::new(initial_state.to_owned()));
+            let typed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     let state = state.clone();
+                    let typed = typed.clone();
                     let agent_name = agent_name.clone();
                     let key = key.clone();
                     tokio::spawn(async move {
@@ -5957,9 +6155,14 @@ Started background server.\n\
                                         }
                                     })
                                 }
-                                "terminal.read" => json!({
+                                // The message box before the text is typed, a screen that cannot be read after it.
+                                "terminal.read" if typed.load(std::sync::atomic::Ordering::SeqCst) => json!({
                                     "jsonrpc": "2.0", "id": id,
                                     "result": {"text": "", "complete": false}
+                                }),
+                                "terminal.read" => json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": {"text": ">\n", "complete": true}
                                 }),
                                 "terminal.send" => {
                                     if reject_working_then_idle
@@ -5971,6 +6174,7 @@ Started background server.\n\
                                             "error": {"message": "Terminal is idle", "data": {"kind": "status_mismatch"}}
                                         })
                                     } else {
+                                        typed.store(true, std::sync::atomic::Ordering::SeqCst);
                                         json!({
                                             "jsonrpc": "2.0", "id": id,
                                             "result": {"status": "idle", "started": false, "turn": 2}

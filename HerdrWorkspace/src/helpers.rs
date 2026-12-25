@@ -93,7 +93,9 @@ pub(crate) const UNREGISTERED: &str =
     "This terminal is not a SwarmHub agent session, so it has no helpers. Do the task yourself.";
 const NESTED: &str = "Helpers cannot start helpers. Do the task yourself, or say in your answer that it should be split.";
 const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
-const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. You are stopped after your final answer (unless background tasks are still running in your session), so finish all work before giving your final answer.\nNever poll in a loop: no `manage_task(status/list)` loops, no repeated `read_file` on `task-*.log`, and no `grep`/`tail`/`ps`/`ssh ... ps` polling loops. Instead, pass `WaitMsBeforeAsync` + `NotificationTimeoutSeconds` (or run one bounded synchronous shell command) and end your turn with no tool calls to wait reactively for completion.\nBudget: aim for <80 calls and <150k context. You will be hard-stopped at 150 calls or 220k context—if approaching the limit, wrap up, save/commit your progress, and report cleanly so the parent can split follow-up work.";
+/// The part about deletions: in the week to 2026-12-25 every command Claude Code's check stopped was a script of
+/// several lines, chained, with variables, most of them with loops, here-documents or `ssh`.
+const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. You are stopped after your final answer (unless background tasks are still running in your session), so finish all work before giving your final answer.\nNever poll in a loop: no `manage_task(status/list)` loops, no repeated `read_file` on `task-*.log`, and no `grep`/`tail`/`ps`/`ssh ... ps` polling loops. Instead, pass `WaitMsBeforeAsync` + `NotificationTimeoutSeconds` (or run one bounded synchronous shell command) and end your turn with no tool calls to wait reactively for completion.\nBudget: aim for <80 calls and <150k context. You will be hard-stopped at 150 calls or 220k context—if approaching the limit, wrap up, save/commit your progress, and report cleanly so the parent can split follow-up work.\nWrite a deletion so that Claude Code's check can read it: look at the target first, then one plain `rm` with full literal paths, alone in its command. No variables, wildcards, command substitution, loops, here-documents or chained commands around it, and none of them inside `ssh`. When a deletion was blocked, do not try it another way: leave the file and say so.";
 
 /// Builds the helper prompt with static rules before `Task: {task}` and any per-helper dynamic
 /// worktree folder/branch assignment appended after `Task: {task}` so unique worktree hashes
@@ -166,6 +168,14 @@ pub(crate) enum Action {
     },
     Stop {
         name: String,
+    },
+    /// `helper prompts` and `helper choose`: dialogs open in the terminals of the caller's own helpers.
+    Prompts,
+    Choose {
+        id: i64,
+        option: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     Approvals,
     Approve {
@@ -555,7 +565,11 @@ async fn enforce_antigravity_budgets(
         match action {
             BudgetAction::None => {}
             BudgetAction::SoftWarn(steer) => {
-                let _ = w.core.send_if_working(item.terminal, &steer).await;
+                let sent = w.core.send_if_working(item.terminal, &steer).await;
+                // Not typed because of an open dialog: warn again on the next look.
+                if matches!(sent, Err(Failure::Rejected(kind, _)) if kind == "blocked") {
+                    SOFT_WARNED.lock().unwrap_or_else(|e| e.into_inner()).remove(item.key);
+                }
             }
             BudgetAction::HardStop(reason) => {
                 let (draft, screen, saved, edited) =
@@ -811,6 +825,17 @@ async fn perform(
             let wanted = (difficulty.as_str(), name, task, cwd, worktree, after, chain_review);
             return start(w, request.launch, wanted, diff, defer, None).await;
         }
+        Action::Prompts => {
+            let _ = registered(w, &request.launch).await?;
+            let text = crate::bots::dialogs::list_for(w, &request.launch).await?;
+            return Ok((Reply { text, ..Reply::default() }, None));
+        }
+        Action::Choose { id, option, reason } => {
+            use crate::bots::dialogs::{By, choose};
+            let _ = registered(w, &request.launch).await?;
+            let text = choose(w, id, &option, reason.as_deref(), By::Bot(&request.launch)).await?;
+            return Ok((Reply { text, ..Reply::default() }, None));
+        }
         Action::Approvals => {
             let _ = registered(w, &request.launch).await?;
             let pending = stored(w.approvals.child_pending(&w.history, &request.launch))?;
@@ -1004,6 +1029,8 @@ async fn manage(
     };
     match action {
         Action::Start { .. }
+        | Action::Prompts
+        | Action::Choose { .. }
         | Action::Approvals
         | Action::Approve { .. }
         | Action::Deny { .. }
@@ -1101,7 +1128,7 @@ async fn manage(
                     w.history
                         .start_task(&core_id, &terminal, &text, None, false, &[]),
                 )?;
-            crate::deliver_task(w.clone(), terminal, record, text)
+            let held = crate::deliver_or_hold(w, &core_id, &terminal, record, text)
                 .await
                 .map_err(explain)?;
             if let Ok(db) = w.history.db() {
@@ -1113,9 +1140,14 @@ async fn manage(
             }
             let next = next_step(&name);
             Ok(Reply {
-                text: format!(
-                    "Sent to {name}. {next}"
-                ),
+                text: if held {
+                    format!(
+                        "Held for {name}, not typed: a window or prompt is open in its terminal ({}). It is typed by itself, in order, when the message box is back. Do not send it again. {next}",
+                        terminal.address
+                    )
+                } else {
+                    format!("Sent to {name}. {next}")
+                },
                 ..Reply::default()
             })
         }

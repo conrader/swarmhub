@@ -8,6 +8,7 @@ import Foundation
     private enum CaptureOwner {
         case meeting
         case voiceMemo
+        case voiceMessage
     }
 
     @Published var mode: MeetingCaptureMode = .call
@@ -89,6 +90,19 @@ import Foundation
 
     var isRecording: Bool { state.isRecording }
     var isBusy: Bool { state.isBusy || isStartingCapture }
+    var isMeetingRecordingActive: Bool { isBusy || activeCaptureOwner == .meeting }
+
+    func reserveVoiceMessageCapture() -> Bool {
+        guard !isBusy, !voiceMemo.isBusy, activeCaptureOwner == nil else { return false }
+        activeCaptureOwner = .voiceMessage
+        return true
+    }
+
+    func releaseVoiceMessageCapture() {
+        if activeCaptureOwner == .voiceMessage {
+            activeCaptureOwner = nil
+        }
+    }
 
     func isPendingUploadProcessing(id: UUID) -> Bool {
         activeProcessingPendingIDs.contains(id)

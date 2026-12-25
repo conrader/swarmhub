@@ -199,3 +199,35 @@
 /* Integrations */
 "Integrations" = "Intégrations";
 "Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "Gmail, Google Drive, Google Agenda et les comptes de messagerie que vos bots peuvent utiliser.";
+
+/* Voice messages */
+"Record voice message" = "Enregistrer un message vocal";
+"Slide left to cancel" = "Glissez vers la gauche pour annuler";
+"Release to cancel" = "Relâchez pour annuler";
+"Cancel recording" = "Annuler l’enregistrement";
+"Send voice message" = "Envoyer le message vocal";
+"Transcribing…" = "Transcription…";
+"Discard voice recording" = "Supprimer l’enregistrement vocal";
+"Microphone access is turned off. Enable Microphone permission for SwarmHub in Settings." = "L’accès au micro est désactivé. Activez l’autorisation Micro pour SwarmHub dans Réglages.";
+"Could not start voice recording." = "Impossible de démarrer l’enregistrement vocal.";
+"No active voice recording." = "Aucun enregistrement vocal actif.";
+"The voice recording is empty." = "L’enregistrement vocal est vide.";
+"No speech detected. Try again or discard this recording." = "Aucune voix détectée. Réessayez ou supprimez cet enregistrement.";
+"Connect to your SwarmHub server first." = "Connectez-vous d’abord à votre serveur SwarmHub.";
+"Voice recording exceeds the %lld MB limit." = "L’enregistrement vocal dépasse la limite de %lld Mo.";
+"Could not read the voice recording." = "Impossible de lire l’enregistrement vocal.";
+"Voice recording stopped unexpectedly." = "L’enregistrement vocal s’est arrêté de manière inattendue.";
+"Voice recording failed due to an audio error." = "Échec de l’enregistrement vocal en raison d’une erreur audio.";
+"Voice transcription is not set up on this server." = "La transcription vocale n’est pas configurée sur ce serveur.";
+"The server is busy transcribing another voice message. Try again in a moment." = "Le serveur est occupé à transcrire un autre message vocal. Réessayez dans un instant.";
+"Could not transcribe this voice recording. Try again or discard it." = "Impossible de transcrire cet enregistrement vocal. Réessayez ou supprimez-le.";
+"Voice transcription timed out. Try again or record a shorter message." = "La transcription vocale a expiré. Réessayez ou enregistrez un message plus court.";
+"Voice recording is too large for the server." = "L’enregistrement vocal est trop volumineux pour le serveur.";
+"The server could not read this audio recording." = "Le serveur n’a pas pu lire cet enregistrement audio.";
+"This server is too old for voice messages. Update SwarmHub on the server." = "Ce serveur est trop ancien pour les messages vocaux. Mettez à jour SwarmHub sur le serveur.";
+"Could not queue this voice message. Try again or discard it." = "Impossible de mettre ce message vocal en file d’attente. Réessayez ou supprimez-le.";
+"Voice recording was interrupted." = "L’enregistrement vocal a été interrompu.";
+"Voice recording stopped when you left this chat." = "L’enregistrement vocal s’est arrêté lorsque vous avez quitté ce chat.";
+"Voice recording stopped when SwarmHub moved to the background." = "L’enregistrement vocal s’est arrêté lorsque SwarmHub est passé en arrière-plan.";
+"Voice recording stopped when you started recording in another chat." = "L’enregistrement vocal s’est arrêté lorsque vous avez commencé à enregistrer dans un autre chat.";
+"Recovered an unsent voice recording." = "Un enregistrement vocal non envoyé a été récupéré.";

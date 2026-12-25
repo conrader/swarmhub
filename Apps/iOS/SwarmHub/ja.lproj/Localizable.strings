@@ -199,3 +199,35 @@
 /* Integrations */
 "Integrations" = "連携";
 "Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "ボットが使えるGmail、Google ドライブ、Google カレンダー、メッセージアカウント。";
+
+/* Voice messages */
+"Record voice message" = "音声メッセージを録音";
+"Slide left to cancel" = "左にスライドしてキャンセル";
+"Release to cancel" = "指を離してキャンセル";
+"Cancel recording" = "録音をキャンセル";
+"Send voice message" = "音声メッセージを送信";
+"Transcribing…" = "文字起こし中…";
+"Discard voice recording" = "音声録音を破棄";
+"Microphone access is turned off. Enable Microphone permission for SwarmHub in Settings." = "マイクへのアクセスがオフになっています。設定で SwarmHub のマイク権限を有効にしてください。";
+"Could not start voice recording." = "音声録音を開始できませんでした。";
+"No active voice recording." = "アクティブな音声録音がありません。";
+"The voice recording is empty." = "音声録音が空です。";
+"No speech detected. Try again or discard this recording." = "音声が検出されませんでした。もう一度試すか録音を破棄してください。";
+"Connect to your SwarmHub server first." = "最初に SwarmHub サーバーに接続してください。";
+"Voice recording exceeds the %lld MB limit." = "音声録音が上限の %lld MB を超えています。";
+"Could not read the voice recording." = "音声録音を読み込めませんでした。";
+"Voice recording stopped unexpectedly." = "音声録音が予期せず停止しました。";
+"Voice recording failed due to an audio error." = "オーディオエラーにより音声録音に失敗しました。";
+"Voice transcription is not set up on this server." = "このサーバーでは音声文字起こしが設定されていません。";
+"The server is busy transcribing another voice message. Try again in a moment." = "サーバーは別の音声メッセージを文字起こし中です。少し待ってから再試行してください。";
+"Could not transcribe this voice recording. Try again or discard it." = "この音声録音を文字起こしできませんでした。再試行するか破棄してください。";
+"Voice transcription timed out. Try again or record a shorter message." = "音声文字起こしがタイムアウトしました。再試行するか、短いメッセージを録音してください。";
+"Voice recording is too large for the server." = "音声録音がサーバーの上限を超えています。";
+"The server could not read this audio recording." = "サーバーはこの音声録音を認識できませんでした。";
+"This server is too old for voice messages. Update SwarmHub on the server." = "このサーバーは音声メッセージに対応していません。サーバー側の SwarmHub を更新してください。";
+"Could not queue this voice message. Try again or discard it." = "この音声メッセージを送信キューに入れられませんでした。再試行するか破棄してください。";
+"Voice recording was interrupted." = "音声録音が中断されました。";
+"Voice recording stopped when you left this chat." = "チャットを離れたため音声録音を停止しました。";
+"Voice recording stopped when SwarmHub moved to the background." = "SwarmHub がバックグラウンドに移ったため音声録音を停止しました。";
+"Voice recording stopped when you started recording in another chat." = "別のチャットで録音を開始したため音声録音を停止しました。";
+"Recovered an unsent voice recording." = "未送信の音声録音を復元しました。";

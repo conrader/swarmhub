@@ -246,7 +246,7 @@ pub struct Delivery {
 pub(crate) struct TerminalSend {
     #[serde(flatten)]
     pub(crate) delivery: Delivery,
-    turn: Option<u64>,
+    pub(crate) turn: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1253,7 +1253,7 @@ impl Core {
         crate::person_profile::validate_prompt(task)?;
         agent.require_live()?;
         let key = agent.launch_key().ok_or(Failure::Missing)?;
-        let (address, effective_state) = match self.precheck_idle_send(agent, state).await? {
+        let (address, effective_state) = match self.precheck_send(agent, state).await? {
             PreSendCheck::Blocked(window) => {
                 return Ok(Delivery {
                     status: agent.status.as_ref().map(|s| s.state.clone()),
@@ -1298,6 +1298,9 @@ impl Core {
     ) -> Result<TerminalSend, Failure> {
         crate::person_profile::validate_prompt(task)?;
         agent.require_live()?;
+        if let PreSendCheck::Blocked(_) = self.precheck_send(agent, Some("working")).await? {
+            return Err(Failure::Rejected("blocked".into(), WINDOW_OPEN.into()));
+        }
         let params = json!({"terminal":agent.address,"text":task,"if":"working"});
         let sent: TerminalSend = self.rpc("terminal.send", params, 15, true).await?;
         if sent.delivery.started != Some(false) && crate::antigravity_agent::working(agent) {
@@ -1371,44 +1374,30 @@ impl Core {
         self.rpc("terminal.send", params, 135, true).await
     }
 
-    /// Reads an idle/done terminal screen once (<= 400 ms) before typing so text+Enter is never
-    /// typed into a modal window (permission prompt, trust dialog, `/auto-mode-setup`, etc.).
-    /// Never runs for working sessions, explicit `if: "working"` sends, or the OpenCode API.
-    /// An unreadable or incomplete screen keeps today's behaviour (`Proceed`).
-    async fn precheck_idle_send(
+    /// The one gate before text goes into a terminal. Text and Enter are written together by Core, so
+    /// they go out only when the session's own message box is on the screen. A menu, dialog, panel,
+    /// permission prompt, a screen nobody recognises and a screen that cannot be read all hold the
+    /// message. Applies to working sessions too: Core's status word can lag behind a dialog.
+    async fn precheck_send(
         &self,
         agent: &Terminal,
         if_state: Option<&str>,
     ) -> Result<PreSendCheck, Failure> {
-        if agent.uses_opencode_api() || matches!(if_state, Some("working" | "running")) {
-            return Ok(PreSendCheck::Proceed {
-                address: agent.address.clone(),
-                if_state: if_state.map(str::to_owned),
-            });
+        let proceed = |address: &str, state: Option<&str>| PreSendCheck::Proceed {
+            address: address.to_owned(),
+            if_state: state.map(str::to_owned),
+        };
+        // The OpenCode API takes messages without a terminal.
+        if agent.uses_opencode_api() {
+            return Ok(proceed(&agent.address, if_state));
         }
-        let idle_or_done = agent
-            .status
-            .as_ref()
-            .is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"));
-        if !idle_or_done {
-            return Ok(PreSendCheck::Proceed {
-                address: agent.address.clone(),
-                if_state: if_state.map(str::to_owned),
-            });
-        }
-        match self.probe_blocked_window(agent).await {
-            Ok(None) | Err(()) => Ok(PreSendCheck::Proceed {
-                address: agent.address.clone(),
-                if_state: if_state.map(str::to_owned),
-            }),
-            Ok(Some(BlockedWindow::ClaudeAutoModeSetup)) => {
+        match self.look(agent).await {
+            Ok(None) => Ok(proceed(&agent.address, if_state)),
+            Ok(Some(BlockedWindow::ClaudeAutoModeSetup)) if agent.at_rest() => {
                 match self.dismiss_auto_mode_setup(agent).await {
-                    Ok(Some(current)) => Ok(PreSendCheck::Proceed {
-                        if_state: if_state
-                            .or_else(|| current.retry_state())
-                            .map(str::to_owned),
-                        address: current.address,
-                    }),
+                    Ok(Some(current)) => {
+                        Ok(proceed(&current.address, if_state.or_else(|| current.retry_state())))
+                    }
                     Ok(None) => Err(Failure::Rejected(
                         "status_mismatch".into(),
                         "The terminal state changed while closing a modal window.".into(),
@@ -1417,7 +1406,84 @@ impl Core {
                 }
             }
             Ok(Some(window)) => Ok(PreSendCheck::Blocked(window)),
+            // Core or the session is gone: that is an error, not a screen to wait for.
+            Err(gone @ (Failure::Unreachable | Failure::Missing)) => Err(gone),
+            Err(_) => Ok(PreSendCheck::Blocked(BlockedWindow::Unreadable)),
         }
+    }
+
+    /// Reads the screen once. `Ok(None)`: the message box is there. `Err`: the screen could not be read.
+    async fn look(&self, agent: &Terminal) -> Result<Option<BlockedWindow>, Failure> {
+        match timeout(Duration::from_millis(400), self.read_screen(agent)).await {
+            Ok(Ok(screen)) if screen.is_complete() => Ok(blocking_window(&screen.text)),
+            Ok(Err(failure)) => Err(failure),
+            _ => Err(Failure::Uncertain),
+        }
+    }
+
+    /// Whether a dialog is positively seen. For Escape and stop keys, which would answer it.
+    pub(crate) async fn dialog_open(&self, agent: &Terminal) -> bool {
+        matches!(timeout(Duration::from_millis(400), self.read_screen(agent)).await,
+            Ok(Ok(screen)) if dialog_visible(&screen.text))
+    }
+
+    /// The screen of a session that shows something other than its message box. `Ok(None)`: the box is there.
+    pub(crate) async fn dialog_screen(&self, agent: &Terminal) -> Result<Option<String>, Failure> {
+        if agent.uses_opencode_api() {
+            return Ok(None);
+        }
+        match timeout(Duration::from_millis(400), self.read_screen(agent)).await {
+            Ok(Ok(screen)) if screen.is_complete() => Ok((!message_box_visible(&screen.text))
+                .then(|| crate::person_profile::strip_prompt_context(screen.text))),
+            Ok(Err(failure)) => Err(failure),
+            _ => Err(Failure::Uncertain),
+        }
+    }
+
+    /// Presses the key of one recognised option. Only `bots::dialogs::choose` calls this, directly after it
+    /// read the screen again.
+    pub(crate) async fn press_choice(&self, agent: &Terminal, key: &str) -> Result<(), Failure> {
+        self.rpc::<serde::de::IgnoredAny>("terminal.keys", json!({"terminal":agent.address,"keys":[key]}), 5, true)
+            .await
+            .map(|_| ())
+    }
+
+    /// What a session waiting at a dialog shows, for a note: one line, secrets masked, cut.
+    pub(crate) async fn dialog_text(&self, agent: &Terminal) -> Option<String> {
+        let screen = timeout(Duration::from_millis(400), self.output(agent)).await.ok()?.ok()?;
+        dialog_excerpt(&screen.text)
+    }
+
+    /// Submits text this server typed. Looks again directly before the key and presses nothing when
+    /// the box no longer holds that text.
+    async fn enter_own_text(&self, current: &Terminal, typed: &str, probe: &str, until: Instant) -> bool {
+        let Ok(Ok(screen)) = timeout(Duration::from_millis(400), self.read_screen(current)).await else {
+            return false;
+        };
+        if !screen.is_complete() || !box_holds(&screen.text, typed, probe) {
+            return false;
+        }
+        let enter = self.rpc::<serde::de::IgnoredAny>(
+            "terminal.keys",
+            json!({"terminal":current.address,"keys":["enter"]}),
+            5,
+            true,
+        );
+        matches!(timeout_at(until, enter).await, Ok(Ok(_)))
+    }
+
+    /// Escape for the one window this server closes itself (`/auto-mode-setup`), after reading it again.
+    async fn escape_auto_mode_setup(&self, current: &Terminal, until: Instant) -> bool {
+        if !matches!(self.look(current).await, Ok(Some(BlockedWindow::ClaudeAutoModeSetup))) {
+            return false;
+        }
+        let esc = self.rpc::<serde::de::IgnoredAny>(
+            "terminal.keys",
+            json!({"terminal":current.address,"keys":["esc"]}),
+            5,
+            true,
+        );
+        matches!(timeout_at(until, esc).await, Ok(Ok(_)))
     }
 
     pub(crate) async fn send_terminal(
@@ -1428,7 +1494,7 @@ impl Core {
     ) -> Result<TerminalSend, Failure> {
         crate::person_profile::validate_prompt(task)?;
         agent.require_live()?;
-        match self.precheck_idle_send(agent, if_state).await? {
+        match self.precheck_send(agent, if_state).await? {
             PreSendCheck::Blocked(window) => Ok(TerminalSend {
                 delivery: Delivery {
                     status: agent.status.as_ref().map(|s| s.state.clone()),
@@ -1488,7 +1554,7 @@ impl Core {
         if screen.complete == Some(false) {
             return Ok(delivery);
         }
-        let has_input = match composer_input(&screen.text, probe) {
+        let has_input = match after_typing(&screen.text, prompt, probe) {
             Some(ComposerInput::SentPrompt) => true,
             Some(ComposerInput::Empty) => false,
             Some(ComposerInput::OtherInput) => return Ok(delivery),
@@ -1518,13 +1584,7 @@ impl Core {
                     delivery.blocked_window = Some(window);
                     return Ok(delivery);
                 }
-                let esc = self.rpc::<serde::de::IgnoredAny>(
-                    "terminal.keys",
-                    json!({"terminal":current.address,"keys":["esc"]}),
-                    5,
-                    true,
-                );
-                if !matches!(timeout_at(until, esc).await, Ok(Ok(_))) {
+                if !self.escape_auto_mode_setup(&current, until).await {
                     delivery.blocked_window = Some(window);
                     return Ok(delivery);
                 }
@@ -1592,13 +1652,7 @@ impl Core {
             return Ok(delivery);
         }
         if has_input {
-            let enter = self.rpc::<serde::de::IgnoredAny>(
-                "terminal.keys",
-                json!({"terminal":current.address,"keys":["enter"]}),
-                5,
-                true,
-            );
-            if matches!(timeout_at(until, enter).await, Ok(Ok(_))) {
+            if self.enter_own_text(&current, prompt, probe, until).await {
                 let _ = timeout_at(until, async {
                     sleep(Duration::from_millis(1200)).await;
                     self.still_waiting(agent, turn, &mut delivery).await;
@@ -1658,7 +1712,7 @@ impl Core {
             if !screen.is_complete() {
                 return Ok(delivery);
             }
-            let stuck_input = composer_input(&screen.text, probe) == Some(ComposerInput::SentPrompt);
+            let stuck_input = after_typing(&screen.text, prompt, probe) == Some(ComposerInput::SentPrompt);
             let bg_idle = crate::antigravity_agent::idle_with_background_tasks(&screen.text);
             if !stuck_input && !bg_idle {
                 return Ok(delivery);
@@ -1684,7 +1738,7 @@ impl Core {
         if !screen.is_complete() {
             return Ok(delivery);
         }
-        let has_input = match composer_input(&screen.text, probe) {
+        let has_input = match after_typing(&screen.text, prompt, probe) {
             Some(ComposerInput::SentPrompt) => true,
             Some(ComposerInput::Empty) => false,
             Some(ComposerInput::OtherInput) => {
@@ -1712,13 +1766,7 @@ impl Core {
                 delivery.started = Some(false);
                 return Ok(delivery);
             }
-            let enter = self.rpc::<serde::de::IgnoredAny>(
-                "terminal.keys",
-                json!({"terminal":current.address,"keys":["enter"]}),
-                5,
-                true,
-            );
-            if matches!(timeout_at(until, enter).await, Ok(Ok(_))) {
+            if self.enter_own_text(&current, prompt, probe, until).await {
                 let _ = timeout_at(until, async {
                     sleep(Duration::from_millis(1200)).await;
                     if observed() {
@@ -1734,7 +1782,7 @@ impl Core {
                             timeout(Duration::from_millis(400), self.read_screen(&after)).await
                             && after_screen.is_complete()
                         {
-                            let still_stuck = composer_input(&after_screen.text, probe)
+                            let still_stuck = after_typing(&after_screen.text, prompt, probe)
                                 == Some(ComposerInput::SentPrompt);
                             let still_bg_idle =
                                 crate::antigravity_agent::idle_with_background_tasks(
@@ -1886,28 +1934,16 @@ impl Core {
         .await
     }
 
-    /// Reads an idle/done terminal screen once and reports whether a modal menu blocks its composer.
-    /// Returns `Ok(Some(window))` when blocked, `Ok(None)` when the screen is readable and unblocked,
-    /// and `Err(())` when the screen could not be read or was incomplete.
+    /// Whether something other than the message box is on the session's screen. `Ok(None)` only when the
+    /// box is positively seen, `Err(())` when the screen could not be read or was incomplete.
     pub(crate) async fn probe_blocked_window(
         &self,
         agent: &Terminal,
     ) -> Result<Option<BlockedWindow>, ()> {
-        let idle_or_done = agent
-            .status
-            .as_ref()
-            .is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"));
-        if !idle_or_done || agent.uses_opencode_api() {
+        if agent.uses_opencode_api() {
             return Ok(None);
         }
-        let Ok(Ok(screen)) = timeout(Duration::from_millis(400), self.read_screen(agent)).await
-        else {
-            return Err(());
-        };
-        if !screen.is_complete() {
-            return Err(());
-        }
-        Ok(detect_blocked_window(&screen.text))
+        self.look(agent).await.map_err(|_| ())
     }
 
     /// Sends Escape once to dismiss Claude Code's `/auto-mode-setup` settings window before typing,
@@ -1935,13 +1971,7 @@ impl Core {
         {
             return Ok(None);
         }
-        let esc = self.rpc::<serde::de::IgnoredAny>(
-            "terminal.keys",
-            json!({"terminal": current.address, "keys": ["esc"]}),
-            5,
-            true,
-        );
-        if !matches!(timeout(Duration::from_secs(2), esc).await, Ok(Ok(_))) {
+        if !self.escape_auto_mode_setup(&current, Instant::now() + Duration::from_secs(2)).await {
             return Err(BlockedWindow::ClaudeAutoModeSetup);
         }
         sleep(Duration::from_millis(250)).await;
@@ -1972,6 +2002,9 @@ impl Core {
         if !crate::antigravity_agent::working(agent) {
             return Err(Failure::Input("Expected a working Antigravity terminal."));
         }
+        if self.dialog_open(agent).await {
+            return Err(Failure::Rejected("blocked".into(), WINDOW_OPEN.into()));
+        }
         self.rpc::<serde::de::IgnoredAny>(
             "terminal.keys",
             json!({"terminal":agent.address,"keys":["esc"]}),
@@ -1986,6 +2019,10 @@ impl Core {
     pub(crate) async fn dismiss_antigravity_survey(&self, agent: &Terminal) -> Result<(), Failure> {
         if !crate::antigravity_agent::working(agent) {
             return Err(Failure::Input("Expected a working Antigravity terminal."));
+        }
+        let screen = self.read_screen(agent).await?;
+        if !screen.is_complete() || !crate::antigravity_agent::has_feedback_survey_banner(&screen.text) {
+            return Err(Failure::Rejected("status_mismatch".into(), "The survey is gone.".into()));
         }
         self.rpc::<serde::de::IgnoredAny>(
             "terminal.keys",
@@ -2467,6 +2504,9 @@ enum PreSendCheck {
     Blocked(BlockedWindow),
 }
 
+pub(crate) const WINDOW_OPEN: &str =
+    "A window or prompt is open in this session instead of its message box, so nothing was typed.";
+
 const CLAUDE_AUTO_MODE_SETUP_TITLE: &str = "Teach auto mode about your environment?";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2475,6 +2515,10 @@ pub(crate) enum BlockedWindow {
     ClaudeAutoModeSetup,
     /// Any other interactive menu or modal window blocking the composer.
     Other { signature: String },
+    /// No message box, and nothing this server knows either.
+    Unrecognised,
+    /// The screen could not be read, so nothing is known about it.
+    Unreadable,
 }
 
 impl BlockedWindow {
@@ -2482,6 +2526,8 @@ impl BlockedWindow {
         match self {
             Self::ClaudeAutoModeSetup => "claude_auto_mode_setup",
             Self::Other { signature } => signature,
+            Self::Unrecognised => "unrecognised_screen",
+            Self::Unreadable => "unreadable_screen",
         }
     }
 }
@@ -2548,6 +2594,202 @@ pub(crate) fn detect_blocked_window(screen: &str) -> Option<BlockedWindow> {
     Some(BlockedWindow::Other { signature })
 }
 
+const BOX_GLYPHS: [char; 4] = ['>', '❯', '›', '$'];
+
+fn unframe(line: &str) -> &str {
+    let line = line.trim();
+    line.strip_prefix('│').and_then(|rest| rest.strip_suffix('│')).map_or(line, str::trim)
+}
+
+pub(crate) fn unframed_lines(screen: &str, limit: usize) -> Vec<&str> {
+    let mut lines: Vec<&str> = screen.trim_end().lines().rev().take(limit).map(unframe).collect();
+    lines.reverse();
+    lines
+}
+
+fn screen_tail(screen: &str) -> Vec<&str> {
+    // Gemini and some dialogs draw a frame, with `│` at both ends of every line.
+    unframed_lines(screen, 40)
+}
+
+/// A border of the message box. Claude Code can write the session's name into the upper one.
+pub(crate) fn is_box_border(line: &str) -> bool {
+    is_horizontal_rule(line)
+        || (line.starts_with("───") && line.ends_with('─'))
+        || (line.starts_with(['▀', '▄']) && line.chars().all(|c| matches!(c, '▀' | '▄')))
+}
+
+/// `1. Yes` or `2) No`, with or without a selection mark in front.
+fn is_option(line: &str) -> bool {
+    let line = line.trim_start_matches(['❯', '›', '▸', '▶', '→', '>', '│', ' ']);
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    (1..=2).contains(&digits)
+        && line[digits..].strip_prefix(['.', ')']).is_some_and(|rest| rest.starts_with(' '))
+}
+
+/// Two numbered lines are a menu. One alone can be somebody's text.
+fn has_options(lines: &[&str]) -> bool {
+    lines.iter().filter(|line| is_option(line)).count() >= 2
+}
+
+/// The lowest line that starts like a message box.
+fn box_line(lines: &[&str]) -> Option<usize> {
+    lines.iter().rposition(|line| {
+        line.strip_prefix(BOX_GLYPHS).is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    })
+}
+
+fn near(lines: &[&str], idx: usize) -> std::ops::Range<usize> {
+    idx.saturating_sub(4)..(idx + 5).min(lines.len())
+}
+
+/// Whether the session shows its own message box, the only place a message may be typed.
+/// Anything not positively recognised is no message box.
+pub(crate) fn message_box_visible(screen: &str) -> bool {
+    let lines = screen_tail(screen);
+    let Some(idx) = box_line(&lines) else {
+        return false;
+    };
+    if lines[idx..].iter().any(|line| is_menu_footer(line)) {
+        return false;
+    }
+    // Between two borders, directly below the upper one. A menu has its question there.
+    if idx > 0
+        && is_box_border(lines[idx - 1])
+        && let Some(end) = lines[idx..].iter().position(|line| is_box_border(line))
+    {
+        return !has_options(&lines[idx..idx + end]) && !has_options(&lines[idx + end..]);
+    }
+    if has_options(&lines[near(&lines, idx)]) && is_option(lines[idx]) {
+        return false;
+    }
+    if lines[idx].starts_with('›') {
+        let below: Vec<&str> = lines[idx + 1..].iter().copied().filter(|line| !line.is_empty()).collect();
+        return codex_composer_ready(screen, None)
+            || (!has_options(&below)
+                && below.iter().any(|line| {
+                    line.contains(" · ") || line.contains("? for shortcuts") || line.contains("context left")
+                }));
+    }
+    match composer_input(screen, "") {
+        Some(ComposerInput::Empty) => true,
+        // Antigravity draws suggestions and drafts into a box without borders.
+        Some(ComposerInput::OtherInput) => lines[idx].starts_with('>'),
+        _ => false,
+    }
+}
+
+/// What is on the screen instead of the message box. `None` only when the box is positively seen.
+pub(crate) fn blocking_window(screen: &str) -> Option<BlockedWindow> {
+    (!message_box_visible(screen))
+        .then(|| detect_blocked_window(screen).unwrap_or(BlockedWindow::Unrecognised))
+}
+
+fn dialog_visible(screen: &str) -> bool {
+    let lines = screen_tail(screen);
+    !message_box_visible(screen)
+        && (detect_blocked_window(screen).is_some()
+            || lines.iter().rev().take(12).any(|line| is_menu_footer(line))
+            || lines.iter().enumerate().any(|(idx, line)| {
+                is_menu_selection_line(line) && is_option(line) && has_options(&lines[near(&lines, idx)])
+            }))
+}
+
+/// What the message box holds after `typed` went into it. `composer_input` has to know every line below the
+/// box, and after a long paste Claude Code shows a hint there, so a bordered box is looked at on its own first.
+fn after_typing(screen: &str, typed: &str, probe: &str) -> Option<ComposerInput> {
+    if holds_only(screen, typed, probe) {
+        return Some(ComposerInput::SentPrompt);
+    }
+    composer_input(screen, probe)
+}
+
+/// Whether the message box holds the text this server typed, so that Enter submits that and nothing else.
+fn box_holds(screen: &str, typed: &str, probe: &str) -> bool {
+    let lines = screen_tail(screen);
+    let Some(idx) = box_line(&lines) else {
+        return false;
+    };
+    // A box between two borders is read exactly.
+    if boxed(&lines).is_some() {
+        return holds_only(screen, typed, probe);
+    }
+    let end = lines[idx..].iter().position(|line| is_box_border(line)).map_or(lines.len(), |end| idx + end);
+    // Text beside the marker of a collapsed paste is somebody else's.
+    let marker_alone = lines[idx..end].iter().all(|line| {
+        let line = line.trim_start_matches(BOX_GLYPHS).trim().to_ascii_lowercase();
+        !line.contains("[pasted") || (line.starts_with("[pasted") && line.find(']') == Some(line.len() - 1))
+    });
+    !lines[idx..].iter().any(|line| is_menu_footer(line))
+        && !(is_option(lines[idx]) && has_options(&lines[near(&lines, idx)]))
+        && marker_alone
+        && composer_slice_matches_prompt(&lines[idx..end], probe)
+}
+
+/// The lines of the lowest message box that is drawn between two borders.
+fn boxed(lines: &[&str]) -> Option<std::ops::Range<usize>> {
+    let idx = box_line(lines)?;
+    let top = lines[..idx].iter().rposition(|line| is_box_border(line))? + 1;
+    let end = idx + lines[idx..].iter().position(|line| is_box_border(line))?;
+    lines[top].starts_with(BOX_GLYPHS).then_some(top..end)
+}
+
+/// Whether the box between its borders holds `typed` and nothing else: the marker of one collapsed paste
+/// of that many lines, the whole text, the message alone (`probe`, without what this server added to it), or
+/// the part of a long text that fits into the box.
+fn holds_only(screen: &str, typed: &str, probe: &str) -> bool {
+    let lines = screen_tail(screen);
+    let Some(span) = boxed(&lines) else {
+        return false;
+    };
+    if lines[span.end..].iter().any(|line| is_menu_footer(line)) {
+        return false;
+    }
+    let held = lines[span].join(" ");
+    let held = held.strip_prefix(BOX_GLYPHS).unwrap_or(&held).trim();
+    if let Some(marker) = held.strip_prefix("[Pasted text #").and_then(|rest| rest.strip_suffix(']')) {
+        let (number, more) = marker.split_once(" +").unwrap_or((marker, "0 lines"));
+        let count = more.strip_suffix(" lines").or_else(|| more.strip_suffix(" line"));
+        return !number.is_empty()
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && count
+                .and_then(|count| count.parse::<usize>().ok())
+                .is_some_and(|count| count.abs_diff(typed.matches('\n').count()) <= 1);
+    }
+    // A line of the terminal can end in the middle of a word.
+    let compact = |text: &str| text.split_whitespace().collect::<String>();
+    let (held, typed) = (compact(held), compact(typed));
+    !held.is_empty()
+        && (held == typed || held == compact(probe) || (held.chars().count() >= 40 && typed.contains(&held)))
+}
+
+const EXCERPT_LINES: usize = 14;
+const EXCERPT_CHARS: usize = 700;
+
+/// The question, its options and the command of a dialog as one line: masked first, then cut.
+pub(crate) fn dialog_excerpt(screen: &str) -> Option<String> {
+    let lines = screen_tail(screen);
+    let mut start = lines.len().saturating_sub(EXCERPT_LINES);
+    for (idx, _) in lines.iter().enumerate().skip(start).filter(|(_, line)| is_box_border(line)) {
+        if lines[idx + 1..].iter().filter(|line| !line.is_empty() && !is_box_border(line)).count() >= 2 {
+            start = idx + 1;
+        }
+    }
+    let shown: Vec<String> = lines[start..]
+        .iter()
+        .filter(|line| !is_box_border(line))
+        .map(|line| line.trim_matches(|c: char| c == '│' || c.is_whitespace()))
+        .filter(|line| !line.is_empty())
+        .map(|line| line.chars().filter(|c| !c.is_control()).collect())
+        .collect();
+    let masked = crate::secret_mask::mask(&shown.join("\n")).lines().collect::<Vec<_>>().join(" / ");
+    let mut cut: String = masked.chars().take(EXCERPT_CHARS).collect();
+    if cut.len() < masked.len() {
+        cut.push('…');
+    }
+    (!cut.is_empty()).then_some(cut)
+}
+
 pub(crate) fn is_session_blocked_window(agent: &Terminal, screen: &str) -> Option<BlockedWindow> {
     let idle_or_done = agent
         .status
@@ -2561,6 +2803,10 @@ impl Terminal {
         self.status.as_ref().is_some_and(|s| {
             s.state == "idle" && matches!(s.app.as_str(), "" | "codex")
         })
+    }
+
+    fn at_rest(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
     }
 
     fn retry_state(&self) -> Option<&str> {
@@ -2941,6 +3187,157 @@ mod tests {
         }
     }
 
+    /// Claude Code's offer to set up auto mode, as a follow-up met it: Yes is preselected, no footer.
+    const SETUP_OFFER: &str = "● Done.\n\n────────────────────────────────────────\n  Teach auto mode about your environment?\n\n  Auto mode works better when it knows your environment. Takes about a minute.\n\n  ❯ 1. Yes\n    2. Not now\n    3. Don't show again\n";
+
+    /// One terminal with a fixed screen. Returns every call that reached it.
+    async fn calls_for_screen(state: &'static str, screens: Vec<String>, steer: bool) -> (Result<TerminalSend, Failure>, Vec<Value>) {
+        use std::sync::{Arc, Mutex};
+        use tokio::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("core.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let server = tokio::spawn(async move {
+            let mut reads = 0;
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                seen.lock().unwrap().push(request.clone());
+                let result = match request["method"].as_str().unwrap() {
+                    "hello" => hello(true),
+                    "terminal.get" => terminal(state, 3),
+                    "terminal.read" => {
+                        let screen = &screens[reads.min(screens.len() - 1)];
+                        reads += 1;
+                        json!({"text": screen, "complete": true})
+                    }
+                    "terminal.send" => json!({"status":"working","started":true,"turn":3}),
+                    _ => json!({"status":state,"turn":3}),
+                };
+                let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let agent: Terminal = serde_json::from_value(terminal(state, 3)).unwrap();
+        let core = Core(socket);
+        let sent = if steer { core.send_if_working(&agent, "Continue.").await } else { core.send(&agent, "Continue.").await };
+        server.abort();
+        let calls = calls.lock().unwrap().clone();
+        (sent, calls)
+    }
+
+    fn typed(calls: &[Value]) -> usize {
+        calls.iter().filter(|c| matches!(c["method"].as_str(), Some("terminal.send" | "terminal.keys"))).count()
+    }
+
+    const RULE: &str = "────────────────────────────────────────";
+
+    #[test]
+    fn only_a_positively_seen_message_box_lets_a_message_through() {
+        let dialogs = [
+            SETUP_OFFER.to_owned(),
+            // The last option selected, no footer.
+            format!("{RULE}\n  Teach auto mode about your environment?\n    1. Yes\n    2. Not now\n  ❯ 3. Don't show again\n"),
+            format!("{RULE}\n  Bash command\n\n  rm -rf build\n\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend\n"),
+            // A numbered question between two borders.
+            format!("{RULE}\n Which database?\n ❯ 1. Postgres\n   2. SQLite\n   3. Type something.\n{RULE}\n Enter to select · ↑/↓ to navigate · Esc to cancel\n"),
+            // Drawn in a frame.
+            "╭──────────────╮\n│ Trust folder?│\n│ ❯ 1. Yes     │\n│   2. No      │\n╰──────────────╯\n".to_owned(),
+            // Panels nobody has described, without numbers or footer.
+            format!("{RULE}\n  Scanning your projects\n\n  Reading 12 files\n"),
+            format!("{RULE}\n  Pick one\n    Staging\n  ❯ Production\n"),
+            // An old prompt above a panel is no box.
+            format!("❯ build it\n\n● Done.\n{RULE}\n  Panel\n  ▸ Continue\n    Quit\n"),
+            "› 1. Yes, continue\n  2. No, quit\n\n  Press enter to continue\n".to_owned(),
+            String::new(),
+        ];
+        for screen in &dialogs {
+            assert!(blocking_window(screen).is_some(), "taken for a message box:\n{screen}");
+        }
+        let boxes = [
+            format!("● Done.\n\n{RULE}\n❯ \n{RULE}\n  my status line | 42%\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"),
+            format!("● 1. First\n  2. Second\n\n──────────────── helper-one ──\n❯ Try \"fix lint errors\"\n{RULE}\n  ? for shortcuts\n"),
+            format!("{RULE}\n❯ first line\n  second line\n{RULE}\n"),
+            "✻ Thinking… (12s · esc to interrupt)\n\n────────\n❯ \n────────\n  esc to interrupt\n".to_owned(),
+            ">\n".to_owned(),
+            "> \n? for shortcuts · 1 task(s)\n".to_owned(),
+            "› Ask Codex to do anything\n\n  GPT-6.3 default · /srv/example\n".to_owned(),
+            "╭──────────────────────╮\n│ >   Type your message │\n╰──────────────────────╯\n  ~/work   gemini-4-pro\n".to_owned(),
+            "▀▀▀▀▀▀▀▀\n >   Type your message or @path/to/file\n▄▄▄▄▄▄▄▄\n  ~/work   gemini-4-pro\n".to_owned(),
+        ];
+        for screen in &boxes {
+            assert_eq!(blocking_window(screen), None, "message box not seen:\n{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dialogs_hold_and_a_normal_box_costs_one_look() {
+        let question = format!("{RULE}\n Which database?\n ❯ 1. Postgres\n   2. SQLite\n");
+        for screen in [question.as_str(), "  Some new panel\n\n  Loading\n"] {
+            let (sent, calls) = calls_for_screen("idle", vec![screen.into()], false).await;
+            assert!(sent.unwrap().delivery.blocked_before_send);
+            assert_eq!(typed(&calls), 0);
+            let (sent, calls) = calls_for_screen("working", vec![screen.into()], true).await;
+            assert!(matches!(sent, Err(Failure::Rejected(kind, _)) if kind == "blocked"));
+            assert_eq!(typed(&calls), 0);
+        }
+        let normal = format!("{RULE}\n❯ \n{RULE}\n");
+        for (state, steer) in [("idle", false), ("working", true)] {
+            let (sent, calls) = calls_for_screen(state, vec![normal.clone()], steer).await;
+            assert!(sent.is_ok());
+            let methods: Vec<_> = calls.iter().map(|c| c["method"].as_str().unwrap()).collect();
+            assert_eq!(methods, ["terminal.read", "terminal.send"], "one look, one send");
+        }
+    }
+
+    /// Our text is in the box, then a dialog opens before the Enter this server would press.
+    #[tokio::test]
+    async fn a_dialog_that_opens_before_enter_gets_no_key() {
+        let typed_text = format!("{RULE}\n❯ {PROMPT}\n{RULE}\n");
+        let idle = ("terminal.get", terminal("idle", 3));
+        let read = |text: &str| ("terminal.read", json!({"text": text, "complete": true}));
+        for (next, keys) in [(SETUP_OFFER, 0), (typed_text.as_str(), 1)] {
+            let mut script = vec![
+                read(">\n"),
+                ("terminal.send", json!({"status":"idle","started":false,"turn":3})),
+                idle.clone(),
+                read(&typed_text),
+                ("hello", hello(true)),
+                idle.clone(),
+                read(next),
+            ];
+            if keys == 1 {
+                script.extend([("terminal.keys", json!({"status":"idle","turn":3})), ("terminal.get", terminal("working", 3))]);
+            }
+            let (_, calls) = scripted_send(script, Duration::ZERO, |_| true).await;
+            assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.keys").count(), keys, "{calls:?}");
+        }
+    }
+
+    #[test]
+    fn a_dialog_excerpt_is_one_masked_and_bounded_line() {
+        let secret = format!("ghp_{}", "a1B2".repeat(9));
+        let screen = format!("old output\n{RULE}\n  Bash command\n  curl -H 'Authorization: Bearer {secret}'\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n");
+        let text = dialog_excerpt(&screen).unwrap();
+        assert!(text.contains("Do you want to proceed? / ❯ 1. Yes / 2. No"), "{text}");
+        assert!(text.contains("curl") && !text.contains(&secret) && !text.contains("old output"), "{text}");
+        assert!(!text.contains('\n'));
+        assert!(dialog_excerpt(&"x".repeat(5_000)).unwrap().chars().count() <= EXCERPT_CHARS + 1);
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_never_answers_the_auto_mode_setup_offer() {
+        for (state, steer) in [("idle", false), ("done", false), ("working", true)] {
+            let (_, calls) = calls_for_screen(state, vec![SETUP_OFFER.into()], steer).await;
+            assert_eq!(typed(&calls), 0, "{state}: text and Enter reached the menu: {calls:?}");
+        }
+    }
+
     #[tokio::test]
     async fn send_if_working_flushes_antigravity_queued_steer_with_alt_m() {
         let make_agent = |app: Option<&str>, turn: u64| {
@@ -2966,7 +3363,7 @@ mod tests {
         for (app, get_turn, screen_text, expected_keys) in cases {
             let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
             let fetched = make_agent(app, get_turn);
-            let screen_text = screen_text.to_owned();
+            let screen_text = format!("{screen_text}\n{RULE}\n>\n{RULE}\n");
             let server = tokio::spawn(async move {
                 let mut keys = Vec::new();
                 while let Some(stream) = connections.recv().await {
@@ -3016,12 +3413,13 @@ mod tests {
                     "terminal.get" => fetched.clone(),
                     "terminal.read" => {
                         reads += 1;
-                        let text = if reads == 1 {
+                        // The look before the steer, then the first look after it.
+                        let text = if reads <= 2 {
                             "Running tool..."
                         } else {
                             "▸ [From SwarmHub] URGENT (alt+m to send immediately)"
                         };
-                        json!({"text": text, "complete": true})
+                        json!({"text": format!("{text}\n{RULE}\n>\n{RULE}\n"), "complete": true})
                     }
                     "terminal.keys" => {
                         keys.push(call["params"]["keys"][0].as_str().unwrap().to_owned());
@@ -3040,7 +3438,7 @@ mod tests {
             let sent = core.send_if_working(&agent, "Wrap up now.").await.unwrap();
             assert_eq!(sent.delivery.started, Some(true));
         }).await;
-        assert_eq!(server.await.unwrap(), (2, vec!["alt+m".to_owned()]));
+        assert_eq!(server.await.unwrap(), (3, vec!["alt+m".to_owned()]));
     }
 
     const CODEX_WELCOME: &str = "
@@ -3760,6 +4158,7 @@ mod tests {
         let first = ("terminal.send", json!({"status":"idle","started":false,"turn":3}));
         let idle = ("terminal.get", terminal("idle", 3));
         let bare = ("terminal.read", json!({"text":">"}));
+        let typed = ("terminal.read", json!({"text":format!("❯ {PROMPT}")}));
         let retry = ("terminal.send", refused.clone());
         let mismatch = ("terminal.send", json!({"error":{"message":"Busy","data":{"kind":"status_mismatch"}}}));
         let agent = serde_json::from_value(terminal("idle", 3)).unwrap();
@@ -3773,8 +4172,8 @@ mod tests {
             (vec![bare.clone(), first.clone(), idle.clone(), bare.clone(), idle.clone(), retry], "start_not_observed", StatusCode::OK),
             // The RPC listener disappears just before the recovery write.
             (vec![bare.clone(), first.clone(), idle.clone(), bare.clone(), idle.clone(), ("disconnect", Value::Null)], "start_not_observed", StatusCode::OK),
-            (vec![bare.clone(), first.clone(), idle.clone(), ("terminal.read", json!({"text":PROMPT})), ("hello", hello(true)),
-                  idle.clone(), ("terminal.keys", refused)], "start_not_observed", StatusCode::OK),
+            (vec![bare.clone(), first.clone(), idle.clone(), typed.clone(), ("hello", hello(true)),
+                  idle.clone(), typed, ("terminal.keys", refused)], "start_not_observed", StatusCode::OK),
             (vec![bare.clone(), first.clone(), idle.clone(), bare.clone(), idle.clone(), mismatch.clone(),
                   ("terminal.get", terminal("error", 3))], "start_not_observed", StatusCode::OK),
             (vec![bare.clone(), first.clone(), idle.clone(), bare.clone(), idle.clone(),
@@ -3969,6 +4368,7 @@ Finished the turn.\n\
         let (delivery, calls) = {
             let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
             let script = vec![
+                ("terminal.read", json!({"text":">\n","complete":true})),
                 ("terminal.send", json!({"status":"working","started":true,"turn":3})),
                 ("terminal.read", json!({"text":queued_screen,"complete":true})),
             ];
@@ -4004,7 +4404,7 @@ Finished the turn.\n\
             );
             (delivery, calls)
         };
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
         assert_eq!(delivery.started, Some(true));
     }
 
@@ -4104,12 +4504,14 @@ Started background server.\n\
         // Case 1: Text sits unsubmitted in `>` while Core reported status="working" / started=true -> presses Enter once.
         let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
         let script = vec![
+            ("terminal.read", json!({"text":">\n","complete":true})),
             ("terminal.send", json!({"status":"working","started":true,"turn":3})),
             ("terminal.read", json!({"text":stuck_screen,"complete":true})),
             ("terminal.get", terminal("working", 3)),
             ("terminal.read", json!({"text":stuck_screen,"complete":true})),
             ("hello", hello(true)),
             ("terminal.get", terminal("working", 3)),
+            ("terminal.read", json!({"text":stuck_screen,"complete":true})),
             ("terminal.keys", json!({"status":"working","turn":3})),
             ("terminal.get", terminal("working", 3)),
             ("terminal.read", json!({"text":active_screen,"complete":true})),
@@ -4144,12 +4546,13 @@ Started background server.\n\
             calls.iter().map(|c| c["method"].as_str().unwrap()).collect::<Vec<_>>(),
             expected_methods
         );
-        assert_eq!(calls[6]["params"]["keys"], json!(["enter"]));
+        assert_eq!(calls[8]["params"]["keys"], json!(["enter"]));
         assert_eq!(delivery.started, Some(true));
 
         // Case 2: Swallowed paste on an idle-with-background-tasks screen retries ONCE without `if: "idle"`.
         let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
         let script = vec![
+            ("terminal.read", json!({"text":">\n","complete":true})),
             ("terminal.send", json!({"status":"working","started":true,"turn":3})),
             ("terminal.read", json!({"text":bg_idle_screen,"complete":true})),
             ("terminal.get", terminal("working", 3)),
@@ -4255,23 +4658,24 @@ Started background server.\n\
             ("terminal.read", json!({"text":screen})),
             ("hello", hello(true)),
             ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text":screen})),
             ("terminal.keys", json!({"status":"idle","turn":3})),
             ("terminal.get", terminal("working", 3)),
         ]).await;
-        assert_eq!(calls[6]["params"]["keys"], json!(["enter"]));
+        assert_eq!(calls[7]["params"]["keys"], json!(["enter"]));
         assert_eq!(delivery.started, Some(true));
     }
 
     #[tokio::test]
     async fn a_visible_first_or_last_prompt_line_gets_one_enter_and_no_second_paste() {
-        assert_one_enter("Compare the two re\nceipts and summarize the differences.\n\n").await;
-        let screen = format!("Thanks.\n{}", "Terminal footer\n".repeat(16));
+        assert_one_enter("❯ Compare the two re\nceipts and summarize the differences.\n\n").await;
+        let screen = format!("❯ earlier line\n  Thanks.\n{}", "Terminal footer\n".repeat(16));
         assert_one_enter(&screen).await;
     }
 
     #[tokio::test]
     async fn a_collapsed_paste_gets_one_enter_and_foreign_draft_gets_no_enter() {
-        for screen in ["[Pasted text +10 lines]\n", "❯ [pasted text]\n"] {
+        for screen in ["❯ [Pasted text +10 lines]\n", "❯ [pasted text]\n"] {
             assert_one_enter(screen).await;
         }
         // Foreign draft or CLI suggestion in the composer must NEVER receive Enter or a second paste.
@@ -4301,6 +4705,74 @@ Started background server.\n\
             composer_input(&polish_screen, "Inny tekst użytkownika ✨"),
             Some(ComposerInput::OtherInput)
         );
+    }
+
+    /// The text `scripted_send` types has six line breaks.
+    fn pasted(held: &str, below: &str) -> String {
+        format!("● Done.\n\n──────────── helper-one ──\n❯ {held}\n{RULE}\n  {below}\n")
+    }
+
+    #[tokio::test]
+    async fn a_long_paste_with_a_hint_below_the_box_gets_one_enter() {
+        let marker = "[Pasted text #3 +6 lines]";
+        for below in ["paste again to expand", "a line this server does not know"] {
+            assert_one_enter(&pasted(marker, below)).await;
+        }
+        // The box changed between the two looks: no key.
+        for next in [
+            pasted("[Pasted text #3 +6 lines] and one more thing", "paste again to expand"),
+            pasted("", "paste again to expand"),
+            SETUP_OFFER.to_owned(),
+        ] {
+            let (delivery, calls) = terminal_send(Some(false), vec![
+                ("terminal.get", terminal("idle", 3)),
+                ("terminal.read", json!({"text": pasted(marker, "paste again to expand")})),
+                ("hello", hello(true)),
+                ("terminal.get", terminal("idle", 3)),
+                ("terminal.read", json!({"text": next})),
+            ]).await;
+            assert_eq!(delivery.started, Some(false));
+            assert_eq!(typed(&calls), 1, "the first send alone");
+        }
+    }
+
+    #[test]
+    fn only_a_box_with_nothing_but_the_typed_text_is_submitted() {
+        let lines = |count: usize| "word\n".repeat(count) + "end";
+        let own = |held: &str, text: &str| {
+            let screen = pasted(held, "paste again to expand");
+            assert_eq!(holds_only(&screen, text, text), box_holds(&screen, text, text), "{screen}");
+            holds_only(&screen, text, text)
+        };
+        assert!(own("[Pasted text #1 +66 lines]", &lines(66)));
+        assert!(own("[Pasted text #12]", "one long line"));
+        for other in [
+            "[Pasted text #1 +12 lines]",
+            "[Pasted text #1 +66 lines] wait",
+            "wait [Pasted text #1 +66 lines]",
+            "[Pasted text #1 +66 lines][Pasted text #2 +66 lines]",
+            "[Pasted text #1 +66 lines]\n  and a second line",
+            "[Pasted text #1 +many lines]",
+            "",
+            "word",
+        ] {
+            assert!(!own(other, &lines(66)), "{other}");
+        }
+        assert!(own("Restart the build and tell\n  me how it went.", "Restart the build and tell me how it went."));
+        assert!(!own("Restart the build and tell\n  me how it went. Not now.", "Restart the build and tell me how it went."));
+        // The message alone, without the notes this server typed behind it.
+        let message = pasted("Stop the server.", "paste again to expand");
+        assert!(holds_only(&message, "Stop the server.\n\n[Note] More.", "Stop the server."));
+        assert!(!holds_only(&message, "Stop the server.\n\n[Note] More.", "Stop the build."));
+        // A menu below the box, and a box without its lower border.
+        let menu = pasted("[Pasted text #1 +66 lines]", "Enter to confirm · Esc to cancel");
+        let open = format!("{RULE}\n❯ [Pasted text #1 +66 lines]\n");
+        for screen in [menu, open] {
+            assert!(!holds_only(&screen, &lines(66), &lines(66)), "{screen}");
+        }
+        // Without borders, text beside the marker is not ours either.
+        assert!(box_holds("❯ [Pasted text +66 lines]\n", &lines(66), &lines(66)));
+        assert!(!box_holds("❯ [Pasted text +66 lines] wait\n", &lines(66), &lines(66)));
     }
 
     const AUTO_MODE_SETUP_SCREEN: &str = "\
@@ -4429,6 +4901,7 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
             ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN})),
             ("hello", hello(true)),
             ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN, "complete": true})),
             ("terminal.keys", json!({"status": "idle", "turn": 3})),
             ("terminal.get", terminal("idle", 3)),
             ("terminal.read", json!({"text": empty_claude})),
@@ -4440,7 +4913,7 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
         assert_eq!(key_calls.len(), 1);
         assert_eq!(key_calls[0]["params"]["keys"], json!(["esc"]));
         assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 2);
-        assert_eq!(calls[9]["params"]["if"], "idle");
+        assert_eq!(calls[10]["params"]["if"], "idle");
     }
 
     #[tokio::test]
@@ -4469,6 +4942,7 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
             ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN})),
             ("hello", hello(true)),
             ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN, "complete": true})),
             ("terminal.keys", json!({"status": "idle", "turn": 3})),
             ("terminal.get", terminal("idle", 3)),
             ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN})),
@@ -4529,6 +5003,7 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
                 ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN, "complete": true})),
                 ("hello", hello(true)),
                 ("terminal.get", terminal("idle", 3)),
+                ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN, "complete": true})),
                 ("terminal.keys", json!({"status": "idle", "turn": 3})),
                 ("terminal.get", terminal("idle", 3)),
                 ("terminal.read", json!({"text": empty_claude, "complete": true})),
@@ -4555,6 +5030,7 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
                 ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN, "complete": true})),
                 ("hello", hello(true)),
                 ("terminal.get", terminal("idle", 3)),
+                ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN, "complete": true})),
                 ("terminal.keys", json!({"status": "idle", "turn": 3})),
                 ("terminal.get", terminal("idle", 3)),
                 ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN, "complete": true})),
@@ -4572,45 +5048,18 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
     }
 
     #[tokio::test]
-    async fn precheck_unreadable_or_incomplete_screen_still_sends_and_working_or_opencode_skips_read() {
-        // Unreadable (RPC error) and incomplete screen keep today's behaviour and still send.
+    async fn an_unreadable_screen_holds_and_opencode_needs_no_look() {
+        // Nothing is known about a screen that cannot be read, so nothing is typed.
         for read_reply in [
             json!({"error": {"message": "read failed", "data": {"kind": "unavailable"}}}),
             json!({"text": AUTO_MODE_SETUP_SCREEN, "complete": false}),
         ] {
-            let (result, calls) = scripted_send(
-                vec![
-                    ("terminal.read", read_reply),
-                    ("terminal.send", json!({"status": "working", "started": true, "turn": 3})),
-                ],
-                Duration::ZERO,
-                |_| true,
-            )
-            .await;
+            let (result, calls) = scripted_send(vec![("terminal.read", read_reply)], Duration::ZERO, |_| true).await;
             let delivery = result.unwrap();
-            assert_eq!(delivery.started, Some(true));
-            assert!(delivery.blocked_window.is_none());
-            assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 1);
+            assert!(delivery.blocked_before_send);
+            assert_eq!(delivery.blocked_window, Some(BlockedWindow::Unreadable));
+            assert_eq!(typed(&calls), 0);
         }
-
-        // Working terminal skips pre-send terminal.read completely.
-        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
-        let server = tokio::spawn(async move {
-            let mut stream = BufReader::new(connections.recv().await.unwrap());
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            let req: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(req["method"], "terminal.send");
-            let reply = json!({"jsonrpc":"2.0","id":req["id"],"result":{"status":"working","started":true,"turn":3}});
-            stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
-        });
-        let working_agent: Terminal = serde_json::from_value(terminal("working", 3)).unwrap();
-        let sent = CONNECTIONS
-            .scope(connect, Core(PathBuf::new()).send_terminal(&working_agent, PROMPT, None))
-            .await
-            .unwrap();
-        assert_eq!(sent.delivery.started, Some(true));
-        server.await.unwrap();
 
         // OpenCode API terminal skips pre-send terminal.read completely.
         let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
@@ -4638,7 +5087,7 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
     }
 
     #[tokio::test]
-    async fn send_reviewed_prechecks_idle_and_skips_working() {
+    async fn send_reviewed_looks_first_in_every_state() {
         let role = crate::bot_agent_settings::ReviewedRole {
             bot: "bot-1".into(),
             core: "core-1".into(),
@@ -4678,9 +5127,16 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
         assert!(matches!(delivery.blocked_window, Some(BlockedWindow::Other { .. })));
         assert_eq!(server.await.unwrap(), vec!["terminal.read".to_owned()]);
 
-        // Working reviewed steer (`state = Some("working")`): skips terminal.read completely.
+        // Working reviewed steer (`state = Some("working")`): one look, then the steer.
         let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
         let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(connections.recv().await.unwrap());
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "terminal.read");
+            let reply = json!({"jsonrpc":"2.0","id":req["id"],"result":{"text":">\n","complete":true}});
+            stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
             let mut stream = BufReader::new(connections.recv().await.unwrap());
             let mut line = String::new();
             stream.read_line(&mut line).await.unwrap();

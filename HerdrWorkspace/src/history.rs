@@ -121,6 +121,9 @@ pub struct Item {
     is_user_message: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     client_message_id: Option<String>,
+    /// The list of steps the bot showed for this answer, or for a task that got none (`turn_steps`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<crate::turn_steps::View>,
 }
 
 #[derive(Serialize)]
@@ -604,6 +607,10 @@ impl History {
                        AND NOT EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=journal.id)
                        AND NOT EXISTS (SELECT 1 FROM journal WHERE answers_task=journal.id)
                        AND NOT EXISTS (SELECT 1 FROM bot_outbox WHERE task=journal.id)
+                       -- A recorded attempt is bound to its session and text. Another session or
+                       -- text needs a task of its own.
+                       AND ((address IS ?3 AND created_ms IS ?4 AND text=?6) OR NOT EXISTS (
+                            SELECT 1 FROM dispatch_attempts WHERE logical_delivery='task:'||journal.id))
                      RETURNING id",
                     params![
                         id,
@@ -1023,6 +1030,7 @@ impl History {
                 populate_task_files(db, &mut items)?;
                 populate_proposals(db, &mut items)?;
                 populate_reply_links(db, &mut items)?;
+                populate_plans(db, &mut items)?;
             }
             return Ok(Page {
                 items,
@@ -1046,6 +1054,7 @@ impl History {
             populate_task_files(db, &mut items)?;
             populate_proposals(db, &mut items)?;
             populate_reply_links(db, &mut items)?;
+            populate_plans(db, &mut items)?;
         }
         Ok(chronological_page_with_limit(items, limit))
     }
@@ -1732,7 +1741,10 @@ impl History {
     }
 
     fn expire_stale_person_pending_at(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
-        const EXPIRED: &str = "(bot_message=0 AND state = 'pending' AND created_at_ms <= ?1)
+        // A message held for an open window waits as long as that window is there.
+        const EXPIRED: &str = "(bot_message=0 AND state = 'pending' AND created_at_ms <= ?1
+                AND NOT EXISTS (SELECT 1 FROM journal held WHERE held.id=person_pending.task
+                    AND held.detail='Waiting for a window in the bot session to be closed.'))
             OR (state = 'delivering' AND COALESCE(claimed_at_ms, created_at_ms) <= ?2)";
         let waiting_cutoff = now_ms.saturating_sub(Self::PERSON_PENDING_TTL_MS);
         let delivery_cutoff = now_ms.saturating_sub(Self::PERSON_DELIVERING_TTL_MS);
@@ -2330,7 +2342,11 @@ pub(crate) fn migrate(
     // Keep the journal layout readable by the previous release on rollback.
     metadata.execute_batch(include_str!("migrate-dispatch-attempts.sql"))?;
     metadata.execute_batch(include_str!("migrate-helper-in-review-cleanup.sql"))?;
+    metadata.execute_batch(include_str!("migrate-bot-todo-waits.sql"))?;
     metadata.execute_batch(include_str!("migrate-bot-board.sql"))?;
+    metadata.execute_batch(include_str!("migrate-turn-steps.sql"))?;
+    metadata.execute_batch(include_str!("migrate-dialogs.sql"))?;
+    metadata.execute_batch(include_str!("migrate-trigger-refusals.sql"))?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;
     // Idempotent burst membership schema and hot-path indexes.
@@ -3414,7 +3430,15 @@ fn item(row: &Row<'_>) -> rusqlite::Result<Item> {
         answer_id: None,
         is_user_message: None,
         client_message_id: row.get(19)?,
+        plan: None,
     })
+}
+
+fn populate_plans(db: &Connection, items: &mut [Item]) -> rusqlite::Result<()> {
+    for item in items {
+        item.plan = crate::turn_steps::of_row(db, item.id, &item.kind)?;
+    }
+    Ok(())
 }
 
 fn populate_reply_links(db: &Connection, items: &mut [Item]) -> rusqlite::Result<()> {

@@ -459,6 +459,15 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 lines,
             });
         }
+        "helper_prompts" => return Ok(Action::Prompts),
+        "helper_choose" => {
+            let id = args.get("id").and_then(Value::as_i64).filter(|id| *id > 0).ok_or("Argument `id` must be a positive integer.")?;
+            let reason = match args.get("reason") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(required_str(args, "reason")?.to_owned()),
+            };
+            return Ok(Action::Choose { id, option: required_str(args, "option")?.to_owned(), reason });
+        }
         "helper_after" => {
             return Ok(Action::After {
                 name: required_str(args, "name")?.to_owned(),
@@ -633,6 +642,9 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         }
         "bot_settings_show" => cli::Ask::SettingsShow {
             bot: optional_str(args, "bot"),
+        },
+        "bot_session_renew" => cli::Ask::SessionRenew {
+            bot: required_str(args, "bot")?.to_owned(),
         },
         "bot_settings_models" => cli::Ask::SettingsModels {
             template: optional_str(args, "template"),
@@ -968,7 +980,21 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             id: required_id(args, "id")?,
             reason: required_str(args, "reason")?.to_owned(),
         },
-        "todo_dismiss" => cli::Ask::TodoDismiss { id: required_id(args, "id")? },
+        "todo_dismiss" => cli::Ask::TodoDismiss {
+            id: required_id(args, "id")?,
+            reason: optional_todo_arg(args, "reason")?,
+        },
+        "todo_wait" => cli::Ask::TodoWait {
+            id: required_id(args, "id")?,
+            what: optional_todo_arg(args, "for")?.ok_or("Argument `for` is required.")?,
+            next: optional_todo_arg(args, "next")?.ok_or("Argument `next` is required.")?,
+        },
+        "todo_edit" => cli::Ask::TodoEdit {
+            id: required_id(args, "id")?,
+            title: optional_todo_arg(args, "title")?,
+            detail: optional_todo_arg(args, "detail")?,
+            eta: optional_todo_arg(args, "eta")?,
+        },
         "board_post" => {
             let suggested_bots = match args.get("suggested_bots") {
                 None | Some(Value::Null) => Vec::new(),
@@ -1046,6 +1072,11 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 }),
             }
         }
+        "steps" => cli::Ask::Steps {
+            change: Box::new(
+                serde_json::from_value(args.clone()).map_err(|error| format!("Wrong arguments: {error}"))?,
+            ),
+        },
         "goal_status" => cli::Ask::GoalStatus,
         "mission_status" => cli::Ask::MissionStatus,
         "mission_board" => cli::Ask::MissionBoard,
@@ -1851,10 +1882,10 @@ fn tool_definitions_for(
         },
         {
             "name": "todo_dismiss",
-            "description": "Dismiss a task that no longer needs attention.",
+            "description": "Dismiss a task that no longer needs attention. Say why in `reason`.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"id": {"type": "integer", "minimum": 1}},
+                "properties": {"id": {"type": "integer", "minimum": 1}, "reason": {"type": "string"}},
                 "required": ["id"],
                 "additionalProperties": false
             }
@@ -2683,7 +2714,7 @@ fn tool_definitions_for(
         },
         {
             "name": "trigger_list",
-            "description": "List zero-token server triggers, their remediation scopes, and circuit-breaker status.",
+            "description": "List zero-token server triggers, their remediation scopes, circuit-breaker status, and refused remote webhook requests.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -2702,7 +2733,7 @@ fn tool_definitions_for(
                         "type": "string",
                         "enum": ["github", "health_probe", "routine_escalation", "webhook", "page_watch", "email"]
                     },
-                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path}). page_watch takes {watch, url, ...}: {watch:'page_change', url} fires when the page's visible text changes; {watch:'text_appears', url, text}; {watch:'json_value', url, field:'data.price'}; {watch:'new_items', url, items:'data.issues' (or '' for a top-level array), id_field:'id'}; {watch:'feed', url} for new RSS/Atom entries. page_watch polls every 600s by default (minimum 60); to watch a private page or API add auth_entry:'watch <host> [label]' (a Vault entry the person saved, whose value is '<https URL prefix> <token>'; the token is only sent to URLs under that prefix on that exact host and port, https only, redirects not followed; the token is sent as a bearer token, or as written if it is 'Header-Name: value'). github watch may be 'ci_failure', 'ci_success' (all checks on the PR head or git_ref finished green, reported once per commit), 'pr_review_comments', 'merge_conflict' or 'labeled_issues'. webhook takes {} or {filters: [{field:'data.team.key', equals:'PAY'}]} (all must match; dotted paths into the delivery body, array indexes allowed) and optionally accept_sources: ['sb-codejob','diskwatch'] (only events whose top-level `source` field, or first summary or message line `source: X`, names one of these wake the owner; others are answered 202 and recorded as ignored, with no turn) and verifies GitHub, Sentry, Linear, PagerDuty and Microsoft Teams outgoing-webhook signatures; paste the provider's signing secret (Teams: its security token) as webhook_secret. email reads an IMAP mailbox read-only over TLS and records one event per new message: {host:'imap.gmail.com', port:993, username, password_entry:'imap <host> [label]' (the person saves the app password directly in the Vault under exactly that name, e.g. 'imap imap.gmail.com work'; bots cannot request, fill or read such entries, and it is only ever sent to that host), mailbox:'INBOX', from:['*@customer.com','ana@example.com'] (empty = anyone), subject_contains?, require_authenticated:true (skips mail unless the receiving server's topmost Authentication-Results show dmarc=pass, or dkim/spf passing for the From domain; set false only for servers that add no such header)}; mail already there at setup counts as seen, polls every 120s by default, and a refused sign-in pauses the trigger. Any source may also take only_if: a plain-language condition (up to 300 characters, e.g. 'only customer complaints'); the owner checks each event against it and closes non-matching ones as not relevant, which costs a short model turn per event. Events reach the owner in batches: everything that arrives while a wake waits or the owner is in a turn joins that wake, so the owner gets one message per turn listing them (up to 30, the rest with trigger_events); daily_action_cap counts those turns, not events, and events past it wait for the next turn. Ordinary events for a sleeping owner wait (7 days or 500 per trigger) and arrive as one batch when it wakes. A webhook delivery whose body has a top-level \"quiet\": true (chat lines) waits for the fleet's quiet period (see `trigger_quiet`): the owner gets the burst as one batch once the trigger has been quiet; urgent events and steer events bypass that quiet period. Any trigger config may set \"steer\": true (or a webhook payload may carry top-level \"steer\": true) to opt into scoped mid-turn steer delivery: steer events always bypass quiet-period holds and wake an idle owner immediately; when the owner is mid-turn on the same trigger and chat/channel (`chatId`/`chat_jid`/`channel_id`), they inject immediately into the active turn; when the owner is mid-turn on a different chat or channel (including SwarmHub human chat, another chatId, check-ins, missions, helpers, or exchanges), they queue cleanly behind the active turn without blocking matching-chat steers and deliver immediately once the turn finishes. For sb-codejob* webhook sources, an ended timestamp over two hours old is recorded as suppressed. The first accepted completion opens a fixed 60-second window per trigger. Further completions wait until it closes. Up to five total use normal batching, and six or more send the followers together in a separate digest. Digest members are retained while they wait for delivery, and the full batch is available through trigger_events." },
+                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path}). page_watch takes {watch, url, ...}: {watch:'page_change', url} fires when the page's visible text changes; {watch:'text_appears', url, text}; {watch:'json_value', url, field:'data.price'}; {watch:'new_items', url, items:'data.issues' (or '' for a top-level array), id_field:'id'}; {watch:'feed', url} for new RSS/Atom entries. page_watch polls every 600s by default (minimum 60); to watch a private page or API add auth_entry:'watch <host> [label]' (a Vault entry the person saved, whose value is '<https URL prefix> <token>'; the token is only sent to URLs under that prefix on that exact host and port, https only, redirects not followed; the token is sent as a bearer token, or as written if it is 'Header-Name: value'). github watch may be 'ci_failure', 'ci_success' (all checks on the PR head or git_ref finished green, reported once per commit), 'pr_review_comments', 'merge_conflict' or 'labeled_issues'. webhook takes {} or {filters: [{field:'data.team.key', equals:'PAY'}]} (all must match; dotted paths into the delivery body, array indexes allowed) and optionally accept_sources: ['sb-codejob','diskwatch'] (only events whose top-level `source` field, or first summary or message line `source: X`, names one of these wake the owner; others are answered 202 and recorded as ignored, with no turn) and verifies GitHub, Sentry, Linear, PagerDuty and Microsoft Teams outgoing-webhook signatures; paste the provider's signing secret (Teams: its security token) as webhook_secret. A webhook path works only on the server itself unless remote: true is set in the config (default off; only by the trigger's owner or the main bot): then signed events are also accepted at the server's remote address. email reads an IMAP mailbox read-only over TLS and records one event per new message: {host:'imap.gmail.com', port:993, username, password_entry:'imap <host> [label]' (the person saves the app password directly in the Vault under exactly that name, e.g. 'imap imap.gmail.com work'; bots cannot request, fill or read such entries, and it is only ever sent to that host), mailbox:'INBOX', from:['*@customer.com','ana@example.com'] (empty = anyone), subject_contains?, require_authenticated:true (skips mail unless the receiving server's topmost Authentication-Results show dmarc=pass, or dkim/spf passing for the From domain; set false only for servers that add no such header)}; mail already there at setup counts as seen, polls every 120s by default, and a refused sign-in pauses the trigger. Any source may also take only_if: a plain-language condition (up to 300 characters, e.g. 'only customer complaints'); the owner checks each event against it and closes non-matching ones as not relevant, which costs a short model turn per event. Events reach the owner in batches: everything that arrives while a wake waits or the owner is in a turn joins that wake, so the owner gets one message per turn listing them (up to 30, the rest with trigger_events); daily_action_cap counts those turns, not events, and events past it wait for the next turn. Ordinary events for a sleeping owner wait (7 days or 500 per trigger) and arrive as one batch when it wakes. A webhook delivery whose body has a top-level \"quiet\": true (chat lines) waits for the fleet's quiet period (see `trigger_quiet`): the owner gets the burst as one batch once the trigger has been quiet; urgent events and steer events bypass that quiet period. Any trigger config may set \"steer\": true (or a webhook payload may carry top-level \"steer\": true) to opt into scoped mid-turn steer delivery: steer events always bypass quiet-period holds and wake an idle owner immediately; when the owner is mid-turn on the same trigger and chat/channel (`chatId`/`chat_jid`/`channel_id`), they inject immediately into the active turn; when the owner is mid-turn on a different chat or channel (including SwarmHub human chat, another chatId, check-ins, missions, helpers, or exchanges), they queue cleanly behind the active turn without blocking matching-chat steers and deliver immediately once the turn finishes. For sb-codejob* webhook sources, an ended timestamp over two hours old is recorded as suppressed. The first accepted completion opens a fixed 60-second window per trigger. Further completions wait until it closes. Up to five total use normal batching, and six or more send the followers together in a separate digest. Digest members are retained while they wait for delivery, and the full batch is available through trigger_events." },
                     "webhook_secret": { "type": "string", "description": "webhook only: the provider's signing secret (12+ characters). Omit to have SwarmHub generate one for senders that let you choose it." },
                     "remediation_scope": {
                         "type": "string",
@@ -2748,6 +2779,35 @@ fn tool_definitions_for(
             }
         }
     ]);
+    // Outside the list above, which is at the recursion limit of `json!`.
+    tools.as_array_mut().unwrap().push(json!({
+        "name": "steps",
+        "description": "Show the person your plan as a live list in the chat: for work with 3+ parts or longer than a minute, not for a quick answer. Start with `intro` and `steps`, in the language of the person's last message and in plain words: what they get, no commands, files, code words or secrets. Step 1 becomes current. Then one call per change: `done` makes the next step current. Mark a step done only when it really is. When the plan changes, send `steps` again: finished steps with the same words stay finished.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "intro": {"type": "string", "description": "One sentence: what the person gets."},
+                "steps": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 8},
+                "done": {"type": "array", "items": {"type": "integer"}},
+                "failed": {"type": "array", "items": {"type": "integer"}},
+                "skipped": {"type": "array", "items": {"type": "integer"}},
+                "current": {"type": "integer"}
+            },
+            "additionalProperties": false
+        }
+    }));
+    tools.as_array_mut().unwrap().push(json!({
+        "name": "bot_session_renew",
+        "description": "Main bot only: end a bot's idle session so that its next message starts a new one with the saved settings, for example after a change of template. The chat, open work and queued messages stay. Refused while the bot works or a dialog is open.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bot": { "type": "string", "description": "Bot name or id." }
+            },
+            "required": ["bot"],
+            "additionalProperties": false
+        }
+    }));
     tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
     if include_episodic_memory {
         tools
@@ -2755,7 +2815,9 @@ fn tool_definitions_for(
             .unwrap()
             .extend(crate::episodic_memory::mcp_definitions());
     }
+    tools.as_array_mut().unwrap().extend(super::todo_waits::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::gcal_integration::mcp_definitions());
+    tools.as_array_mut().unwrap().extend(super::dialogs::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::gdrive_integration::tool_definitions());
     tools.as_array_mut().unwrap().extend(crate::gmail_integration::mcp_definitions_for_caps(
         include_gmail_read,
@@ -2925,7 +2987,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 123);
+        assert_eq!(tools.len(), 129);
 
         let listed_none = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
@@ -2942,7 +3004,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(none_names.len(), 117);
+        assert_eq!(none_names.len(), 123);
         for omitted in [
             "gmail_search",
             "gmail_read",
@@ -2969,7 +3031,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 118);
+        assert_eq!(draft_names.len(), 124);
         assert!(draft_names.contains(&"gmail_draft"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
@@ -2990,7 +3052,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 119);
+        assert_eq!(send_only_names.len(), 125);
         assert!(send_only_names.contains(&"gmail_draft"));
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
@@ -3006,6 +3068,8 @@ mod tests {
             "playbook_disable",
             "todo_add_plan",
             "todo_review",
+            "todo_wait",
+            "todo_edit",
             "gcal_calendars",
             "gcal_events",
             "gcal_freebusy",
@@ -3064,6 +3128,7 @@ mod tests {
             "bot_rights_set",
             "bot_settings_show",
             "bot_settings_models",
+            "bot_session_renew",
             "bot_settings_set",
             "bot_delivery_read",
             "bot_ask",
@@ -3098,6 +3163,8 @@ mod tests {
             "helper_start",
             "helper_list",
             "helper_read",
+            "helper_prompts",
+            "helper_choose",
             "helper_after",
             "helper_send",
             "helper_stop",
@@ -3307,7 +3374,18 @@ mod tests {
             ),
             ("todo_done", json!({"id":8}), TodoDone { id: 8 }),
             ("todo_fail", json!({"id":8,"reason":"Blocked"}), TodoFail { id: 8, reason: "Blocked".into() }),
-            ("todo_dismiss", json!({"id":8}), TodoDismiss { id: 8 }),
+            ("todo_dismiss", json!({"id":8}), TodoDismiss { id: 8, reason: None }),
+            ("todo_dismiss", json!({"id":8,"reason":"Obsolete"}), TodoDismiss { id: 8, reason: Some("Obsolete".into()) }),
+            (
+                "todo_wait",
+                json!({"id":8,"for":"Alice's answer","next":"2031-05-04"}),
+                TodoWait { id: 8, what: "Alice's answer".into(), next: "2031-05-04".into() },
+            ),
+            (
+                "todo_edit",
+                json!({"id":8,"detail":"New words"}),
+                TodoEdit { id: 8, title: None, detail: Some("New words".into()), eta: None },
+            ),
             (
                 "board_post",
                 json!({
@@ -3345,6 +3423,11 @@ mod tests {
                 },
             ),
             ("board_claim", json!({"id": 4}), BoardClaim { id: 4 }),
+            (
+                "steps",
+                json!({"done": [2]}),
+                Steps { change: Box::new(crate::turn_steps::Change { done: vec![2], ..Default::default() }) },
+            ),
             (
                 "board_release",
                 json!({"id": 4, "reason": "Wrong owner"}),
@@ -3395,6 +3478,8 @@ mod tests {
             ("todo_start", json!({"id":8,"force":"true"})),
             ("todo_done", json!({"id":0})),
             ("todo_fail", json!({"id":8})),
+            ("todo_wait", json!({"id":8,"for":"Alice"})),
+            ("todo_wait", json!({"id":8,"next":"2031-05-04"})),
         ] {
             assert!(parse_tool_call(name, &args).is_err());
         }
@@ -4105,6 +4190,11 @@ mod tests {
 
         // Parse validation tests.
         assert!(parse_tool_call("bot_settings_set", &json!({"bot": "Shop"})).is_err());
+        assert!(parse_tool_call("bot_session_renew", &json!({})).is_err());
+        assert_eq!(
+            parse_tool_call("bot_session_renew", &json!({"bot": "Shop"})).unwrap(),
+            Action::Bot(cli::Ask::SessionRenew { bot: "Shop".into() })
+        );
         assert!(
             parse_tool_call("bot_settings_set", &json!({"bot": "Shop", "sleeping": "yes"})).is_err()
         );

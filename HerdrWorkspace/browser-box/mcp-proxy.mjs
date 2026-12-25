@@ -25,6 +25,7 @@ import {
   formatFileUploadFallbackResult,
   resolveBoxFilePaths,
 } from "./file-upload.mjs";
+import { heldBack } from "./protected-fields.mjs";
 
 export { formatFileUploadFallbackResult, resolveBoxFilePaths };
 
@@ -608,7 +609,31 @@ export async function performChromeUiAction(args = {}, options = {}) {
   }
 }
 
+/** Every text in a tool's answer, with the way to put its checked form back; pictures are left alone. */
+function textsOf(node, out = []) {
+  if (!node || typeof node !== "object") return out;
+  for (const key of Object.keys(node)) {
+    if (typeof node[key] === "string") {
+      if (key === "type" || key === "mimeType" || (key === "data" && node.type === "image")) continue;
+      out.push({ text: node[key], put: (text) => (node[key] = text) });
+    } else textsOf(node[key], out);
+  }
+  return out;
+}
+
+/** The rows of `browser_tabs` list: index, current, url. */
+export function parseTabs(text) {
+  const tabs = [];
+  for (const line of String(text || "").split("\n")) {
+    const row = /^- (\d+):( \(current\))? \[.*\]\((.*?)\)(?: \[.*\])?$/.exec(line.trim());
+    if (row) tabs.push({ index: Number(row[1]), current: Boolean(row[2]), url: row[3] });
+  }
+  return tabs;
+}
+
 export function startMcpProxy(options = {}) {
+  // Chrome mode: Playwright's tools as they are, with only their answers checked.
+  const protectOnly = Boolean(options.protectOnly);
   const command = options.command || process.env.PLAYWRIGHT_MCP || "/usr/local/bin/playwright-mcp";
   const filesDir = options.filesDir || process.env.SWARMHUB_FILES_DIR || "/files";
   let hasFilesDir = false;
@@ -641,12 +666,61 @@ export function startMcpProxy(options = {}) {
 
   const child = spawn(command, args, {
     stdio: ["pipe", "pipe", "pipe"],
+    ...(options.childEnv ? { env: options.childEnv } : {}),
     ...(hasFilesDir ? { cwd: filesDir } : {}),
   });
   child.stderr.on("data", (chunk) => errOut.write(chunk));
 
   const toolsListIds = new Set();
   const pendingFileUploads = new Map();
+  const calls = new Map(); // Tool calls in flight: what their answer must be checked against.
+  const ownCalls = new Map(); // Calls this proxy made itself.
+  let ownSeq = 0;
+
+  /** Tells box-init that a bot is using the browser, so the pages are drawn (`rest_drawing`). */
+  function markUse() {
+    const file = process.env.SWARMHUB_USE_FILE;
+    if (file) fs.appendFile(file, ".", () => {});
+  }
+  const using = setInterval(() => calls.size > 0 && markUse(), 5000); // A long call is a use too.
+  using.unref();
+  child.on("exit", () => clearInterval(using));
+
+  /** Asks Playwright itself, so the tabs are numbered as the bot sees them. */
+  function listTabs(timeoutMs = 4000) {
+    return new Promise((resolve) => {
+      const id = `swarmhub-own-${++ownSeq}`;
+      const done = (msg) => {
+        clearTimeout(timer);
+        ownCalls.delete(id);
+        const texts = msg?.result?.isError ? [] : msg?.result?.content || [];
+        resolve(texts.flatMap((item) => parseTabs(item?.text)));
+      };
+      const timer = setTimeout(done, timeoutMs, null);
+      ownCalls.set(id, done);
+      writeChild({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "browser_tabs", arguments: { action: "list" } } });
+    });
+  }
+
+  /** Sends Playwright's answer on without protected values, or holds it back and says why. */
+  async function writeChecked(msg) {
+    const idKey = msg.id !== undefined && msg.id !== null ? JSON.stringify(msg.id) : null;
+    const call = (idKey && calls.get(idKey)) || { tool: "", since: Date.now() };
+    if (idKey) calls.delete(idKey);
+    const found = textsOf(msg.result ?? msg.error ?? msg.params);
+    let checked = null;
+    let reason = "the check did not answer";
+    try {
+      checked = await postControl(controlPort, "/protect", { ...call, texts: found.map((f) => f.text) }, 15000);
+      if (checked?.reason) reason = checked.reason;
+    } catch {}
+    if (checked?.ok && Array.isArray(checked.texts) && checked.texts.length === found.length) {
+      found.forEach((f, i) => f.put(checked.texts[i]));
+      writeClient(msg);
+    } else if (idKey) {
+      sendToolResult(msg.id, heldBack(reason), true);
+    }
+  }
   const swallowedFileUploadIds = new Set();
 
   function trackSwallowedId(idKey) {
@@ -677,6 +751,7 @@ export function startMcpProxy(options = {}) {
 
   function sendToolContent(id, content, isError = false) {
     if (id === undefined || id === null) return;
+    calls.delete(JSON.stringify(id));
     writeClient({
       jsonrpc: "2.0",
       id,
@@ -711,7 +786,7 @@ export function startMcpProxy(options = {}) {
     }
 
     if (originalReply) {
-      writeClient(originalReply);
+      await writeChecked(originalReply);
       return;
     }
 
@@ -728,7 +803,11 @@ export function startMcpProxy(options = {}) {
     try {
       msg = JSON.parse(line);
     } catch {
-      output.write(line + "\n");
+      errOut.write("mcp-proxy: dropped a line that is not JSON\n"); // It could not be checked.
+      return;
+    }
+    if (msg && ownCalls.has(msg.id)) {
+      ownCalls.get(msg.id)(msg);
       return;
     }
     const idKey = msg && msg.id !== undefined && msg.id !== null ? JSON.stringify(msg.id) : null;
@@ -742,15 +821,15 @@ export function startMcpProxy(options = {}) {
       if (entry.timer) clearTimeout(entry.timer);
       const isFailure = Boolean(msg.error || msg.result?.isError);
       if (!isFailure) {
-        output.write(line + "\n");
+        writeChecked(msg);
         return;
       }
-      runFileUploadFallback(entry, msg).catch(() => writeClient(msg));
+      runFileUploadFallback(entry, msg).catch(() => writeChecked(msg));
       return;
     }
     if (idKey && toolsListIds.has(idKey)) {
       toolsListIds.delete(idKey);
-      if (msg.result && Array.isArray(msg.result.tools)) {
+      if (!protectOnly && msg.result && Array.isArray(msg.result.tools)) {
         const existing = new Set(msg.result.tools.map((t) => t?.name));
         for (const extra of EXTRA_TOOLS) {
           if (!existing.has(extra.name)) {
@@ -759,6 +838,10 @@ export function startMcpProxy(options = {}) {
         }
       }
       writeClient(msg);
+      return;
+    }
+    if ((idKey && calls.has(idKey)) || msg?.method === "notifications/message") {
+      writeChecked(msg);
       return;
     }
     output.write(line + "\n");
@@ -782,6 +865,22 @@ export function startMcpProxy(options = {}) {
     if (msg && msg.method === "tools/call") {
       const name = msg.params?.name;
       const toolArgs = msg.params?.arguments || {};
+      markUse();
+      if (msg.id !== undefined && msg.id !== null) {
+        calls.set(JSON.stringify(msg.id), {
+          tool: String(name || ""),
+          since: Date.now(),
+          ...(typeof toolArgs.filename === "string" ? { filename: toolArgs.filename } : {}),
+        });
+      }
+      // The page's own script may remove a field it reads: learn the values before it runs.
+      if (name === "browser_evaluate") {
+        await postControl(controlPort, "/protect", { tool: name, since: Date.now(), texts: [] }, 10000).catch(() => {});
+      }
+      if (protectOnly) {
+        writeChild(msg);
+        return;
+      }
 
       if (name === "browser_narrate") {
         const status = typeof toolArgs.status === "string" ? toolArgs.status : "";
@@ -800,6 +899,13 @@ export function startMcpProxy(options = {}) {
         const payload = { username };
         if (toolArgs.tab !== undefined && toolArgs.tab !== null) {
           payload.tab = toolArgs.tab;
+        }
+        const tabs = await listTabs();
+        const wanted = payload.tab === undefined ? tabs.find((t) => t.current) : tabs.find((t) => t.index === payload.tab);
+        if (wanted) payload.listedTab = { index: wanted.index, url: wanted.url };
+        else if (tabs.length > 0) {
+          sendToolResult(msg.id, `Could not fill saved login: tab ${payload.tab} does not exist (${tabs.length} open).`, true);
+          return;
         }
         try {
           const res = await postControl(controlPort, "/fill-saved-login", payload, 12000);
@@ -930,7 +1036,22 @@ export function startMcpProxy(options = {}) {
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const child = startMcpProxy();
+  let options = {};
+  if (process.env.SWARMHUB_MODE === "remote-chrome") {
+    // The person's own Chrome: the same guard, in this process, between Playwright and the bridge's socket.
+    // The endpoint holds the session's secret, so it goes on in the environment only, never in argv.
+    const { startVisualProxy } = await import("./cdp-visual.mjs");
+    const endpoint = new URL(process.env.PLAYWRIGHT_MCP_CDP_ENDPOINT);
+    const guard = await startVisualProxy({ protectOnly: true, upstreamPort: Number(endpoint.port), listenPort: 0, controlPort: 0 });
+    endpoint.port = String(guard.cdpPort);
+    options = {
+      protectOnly: true,
+      args: ["--caps", "vision"],
+      controlPort: guard.controlPort,
+      childEnv: { ...process.env, PLAYWRIGHT_MCP_CDP_ENDPOINT: endpoint.href },
+    };
+  }
+  const child = startMcpProxy(options);
   const stop = () => {
     try {
       child.kill("SIGTERM");

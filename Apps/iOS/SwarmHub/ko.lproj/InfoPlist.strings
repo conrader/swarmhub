@@ -1,4 +1,4 @@
 /* SwarmHub localization (ko) — InfoPlist.strings */
 
 "NSCameraUsageDescription" = "SwarmHub for Mac에 표시된 QR 코드를 스캔하여 워크스페이스에 연결합니다.";
-"NSMicrophoneUsageDescription" = "음성 메모와 회의를 녹음하여 전사하고 Second Brain에 저장합니다.";
+"NSMicrophoneUsageDescription" = "채팅 음성 메시지와 회의를 녹음하여 전사합니다.";

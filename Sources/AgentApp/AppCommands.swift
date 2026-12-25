@@ -16,7 +16,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
     case settings, integrations, newAgent, newGroup, importTemplate, quickSwitcher, activity
     case toggleSidebar, toggleInfo, hiddenChats, liveTerminals
     case overview, todos, media, members, model, team, routines, skills
-    case previousChat, nextChat, agentSettings, stopResponse, keyboardShortcuts
+    case previousChat, nextChat, agentSettings, voiceMessage, stopResponse, keyboardShortcuts
 
     var id: Self { self }
     var title: String {
@@ -43,6 +43,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .previousChat: L10n.tr("Previous Chat")
         case .nextChat: L10n.tr("Next Chat")
         case .agentSettings: L10n.tr("Bot Settings…")
+        case .voiceMessage: L10n.tr("Voice Message")
         case .stopResponse: L10n.tr("Stop Answer")
         case .keyboardShortcuts: L10n.tr("Keyboard Shortcuts…")
         }
@@ -68,6 +69,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .skills: AgentInfoTab.skills.symbol
         case .previousChat: "arrow.up"
         case .nextChat: "arrow.down"
+        case .voiceMessage: "mic"
         case .stopResponse: "stop.circle"
         case .keyboardShortcuts: "keyboard"
         }
@@ -78,7 +80,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .newAgent, .newGroup, .importTemplate: "File"
         case .toggleSidebar, .toggleInfo, .hiddenChats, .liveTerminals, .overview, .todos, .media, .members, .model, .team, .routines, .skills: "View"
         case .quickSwitcher, .activity, .previousChat, .nextChat: "Navigate"
-        case .agentSettings, .stopResponse: "Chat"
+        case .agentSettings, .voiceMessage, .stopResponse: "Chat"
         }
     }
     var key: KeyEquivalent {
@@ -103,13 +105,14 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .skills: "7"
         case .previousChat: .upArrow
         case .nextChat: .downArrow
+        case .voiceMessage: "m"
         case .stopResponse: "."
         case .keyboardShortcuts: "/"
         }
     }
     var modifiers: EventModifiers {
         switch self {
-        case .activity, .integrations, .newGroup, .importTemplate, .toggleInfo, .hiddenChats: [.command, .shift]
+        case .activity, .integrations, .newGroup, .importTemplate, .toggleInfo, .hiddenChats, .voiceMessage: [.command, .shift]
         case .toggleSidebar: [.command, .control]
         case .previousChat, .nextChat, .agentSettings, .liveTerminals: [.command, .option]
         default: .command
@@ -158,6 +161,10 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .members: return store.selectedGroup != nil
         case .toggleInfo: return store.selectedGroup != nil || store.selectedBot != nil
         case .liveTerminals: return store.selectedBot != nil || !store.herdrServers.isEmpty
+        case .voiceMessage:
+            return store.voiceMessage.isRecording
+                || store.voiceMessage.hasPendingRecording
+                || (!store.voiceMessage.isBusy && store.currentVoiceMessageTarget() != nil)
         case .stopResponse: return store.openConversation.map(store.canStop(in:)) == true
         case .previousChat, .nextChat: return store.visibleChatCount > 1
         default: return true
@@ -210,6 +217,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .previousChat: store.moveChatSelection(by: -1)
         case .nextChat: store.moveChatSelection(by: 1)
         case .agentSettings: store.editingBot = store.selectedBot
+        case .voiceMessage: Task { @MainActor in await store.toggleVoiceMessageFromShortcut() }
         case .stopResponse: store.stop()
         default: break
         }
@@ -268,6 +276,7 @@ struct AppCommands: Commands {
         CommandMenu(L10n.tr("Chat")) {
             command(.agentSettings)
             Divider()
+            command(.voiceMessage)
             command(.stopResponse)
         }
         CommandGroup(replacing: .help) {

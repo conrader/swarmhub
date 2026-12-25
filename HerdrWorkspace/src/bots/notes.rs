@@ -30,13 +30,13 @@ pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks
 pub(crate) const DECISION_LOG: &str = "- Decide routine ambiguities yourself; record each in one line (reply or `mission_note`): \"Decided: WHAT, because WHY; if wrong: COST\".\n";
 pub(crate) const RULINGS: &str = "- Beyond the yeses above, ask only about the irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan.\n";
 /// Static sender guidance. Never truncate the recipient's copy of an approval.
-const HANDOFF_TEMPLATE: &str = "delegate, reports back. <=900 chars: TASK | APPROVAL (verbatim scope, approver, ref, explicit exclusions or none) | TARGET | CONTEXT REF (workspace file or SwarmHub Page path, never paste raw logs/diffs) | DONE WHEN. Never infer or widen consent.";
+const HANDOFF_TEMPLATE: &str = "delegate, reports back. <=900 chars: TASK | APPROVAL (verbatim scope, approver, ref, explicit exclusions or none) | TARGET | CONTEXT REF (workspace file or Page path, never paste raw logs/diffs) | DONE WHEN. Never infer or widen consent.";
 
 /// Fan-out & helper-first rule, folded into the helper line: keep main turns lean, fast human replies (<20s), offload on step 1, parallelize, a worktree each, no stash, a build cap.
-const FAN_OUT: &str = "Keep main turns lean (<20 tool calls); reply <20s (no inline web/CLI/`npx` scans) — offload step 1 to parallel `--worktree` helpers (`--worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. --worktree for code, no git stash, ≤2 release builds/host.";
+const FAN_OUT: &str = "Keep main turns lean (<20 tool calls); reply <20s (no inline web/CLI scans): offload step 1 to parallel helpers (`--worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. --worktree for code, no git stash, ≤2 release builds/host.";
 
-pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, no re-review on CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME` (it checks your checkout). The merge still follows your autonomy rules; PASS is not permission to merge.\n\
-- Every `choices` card names `recommended: OPTION`. SwarmHub never clicks or auto-answers a card for the person — wait for their reply. When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply (incl. cancelled/replaced `draft`s): `bot card withdraw ID WHY` (`bot card list`); 24h expiry unless `bot card keep ID`.\n";
+pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME`. The merge still follows your autonomy rules; PASS is not permission to merge.\n\
+- Every `choices` card names `recommended: OPTION`. SwarmHub never clicks or auto-answers a card for the person — wait for their reply. When your situation changes (new version, decided elsewhere), withdraw cards that no longer apply (incl. cancelled/replaced `draft`s): `bot card withdraw ID WHY` (`bot card list`); 24h expiry unless `bot card keep ID`.\n";
 
 /// A reply that holds a `choices` card with both a `default:` and a `deadline:` line: by the standing note, a
 /// question that blocks work. The app checks the default names an option; here the two lines are enough.
@@ -166,6 +166,9 @@ pub(crate) fn standing(
     standing_with_playbooks(bot, cmd, fleet_configured, policy, connected_ais, &[])
 }
 
+/// When a bot shows its plan in the chat (`turn_steps`).
+const STEPS: &str = "- Work with 3+ parts or over a minute: first show a plan with MCP `steps` (`bot steps`), plainly, in the language of the person's last message. Tick only what is done.\n";
+
 /// What a bot's agent reads once, with its first task: how to behave towards the person, and the commands.
 /// Kept free of volatile per-launch state (active/sleeping peers, Browser Box holder, standing mission)
 /// so Standing instructions + `notes::standing_with_playbooks` stay byte-identical across rotated sessions
@@ -199,15 +202,16 @@ pub(crate) fn standing_with_playbooks(
         "{STANDING_LEAD} \"{}\"] These hold for this whole conversation.\n{permissions}{rules}{consent}{merging}",
         line(&bot.name),
     );
-    note.push_str("- End completed tasks with a `Verified:` line giving the check and result.\n");
+    note.push_str("- End completed tasks with a `Verified:` line: check and result.\n");
+    note.push_str(&STEPS.replace("{cmd}", cmd));
     if bot.may_message {
         note.push_str(&format!(
-            "- `swarmhub` MCP or shell (`{cmd} bot list`). Bot chat (including replies) is internal and it needs no yes from the person.\n  \
-             {cmd} bot ask NAME \"TEXT\"  ask; don't poll\n  \
-             {cmd} bot tell NAME \"TEXT\"  FYI, no answer\n  \
-             {cmd} bot handoff NAME \"TEXT\"  {HANDOFF_TEMPLATE}\n  \
-             {cmd} helper start --difficulty easy|medium|hard \"TASK\"  {FAN_OUT}\n  \
-             Never answer a tell (FYI) — not even to say \"noted\".\n"
+            "- `swarmhub` MCP or shell (`{cmd} bot list`). Bot chat (including replies) is internal; it needs no yes from the person.\n  \
+             {cmd} bot ask NAME \"TEXT\" ask; don't poll\n  \
+             {cmd} bot tell NAME \"TEXT\" FYI, no answer\n  \
+             {cmd} bot handoff NAME \"TEXT\" {HANDOFF_TEMPLATE}\n  \
+             {cmd} helper start --difficulty easy|medium|hard \"TASK\" {FAN_OUT}\n  \
+             Never answer a tell, not even with \"noted\".\n"
         ));
     } else {
         note.push_str(&format!(
@@ -216,11 +220,11 @@ pub(crate) fn standing_with_playbooks(
     }
     if bot.takes_initiative {
         note.push_str(&format!(
-            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, weekdays 9:00, `ci PR_URL`). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
+            "- Check-ins: MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, weekdays 9:00, `ci PR_URL`). Jobs (sb-codejob) and helpers report their end: no check-in for them, except one late backstop (~2x expected time) for a long job. `checkin list|cancel ID`.\n"
         ));
     }
     note.push_str(&format!(
-        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan`. Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Verify and close your own work with `todo_done`, use `todo_dismiss` for obsolete work, `todo_review` only for a check by a named bot, Jarvis or review helper, never the person, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain. Once daily when idle with open Todos, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
+        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan`. Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Verify and close your own work with `todo_done`, `todo_dismiss` obsolete work, `todo_review` only for a check by a named bot, Jarvis or review helper, never the person, `todo_wait` (what for, next check date) if it must wait, or `todo_fail` with a reason if blocked. After each closure or pause `todo_start` the next ready Todo until no actionable Todos remain. Daily when idle, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
     ));
     note.push_str("\n- Given a secret or asked to remember one? Run `vault request` or `vault propose` AND `playbook_upsert` now. Chrome/Vault key names only, never values. `playbook_verify` after success.");
     note.push_str("\n- Board: `board_list`/`board_claim` for unrouted messages, `wait_register` for expected ones (no secrets/private content).");
@@ -235,13 +239,14 @@ pub(crate) fn standing_with_playbooks(
     if bot.main {
         note.push_str(&format!("\n- When the person directly asks you to create a bot and does not require prior confirmation (honoring any confirmation-first policy in your instructions), create it immediately via MCP `bot_create` or `{cmd} bot create NAME --instructions TEXT` (no separate approval card)."));
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
-        note.push_str(&format!("\n- You can inspect and update any bot's settings (MCP bot_settings_show / bot_settings_models / bot_settings_set or `{cmd} bot settings show|models|set ...`) and integration rights for Gmail, Google Drive, Google Calendar, WhatsApp, Telegram, LINE, and WeChat (MCP bot_rights_show / bot_rights_set or `{cmd} bot rights show|set ...`)."));
+        note.push_str(&format!("\n- You can inspect and update any bot's settings (MCP bot_settings_show / bot_settings_models / bot_settings_set or `{cmd} bot settings show|models|set ...`), renew a bot's idle session (MCP bot_session_renew or `{cmd} bot renew BOT`), and manage integration rights for Gmail, Google Drive, Google Calendar, WhatsApp, Telegram, LINE, and WeChat (MCP bot_rights_show / bot_rights_set or `{cmd} bot rights show|set ...`)."));
         note.push_str(&format!("\n- When the person asks you to review, approve, or dismiss pending SwarmHub Inbox items (email drafts, skill/memory/note proposals, open bot cards), use MCP `inbox_list` / `inbox_approve` / `inbox_dismiss` or `{cmd} bot inbox list|approve|dismiss ...`."));
         note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals and peer messages. Direct person chats still work. `bot_list` marks sleepers.");
         if !full {
             note.push_str("\n- Hard brake (overrides Full/autonomy even with initiative off): unasked/peer actions that deploy, delete, spend, disclose secrets or send outside SwarmHub require the person's yes & tool gates.");
         }
     }
+    note.push_str("\n- `rm`: look first; one plain call, literal paths, no vars/globs/loops/chains. Blocked: leave it.");
     if bot.main && bot.takes_initiative {
         note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent stuck at a prompt, a helper that stopped silent, an unaccepted hand-off, an unreachable server, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply Effective Permissions, coordinate one owner and report the verified result. Only one bot asks the person per decision: never duplicate a peer's `choices` card; tell the peer when you put it in your chat.");
         note.push_str("\n- Proactively look for ways to improve how work gets done here (bot splits, check-ins, automation): change SwarmHub-internal settings that send nothing yourself (a ruling); propose the rest.");
@@ -425,6 +430,7 @@ pub(crate) fn todo_context_excluding(
     exclude_ids: &[i64],
 ) -> rusqlite::Result<String> {
     const SHOWN: usize = 6;
+    const WAITING_SHOWN: usize = 3;
     let mut items = super::todos::open_local(db, bot, 200)?;
     if !exclude_ids.is_empty() {
         items.retain(|t| !exclude_ids.contains(&t.id));
@@ -432,6 +438,11 @@ pub(crate) fn todo_context_excluding(
     if items.is_empty() {
         return Ok(String::new());
     }
+    let short = |value: &str, budget: usize| {
+        let single = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        super::rotation::clip_bytes(&single, budget)
+    };
+    let (waiting, items): (Vec<_>, Vec<_>) = items.into_iter().partition(|todo| todo.waiting.is_some());
     let mut text = format!("{TODO_LEAD} (use `todo_list` for the queue):");
     let blocked = items
         .iter()
@@ -441,10 +452,6 @@ pub(crate) fn todo_context_excluding(
         .iter()
         .filter(|todo| todo.status != "queued" || !todo.is_blocked());
     for todo in ready.take(SHOWN) {
-        let short = |value: &str, budget: usize| {
-            let single = value.split_whitespace().collect::<Vec<_>>().join(" ");
-            super::rotation::clip_bytes(&single, budget)
-        };
         text.push_str(&format!(
             "\n- #todo-{} [{}] {}",
             todo.id,
@@ -467,6 +474,12 @@ pub(crate) fn todo_context_excluding(
     }
     if items.len() - blocked > SHOWN {
         text.push_str("\n- More open tasks are available via `todo_list`.");
+    }
+    if !waiting.is_empty() {
+        text.push_str(&format!("\nWaiting ({}), not open work:", waiting.len()));
+        for todo in waiting.iter().take(WAITING_SHOWN) {
+            text.push_str(&format!("\n- {}", short(&super::todo_waits::line(todo, &short(&todo.title, 60)), 180)));
+        }
     }
     Ok(super::rotation::clip_bytes(
         &crate::secret_mask::mask(&text),
@@ -912,8 +925,8 @@ mod tests {
         let (_scratch, history) = testing::journal(&["Jarvis"]);
         let bot = testing::bot(&history, "Jarvis");
         let note = standing(&bot, "swarmhub-herdr", false, Autonomy::Balanced, &[]);
-        assert!(note.contains("Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job."));
-        assert!(note.contains("checkin cancel ID"));
+        assert!(note.contains("Jobs (sb-codejob) and helpers report their end: no check-in for them, except one late backstop (~2x expected time) for a long job."));
+        assert!(note.contains("checkin list|cancel ID"));
     }
 
     #[test]
@@ -929,7 +942,7 @@ mod tests {
                 "Keep main turns lean (<20 tool calls)",
                 "reply <20s",
                 "offload step 1",
-                "parallel `--worktree` helpers",
+                "parallel helpers",
                 "--worktree --after \"NEXT STEP\"",
                 "end turn",
                 "avoid `helper wait` in chat",
@@ -962,7 +975,7 @@ mod tests {
         assert!(template.chars().count() <= 900);
         for required in [
             "<=900 chars", "TASK", "APPROVAL", "verbatim scope", "approver", "ref", "explicit exclusions",
-            "TARGET", "CONTEXT REF", "workspace file", "SwarmHub Page path", "never paste raw logs/diffs",
+            "TARGET", "CONTEXT REF", "workspace file", "Page path", "never paste raw logs/diffs",
             "DONE WHEN", "Never infer or widen consent",
         ] {
             assert!(template.contains(required), "missing {required}");
@@ -1003,12 +1016,13 @@ mod tests {
             "Track every task as a Todo. Check `todo_list`.",
             "`todo_add` with `active: true`",
             "in_progress first, then unblocked queued by sort_order and id",
-            "`todo_dismiss` for obsolete work",
+            "`todo_dismiss` obsolete work",
             "`todo_review` only for a check by a named bot, Jarvis or review helper, never the person",
+            "`todo_wait` (what for, next check date) if it must wait",
             "`todo_fail` with a reason if blocked",
-            "immediately take the next ready Todo with `todo_start`",
+            "`todo_start` the next ready Todo",
             "until no actionable Todos remain",
-            "Once daily when idle with open Todos, audit `todo_list` against verified reality",
+            "Daily when idle, audit `todo_list` against verified reality",
             "Verify and close your own work with `todo_done`",
             "swarmhub-herdr bot job submit KEY -",
             "bot completion inbox",
@@ -1030,7 +1044,7 @@ mod tests {
         assert!(note.contains("Every `choices` card names `recommended: OPTION`"));
         assert!(note.contains("SwarmHub never clicks or auto-answers a card for the person — wait for their reply."));
         assert!(!note.contains("default:") && !note.contains("deadline: 45m") && !note.contains("SwarmHub sends"));
-        assert!(note.contains("When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply"));
+        assert!(note.contains("When your situation changes (new version, decided elsewhere), withdraw cards that no longer apply"));
         assert!(note.contains("bot card withdraw ID WHY") && note.contains("bot card keep ID"));
         assert!(note.contains("`draft`s") && note.contains("bot card list"));
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));
@@ -1102,7 +1116,7 @@ mod tests {
         let (_scratch, history) = testing::journal(&["Manager", "Writer"]);
         let all = super::super::all(&history.db().unwrap()).unwrap();
         let note = standing(&all[1], "swarmhub-herdr", false, Autonomy::Balanced, &[]);
-        assert!(note.contains("Never answer a tell (FYI) — not even to say \"noted\"."), "{note}");
+        assert!(note.contains("Never answer a tell, not even with \"noted\"."), "{note}");
         assert!(!autonomy_changed(Autonomy::Full).contains("Answer with one short sentence"));
     }
 
@@ -1323,7 +1337,6 @@ mod tests {
             assert!(note.contains("helper start --review") && note.contains("fix FAIL/CONCERNS"), "{note}");
             assert!(
                 note.contains("max 1/PR")
-                    && note.contains("no re-review on CONCERNS")
                     && note.contains("re-review only FAIL"),
                 "{note}"
             );

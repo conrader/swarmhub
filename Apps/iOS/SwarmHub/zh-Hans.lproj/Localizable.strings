@@ -199,3 +199,35 @@
 /* Integrations */
 "Integrations" = "集成";
 "Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "机器人可使用的 Gmail、Google 云端硬盘、Google 日历和消息账户。";
+
+/* Voice messages */
+"Record voice message" = "录制语音消息";
+"Slide left to cancel" = "向左滑动以取消";
+"Release to cancel" = "松开以取消";
+"Cancel recording" = "取消录音";
+"Send voice message" = "发送语音消息";
+"Transcribing…" = "正在转录…";
+"Discard voice recording" = "丢弃语音录音";
+"Microphone access is turned off. Enable Microphone permission for SwarmHub in Settings." = "麦克风权限已关闭。请在“设置”中为 SwarmHub 开启麦克风权限。";
+"Could not start voice recording." = "无法开始语音录音。";
+"No active voice recording." = "没有正在进行的语音录音。";
+"The voice recording is empty." = "语音录音为空。";
+"No speech detected. Try again or discard this recording." = "未检测到语音。请重试或丢弃此录音。";
+"Connect to your SwarmHub server first." = "请先连接到您的 SwarmHub 服务器。";
+"Voice recording exceeds the %lld MB limit." = "语音录音超过 %lld MB 限制。";
+"Could not read the voice recording." = "无法读取语音录音。";
+"Voice recording stopped unexpectedly." = "语音录音意外停止。";
+"Voice recording failed due to an audio error." = "由于音频错误，语音录音失败。";
+"Voice transcription is not set up on this server." = "此服务器尚未配置语音转文字功能。";
+"The server is busy transcribing another voice message. Try again in a moment." = "服务器正在转写另一条语音消息，请稍后再试。";
+"Could not transcribe this voice recording. Try again or discard it." = "无法转写这段语音录音。请重试或将其丢弃。";
+"Voice transcription timed out. Try again or record a shorter message." = "语音转写超时。请重试或录制更短的消息。";
+"Voice recording is too large for the server." = "语音录音超出服务器大小限制。";
+"The server could not read this audio recording." = "服务器无法读取这段音频。";
+"This server is too old for voice messages. Update SwarmHub on the server." = "此服务器版本过旧，不支持语音消息。请更新服务器上的 SwarmHub。";
+"Could not queue this voice message. Try again or discard it." = "无法将此语音消息加入发送队列。请重试或将其丢弃。";
+"Voice recording was interrupted." = "语音录制已中断。";
+"Voice recording stopped when you left this chat." = "离开此聊天时语音录制已停止。";
+"Voice recording stopped when SwarmHub moved to the background." = "SwarmHub 切换至后台时语音录制已停止。";
+"Voice recording stopped when you started recording in another chat." = "在另一个聊天中开始录音时，此语音录制已停止。";
+"Recovered an unsent voice recording." = "已恢复一段未发送的语音录音。";
