@@ -58,6 +58,21 @@ CREATE TABLE IF NOT EXISTS bot_board_inbound (
 CREATE INDEX IF NOT EXISTS bot_board_inbound_entry ON bot_board_inbound(entry);
 CREATE INDEX IF NOT EXISTS bot_board_inbound_open ON bot_board_inbound(event) WHERE resolved_ms IS NULL;
 
+-- Every id a message is known by, per trigger that brought it. The same message can come through two triggers under
+-- different ids: `twin` is a digest of a mail's account, sender and subject and finds its other copy.
+CREATE TABLE IF NOT EXISTS bot_board_sources (
+    source_key TEXT NOT NULL,
+    trigger_id INTEGER NOT NULL,
+    entry INTEGER NOT NULL REFERENCES bot_board_entries(id) ON DELETE CASCADE,
+    message_ref TEXT NOT NULL DEFAULT '',
+    twin TEXT,
+    sent_ms INTEGER,
+    PRIMARY KEY (source_key, trigger_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS bot_board_sources_entry ON bot_board_sources(entry);
+CREATE INDEX IF NOT EXISTS bot_board_sources_ref ON bot_board_sources(message_ref) WHERE message_ref <> '';
+CREATE INDEX IF NOT EXISTS bot_board_sources_twin ON bot_board_sources(twin, sent_ms) WHERE twin IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS bot_board_routes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     channel TEXT NOT NULL DEFAULT '',

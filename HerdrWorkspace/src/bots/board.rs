@@ -659,7 +659,8 @@ pub(crate) fn post_entry(
             .db
             .query_row(
                 "SELECT e.id FROM bot_board_entries e JOIN bot_board_meta m ON m.entry=e.id
-                 WHERE m.origin='server' AND m.live=1 AND ?1 IN (e.message_ref,m.message_ref) LIMIT 1",
+                 WHERE m.origin='server' AND m.live=1 AND (?1 IN (e.message_ref,m.message_ref)
+                    OR EXISTS(SELECT 1 FROM bot_board_sources s WHERE s.entry=e.id AND s.message_ref=?1)) LIMIT 1",
                 [&message.message_ref],
                 |row| row.get(0),
             )

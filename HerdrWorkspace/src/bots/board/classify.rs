@@ -22,6 +22,23 @@ pub(crate) struct Message {
     pub text: String,
     /// A chat with one person (or a chat that does not say it is a group).
     pub direct_chat: bool,
+    /// The time the event gives for the message. Only compared, to tell two copies of one mail.
+    pub sent_ms: Option<i64>,
+    /// It went straight to the bot that owns the trigger, not to one that sorts and passes on.
+    pub straight: bool,
+}
+
+/// What a trigger event is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Read {
+    /// `None`: nothing the board knows as mail or chat.
+    pub shape: Option<String>,
+    /// What others sent.
+    pub messages: Vec<Message>,
+    /// Messages the person's own account sent.
+    pub own: usize,
+    /// Items of a list that are no message the board knows, or that the event counts but does not carry.
+    pub unread: usize,
 }
 
 /// Untrusted text on one line: no control, bidirectional or invisible characters, at most `limit` characters.
@@ -70,6 +87,35 @@ fn id(value: &Value, keys: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+const IDS: [&str; 6] = ["message_id", "messageId", "message_ref", "dedup_id", "sb_ref", "id"];
+const THREADS: [&str; 7] = ["thread_id", "threadId", "chat_jid", "chat_id", "chatId", "chatJid", "channel_id"];
+const SENDERS: [&str; 6] = ["from", "sender_jid", "sender_id", "senderId", "sender", "from_address"];
+const BODIES: [&str; 7] = ["body", "transcript", "excerpt", "snippet", "text", "summary", "message"];
+
+/// WhatsApp ids say so by their form, whatever the event calls its source.
+fn whatsapp_id(id: &str) -> bool {
+    id.rsplit_once('@').is_some_and(|(own, server)| {
+        !own.is_empty()
+            && !own.contains(char::is_whitespace)
+            && ["g.us", "lid", "s.whatsapp.net", "c.us"].iter().any(|known| server.eq_ignore_ascii_case(known))
+    })
+}
+
+/// Seconds, milliseconds or a date with its offset. A date without one says no moment.
+fn time(value: &Value) -> Option<i64> {
+    ["received_at_ms", "timestamp_ms", "timestamp", "ts", "isoTime"].iter().find_map(|key| {
+        let number = match value.get(*key)? {
+            Value::Number(number) => number.as_f64()? as i64,
+            Value::String(text) => match text.trim().parse() {
+                Ok(number) => number,
+                Err(_) => return Some(chrono::DateTime::parse_from_rfc3339(text.trim()).ok()?.timestamp_millis()),
+            },
+            _ => return None,
+        };
+        (number > 0).then_some(if number < 100_000_000_000 { number * 1_000 } else { number })
+    })
+}
+
 /// The address in `Name <address>`, or the text itself, in lowercase.
 pub(crate) fn address(sender: &str) -> String {
     let inner = sender
@@ -79,14 +125,26 @@ pub(crate) fn address(sender: &str) -> String {
     inner.trim().to_lowercase()
 }
 
+/// Reads one message. What an item of a list does not say, the event around it may.
 fn message(channel: &str, outer: &Value, value: &Value, fallback_id: &str) -> Message {
     let either = |keys: &[&str]| {
         let own = text(value, keys);
         if own.is_empty() { text(outer, keys) } else { own }
     };
+    let flag = |keys: &[&str]| {
+        [value, outer].into_iter().find_map(|from| keys.iter().find_map(|key| from.get(*key)?.as_bool()))
+    };
     let mail = family(channel) == "mail";
+    let mut thread = id(value, &THREADS);
+    if thread.is_empty() {
+        thread = id(outer, &THREADS);
+    }
+    let group = flag(&["is_group", "isGroup"]).unwrap_or_else(|| thread.to_ascii_lowercase().ends_with("@g.us"));
     let name = text(value, &["sender_name", "from_name"]);
-    let from = text(value, &["from", "sender_jid", "sender_id", "sender", "from_address"]);
+    let mut from = text(value, &SENDERS);
+    if from.is_empty() && !mail && !group {
+        from = text(outer, &SENDERS);
+    }
     let sender = match (name, from) {
         ("", "") => "(unknown sender)".to_owned(),
         ("", from) => from.to_owned(),
@@ -94,24 +152,42 @@ fn message(channel: &str, outer: &Value, value: &Value, fallback_id: &str) -> Me
         (name, _) => name.to_owned(),
     };
     let subject = text(value, &["subject", "chat_title", "chat_name"]);
-    let body = text(value, &["body", "excerpt", "snippet", "text", "summary", "message"]);
-    let media = text(value, &["media_type"]);
-    let shown = match (body, media) {
+    // Links to media are never kept, not even inside the text.
+    let links: Vec<&str> = value
+        .get("mediaUrls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|link| !link.trim().is_empty())
+        .collect();
+    let body = BODIES
+        .iter()
+        .map(|key| links.iter().fold(text(value, &[*key]).to_owned(), |body, link| body.replace(link, "")).trim().to_owned())
+        .find(|body| !body.is_empty())
+        .unwrap_or_default();
+    let mut media = text(value, &["media_type", "mediaType"]);
+    if media.is_empty() {
+        media = text(value, &["mediaMimeType"]).split('/').next().unwrap_or_default();
+    }
+    if media.is_empty() && (!links.is_empty() || value.get("hasMedia").and_then(Value::as_bool) == Some(true)) {
+        media = "media";
+    }
+    let shown = match (body.as_str(), media) {
         ("", "") if subject.is_empty() => "(no text)".to_owned(),
         ("", "") => subject.to_owned(),
         ("", media) => format!("[{media}]"),
         (body, _) => body.to_owned(),
     };
-    let own_id = id(value, &["message_id", "messageId", "message_ref", "id"]);
-    let link = text(value, &["link", "url", "permalink"]);
+    let own_id = id(value, &IDS);
+    let link = if media.is_empty() { text(value, &["link", "url", "permalink"]) } else { "" };
+    // A chat id says nothing about the contents, and its digits can pass for a card number.
+    let written_by = if whatsapp_id(&sender) { "" } else { sender.as_str() };
     Message {
         channel: tidy(&channel.to_ascii_lowercase(), MAX_CHANNEL_CHARS),
         account: tidy(either(&["account_email", "account_id", "account", "mailbox"]), MAX_ACCOUNT_CHARS),
         message_ref: tidy(if own_id.is_empty() { fallback_id } else { &own_id }, MAX_MESSAGE_REF_CHARS),
-        thread_id: tidy(
-            &id(value, &["thread_id", "threadId", "chat_jid", "chat_id", "chatId", "chatJid", "channel_id"]),
-            MAX_THREAD_ID_CHARS,
-        ),
+        thread_id: tidy(&thread, MAX_THREAD_ID_CHARS),
         sender: tidy(&sender, MAX_SENDER_CHARS),
         sender_address: tidy(&address(if from.is_empty() { &sender } else { from }), MAX_SENDER_CHARS),
         recipient: tidy(&either(&["to", "recipient"]).to_lowercase(), 500),
@@ -122,13 +198,15 @@ fn message(channel: &str, outer: &Value, value: &Value, fallback_id: &str) -> Me
         } else {
             String::new()
         },
-        text: format!("{sender}\n{subject}\n{body}"),
-        direct_chat: !mail && value.get("is_group").and_then(Value::as_bool) != Some(true),
+        text: format!("{written_by}\n{subject}\n{body}"),
+        direct_chat: !mail && !group,
+        sent_ms: time(value).or_else(|| time(outer)),
+        straight: false,
     }
 }
 
-/// The messages one trigger event carries: none for anything that is not inbound mail or chat.
-pub(crate) fn messages(source_kind: &str, config: &Value, dedupe_key: &str, summary: &str, payload: &Value) -> Vec<Message> {
+/// Reads one trigger event: no shape and no messages for anything that is not mail or chat.
+pub(crate) fn read(source_kind: &str, config: &Value, dedupe_key: &str, summary: &str, payload: &Value) -> Read {
     if source_kind == "email" {
         let mut found = message("email", payload, payload, dedupe_key);
         let mailbox = text(config, &["mailbox"]);
@@ -136,34 +214,82 @@ pub(crate) fn messages(source_kind: &str, config: &Value, dedupe_key: &str, summ
         if !mailbox.is_empty() && !mailbox.eq_ignore_ascii_case("inbox") {
             found.account = tidy(&format!("{}/{mailbox}", found.account), MAX_ACCOUNT_CHARS);
         }
-        return vec![found];
+        return Read { shape: Some("imap".to_owned()), messages: vec![found], ..Read::default() };
     }
+    let mut out = Read::default();
     if source_kind != "webhook" || !payload.is_object() {
-        return Vec::new();
+        return out;
     }
     let source = crate::triggers::webhooks::event_source(payload, summary).unwrap_or_default().to_ascii_lowercase();
+    // The channel, and whether only the form of the chat id gave it.
     let channel_of = |value: &Value| {
         let own = text(value, &["source", "channel"]).to_ascii_lowercase();
         let named = text(payload, &["channel"]).to_ascii_lowercase();
-        [own, source.clone(), named].into_iter().find(|name| known(name))
-    };
-    let one = |value: &Value, fallback: &str| {
-        if !value.is_object() || value.get("from_me").and_then(Value::as_bool) == Some(true) {
-            return None;
+        let said = [own, source.clone(), named].into_iter().find(|name| known(name));
+        let chat = [value, payload].into_iter().map(|from| id(from, &THREADS)).find(|chat| !chat.is_empty());
+        if chat.is_some_and(|chat| whatsapp_id(&chat)) {
+            return Some(("whatsapp".to_owned(), said.is_none()));
         }
-        channel_of(value).map(|channel| message(&channel, payload, value, fallback))
+        said.map(|name| (name, false))
     };
-    let list = ["messages", "items", "events"]
+    let mut one = |value: &Value, fallback: &str, batch: &str| {
+        let Some((channel, straight)) = channel_of(value).filter(|_| value.is_object()) else {
+            out.unread += 1;
+            return;
+        };
+        let shape = if straight { format!("{channel}_to_owner") } else { format!("{channel}{batch}") };
+        out.shape.get_or_insert(shape);
+        let own = [value, payload]
+            .into_iter()
+            .find_map(|from| ["from_me", "fromMe"].iter().find_map(|key| from.get(*key)?.as_bool()));
+        if own == Some(true) {
+            out.own += 1;
+            return;
+        }
+        out.messages.push(Message { straight, ..message(&channel, payload, value, fallback) });
+    };
+    let list = [("messages", ""), ("items", "count"), ("events", ""), ("batchedMessages", "batchedCount")]
         .iter()
-        .find_map(|key| payload.get(*key).and_then(Value::as_array).filter(|list| !list.is_empty()));
-    match list {
-        Some(list) => list
-            .iter()
-            .enumerate()
-            .filter_map(|(index, value)| one(value, &format!("{dedupe_key}#{index}")))
-            .collect(),
-        None => one(payload, dedupe_key).into_iter().collect(),
+        .find_map(|(key, count)| Some((payload.get(*key)?.as_array().filter(|list| !list.is_empty())?, *count)));
+    let Some((list, count)) = list else {
+        one(payload, dedupe_key, "");
+        out.unread = 0;
+        return out;
+    };
+    for value in list {
+        // Without an id of its own an item is known by what it says, not by its place in the list.
+        let mut said = value.clone();
+        if let Some(said) = said.as_object_mut() {
+            said.remove("n");
+        }
+        one(value, &format!("{dedupe_key}#{}", &sha256_hex(&said.to_string())[..16]), "_batch");
     }
+    if out.shape.is_none() {
+        return Read::default();
+    }
+    let counted = payload.get(count).and_then(Value::as_u64).and_then(|count| usize::try_from(count).ok()).unwrap_or(0);
+    out.unread += counted.saturating_sub(list.len());
+    out
+}
+
+/// The names of an event's fields, those of its list items as `items[].name`; never a value. A name that could
+/// itself be data (an address, a number) is not repeated.
+pub(crate) fn field_names(payload: &Value) -> Vec<String> {
+    fn plain(name: &str) -> &str {
+        let ok = name.len() <= 40
+            && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            && name.chars().filter(char::is_ascii_digit).count() < 4;
+        if ok { name } else { "(unnamed)" }
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for (name, value) in payload.as_object().into_iter().flatten() {
+        names.insert(plain(name).to_owned());
+        for item in value.as_array().into_iter().flatten().filter_map(Value::as_object) {
+            names.extend(item.keys().map(|key| format!("{}[].{}", plain(name), plain(key))));
+        }
+    }
+    names.into_iter().take(60).collect()
 }
 
 /// Whether the text may carry a one-time code, a sign-in link or a credential. It answers yes when in doubt: such a

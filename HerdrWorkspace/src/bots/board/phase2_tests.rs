@@ -67,7 +67,8 @@ impl Fleet {
     }
 
     fn fire_as(&self, trigger: &Trigger, now: i64, severity: &str, payload: &Value) -> i64 {
-        let key = format!("fixture:{}", payload["message_id"].as_str().unwrap_or("batch"));
+        let key = [&payload["dedupe_key"], &payload["message_id"]].into_iter().find_map(Value::as_str).unwrap_or("batch");
+        let key = format!("fixture:{key}");
         at(&self.history, now, |ctx| triggers::fire_event(ctx, trigger.id, &key, severity, "Fixture message", payload))
             .unwrap()
             .0
@@ -128,10 +129,112 @@ impl Fleet {
         at(&self.history, T0 - HOUR, |ctx| route_add(ctx, &main, &request))
     }
 
+    /// The turn that carries an event's batch, and the notes its bot sends from it.
+    fn deliver(&self, owner: &str, event: i64, at_ms: i64, notes: &[(&str, String)]) {
+        at(&self.history, at_ms, |ctx| {
+            let batch: i64 = ctx.db.query_row("SELECT batch FROM trigger_event_batches WHERE event=?1", [event], |r| r.get(0))?;
+            let task: i64 = ctx.db.query_row(
+                "INSERT INTO journal (core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES ('c','a',1,?2,'task','sent','x',?1) RETURNING id",
+                params![at_ms, owner.to_lowercase()], |r| r.get(0))?;
+            ctx.db.execute("UPDATE bot_outbox SET state='typed',typed_ms=?2,task=?3 WHERE id=?1", params![batch, at_ms, task])?;
+            triggers::batch_typed(ctx, batch)?;
+            if !notes.is_empty() {
+                let work: i64 = ctx.db.query_row(
+                    "INSERT INTO bot_work (started_by,owner,origin,anchor,chain,started_ms) VALUES (?3,?3,'outcome',?1,'[]',?2) RETURNING id",
+                    params![task, at_ms, testing::id_of(owner)], |r| r.get(0))?;
+                for (to, text) in notes {
+                    ctx.db.execute(
+                        "INSERT INTO bot_messages (work,kind,sender,receiver,text,state,sent_ms,delivered_ms) VALUES (?1,'tell',?5,?2,?3,'sent',?4,?4+500)",
+                        params![work, testing::id_of(to), text, at_ms + 1_000, testing::id_of(owner)])?;
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// The server stops and starts again on the same journal.
+    fn restart(self) -> Fleet {
+        let Fleet { _dir, history, trigger } = self;
+        let path = _dir.path().join("workspace");
+        drop(history);
+        Fleet { history: History::open_at(&path).unwrap(), _dir, trigger }
+    }
+
+    fn report(&self) -> compare::Report {
+        compare::report(&self.history.db().unwrap(), T0 - HOUR, T0 + 30 * HOUR).unwrap()
+    }
+
     fn list(&self, state: &str, viewer: Viewer<'_>) -> Vec<BoardEntry> {
         let filter = ListFilter { state: Some(state.into()), ..ListFilter::default() };
         list_entries(&self.history.db().unwrap(), &filter, "open", viewer).unwrap().unwrap()
     }
+}
+
+// The shapes of live events; every value is made up.
+
+/// A: one mail.
+fn gmail(id: &str, thread: &str, from: &str, subject: &str, snippet: &str, at_ms: i64) -> Value {
+    let mut mail = mail(id, thread, from, subject, snippet);
+    mail["label_ids"] = json!(["INBOX"]);
+    mail["received_at_ms"] = json!(at_ms);
+    mail
+}
+
+/// B: one WhatsApp message with its account.
+fn wa(id: &str, chat: &str, name: &str, body: &str, at_ms: i64) -> Value {
+    json!({
+        "source": "whatsapp", "quiet": true, "account_id": "wa-1", "message_id": id, "chat_jid": chat,
+        "chat_name": "Fixture chat", "is_group": chat.ends_with("@g.us"), "sender_jid": "501@lid", "sender_name": name,
+        "media_type": null, "body": body, "timestamp_ms": at_ms,
+    })
+}
+
+fn iso(at_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(at_ms).unwrap().to_rfc3339()
+}
+
+/// C: one WhatsApp message that goes straight to the bot that has the chat.
+fn notify(id: &str, chat: &str, body: &str, at_ms: i64) -> Value {
+    json!({
+        "source": "upsert:notify", "dedupe_key": format!("notify:{id}"), "chatId": chat, "messageId": id,
+        "senderId": "501@lid", "body": body, "fromMe": false, "isGroup": chat.ends_with("@g.us"),
+        "isoTime": iso(at_ms), "timestamp": at_ms / 1_000,
+    })
+}
+
+/// C with several messages: the event itself repeats the last one, with all their texts.
+fn notify_batch(chat: &str, messages: &[(&str, &str)], at_ms: i64) -> Value {
+    let (last, _) = messages[messages.len() - 1];
+    let mut batch = notify(last, chat, &messages.iter().map(|(_, body)| *body).collect::<Vec<_>>().join("\n"), at_ms);
+    batch["dedupe_key"] = json!(format!("notify-batch:{last}"));
+    batch["batched"] = json!(true);
+    batch["batchedCount"] = json!(messages.len());
+    batch["batchedMessages"] = messages
+        .iter()
+        .map(|(id, body)| json!({"messageId": id, "senderId": "501@lid", "body": body, "isoTime": iso(at_ms), "mediaUrls": null}))
+        .collect();
+    batch
+}
+
+/// D: a batch of mails; `export_of` numbers them.
+fn item(id: &str, account: &str, from: &str, subject: &str, text: &str, at_ms: i64) -> Value {
+    json!({
+        "account": account, "dedup_id": id, "from": from, "sb_ref": format!("ref-{id}"), "source": "mail",
+        "subject": subject, "text": text, "ts": iso(at_ms), "truncated": true, "v": 1,
+    })
+}
+
+fn export_of(items: &[Value]) -> Value {
+    let mut items = items.to_vec();
+    for (at, item) in items.iter_mut().enumerate() {
+        item["n"] = json!(at + 1);
+    }
+    let key: Vec<&str> = items.iter().filter_map(|item| item["dedup_id"].as_str()).collect();
+    json!({"count": items.len(), "dedupe_key": format!("export:{}", key.join("+")), "kind": "fixture", "summary": "Mail", "v": 1, "items": items})
+}
+
+fn read(payload: &Value) -> classify::Read {
+    classify::read("webhook", &json!({}), "event-key", "Fixture", payload)
 }
 
 fn matched(entry: &BoardEntry) -> (&str, Option<&str>, Option<&str>) {
@@ -490,6 +593,17 @@ fn present_delivery_is_byte_identical_with_off_and_beside() {
         fleet.fire(T0 + 4, &chat("c1", "p1", false, "Ana", "One"));
         fleet.fire_as(&fleet.trigger, T0 + 5, "urgent", &chat("c2", "p1", false, "Ana", "Two"));
         fleet.fire(T0 + 6, &json!({"source": "ci", "status": "failed", "message_id": "x"}));
+        // The live shapes, with doubles across the triggers.
+        let own = inbound_trigger(&fleet.history, "Alpha", "Own chats");
+        let export = inbound_trigger(&fleet.history, "Sorter", "Mail export");
+        fleet.fire(T0 + 7, &wa("w1", "77@g.us", "Ana", "Lunch?", T0));
+        fleet.fire_as(&own, T0 + 8, "normal", &notify("w1", "77@g.us", "Lunch?", T0));
+        fleet.fire_as(&own, T0 + 9, "normal", &notify_batch("77@g.us", &[("w1", "Lunch?"), ("w2", "At noon")], T0));
+        fleet.fire(T0 + 10, &gmail("g1", "t7", "Ana <ana@shop.test>", "Samples", "Hi", T0));
+        fleet.fire_as(&export, T0 + 11, "normal", &export_of(&[
+            item("d1", "ops@example.test", "ana@shop.test", "Samples", "Hi, the samples left", T0 + 60_000),
+            item("d2", "ops@example.test", "bob@shop.test", "Prices", "Hi", T0),
+        ]));
         for hour in [1, 3, 30] {
             at(&fleet.history, T0 + hour * HOUR, |ctx| {
                 triggers::release_waiting(ctx)?;
@@ -504,7 +618,7 @@ fn present_delivery_is_byte_identical_with_off_and_beside() {
     let (beside, posted, told) = run(Mode::Beside);
     assert!(off.contains("Blue Lamp"));
     assert_eq!(off, beside);
-    assert_eq!((none, posted, told), (0, 4, 0));
+    assert_eq!((none, posted, told), (0, 8, 0));
 }
 
 #[test]
@@ -646,27 +760,7 @@ fn the_comparison_finds_who_really_received_each_message() {
     let fleet = fleet(Mode::Beside);
     fleet.route(RouteRequest { sender: "*@shop.test".into(), bot: "Alpha".into(), ..Default::default() }).unwrap();
     fleet.route(RouteRequest { sender: "*@parcel.test".into(), bot: "Beta".into(), ..Default::default() }).unwrap();
-    let deliver = |event: i64, at_ms: i64, notes: &[(&str, String)]| {
-        at(&fleet.history, at_ms, |ctx| {
-            let batch: i64 = ctx.db.query_row("SELECT batch FROM trigger_event_batches WHERE event=?1", [event], |r| r.get(0))?;
-            let task: i64 = ctx.db.query_row(
-                "INSERT INTO journal (core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES ('c','a',1,'sorter','task','sent','x',?1) RETURNING id",
-                [at_ms], |r| r.get(0))?;
-            ctx.db.execute("UPDATE bot_outbox SET state='typed',typed_ms=?2,task=?3 WHERE id=?1", params![batch, at_ms, task])?;
-            triggers::batch_typed(ctx, batch)?;
-            if !notes.is_empty() {
-                let work: i64 = ctx.db.query_row(
-                    "INSERT INTO bot_work (started_by,owner,origin,anchor,chain,started_ms) VALUES ('sorter-id','sorter-id','outcome',?1,'[]',?2) RETURNING id",
-                    params![task, at_ms], |r| r.get(0))?;
-                for (to, text) in notes {
-                    ctx.db.execute(
-                        "INSERT INTO bot_messages (work,kind,sender,receiver,text,state,sent_ms,delivered_ms) VALUES (?1,'tell','sorter-id',?2,?3,'sent',?4,?4+500)",
-                        params![work, testing::id_of(to), text, at_ms + 1_000])?;
-                }
-            }
-            Ok(())
-        });
-    };
+    let deliver = |event: i64, at_ms: i64, notes: &[(&str, String)]| fleet.deliver("Sorter", event, at_ms, notes);
     let right = fleet.fire(T0, &mail("m1", "t1", "ana@shop.test", "Hello", "Hi"));
     deliver(right, T0 + 10_000, &[("Alpha", "A message for you".into())]);
     // Two in one turn: the note that names one of them counts for that one only.
@@ -732,7 +826,7 @@ fn layout_177_with_entries_is_upgraded_and_keeps_its_rows() {
     {
         // As phase 1 left it: none of the new tables, an open, a claimed and a closed entry.
         let db = history.db().unwrap();
-        for table in ["notices", "marks", "corrections", "routes", "inbound", "refs", "meta"] {
+        for table in ["notices", "marks", "corrections", "routes", "sources", "inbound", "refs", "meta"] {
             db.execute_batch(&format!("DROP TABLE bot_board_{table};")).unwrap();
         }
         db.execute_batch(&format!(
@@ -757,4 +851,332 @@ fn layout_177_with_entries_is_upgraded_and_keeps_its_rows() {
     let next = fleet.post(T0 + 1, &mail("m1", "old-2", "bob@shop.test", "Hello", "Hi"));
     assert_eq!(matched(&next), ("reserved", Some("thread"), Some("alpha-id")));
     fleet.close(T0 + 2, "Alpha", 2, None, None).unwrap();
+}
+
+#[test]
+fn every_live_shape_is_read_for_what_it_is() {
+    let one = |payload: &Value, shape: &str| {
+        let read = read(payload);
+        assert_eq!((read.shape.as_deref(), read.messages.len(), read.own, read.unread), (Some(shape), 1, 0, 0), "{payload}");
+        read.messages[0].clone()
+    };
+    let a = one(&gmail("g1", "t1", "Ana <ana@shop.test>", "Hello", "Hi", T0), "gmail");
+    assert_eq!((a.account.as_str(), a.message_ref.as_str(), a.sent_ms, a.straight), ("ops@example.test", "g1", Some(T0), false));
+    let b = one(&wa("w1", "77@g.us", "Ana", "Hi", T0), "whatsapp");
+    assert_eq!((b.account.as_str(), b.thread_id.as_str(), b.sent_ms, b.straight, b.direct_chat), ("wa-1", "77@g.us", Some(T0), false, false));
+    // The form of the chat id says WhatsApp, not the source.
+    for chat in ["77@g.us", "77@lid", "77@s.whatsapp.net", "77@c.us"] {
+        let c = one(&notify("w1", chat, "Hi", T0), "whatsapp_to_owner");
+        assert_eq!((c.channel.as_str(), c.account.as_str(), c.thread_id.as_str(), c.message_ref.as_str()), ("whatsapp", "", chat, "w1"));
+        assert_eq!((c.sender_address.as_str(), c.sent_ms, c.straight, c.direct_chat), ("501@lid", Some(T0), true, chat != "77@g.us"));
+    }
+    for chat in ["77", "77@example.test", "@g.us", ""] {
+        assert_eq!(read(&notify("w1", chat, "Hi", T0)), classify::Read::default(), "{chat}");
+    }
+    let mut own = notify("w1", "77@lid", "Hi", T0);
+    own["fromMe"] = json!(true);
+    let own = read(&own);
+    assert_eq!((own.shape.as_deref(), own.messages.len(), own.own), (Some("whatsapp_to_owner"), 0, 1));
+    // Media: its kind when there is no text, the transcript when there is one, and never a link.
+    let mut media = notify("w1", "77@lid", "", T0);
+    media["hasMedia"] = json!(true);
+    media["mediaUrls"] = json!(["/fixture/media/voice.ogg", "https://media.test/voice"]);
+    assert_eq!(one(&media, "whatsapp_to_owner").summary, "[media]");
+    media["mediaMimeType"] = json!("audio/ogg");
+    assert_eq!(one(&media, "whatsapp_to_owner").summary, "[audio]");
+    media["mediaType"] = json!("voice");
+    media["url"] = json!("https://media.test/voice");
+    assert_eq!(one(&media, "whatsapp_to_owner").summary, "[voice]");
+    media["transcript"] = json!("See you at six");
+    assert_eq!(one(&media, "whatsapp_to_owner").summary, "See you at six");
+    media["body"] = json!("Listen: https://media.test/voice /fixture/media/voice.ogg");
+    let said = one(&media, "whatsapp_to_owner");
+    assert_eq!(said.summary, "Listen:");
+    assert!(!format!("{said:?}").contains("media.test") && !format!("{said:?}").contains(".ogg"));
+    // The digits of a chat id are no card number.
+    let mut card = notify("w1", "77@g.us", "See you at six", T0);
+    card["senderId"] = json!("4111111111111111@lid");
+    assert!(!classify::looks_private(&one(&card, "whatsapp_to_owner").text));
+}
+
+#[test]
+fn a_batch_is_read_message_by_message_and_never_by_position() {
+    let (one, two) = (
+        item("d1", "ops@example.test", "Ana <ana@shop.test>", "Hello", "Hi", T0),
+        item("d2", "ops@example.test", "bob@shop.test", "Prices", "Hi", T0 + 1_000),
+    );
+    let refs = |payload: &Value| read(payload).messages.iter().map(|message| message.message_ref.clone()).collect::<Vec<_>>();
+    let both = read(&export_of(&[one.clone(), two.clone()]));
+    assert_eq!((both.shape.as_deref(), both.messages.len(), both.unread), (Some("mail_batch"), 2, 0));
+    let first = &both.messages[0];
+    assert_eq!((first.channel.as_str(), first.account.as_str(), first.message_ref.as_str()), ("mail", "ops@example.test", "d1"));
+    assert_eq!((first.sender_address.as_str(), first.sent_ms, first.straight), ("ana@shop.test", Some(T0), false));
+    let without = |item: &Value, keys: &[&str]| {
+        let mut item = item.clone();
+        keys.iter().for_each(|key| drop(item.as_object_mut().unwrap().remove(*key)));
+        item
+    };
+    assert_eq!(refs(&export_of(&[without(&one, &["dedup_id"])])), ["ref-d1"]);
+    let bare = [without(&one, &["dedup_id", "sb_ref"]), without(&two, &["dedup_id", "sb_ref"])];
+    let (there, back) = (refs(&export_of(&bare)), refs(&export_of(&[bare[1].clone(), bare[0].clone()])));
+    assert!(there[0] == back[1] && there[1] == back[0] && there[0] != there[1]);
+    // Several chat messages in one event: each has its own id, and the event around them says the rest.
+    let mut chats = notify_batch("77@lid", &[("w1", "One"), ("w2", "Two"), ("w3", "Three")], T0);
+    chats["batchedMessages"][0].as_object_mut().unwrap().remove("senderId");
+    let found = read(&chats);
+    assert_eq!((found.shape.as_deref(), found.unread), (Some("whatsapp_to_owner"), 0));
+    assert_eq!(found.messages.iter().map(|m| (m.message_ref.as_str(), m.summary.as_str())).collect::<Vec<_>>(), [("w1", "One"), ("w2", "Two"), ("w3", "Three")]);
+    assert!(found.messages.iter().all(|m| m.thread_id == "77@lid" && m.sender_address == "501@lid" && m.straight && m.direct_chat));
+    // In a group nobody can say who that was.
+    chats["chatId"] = json!("77@g.us");
+    chats["isGroup"] = json!(true);
+    assert_eq!(read(&chats).messages[0].sender, "(unknown sender)");
+    // What the event counts but does not carry, or carries and nobody can read, is said.
+    chats["batchedCount"] = json!(5);
+    assert_eq!(read(&chats).unread, 2);
+    assert_eq!(read(&export_of(&[one, json!({"source": "ci", "status": "failed"})])).unread, 1);
+    assert_eq!(read(&export_of(&[json!({"source": "ci"})])), classify::Read::default());
+}
+
+/// Two copies of a message, each with whose trigger brings it.
+type Copies = [(&'static str, Value); 2];
+
+/// Fires the first copy of every pair, then every second one: in both orders, with and without a restart in between.
+fn both_orders(pairs: &[Copies], check: impl Fn(&Fleet, &[[i64; 2]], &str)) {
+    for (swap, restart) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut fleet = fleet(Mode::Beside);
+        let other = inbound_trigger(&fleet.history, "Alpha", "Other");
+        let mut events = vec![[0; 2]; pairs.len()];
+        for (step, at) in (if swap { [1, 0] } else { [0, 1] }).into_iter().enumerate() {
+            for (pair, copies) in pairs.iter().enumerate() {
+                let (whose, payload) = &copies[at];
+                let trigger = if *whose == "other" { &other } else { &fleet.trigger };
+                events[pair][at] = fleet.fire_as(trigger, T0 + (20_000 * step + pair) as i64, "normal", payload);
+            }
+            if step == 0 && restart {
+                fleet = fleet.restart();
+            }
+        }
+        check(&fleet, &events, &format!("swap {swap}, restart {restart}"));
+    }
+}
+
+#[test]
+fn a_chat_message_from_two_triggers_is_one_entry_in_either_order() {
+    let pair = |id: &str, chat: &str, second: Value| [("own", wa(id, chat, "Ana", "Hi", T0)), ("other", second)];
+    let pairs = [
+        pair("w0", "77@g.us", notify("w0", "77@g.us", "Hi", T0)),
+        pair("w1", "78@lid", notify("w1", "78@lid", "Hi", T0)),
+        // The same id in another chat is another message; the comparison says it may not be.
+        pair("w2", "77@g.us", notify("w2", "88@g.us", "Hi", T0)),
+        pair("w3", "78@lid", notify("w3", "88@g.us", "Hi", T0)),
+        // One of several in an event.
+        pair("w4", "77@g.us", notify_batch("77@g.us", &[("w5", "Before"), ("w4", "Hi")], T0)),
+    ];
+    both_orders(&pairs, |fleet, events, how| {
+        for (at, chat) in [(0, "77@g.us"), (1, "78@lid")] {
+            let entries = events[at].map(|event| fleet.entry_of(event).unwrap());
+            assert_eq!(entries[0].id, entries[1].id, "{chat} {how}");
+            // The account comes with whichever copy knows it.
+            assert_eq!((entries[0].account.as_str(), entries[0].thread_id.as_str()), ("wa-1", chat), "{how}");
+            assert_eq!(entries[0].private, chat == "78@lid");
+        }
+        for at in [2, 3] {
+            assert_ne!(fleet.entry_of(events[at][0]).unwrap().id, fleet.entry_of(events[at][1]).unwrap().id, "{how}");
+        }
+        let in_batch = fleet.count(&format!("SELECT entry FROM bot_board_inbound WHERE event={} AND item=1", events[4][1]));
+        assert_eq!(in_batch, fleet.entry_of(events[4][0]).unwrap().id, "{how}");
+        assert_eq!(fleet.count("SELECT count(*) FROM bot_board_entries"), 8, "{how}");
+        assert_eq!(fleet.count("SELECT count(*) FROM bot_board_inbound WHERE disposition='duplicate'"), 3, "{how}");
+        let report = fleet.report();
+        assert_eq!((report.entries, report.joined_doubles, report.doubles, report.possible_doubles), (8, 3, 0, 2), "{how}");
+    });
+    let fleet = fleet(Mode::Beside);
+    let mut own = notify("w1", "77@g.us", "Hi", T0);
+    own["fromMe"] = json!(true);
+    assert!(fleet.entry_of(fleet.fire(T0, &own)).is_none());
+    assert_eq!(fleet.count("SELECT count(*) FROM bot_board_entries"), 0);
+}
+
+#[test]
+fn a_mail_from_two_triggers_is_one_entry_only_when_everything_agrees() {
+    const MINUTE: i64 = 60_000;
+    let ops = "ops@example.test";
+    // Whose trigger brings the copy, its account, sender, subject and time.
+    let cases = [
+        ("other", "OPS@example.test", "ana@shop.test", "Hello 0", 9 * MINUTE),
+        ("other", ops, "ana@shop.test", "Hello 1", 11 * MINUTE),
+        ("other", ops, "ana@shop.test", "Hello 2", 61 * MINUTE),
+        ("other", "ops", "ana@shop.test", "Hello 3", 0),
+        ("other", "", "ana@shop.test", "Hello 4", 0),
+        ("other", "sales@example.test", "ana@shop.test", "Hello 5", 0),
+        ("other", ops, "bob@shop.test", "Hello 6", 0),
+        ("other", ops, "ana@shop.test", "Re: Hello 7", 0),
+        // The same trigger never brings one mail as two.
+        ("own", ops, "ana@shop.test", "Hello 8", 0),
+    ];
+    let pairs: Vec<Copies> = cases
+        .iter()
+        .enumerate()
+        .map(|(at, (whose, account, from, subject, later))| {
+            let first = gmail(&format!("g{at}"), &format!("t{at}"), "Ana <ana@shop.test>", &format!("Hello  {at}"), "Hi", T0);
+            let copy = item(&format!("d{at}"), account, from, subject, "Hi, this one says more", T0 + later);
+            let extra = item(&format!("x{at}"), ops, "zed@else.test", &format!("Extra {at}"), "Hi", T0);
+            [("own", first), (*whose, export_of(&[extra, copy]))]
+        })
+        .collect();
+    both_orders(&pairs, |fleet, events, how| {
+        let entries = |at: usize| {
+            let copy = fleet.count(&format!("SELECT entry FROM bot_board_inbound WHERE event={} AND item=1", events[at][1]));
+            [fleet.entry_of(events[at][0]).unwrap().id, copy]
+        };
+        let entry = fleet.entry_of(events[0][0]).unwrap();
+        assert_eq!(entries(0), [entry.id; 2], "{how}");
+        // The export knows no thread; the other copy adds it.
+        assert_eq!((entry.thread_id.as_str(), entry.account.to_lowercase().as_str()), ("t0", ops), "{how}");
+        for at in 1..cases.len() {
+            assert_ne!(entries(at)[0], entries(at)[1], "{at} {how}");
+        }
+        let all = 3 * cases.len() as i64 - 1;
+        assert_eq!(fleet.count("SELECT count(*) FROM bot_board_entries"), all, "{how}");
+        let report = fleet.report();
+        assert_eq!((report.joined_doubles, report.joined_entries.as_slice(), report.doubles), (1, &[entry.id][..], 0), "{how}");
+        let mut possible = report.possible_double_entries.clone();
+        possible.sort_unstable();
+        let mut expected = [1, 3, 4].map(|at| { let mut pair = entries(at); pair.sort_unstable(); pair });
+        expected.sort_unstable();
+        assert_eq!((possible, report.possible_doubles_within_10_minutes), (expected.to_vec(), 2), "{how}");
+        // Either id finds it again, also after the cooldown.
+        for (_, payload) in &pairs[0] {
+            fleet.fire(T0 + 2 * HOUR, payload);
+        }
+        assert_eq!(fleet.count("SELECT count(*) FROM bot_board_entries"), all, "{how}");
+    });
+    // Two that fit: neither is taken. After that each has its own copy.
+    let fleet = fleet(Mode::Beside);
+    let other = inbound_trigger(&fleet.history, "Alpha", "Other");
+    for (at, id) in ["g1", "g2"].into_iter().enumerate() {
+        fleet.fire(T0 + at as i64, &gmail(id, id, "ana@shop.test", "Alert", "Hi", T0 + at as i64));
+    }
+    let alert = |id: &str| export_of(&[item(id, "ops@example.test", "ana@shop.test", "Alert", "Hi", T0)]);
+    fleet.fire_as(&other, T0 + 5, "normal", &alert("d1"));
+    assert_eq!(fleet.count("SELECT count(*) FROM bot_board_entries"), 3);
+    assert_eq!((fleet.report().joined_doubles, fleet.report().possible_doubles_within_10_minutes), (0, 1));
+}
+
+#[test]
+fn the_second_copy_may_find_a_better_owner_until_somebody_has_it() {
+    let export = |id: &str| export_of(&[item(id, "ops@example.test", "ana@shop.test", "Hello", "Hi", T0)]);
+    // Nobody has it, the bot was not told yet, it was told, it claimed.
+    for (step, owner) in [("unmatched", "alpha-id"), ("waiting", "alpha-id"), ("told", "beta-id"), ("claimed", "beta-id")] {
+        let fleet = fleet(Mode::Only);
+        let other = inbound_trigger(&fleet.history, "Sorter", "Mail export");
+        let old = fleet.post(T0 - 2, &gmail("g0", "t1", "zed@else.test", "Before", "Hi", T0 - 2 * HOUR));
+        fleet.claim(T0 - 1, "Alpha", old.id).unwrap();
+        if step != "unmatched" {
+            fleet.route(RouteRequest { sender: "ana@shop.test".into(), bot: "Beta".into(), ..Default::default() }).unwrap();
+        }
+        let entry = fleet.entry_of(fleet.fire_as(&other, T0, "normal", &export("d1"))).unwrap();
+        assert_eq!(entry.reserved_by.as_deref(), (step != "unmatched").then_some("beta-id"));
+        match step {
+            "told" => drop(fleet.count("UPDATE bot_outbox SET state='typed' WHERE bot='beta-id' RETURNING 1")),
+            "claimed" => drop(fleet.claim(T0 + 1, "Beta", entry.id).unwrap()),
+            _ => {}
+        }
+        let again = fleet.post(T0 + 2, &gmail("g1", "t1", "ana@shop.test", "Hello", "Hi", T0));
+        assert_eq!((again.id, again.thread_id.as_str()), (entry.id, "t1"), "{step}");
+        assert_eq!(again.reserved_by.or(again.claimed_by).as_deref(), Some(owner), "{step}");
+        let live = |bot: &str| fleet.outbox(bot).iter().filter(|row| row.1 != "dropped" && row.2.contains(&format!("#{} ", entry.id))).count();
+        let told = if step == "claimed" { 0 } else { 1 };
+        assert_eq!((live("Alpha") + live("Beta"), live("Sorter")), (told, 0), "{step}");
+        // A hand-made copy is refused under either id.
+        let sorter = testing::bot(&fleet.history, "Sorter");
+        for id in ["d1", "g1"] {
+            let copy = PostRequest {
+                channel: "email".into(), account: String::new(), message_ref: id.into(), thread_id: String::new(),
+                sender: "Ana".into(), subject: String::new(), summary: "Hello".into(), link: String::new(),
+                urgency: "normal".into(), suggested_bots: vec![], private: false,
+            };
+            assert!(at(&fleet.history, T0 + 3, |ctx| post_entry(ctx, &sorter, &copy)).is_err(), "{step} {id}");
+        }
+    }
+}
+
+#[test]
+fn a_second_copy_that_shows_a_private_matter_hides_the_entry() {
+    let fleet = fleet(Mode::Only);
+    let other = inbound_trigger(&fleet.history, "Sorter", "Mail export");
+    let entry = fleet.post(T0, &gmail("g1", "t1", "Dr Fixture <dr@office.test>", "About Monday", "Please read", T0));
+    assert!(!entry.private && fleet.outbox("Sorter")[0].2.contains("About Monday"));
+    let more = item("d1", "ops@example.test", "dr@office.test", "About Monday", "Please read: your diagnosis", T0);
+    fleet.fire_as(&other, T0 + 1, "normal", &export_of(&[more]));
+    let entry = fleet.list("open", Viewer::Person).remove(0);
+    assert!(entry.private && entry.subject == "About Monday");
+    // What waited to be typed is said again without the contents.
+    let waiting: Vec<_> = fleet.outbox("Sorter").into_iter().filter(|row| row.1 != "dropped").collect();
+    assert!(waiting.len() == 1 && waiting[0].2.contains("private") && !waiting[0].2.contains("Monday"), "{waiting:?}");
+    let report = fleet.report();
+    assert_eq!((report.joined_doubles, report.private_entries, report.private_visible_to_others), (1, 1, 0));
+}
+
+#[test]
+fn an_event_the_board_reads_only_in_part_keeps_its_direct_route() {
+    let fleet = fleet(Mode::Only);
+    let event = fleet.fire(T0, &export_of(&[
+        item("d1", "ops@example.test", "ana@shop.test", "Hello", "Hi", T0), json!({"source": "ci", "status": "failed"}),
+    ]));
+    assert_eq!(fleet.count(&format!("SELECT count(*) FROM trigger_event_batches WHERE event={event}")), 1);
+    assert_eq!(fleet.count("SELECT count(*) FROM bot_board_meta WHERE live=1"), 0);
+    let whole = fleet.fire(T0 + 1, &export_of(&[item("d2", "ops@example.test", "ana@shop.test", "Next", "Hi", T0)]));
+    assert_eq!(fleet.count(&format!("SELECT count(*) FROM trigger_event_batches WHERE event={whole}")), 0);
+}
+
+#[test]
+fn the_comparison_knows_the_shapes_and_every_receiver() {
+    let fleet = fleet(Mode::Beside);
+    let own = inbound_trigger(&fleet.history, "Beta", "Own chats");
+    for chat in ["77@g.us", "88@g.us"] {
+        fleet.route(RouteRequest { thread_id: chat.into(), bot: "Beta".into(), ..Default::default() }).unwrap();
+    }
+    // Two triggers bring it: the sorter passes its copy to Alpha, Beta gets its own straight.
+    let mut first = wa("w1", "77@g.us", "Ana", "Hi", T0);
+    first["quiet"] = json!(false);
+    let sorted = fleet.fire(T0, &first);
+    fleet.deliver("Sorter", sorted, T0 + 1_000, &[("Alpha", "A message for you".into())]);
+    assert_eq!(fleet.report().by_rule["route"].different, 1);
+    let straight = fleet.fire_as(&own, T0 + 5_000, "normal", &notify("w1", "77@g.us", "Hi", T0));
+    fleet.deliver("Beta", straight, T0 + 6_000, &[("Main", "May I answer this?".into())]);
+    // Only the straight one: that its bot asks another does not make the other the receiver.
+    let only = fleet.fire_as(&own, T0 + 7_000, "normal", &notify("w2", "88@g.us", "Hi", T0));
+    fleet.deliver("Beta", only, T0 + 8_000, &[("Main", "And this?".into())]);
+    let mut mine = notify("w3", "88@g.us", "Hi", T0);
+    mine["fromMe"] = json!(true);
+    fleet.fire_as(&own, T0 + 9_000, "normal", &mine);
+    fleet.fire(T0 + 10_000, &gmail("g1", "t1", "ana@shop.test", "Hello", "Hi", T0));
+    fleet.fire(T0 + 11_000, &export_of(&[
+        item("d1", "ops", "bob@shop.test", "One", "Hi", T0), item("d2", "ops", "bob@shop.test", "Two", "Hi", T0),
+    ]));
+    for id in ["x1", "x2"] {
+        fleet.fire(T0 + 12_000, &json!({"source": "ci", "dedupe_key": id, "status": "secret-value", "ana@shop.test": 1, "481516234": 2, "runs": [{"job": "secret-value"}]}));
+    }
+    let live = fleet.report();
+    at(&fleet.history, T0 + 3 * HOUR, |ctx| { tick(ctx); Ok(()) });
+    let report = fleet.report();
+    assert_eq!(live, report);
+    let rule = &report.by_rule["route"];
+    assert_eq!((rule.reserved, rule.equal, rule.different, rule.unknown), (2, 2, 0, 0));
+    let stored = |event: i64| -> String {
+        fleet.history.db().unwrap().query_row("SELECT receivers_json FROM bot_board_inbound WHERE event=?1", [event], |r| r.get(0)).unwrap()
+    };
+    assert_eq!((stored(sorted), stored(straight), stored(only)), (r#"["alpha-id"]"#.into(), r#"["beta-id"]"#.into(), r#"["beta-id"]"#.into()));
+    let shapes: Vec<_> = report.shapes.iter().map(|(name, s)| (name.as_str(), s.events, s.messages, s.own, s.unread)).collect();
+    assert_eq!(shapes, [("gmail", 1, 1, 0, 0), ("mail_batch", 1, 2, 0, 0), ("whatsapp", 1, 1, 0, 0), ("whatsapp_to_owner", 3, 2, 1, 0)]);
+    assert_eq!((report.joined_doubles, report.joined_entries.len(), report.missing), (1, 1, 0));
+    assert_eq!(report.unknown_shapes.len(), 1);
+    assert_eq!(report.unknown_shapes[0].events, 2);
+    assert_eq!(report.unknown_shapes[0].fields, ["(unnamed)", "dedupe_key", "runs", "runs[].job", "source", "status"]);
+    let text = serde_json::to_string(&report).unwrap();
+    for value in ["shop.test", "secret-value", "481516234", "Hello", "77@"] {
+        assert!(!text.contains(value), "{value}");
+    }
 }

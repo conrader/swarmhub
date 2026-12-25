@@ -1,6 +1,6 @@
 //! Compares the board with the present delivery for a period. Read only; it says counts and ids, never contents.
 
-use super::classify::Message;
+use super::classify::{self, Message, family};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,6 +32,25 @@ pub(crate) struct Rule {
     pub different_entries: Vec<i64>,
 }
 
+/// What the events of one shape carried.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct Shape {
+    pub events: usize,
+    /// Sent by others: these belong on the board.
+    pub messages: usize,
+    /// Sent by the person's own account.
+    pub own: usize,
+    /// Items the board cannot read, or that the event counts but does not carry.
+    pub unread: usize,
+}
+
+/// Webhook events the board does not know as mail or chat, by their field names. Never a value.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct Unknown {
+    pub events: usize,
+    pub fields: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct Report {
     pub from_ms: i64,
@@ -40,10 +59,21 @@ pub(crate) struct Report {
     pub inbound_events: usize,
     pub inbound_messages: usize,
     pub entries: usize,
+    pub shapes: BTreeMap<String, Shape>,
+    pub unknown_shapes: Vec<Unknown>,
     pub missing: usize,
     pub missing_events: Vec<i64>,
     pub doubles: usize,
     pub double_entries: Vec<i64>,
+    /// Copies of a message from a second trigger that went to the entry it already had.
+    pub joined_doubles: usize,
+    pub joined_entries: Vec<i64>,
+    /// Pairs of entries from two triggers that may be one message but were kept apart: mails with the same sender
+    /// and subject at most an hour apart, or one WhatsApp message id in two chats.
+    pub possible_doubles: usize,
+    /// Those at most ten minutes apart: only their account differs or is named differently, or several fit.
+    pub possible_doubles_within_10_minutes: usize,
+    pub possible_double_entries: Vec<[i64; 2]>,
     /// Kept on the direct route because they may carry a one-time code.
     pub codes_direct: usize,
     pub failed: usize,
@@ -65,6 +95,24 @@ pub(crate) struct Report {
 }
 
 const IDS: usize = 50;
+/// The triggers do not mean the same moment by a mail's time, so a possible double is looked for further off.
+const POSSIBLE_MS: i64 = 3_600_000;
+
+/// One message of one trigger, for finding what may be the same one.
+struct Copy {
+    entry: i64,
+    trigger: i64,
+    account: String,
+    sent_ms: Option<i64>,
+}
+
+/// What the present delivery did with every copy of one entry.
+#[derive(Default)]
+struct Got {
+    triggers: BTreeSet<i64>,
+    bots: BTreeSet<String>,
+    unknown: bool,
+}
 
 pub(crate) fn report(db: &Connection, from_ms: i64, to_ms: i64) -> rusqlite::Result<Report> {
     let mut out = Report { from_ms, to_ms, mode: inbound::mode(db)?.name().to_owned(), ..Report::default() };
@@ -79,15 +127,25 @@ pub(crate) fn report(db: &Connection, from_ms: i64, to_ms: i64) -> rusqlite::Res
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
         })?
         .collect::<Result<_, _>>()?;
-    let mut entries: BTreeSet<i64> = BTreeSet::new();
+    let mut entries: BTreeMap<i64, Got> = BTreeMap::new();
+    let mut copies: BTreeMap<[String; 3], Vec<Copy>> = BTreeMap::new();
+    let mut unknown: BTreeMap<Vec<String>, usize> = BTreeMap::new();
     let mut by_message: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
     let (mut to_entry, mut to_delivery, mut to_receiver) = (Vec::new(), Vec::new(), Vec::new());
     for (event, trigger, kind, created_ms, delivered_ms) in events {
-        let messages = inbound::event_messages(db, event)?;
+        let (read, payload) = inbound::stored_event(db, event)?;
+        let messages = read.messages;
+        if let Some(shape) = read.shape {
+            let shape = out.shapes.entry(shape).or_default();
+            shape.events += 1;
+            shape.messages += messages.len();
+            shape.own += read.own;
+            shape.unread += read.unread;
+        } else if kind == "webhook" {
+            *out.other_webhook_events.entry(trigger).or_default() += 1;
+            *unknown.entry(classify::field_names(&payload)).or_default() += 1;
+        }
         if messages.is_empty() {
-            if kind == "webhook" {
-                *out.other_webhook_events.entry(trigger).or_default() += 1;
-            }
             continue;
         }
         out.inbound_events += 1;
@@ -119,8 +177,25 @@ pub(crate) fn report(db: &Connection, from_ms: i64, to_ms: i64) -> rusqlite::Res
                 }
             }
             let Some(found) = entry.map(|id| get_entry(db, id)).transpose()?.flatten() else { continue };
-            for id in same_message(db, message)? {
-                by_message.entry(inbound::source_key(message)).or_default().insert(id);
+            let same = by_message.entry(inbound::source_key(message)).or_default();
+            same.insert(found.id);
+            same.extend(same_message(db, message)?);
+            let family = family(&message.channel);
+            let alike = match family.as_str() {
+                "mail" if !message.subject.is_empty() => {
+                    Some([family, message.sender_address.clone(), message.subject.clone()])
+                }
+                // Elsewhere a message id only counts within its chat.
+                "whatsapp" => Some([family, message.message_ref.clone(), String::new()]),
+                _ => None,
+            };
+            if let Some(alike) = alike {
+                copies.entry(alike).or_default().push(Copy {
+                    entry: found.id,
+                    trigger,
+                    account: message.account.to_lowercase(),
+                    sent_ms: message.sent_ms,
+                });
             }
             if disposition == "posted" {
                 to_entry.push(found.created_ms - created_ms);
@@ -131,34 +206,50 @@ pub(crate) fn report(db: &Connection, from_ms: i64, to_ms: i64) -> rusqlite::Res
                 inbound::receivers(db, event, Some(message))?.map_or((None, None), |got| (got.bots, got.at_ms))
             };
             to_receiver.extend(received_ms.map(|at| at - created_ms));
-            if !entries.insert(found.id) {
-                continue;
-            }
-            match (found.match_state.as_str(), &found.matched_rule, &found.matched_bot) {
-                ("reserved", Some(rule), Some(bot)) => {
-                    let rule = out.by_rule.entry(rule.clone()).or_default();
-                    rule.reserved += 1;
-                    match &receivers {
-                        Some(got) if got.contains(bot) => rule.equal += 1,
-                        Some(_) => {
-                            rule.different += 1;
-                            rule.different_entries.push(found.id);
-                        }
-                        None => rule.unknown += 1,
-                    }
-                    rule.released += usize::from(db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM bot_board_history WHERE entry_id=?1 AND action='released')",
-                        [found.id],
-                        |row| row.get::<_, bool>(0),
-                    )?);
-                    rule.different_entries.truncate(IDS);
-                }
-                ("ambiguous", ..) => out.ambiguous += 1,
-                ("no_action", ..) => out.no_action += 1,
-                _ => out.unmatched += 1,
-            }
+            let got = entries.entry(found.id).or_default();
+            got.triggers.insert(trigger);
+            got.unknown |= receivers.is_none();
+            got.bots.extend(receivers.into_iter().flatten());
         }
     }
+    for (id, got) in &entries {
+        let Some(found) = get_entry(db, *id)? else { continue };
+        match (found.match_state.as_str(), &found.matched_rule, &found.matched_bot) {
+            ("reserved", Some(rule), Some(bot)) => {
+                let rule = out.by_rule.entry(rule.clone()).or_default();
+                rule.reserved += 1;
+                // Every trigger that brought the message has its own receivers: one of them is enough.
+                if got.bots.contains(bot) {
+                    rule.equal += 1;
+                } else if got.unknown {
+                    rule.unknown += 1;
+                } else {
+                    rule.different += 1;
+                    rule.different_entries.push(found.id);
+                }
+                rule.released += usize::from(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bot_board_history WHERE entry_id=?1 AND action='released')",
+                    [found.id],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                rule.different_entries.truncate(IDS);
+            }
+            ("ambiguous", ..) => out.ambiguous += 1,
+            ("no_action", ..) => out.no_action += 1,
+            _ => out.unmatched += 1,
+        }
+        if got.triggers.len() > 1 {
+            out.joined_doubles += got.triggers.len() - 1;
+            out.joined_entries.push(found.id);
+        }
+    }
+    for (apart, pair) in possible(&copies, &entries) {
+        out.possible_doubles += 1;
+        out.possible_doubles_within_10_minutes += usize::from(apart <= inbound::TWIN_MS);
+        out.possible_double_entries.push(pair);
+    }
+    out.unknown_shapes = unknown.into_iter().map(|(fields, events)| Unknown { events, fields }).collect();
+    out.unknown_shapes.sort_by_key(|shape| std::cmp::Reverse(shape.events));
     out.entries = entries.len();
     for ids in by_message.values().filter(|ids| ids.len() > 1) {
         out.doubles += ids.len() - 1;
@@ -185,13 +276,54 @@ pub(crate) fn report(db: &Connection, from_ms: i64, to_ms: i64) -> rusqlite::Res
     out.private_visible_entries.truncate(IDS);
     out.missing_events.truncate(IDS);
     out.double_entries.truncate(IDS);
+    out.joined_entries.truncate(IDS);
+    out.possible_double_entries.truncate(IDS);
+    out.unknown_shapes.truncate(IDS);
     Ok(out)
+}
+
+/// Pairs of entries that may be one message, the closest first; each entry counts in one pair only.
+fn possible(copies: &BTreeMap<[String; 3], Vec<Copy>>, entries: &BTreeMap<i64, Got>) -> Vec<(i64, [i64; 2])> {
+    let triggers = |entry: i64| entries.get(&entry).map(|got| &got.triggers);
+    let mut pairs = Vec::new();
+    for (alike, copies) in copies {
+        for (at, one) in copies.iter().enumerate() {
+            for two in &copies[at + 1..] {
+                // Two that one trigger brought are two messages, and so are two in different mailboxes.
+                let shared = match (triggers(one.entry), triggers(two.entry)) {
+                    (Some(one), Some(two)) => !one.is_disjoint(two),
+                    _ => true,
+                };
+                let elsewhere = one.account != two.account && one.account.contains('@') && two.account.contains('@');
+                let mail = alike[0] == "mail";
+                let apart = match (one.sent_ms, two.sent_ms) {
+                    _ if !mail => 0,
+                    (Some(one), Some(two)) => (one - two).abs(),
+                    _ => continue,
+                };
+                if one.trigger != two.trigger && one.entry != two.entry && !shared && !(mail && elsewhere) && apart <= POSSIBLE_MS {
+                    pairs.push((apart, [one.entry.min(two.entry), one.entry.max(two.entry)]));
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    let mut used = BTreeSet::new();
+    pairs.retain(|(_, [one, two])| {
+        let free = !used.contains(one) && !used.contains(two);
+        if free {
+            used.extend([*one, *two]);
+        }
+        free
+    });
+    pairs
 }
 
 /// Every entry for this message: the server's, and any a bot posted by hand with the same message id.
 fn same_message(db: &Connection, message: &Message) -> rusqlite::Result<Vec<i64>> {
     db.prepare_cached(
         "SELECT id FROM bot_board_entries WHERE source_key=?1
+         UNION SELECT entry FROM bot_board_sources WHERE source_key=?1
          UNION SELECT e.id FROM bot_board_entries e LEFT JOIN bot_board_meta m ON m.entry=e.id
          WHERE ?2<>'' AND coalesce(m.origin,'bot')='bot' AND ?2 IN (e.message_ref,m.message_ref)",
     )?

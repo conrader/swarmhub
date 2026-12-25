@@ -17,6 +17,8 @@ const RECEIVERS_AFTER_MS: i64 = 3_600_000;
 /// A suggestion that found no next turn is withdrawn before the desk would start a turn only for it (6 h).
 const SUGGESTION_MS: i64 = 5 * 3_600_000;
 const LISTED: usize = 15;
+/// Two triggers give the times of one mail at most this far apart.
+pub(super) const TWIN_MS: i64 = 10 * 60_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,20 +127,22 @@ pub(crate) fn on_event(
     if mode == Mode::Off {
         return false;
     }
-    let found = classify::messages(&trigger.source_kind, &trigger.config, dedupe_key, summary, payload);
+    let classify::Read { messages: found, unread, .. } =
+        classify::read(&trigger.source_kind, &trigger.config, dedupe_key, summary, payload);
     if found.is_empty() {
         return false;
     }
     let urgent = severity == "urgent" || crate::triggers::event_steers(&trigger.config, payload);
     let quiet = !urgent && payload.get("quiet") == Some(&Value::Bool(true));
     let posted = guarded(ctx.db, "posting an inbound message", || {
-        let mut all = true;
+        let mut all = unread == 0;
         for (index, message) in found.iter().enumerate() {
-            let on_board = post_message(ctx, mode, &trigger.owner_bot, event, index as i64, message, urgent, quiet)?;
+            let on_board = post_message(ctx, mode, trigger, event, index as i64, message, urgent, quiet)?;
             all &= on_board;
         }
-        // One message that must go the direct way takes its event with it. Undo, so nobody gets both.
-        if mode == Mode::Only && !all && found.len() > 1 {
+        // One message that must go the direct way, or that the board cannot read, takes its event with it. Undo, so
+        // nobody gets both.
+        if mode == Mode::Only && !all && found.len() + unread > 1 {
             return Ok(None);
         }
         Ok(Some(all))
@@ -181,12 +185,12 @@ fn withdraw_event(ctx: &Ctx<'_>, event: i64) {
     });
 }
 
-/// Posts one message. Says whether the board delivers it.
+/// Posts one message, or joins it to the entry it already has. Says whether the board delivers it.
 #[allow(clippy::too_many_arguments)]
 fn post_message(
     ctx: &Ctx<'_>,
     mode: Mode,
-    owner: &str,
+    trigger: &crate::triggers::Trigger,
     event: i64,
     item: i64,
     message: &Message,
@@ -204,29 +208,147 @@ fn post_message(
         return Ok(false);
     }
     let key = source_key(message);
-    let known: Option<(i64, bool)> = ctx
+    // Says whether this trigger brings the message for the first time.
+    let source = |entry: i64| {
+        let new = ctx.db.execute(
+            "INSERT OR IGNORE INTO bot_board_sources(source_key,trigger_id,entry,message_ref,twin,sent_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![key, trigger.id, entry, message.message_ref, twin(message), message.sent_ms],
+        )?;
+        Ok::<_, rusqlite::Error>(new == 1)
+    };
+    let known: Option<i64> = ctx
         .db
         .query_row(
-            "SELECT e.id,m.live FROM bot_board_entries e JOIN bot_board_meta m ON m.entry=e.id WHERE e.source_key=?1",
+            "SELECT entry FROM bot_board_sources WHERE source_key=?1
+             UNION ALL SELECT id FROM bot_board_entries WHERE source_key=?1 LIMIT 1",
             [&key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .optional()?;
-    if let Some((entry, live)) = known {
+    let known = match known {
+        Some(entry) => Some(entry),
+        None => other_copy(ctx.db, trigger.id, message)?,
+    };
+    if let Some(entry) = known {
         record(Some(entry), "duplicate")?;
-        return Ok(live);
+        if source(entry)? {
+            join(ctx, entry, message, quiet)?;
+        }
+        return is_live(ctx.db, entry);
     }
     let entry = insert(ctx, message, Some(&key), "system", "server", mode == Mode::Only, false, urgent, &[])?;
+    source(entry)?;
     record_history(ctx.db, entry, "posted", "system", "SwarmHub", if urgent { "urgent" } else { "normal" }, ctx.now)?;
     record(Some(entry), "posted")?;
-    settle(ctx, entry, message, Some(owner), quiet)?;
+    settle(ctx, entry, message, Some(&trigger.owner_bot), quiet)?;
     Ok(mode == Mode::Only)
 }
 
-/// One key per account and message id.
+/// One key per message: its chat and id for WhatsApp, where not every trigger names the account; else account and id.
 pub(crate) fn source_key(message: &Message) -> String {
-    let parts = json!([family(&message.channel), message.account.to_lowercase(), message.message_ref]);
+    let family = family(&message.channel);
+    let parts = if family == "whatsapp" && !message.thread_id.is_empty() {
+        json!([family, "chat", message.thread_id.to_lowercase(), message.message_ref])
+    } else {
+        json!([family, message.account.to_lowercase(), message.message_ref])
+    };
     format!("inbound:{}", sha256_hex(&parts.to_string()))
+}
+
+/// What the copies of one mail share when each trigger gives its own id. `None` when a part is missing: then
+/// nothing says that two mails are one.
+fn twin(message: &Message) -> Option<String> {
+    let whole = family(&message.channel) == "mail"
+        && !message.account.is_empty()
+        && message.sender_address.contains('@')
+        && !message.subject.is_empty()
+        && message.sent_ms.is_some();
+    whole.then(|| sha256_hex(&json!([message.account.to_lowercase(), message.sender_address, message.subject]).to_string()))
+}
+
+/// The entry of the same mail from another trigger. An entry this trigger already has a mail on is another mail, and
+/// if two entries fit, neither is taken.
+fn other_copy(db: &Connection, trigger: i64, message: &Message) -> rusqlite::Result<Option<i64>> {
+    let (Some(twin), Some(at)) = (twin(message), message.sent_ms) else { return Ok(None) };
+    let found: Vec<i64> = db
+        .prepare_cached(
+            "SELECT DISTINCT s.entry FROM bot_board_sources s WHERE s.twin=?1 AND s.sent_ms BETWEEN ?2 AND ?3
+               AND NOT EXISTS(SELECT 1 FROM bot_board_sources o WHERE o.entry=s.entry
+                                AND (o.trigger_id=?4 OR o.sent_ms NOT BETWEEN ?2 AND ?3)) LIMIT 2",
+        )?
+        .query_map(params![twin, at - TWIN_MS, at + TWIN_MS, trigger], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(if let [entry] = found[..] { Some(entry) } else { None })
+}
+
+/// Another trigger brought a message that is on the board. Its receivers are recorded with its own event; the entry
+/// only gets what the first copy lacked, and with that perhaps a better match while nobody has claimed it.
+fn join(ctx: &Ctx<'_>, entry: i64, message: &Message, quiet: bool) -> rusqlite::Result<()> {
+    let (Some(first), Some(stored)) = (as_message(ctx.db, entry)?, get_entry(ctx.db, entry)?) else { return Ok(()) };
+    let or = |first: &str, second: &str| if first.is_empty() { second.to_owned() } else { first.to_owned() };
+    let mut whole = Message {
+        account: or(&first.account, &message.account),
+        thread_id: or(&first.thread_id, &message.thread_id),
+        recipient: or(&first.recipient, &message.recipient),
+        ..message.clone()
+    };
+    let missing = if stored.private {
+        "UPDATE bot_board_meta SET account=?2,thread_id=?3 WHERE entry=?1"
+    } else {
+        "UPDATE bot_board_entries SET account=?2,thread_id=?3 WHERE id=?1"
+    };
+    ctx.db.execute(missing, params![entry, whole.account, whole.thread_id])?;
+    ctx.db.execute("UPDATE bot_board_meta SET recipient=?2 WHERE entry=?1", params![entry, whole.recipient])?;
+    // This copy may say more: what it shows to be private is private from now on.
+    let hidden = !stored.private && is_private(ctx, &whole)?;
+    if hidden {
+        hide(ctx, entry)?;
+        settle_notices(ctx, entry)?;
+        ctx.db.execute(
+            "DELETE FROM bot_board_notices WHERE entry=?1 AND kind='suggested'
+               AND EXISTS(SELECT 1 FROM bot_outbox o WHERE o.id=outbox AND o.state='dropped')",
+            [entry],
+        )?;
+    }
+    whole.text = format!("{}\n{}", first.text, message.text);
+    add_refs(ctx, entry, &whole)?;
+    if stored.state != "open" {
+        return Ok(());
+    }
+    let matched = find_match(ctx, entry, &whole)?;
+    let better = match &stored.reserved_by {
+        None => matched.bot.is_some() || matched.state == "no_action",
+        // A bot that was told keeps it: nobody is told twice about one message.
+        Some(_) => {
+            matched.bot.is_some() && rank(matched.rule) < rank(stored.matched_rule.as_deref()) && !was_told(ctx.db, entry)?
+        }
+    };
+    if better {
+        settle_notices(ctx, entry)?;
+        apply(ctx, entry, &matched, quiet)?;
+    } else if hidden {
+        // What waited to be typed quoted it; say it again without the contents.
+        match &stored.reserved_by {
+            Some(bot) => tell_reserved(ctx, entry, bot, quiet)?,
+            None => suggest(ctx, entry, &stored.suggested_bots)?,
+        }
+    }
+    Ok(())
+}
+
+/// The order in which the rules of a match apply.
+fn rank(rule: Option<&str>) -> usize {
+    ["thread", "order", "wait", "route"].iter().position(|known| rule == Some(*known)).unwrap_or(4)
+}
+
+/// The bot the entry is reserved for may have read so already.
+fn was_told(db: &Connection, entry: i64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_board_notices n JOIN bot_outbox o ON o.id=n.outbox
+             WHERE n.entry=?1 AND n.kind='reserved' AND NOT (o.state='pending' AND o.delivery_receipt IS NOT 'uncertain'))",
+        [entry],
+        |row| row.get(0),
+    )
 }
 
 pub(crate) const HIDDEN: &str = "Private";
@@ -273,10 +395,15 @@ pub(super) fn insert(
     if private {
         hide(ctx, entry)?;
     }
+    add_refs(ctx, entry, message)?;
+    Ok(entry)
+}
+
+fn add_refs(ctx: &Ctx<'_>, entry: i64, message: &Message) -> rusqlite::Result<()> {
     for (kind, value) in refs(message) {
         ctx.db.execute("INSERT OR IGNORE INTO bot_board_refs(entry,kind,value) VALUES(?1,?2,?3)", params![entry, kind, value])?;
     }
-    Ok(entry)
+    Ok(())
 }
 
 /// Moves the contents of an entry out of the table every reader knows.
@@ -448,15 +575,7 @@ pub(super) fn settle(
     quiet: bool,
 ) -> rusqlite::Result<()> {
     let matched = find_match(ctx, entry, message)?;
-    let fitting: Vec<Route> = routes(ctx.db)?
-        .into_iter()
-        .filter(|route| route_fits(route, message, shared_address(&message.sender_address)))
-        .collect();
-    let open_chat = fitting.iter().any(|route| route.private == Some(false));
-    if classify::looks_private(&message.text)
-        || fitting.iter().any(|route| route.private == Some(true))
-        || (message.direct_chat && !open_chat)
-    {
+    if is_private(ctx, message)? {
         hide(ctx, entry)?;
     }
     if detect_disallowed_content(&message.text).is_some() {
@@ -466,6 +585,31 @@ pub(super) fn settle(
             [entry],
         )?;
     }
+    if apply(ctx, entry, &matched, quiet)? {
+        return Ok(());
+    }
+    if matched.state == "ambiguous" {
+        mark(ctx, entry, "ambiguous", "system", "SwarmHub", matched.rule.unwrap_or("none"))?;
+    }
+    let named = get_entry(ctx.db, entry)?.map(|entry| entry.suggested_bots).unwrap_or_default();
+    let named = if named.is_empty() { suggestions(ctx, message, &matched, owner)? } else { named };
+    suggest(ctx, entry, &named)
+}
+
+/// A family, health, HR, legal or bank matter, a private route, or a chat with one person that no route opens.
+fn is_private(ctx: &Ctx<'_>, message: &Message) -> rusqlite::Result<bool> {
+    let fitting: Vec<Route> = routes(ctx.db)?
+        .into_iter()
+        .filter(|route| route_fits(route, message, shared_address(&message.sender_address)))
+        .collect();
+    let open_chat = fitting.iter().any(|route| route.private == Some(false));
+    Ok(classify::looks_private(&message.text)
+        || fitting.iter().any(|route| route.private == Some(true))
+        || (message.direct_chat && !open_chat))
+}
+
+/// Writes down a match. Says whether it decided: reserved for a bot, or closed because nothing is needed.
+fn apply(ctx: &Ctx<'_>, entry: i64, matched: &Match, quiet: bool) -> rusqlite::Result<bool> {
     ctx.db.execute(
         "UPDATE bot_board_meta SET matched_rule=?2,match_ref=?3,match_state=?4,matched_bot=?5,reserved_by=?5,
              reserved_ms=CASE WHEN ?5 IS NULL THEN NULL ELSE ?6 END WHERE entry=?1",
@@ -474,7 +618,8 @@ pub(super) fn settle(
     let rule = matched.rule.unwrap_or("none");
     if let Some(bot) = &matched.bot {
         mark(ctx, entry, "reserved", "system", "SwarmHub", &format!("{} ({rule})", crate::bots::name_of(ctx.db, bot)))?;
-        return tell_reserved(ctx, entry, bot, quiet);
+        tell_reserved(ctx, entry, bot, quiet)?;
+        return Ok(true);
     }
     if matched.state == "no_action" {
         ctx.db.execute(
@@ -483,14 +628,10 @@ pub(super) fn settle(
             params![entry, ctx.now],
         )?;
         ctx.db.execute("UPDATE bot_board_meta SET outcome='no_action' WHERE entry=?1", [entry])?;
-        return record_history(ctx.db, entry, "closed", "system", "SwarmHub", "No action needed (confirmed route).", ctx.now);
+        record_history(ctx.db, entry, "closed", "system", "SwarmHub", "No action needed (confirmed route).", ctx.now)?;
+        return Ok(true);
     }
-    if matched.state == "ambiguous" {
-        mark(ctx, entry, "ambiguous", "system", "SwarmHub", rule)?;
-    }
-    let named = get_entry(ctx.db, entry)?.map(|entry| entry.suggested_bots).unwrap_or_default();
-    let named = if named.is_empty() { suggestions(ctx, message, &matched, owner)? } else { named };
-    suggest(ctx, entry, &named)
+    Ok(false)
 }
 
 /// One to three bots: those an ambiguous rule named, else those that claimed from this sender, else the owner of
@@ -752,7 +893,7 @@ fn as_message(db: &Connection, entry: i64) -> rusqlite::Result<Option<Message>> 
         subject: seen.subject,
         summary: seen.summary,
         link: seen.link,
-        direct_chat: false,
+        ..Message::default()
     }))
 }
 
@@ -1066,8 +1207,8 @@ fn remind(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
 }
 
 /// Who really got an event's message: the bots its owner passed it on to in the turn that carried it, or the owner
-/// itself when it passed nothing on. `None` inside means the turn carried several messages and none of the notes it
-/// sent names this one.
+/// itself when it passed nothing on or the message came straight to it. `None` inside means the turn carried several
+/// messages and none of the notes it sent names this one.
 pub(crate) struct Received {
     pub bots: Option<Vec<String>>,
     pub at_ms: Option<i64>,
@@ -1086,6 +1227,9 @@ pub(crate) fn receivers(db: &Connection, event: i64, message: Option<&Message>) 
     else {
         return Ok(None);
     };
+    if message.is_some_and(|message| message.straight) {
+        return Ok(Some(Received { bots: Some(vec![owner]), at_ms: Some(delivered_ms) }));
+    }
     let Some(task) = task else {
         return Ok(Some(Received { bots: None, at_ms: None }));
     };
@@ -1118,8 +1262,8 @@ pub(crate) fn receivers(db: &Connection, event: i64, message: Option<&Message>) 
     }))
 }
 
-/// The messages of a stored event, as the board read them.
-pub(crate) fn event_messages(db: &Connection, event: i64) -> rusqlite::Result<Vec<Message>> {
+/// A stored event as the board reads it, and its payload.
+pub(crate) fn stored_event(db: &Connection, event: i64) -> rusqlite::Result<(classify::Read, Value)> {
     let found: Option<(String, String, String, String, String)> = db
         .prepare_cached(
             "SELECT t.source_kind,t.config_json,e.dedupe_key,e.summary,e.payload_json
@@ -1127,10 +1271,10 @@ pub(crate) fn event_messages(db: &Connection, event: i64) -> rusqlite::Result<Ve
         )?
         .query_row([event], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
         .optional()?;
-    Ok(found.map_or_else(Vec::new, |(kind, config, key, summary, payload)| {
+    Ok(found.map_or_else(Default::default, |(kind, config, key, summary, payload)| {
         let config = serde_json::from_str(&config).unwrap_or(Value::Null);
         let payload = serde_json::from_str(&payload).unwrap_or(Value::Null);
-        classify::messages(&kind, &config, &key, &summary, &payload)
+        (classify::read(&kind, &config, &key, &summary, &payload), payload)
     }))
 }
 
@@ -1144,8 +1288,8 @@ fn record_receivers(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
         .query_map([ctx.now - RECEIVERS_AFTER_MS], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (event, item) in waiting {
-        let messages = event_messages(ctx.db, event)?;
-        let message = usize::try_from(item).ok().and_then(|item| messages.get(item));
+        let (read, _) = stored_event(ctx.db, event)?;
+        let message = usize::try_from(item).ok().and_then(|item| read.messages.get(item));
         let Some(got) = receivers(ctx.db, event, message)? else { continue };
         ctx.db.execute(
             "UPDATE bot_board_inbound SET receivers_json=?3,received_ms=?4,resolved_ms=?5 WHERE event=?1 AND item=?2",
