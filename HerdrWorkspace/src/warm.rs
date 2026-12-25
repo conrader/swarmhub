@@ -665,7 +665,8 @@ pub(crate) async fn send_with_riders(
 
 /// Whether a recovery write is permitted for this delivery wait mode.
 ///
-/// Outbox attempts require a still-authorized attempt and no pending approval.
+/// Outbox attempts and queued messages require a still-authorized attempt and no pending approval.
+/// A queued message is never pasted a second time.
 /// Pressing Enter (`has_input == true`) is allowed; pasting a second time (`has_input == false`)
 /// is only allowed when an active Antigravity transcript probe proves no `USER_INPUT` arrived.
 fn allow_recovery_write(
@@ -676,11 +677,11 @@ fn allow_recovery_write(
     has_probe: bool,
     observed: bool,
 ) -> bool {
-    if matches!(wait, Wait::BotMessage { .. }) { return false; }
-    if !delivery_ok {
+    let queued = matches!(wait, Wait::BotMessage { .. });
+    if !delivery_ok || (queued && !has_input) {
         return false;
     }
-    if !matches!(wait, Wait::Outbox { .. }) {
+    if !queued && !matches!(wait, Wait::Outbox { .. }) {
         return true;
     }
     if !no_pending_approval {
@@ -760,6 +761,7 @@ async fn send_prompt(
         let probe = crate::antigravity_agent::Dispatch::begin(&w.history, agent, record, &typed);
         match w.core.submit(agent, &typed, guard_state).await {
             Ok(sent) => {
+                let turn = sent.turn.unwrap_or(agent.turn());
                 let observed = || probe.as_ref().is_some_and(|p| p.observed(&w.history));
                 let mut outcome = w.core.recover_send(agent, &typed, &prompt, sent, observed, |has_input| {
                     let delivery_ok = wait.check_delivery(&w.history, agent).is_ok();
@@ -787,6 +789,11 @@ async fn send_prompt(
                 }
                 if outcome.as_ref().is_ok_and(|d| d.blocked_window.is_none()) {
                     shown.delivered(&w.history);
+                }
+                if let Some(record) = record
+                    && outcome.as_ref().is_ok_and(|d| d.started == Some(false) && d.blocked_window.is_none())
+                {
+                    crate::bots::unstarted::follow(&w.history, agent, turn, record);
                 }
                 return outcome;
             }
@@ -1283,7 +1290,13 @@ mod tests {
         assert!(!allow_recovery_write(outbox, false, true, false, true, false));
         assert!(!allow_recovery_write(outbox, true, false, false, true, false));
         assert!(!allow_recovery_write(outbox, true, false, true, true, false));
-        // Non-outbox waits remain gated only by delivery_ok.
+        // A queued message gets the Enter its paste lost under the same rules, and is never pasted again.
+        let queued = Wait::BotMessage { task: 10 };
+        assert!(allow_recovery_write(queued, true, true, true, false, false));
+        assert!(!allow_recovery_write(queued, true, true, false, true, false));
+        assert!(!allow_recovery_write(queued, false, true, true, false, false));
+        assert!(!allow_recovery_write(queued, true, false, true, false, false));
+        // Other waits remain gated only by delivery_ok.
         assert!(allow_recovery_write(Wait::Queued, true, false, false, false, false));
         assert!(!allow_recovery_write(Wait::Queued, false, true, true, true, false));
     }

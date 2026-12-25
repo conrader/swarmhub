@@ -4714,7 +4714,7 @@ pub(crate) fn helper_owner(db: &rusqlite::Connection, key: &str) -> Option<Bot> 
 }
 
 /// Tells the bot that owns a helper, unless it is the main bot, which reads the flag itself.
-fn tell_helper_owner(ctx: &super::Ctx<'_>, launch: &str, flag: &str, text: &str) -> rusqlite::Result<()> {
+pub(super) fn tell_helper_owner(ctx: &super::Ctx<'_>, launch: &str, flag: &str, text: &str) -> rusqlite::Result<()> {
     let Some(owner) = helper_owner(ctx.db, launch).filter(|bot| !bot.main) else {
         return Ok(());
     };
@@ -4728,12 +4728,12 @@ fn tell_helper_owner(ctx: &super::Ctx<'_>, launch: &str, flag: &str, text: &str)
 
 /// Takes back what was noted about prompts that are gone and that nobody has read yet.
 fn withdraw_closed_prompts(ctx: &super::Ctx<'_>, open: &BTreeSet<String>) -> rusqlite::Result<()> {
-    let flags: Vec<(i64, String, String, bool)> = ctx
+    let flags: Vec<String> = ctx
         .db
-        .prepare_cached("SELECT id,key,text,told_ms IS NOT NULL FROM bot_flags WHERE kind='blocked' AND at_ms>?1")?
-        .query_map([ctx.now - 86_400_000], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .prepare_cached("SELECT key FROM bot_flags WHERE kind='blocked' AND at_ms>?1")?
+        .query_map([ctx.now - 86_400_000], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    for (id, key, text, told) in flags {
+    for key in flags {
         let launch = key.strip_prefix("blocked:").and_then(|rest| rest.rsplit_once(':')).map(|(launch, _)| launch);
         let ended = key
             .rsplit_once("-d")
@@ -4742,44 +4742,58 @@ fn withdraw_closed_prompts(ctx: &super::Ctx<'_>, open: &BTreeSet<String>) -> rus
         if launch.is_none_or(|launch| open.contains(launch) && !ended) {
             continue;
         }
-        let note = format!("{PROMPT_NOTE_PREFIX}{key}");
-        ctx.db.execute(
-            "UPDATE bot_outbox SET state='dropped',detail='The prompt closed by itself.'
-             WHERE state='pending' AND id=(SELECT CAST(value AS INTEGER) FROM bot_state WHERE key=?1)",
-            [&note],
-        )?;
-        ctx.db.execute("DELETE FROM bot_state WHERE key=?1", [&note])?;
-        let mut unread = !told;
-        if told {
-            let waiting: Vec<(i64, String)> = ctx
-                .db
-                .prepare_cached("SELECT id,text FROM bot_outbox WHERE cause='note' AND state='pending'")?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            for (outbox, body) in waiting {
-                let Some(mut lines) = notes::main_note_lines(&body) else { continue };
-                let before = lines.len();
-                lines.retain(|line| *line != text);
-                if lines.len() == before {
-                    continue;
-                }
-                unread = true;
-                if lines.is_empty() {
-                    ctx.db.execute(
-                        "UPDATE bot_outbox SET state='dropped',detail='The prompt closed by itself.' WHERE id=?1 AND state='pending'",
-                        [outbox],
-                    )?;
-                } else {
-                    ctx.db.execute(
-                        "UPDATE bot_outbox SET text=?2 WHERE id=?1 AND state='pending'",
-                        params![outbox, notes::main_note(&lines)],
-                    )?;
-                }
+        take_back(ctx, &key, "The prompt closed by itself.")?;
+    }
+    Ok(())
+}
+
+/// Takes back the flag of this key, and the note of a helper's bot about it, where nobody has read it yet.
+pub(super) fn take_back(ctx: &super::Ctx<'_>, key: &str, why: &str) -> rusqlite::Result<()> {
+    let note = format!("{PROMPT_NOTE_PREFIX}{key}");
+    ctx.db.execute(
+        "UPDATE bot_outbox SET state='dropped',detail=?2
+         WHERE state='pending' AND id=(SELECT CAST(value AS INTEGER) FROM bot_state WHERE key=?1)",
+        params![note, why],
+    )?;
+    ctx.db.execute("DELETE FROM bot_state WHERE key=?1", [&note])?;
+    let Some((id, text, told)) = ctx
+        .db
+        .prepare_cached("SELECT id,text,told_ms IS NOT NULL FROM bot_flags WHERE key=?1")?
+        .query_row([key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)))
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let mut unread = !told;
+    if told {
+        let waiting: Vec<(i64, String)> = ctx
+            .db
+            .prepare_cached("SELECT id,text FROM bot_outbox WHERE cause='note' AND state='pending'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (outbox, body) in waiting {
+            let Some(mut lines) = notes::main_note_lines(&body) else { continue };
+            let before = lines.len();
+            lines.retain(|line| *line != text);
+            if lines.len() == before {
+                continue;
+            }
+            unread = true;
+            if lines.is_empty() {
+                ctx.db.execute(
+                    "UPDATE bot_outbox SET state='dropped',detail=?2 WHERE id=?1 AND state='pending'",
+                    params![outbox, why],
+                )?;
+            } else {
+                ctx.db.execute(
+                    "UPDATE bot_outbox SET text=?2 WHERE id=?1 AND state='pending'",
+                    params![outbox, notes::main_note(&lines)],
+                )?;
             }
         }
-        if unread {
-            ctx.db.execute("DELETE FROM bot_flags WHERE id=?1", [id])?;
-        }
+    }
+    if unread {
+        ctx.db.execute("DELETE FROM bot_flags WHERE id=?1", [id])?;
     }
     Ok(())
 }
@@ -5362,6 +5376,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         kick();
     }
     super::dialogs::refresh(w, &agents, at).await;
+    super::unstarted::check(&w.history, &agents, at);
     // Dialogs bots are to hear of now. One with its own countdown comes in here only when it stays open.
     let (due, counting): (BTreeSet<String>, BTreeSet<String>) = w.history.reader().map_or_else(
         |_| Default::default(),
@@ -8518,7 +8533,16 @@ Started the background server.\n\
                                     // Core received the write, but the client never learned its result.
                                     return;
                                 }
-                                serde_json::json!({"status": "working", "started": true, "turn": 1})
+                                // A paste whose Enter gets lost: the text shows in the box and nothing starts.
+                                let mut list = terminals.lock().unwrap();
+                                if let Some(t) = list.iter_mut().find(|t| t["address"] == req["params"]["terminal"])
+                                    && t["test_after_paste"].is_string()
+                                {
+                                    t["test_screen"] = t["test_after_paste"].clone();
+                                    serde_json::json!({"status": "idle", "started": false, "turn": t["turn"]})
+                                } else {
+                                    serde_json::json!({"status": "working", "started": true, "turn": 1})
+                                }
                             }
                             other => panic!("unexpected mock core method: {other}"),
                         };

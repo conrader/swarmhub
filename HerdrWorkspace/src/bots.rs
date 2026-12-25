@@ -55,6 +55,7 @@ pub(crate) mod dialogs;
 pub(crate) mod todo_waits;
 pub(crate) mod todos;
 pub(crate) mod turn_guard;
+pub(crate) mod unstarted;
 
 pub(crate) use cli::Ask;
 pub(crate) use desk::{answer, ended_at_prompt, session_ended, start_serving, stopped_agent};

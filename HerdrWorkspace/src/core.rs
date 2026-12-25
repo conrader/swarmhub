@@ -246,7 +246,7 @@ pub struct Delivery {
 pub(crate) struct TerminalSend {
     #[serde(flatten)]
     pub(crate) delivery: Delivery,
-    turn: Option<u64>,
+    pub(crate) turn: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1456,11 +1456,11 @@ impl Core {
 
     /// Submits text this server typed. Looks again directly before the key and presses nothing when
     /// the box no longer holds that text.
-    async fn enter_own_text(&self, current: &Terminal, probe: &str, until: Instant) -> bool {
+    async fn enter_own_text(&self, current: &Terminal, typed: &str, probe: &str, until: Instant) -> bool {
         let Ok(Ok(screen)) = timeout(Duration::from_millis(400), self.read_screen(current)).await else {
             return false;
         };
-        if !screen.is_complete() || !box_holds(&screen.text, probe) {
+        if !screen.is_complete() || !box_holds(&screen.text, typed, probe) {
             return false;
         }
         let enter = self.rpc::<serde::de::IgnoredAny>(
@@ -1554,7 +1554,7 @@ impl Core {
         if screen.complete == Some(false) {
             return Ok(delivery);
         }
-        let has_input = match composer_input(&screen.text, probe) {
+        let has_input = match after_typing(&screen.text, prompt, probe) {
             Some(ComposerInput::SentPrompt) => true,
             Some(ComposerInput::Empty) => false,
             Some(ComposerInput::OtherInput) => return Ok(delivery),
@@ -1652,7 +1652,7 @@ impl Core {
             return Ok(delivery);
         }
         if has_input {
-            if self.enter_own_text(&current, probe, until).await {
+            if self.enter_own_text(&current, prompt, probe, until).await {
                 let _ = timeout_at(until, async {
                     sleep(Duration::from_millis(1200)).await;
                     self.still_waiting(agent, turn, &mut delivery).await;
@@ -1712,7 +1712,7 @@ impl Core {
             if !screen.is_complete() {
                 return Ok(delivery);
             }
-            let stuck_input = composer_input(&screen.text, probe) == Some(ComposerInput::SentPrompt);
+            let stuck_input = after_typing(&screen.text, prompt, probe) == Some(ComposerInput::SentPrompt);
             let bg_idle = crate::antigravity_agent::idle_with_background_tasks(&screen.text);
             if !stuck_input && !bg_idle {
                 return Ok(delivery);
@@ -1738,7 +1738,7 @@ impl Core {
         if !screen.is_complete() {
             return Ok(delivery);
         }
-        let has_input = match composer_input(&screen.text, probe) {
+        let has_input = match after_typing(&screen.text, prompt, probe) {
             Some(ComposerInput::SentPrompt) => true,
             Some(ComposerInput::Empty) => false,
             Some(ComposerInput::OtherInput) => {
@@ -1766,7 +1766,7 @@ impl Core {
                 delivery.started = Some(false);
                 return Ok(delivery);
             }
-            if self.enter_own_text(&current, probe, until).await {
+            if self.enter_own_text(&current, prompt, probe, until).await {
                 let _ = timeout_at(until, async {
                     sleep(Duration::from_millis(1200)).await;
                     if observed() {
@@ -1782,7 +1782,7 @@ impl Core {
                             timeout(Duration::from_millis(400), self.read_screen(&after)).await
                             && after_screen.is_complete()
                         {
-                            let still_stuck = composer_input(&after_screen.text, probe)
+                            let still_stuck = after_typing(&after_screen.text, prompt, probe)
                                 == Some(ComposerInput::SentPrompt);
                             let still_bg_idle =
                                 crate::antigravity_agent::idle_with_background_tasks(
@@ -2695,17 +2695,72 @@ fn dialog_visible(screen: &str) -> bool {
             }))
 }
 
+/// What the message box holds after `typed` went into it. `composer_input` has to know every line below the
+/// box, and after a long paste Claude Code shows a hint there, so a bordered box is looked at on its own first.
+fn after_typing(screen: &str, typed: &str, probe: &str) -> Option<ComposerInput> {
+    if holds_only(screen, typed, probe) {
+        return Some(ComposerInput::SentPrompt);
+    }
+    composer_input(screen, probe)
+}
+
 /// Whether the message box holds the text this server typed, so that Enter submits that and nothing else.
-fn box_holds(screen: &str, prompt: &str) -> bool {
+fn box_holds(screen: &str, typed: &str, probe: &str) -> bool {
     let lines = screen_tail(screen);
     let Some(idx) = box_line(&lines) else {
         return false;
     };
-    let bordered = idx > 0 && is_box_border(lines[idx - 1]);
+    // A box between two borders is read exactly.
+    if boxed(&lines).is_some() {
+        return holds_only(screen, typed, probe);
+    }
     let end = lines[idx..].iter().position(|line| is_box_border(line)).map_or(lines.len(), |end| idx + end);
+    // Text beside the marker of a collapsed paste is somebody else's.
+    let marker_alone = lines[idx..end].iter().all(|line| {
+        let line = line.trim_start_matches(BOX_GLYPHS).trim().to_ascii_lowercase();
+        !line.contains("[pasted") || (line.starts_with("[pasted") && line.find(']') == Some(line.len() - 1))
+    });
     !lines[idx..].iter().any(|line| is_menu_footer(line))
-        && (bordered || !(is_option(lines[idx]) && has_options(&lines[near(&lines, idx)])))
-        && composer_slice_matches_prompt(&lines[idx..end], prompt)
+        && !(is_option(lines[idx]) && has_options(&lines[near(&lines, idx)]))
+        && marker_alone
+        && composer_slice_matches_prompt(&lines[idx..end], probe)
+}
+
+/// The lines of the lowest message box that is drawn between two borders.
+fn boxed(lines: &[&str]) -> Option<std::ops::Range<usize>> {
+    let idx = box_line(lines)?;
+    let top = lines[..idx].iter().rposition(|line| is_box_border(line))? + 1;
+    let end = idx + lines[idx..].iter().position(|line| is_box_border(line))?;
+    lines[top].starts_with(BOX_GLYPHS).then_some(top..end)
+}
+
+/// Whether the box between its borders holds `typed` and nothing else: the marker of one collapsed paste
+/// of that many lines, the whole text, the message alone (`probe`, without what this server added to it), or
+/// the part of a long text that fits into the box.
+fn holds_only(screen: &str, typed: &str, probe: &str) -> bool {
+    let lines = screen_tail(screen);
+    let Some(span) = boxed(&lines) else {
+        return false;
+    };
+    if lines[span.end..].iter().any(|line| is_menu_footer(line)) {
+        return false;
+    }
+    let held = lines[span].join(" ");
+    let held = held.strip_prefix(BOX_GLYPHS).unwrap_or(&held).trim();
+    if let Some(marker) = held.strip_prefix("[Pasted text #").and_then(|rest| rest.strip_suffix(']')) {
+        let (number, more) = marker.split_once(" +").unwrap_or((marker, "0 lines"));
+        let count = more.strip_suffix(" lines").or_else(|| more.strip_suffix(" line"));
+        return !number.is_empty()
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && count
+                .and_then(|count| count.parse::<usize>().ok())
+                .is_some_and(|count| count.abs_diff(typed.matches('\n').count()) <= 1);
+    }
+    // A line of the terminal can end in the middle of a word.
+    let compact = |text: &str| text.split_whitespace().collect::<String>();
+    let (held, typed) = (compact(held), compact(typed));
+    !held.is_empty()
+        && (held == typed || held == compact(probe) || (held.chars().count() >= 40 && typed.contains(&held)))
 }
 
 const EXCERPT_LINES: usize = 14;
@@ -4650,6 +4705,74 @@ Started background server.\n\
             composer_input(&polish_screen, "Inny tekst użytkownika ✨"),
             Some(ComposerInput::OtherInput)
         );
+    }
+
+    /// The text `scripted_send` types has six line breaks.
+    fn pasted(held: &str, below: &str) -> String {
+        format!("● Done.\n\n──────────── helper-one ──\n❯ {held}\n{RULE}\n  {below}\n")
+    }
+
+    #[tokio::test]
+    async fn a_long_paste_with_a_hint_below_the_box_gets_one_enter() {
+        let marker = "[Pasted text #3 +6 lines]";
+        for below in ["paste again to expand", "a line this server does not know"] {
+            assert_one_enter(&pasted(marker, below)).await;
+        }
+        // The box changed between the two looks: no key.
+        for next in [
+            pasted("[Pasted text #3 +6 lines] and one more thing", "paste again to expand"),
+            pasted("", "paste again to expand"),
+            SETUP_OFFER.to_owned(),
+        ] {
+            let (delivery, calls) = terminal_send(Some(false), vec![
+                ("terminal.get", terminal("idle", 3)),
+                ("terminal.read", json!({"text": pasted(marker, "paste again to expand")})),
+                ("hello", hello(true)),
+                ("terminal.get", terminal("idle", 3)),
+                ("terminal.read", json!({"text": next})),
+            ]).await;
+            assert_eq!(delivery.started, Some(false));
+            assert_eq!(typed(&calls), 1, "the first send alone");
+        }
+    }
+
+    #[test]
+    fn only_a_box_with_nothing_but_the_typed_text_is_submitted() {
+        let lines = |count: usize| "word\n".repeat(count) + "end";
+        let own = |held: &str, text: &str| {
+            let screen = pasted(held, "paste again to expand");
+            assert_eq!(holds_only(&screen, text, text), box_holds(&screen, text, text), "{screen}");
+            holds_only(&screen, text, text)
+        };
+        assert!(own("[Pasted text #1 +66 lines]", &lines(66)));
+        assert!(own("[Pasted text #12]", "one long line"));
+        for other in [
+            "[Pasted text #1 +12 lines]",
+            "[Pasted text #1 +66 lines] wait",
+            "wait [Pasted text #1 +66 lines]",
+            "[Pasted text #1 +66 lines][Pasted text #2 +66 lines]",
+            "[Pasted text #1 +66 lines]\n  and a second line",
+            "[Pasted text #1 +many lines]",
+            "",
+            "word",
+        ] {
+            assert!(!own(other, &lines(66)), "{other}");
+        }
+        assert!(own("Restart the build and tell\n  me how it went.", "Restart the build and tell me how it went."));
+        assert!(!own("Restart the build and tell\n  me how it went. Not now.", "Restart the build and tell me how it went."));
+        // The message alone, without the notes this server typed behind it.
+        let message = pasted("Stop the server.", "paste again to expand");
+        assert!(holds_only(&message, "Stop the server.\n\n[Note] More.", "Stop the server."));
+        assert!(!holds_only(&message, "Stop the server.\n\n[Note] More.", "Stop the build."));
+        // A menu below the box, and a box without its lower border.
+        let menu = pasted("[Pasted text #1 +66 lines]", "Enter to confirm · Esc to cancel");
+        let open = format!("{RULE}\n❯ [Pasted text #1 +66 lines]\n");
+        for screen in [menu, open] {
+            assert!(!holds_only(&screen, &lines(66), &lines(66)), "{screen}");
+        }
+        // Without borders, text beside the marker is not ours either.
+        assert!(box_holds("❯ [Pasted text +66 lines]\n", &lines(66), &lines(66)));
+        assert!(!box_holds("❯ [Pasted text +66 lines] wait\n", &lines(66), &lines(66)));
     }
 
     const AUTO_MODE_SETUP_SCREEN: &str = "\
