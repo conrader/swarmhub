@@ -1186,6 +1186,12 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
         do { state = try await client().stopBrowserBox(bot: bot) } catch { problem = error.localizedDescription }
     }
 
+    /// Only the state: while a ticket is on its way the box goes from starting to running.
+    func refreshWhileOpening() async {
+        guard case .opening = viewer.link else { return }
+        await refreshQuietly()
+    }
+
     private func refreshQuietly() async {
         if let next = try? await client().browserBoxState(bot: bot) { state = next }
     }
@@ -1659,13 +1665,11 @@ private struct BrowserBoxExpandedOverlayBody: View {
             Color(red: 0.08, green: 0.08, blue: 0.09)
             BrowserBoxScreen(viewer: model.viewer)
             if case .opening(let control) = link {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(control ? "Taking over…" : (model.state == .running ? "Opening the screen…" : "Starting the box…"))
-                        .font(.callout.weight(.medium))
-                }
-                .padding(.horizontal, 14).padding(.vertical, 9)
-                .background(.ultraThinMaterial, in: Capsule())
+                BrowserBoxOpeningCard(
+                    step: control ? .takingOver : (model.state == nil ? .checking : model.state == .running ? .connecting : .starting),
+                    refresh: { await model.refreshWhileOpening() },
+                    retry: { Task { await model.open(control: control) } }
+                )
             }
         }
         .aspectRatio(1280.0 / 800.0, contentMode: .fit)
@@ -2220,13 +2224,11 @@ private struct BrowserBoxContentBody: View {
                         Color(red: 0.08, green: 0.08, blue: 0.09)
                         BrowserBoxScreen(viewer: model.viewer)
                         if case .opening(let control) = link {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text(control ? "Taking over…" : (model.state == .running ? "Opening the screen…" : "Starting the box…"))
-                                    .font(.callout.weight(.medium))
-                            }
-                            .padding(.horizontal, 14).padding(.vertical, 9)
-                            .background(.ultraThinMaterial, in: Capsule())
+                            BrowserBoxOpeningCard(
+                                step: control ? .takingOver : (model.state == nil ? .checking : model.state == .running ? .connecting : .starting),
+                                refresh: { await model.refreshWhileOpening() },
+                                retry: { Task { await model.open(control: control) } }
+                            )
                         }
                     }
                     .aspectRatio(1280.0 / 800.0, contentMode: .fit)
