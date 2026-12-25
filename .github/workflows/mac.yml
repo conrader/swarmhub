@@ -1,0 +1,49 @@
+# Builds and tests the Mac and iPhone apps on GitHub's Macs. Runs only for branches named ci/mac-*; holds no secrets.
+name: Mac checks
+on:
+  push:
+    branches: ["ci/mac-*"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  preflight:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - &xcode
+        name: Newest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          X=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
+          sudo xcode-select -s "$X/Contents/Developer"; xcodebuild -version; swift --version; sysctl -n hw.ncpu; df -h / | tail -1
+      - name: Release preflight
+        run: bash scripts/release-preflight.sh
+        env: { SWARMHUB_PREFLIGHT_BASE: origin/main }
+  mac-tests:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - *xcode
+      - name: Mac app tests
+        run: |
+          set -o pipefail
+          swift test --no-parallel --skip BotSwitchBenchmarkTests 2>&1 | tee test.log | grep -E "error:|✘|failed|Test run|Executed" | tail -80
+  iphone-tests:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - *xcode
+      - name: iPhone app tests
+        run: |
+          set -o pipefail
+          D=$(xcrun simctl list devices available | grep -E "iPhone 1[6-9]|iPhone Air" | head -1 | grep -oE "[0-9A-F-]{36}")
+          xcodebuild -project Apps/iOS/SwarmHub.xcodeproj -scheme SwarmHub -destination "id=$D" -derivedDataPath dd CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log | grep -E "error:|✘|failed|Test run|Executed|TEST" | tail -100
