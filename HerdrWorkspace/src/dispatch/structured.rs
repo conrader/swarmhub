@@ -655,9 +655,14 @@ impl Direct<'_> {
         a.require_live()?;
         let (endpoint, session) = self.endpoint(a).map_err(|_| Failure::Unreachable)?;
         private_socket(Path::new(&endpoint)).map_err(|_| Failure::Unreachable)?;
-        let mut stream = UnixStream::connect(endpoint)
-            .await
-            .map_err(|_| Failure::Unreachable)?;
+        // The wrapper drops a connection that sends no command within 2 seconds, and the claim and the
+        // transcript check below can wait longer than that for the database. So this connection only
+        // proves that the wrapper is there; the finished command gets one of its own.
+        drop(
+            UnixStream::connect(&endpoint)
+                .await
+                .map_err(|_| Failure::Unreachable)?,
+        );
         let r = if op == "interrupt" {
             None
         } else {
@@ -699,6 +704,7 @@ impl Direct<'_> {
             "target": target,
         });
         let result = timeout(CALL_TIMEOUT, async {
+            let mut stream = UnixStream::connect(&endpoint).await?;
             stream.write_all(format!("{frame}\n").as_bytes()).await?;
             stream.read_u8().await
         })
@@ -3573,6 +3579,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_claim_that_waits_for_the_database_does_not_lose_the_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (task, key) = history
+            .start_launch("core", "bot", "first", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let a: Terminal = serde_json::from_value(json!({"address":"t1","created_ms":12,"state":"live","name":"bot","template":"codex","labels":{"swarmhub.launch":key}})).unwrap();
+        Protocol::Acp.pin(&history.db().unwrap(), &key).unwrap();
+        let (out, mut frames) = mpsc::channel(8);
+        let (replies, input) = mpsc::channel(8);
+        // The wrapper is a process of its own: it keeps running while the server waits.
+        let (file, launch) = (history.file().to_owned(), key.clone());
+        let wrapper = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(serve(Fixture(out, input), Protocol::Acp, &file, &launch, "root"))
+                .is_err()
+        });
+        bind(&history, &a, &key).await.unwrap();
+        let direct = route(&history, &a, Some(task)).unwrap().unwrap();
+
+        // Longer than the wrapper waits for a command, shorter than the 3 seconds a claim waits.
+        let (locked, held) = std::sync::mpsc::channel();
+        let file = history.file().to_owned();
+        let other = std::thread::spawn(move || {
+            let mut db = history::connection(&file).unwrap();
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(2400));
+            drop(tx);
+        });
+        held.recv().unwrap();
+        let provider = tokio::spawn(async move {
+            if let Some(frame) = frames.recv().await {
+                assert_eq!(frame["method"], "session/prompt");
+                replies
+                    .send(json!({"jsonrpc":"2.0","id":frame["id"],"result":{"stopReason":"end_turn"}}))
+                    .await
+                    .unwrap();
+            }
+        });
+        let sent = direct.submit(&a, "first", Some("idle")).await;
+        other.join().unwrap();
+        let sent = sent.map(|sent| sent.delivery.started);
+        assert!(matches!(sent, Ok(Some(true))), "the wrapper must get the message: {sent:?}");
+        let r = receipt(&direct);
+        assert_eq!((r.attempt, r.phase.as_str()), (1, "acknowledged"));
+        provider.await.unwrap();
+        assert!(wrapper.join().unwrap());
+    }
+
+    #[tokio::test]
     async fn a_message_the_wrapper_never_took_is_not_sent_and_the_next_attempt_goes_through() {
         with_writer(Protocol::Codex, async |d, a, mut frames, replies| {
             let endpoint = |path: &str| {
@@ -3589,7 +3652,12 @@ mod tests {
             let listener = UnixListener::bind(&decoy).unwrap();
             std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o600)).unwrap();
             endpoint(decoy.to_str().unwrap());
-            let hang_up = async { drop(listener.accept().await.unwrap()) };
+            let hang_up = async {
+                // The first connection only asks whether the wrapper is there.
+                for _ in 0..2 {
+                    drop(listener.accept().await.unwrap());
+                }
+            };
             let (first, ()) = tokio::join!(d.submit(a, "first", Some("idle")), hang_up);
             assert!(matches!(first, Err(Failure::Input(_))), "the attempt must be known as not sent");
             assert_eq!(receipt(&d).phase, "not_sent");

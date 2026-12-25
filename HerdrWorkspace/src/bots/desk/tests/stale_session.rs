@@ -203,6 +203,10 @@ async fn desk(wrapper: Wrapper, strict: bool) -> Desk {
         while let Ok((stream, _)) = turns.accept().await {
             let mut line = String::new();
             let _ = BufReader::new(stream).read_line(&mut line).await;
+            // A connection without a command only asks whether the wrapper is there.
+            if line.is_empty() {
+                continue;
+            }
             if wrapper == Wrapper::TakesAndDies {
                 let frame: Value = serde_json::from_str(&line).unwrap();
                 let taken = journal.db().unwrap().execute(
