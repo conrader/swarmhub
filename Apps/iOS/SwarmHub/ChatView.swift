@@ -86,7 +86,7 @@ struct ChatView: View {
         guard connection == store.connectionID else { return false }
         if chat.sending { return true }
         if store.activity(of: bot) != .idle { return true }
-        if let steps = store.liveSteps[bot.id], !steps.isEmpty { return true }
+        if store.livePlan(of: bot.id) != nil { return true }
         return false
     }
 
@@ -302,8 +302,8 @@ struct ChatView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if connection == store.connectionID, let steps = store.liveSteps[bot.id], !steps.isEmpty {
-                LiveChecklistView(steps: steps)
+            if connection == store.connectionID, let plan = store.livePlan(of: bot.id) {
+                LiveChecklistView(plan: plan)
             }
             if let nextVaultRequest = botVaultRequests.first {
                 VStack(alignment: .leading, spacing: 6) {
@@ -1056,6 +1056,8 @@ struct LineView: View, Equatable {
                             .background(Color.accentColor.opacity(bubbleOpacity), in: RoundedRectangle(cornerRadius: 16))
                             .foregroundStyle(.white)
                     }
+                    // Work that ended without an answer.
+                    if let plan = line.plan { MessagePlanView(plan: plan) }
                     if let delivery = line.delivery, delivery.isFailure || delivery.isUncertain {
                         if delivery.isConfirmedFailure {
                             Label(delivery.label, systemImage: "exclamationmark.circle.fill")
@@ -1141,6 +1143,8 @@ struct LineView: View, Equatable {
                         .padding(.horizontal, 12).padding(.vertical, 8)
                         .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 16))
                     }
+                    // Below the answer: it arrives a moment later and must not move what is being read.
+                    if let plan = line.plan { MessagePlanView(plan: plan) }
                     if let emailDraftState = line.emailDraftState, let messageID = line.messageID {
                         EmailDraftCardView(
                             session: emailDraftSession,

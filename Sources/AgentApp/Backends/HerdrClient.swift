@@ -273,7 +273,9 @@ struct HerdrClient: Sendable {
         var pageId: Int?, pageRevision: Int?
         var memoryProposal: String?
         var emailDraft: String? = nil
-        enum CodingKeys: CodingKey { case id, kind, text, state, detail, pageId, pageRevision, memoryProposal, emailDraft, answerTo, replyTo, replyToId, replyToExcerpt, replyToIds, answerId, isUserMessage, files, atMs, codexModel, codexRerouted, clientMessageId }
+        /// The finished plan that belongs to this answer, or to this task when no answer came.
+        var plan: TurnPlan? = nil
+        enum CodingKeys: CodingKey { case plan, id, kind, text, state, detail, pageId, pageRevision, memoryProposal, emailDraft, answerTo, replyTo, replyToId, replyToExcerpt, replyToIds, answerId, isUserMessage, files, atMs, codexModel, codexRerouted, clientMessageId }
         init(id: Int, kind: String, text: String, state: String? = nil, detail: String? = nil, memoryProposal: String? = nil,
              emailDraft: String? = nil,
              replyToId: Int? = nil, replyToExcerpt: String? = nil, replyToIds: [Int]? = nil, answerId: Int? = nil,
@@ -305,6 +307,7 @@ struct HerdrClient: Sendable {
             pageRevision = try c.decodeIfPresent(Int.self, forKey: .pageRevision)
             memoryProposal = try? c.decodeIfPresent(String.self, forKey: .memoryProposal)
             emailDraft = try? c.decodeIfPresent(String.self, forKey: .emailDraft)
+            plan = try? c.decodeIfPresent(TurnPlan.self, forKey: .plan)
             state = try? c.decodeIfPresent(String.self, forKey: .state); detail = try? c.decodeIfPresent(String.self, forKey: .detail)
         }
         /// A memory-suggestion placeholder row inserted by `swarmhub-herdr propose-memory`.
@@ -593,13 +596,14 @@ struct HerdrClient: Sendable {
         let draft: Draft?
         let tools: [ToolCall]?
         let steps: [HerdrTodoStep]?
+        let plan: TurnPlan?
     }
 
     /// What a running turn shows before its reply is saved: the reply so far, when the template publishes one,
-    /// the launch's newest tool calls, and the live checklist steps. Older bridges omit `tools` and `steps`.
-    func preview(core: String, address: String, createdMs: UInt64) async throws -> (draft: String?, tools: [ToolCall], steps: [HerdrTodoStep]) {
+    /// the launch's newest tool calls, and the live checklist steps. Older bridges omit `tools`, `steps` and `plan`.
+    func preview(core: String, address: String, createdMs: UInt64) async throws -> (draft: String?, tools: [ToolCall], steps: [HerdrTodoStep], plan: TurnPlan?) {
         let preview: Preview = try await get("/api/history/\(core)/\(address)/\(createdMs)/draft")
-        return (preview.draft?.text, preview.tools ?? [], preview.steps ?? [])
+        return (preview.draft?.text, preview.tools ?? [], preview.steps ?? [], preview.plan)
     }
 
     /// Global fleet todos across all bots on this workspace server (`GET /api/fleet/todos`).
@@ -1727,7 +1731,7 @@ struct HerdrClient: Sendable {
 
     /// What a turn tells its bot beside the reply: the agent's helpers as the stream reports them, and whether the
     /// stream is delivering (so nothing else needs to ask the bridge for them meanwhile).
-    enum LiveNote: Sendable, Equatable { case helpers(Helpers?), following(Bool) }
+    enum LiveNote: Sendable, Equatable { case helpers(Helpers?), following(Bool), plan(TurnPlan?, over: Bool) }
 
     /// The turn by polling: the saved rows and the reply so far every `pollInterval`, the agent every `agentCheckInterval`.
     func polledReply(to turn: Turn, follower: inout HerdrTurnFollower, emit: ([HerdrTurnFollower.Step]) -> Void, onRows: ([Item]) -> Void = { _ in }) async throws -> String {

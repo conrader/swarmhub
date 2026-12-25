@@ -58,6 +58,16 @@
 "Skipped" = "Omitido";
 "Failed" = "Fallido";
 "All done" = "Todo listo";
+"Not finished" = "Sin terminar";
+"1 step" = "1 paso";
+"%lld steps" = "%lld pasos";
+"%lld steps (few)" = "%lld pasos";
+"%lld of %lld done" = "%lld de %lld hechos";
+"Step %lld of %lld" = "Paso %lld de %lld";
+"Waiting for a helper" = "Esperando a un ayudante";
+"Waiting for helpers" = "Esperando a los ayudantes";
+"Show the steps" = "Mostrar los pasos";
+"Hide the steps" = "Ocultar los pasos";
 "In review" = "En revisión";
 "Queued" = "En cola";
 "Dismissed" = "Descartado";

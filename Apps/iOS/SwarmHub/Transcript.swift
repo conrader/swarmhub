@@ -36,6 +36,8 @@ struct ChatLine: Identifiable, Equatable, Sendable {
     var messageID: Int? = nil
     /// All journal row IDs of user messages answered by this bot reply, when reported as a batch.
     var replyToIDs: [Int] = []
+    /// The finished plan of the work this line answers, or of a message that got no answer.
+    var plan: TurnPlan? = nil
     var displayID: String { localID ?? id }
 
     struct Choices: Equatable, Sendable {
@@ -133,6 +135,7 @@ enum Transcript {
                 if line.role == .person {
                     line.delivery = MessageDelivery(journalState: item.state, detail: item.detail)
                     line.answerID = item.answerId
+                    line.plan = finishedPlan(of: item)
                 }
                 return line
             }
@@ -160,10 +163,14 @@ enum Transcript {
             guard !text.isEmpty || choices != nil else { return [] }
             return [ChatLine(id: id, role: .bot, text: text, atMs: item.atMs, choices: choices,
                              journalID: item.id, replyToID: replyToID, replyToExcerpt: item.replyToExcerpt,
-                             replyToIDs: replyToIDs)]
+                             replyToIDs: replyToIDs, plan: finishedPlan(of: item))]
         default:
             return []
         }
+    }
+
+    private static func finishedPlan(of item: HistoryPage.Item) -> TurnPlan? {
+        item.plan.flatMap { $0.isEnded && !$0.isEmpty ? $0 : nil }
     }
 
     static func line(_ item: HistoryPage.Item, receiverName: String = "") -> ChatLine? {

@@ -367,6 +367,7 @@ extension AppStore {
                                        warn: Bool = true, alert: Bool = true) -> TurnOutcome {
         assistant.isStreaming = false
         assistant.streamingPlaceholder = nil
+        if conversation === bot { settleLivePlan(of: bot) }
         // The live "first tool" status ends with the turn.
         assistant.metadata["status"] = nil; assistant.metadata[TurnKey.reconnecting] = nil; assistant.metadata[TurnKey.agent] = nil
         herdrTurnStatus(nil, for: bot, in: conversation as? GroupChat)

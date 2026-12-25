@@ -375,8 +375,8 @@ private struct ChatBottomLiveCards: View {
         let box = store.herdrPolling.botBox(for: bot.id)
         let _ = box.helpersRevision
         let helpers = store.herdrHelpers[bot.id]?.inChat ?? []
-        let liveSteps = box.liveSteps
-        let hasCards = (bot.backend == .herdr && !helpers.isEmpty) || !liveSteps.isEmpty
+        let plan = box.livePlan ?? TurnPlan(box.liveSteps)
+        let hasCards = (bot.backend == .herdr && !helpers.isEmpty) || plan != nil
         if hasCards {
             VStack(spacing: 8) {
                 if bot.backend == .herdr, !helpers.isEmpty {
@@ -384,8 +384,8 @@ private struct ChatBottomLiveCards: View {
                         terminal = HerdrTerminalTarget(agent: helper.ref, title: "\(bot.name) · \(helper.name)")
                     }, openDetails: { helper in store.open(helper, of: bot) })
                 }
-                if !liveSteps.isEmpty {
-                    LiveChecklistView(steps: liveSteps, tint: bot.colours)
+                if let plan {
+                    LiveChecklistView(plan: plan)
                 }
             }
             .padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil ? 0 : 8)

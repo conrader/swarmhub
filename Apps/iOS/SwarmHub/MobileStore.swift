@@ -29,6 +29,8 @@ import SwiftUI
     private(set) var emailDraftActing: [EmailDraftKey: EmailDraftActionKind] = [:]
     @ObservationIgnored private var emailDraftLoadGeneration: [EmailDraftKey: Int] = [:]
     private(set) var liveSteps: [String: [TodoStep]] = [:]
+    /// The plan of each bot's current work, when its workspace knows plans.
+    private(set) var livePlans: [String: TurnPlan] = [:]
     private(set) var liveDrafts: [String: LiveDraftState] = [:]
     private(set) var liveTools: [String: [AgentSSEEvent.ToolCall]] = [:]
     private(set) var isFleetSSEConnected = false
@@ -172,6 +174,7 @@ import SwiftUI
         emailDraftActing = [:]
         emailDraftLoadGeneration.removeAll()
         liveSteps = [:]
+        livePlans = [:]
         liveDrafts = [:]
         liveTools = [:]
         isFleetSSEConnected = false
@@ -2526,15 +2529,32 @@ import SwiftUI
 
     // MARK: Todos
 
+    /// What the chat shows above the message field: at most one list.
+    func livePlan(of bot: String) -> TurnPlan? {
+        livePlans[bot] ?? liveSteps[bot].flatMap { $0.isEmpty ? nil : TurnPlan(steps: $0) }
+    }
+
+    private func showLivePlan(_ plan: TurnPlan?, of bot: String) {
+        if let plan, plan.isShownLive {
+            if livePlans[bot] != plan { livePlans[bot] = plan }
+        } else if livePlans[bot] != nil {
+            livePlans.removeValue(forKey: bot)
+            // The bare steps end in the next event; without this they would show for a moment.
+            if liveSteps[bot] != nil { liveSteps.removeValue(forKey: bot) }
+        }
+    }
+
     func refreshLiveSteps(for bot: Bot, in connection: UUID) async {
         guard !Task.isCancelled, let api = api(for: connection) else { return }
         guard let session = chats[bot.id]?.session ?? liveSession(of: bot, in: workspace) else {
+            showLivePlan(nil, of: bot.id)
             if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
             return
         }
         do {
             let preview = try await api.draftPreview(session)
             guard !Task.isCancelled, connection == connectionID else { return }
+            showLivePlan(preview.plan, of: bot.id)
             if preview.steps.isEmpty {
                 if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
             } else if liveSteps[bot.id] != preview.steps {
@@ -2542,6 +2562,7 @@ import SwiftUI
             }
         } catch WorkspaceAPI.Failure.http(404, _) {
             guard !Task.isCancelled, connection == connectionID else { return }
+            showLivePlan(nil, of: bot.id)
             if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
         } catch {
             // Keep last known steps on transient poll failure.
@@ -2932,6 +2953,7 @@ import SwiftUI
                 liveTools[bot.id] = sortedTools
             }
 
+            showLivePlan(snapshot.plan, of: bot.id)
             if snapshot.steps.isEmpty {
                 if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
             } else if liveSteps[bot.id] != snapshot.steps {
@@ -2992,6 +3014,10 @@ import SwiftUI
             if liveTools[bot.id] != tools {
                 liveTools[bot.id] = tools
             }
+            return .continue
+
+        case .plan(let plan):
+            showLivePlan(plan, of: bot.id)
             return .continue
 
         case .steps(let steps):

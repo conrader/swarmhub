@@ -655,8 +655,12 @@ struct MessageRowView: View, @MainActor Equatable {
                         }
                     }
             }
+            // Work that ended without an answer.
+            if let plan = message.turnPlan { MessagePlanView(plan: plan) }
         } else if showsAssistantBody {
             OrderedReply(message: message, actionTarget: actionTarget, stepsExpanded: stepsExpanded)
+            // Below the answer: it arrives a moment later and must not move what is being read.
+            if !message.isStreaming, let plan = message.turnPlan { MessagePlanView(plan: plan) }
         }
     }
     private var literalBody: some View {
