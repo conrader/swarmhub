@@ -429,11 +429,18 @@ struct Running {
     generation: u64,
 }
 
-/// The last successful check of the selected daemon, and the settings it was made for.
+/// The last successful check of the selected daemon, and exactly what it was made for.
 struct DaemonCheck {
-    set: Settings,
-    daemon: Option<String>,
+    binding: Binding,
     at: Instant,
+}
+
+/// Runtime, Docker CLI and endpoint, daemon identity, and the consent to a rootful daemon. Other settings (the
+/// holder, LAN endpoints) say nothing about the daemon and do not end a check.
+type Binding = (Option<Kind>, Option<runtime::DockerSelection>, Option<String>, bool);
+
+fn binding(set: &Settings) -> Binding {
+    (set.runtime, set.docker.clone(), set.daemon.clone(), set.rootful_ok)
 }
 
 // A single startup or sweep may cross several lifecycle locks. Re-read settings
@@ -1005,7 +1012,9 @@ impl Boxes {
         let mut last = self.daemon_check.lock().unwrap();
         match &result {
             Ok(runtime) => {
-                *last = Some(DaemonCheck { set: set.clone(), daemon: runtime.daemon.clone(), at: Instant::now() });
+                // The first start writes the runtime it found into the settings (`remember_runtime`).
+                let binding = (Some(runtime.kind), runtime.selection.clone(), runtime.daemon.clone(), set.rootful_ok);
+                *last = Some(DaemonCheck { binding, at: Instant::now() });
             }
             // A daemon that did not answer in time says nothing; one that answered wrongly ends the old check.
             Err(why) if !daemon_unavailable(why) => *last = None,
@@ -1018,10 +1027,10 @@ impl Boxes {
     /// The selected daemon's identity: from a recent successful check for exactly these settings, else checked now.
     async fn checked_daemon(&self, set: &Settings) -> Result<Option<String>, String> {
         if let Some(last) = &*self.daemon_check.lock().unwrap()
-            && last.set == *set
+            && last.binding == binding(set)
             && last.at.elapsed() < DAEMON_CHECK_FRESH
         {
-            return Ok(last.daemon.clone());
+            return Ok(last.binding.2.clone());
         }
         self.check_daemon(set).await.map(|runtime| runtime.daemon)
     }
@@ -4032,6 +4041,12 @@ exec python3 -S '{fixture}' "$@"
     /// Docker's `info` hangs while the file `slow` exists.
     const SLOW_INFO: &str = r#"if [ "$1" = info ] && [ -f "$(dirname "$0")/../slow" ]; then sleep 3; fi"#;
 
+    /// How often Docker was asked who it is (`Fake::log` leaves these lines out).
+    fn infos(f: &Fake) -> usize {
+        let log = fs::read_to_string(f.dir.path().join("log")).unwrap_or_default();
+        log.lines().filter(|line| line.starts_with("info")).count()
+    }
+
     #[tokio::test]
     async fn a_running_box_opens_its_screen_behind_a_tool_call_and_a_hanging_docker() {
         let f = fake(true, SLOW_INFO).await;
@@ -4039,13 +4054,13 @@ exec python3 -S '{fixture}' "$@"
         fs::write(f.dir.path().join("slow"), "").unwrap();
         // A tool call, a sweep or a cleanup holds both.
         let _call = f.boxes.lock_lifecycle_and_bot(&f.data(), "ana").await.unwrap();
-        let before = f.log().len();
+        let before = (f.log().len(), infos(&f));
         let started = std::time::Instant::now();
         let (_stream, viewer) =
             f.boxes.open_screen(&f.data(), "ana", Service::View, &secrets.digest()).await.unwrap();
         eprintln!("screen connected in {:?}", started.elapsed());
         assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
-        assert_eq!(f.log().len(), before, "Docker is not asked again: {:#?}", &f.log()[before..]);
+        assert_eq!((f.log().len(), infos(&f)), before, "Docker is not asked again");
         assert_eq!(f.boxes.viewers_for_test("ana"), 1);
         drop(viewer);
         assert_eq!(f.boxes.viewers_for_test("ana"), 0);
@@ -4064,16 +4079,15 @@ exec python3 -S '{fixture}' "$@"
         open(door.clone()).await.unwrap();
         assert_eq!(open(vec![0; 32]).await.unwrap_err(), SCREEN_ENDED, "another start's door");
         // An old check is made again, and one for other settings never counts.
-        let infos = || f.log().iter().filter(|l| l.starts_with("info")).count();
-        let before = infos();
-        f.boxes.daemon_check.lock().unwrap().as_mut().unwrap().set.allow_lan_endpoints = "other".into();
+        let before = infos(&f);
         open(door.clone()).await.unwrap();
-        assert!(infos() > before, "checked again");
+        assert_eq!(infos(&f), before, "a recent check of this daemon stands");
+        f.boxes.daemon_check.lock().unwrap().as_mut().unwrap().binding.3 ^= true;
+        open(door.clone()).await.unwrap();
+        assert!(infos(&f) > before, "checked again");
         // The box's record belongs to another daemon.
-        f.boxes.daemon_check.lock().unwrap().as_mut().unwrap().daemon = Some("other".into());
-        assert_eq!(open(door.clone()).await.unwrap_err(), SCREEN_ENDED);
-        *f.boxes.daemon_check.lock().unwrap() = None;
-        open(door.clone()).await.unwrap();
+        assert_eq!(f.boxes.screen_allowed(&data, "ana", &door, Some("other")).unwrap_err(), SCREEN_ENDED);
+        assert_eq!(f.boxes.screen_allowed(&data, "ana", &door, None).unwrap_err(), SCREEN_ENDED);
         // A stop that began is seen although no lock is taken.
         let daemon = cleanup::record(&data, "ana").unwrap().unwrap().daemon;
         cleanup::begin(&data, "ana", &daemon, false, false).unwrap();
@@ -4094,14 +4108,18 @@ exec python3 -S '{fixture}' "$@"
         tokio::time::advance(IDLE * 2).await;
         tokio::time::resume();
         fs::write(f.dir.path().join("slow"), "").unwrap();
-        let asked = f.log().len();
+        let asked = infos(&f);
         let sweep = tokio::spawn({
             let (boxes, data) = (f.boxes.clone(), data.clone());
             async move { boxes.sweep(&data).await }
         });
-        while !f.log()[asked..].iter().any(|l| l.starts_with("info")) {
+        for _ in 0..500 {
+            if infos(&f) > asked {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(infos(&f) > asked, "the sweep asks Docker");
         let started = std::time::Instant::now();
         drop(f.boxes.lock_lifecycle_and_bot(&data, "ana").await.unwrap());
         assert!(started.elapsed() < Duration::from_secs(1), "waited {:?} behind the probe", started.elapsed());
