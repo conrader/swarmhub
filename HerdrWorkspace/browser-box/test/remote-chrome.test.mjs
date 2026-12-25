@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url";
 const INIT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "box-init.sh");
 const SECRET = "0123456789abcdef".repeat(4);
 const SOCAT_ARGS = "TCP-LISTEN:9222,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/swarmhub/cdp.sock";
+const HELLO = '{"jsonrpc":"2.0","id":1,"method":"hello"}';
+const SECOND = '{"jsonrpc":"2.0","method":"second"}';
 const DESKTOP = ["Xvnc", "X0tigervnc", "Xvfb", "x11vnc", "google-chrome-stable", "xauth"];
 
 /// Fakes first on PATH: each logs `<name> <argv>` (and the CDP variable it sees) to `log`; playwright-mcp then
@@ -45,6 +47,7 @@ function run(r, input) {
         HOME: r.dir,
         SWARMHUB_MODE: "remote-chrome",
         PLAYWRIGHT_MCP: r.mcp,
+        MCP_PROXY: path.join(path.dirname(INIT), "mcp-proxy.mjs"),
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -66,12 +69,12 @@ async function settle(r, name) {
 
 test("remote-chrome mode forwards cdp.sock and hands the endpoint to Playwright MCP without argv", { timeout: 20000 }, async () => {
   const r = rig();
-  const { code, out, err } = await run(r, `${SECRET}\nhello\nsecond\n`);
+  const { code, out, err } = await run(r, `${SECRET}\n${HELLO}\n${SECOND}\n`);
   await settle(r, "socat");
   const lines = r.lines();
   assert.equal(code, 0, err);
   // The first line is consumed; the MCP traffic after it comes back.
-  assert.equal(out, "hello\nsecond\n");
+  assert.equal(out, `${HELLO}\n${SECOND}\n`);
   for (const name of DESKTOP) {
     assert.ok(!lines.some((l) => l.startsWith(`${name} `)), `${name} was started: ${lines}`);
   }
@@ -79,7 +82,9 @@ test("remote-chrome mode forwards cdp.sock and hands the endpoint to Playwright 
   // socat never sees the endpoint.
   assert.ok(lines.includes("socat-env "), lines.join("\n"));
   assert.ok(lines.includes("playwright-mcp --caps vision"), lines.join("\n"));
-  assert.ok(lines.includes(`playwright-mcp-env http://127.0.0.1:9222/s/${SECRET}`), lines.join("\n"));
+  // The field guard sits between Playwright MCP and socat's 9222, on a port of its own.
+  const guarded = new RegExp(`^playwright-mcp-env http://127\\.0\\.0\\.1:(?!9222/)\\d+/s/${SECRET}$`);
+  assert.ok(lines.some((l) => guarded.test(l)), lines.join("\n"));
   // No argv carries the secret, and none names a CDP endpoint.
   const argv = lines.filter((l) => !/^[\w-]+-env /.test(l));
   assert.ok(!argv.some((l) => l.includes(SECRET) || l.includes("--cdp-endpoint")), argv.join("\n"));

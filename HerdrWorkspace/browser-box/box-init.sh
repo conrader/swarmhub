@@ -20,7 +20,8 @@ if [ "${SWARMHUB_MODE:-}" = remote-chrome ]; then
   # playwright-core appends /json/version/ to this path (`chrome/endpoint.rs`).
   export PLAYWRIGHT_MCP_CDP_ENDPOINT="http://127.0.0.1:9222/s/$secret"
   unset secret
-  exec "${PLAYWRIGHT_MCP:-/usr/local/bin/playwright-mcp}" --caps vision
+  # The proxy starts Playwright MCP and keeps password, code and card-code values out of its answers.
+  exec node --no-warnings "${MCP_PROXY:-/opt/swarmhub/mcp-proxy.mjs}"
 fi
 
 # `--tmpfs /home/browser` may be mounted root-owned; fall back to a writable /tmp home.
