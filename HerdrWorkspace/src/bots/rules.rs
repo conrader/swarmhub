@@ -1260,8 +1260,16 @@ pub(crate) fn close(
                 // is still accepted and this receiver still owns the work, restore ownership to
                 // the nearest still-accepted parent's receiver so it is not stranded as reassigned.
                 restore_parent_handoff_owner(ctx, &about)?;
-                super::todos::on_handoff_replied(ctx.db, &bot.id, id, ctx.now)?;
             }
+            super::todo_autotrack::on_exchange_answered(
+                ctx.db,
+                &bot.id,
+                about.work,
+                id,
+                &about.kind,
+                &text,
+                ctx.now,
+            )?;
             let typed = if handoff {
                 notes::report(&bot.name, id, &text, from_person)
             } else {
@@ -1307,8 +1315,15 @@ pub(crate) fn close(
                         params![about.work, about.sender, bot.id, about.id],
                     )?;
                 }
-                super::todos::on_handoff_declined(ctx.db, &bot.id, id, ctx.now)?;
             }
+            super::todo_autotrack::on_exchange_dismissed(
+                ctx.db,
+                &bot.id,
+                id,
+                &about.kind,
+                &format!("Declined: {reason}"),
+                ctx.now,
+            )?;
             let outbox = outcome(notes::declined(&bot.name, id, &kind, &reason), decline)?;
             super::coalesce::apply_for_outcomes(
                 ctx,
@@ -1334,7 +1349,14 @@ pub(crate) fn close(
                 "UPDATE bot_work SET owner=?2 WHERE id=?1",
                 params![about.work, bot.id],
             )?;
-            super::todos::on_handoff_accepted(ctx.db, &bot.id, id, &asker, &about.text, ctx.now)?;
+            super::todo_autotrack::ensure_handoff_todo(
+                ctx.db,
+                &bot.id,
+                id,
+                &asker,
+                &about.text,
+                ctx.now,
+            )?;
             Ok(Ok(format!(
                 "Accepted hand-off #{id}: the work is yours now. Continue within the current user authorization and report the result or blocker to {asker} with: {cmd} bot reply {id} \"RESULT\".{}",
                 if from_person {
@@ -1488,6 +1510,14 @@ fn record_exchange_outcome(ctx: &Ctx<'_>, about: &Message, message: i64, text: &
 /// main bot.
 fn end_unanswered(ctx: &Ctx<'_>, about: &Message, why: Option<&str>) -> rusqlite::Result<()> {
     close_message(ctx, about.id, "expired")?;
+    super::todo_autotrack::on_exchange_dismissed(
+        ctx.db,
+        &about.receiver,
+        about.id,
+        &about.kind,
+        why.unwrap_or("Expired without answer"),
+        ctx.now,
+    )?;
     let (from, to) = (
         notes::line(&super::name_of(ctx.db, &about.sender)),
         notes::line(&super::name_of(ctx.db, &about.receiver)),
@@ -1851,13 +1881,27 @@ fn task_sent(ctx: &Ctx<'_>, task: i64) -> rusqlite::Result<bool> {
     ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM journal WHERE id=?1 AND state='sent')", [task], |row| row.get(0))
 }
 
+/// Shared hook run immediately after an outbox row transitions into `state = 'failed'`.
+/// Only newly failed rows pass through here, so pre-existing failed rows are never retried on upgrade.
+fn on_outbox_failed(ctx: &Ctx<'_>, outbox: i64) -> rusqlite::Result<bool> {
+    super::todo_autotrack::recover_failed_helper_followup(ctx, outbox)
+}
+
 /// The text of an outbox row could not be typed. An ask or a hand-off ends as not answered, and its sender is
 /// told why; anything else leaves a line for the person, so nothing is lost without a word.
 pub(crate) fn untyped(ctx: &Ctx<'_>, outbox: i64, why: &str) -> rusqlite::Result<()> {
     let row: Option<(String, String, Option<i64>, String)> = ctx
         .db
         .query_row(
-            "UPDATE bot_outbox SET state='failed',detail=?2,delivery_receipt=CASE WHEN cause IN ('message','outcome','checkin') THEN CASE WHEN give_up_ms<=?3 THEN 'expired' ELSE 'unsent' END END WHERE id=?1 AND state IN ('pending','typing')
+            "UPDATE bot_outbox
+             SET state='failed',
+                 detail=?2,
+                 delivery_receipt=CASE
+                     WHEN delivery_receipt IN ('uncertain','acknowledged') THEN delivery_receipt
+                     WHEN cause IN ('message','outcome','checkin') THEN
+                         CASE WHEN give_up_ms<=?3 THEN 'expired' ELSE 'unsent' END
+                 END
+             WHERE id=?1 AND state IN ('pending','typing')
                AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)
              RETURNING bot,cause,message,text",
             params![outbox, why, ctx.now],
@@ -1867,6 +1911,9 @@ pub(crate) fn untyped(ctx: &Ctx<'_>, outbox: i64, why: &str) -> rusqlite::Result
     let Some((bot, cause, about, _)) = row else {
         return Ok(());
     };
+    if on_outbox_failed(ctx, outbox)? {
+        return Ok(());
+    }
     let name = notes::line(&super::name_of(ctx.db, &bot));
     match (
         cause.as_str(),
@@ -2006,11 +2053,18 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     // A job remains in the completion inbox until acknowledged and can be
     // offered to a later launch. Bound its FIFO slot independently of that
     // durable lifecycle. Never retire an offer while its send is in flight.
-    let jobs = ctx.db.execute("UPDATE bot_outbox AS o SET state='failed',
-        detail='The delivery window ended. The job remains in the completion inbox.'
-        FROM job_deliveries d WHERE d.outbox=o.id AND d.state IN ('pending','uncertain')
-        AND o.state IN ('pending','typing') AND o.give_up_ms<=?1
-        AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)", [ctx.now])?;
+    let failed_jobs: Vec<i64> = ctx.db.prepare_cached(
+        "UPDATE bot_outbox AS o SET state='failed',
+            detail='The delivery window ended. The job remains in the completion inbox.'
+         FROM job_deliveries d WHERE d.outbox=o.id AND d.state IN ('pending','uncertain')
+           AND o.state IN ('pending','typing') AND o.give_up_ms<=?1
+           AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
+         RETURNING bot_outbox.id",
+    )?.query_map([ctx.now], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    for id in &failed_jobs {
+        on_outbox_failed(ctx, *id)?;
+    }
+    let jobs = failed_jobs.len();
     // The journal can settle after the transport returns or the workspace restarts.
     // Read it before expiring an attempt or running the check-in's answer timer.
     let settled = ctx.db.prepare_cached(
@@ -2027,14 +2081,22 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
           AND o.give_up_ms<=? AND m.id=o.message AND m.state='open' AND m.deadline_ms IS NULL",
         [ctx.now])?;
     // Close ambiguous attempts at their cutoff without replaying or claiming delivery.
-    let uncertain = ctx.db.execute("UPDATE bot_outbox SET state='failed',detail='The delivery deadline passed without confirmation.'
-        WHERE state='typing' AND delivery_receipt='uncertain' AND give_up_ms<=?1
-          AND NOT EXISTS(SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)", [ctx.now])?;
+    let failed_uncertain: Vec<i64> = ctx.db.prepare_cached(
+        "UPDATE bot_outbox SET state='failed',detail='The delivery deadline passed without confirmation.'
+         WHERE state='typing' AND delivery_receipt='uncertain' AND give_up_ms<=?1
+           AND NOT EXISTS(SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)
+         RETURNING id",
+    )?.query_map([ctx.now], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    for id in &failed_uncertain {
+        on_outbox_failed(ctx, *id)?;
+    }
+    let uncertain = failed_uncertain.len();
     let late: Vec<i64> = ctx
         .db
         .prepare_cached(
             &format!("SELECT id FROM bot_outbox WHERE state='pending' AND give_up_ms<=?1 AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)
                AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)
+               AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='blocked_window_bot:'||bot_outbox.bot)
                AND NOT {} ORDER BY id", super::quota_fallback::held_row()),
         )?
         .query_map([ctx.now], |row| row.get(0))?

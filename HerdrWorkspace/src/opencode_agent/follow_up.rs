@@ -251,6 +251,7 @@ async fn send_task(
         Response::Accepted => Ok(Delivery {
             status: None,
             started: None,
+            ..Delivery::default()
         }),
         Response::Blocked => Err(Failure::Rejected("blocked".into(), BLOCKED.into())),
         Response::Busy => Err(Failure::Input(

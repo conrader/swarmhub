@@ -433,7 +433,7 @@ pub(crate) fn strip_prompt_context(mut text: String) -> String {
     if let Some(start) = text.find(CONTEXT_START) {
         text.truncate(start);
     }
-    text
+    crate::bots::todo_autotrack::strip_tracking_tags(text)
 }
 
 pub(crate) fn routes() -> Router<Workspace> {

@@ -929,7 +929,27 @@ pub(crate) fn carry_for(db: &Connection, bot: &Bot, launch: &str, room: usize) -
     if rules::newest_task(db, launch, None).ok()?.is_some() {
         return None;
     }
-    Some(carry_over(db, bot, room.min(CARRY_LIMIT))).filter(|text| !text.is_empty())
+    let limit = room.min(CARRY_LIMIT);
+    let boot_todos = super::todo_autotrack::format_open_todos_for_boot(
+        db,
+        &bot.id,
+        crate::history::now(),
+        limit.min(super::todo_autotrack::BOOT_TODOS_MAX_BYTES),
+    )
+    .unwrap_or_default();
+    let chat_limit = if boot_todos.is_empty() {
+        limit
+    } else {
+        limit.saturating_sub(boot_todos.len() + 2)
+    };
+    let chat = carry_over(db, bot, chat_limit);
+    let combined = match (chat.is_empty(), boot_todos.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => chat,
+        (true, false) => boot_todos,
+        (false, false) => format!("{chat}\n\n{boot_todos}"),
+    };
+    Some(combined).filter(|text| !text.is_empty())
 }
 
 /// The first task of a new agent: the carry-over, then the task.
