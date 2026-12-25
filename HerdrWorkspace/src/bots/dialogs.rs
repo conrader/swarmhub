@@ -114,6 +114,7 @@ fn declines(label: &str, whole: &str) -> bool {
 }
 
 /// `❯ 1. Yes`: whether it is selected, its number and its label.
+/// Expects a line from `core::unframed_lines`, which has already trimmed the spaces and the frame off both ends.
 fn option(line: &str) -> Option<(bool, usize, &str)> {
     let bare = line.trim_start_matches(['❯', '›', '▸', '▶', '→', '>']);
     let selected = bare.len() < line.len();
