@@ -217,6 +217,8 @@ pub(super) fn run(
             if let Some(backup) = backup.as_deref_mut().filter(|_| !opts.dry_run) {
                 backup.execute("INSERT OR IGNORE INTO steers VALUES(?1)", [id])?;
                 if steers::store(db, id, DEFAULT_MAX_BOT_STORAGE_BYTES)?.is_none() {
+                    // Not stored by this command, so an undo must not remove what the server stores later.
+                    backup.execute("DELETE FROM steers WHERE journal_id=?1", [id])?;
                     continue;
                 }
                 changed = true;
@@ -276,6 +278,8 @@ pub(super) fn run(
                     }
                     None => {
                         tx.execute("UPDATE bot_episodes SET archived_ms=?2 WHERE id=?1", params![id, now_ms])?;
+                        // The backup holds its vectors; left here they count as searchable.
+                        tx.execute("DELETE FROM bot_episode_chunks WHERE episode_id=?1", [id])?;
                     }
                 }
             }

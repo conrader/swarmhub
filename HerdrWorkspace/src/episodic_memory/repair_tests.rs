@@ -164,6 +164,29 @@ fn repair_cleans_old_rows_backfills_steers_continues_and_can_be_undone() {
 }
 
 #[test]
+fn an_entry_with_nothing_but_launch_notes_leaves_no_vectors_and_comes_back_with_an_undo() {
+    let (dir, history) = setup();
+    let mut db = history.db().unwrap();
+    let body = format!("Request:\n{RULES}\nobsolete rules only\n[/Standing Rules]");
+    let id = ingest::insert_episode(&db, "bot-leon", "turn_pair", None, None, Some("user"), T0, None, RULES, &body, 1 << 20)
+        .unwrap().unwrap();
+    db.execute("UPDATE bot_episodes SET embed_state='embedded' WHERE id=?1", [id]).unwrap();
+    db.execute("INSERT INTO bot_episode_chunks VALUES(?1,'bot-leon',0,0,9,'h','m',2,x'00010203')", [id]).unwrap();
+    let before = episodes(&db);
+    let vectors = |db: &Connection| -> i64 {
+        db.query_row("SELECT count(*) FROM bot_episode_chunks", [], |r| r.get(0)).unwrap()
+    };
+    let mut backup = repair::open_backup(&dir.path().join("backup.sqlite3")).unwrap();
+    let done = repair::run(&mut db, Some(&mut backup), T0 + 86_400_000, &options(false)).unwrap();
+    assert_eq!(done.bots["Leon"].emptied, 1);
+    assert!(episodes(&db).is_empty());
+    assert_eq!(vectors(&db), 0);
+    assert_eq!(repair::undo(&mut db, &backup, &options(false)).unwrap(), (1, 0));
+    assert_eq!(episodes(&db), before);
+    assert_eq!(vectors(&db), 1);
+}
+
+#[test]
 fn the_model_is_loaded_ahead_but_not_hammered() {
     let min = 60_000;
     assert!(embed::warm_due(T0, 0, 0));
