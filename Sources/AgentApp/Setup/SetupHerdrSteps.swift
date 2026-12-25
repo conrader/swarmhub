@@ -1,14 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// The primary action on Main bot finishes setup. Extra screens are opt-in.
-struct SetupWizardProgress: View {
-    let flow: SetupFlow
-    var body: some View {
-        Text(WizardCopy.progress(flow)).font(.caption).foregroundStyle(.secondary)
-    }
-}
-
 /// The app's own icon, the one `AppIconAppearance` picks; a plain mark where no icon file can be read.
 struct SetupAppMark: View {
     var size: CGFloat = 72
@@ -53,19 +45,15 @@ struct SetupHerdrWelcomeStep: View {
                 // One server: with THE server saved there is no path to another one here (Settings → Server changes it).
                 if saved.isEmpty {
                     place(.local, SetupCopy.herdrLocalTitle, WizardCopy.localDetail)
-                    managedCloudCard
-                    Text(WizardCopy.existingServerHeader)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 10)
-                        .accessibilityAddTraits(.isHeader)
+                    // Only offered once it can be had: a choice that leads nowhere is not a choice.
+                    if ManagedHosting.isAvailable { managedCloudCard }
                     place(.ssh, SetupCopy.herdrSSHTitle, WizardCopy.sshDetail)
                     QuietFold(title: WizardCopy.otherWays, isOpen: Binding(get: { showOther || (!flow.managedCloudSelected && flow.place == .address) }, set: { showOther = $0 })) {
                         place(.address, SetupCopy.herdrAddressTitle, WizardCopy.addressDetail)
                     }.padding(.top, 4)
                 }
-                SetupInlineBanner(symbol: "hand.raised.fill", text: WizardCopy.privacy)
-                    .padding(.top, 8)
+                Text(WizardCopy.privacy).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 6)
                 if let exploreSamples, saved.isEmpty {
                     HStack {
                         Spacer()
@@ -158,7 +146,7 @@ struct SetupHerdrStep: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var header: String {
-        switch flow.herdr.kind { case .local: WizardCopy.localHeader; case .ssh: WizardCopy.sshHeader; case .address: WizardCopy.addressHeader }
+        switch flow.herdr.kind { case .local: flow.localSetup == nil ? WizardCopy.localHeader : WizardCopy.localSetupHeader; case .ssh: WizardCopy.sshHeader; case .address: WizardCopy.addressHeader }
     }
     private var intro: String {
         switch flow.herdr.kind { case .local: flow.localSetup == nil ? WizardCopy.localIntro : WizardCopy.localSetupIntro; case .ssh: WizardCopy.sshIntro; case .address: WizardCopy.addressIntro }
@@ -227,7 +215,7 @@ struct SetupHerdrStep: View {
         } else if flow.herdrReady, let server = flow.herdrServer, let offer = flow.herdrOffer {
             StatusCard(kind: .good, title: WizardCopy.connected(server.name),
                        detail: offer.programs.isEmpty ? WizardCopy.noAIsYet : WizardCopy.canRun(offer.names, count: Set(offer.programs.map(\.name)).count)) {
-                Text(WizardCopy.connectNextHint).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                EmptyView()
             }.transition(.opacity)
             // What setting this Mac up did, in the service's own sentences, for whoever wants to read it.
             if let did = flow.localReport?.did, !did.isEmpty {

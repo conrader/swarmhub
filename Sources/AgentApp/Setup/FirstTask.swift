@@ -5,9 +5,9 @@ enum FirstTask: CaseIterable {
 
     var title: String {
         switch self {
-        case .checklist: "Plan a meeting"
-        case .email: "Rewrite an email"
-        case .notes: "Draft release notes"
+        case .checklist: L10n.tr("Plan a meeting")
+        case .email: L10n.tr("Rewrite an email")
+        case .notes: L10n.tr("Draft release notes")
         }
     }
 
@@ -44,11 +44,10 @@ struct FirstTaskChoices: View {
     @ObservedObject var entry: ComposerDrafts.Entry
     @ObservedObject var intake: AttachmentIntake
     let server: HerdrServer
-    var openIntegrations: (() -> Void)? = nil
     let choose: (FirstTask) -> Void
 
     private var destination: String {
-        server.kind == .local ? "Runs on this Mac." : "Runs on \(server.name)."
+        server.kind == .local ? L10n.tr("Runs on this Mac.") : L10n.tr("Runs on %@.", server.name)
     }
 
     var body: some View {
@@ -59,22 +58,7 @@ struct FirstTaskChoices: View {
                     VStack { choices }
                 }
             }
-            if let openIntegrations {
-                HStack(spacing: 10) {
-                    SymbolTile(symbol: "app.connected.to.app.below.fill", colour: AppColor.sky, size: 28)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(WizardCopy.integrationsDiscoveryTitle).font(.callout.weight(.semibold))
-                        Text(WizardCopy.integrationsDiscoveryDetail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 8)
-                    Button(WizardCopy.integrationsDiscoveryAction, action: openIntegrations)
-                        .buttonStyle(.appleSecondary)
-                        .controlSize(.small)
-                }
-                .appleCard(padding: 12)
-                .frame(maxWidth: AppleMetrics.column)
-            }
-            Text("\(destination) Your AI provider may receive your message and any attachments.")
+            Text(destination + " " + L10n.tr("Your AI provider may receive your message and any attachments."))
                 .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
         }.frame(maxWidth: .infinity).padding(.horizontal)
@@ -87,5 +71,38 @@ struct FirstTaskChoices: View {
                 .accessibilityHint("Adds a sample task to the message field for you to review.")
                 .help(task.prompt)
         }
+    }
+}
+
+/// Under the first answer of the first bot: what was left out of the setup so that the answer came first. Gone with the
+/// next message, or once there is a second bot.
+struct AfterFirstAnswer: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var bot: Bot
+
+    static func shows(for bot: Bot, among bots: [Bot]) -> Bool {
+        guard bot.backend == .herdr, !bot.isDemo, !bot.isReadOnlyArchive, bot.grokSourceID == nil,
+              bots.filter({ !$0.isDemo && !$0.isReadOnlyArchive }).count == 1,
+              bot.messages.filter({ $0.role == .user }).count == 1,
+              let last = bot.messages.last, last.role == .assistant else { return false }
+        return !last.isStreaming && !last.content.isEmpty
+    }
+
+    var body: some View {
+        if Self.shows(for: bot, among: store.bots) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(WizardCopy.nextTitle).font(.callout.weight(.semibold)).foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
+                ViewThatFits(in: .horizontal) {
+                    HStack { choices }
+                    VStack(alignment: .leading) { choices }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 12)
+        }
+    }
+
+    @ViewBuilder private var choices: some View {
+        Button { store.showingIntegrations = true } label: { Label(WizardCopy.nextTools, systemImage: "app.connected.to.app.below.fill") }.buttonStyle(.appleSecondary)
+        Button { store.showingNewBot = true } label: { Label(WizardCopy.nextBot, systemImage: "plus.bubble") }.buttonStyle(.appleSecondary)
+        Button { store.editingBot = bot } label: { Label(WizardCopy.nextLook, systemImage: "pencil") }.buttonStyle(.appleSecondary)
     }
 }
