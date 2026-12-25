@@ -1584,6 +1584,16 @@ const NUDGE_LAUNCHES: &str = "SELECT DISTINCT l.launch_key
             AND NOT EXISTS (SELECT 1 FROM bot_state bs WHERE bs.key = 'unanswered_nudge:' || t.id)
       )";
 
+fn on_turn_ready(
+    ctx: &super::Ctx<'_>,
+    target: &str,
+    launch: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let requeued = super::todo_autotrack::requeue_uncovered_steers_on_ready(ctx, target, launch)?;
+    let nudged = maybe_nudge_unanswered(ctx, target, launch)?;
+    Ok(requeued > 0 || nudged)
+}
+
 /// Follow terminals holding queued outcomes or delivered handoffs and asks. Core signals a change on subscription
 /// too, closing the gap between the status read and subscribing. The clock also polls
 /// for older Cores and lost connections. No database lock is held across a Core call.
@@ -1598,7 +1608,10 @@ pub(crate) async fn observe_turns(
          UNION SELECT receiver FROM bot_messages WHERE kind IN ('handoff','ask') AND state='open' AND delivered_ms IS NOT NULL
          UNION SELECT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot JOIN bot_state s ON s.key='held_outcome:'||o.id
          WHERE o.state='deferred' AND NOT b.sleeping
-         UNION SELECT p.bot FROM person_pending p WHERE p.state='pending' AND p.bot IS NOT NULL",
+         UNION SELECT p.bot FROM person_pending p WHERE p.state='pending' AND p.bot IS NOT NULL
+         UNION SELECT ts.bot FROM task_status ts JOIN bots b ON b.id=ts.bot
+         WHERE ts.state='steer_accepted' AND NOT b.sleeping AND b.removed_ms IS NULL
+           AND NOT EXISTS (SELECT 1 FROM bot_state s WHERE s.key='steer_redelivered:'||ts.task)",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     {
         let db = w.history.reader()?;
@@ -1649,7 +1662,7 @@ pub(crate) async fn observe_turns(
                 observe_handoff_turn(ctx, &target, turn, agent.and_then(Terminal::launch_key))?;
                 update_turn(ctx, &target, turn)?;
                 if turn == Turn::Ready {
-                    maybe_nudge_unanswered(ctx, &target, agent.and_then(Terminal::launch_key))?;
+                    let _ = on_turn_ready(ctx, &target, agent.and_then(Terminal::launch_key))?;
                 }
                 Ok(())
             })?;
@@ -2487,7 +2500,61 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         return false;
     }
     // Deferred rows retain their own receipts until a background carrier can take them.
-    let prompt = staged.unwrap_or(prompt);
+    let mut prompt = staged.unwrap_or(prompt);
+    let mut tracked_person: Option<(String, Vec<i64>)> = None;
+    let mut tracked_todo_ids: Vec<i64> = Vec::new();
+    if let Ok(db) = w.history.db() {
+        let resolved_bot = item.bot.clone().or_else(|| {
+            agent.launch_key().and_then(|key| match super::of_launch(&db, key) {
+                Ok(super::Who::Bot(bot)) => Some(bot.id),
+                _ => None,
+            })
+        });
+        if let Some(bot_id) = resolved_bot {
+            let mut tracked_tasks = Vec::new();
+            let now_ms = crate::history::now();
+            for pending in &batch {
+                let task_id = pending.task;
+                let raw_text: String = db
+                    .query_row("SELECT text FROM journal WHERE id=?1", [task_id], |r| r.get(0))
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| prompt.clone());
+                if let Ok(Some((todo_id, _))) = super::todo_autotrack::track_person_task(
+                    &db,
+                    &bot_id,
+                    task_id,
+                    &raw_text,
+                    now_ms,
+                ) {
+                    tracked_tasks.push(task_id);
+                    if !tracked_todo_ids.contains(&todo_id) {
+                        tracked_todo_ids.push(todo_id);
+                    }
+                }
+            }
+            if !tracked_tasks.is_empty() {
+                tracked_person = Some((bot_id, tracked_tasks));
+            }
+        }
+    }
+    for todo_id in tracked_todo_ids {
+        let tagged = super::todo_autotrack::append_tracking_tag(&prompt, todo_id);
+        let fits = agent
+            .launch_key()
+            .is_none_or(|key| warm::task_fits(&w.history, key, &tagged).unwrap_or(true));
+        if fits {
+            prompt = tagged;
+        }
+    }
+    let rollback_tracked = |db: &rusqlite::Connection| {
+        if let Some((ref bot_id, ref tasks)) = tracked_person {
+            for &task_id in tasks {
+                let _ = super::todo_autotrack::rollback_person_task(db, bot_id, task_id);
+            }
+        }
+    };
     let wait = if durable.is_some() { warm::Wait::BotMessage { task: item.task } } else if starting { warm::Wait::Queued } else { warm::Wait::Held };
     let sent = w.send_to_agent_waiting(&agent, prompt, None, Some(item.task), wait).await;
     // Kill-race recovery for durable bot messages: only release back to `pending` when Core
@@ -2516,6 +2583,7 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     if proven_dead_unstarted
         && History::release_person_burst(&mut db, &batch, agent.launch_key(), active).is_ok()
     {
+        rollback_tracked(&db);
         kick();
         return false;
     }
@@ -2528,10 +2596,12 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
             || matches!(error, Failure::Rejected(kind, _) if matches!(kind.as_str(), "blocked" | "status_mismatch")) =>
         {
             // These failures prove that the terminal write did not happen.
+            rollback_tracked(&db);
             let _ = History::release_person_burst(&mut db, &batch, agent.launch_key(), active);
             return false;
         }
         Err(error) => {
+            rollback_tracked(&db);
             let (state, detail) = crate::delivery_failure(error);
             ("failed", state, detail)
         }
@@ -3557,17 +3627,38 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     };
     sent_full_notes &= full;
     if let Some(dynamic) = dynamic_note.as_deref().filter(|_| sent_full_notes) {
-        let candidate = notes::append_dynamic(&text, dynamic);
-        if crate::core::validate_task(&candidate).is_ok()
-            && warm::task_fits(&w.history, &key, &candidate).unwrap_or(false)
-        {
-            text = candidate;
+        let deduped;
+        let dynamic = if text.contains(super::todo_autotrack::BOOT_TODOS_LEAD) {
+            deduped = super::todo_autotrack::strip_boot_todos_section(dynamic);
+            deduped.as_str()
+        } else {
+            dynamic
+        };
+        if !dynamic.is_empty() {
+            let candidate = notes::append_dynamic(&text, dynamic);
+            if crate::core::validate_task(&candidate).is_ok()
+                && warm::task_fits(&w.history, &key, &candidate).unwrap_or(false)
+            {
+                text = candidate;
+            }
         }
     }
-    let with_todos = super::with_live_todos(&w.history, &bot.agent_name, text.clone());
+    let with_todos = super::with_live_todos_for_session(
+        &w.history,
+        &bot.agent_name,
+        Some((&agent.address, agent.created_ms)),
+        None,
+        text.clone(),
+    );
     if with_todos != text && warm::task_fits(&w.history, &key, &with_todos).unwrap_or(false) {
         text = with_todos;
     }
+    let tag_fits_warm = warm::task_fits(
+        &w.history,
+        &key,
+        &super::todo_autotrack::append_tracking_tag(&text, 999_999_999),
+    )
+    .unwrap_or(true);
     let blocked_check = lane_blocked_sql("bot_outbox", "?2");
     let blocked = lane_blocked_sql("bot_outbox", "?3");
     let claimed = match super::write(&w.history, |ctx| {
@@ -3591,12 +3682,19 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         if !ready {
             return Ok(None);
         }
+        let mut delivery_text = text.clone();
+        if let Some(todo_id) =
+            super::todo_autotrack::ensure_outbox_message_todo(ctx.db, item.id, ctx.now)?
+            && tag_fits_warm
+        {
+            delivery_text = super::todo_autotrack::append_tracking_tag(&delivery_text, todo_id);
+        }
         let record = crate::history::History::start_outbox_task_on(
             ctx.db,
             item.id,
             &hello.core.id,
             &agent,
-            &text,
+            &delivery_text,
         )?;
         let changed = ctx.db.execute(
             &format!(
@@ -3619,16 +3717,16 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             for row in &riding {
                 rules::reserve_section(ctx, *row, item.id, record, None)?;
             }
-            Ok(Some(record))
+            Ok(Some((record, delivery_text)))
         } else {
             Ok(None)
         }
     }) {
-        Ok(Some(record)) => record,
+        Ok(Some(claimed)) => claimed,
         Ok(None) => return Outcome::Typed,
         Err(_) => return Outcome::Later,
     };
-    let record = claimed;
+    let (record, text) = claimed;
     // type_recorded_task installs the active target under the terminal turn
     // lock. Doing it before that lock can steal a pending user's reply.
     let wait = if item.recoverable || item.todo {
@@ -12653,5 +12751,580 @@ Done — finished background check-in.\n\
         let _ = backend.end_session(&other_term).await;
         core_srv.abort();
         let _ = htx.send(true);
+    }
+
+    #[tokio::test]
+    async fn deliver_person_autotracks_tasks_injects_tag_skips_acks_and_appends_followup_detail() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let bot = testing::bot(&history, "Alpha");
+        let launch_key = testing::session(&history, "Alpha", "t1");
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address": "t1",
+            "created_ms": 42,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "fixture",
+            "status": {"state": "idle"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": launch_key}
+        })]));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("person-autotrack.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, Default::default(), sends.clone());
+        let w = test_workspace(&history, socket);
+        let submit = |text: &str, client_id: &str| {
+            crate::bot_messages::admit(
+                &history,
+                &bot.id,
+                serde_json::from_value(json!({"text": text, "client_message_id": client_id})).unwrap(),
+                &[],
+            )
+            .unwrap()
+        };
+        let head = || crate::History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+
+        // 1. Real Polish task creates 1 in_progress todo and injects its number into the prompt.
+        let t1 = submit("Sprawdź certyfikat SSL na bramce API", "p1");
+        assert!(deliver_person(&w, &head()).await);
+        let todos_after_1 = super::super::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(todos_after_1.len(), 1);
+        let todo1 = &todos_after_1[0];
+        assert_eq!(todo1.status, "in_progress");
+        assert_eq!(todo1.external_ref.as_deref(), Some(format!("journal:{t1}").as_str()));
+        let first_prompt = sends.lock().unwrap()[0].to_string();
+        assert!(
+            first_prompt.contains(&format!("[Tracked as #todo-{}", todo1.id)),
+            "delivered prompt must include tracking tag: {first_prompt}"
+        );
+
+        // 2. Retry / restart for same task_id creates NO duplicate todo.
+        let (dup_id, dup_created) = super::super::todo_autotrack::track_person_task(
+            &history.db().unwrap(),
+            &bot.id,
+            t1,
+            "Sprawdź certyfikat SSL na bramce API",
+            now(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(dup_id, todo1.id);
+        assert!(!dup_created);
+
+        // 3. Ack, plain yes/no, and automatic messages create NO todo and get NO tracking tag.
+        let _ = submit("Dzięki, super!", "p2");
+        assert!(deliver_person(&w, &head()).await);
+        let _ = submit("Tak, dawaj", "p3");
+        assert!(deliver_person(&w, &head()).await);
+        let _ = submit("[From SwarmHub] status heartbeat", "p4");
+        assert!(deliver_person(&w, &head()).await);
+        assert_eq!(super::super::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap().len(), 1);
+        for idx in 1..=3 {
+            let p = sends.lock().unwrap()[idx].to_string();
+            assert!(!p.contains("[Tracked as #todo-"), "non-task must not get tag: {p}");
+        }
+
+        // 4. Same-topic follow-up reuses todo1, adds new request to detail, injects #todo1 tag.
+        let _ = submit("Na bramce API sprawdź też datę wygaśnięcia certyfikatu SSL", "p5");
+        assert!(deliver_person(&w, &head()).await);
+        let todos_after_5 = super::super::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(todos_after_5.len(), 1);
+        assert!(
+            todos_after_5[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("datę wygaśnięcia certyfikatu SSL"),
+            "follow-up detail must include new request: {:?}",
+            todos_after_5[0].detail
+        );
+        assert!(sends.lock().unwrap()[4].to_string().contains(&format!("[Tracked as #todo-{}", todo1.id)));
+
+        // 5. Unrelated follow-up starting with "Przy okazji ..." creates a NEW todo.
+        let _ = submit("Przy okazji zaktualizuj zależności w frontendzie", "p6");
+        assert!(deliver_person(&w, &head()).await);
+        let todos_after_6 = super::super::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(todos_after_6.len(), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deliver_outbox_ask_and_handoff_track_inject_tag_and_close_with_issue_guard() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Sender", "Worker"]);
+        let sender = testing::bot(&history, "Sender");
+        let worker = testing::bot(&history, "Worker");
+        let launch_key = testing::session(&history, "Worker", "t1");
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address": "t1",
+            "created_ms": 42,
+            "name": worker.agent_name,
+            "state": "live",
+            "template": "fixture",
+            "status": {"state": "idle"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": launch_key}
+        })]));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("outbox-autotrack.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, Default::default(), sends.clone());
+        let w = test_workspace(&history, socket);
+        let set = Settings::default();
+        let at = now();
+
+        // 1. Inter-bot ask delivered -> tracked as in_progress todo, #todo-<id> in prompt.
+        let ask_id = testing::at(&history, at, &set, |ctx| {
+            rules::send(ctx, &sender, None, rules::Kind::Ask, "Worker", "What is current queue depth?", "cli")
+        })
+        .unwrap()
+        .id;
+        let ready = ready_outbox_at(&history.db().unwrap(), at + 1);
+        assert_eq!(ready.len(), 1);
+        assert!(matches!(deliver(&w, &ready[0]).await, Outcome::Typed));
+        let ask_todo_id: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM bot_todos WHERE bot=?1 AND external_ref=?2",
+                params![worker.id, format!("message:{ask_id}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            sends.lock().unwrap()[0]
+                .to_string()
+                .contains(&format!("[Tracked as #todo-{ask_todo_id}")),
+            "ask delivery prompt must include tracking tag"
+        );
+
+        // Clean answer closes ask todo as "Closed because answered" (never verified without evidence).
+        testing::at(&history, at + 2_000, &set, |ctx| {
+            rules::close(ctx, &worker, ask_id, rules::Closing::Reply("Queue depth is 7."), "cli")
+        })
+        .unwrap();
+        let ask_row = super::super::todos::one(&history.db().unwrap(), &worker.id, ask_todo_id).unwrap().unwrap();
+        assert_eq!(ask_row.status, "done");
+        assert_eq!(ask_row.detail.as_deref(), Some("Closed because answered"));
+
+        // 2. Inter-bot handoff delivered -> tracked once, #todo-<id> in prompt, Accept makes NO 2nd todo.
+        let ho_id = testing::at(&history, at + 3_000, &set, |ctx| {
+            rules::send(ctx, &sender, None, rules::Kind::Handoff, "Worker", "Migrate billing tables", "cli")
+        })
+        .unwrap()
+        .id;
+        let ready2: Vec<_> = ready_outbox_at(&history.db().unwrap(), at + 3_001)
+            .into_iter()
+            .filter(|w| w.bot == worker.id)
+            .collect();
+        assert_eq!(ready2.len(), 1);
+        assert!(matches!(deliver(&w, &ready2[0]).await, Outcome::Typed));
+        let ho_todo_id: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM bot_todos WHERE bot=?1 AND external_ref=?2",
+                params![worker.id, format!("handoff:{ho_id}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            sends.lock().unwrap()[1]
+                .to_string()
+                .contains(&format!("[Tracked as #todo-{ho_todo_id}")),
+            "handoff delivery prompt must include tracking tag"
+        );
+        testing::at(&history, at + 4_000, &set, |ctx| {
+            rules::close(ctx, &worker, ho_id, rules::Closing::Accept, "cli")
+        })
+        .unwrap();
+        let ho_count: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM bot_todos WHERE bot=?1 AND status!='done'",
+                [&worker.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ho_count, 1, "accepting delivered handoff must not create a second todo");
+
+        // Blocker reply keeps the handoff todo OPEN with the owning bot.
+        testing::at(&history, at + 5_000, &set, |ctx| {
+            rules::close(
+                ctx,
+                &worker,
+                ho_id,
+                rules::Closing::Reply("Zablokowane: brak dostępu do bazy produkcyjnej."),
+                "cli",
+            )
+        })
+        .unwrap();
+        let ho_row = super::super::todos::one(&history.db().unwrap(), &worker.id, ho_todo_id).unwrap().unwrap();
+        assert_eq!(ho_row.status, "in_progress");
+        assert!(ho_row.detail.as_deref().unwrap_or("").contains("Kept open"));
+
+        server.abort();
+    }
+
+    #[test]
+    fn uncovered_steer_after_5409_preserved_reply_is_requeued_on_turn_ready() {
+        let (_dir, history) = testing::journal(&["Alpha"]);
+        let bot = testing::bot(&history, "Alpha");
+        let key = testing::session(&history, "Alpha", "t1");
+        let set = Settings::default();
+        let t0 = 1_700_000_000_000_i64;
+
+        let (t1, steer_id) = {
+            let db = history.db().unwrap();
+            let (core, addr, created): (String, String, i64) = db
+                .query_row(
+                    "SELECT core_id, address, created_ms FROM journal WHERE launch_key = ?1",
+                    [&key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let t1: i64 = db
+                .query_row(
+                    "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, task_origin, at_ms)
+                     VALUES (?1, ?2, ?3, ?4, 'task', 'sent', 'Initial user task', 'user', ?5) RETURNING id",
+                    params![core, addr, created, bot.agent_name, t0],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let s1: i64 = db
+                .query_row(
+                    "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                     VALUES (?1, ?2, ?3, ?4, 'task', 'sent', 'Also rotate the staging key', 'steer', ?5) RETURNING id",
+                    params![core, addr, created, bot.agent_name, t0 + 100],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO task_status(task, bot, client_id, state)
+                 VALUES (?1, ?2, 'c-steer-5409', 'steer_accepted')",
+                params![s1, bot.id],
+            )
+            .unwrap();
+            // Prior turn's delayed/captured reply arrives with boundary `after_id = t1 < s1`.
+            // #todo-5409 intentionally preserves `s1` as `steer_accepted` because the reply predates `s1`.
+            assert!(
+                crate::history::publish_recovered_reply_on(
+                    &db,
+                    &key,
+                    "Codex",
+                    "Answer to initial task only.",
+                    "r:delayed-t1",
+                    t1,
+                )
+                .unwrap()
+            );
+            let state: String = db
+                .query_row("SELECT state FROM task_status WHERE task = ?1", [s1], |r| r.get(0))
+                .unwrap();
+            assert_eq!(state, "steer_accepted", "#todo-5409 preserves uncovered steer_accepted");
+            (t1, s1)
+        };
+        let _ = t1;
+
+        // When the turn reaches Turn::Ready, desk must requeue the uncovered steer into person_pending.
+        let acted = testing::at(&history, t0 + 500, &set, |ctx| {
+            on_turn_ready(ctx, &bot.id, Some(&key))
+        });
+        assert!(acted);
+
+        {
+            let db = history.db().unwrap();
+            let queued: Vec<i64> = db
+                .prepare("SELECT task FROM person_pending WHERE bot = ?1 AND state = 'pending'")
+                .unwrap()
+                .query_map([&bot.id], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(queued, vec![steer_id], "uncovered steer must be requeued into person_pending on Turn::Ready");
+
+            // Simulate the redelivered steer finishing; even if task_status were somehow still/again
+            // steer_accepted, at most one redelivery per steer is permitted.
+            db.execute("UPDATE person_pending SET state = 'delivered' WHERE task = ?1", [steer_id])
+                .unwrap();
+            db.execute("UPDATE task_status SET state = 'steer_accepted' WHERE task = ?1", [steer_id])
+                .unwrap();
+        }
+        testing::at(&history, t0 + 10_000, &set, |ctx| {
+            on_turn_ready(ctx, &bot.id, Some(&key))
+        });
+        {
+            let db = history.db().unwrap();
+            let pending_after: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM person_pending WHERE bot = ?1 AND state = 'pending'",
+                    [&bot.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pending_after, 0, "steer must be redelivered at most once");
+        }
+
+        // A steer that WAS answered by a covering reply must never be delivered again on Turn::Ready.
+        let answered_steer = {
+            let db = history.db().unwrap();
+            let (core, addr, created): (String, String, i64) = db
+                .query_row(
+                    "SELECT core_id, address, created_ms FROM journal WHERE launch_key = ?1",
+                    [&key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let s2: i64 = db
+                .query_row(
+                    "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                     VALUES (?1, ?2, ?3, ?4, 'task', 'sent', 'Already answered steer', 'steer', ?5) RETURNING id",
+                    params![core, addr, created, bot.agent_name, t0 + 11_000],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO task_status(task, bot, client_id, state)
+                 VALUES (?1, ?2, 'c-steer-answered', 'steer_accepted')",
+                params![s2, bot.id],
+            )
+            .unwrap();
+            s2
+        };
+        assert!(
+            crate::history::publish_reply(
+                history.file(),
+                &key,
+                "Codex",
+                "Handled the steer request.",
+                None,
+            )
+            .unwrap()
+        );
+        testing::at(&history, t0 + 20_000, &set, |ctx| {
+            on_turn_ready(ctx, &bot.id, Some(&key))
+        });
+        let db = history.db().unwrap();
+        let redelivered_answered: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM person_pending WHERE task = ?1)",
+                [answered_steer],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!redelivered_answered, "answered steer must never be redelivered");
+    }
+
+    #[tokio::test]
+    async fn normal_start_and_quota_fallback_deliver_boot_todos_once_within_size_limit() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Alpha", "Beta"]);
+        let alpha = testing::bot(&history, "Alpha");
+        let beta = testing::bot(&history, "Beta");
+        let lead = super::super::todo_autotrack::BOOT_TODOS_LEAD;
+        let max_bytes = super::super::todo_autotrack::BOOT_TODOS_MAX_BYTES;
+        let at = now();
+
+        let (alpha_todo1, beta_todo1) = {
+            let db = history.db().unwrap();
+            let mut a1 = 0;
+            let mut b1 = 0;
+            for i in 1..=20 {
+                let id_a: i64 = db
+                    .query_row(
+                        "INSERT INTO bot_todos(bot, title, status, source, created_ms, updated_ms, sort_order)
+                         VALUES (?1, ?2, 'in_progress', 'bot', ?3, ?3, ?4) RETURNING id",
+                        params![
+                            alpha.id,
+                            format!("Alpha boot todo {i} with enough text to enforce the boot size limit"),
+                            at - i * 60_000,
+                            i
+                        ],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let id_b: i64 = db
+                    .query_row(
+                        "INSERT INTO bot_todos(bot, title, status, source, created_ms, updated_ms, sort_order)
+                         VALUES (?1, ?2, 'in_progress', 'bot', ?3, ?3, ?4) RETURNING id",
+                        params![
+                            beta.id,
+                            format!("Beta fallback todo {i} with enough text to enforce the boot size limit"),
+                            at - i * 60_000,
+                            i
+                        ],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if i == 1 {
+                    a1 = id_a;
+                    b1 = id_b;
+                }
+            }
+            (a1, b1)
+        };
+
+        let alpha_key = testing::session(&history, "Alpha", "t1");
+        let beta_key = testing::session(&history, "Beta", "t2");
+        {
+            let db = history.db().unwrap();
+            // A freshly launched fallback session has an empty launch row (`text = ''`) until Turn 1.
+            db.execute("UPDATE journal SET text = '' WHERE launch_key = ?1", [&beta_key])
+                .unwrap();
+            // Seed a prior chat message and active quota_fallback carry flag on Beta.
+            db.execute(
+                "INSERT INTO journal(launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms)
+                 VALUES ('beta-prev', 'core', 't9', 10, ?1, 'task', 'sent', 'Earlier task before quota switch', ?2)",
+                params![beta.agent_name, at - 120_000],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_state(key, value) VALUES (?1, ?2)",
+                params![
+                    format!("quota_fallback:{}", beta.id),
+                    serde_json::json!({
+                        "from": {"template": "antigravity", "model": ""},
+                        "to": {"template": "fixture", "model": ""},
+                        "provider": "Antigravity",
+                        "since_ms": at - 60_000,
+                        "until_ms": at + 3_600_000,
+                        "reason": "quota",
+                        "strikes": 1,
+                        "carry": true,
+                        "stop_noticed": false
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+        }
+
+        let terminals = Arc::new(Mutex::new(vec![
+            json!({
+                "address": "t1",
+                "created_ms": 42,
+                "name": alpha.agent_name,
+                "state": "live",
+                "template": "fixture",
+                "status": {"state": "idle"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": alpha_key}
+            }),
+            json!({
+                "address": "t2",
+                "created_ms": 42,
+                "name": beta.agent_name,
+                "state": "live",
+                "template": "fixture",
+                "status": {"state": "idle"},
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": beta_key}
+            }),
+        ]));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("boot-todos-paths.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, Default::default(), sends.clone());
+        let w = test_workspace(&history, socket);
+        let set = Settings::default();
+
+        // 1. Normal direct start (main.rs path): launch_dynamic_note + first_message_with_playbook.
+        let dyn_note = super::super::launch_dynamic_note(&w, &alpha.agent_name)
+            .unwrap()
+            .expect("normal start dynamic note");
+        let normal_turn1 = crate::warm::first_message_with_playbook(
+            "Check staging health",
+            "",
+            "Be brief.",
+            &[],
+            Some(&dyn_note),
+            false,
+            notes::STANDING_LEAD,
+        )
+        .unwrap();
+        let normal_body = serde_json::from_str::<serde_json::Value>(&normal_turn1)
+            .ok()
+            .and_then(|v| v["current_task"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| normal_turn1.clone());
+        assert_eq!(normal_body.matches(lead).count(), 1, "normal start must include boot todos once");
+        assert!(normal_body.contains(&format!("#todo-{alpha_todo1} [in_progress]")));
+        assert!(normal_body.contains("more; call todo_list"));
+        let normal_section = normal_body[normal_body.find(lead).unwrap()..]
+            .split("\n\n")
+            .next()
+            .unwrap();
+        assert!(normal_section.len() <= max_bytes, "normal boot todos {} > {max_bytes}", normal_section.len());
+        assert!(
+            super::super::launch_dynamic_note(&w, "Alpha-helper-1").unwrap().is_none(),
+            "helpers must not receive launch_dynamic_note"
+        );
+
+        // 2. Normal unread outbox session start -> boot todos once on Turn 1, omitted on Turn 2.
+        testing::at(&history, at, &set, |ctx| {
+            rules::send(ctx, &beta, None, rules::Kind::Ask, "Alpha", "First ping for Alpha", "cli")
+        })
+        .unwrap();
+        let ready_a1: Vec<_> = ready_outbox_at(&history.db().unwrap(), at + 1)
+            .into_iter()
+            .filter(|item| item.bot == alpha.id)
+            .collect();
+        assert_eq!(ready_a1.len(), 1);
+        let out_a1 = deliver(&w, &ready_a1[0]).await;
+        assert!(matches!(out_a1, Outcome::Typed), "a1 deliver failed: {out_a1:?}");
+
+        testing::at(&history, at + 5_000, &set, |ctx| {
+            rules::send(ctx, &beta, None, rules::Kind::Ask, "Alpha", "Second ping for Alpha", "cli")
+        })
+        .unwrap();
+        let ready_a2: Vec<_> = ready_outbox_at(&history.db().unwrap(), at + 5_001)
+            .into_iter()
+            .filter(|item| item.bot == alpha.id)
+            .collect();
+        assert_eq!(ready_a2.len(), 1);
+        let out_a2 = deliver(&w, &ready_a2[0]).await;
+        assert!(matches!(out_a2, Outcome::Typed), "a2 deliver failed: {out_a2:?}");
+
+        // 3. Quota fallback start on unread session: carry_for + launch_dynamic_note must NOT duplicate boot todos.
+        testing::at(&history, at + 10_000, &set, |ctx| {
+            rules::send(ctx, &alpha, None, rules::Kind::Ask, "Beta", "Resume after quota switch", "cli")
+        })
+        .unwrap();
+        let ready_b1: Vec<_> = ready_outbox_at(&history.db().unwrap(), at + 10_001)
+            .into_iter()
+            .filter(|item| item.bot == beta.id)
+            .collect();
+        assert_eq!(ready_b1.len(), 1);
+        let out_b1 = deliver(&w, &ready_b1[0]).await;
+        assert!(matches!(out_b1, Outcome::Typed), "b1 deliver failed: {out_b1:?}");
+
+        let sent = sends.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        let a_turn1 = sent[0]["text"].as_str().unwrap();
+        let a_turn2 = sent[1]["text"].as_str().unwrap();
+        let b_fallback = sent[2]["text"].as_str().unwrap();
+
+        assert_eq!(a_turn1.matches(lead).count(), 1, "unread normal session Turn 1 must get boot todos once");
+        assert!(a_turn1.contains(&format!("#todo-{alpha_todo1} [in_progress]")));
+        let a1_section = a_turn1[a_turn1.find(lead).unwrap()..].split("\n\n").next().unwrap();
+        assert!(a1_section.len() <= max_bytes, "turn1 boot todos {} > {max_bytes}", a1_section.len());
+
+        assert!(!a_turn2.contains(lead), "Turn 2 must not repeat boot todos");
+
+        assert_eq!(
+            b_fallback.matches(lead).count(),
+            1,
+            "quota fallback Turn 1 must include boot todos exactly once (no double injection)"
+        );
+        assert!(
+            b_fallback.contains("Earlier task before quota switch"),
+            "quota fallback carry-over must be present"
+        );
+        assert!(b_fallback.contains(&format!("#todo-{beta_todo1} [in_progress]")));
+        let fb_section = b_fallback[b_fallback.find(lead).unwrap()..].split("\n\n").next().unwrap();
+        assert!(fb_section.len() <= max_bytes, "fallback boot todos {} > {max_bytes}", fb_section.len());
+
+        server.abort();
     }
 }

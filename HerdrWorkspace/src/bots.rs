@@ -49,6 +49,7 @@ mod routes;
 pub(crate) mod rules;
 pub(crate) mod circuit_breaker;
 pub(crate) mod subtasks;
+pub(crate) mod todo_autotrack;
 pub(crate) mod todos;
 pub(crate) mod turn_guard;
 
@@ -1222,6 +1223,18 @@ pub(crate) fn launch_dynamic_note(
     w: &crate::Workspace,
     agent: &str,
 ) -> Result<Option<String>, StoreError> {
+    launch_dynamic_note_excluding(w, agent, &[], None)
+}
+
+/// Same as [`launch_dynamic_note`], omitting todos already being delivered in this prompt
+/// (`exclude_todo_ids` or auto-tracked from `current_task_id`) so a message is never repeated
+/// by its own new todo in the prompt that delivers it.
+pub(crate) fn launch_dynamic_note_excluding(
+    w: &crate::Workspace,
+    agent: &str,
+    exclude_todo_ids: &[i64],
+    current_task_id: Option<i64>,
+) -> Result<Option<String>, StoreError> {
     let db = w.history.db()?;
     let Some(bot) = of_agent(&db, agent)? else {
         return Ok(None);
@@ -1278,26 +1291,98 @@ pub(crate) fn launch_dynamic_note(
         }
         note.push_str(ep_hint);
     }
-    if let Some(mem) = memory::compact_for_launch(&db, &bot.id)? {
+    if let Some(mem) = memory::compact_for_launch_without_todos(&db, &bot.id)? {
         if !note.is_empty() {
             note.push_str("\n\n");
         }
         note.push_str(&mem);
+    }
+    let mut excluded: Vec<i64> = exclude_todo_ids.to_vec();
+    if let Some(task_id) = current_task_id
+        && let Ok(Some(id)) = db
+            .query_row(
+                "SELECT id FROM bot_todos WHERE bot = ?1 AND external_ref = ?2",
+                params![bot.id, format!("journal:{task_id}")],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+        && !excluded.contains(&id)
+    {
+        excluded.push(id);
+    }
+    let boot_todos = todo_autotrack::format_open_todos_for_boot_excluding(
+        &db,
+        &bot.id,
+        now(),
+        todo_autotrack::BOOT_TODOS_MAX_BYTES,
+        &excluded,
+    )?;
+    if !boot_todos.is_empty() {
+        if !note.is_empty() {
+            note.push_str("\n\n");
+        }
+        note.push_str(&boot_todos);
     }
     Ok((!note.is_empty()).then_some(note))
 }
 
 /// Adds the current Todo queue to a later turn when the message has space.
 pub(crate) fn with_live_todos(history: &crate::history::History, agent: &str, task: String) -> String {
-    if task.contains(notes::TODO_LEAD) {
+    with_live_todos_for_session(history, agent, None, None, task)
+}
+
+/// Same as [`with_live_todos`], omitting todos already tracked for this prompt (tagged `#todo-<id>`
+/// or `current_task_id`) and auto-tracked person messages (`external_ref='journal:<id>'`) already
+/// delivered in the same live terminal session.
+pub(crate) fn with_live_todos_for_session(
+    history: &crate::history::History,
+    agent: &str,
+    session: Option<(&str, u64)>,
+    current_task_id: Option<i64>,
+    task: String,
+) -> String {
+    if task.contains(notes::TODO_LEAD) || task.contains(todo_autotrack::BOOT_TODOS_LEAD) {
         return task;
     }
-    let todo_context = || -> Result<String, StoreError> {
+    let mut exclude_ids = todo_autotrack::extract_tracked_todo_ids(&task);
+    let mut todo_context = || -> Result<String, StoreError> {
         let db = history.db()?;
         let Some(bot) = of_agent(&db, agent)? else {
             return Ok(String::new());
         };
-        Ok(notes::todo_context(&db, &bot.id)?)
+        if let Some(task_id) = current_task_id
+            && let Some(id) = db
+                .query_row(
+                    "SELECT id FROM bot_todos WHERE bot = ?1 AND external_ref = ?2",
+                    params![bot.id, format!("journal:{task_id}")],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            && !exclude_ids.contains(&id)
+        {
+            exclude_ids.push(id);
+        }
+        if let Some((address, created_ms)) = session {
+            let mut stmt = db.prepare_cached(
+                "SELECT t.id FROM bot_todos t
+                 WHERE t.bot = ?1 AND t.source = 'bot' AND t.external_ref LIKE 'journal:%'
+                   AND EXISTS (
+                     SELECT 1 FROM journal j
+                     WHERE j.id = CAST(substr(t.external_ref, 9) AS INTEGER)
+                       AND j.address = ?2 AND j.created_ms = ?3
+                   )",
+            )?;
+            let rows = stmt.query_map(params![bot.id, address, created_ms as i64], |r| {
+                r.get::<_, i64>(0)
+            })?;
+            for row in rows {
+                let id = row?;
+                if !exclude_ids.contains(&id) {
+                    exclude_ids.push(id);
+                }
+            }
+        }
+        Ok(notes::todo_context_excluding(&db, &bot.id, &exclude_ids)?)
     };
     let Ok(todos) = todo_context() else {
         return task;

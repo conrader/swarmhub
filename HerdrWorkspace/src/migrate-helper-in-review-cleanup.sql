@@ -16,6 +16,17 @@ CREATE TABLE IF NOT EXISTS bot_todo_status_cleanups (
 );
 CREATE INDEX IF NOT EXISTS bot_todo_status_cleanups_by_batch
     ON bot_todo_status_cleanups(batch, cleaned_ms);
+CREATE TABLE IF NOT EXISTS bot_todo_cleanup_added (
+    todo_id INTEGER PRIMARY KEY REFERENCES bot_todos(id) ON DELETE CASCADE,
+    batch TEXT NOT NULL,
+    bot TEXT NOT NULL,
+    title TEXT NOT NULL,
+    detail TEXT,
+    created_ms INTEGER NOT NULL,
+    UNIQUE (batch, bot)
+);
+CREATE INDEX IF NOT EXISTS bot_todo_cleanup_added_by_batch
+    ON bot_todo_cleanup_added(batch, created_ms);
 -- Tasks that already existed when this was installed are left to the manual command, which makes
 -- a backup and an id list first. The scheduled sweep only handles tasks created afterwards.
 CREATE TABLE IF NOT EXISTS bot_todo_sweep_start (

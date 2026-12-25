@@ -110,7 +110,24 @@ pub(crate) fn compact_for_launch(
     db: &Connection,
     bot_id: &str,
 ) -> rusqlite::Result<Option<String>> {
-    let Some(snap) = build_with_cap(db, bot_id, LAUNCH_MAX_BYTES)? else {
+    compact_for_launch_opts(db, bot_id, true)
+}
+
+/// Same as [`compact_for_launch`], omitting `open_todos` when the caller injects the
+/// dedicated DB-backed `[Open Todos from DB]` boot list separately.
+pub(crate) fn compact_for_launch_without_todos(
+    db: &Connection,
+    bot_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    compact_for_launch_opts(db, bot_id, false)
+}
+
+fn compact_for_launch_opts(
+    db: &Connection,
+    bot_id: &str,
+    include_open_todos: bool,
+) -> rusqlite::Result<Option<String>> {
+    let Some(snap) = build_with_cap_opts(db, bot_id, LAUNCH_MAX_BYTES, include_open_todos)? else {
         return Ok(None);
     };
     if snap.sections.is_empty() || snap.text.trim().is_empty() {
@@ -123,6 +140,15 @@ pub(crate) fn build_with_cap(
     db: &Connection,
     bot_id: &str,
     cap: usize,
+) -> rusqlite::Result<Option<Snapshot>> {
+    build_with_cap_opts(db, bot_id, cap, true)
+}
+
+fn build_with_cap_opts(
+    db: &Connection,
+    bot_id: &str,
+    cap: usize,
+    include_open_todos: bool,
 ) -> rusqlite::Result<Option<Snapshot>> {
     let cap = cap.min(MAX_BYTES);
     let canonical = bot_id.to_ascii_lowercase();
@@ -138,7 +164,11 @@ pub(crate) fn build_with_cap(
     let history = load_history_highlights(db, &bot.id, &bot.agent_name)?;
 
     let sections = Sections {
-        open_todos: super::notes::todo_context(db, &bot.id)?,
+        open_todos: if include_open_todos {
+            super::notes::todo_context(db, &bot.id)?
+        } else {
+            String::new()
+        },
         mission,
         helpers,
         handoffs,

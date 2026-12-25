@@ -295,9 +295,17 @@ pub(crate) fn stage_handoff(
         return Ok(None);
     };
     const STAGED_MAX_BYTES: usize = 6 * 1024;
-    let memory = super::memory::compact_for_launch(db, bot).map_err(StoreError::from)?;
+    let boot_todos = super::todo_autotrack::format_open_todos_for_boot(
+        db,
+        bot,
+        history::now(),
+        super::todo_autotrack::BOOT_TODOS_MAX_BYTES,
+    )
+    .map_err(StoreError::from)?;
+    let boot_todos = (!boot_todos.is_empty()).then_some(boot_todos);
+    let memory = super::memory::compact_for_launch_without_todos(db, bot).map_err(StoreError::from)?;
     let mut full = String::new();
-    for section in [memory, Some(text)].into_iter().flatten() {
+    for section in [boot_todos, memory, Some(text)].into_iter().flatten() {
         if section.is_empty() {
             continue;
         }
@@ -440,6 +448,7 @@ pub(crate) fn sanitize_task(raw: &str, bot_instructions: &str) -> String {
             || trimmed.starts_with(RELEASE_NOTE_LEAD)
             || trimmed.starts_with("[Bot Memory:")
             || trimmed.starts_with(super::notes::TODO_LEAD)
+            || trimmed.starts_with(super::todo_autotrack::BOOT_TODOS_LEAD)
             || trimmed.starts_with("SwarmHub team commands: use swarmhub-herdr bot list to find peers,")
             || trimmed.starts_with("Page drafts for review: For release notes or Pages awaiting review,")
         {

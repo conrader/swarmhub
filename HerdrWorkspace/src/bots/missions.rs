@@ -707,6 +707,10 @@ fn has_urgent_work_since(db: &rusqlite::Connection, since_ms: Option<i64>) -> ru
             AND t.source IN ('user', 'bot')
             AND t.status IN ('queued', 'in_progress')
             AND NOT EXISTS (
+                SELECT 1 FROM bot_todo_cleanup_added a
+                WHERE a.todo_id = t.id AND t.status = 'queued' AND t.updated_ms = a.created_ms
+            )
+            AND NOT EXISTS (
                 SELECT 1 FROM bot_todo_deps d
                 JOIN bot_todos dep ON dep.id = d.depends_on_id
                 WHERE d.todo_id = t.id AND dep.status NOT IN ('done', 'dismissed')
@@ -740,6 +744,10 @@ fn bot_has_urgent_todo(db: &rusqlite::Connection, bot_id: &str) -> rusqlite::Res
           WHERE t.bot = ?1
             AND t.source IN ('user', 'bot')
             AND t.status IN ('queued', 'in_progress')
+            AND NOT EXISTS (
+                SELECT 1 FROM bot_todo_cleanup_added a
+                WHERE a.todo_id = t.id AND t.status = 'queued' AND t.updated_ms = a.created_ms
+            )
             AND (upper(t.title) LIKE '%P0%' OR upper(t.title) LIKE '%P1%'
                  OR upper(coalesce(t.detail, '')) LIKE '%P0%' OR upper(coalesce(t.detail, '')) LIKE '%P1%'
                  OR upper(t.title) LIKE '%URGENT%')",
@@ -968,6 +976,10 @@ fn new_delta_for_bot(
                AND t.status IN ('queued','in_progress')
                AND t.created_ms > ?2
                AND NOT EXISTS (
+                   SELECT 1 FROM bot_todo_cleanup_added a
+                   WHERE a.todo_id = t.id AND t.status = 'queued' AND t.updated_ms = a.created_ms
+               )
+               AND NOT EXISTS (
                    SELECT 1 FROM bot_todo_deps d
                    JOIN bot_todos dep ON dep.id = d.depends_on_id
                    WHERE d.todo_id = t.id AND dep.status NOT IN ('done', 'dismissed')
@@ -1117,6 +1129,10 @@ fn stale_todos_for_bot(
              FROM bot_todos t
              WHERE t.bot = ?1
                AND t.source IN ('user', 'bot')
+               AND NOT EXISTS (
+                   SELECT 1 FROM bot_todo_cleanup_added a
+                   WHERE a.todo_id = t.id AND t.status = 'queued' AND t.updated_ms = a.created_ms
+               )
                AND (
                    (t.status IN ('queued', 'in_progress') AND t.updated_ms < ?2)
                    OR (?4 = 0 AND t.status = 'in_progress' AND t.updated_ms < ?3)
@@ -1146,6 +1162,10 @@ fn ready_todos_for_bot(db: &rusqlite::Connection, bot_id: &str) -> rusqlite::Res
              WHERE t.bot = ?1
                AND t.source IN ('user', 'bot')
                AND t.status IN ('queued', 'in_progress')
+               AND NOT EXISTS (
+                   SELECT 1 FROM bot_todo_cleanup_added a
+                   WHERE a.todo_id = t.id AND t.status = 'queued' AND t.updated_ms = a.created_ms
+               )
                AND NOT EXISTS (
                    SELECT 1 FROM bot_todo_deps d
                    JOIN bot_todos dep ON dep.id = d.depends_on_id

@@ -578,6 +578,21 @@ async fn ready_with_mcp_timeout(
     }
 }
 
+fn is_helper_launch(history: &History, key: &str) -> bool {
+    history
+        .reader()
+        .ok()
+        .and_then(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1)",
+                [key],
+                |row| row.get(0),
+            )
+            .ok()
+        })
+        .unwrap_or(false)
+}
+
 fn person_playbook(history: &History, key: &str, record: Option<i64>) -> Option<String> {
     let record = record?;
     let db = history.db().ok()?;
@@ -623,8 +638,15 @@ pub(crate) async fn send_with_riders(
     };
     core::validate_task(&prompt)?;
     let hints: Vec<&str> = waiting.hints.iter().map(String::as_str).collect();
-    let dynamic = (!prompt.contains(crate::bots::notes::DYNAMIC_LEAD))
-        .then(|| crate::bots::launch_dynamic_note(w, agent.display_name()).ok().flatten())
+    let tracked_ids = crate::bots::todo_autotrack::extract_tracked_todo_ids(&prompt);
+    let dynamic = (!is_helper_launch(&w.history, key)
+        && !prompt.contains(crate::bots::notes::DYNAMIC_LEAD)
+        && !prompt.contains(crate::bots::todo_autotrack::BOOT_TODOS_LEAD))
+        .then(|| {
+            crate::bots::launch_dynamic_note_excluding(w, agent.display_name(), &tracked_ids, record)
+                .ok()
+                .flatten()
+        })
         .flatten();
     let prompt = first_message_with_playbook(
         &prompt,
@@ -679,7 +701,13 @@ async fn send_prompt(
 ) -> Result<Delivery, Failure> {
     let guard_state = if matches!(wait, Wait::BotMessage { .. })
         && agent.status.as_ref().is_some_and(|s| s.state == "idle") { Some("idle") } else { None };
-    let prompt = crate::bots::with_live_todos(&w.history, agent.display_name(), prompt);
+    let prompt = crate::bots::with_live_todos_for_session(
+        &w.history,
+        agent.display_name(),
+        Some((&agent.address, agent.created_ms)),
+        record,
+        prompt,
+    );
     if let Some(role) = crate::bot_agent_settings::delivery(w, agent, None, None)? {
         let crate::person_profile::Prompt { text, shown } =
             crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
@@ -784,8 +812,20 @@ pub(crate) async fn send_completion(
     let waiting = waiting(&w.history, key).map_err(lookup)?;
     let prompt = if let Some(waiting) = &waiting {
         let hints: Vec<&str> = waiting.hints.iter().map(String::as_str).collect();
-        let dynamic = (!prompt.contains(crate::bots::notes::DYNAMIC_LEAD))
-            .then(|| crate::bots::launch_dynamic_note(w, agent.display_name()).ok().flatten())
+        let tracked_ids = crate::bots::todo_autotrack::extract_tracked_todo_ids(&prompt);
+        let dynamic = (!is_helper_launch(&w.history, key)
+            && !prompt.contains(crate::bots::notes::DYNAMIC_LEAD)
+            && !prompt.contains(crate::bots::todo_autotrack::BOOT_TODOS_LEAD))
+            .then(|| {
+                crate::bots::launch_dynamic_note_excluding(
+                    w,
+                    agent.display_name(),
+                    &tracked_ids,
+                    Some(record),
+                )
+                .ok()
+                .flatten()
+            })
             .flatten();
         let text = first_message_with_dynamic(
             &prompt,
@@ -806,7 +846,13 @@ pub(crate) async fn send_completion(
     } else {
         prompt
     };
-    let prompt = crate::bots::with_live_todos(&w.history, agent.display_name(), prompt);
+    let prompt = crate::bots::with_live_todos_for_session(
+        &w.history,
+        agent.display_name(),
+        Some((&agent.address, agent.created_ms)),
+        Some(record),
+        prompt,
+    );
     let crate::person_profile::Prompt { text: prompt, shown } =
         crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
     Wait::Background { queued: false }.before_write(w, agent)?;
@@ -1696,5 +1742,197 @@ mod tests {
         let injected = person_playbook(&history, launch_key, Some(steer_id)).unwrap();
         assert!(injected.contains(crate::bots::playbooks::STANDING_RULES_LEAD), "{injected}");
         assert!(injected.contains("Check Vault first."), "{injected}");
+    }
+
+    #[tokio::test]
+    async fn warm_start_delivers_boot_todos_once_with_size_limit_and_skips_helpers() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (scratch, history) = crate::bots::testing::journal(&["Alpha"]);
+        let alpha = crate::bots::testing::bot(&history, "Alpha");
+        let created = now();
+
+        // Seed 20 open todos so the boot block exercises its byte cap.
+        let first_todo_id: i64 = {
+            let db = history.db().unwrap();
+            let mut first = 0;
+            for i in 1..=20 {
+                let id: i64 = db
+                    .query_row(
+                        "INSERT INTO bot_todos(bot, title, status, source, created_ms, updated_ms, sort_order)
+                         VALUES (?1, ?2, 'in_progress', 'bot', ?3, ?3, ?4) RETURNING id",
+                        params![
+                            alpha.id,
+                            format!("Warm boot task {i} with a long descriptive title to exceed byte budget"),
+                            created - i * 60_000,
+                            i
+                        ],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if i == 1 {
+                    first = id;
+                }
+            }
+            first
+        };
+
+        // Start a warm bot session and a warm helper session.
+        let (bot_launch, bot_key) =
+            start(&history, "core", &alpha.agent_name, None, "{}", "", &[])
+                .unwrap()
+                .unwrap();
+        let bot_term_json = serde_json::json!({
+            "address": "t1",
+            "name": alpha.agent_name,
+            "state": "live",
+            "status": {"state": "idle"},
+            "template": "fixture",
+            "created_ms": 42,
+            "exit_code": null,
+            "reason": null,
+            "first_message": null,
+            "reported": true,
+            "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": bot_key}
+        });
+        let bot_term: Terminal = serde_json::from_value(bot_term_json.clone()).unwrap();
+        history
+            .finish(bot_launch, crate::history::State::Sent, None, Some(&bot_term))
+            .unwrap();
+
+        let helper_agent = format!("{}-helper", alpha.agent_name);
+        let (helper_launch, helper_key) =
+            start(&history, "core", &helper_agent, None, "{}", INSTRUCTIONS, &[])
+                .unwrap()
+                .unwrap();
+        let helper_term_json = serde_json::json!({
+            "address": "t2",
+            "name": helper_agent,
+            "state": "live",
+            "status": {"state": "idle"},
+            "template": "fixture",
+            "created_ms": 43,
+            "exit_code": null,
+            "reason": null,
+            "first_message": null,
+            "reported": true,
+            "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": helper_key}
+        });
+        let helper_term: Terminal = serde_json::from_value(helper_term_json.clone()).unwrap();
+        history
+            .finish(helper_launch, crate::history::State::Sent, None, Some(&helper_term))
+            .unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers(launch, parent_key, name, difficulty, template, model)
+                 VALUES (?1, ?2, 'worker', 'easy', 'code', 'default')",
+                params![helper_launch, bot_key],
+            )
+            .unwrap();
+
+        let sent_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let terminals = Arc::new(vec![bot_term_json, helper_term_json]);
+        let socket = scratch.path().join("warm-boot-todos.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let sent_clone = sent_prompts.clone();
+        let terms_clone = terminals.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let sent_clone = sent_clone.clone();
+                let terms_clone = terms_clone.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let result = match req["method"].as_str().unwrap_or("") {
+                            "hello" => serde_json::json!({
+                                "generation": 1,
+                                "version": "test",
+                                "core": {"id": "core"},
+                                "methods": ["terminal.get", "terminal.send"]
+                            }),
+                            "terminal.get" => {
+                                let addr = req["params"]["terminal"].as_str().unwrap_or("");
+                                terms_clone
+                                    .iter()
+                                    .find(|t| t["address"].as_str() == Some(addr))
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::json!({"address": addr, "state": "ended"}))
+                            }
+                            "terminal.send" => {
+                                let text = req["params"]["text"].as_str().unwrap_or("").to_owned();
+                                sent_clone.lock().unwrap().push(text);
+                                serde_json::json!({"status": "working", "started": true, "turn": 1})
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                        let _ = write.write_all(resp.as_bytes()).await;
+                        let _ = write.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+
+        let w = Workspace {
+            core: crate::core::Core(socket),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: crate::live_reply::Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        };
+
+        // Turn 1 on warm bot session: includes boot todos ONCE within BOOT_TODOS_MAX_BYTES.
+        send_with_riders(&w, &bot_term, "First user task".into(), None, None, Wait::Held, vec![])
+            .await
+            .unwrap();
+        // Turn 2 on same session: must NOT include boot todos again.
+        send_with_riders(&w, &bot_term, "Second user task".into(), None, None, Wait::Held, vec![])
+            .await
+            .unwrap();
+        // Turn 1 on warm helper session: helpers must NEVER receive boot todos.
+        send_with_riders(&w, &helper_term, "Helper work".into(), None, None, Wait::Held, vec![])
+            .await
+            .unwrap();
+
+        let prompts = sent_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3);
+        let lead = crate::bots::todo_autotrack::BOOT_TODOS_LEAD;
+        let turn1_body = crate::profiles::unwrap_launch_task(&prompts[0])
+            .unwrap_or_else(|| prompts[0].clone());
+        assert_eq!(turn1_body.matches(lead).count(), 1, "turn 1 must include boot todos once: {turn1_body}");
+        assert!(turn1_body.contains(&format!("#todo-{first_todo_id} [in_progress]")));
+        assert!(turn1_body.contains("more; call todo_list"));
+        let start_idx = turn1_body.find(lead).unwrap();
+        let tail = &turn1_body[start_idx..];
+        let section = tail.split("\n\n").next().unwrap_or(tail);
+        assert!(
+            section.len() <= crate::bots::todo_autotrack::BOOT_TODOS_MAX_BYTES,
+            "warm boot todos section {} > {}",
+            section.len(),
+            crate::bots::todo_autotrack::BOOT_TODOS_MAX_BYTES
+        );
+        assert!(!prompts[1].contains(lead), "turn 2 must not repeat boot todos: {}", prompts[1]);
+        assert!(!prompts[2].contains(lead), "helper warm start must not get boot todos: {}", prompts[2]);
+
+        server.abort();
     }
 }

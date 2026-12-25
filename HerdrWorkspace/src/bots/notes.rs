@@ -415,8 +415,19 @@ pub(crate) fn playbook_context(
 pub(crate) const TODO_LEAD: &str = "Open persistent Todos";
 
 pub(crate) fn todo_context(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<String> {
+    todo_context_excluding(db, bot, &[])
+}
+
+pub(crate) fn todo_context_excluding(
+    db: &rusqlite::Connection,
+    bot: &str,
+    exclude_ids: &[i64],
+) -> rusqlite::Result<String> {
     const SHOWN: usize = 6;
-    let items = super::todos::open_local(db, bot, 200)?;
+    let mut items = super::todos::open_local(db, bot, 200)?;
+    if !exclude_ids.is_empty() {
+        items.retain(|t| !exclude_ids.contains(&t.id));
+    }
     if items.is_empty() {
         return Ok(String::new());
     }
