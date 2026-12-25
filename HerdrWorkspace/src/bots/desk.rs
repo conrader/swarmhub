@@ -198,6 +198,7 @@ pub(crate) async fn answer(
         Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } => {
             completion_command(w, &core_id, key, ask).await
         }
+        Ask::SessionRenew { bot } => renew_session(w, &core_id, key, &bot).await,
         Ask::Job { command } => crate::jobs::answer(w, &core_id, key, *command).await,
         Ask::JobReview { command } => crate::job_reviews::answer(w, &core_id, key, *command).await,
         Ask::ProjectNote { command } => {
@@ -416,7 +417,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
              WHERE l.launch_key=?1 AND o.bot=?2 AND o.id=?3",
             params![key, bot.id, id], |r| r.get(0),
         ).optional()?.ok_or_else(|| "No such delivery for this launch.".into()),
-        Ask::FinalStatus { .. } | Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } | Ask::Park { .. } | Ask::Job { .. } | Ask::JobReview { .. } | Ask::MemorySearch { .. } | Ask::Gcal { .. } | Ask::Gdrive { .. } | Ask::Whatsapp { .. } | Ask::Telegram { .. } | Ask::Line { .. } | Ask::Wechat { .. } | Ask::Messenger { .. } | Ask::InboxList { .. } | Ask::InboxApprove { .. } | Ask::InboxDismiss { .. } => Err(UNKNOWN_BOT.into()),
+        Ask::SessionRenew { .. } | Ask::FinalStatus { .. } | Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } | Ask::Park { .. } | Ask::Job { .. } | Ask::JobReview { .. } | Ask::MemorySearch { .. } | Ask::Gcal { .. } | Ask::Gdrive { .. } | Ask::Whatsapp { .. } | Ask::Telegram { .. } | Ask::Line { .. } | Ask::Wechat { .. } | Ask::Messenger { .. } | Ask::InboxList { .. } | Ask::InboxApprove { .. } | Ask::InboxDismiss { .. } => Err(UNKNOWN_BOT.into()),
         Ask::Send { kind, to, text, options } => match rules::Kind::parse(&kind) {
             Some(kind) => {
                 let task = rules::newest_task(ctx.db, key, None)?;
@@ -2559,7 +2560,7 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
             Err(why) => return fail(&why),
         }
     } else {
-        match w.core.agent(&item.address, item.created_ms).await {
+        match w.agent(&item.address, item.created_ms).await {
             Ok(agent) if agent.require_live().is_ok() => {
                 crate::dispatch::structured::reconcile_terminal(&w.history, agent)
             }
@@ -2571,7 +2572,7 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
     };
     let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
     let launch = agent.launch_key().map(str::to_owned);
-    let Ok(agent) = w.core.agent(&agent.address, agent.created_ms).await else {
+    let Ok(agent) = w.refresh_agent(&agent).await else {
         return waiting("Waiting for the bot session.");
     };
     let agent = crate::dispatch::structured::reconcile_terminal(&w.history, agent);
@@ -2636,7 +2637,7 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         }
     } else { None };
     if let Some(request) = &durable {
-        let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else { return waiting("Waiting for the current launch.") };
+        let Ok(current) = w.refresh_agent(&agent).await else { return waiting("Waiting for the current launch.") };
         let current = crate::dispatch::structured::reconcile_terminal(&w.history, current);
         if current.launch_key() != agent.launch_key() {
             return waiting("Waiting for the current launch.");
@@ -2863,7 +2864,7 @@ async fn resolve_bot_agent_for_person(
     if w.history.db().is_ok_and(|db| super::quota_fallback::held(&db, &bot.id)) {
         return Ok(None);
     }
-    let Ok(mut agents) = w.core.agents().await else {
+    let Ok(mut agents) = w.agents().await else {
         return Ok(None);
     };
     if let Some(index) = agent_of(&w.history, core_id, &agents, &bot) {
@@ -3172,52 +3173,158 @@ async fn rotate_idle_if_template_mismatched(
     if agent.template.as_deref() == Some(resolved.name.as_str()) {
         return false;
     }
-    let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
-    let Ok(mut agents) = w.core.agents().await else {
-        return false;
-    };
-    crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
-    let Some(live) = agents.iter().find(|a| {
-        a.address == agent.address
-            && a.created_ms == agent.created_ms
-            && a.launch_key() == agent.launch_key()
-            && a.require_live().is_ok()
-    }) else {
-        return false;
-    };
-    let Some(key) = live.launch_key() else {
-        return false;
-    };
-    if live.status.as_ref().is_some_and(|status| {
-        matches!(status.state.as_str(), "working" | "running" | "blocked" | "error")
+    // The old session stays when the bot's launch settings cannot start the new program.
+    if !w.history.db().is_ok_and(|db| {
+        matches!(
+            crate::dispatch::structured::launch_route(&db, Some(&bot.id), catalog.model_target(resolved).as_ref()),
+            Ok(Ok(_))
+        )
     }) {
         return false;
     }
-    let latest_bot = match w.history.db().ok().and_then(|db| super::one(&db, &bot.id).ok().flatten()) {
-        Some(latest) => latest,
-        None => return false,
+    let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
+    let still_mismatched = |bot: &Bot, live: &Terminal| {
+        w.history
+            .db()
+            .ok()
+            .and_then(|db| effective_template_mismatch(&db, bot, live))
+            .and_then(|expected| configured_template(&expected, &templates, &catalog))
+            .is_some_and(|resolved| live.template.as_deref() != Some(resolved.name.as_str()))
     };
-    let still_mismatched = w
+    let Ok((bot, live)) = still_idle(w, core_id, &bot.id, agent).await else {
+        return false;
+    };
+    still_mismatched(&bot, &live) && end_replaced(w, &bot, &live).await.is_ok()
+}
+
+const SESSION_BUSY: &str = "it or one of its helpers works, or a message or a decision waits. Try again when it is idle.";
+const SESSION_CHANGED: &str = "its session changed or could not be read. Try again.";
+const SESSION_DIALOG: &str = "a window or prompt is open in its terminal, or its screen could not be read. A person has to look at it.";
+
+/// Whether nothing waits for an answer on the session's screen. Only a message box that is positively seen
+/// counts, as it does before typing: a dialog, a screen nobody recognises and one that cannot be read keep
+/// the session. The questions of a structured session are approvals, which `check_rollover` looks at.
+pub(super) async fn no_dialog(w: &Workspace, live: &Terminal) -> bool {
+    match crate::dispatch::structured::route(&w.history, live, None) {
+        Ok(Some(_)) => true,
+        // The holder keeps the raw output of a terminal, not its screen.
+        Ok(None) if live.is_holder() => false,
+        Ok(None) => matches!(w.core.probe_blocked_window(live).await, Ok(None)),
+        Err(_) => false,
+    }
+}
+
+/// Reads `agent` again from the backend that runs it, Core or the holder. Returns it with its bot only while
+/// it is the same live launch, idle, and has no open approval, dialog, delivery or busy helper. The caller
+/// holds the terminal's task gate.
+async fn still_idle(
+    w: &Workspace,
+    core_id: &str,
+    bot: &str,
+    agent: &Terminal,
+) -> Result<(Bot, Terminal), &'static str> {
+    let mut agents = w.agents().await.map_err(|_| SESSION_CHANGED)?;
+    crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
+    let live = agents
+        .iter()
+        .find(|a| {
+            a.address == agent.address
+                && a.created_ms == agent.created_ms
+                && a.launch_key() == agent.launch_key()
+                && a.require_live().is_ok()
+        })
+        .ok_or(SESSION_CHANGED)?;
+    let key = live.launch_key().ok_or(SESSION_CHANGED)?;
+    if live.status.as_ref().is_some_and(|status| {
+        matches!(status.state.as_str(), "working" | "running" | "blocked" | "error")
+    }) || !crate::rollover_idle(w, live).await
+        || crate::check_rollover(w, core_id, &agents, live, key).is_err()
+    {
+        return Err(SESSION_BUSY);
+    }
+    if !no_dialog(w, live).await {
+        return Err(SESSION_DIALOG);
+    }
+    let bot = w
         .history
         .db()
         .ok()
-        .and_then(|db| effective_template_mismatch(&db, &latest_bot, live))
-        .and_then(|exp| configured_template(&exp, &templates, &catalog))
-        .is_some_and(|resolved| live.template.as_deref() != Some(resolved.name.as_str()));
-    if !still_mismatched
-        || !crate::rollover_idle(w, live).await
-        || crate::check_rollover(w, core_id, &agents, live, key).is_err()
-    {
-        return false;
-    }
-    if w.core.end(live).await.is_ok() {
+        .and_then(|db| super::one(&db, bot).ok().flatten())
+        .ok_or(SESSION_CHANGED)?;
+    Ok((bot, live.clone()))
+}
+
+/// Ends an idle session so that the bot's next message starts a new one.
+async fn end_replaced(w: &Workspace, bot: &Bot, live: &Terminal) -> Result<(), crate::core::Failure> {
+    w.end_agent(live).await?;
+    session_replaced(w, bot, live);
+    Ok(())
+}
+
+fn session_replaced(w: &Workspace, bot: &Bot, ended: &Terminal) {
+    if let Some(key) = ended.launch_key() {
         w.drafts.clear_steps(key);
-        replaced_session(w, &latest_bot);
-        kick();
-        true
-    } else {
-        false
     }
+    replaced_session(w, bot);
+    kick();
+}
+
+/// `bot renew`: the main bot ends another bot's idle session. The chat, its open work and its queued messages
+/// stay, and the next message starts a session with the saved settings and the recent exchanges.
+async fn renew_session(w: &Workspace, core_id: &str, key: &str, target: &str) -> Result<String, String> {
+    let bot = {
+        let db = w.history.db().map_err(|_| STORAGE)?;
+        let caller = match super::of_launch(&db, key).map_err(|_| STORAGE)? {
+            Who::Bot(caller) if caller.main => caller,
+            Who::Bot(_) => return Err("Only the main bot can renew a bot's session.".into()),
+            Who::Helper => return Err(HELPER.into()),
+            Who::Nobody => return Err(UNKNOWN_BOT.into()),
+        };
+        let bot = super::admin::resolve_bot(&db, target).map_err(|_| STORAGE)??;
+        if bot.id == caller.id {
+            return Err("You cannot renew your own session from inside it.".into());
+        }
+        bot
+    };
+    let name = notes::line(&bot.name);
+    let refused = |why: &str| format!("The session of {name} was not renewed: {why}");
+    let agents = w.agents().await.map_err(|_| refused(SESSION_CHANGED))?;
+    let Some(index) = agent_of(&w.history, core_id, &agents, &bot) else {
+        // `agents` leaves out the sessions of a holder that does not answer.
+        if !w.holder_answers().await {
+            return Err(refused(SESSION_CHANGED));
+        }
+        return Ok(format!("{name} has no running session. Its next message starts one."));
+    };
+    let agent = &agents[index];
+    let gate = |access| crate::terminal_gate(w, &agent.address, agent.created_ms, access).try_write_owned();
+    let (Ok(_turn), Ok(_interactive)) =
+        (gate(crate::TerminalAccess::Task), gate(crate::TerminalAccess::Interactive))
+    else {
+        return Err(refused("a message is on its way to it, or its terminal is in use."));
+    };
+    let (bot, live) = still_idle(w, core_id, &bot.id, agent).await.map_err(refused)?;
+    let launch = live.launch_key().unwrap_or_default().to_owned();
+    let saved = super::write(&w.history, |ctx| super::rotation::save_handoff(ctx, core_id, &live, &launch, &bot))
+        .map_err(|_| STORAGE)?;
+    if end_replaced(w, &bot, &live).await.is_err() {
+        // An end without an answer can still have worked. Then the next session needs the hand-off.
+        let gone = match w.refresh_agent(&live).await {
+            Ok(current) => current.require_live().is_err(),
+            Err(crate::core::Failure::Missing) => true,
+            // Core's word for a terminal it no longer has.
+            Err(crate::core::Failure::Rejected(kind, _)) => kind == "not_found",
+            Err(_) => false,
+        };
+        if !gone {
+            if saved {
+                let _ = super::write(&w.history, |ctx| super::rotation::drop_handoff(ctx, &launch));
+            }
+            return Err(refused("the session could not be ended. Check it before you try again."));
+        }
+        session_replaced(w, &bot, &live);
+    }
+    Ok(format!("The idle session of {name} was ended. Its next message starts a new one with its saved settings."))
 }
 
 /// Reconciles live bot terminals against configured templates:
@@ -3260,7 +3367,7 @@ async fn retired_gemini(w: &Workspace, core_id: &str, agents: &[Terminal]) {
     }
     let mut rotated_any = false;
     for (agent, bot) in ending_retired {
-        if w.core.end(agent).await.is_ok() {
+        if no_dialog(w, agent).await && w.end_agent(agent).await.is_ok() {
             if let Some(key) = agent.launch_key() {
                 w.drafts.clear_steps(key);
             }
@@ -8334,6 +8441,8 @@ Started the background server.\n\
             }
         })
     }
+
+    mod stale_session;
 
     fn test_workspace(history: &crate::History, socket: std::path::PathBuf) -> Workspace {
         Workspace {

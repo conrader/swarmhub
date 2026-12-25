@@ -634,6 +634,9 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         "bot_settings_show" => cli::Ask::SettingsShow {
             bot: optional_str(args, "bot"),
         },
+        "bot_session_renew" => cli::Ask::SessionRenew {
+            bot: required_str(args, "bot")?.to_owned(),
+        },
         "bot_settings_models" => cli::Ask::SettingsModels {
             template: optional_str(args, "template"),
         },
@@ -2748,6 +2751,19 @@ fn tool_definitions_for(
             }
         }
     ]);
+    // Outside the list above, which is at the recursion limit of `json!`.
+    tools.as_array_mut().unwrap().push(json!({
+        "name": "bot_session_renew",
+        "description": "Main bot only: end a bot's idle session so that its next message starts a new one with the saved settings, for example after a change of template. The chat, open work and queued messages stay. Refused while the bot works or a dialog is open.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bot": { "type": "string", "description": "Bot name or id." }
+            },
+            "required": ["bot"],
+            "additionalProperties": false
+        }
+    }));
     tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
     if include_episodic_memory {
         tools
@@ -2925,7 +2941,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 123);
+        assert_eq!(tools.len(), 124);
 
         let listed_none = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
@@ -2942,7 +2958,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(none_names.len(), 117);
+        assert_eq!(none_names.len(), 118);
         for omitted in [
             "gmail_search",
             "gmail_read",
@@ -2969,7 +2985,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 118);
+        assert_eq!(draft_names.len(), 119);
         assert!(draft_names.contains(&"gmail_draft"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
@@ -2990,7 +3006,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 119);
+        assert_eq!(send_only_names.len(), 120);
         assert!(send_only_names.contains(&"gmail_draft"));
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
@@ -3064,6 +3080,7 @@ mod tests {
             "bot_rights_set",
             "bot_settings_show",
             "bot_settings_models",
+            "bot_session_renew",
             "bot_settings_set",
             "bot_delivery_read",
             "bot_ask",
@@ -4105,6 +4122,11 @@ mod tests {
 
         // Parse validation tests.
         assert!(parse_tool_call("bot_settings_set", &json!({"bot": "Shop"})).is_err());
+        assert!(parse_tool_call("bot_session_renew", &json!({})).is_err());
+        assert_eq!(
+            parse_tool_call("bot_session_renew", &json!({"bot": "Shop"})).unwrap(),
+            Action::Bot(cli::Ask::SessionRenew { bot: "Shop".into() })
+        );
         assert!(
             parse_tool_call("bot_settings_set", &json!({"bot": "Shop", "sleeping": "yes"})).is_err()
         );

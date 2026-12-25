@@ -564,6 +564,35 @@ fn recent(
     Ok(format_handoff(rows, bot_instructions))
 }
 
+/// Keeps the recent exchanges of `key` for the bot's next session. False when they are saved already.
+pub(super) fn save_handoff(
+    ctx: &Ctx<'_>,
+    core: &str,
+    agent: &Terminal,
+    key: &str,
+    bot: &Bot,
+) -> rusqlite::Result<bool> {
+    let note = recent(ctx.db, core, agent, key, &bot.instructions)?;
+    let saved = ctx.db.execute(
+        "INSERT OR IGNORE INTO bot_context_rotations(launch,bot,handoff,at_ms)
+         SELECT id,?2,?3,?4 FROM journal WHERE launch_key=?1",
+        params![key, bot.id, note, ctx.now],
+    )? != 0;
+    if saved {
+        let _ = crate::episodic_memory::ingest::ingest_rotation_by_launch_key(ctx.db, key);
+    }
+    Ok(saved)
+}
+
+/// The session did not end, so it needs no hand-off.
+pub(super) fn drop_handoff(ctx: &Ctx<'_>, key: &str) -> rusqlite::Result<()> {
+    ctx.db.execute(
+        "DELETE FROM bot_context_rotations WHERE launch=(SELECT id FROM journal WHERE launch_key=?1)",
+        [key],
+    )?;
+    Ok(())
+}
+
 pub(crate) async fn rotate_if_due(
     w: &Workspace,
     core: &str,
@@ -616,6 +645,7 @@ pub(crate) async fn rotate_if_due(
         || !ready(&current)
         || current.turn() != agent.turn()
         || w.approvals.waits_on(key)?
+        || !super::desk::no_dialog(w, &current).await
     {
         return Ok(false);
     }
@@ -623,16 +653,7 @@ pub(crate) async fn rotate_if_due(
         if due(ctx.db, core, &current, key, ctx.set, ctx.now)?.is_none() {
             return Ok(false);
         }
-        let note = recent(ctx.db, core, &current, key, &bot.instructions)?;
-        let claimed = ctx.db.execute(
-            "INSERT OR IGNORE INTO bot_context_rotations(launch,bot,handoff,at_ms)
-            SELECT id,?2,?3,?4 FROM journal WHERE launch_key=?1",
-            params![key, bot.id, note, ctx.now],
-        )?;
-        if claimed != 0 {
-            let _ = crate::episodic_memory::ingest::ingest_rotation_by_launch_key(ctx.db, key);
-        }
-        Ok(claimed != 0)
+        save_handoff(ctx, core, &current, key, &bot)
     })?;
     if !claimed {
         return Ok(false);

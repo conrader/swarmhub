@@ -5,7 +5,7 @@ use tokio::{io::BufReader, net::UnixStream};
 
 pub(crate) mod holder;
 pub(crate) use holder::{
-    SessionBackendKind, effective_session_backend,
+    BotSessionBackend, SessionBackendKind, effective_session_backend,
     get_bot_session_backend, holder_for, is_holder_session, list_bot_session_backends,
     set_bot_session_backend, valid_session_backend_name,
 };
