@@ -38,6 +38,7 @@ mod gdrive_oauth;
 mod gmail_integration;
 mod gmail_oauth;
 mod google_oauth_broker;
+mod google_oauth_handover;
 mod google_scopes;
 mod email_drafts;
 mod episodic_memory;
@@ -399,6 +400,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if command == "cleanup-helper-todos" {
             return bots::todos::cleanup_cli();
         }
+        if command == "import-board" {
+            return bots::board::import_cli();
+        }
         if let Some(program) = command.to_str().and_then(|s| s.strip_prefix("run-")) {
             ai_accounts::apply_template_home(program)?;
         }
@@ -703,6 +707,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(gmail_oauth::routes())
         .merge(gmail_integration::routes())
         .route(gmail_oauth::CALLBACK_PATH, get(google_oauth_callback))
+        .merge(google_oauth_handover::routes())
         .merge(github_project::routes())
         .merge(vault::routes())
         .merge(whatsapp_integration::routes())

@@ -1,4 +1,5 @@
 import Foundation
+import SwarmHubCore
 
 enum HerdrGmail {
     enum Access: String, CaseIterable, Codable, Identifiable, Sendable {
@@ -95,58 +96,34 @@ enum HerdrGmail {
         case callbackPort
     }
 
-    // Match the workspace's authorization endpoint, loopback callback and requested
-    // grant. URLComponents leaves form-encoded spaces as "+" in query values.
+    // Delegates to the shared SwarmHubCore validator so Mac and iPhone enforce identical rules.
     static func authorizationURL(
         _ reply: OAuthStart, localPort: Int, send: Bool = true,
-        brokerOrigin: String = ProcessInfo.processInfo.environment["SWARMHUB_GOOGLE_OAUTH_BROKER_URL"] ?? "https://oauth.swarmhub.org"
+        brokerOrigin: String = GoogleOAuthValidator.defaultBrokerOrigin
     ) throws -> URL {
-        guard let parts = URLComponents(string: reply.url),
-              parts.scheme == "https", parts.user == nil, parts.password == nil, parts.fragment == nil,
-              let url = parts.url else { throw AuthorizationError.invalidLink }
-        let direct = parts.percentEncodedHost == "accounts.google.com" && parts.port == nil
-            && parts.percentEncodedPath == "/o/oauth2/v2/auth"
-        if !direct {
-            guard let broker = URLComponents(string: brokerOrigin.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  broker.scheme == "https", let host = broker.percentEncodedHost, !host.isEmpty,
-                  broker.user == nil, broker.password == nil, broker.query == nil, broker.fragment == nil,
-                  ["", "/"].contains(broker.percentEncodedPath),
-                  parts.percentEncodedHost == host, parts.port == broker.port,
-                  parts.percentEncodedPath == "/v1/google/oauth/start" else { throw AuthorizationError.invalidLink }
-        }
-        var values: [String: String] = [:]
-        for item in parts.queryItems ?? [] {
-            guard let value = item.value, values.updateValue(value, forKey: item.name) == nil else {
-                throw AuthorizationError.invalidLink
-            }
-        }
-        let prefix = "https://www.googleapis.com/auth/"
-        let expectedSets: [Set<String>] = if send {
-            [
-                Set([prefix + "gmail.readonly", prefix + "userinfo.email", prefix + "gmail.send"]),
-                Set([prefix + "gmail.readonly", prefix + "userinfo.email", prefix + "gmail.send", prefix + "gmail.compose"]),
-            ]
-        } else {
-            [Set([prefix + "gmail.readonly", prefix + "userinfo.email"])]
-        }
-        guard let scope = values["scope"],
-              expectedSets.contains(Set(scope.split(whereSeparator: { $0 == "+" || $0 == " " }).map(String.init))),
-              values["response_type"] == "code", values["code_challenge_method"] == "S256",
-              direct ? values["client_id"]?.isEmpty == false : values["client_id"] == nil,
-              ["state", "code_challenge"].allSatisfy({ values[$0]?.isEmpty == false }),
-              let redirect = values["redirect_uri"], redirect == reply.redirectUri else {
+        do {
+            let sharedReply = GoogleOAuthStartReply(url: reply.url, redirectUri: reply.redirectUri, scopes: reply.scopes)
+            return try GoogleOAuthValidator.validateStart(
+                sharedReply,
+                service: .gmail(send: send),
+                localPort: localPort,
+                brokerOrigin: brokerOrigin
+            ).url
+        } catch GoogleOAuthValidationError.callbackPort {
+            throw AuthorizationError.callbackPort
+        } catch {
             throw AuthorizationError.invalidLink
         }
-        try validateCallback(redirect, localPort: localPort)
-        return url
     }
 
     static func validateCallback(_ redirect: String, localPort: Int) throws {
-        guard let port = URLComponents(string: redirect)?.port, (1...65535).contains(port),
-              redirect == "http://127.0.0.1:\(port)/api/integrations/google/oauth/callback" else {
+        do {
+            try GoogleOAuthValidator.validateCallback(redirect, localPort: localPort)
+        } catch GoogleOAuthValidationError.callbackPort {
+            throw AuthorizationError.callbackPort
+        } catch {
             throw AuthorizationError.invalidLink
         }
-        if localPort != port { throw AuthorizationError.callbackPort }
     }
 
     struct TestResult: Decodable, Equatable, Sendable {

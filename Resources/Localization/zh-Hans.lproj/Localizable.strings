@@ -336,6 +336,11 @@
 "This chat has no completed exchanges to summarize." = "此聊天没有可摘要的已完成对话。";
 "A chat summary is already in progress." = "聊天摘要已在准备中。";
 "The summary timed out. Try again." = "摘要准备超时，请重试。";
+"Message board" = "消息看板";
+"Older workspace server without Message board: %@." = "不支持消息看板的旧版工作区服务器：%@。";
+"Refresh" = "刷新";
+"Refresh message board" = "刷新消息看板";
+"Unrouted messages across your fleet (read-only)" = "整个车队的未分配消息（只读）";
 "Effort" = "推理深度";
 "Reasoning effort" = "推理深度";
 "Bot reasoning effort" = "机器人推理深度";

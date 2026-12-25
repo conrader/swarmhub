@@ -190,7 +190,12 @@
 "Copied" = "Copié";
 "Auto-hides after 30s" = "Se masque automatiquement après 30 s";
 "Could not reveal secret." = "Impossible d’afficher le secret.";
+"Message board" = "Tableau des messages";
 "Default" = "Par défaut";
 "Default (%@)" = "Par défaut (%@)";
 "%@ (unavailable)" = "%@ (indisponible)";
 "Applies to new sessions. Default is %@." = "S’applique aux nouvelles sessions. La valeur par défaut est %@.";
+
+/* Integrations */
+"Integrations" = "Intégrations";
+"Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "Gmail, Google Drive, Google Agenda et les comptes de messagerie que vos bots peuvent utiliser.";

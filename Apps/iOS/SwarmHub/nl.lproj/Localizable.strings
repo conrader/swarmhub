@@ -190,7 +190,12 @@
 "Copied" = "Gekopieerd";
 "Auto-hides after 30s" = "Verbergt automatisch na 30 sec.";
 "Could not reveal secret." = "Kan geheim niet tonen.";
+"Message board" = "Berichtenbord";
 "Default" = "Standaard";
 "Default (%@)" = "Standaard (%@)";
 "%@ (unavailable)" = "%@ (niet beschikbaar)";
 "Applies to new sessions. Default is %@." = "Geldt voor nieuwe sessies. Standaard is %@.";
+
+/* Integrations */
+"Integrations" = "Integraties";
+"Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "Gmail, Google Drive, Google Agenda en berichtenaccounts die je bots kunnen gebruiken.";

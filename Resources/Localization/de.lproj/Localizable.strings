@@ -336,6 +336,11 @@
 "This chat has no completed exchanges to summarize." = "Dieser Chat enthält keine abgeschlossenen Unterhaltungen zum Zusammenfassen.";
 "A chat summary is already in progress." = "Eine Chat-Zusammenfassung wird bereits erstellt.";
 "The summary timed out. Try again." = "Zeitüberschreitung bei der Zusammenfassung. Versuche es erneut.";
+"Message board" = "Nachrichtentafel";
+"Older workspace server without Message board: %@." = "Älterer Workspace-Server ohne Nachrichtentafel: %@.";
+"Refresh" = "Aktualisieren";
+"Refresh message board" = "Nachrichtentafel aktualisieren";
+"Unrouted messages across your fleet (read-only)" = "Nicht zugeordnete Nachrichten in deiner Flotte (schreibgeschützt)";
 "Effort" = "Aufwand";
 "Reasoning effort" = "Denkaufwand";
 "Bot reasoning effort" = "Denkaufwand des Bots";

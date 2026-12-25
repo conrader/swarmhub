@@ -2330,6 +2330,7 @@ pub(crate) fn migrate(
     // Keep the journal layout readable by the previous release on rollback.
     metadata.execute_batch(include_str!("migrate-dispatch-attempts.sql"))?;
     metadata.execute_batch(include_str!("migrate-helper-in-review-cleanup.sql"))?;
+    metadata.execute_batch(include_str!("migrate-bot-board.sql"))?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;
     // Idempotent burst membership schema and hot-path indexes.

@@ -207,7 +207,7 @@ pub(crate) fn standing_with_playbooks(
              {cmd} bot tell NAME \"TEXT\"  FYI, no answer\n  \
              {cmd} bot handoff NAME \"TEXT\"  {HANDOFF_TEMPLATE}\n  \
              {cmd} helper start --difficulty easy|medium|hard \"TASK\"  {FAN_OUT}\n  \
-             Include context for peers. Never answer a tell (FYI) — not even to say \"noted\".\n"
+             Never answer a tell (FYI) — not even to say \"noted\".\n"
         ));
     } else {
         note.push_str(&format!(
@@ -216,20 +216,21 @@ pub(crate) fn standing_with_playbooks(
     }
     if bot.takes_initiative {
         note.push_str(&format!(
-            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, weekdays 9:00, or `ci PR_URL` on GitHub CI failures). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
+            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, weekdays 9:00, `ci PR_URL`). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
         ));
     }
     note.push_str(&format!(
-        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan` (`parent`, `depends_on`). Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Verify and close your own work with `todo_done`, use `todo_dismiss` for obsolete work, `todo_review` only for a check by a named bot, Jarvis or review helper, never the person, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain. Once daily when idle with open Todos, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
+        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan`. Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Verify and close your own work with `todo_done`, use `todo_dismiss` for obsolete work, `todo_review` only for a check by a named bot, Jarvis or review helper, never the person, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain. Once daily when idle with open Todos, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
     ));
-    note.push_str("\n- Given a secret or asked to remember one? Run `vault request` or `vault propose` AND `playbook_upsert` now. Save workflows/logins. Chrome/Vault key names only, never values. `playbook_verify` after success.");
+    note.push_str("\n- Given a secret or asked to remember one? Run `vault request` or `vault propose` AND `playbook_upsert` now. Chrome/Vault key names only, never values. `playbook_verify` after success.");
+    note.push_str("\n- Board: `board_list`/`board_claim` for unrouted messages, `wait_register` for expected ones (no secrets/private content).");
     let index = playbook_index(playbooks);
     if !index.is_empty() {
         note.push('\n');
         note.push_str(&index);
     }
     if fleet_configured {
-        note.push_str(&format!("\n- Fixture jobs: `{cmd} bot job submit KEY -`. Review/reserve fixes: `bot job review -`. Escalate at the limit.\n- Recover: `bot completion inbox [JOB:ATTEMPT]`. Ack: `bot completion ack JOB:ATTEMPT` and reuse its key.\n- Park: `{cmd} bot park file ID -`."));
+        note.push_str(&format!("\n- Jobs: `{cmd} bot job submit KEY -`, `bot job review -`, `bot completion inbox`, `bot completion ack JOB:ATTEMPT`, `{cmd} bot park file ID -`. Escalate at the limit."));
     }
     if bot.main {
         note.push_str(&format!("\n- When the person directly asks you to create a bot and does not require prior confirmation (honoring any confirmation-first policy in your instructions), create it immediately via MCP `bot_create` or `{cmd} bot create NAME --instructions TEXT` (no separate approval card)."));
@@ -1738,5 +1739,27 @@ mod tests {
             &observer_brains,
         );
         assert!(!observer_ctx.contains("Granted Brains"));
+    }
+
+    #[test]
+    fn standing_note_mentions_message_board_within_size_budget() {
+        let (_dir, history) = testing::journal(&["Main", "Worker"]);
+        let main = testing::bot(&history, "Main");
+        let worker = testing::bot(&history, "Worker");
+        for (bot, check_budget) in [(&main, false), (&worker, true)] {
+            for fleet in [false, true] {
+                let note = standing(bot, "swarmhub-herdr", fleet, Autonomy::Balanced, &[]);
+                assert!(note.contains("board_list"), "{note}");
+                assert!(note.contains("wait_register"), "{note}");
+                let board_lines = note
+                    .lines()
+                    .filter(|line| line.contains("board_list") || line.contains("Board:"))
+                    .count();
+                assert!(board_lines <= 2, "expected <=2 lines, got {board_lines}");
+                if check_budget {
+                    assert!(note.len() < 6_000, "{} bytes (bot={}, fleet={fleet})", note.len(), bot.name);
+                }
+            }
+        }
     }
 }

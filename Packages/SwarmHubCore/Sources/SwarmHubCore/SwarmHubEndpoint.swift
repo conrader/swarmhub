@@ -7,6 +7,7 @@ import FoundationNetworking
 public enum SwarmHubHTTPMethod: String, Sendable, Equatable {
     case get = "GET"
     case post = "POST"
+    case put = "PUT"
     case patch = "PATCH"
     case delete = "DELETE"
 }
@@ -282,6 +283,40 @@ public struct SwarmHubEndpoint: Sendable, Equatable {
 
     public static func fleetTodos() -> SwarmHubEndpoint {
         SwarmHubEndpoint(method: .get, path: "/api/fleet/todos")
+    }
+
+    // MARK: Fleet Message Board (Read-Only)
+
+    public static func fleetBoard(
+        state: String? = nil,
+        channel: String? = nil,
+        bot: String? = nil,
+        limit: Int? = nil
+    ) -> SwarmHubEndpoint {
+        var queryItems: [String] = []
+        if let state = state?.trimmingCharacters(in: .whitespacesAndNewlines), !state.isEmpty {
+            queryItems.append("state=\(SwarmHubWire.queryValue(state))")
+        }
+        if let channel = channel?.trimmingCharacters(in: .whitespacesAndNewlines), !channel.isEmpty {
+            queryItems.append("channel=\(SwarmHubWire.queryValue(channel))")
+        }
+        if let bot = bot?.trimmingCharacters(in: .whitespacesAndNewlines), !bot.isEmpty {
+            queryItems.append("bot=\(SwarmHubWire.queryValue(bot))")
+        }
+        if let limit {
+            queryItems.append("limit=\(limit)")
+        }
+        let path = queryItems.isEmpty
+            ? "/api/fleet/board"
+            : "/api/fleet/board?" + queryItems.joined(separator: "&")
+        return SwarmHubEndpoint(method: .get, path: path)
+    }
+
+    public static func fleetBoardEntry(id: Int64) throws -> SwarmHubEndpoint {
+        guard id > 0 else {
+            throw SwarmHubEndpointError.invalidPathComponent("\(id)")
+        }
+        return SwarmHubEndpoint(method: .get, path: "/api/fleet/board/\(id)")
     }
 
     public static func createTodo(botID: String, request payload: BotTodoCreateRequest) throws -> SwarmHubEndpoint {

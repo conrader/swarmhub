@@ -1030,6 +1030,9 @@ pub(crate) fn transition(
          SET status = ?3,
              detail = CASE
                  WHEN ?4 IS NOT NULL THEN ?4
+                 -- A collected Todo names the file or helpers its bot has to read while working.
+                 WHEN ?3 IN ('queued', 'in_progress')
+                      AND EXISTS (SELECT 1 FROM bot_todo_cleanup_added a WHERE a.todo_id = ?1) THEN detail
                  WHEN ?3 IN ('queued', 'in_progress', 'done', 'dismissed') THEN NULL
                  ELSE detail
              END,
@@ -2191,7 +2194,7 @@ enum HelperCleanupMode {
     OneTime { concerns_cutoff_ms: i64, run_ms: i64 },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct HelperInReviewRow {
     id: i64,
     bot: String,
@@ -2200,6 +2203,9 @@ struct HelperInReviewRow {
     updated_ms: i64,
     completed_ms: Option<i64>,
     parent_id: Option<i64>,
+    /// When the newest delivery to the owning bot was typed, or queued if it never was.
+    delivered_ms: Option<i64>,
+    verdict: Option<ReviewVerdict>,
     outcome: HelperInReviewOutcome,
 }
 
@@ -2433,12 +2439,17 @@ fn classify_helper_in_review_rows(
         chain_ts,
     ) in raw_rows
     {
+        let delivered_ms = direct_ts.max(chain_ts);
+        let verdict = match helper_launch {
+            Some(launch) => stored_helper_review_verdict(db, launch, detail.as_deref())?,
+            None => None,
+        };
         let outcome = 'classify: {
-            let Some(launch) = helper_launch else {
+            if helper_launch.is_none() {
                 break 'classify HelperInReviewOutcome::LeaveOpen {
                     reason: "no_helper_launch",
                 };
-            };
+            }
             if chain_in_flight {
                 break 'classify HelperInReviewOutcome::LeaveOpen {
                     reason: "review_chain_in_flight",
@@ -2450,19 +2461,12 @@ fn classify_helper_in_review_rows(
             let chain_replied = latest_chain_task.is_some()
                 && chain_state.as_deref() == Some("typed")
                 && chain_outcome.as_deref() == Some("replied");
-            let reply_ts = match (direct_ts, chain_ts) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
+            let reply_ts = delivered_ms;
 
             let all_followups_replied = (latest_direct_task.is_some() || latest_chain_task.is_some())
                 && (latest_direct_task.is_none() || direct_replied)
                 && (!has_completed_chain || chain_replied)
                 && reply_ts.is_some();
-
-            let verdict = stored_helper_review_verdict(db, launch, detail.as_deref())?;
 
             if !all_followups_replied {
                 let reason = if matches!(direct_state.as_deref(), Some("failed" | "dropped"))
@@ -2474,6 +2478,12 @@ fn classify_helper_in_review_rows(
                     || (has_completed_chain && chain_state.as_deref() == Some("deferred"))
                 {
                     "delivery_deferred"
+                } else if matches!(direct_state.as_deref(), Some("pending" | "typing"))
+                    || (has_completed_chain
+                        && matches!(chain_state.as_deref(), Some("pending" | "typing")))
+                {
+                    // Still on its way; it ends as typed, failed or dropped.
+                    "delivery_pending"
                 } else if (latest_direct_task.is_some()
                     && direct_state.as_deref() == Some("typed")
                     && direct_outcome.is_none())
@@ -2550,6 +2560,8 @@ fn classify_helper_in_review_rows(
             updated_ms,
             completed_ms,
             parent_id,
+            delivered_ms,
+            verdict,
             outcome,
         });
     }
@@ -2675,6 +2687,9 @@ fn apply_helper_in_review_rows(
 /// - `CONCERNS` / `FAIL` review results are NEVER closed; they reopen to `in_progress` for the
 ///   owning bot.
 /// - Other eligible rows close as `dismissed` with recorded reason `"absorbed by parent"`.
+///
+/// Results the parent never answered within 48 h go into one passive queued Todo per bot
+/// (`sweep_leftovers`); with a `CONCERNS` or `FAIL` verdict they stay `in_review`.
 /// Records audit/undo metadata in `bot_todo_status_cleanups` via `INSERT OR IGNORE` so a second
 /// run never overwrites saved old values.
 pub(crate) fn sweep_stale_helper_in_review(
@@ -2695,8 +2710,15 @@ pub(crate) fn sweep_stale_helper_in_review(
         },
     )?;
     rows.retain(|row| row.id > after_todo_id);
-    let (changed, _) = apply_helper_in_review_rows(db, &rows, SWEEP_HELPER_BATCH, now_ms, true)?;
-    Ok(changed)
+    // All or nothing, also when the caller has no transaction open.
+    db.execute_batch("SAVEPOINT helper_sweep")?;
+    let swept = apply_helper_in_review_rows(db, &rows, SWEEP_HELPER_BATCH, now_ms, true)
+        .and_then(|(changed, _)| Ok(changed + sweep_leftovers(db, rows, cutoff, now_ms)?));
+    if swept.is_err() {
+        db.execute_batch("ROLLBACK TO helper_sweep")?;
+    }
+    db.execute_batch("RELEASE helper_sweep")?;
+    swept
 }
 
 /// Dry-run classification for the standalone one-time cleanup command (read-only).
@@ -2858,19 +2880,8 @@ pub(crate) fn cleanup_helper_in_review_apply(
         }
         let title = rollup_todo_title(ids.len());
         let detail = format_rollup_todo_detail(&ids, ids_out_path);
-        let order = next_order(&tx, &bot, None, None, None)?;
-        let todo_id: i64 = tx.query_row(
-            "INSERT INTO bot_todos (bot, title, status, source, detail, created_ms, updated_ms, sort_order)
-             VALUES (?1, ?2, 'queued', 'bot', ?3, ?4, ?4, ?5)
-             RETURNING id",
-            params![bot, title, detail, now_ms, order],
-            |r| r.get(0),
-        )?;
-        tx.execute(
-            "INSERT INTO bot_todo_cleanup_added (todo_id, batch, bot, title, detail, created_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![todo_id, batch, bot, title, detail, now_ms],
-        )?;
+        let (todo_id, _) =
+            add_passive_todo(&tx, &bot, &title, &detail, now_ms, |_| batch.to_owned())?;
         added_todos.push(CleanupAddedTodo {
             bot,
             todo_id,
@@ -2945,19 +2956,11 @@ pub(crate) fn cleanup_helper_in_review_undo(
             |r| r.get(0),
         )?;
         let untouched_added: Vec<i64> = tx
-            .prepare(
+            .prepare(&format!(
                 "SELECT a.todo_id FROM bot_todo_cleanup_added a
                  JOIN bot_todos t ON t.id = a.todo_id
-                 WHERE a.batch = ?1
-                   AND t.status = 'queued'
-                   AND t.updated_ms = a.created_ms
-                   AND t.title = a.title
-                   AND coalesce(t.detail, '') = coalesce(a.detail, '')
-                   AND t.eta IS NULL
-                   AND t.parent_id IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM bot_todo_deps d WHERE d.todo_id = t.id OR d.depends_on_id = t.id)
-                   AND NOT EXISTS (SELECT 1 FROM bot_todos c WHERE c.parent_id = t.id)",
-            )?
+                 WHERE a.batch = ?1 AND {ADDED_TODO_UNTOUCHED}"
+            ))?
             .query_map([batch], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in untouched_added {
@@ -3027,18 +3030,611 @@ pub(crate) fn cleanup_helper_restore_reopened(
     Ok(restored)
 }
 
-/// Standalone CLI command: `swarmhub-herdr cleanup-helper-todos --dry-run | --apply | --undo | --restore-reopened`.
+/// Reasons of `LeaveOpen` that mean the owning bot never answered a finished helper.
+const LEFTOVER_REASONS: [&str; 3] = [
+    "parent_never_replied",
+    "no_active_followup_or_cancelled",
+    "delivery_failed_or_dropped",
+];
+/// Every Todo the sweep collects into is its own batch (`PREFIX` + Todo id), so each can be undone.
+const SWEEP_LEFTOVER_BATCH_PREFIX: &str = "sweep_48h_leftovers:";
+const LEFTOVER_NAMES_MAX: usize = 30;
+const LEFTOVER_DEFAULT_HOURS: u32 = 24;
+/// A Todo in `bot_todo_cleanup_added` (`a`) that nobody has changed, linked or started (`t`).
+const ADDED_TODO_UNTOUCHED: &str = "t.status = 'queued'
+     AND t.updated_ms = a.created_ms
+     AND t.title = a.title
+     AND coalesce(t.detail, '') = coalesce(a.detail, '')
+     AND t.eta IS NULL
+     AND t.parent_id IS NULL
+     AND NOT EXISTS (SELECT 1 FROM bot_todo_deps d WHERE d.todo_id = t.id OR d.depends_on_id = t.id)
+     AND NOT EXISTS (SELECT 1 FROM bot_todos c WHERE c.parent_id = t.id)";
+
+/// Adds a queued Todo that never starts work by itself: every wake and mission query skips a queued
+/// row whose `updated_ms` still equals `created_ms` in `bot_todo_cleanup_added`.
+fn add_passive_todo(
+    db: &Connection,
+    bot: &str,
+    title: &str,
+    detail: &str,
+    now_ms: i64,
+    batch: impl FnOnce(i64) -> String,
+) -> rusqlite::Result<(i64, String)> {
+    let order = next_order(db, bot, None, None, None)?;
+    let todo_id: i64 = db.query_row(
+        "INSERT INTO bot_todos (bot, title, status, source, detail, created_ms, updated_ms, sort_order)
+         VALUES (?1, ?2, 'queued', 'bot', ?3, ?4, ?4, ?5)
+         RETURNING id",
+        params![bot, title, detail, now_ms, order],
+        |r| r.get(0),
+    )?;
+    let batch = batch(todo_id);
+    db.execute(
+        "INSERT INTO bot_todo_cleanup_added (todo_id, batch, bot, title, detail, created_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![todo_id, batch, bot, title, detail, now_ms],
+    )?;
+    Ok((todo_id, batch))
+}
+
+fn leftover_title(count: usize) -> String {
+    format!(
+        "Check {count} leftover helper result{}: finish or reopen what still matters, dismiss the rest with a reason",
+        if count == 1 { "" } else { "s" }
+    )
+}
+
+/// Leftover rows whose Todo and last delivery are both at least as old as `cutoff_ms`, and the ids
+/// of those that must stay as they are, by reason.
+fn select_leftovers(
+    db: &Connection,
+    rows: Vec<HelperInReviewRow>,
+    cutoff_ms: i64,
+) -> rusqlite::Result<(Vec<HelperInReviewRow>, BTreeMap<&'static str, Vec<i64>>)> {
+    let mut kept = Vec::new();
+    let mut left: BTreeMap<&'static str, Vec<i64>> = BTreeMap::new();
+    for row in rows {
+        let HelperInReviewOutcome::LeaveOpen { reason } = row.outcome else {
+            continue;
+        };
+        if !LEFTOVER_REASONS.contains(&reason)
+            || row.updated_ms > cutoff_ms
+            || row.delivered_ms.is_some_and(|at| at > cutoff_ms)
+        {
+            continue;
+        }
+        let (tracked, awaited, bot_present): (bool, bool, bool) = db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM bot_todo_status_cleanups WHERE todo_id = ?1),
+                        EXISTS(SELECT 1 FROM bot_todo_deps d JOIN bot_todos t ON t.id = d.todo_id
+                               WHERE d.depends_on_id = ?1 AND t.status NOT IN ('done', 'dismissed')),
+                        EXISTS(SELECT 1 FROM bots WHERE id = ?2 AND removed_ms IS NULL)",
+            )?
+            .query_row(params![row.id, row.bot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let stays = if tracked {
+            // Never overwrite the old values another batch saved for its own undo.
+            Some("tracked_by_another_batch")
+        } else if awaited {
+            // Dismissing it would start the Todo that waits for it.
+            Some("another_todo_waits_for_it")
+        } else if !bot_present {
+            Some("bot_removed")
+        } else {
+            None
+        };
+        match stays {
+            Some(why) => left.entry(why).or_default().push(row.id),
+            None => kept.push(row),
+        }
+    }
+    Ok((kept, left))
+}
+
+/// Dismisses `rows` in favour of `todo_id` and saves their old values under `batch`. Callers hold a
+/// transaction or savepoint and got the rows from `select_leftovers` inside it.
+fn dismiss_leftovers<'a>(
+    db: &Connection,
+    rows: impl IntoIterator<Item = &'a HelperInReviewRow>,
+    batch: &str,
+    todo_id: i64,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let detail = format!("Leftover, moved to #todo-{todo_id}, result not verified");
+    for row in rows {
+        db.execute(
+            "INSERT INTO bot_todo_status_cleanups (
+                 todo_id, batch, prev_status, new_status, prev_detail,
+                 prev_updated_ms, prev_completed_ms, reason, cleaned_ms
+             ) VALUES (?1, ?2, ?3, 'dismissed', ?4, ?5, ?6, ?7, ?8)",
+            params![
+                row.id,
+                batch,
+                row.status,
+                row.detail,
+                row.updated_ms,
+                row.completed_ms,
+                outcome_key(&row.outcome),
+                now_ms
+            ],
+        )?;
+        let changed = db.execute(
+            "UPDATE bot_todos SET status = 'dismissed', detail = ?2, updated_ms = ?3
+             WHERE id = ?1 AND status = 'in_review' AND updated_ms = ?4",
+            params![row.id, detail, now_ms, row.updated_ms],
+        )?;
+        if changed != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(changed));
+        }
+    }
+    Ok(())
+}
+
+/// Names as many helpers as fit, `LEFTOVER_NAMES_MAX` at most, and counts the rest.
+fn sweep_leftover_detail(names: &[String], total: usize) -> String {
+    let mut detail = String::new();
+    for shown in 1..=names.len().min(LEFTOVER_NAMES_MAX) {
+        let rest = total - shown;
+        let more = if rest == 0 { String::new() } else { format!(", +{rest} more") };
+        let next = format!(
+            "Security, payments and production first. Read a result with `swarmhub-herdr helper read NAME`: {}{more}",
+            names[..shown].join(", ")
+        );
+        if next.chars().count() > DETAIL_MAX_CHARS {
+            break;
+        }
+        detail = next;
+    }
+    detail
+}
+
+/// Collects unanswered helper results into one passive queued Todo per bot, adding to the bot's
+/// earlier one while nobody has touched it.
+fn sweep_leftovers(
+    db: &Connection,
+    rows: Vec<HelperInReviewRow>,
+    cutoff_ms: i64,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    let (rows, _) = select_leftovers(db, rows, cutoff_ms)?;
+    let mut by_bot: BTreeMap<&str, Vec<&HelperInReviewRow>> = BTreeMap::new();
+    for row in &rows {
+        // Review findings are never closed here.
+        if !matches!(row.verdict, Some(ReviewVerdict::Concerns | ReviewVerdict::Fail)) {
+            by_bot.entry(&row.bot).or_default().push(row);
+        }
+    }
+    let mut moved = 0;
+    for (bot, rows) in by_bot {
+        let earlier: Option<(i64, String)> = db
+            .prepare_cached(&format!(
+                "SELECT a.todo_id, a.batch FROM bot_todo_cleanup_added a
+                 JOIN bot_todos t ON t.id = a.todo_id
+                 WHERE a.bot = ?1 AND substr(a.batch, 1, length(?2)) = ?2 AND {ADDED_TODO_UNTOUCHED}
+                 ORDER BY a.todo_id DESC LIMIT 1"
+            ))?
+            .query_row([bot, SWEEP_LEFTOVER_BATCH_PREFIX], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let (todo_id, batch) = match earlier {
+            Some(found) => found,
+            None => add_passive_todo(db, bot, &leftover_title(rows.len()), "", now_ms, |id| {
+                format!("{SWEEP_LEFTOVER_BATCH_PREFIX}{id}")
+            })?,
+        };
+        dismiss_leftovers(db, rows.iter().copied(), &batch, todo_id, now_ms)?;
+        moved += rows.len();
+
+        const STILL_MOVED: &str = "FROM bot_todo_status_cleanups c JOIN bot_todos t ON t.id = c.todo_id
+             WHERE c.batch = ?1 AND t.status = c.new_status AND t.updated_ms = c.cleaned_ms";
+        let total: usize =
+            db.query_row(&format!("SELECT count(*) {STILL_MOVED}"), [&batch], |r| r.get(0))?;
+        // `helper read` answers with the bot's newest helper of a name, so mark an older namesake.
+        let names = db
+            .prepare_cached(&format!(
+                "SELECT t.id, coalesce(t.helper_name, '?'), EXISTS(
+                     SELECT 1 FROM helpers h JOIN journal p ON p.launch_key = h.parent_key
+                     JOIN bots b ON b.agent_name = p.agent
+                     WHERE b.id = t.bot AND h.name = t.helper_name AND h.launch > t.helper_launch)
+                 {STILL_MOVED} ORDER BY t.id LIMIT ?2"
+            ))?
+            .query_map(params![batch, LEFTOVER_NAMES_MAX as i64], |r| {
+                let (id, name, reused): (i64, String, bool) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                Ok(if reused { format!("{name} (older one, #todo-{id})") } else { name })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let (title, detail) = (leftover_title(total), sweep_leftover_detail(&names, total));
+        // The timestamps stay: a newer `updated_ms` would read as the bot's own progress.
+        for sql in [
+            "UPDATE bot_todos SET title = ?2, detail = ?3 WHERE id = ?1",
+            "UPDATE bot_todo_cleanup_added SET title = ?2, detail = ?3 WHERE todo_id = ?1",
+        ] {
+            db.execute(sql, params![todo_id, title, detail])?;
+        }
+    }
+    Ok(moved)
+}
+
+/// A leftover row with everything its file entry shows. Equality tells whether it changed meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Leftover {
+    row: HelperInReviewRow,
+    bot_name: String,
+    helper: String,
+    task: String,
+    /// The last stored answer: its source, text and time.
+    answer: Option<(Option<String>, String, i64)>,
+}
+
+type LeftoverPlan = (BTreeMap<String, Vec<Leftover>>, BTreeMap<&'static str, Vec<i64>>);
+
+fn plan_leftovers(db: &Connection, cutoff_ms: i64, now_ms: i64) -> rusqlite::Result<LeftoverPlan> {
+    let rows = classify_helper_in_review_rows(
+        db,
+        HelperCleanupMode::OneTime { concerns_cutoff_ms: cutoff_ms, run_ms: now_ms },
+    )?;
+    let (rows, left) = select_leftovers(db, rows, cutoff_ms)?;
+    let mut by_bot: BTreeMap<String, Vec<Leftover>> = BTreeMap::new();
+    for row in rows {
+        let (bot_name, helper, task, key): (String, String, String, Option<String>) = db
+            .prepare_cached(
+                "SELECT b.name, coalesce(t.helper_name, '?'), coalesce(j.text, t.title), j.launch_key
+                 FROM bot_todos t JOIN bots b ON b.id = t.bot
+                 LEFT JOIN journal j ON j.id = t.helper_launch WHERE t.id = ?1",
+            )?
+            .query_row([row.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let answer = db
+            .prepare_cached(
+                "SELECT detail, text, at_ms FROM helper_replies WHERE reply_for = ?1
+                 ORDER BY boundary DESC, captured_ns DESC, id DESC LIMIT 1",
+            )?
+            .query_row([key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        by_bot
+            .entry(row.bot.clone())
+            .or_default()
+            .push(Leftover { row, bot_name, helper, task, answer });
+    }
+    Ok((by_bot, left))
+}
+
+/// A code block whose fence is longer than any run of backticks in `text`.
+fn fenced(text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}text\n{}\n{fence}\n", text.trim_end())
+}
+
+fn leftover_file_text(rows: &[Leftover]) -> String {
+    let mut text = format!(
+        "# Leftover helper results: {}\n\n{} not verified by anyone. Look at security, payments and production first.\n",
+        rows.first().map_or("", |r| r.bot_name.as_str()),
+        if rows.len() == 1 { "1 result,".into() } else { format!("{} results,", rows.len()) },
+    );
+    for Leftover { row, helper, task, answer, .. } in rows {
+        text.push_str(&format!(
+            "\n## #todo-{}: {helper}\n\nWaiting since: {}\n",
+            row.id,
+            format_utc_date(row.updated_ms)
+        ));
+        if let Some(verdict) = row.verdict {
+            text.push_str(&format!("Review verdict: {verdict:?}\n"));
+        }
+        if let Some(note) = row.detail.as_deref().filter(|d| !matches!(*d, "" | REVIEW_AWAITING_DETAIL)) {
+            text.push_str(&format!("Note on the Todo: {note}\n"));
+        }
+        text.push_str(&format!("\nTask:\n\n{}\n", fenced(task)));
+        match answer {
+            None => text.push_str("No answer is stored for this helper.\n"),
+            Some((source, answer, at_ms)) => {
+                let partial = matches!(
+                    source.as_deref(),
+                    Some(crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE)
+                );
+                text.push_str(&format!(
+                    "{} ({}):\n\n{}",
+                    if partial {
+                        "No final answer is stored; the helper ended first. Its last output"
+                    } else {
+                        "Last stored answer"
+                    },
+                    format_utc_date(*at_ms),
+                    fenced(answer)
+                ));
+            }
+        }
+    }
+    text
+}
+
+/// One file per bot. Different names can give the same safe name, so later ones get a number.
+fn leftover_paths(
+    dir: &std::path::Path,
+    plan: &BTreeMap<String, Vec<Leftover>>,
+) -> Result<BTreeMap<String, std::path::PathBuf>, String> {
+    let mut used = HashSet::new();
+    let mut paths = BTreeMap::new();
+    for (bot, rows) in plan {
+        let name = rows.first().map_or("", |r| r.bot_name.as_str());
+        let safe: String = name
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+            .chars()
+            .take(60)
+            .collect();
+        let safe = if safe.is_empty() { "bot".to_owned() } else { safe };
+        let mut unique = safe.clone();
+        let mut number = 2;
+        while !used.insert(unique.to_ascii_lowercase()) {
+            unique = format!("{safe}-{number}");
+            number += 1;
+        }
+        let path = dir.join(format!("leftover-helper-results-{unique}.md"));
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(format!("{} exists already. Choose another --files-dir.", path.display()));
+        }
+        if leftover_file_detail(&path).chars().count() > DETAIL_MAX_CHARS {
+            return Err("The --files-dir path is too long to name in a Todo.".into());
+        }
+        paths.insert(bot.clone(), path);
+    }
+    Ok(paths)
+}
+
+fn leftover_file_detail(path: &std::path::Path) -> String {
+    format!("Results are in {}. Security, payments and production first.", path.display())
+}
+
+fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// Files this run made; dropped before `keep`, they are removed again.
+#[derive(Default)]
+struct MadeFiles {
+    files: Vec<std::path::PathBuf>,
+    dir: Option<std::path::PathBuf>,
+    keep: bool,
+}
+
+impl MadeFiles {
+    fn write(&mut self, path: &std::path::Path, text: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = create_private(path)?;
+        self.files.push(path.to_owned());
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    }
+
+    fn remove(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        std::fs::remove_file(path)?;
+        self.files.retain(|made| made != path);
+        Ok(())
+    }
+}
+
+impl Drop for MadeFiles {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        for path in &self.files {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+fn batch_exists(db: &Connection, batch: &str) -> rusqlite::Result<bool> {
+    for table in ["bot_todo_status_cleanups", "bot_todo_cleanup_added"] {
+        let found: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |r| r.get(0),
+        )?;
+        if found
+            && db.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE batch = ?1)"),
+                [batch],
+                |r| r.get(0),
+            )?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_new_batch(db: &Connection, batch: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if batch.trim().is_empty()
+        || batch == SWEEP_HELPER_BATCH
+        || batch == CLEANUP_HELPER_BATCH
+        || batch.starts_with(SWEEP_LEFTOVER_BATCH_PREFIX)
+    {
+        return Err(format!("Batch name {batch:?} is reserved. Choose another --batch.").into());
+    }
+    if batch_exists(db, batch)? {
+        return Err(format!("Batch {batch:?} exists already. Choose another --batch.").into());
+    }
+    Ok(())
+}
+
+pub(crate) struct MoveLeftovers<'a> {
+    pub db_path: &'a std::path::Path,
+    pub files_dir: &'a std::path::Path,
+    pub backup_path: &'a std::path::Path,
+    pub batch: &'a str,
+    pub older_than_hours: u32,
+    pub dry_run: bool,
+    pub now_ms: i64,
+}
+
+/// Counts and ids only: this is what the command prints.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct MovedForBot {
+    pub bot: String,
+    /// Missing in a dry run.
+    pub todo_id: Option<i64>,
+    pub count: usize,
+    pub ids: Vec<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct MoveLeftoversResult {
+    pub batch: String,
+    pub dry_run: bool,
+    /// Missing when nothing was written.
+    pub backup_path: Option<String>,
+    pub moved: usize,
+    pub bots: Vec<MovedForBot>,
+    pub changed_meanwhile_ids: Vec<i64>,
+    pub left_ids: BTreeMap<&'static str, Vec<i64>>,
+}
+
+/// One-time move of helper results no bot ever answered: backup, one file per bot, then one
+/// immediate transaction that adds a passive Todo per bot and dismisses the rows. Wakes nobody.
+pub(crate) fn move_leftovers(run: &MoveLeftovers<'_>) -> Result<MoveLeftoversResult, Box<dyn std::error::Error>> {
+    move_leftovers_with(run, |_| Ok(()))
+}
+
+/// `after_files` runs between the files and the transaction, so tests can change or break things.
+fn move_leftovers_with(
+    run: &MoveLeftovers<'_>,
+    after_files: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+) -> Result<MoveLeftoversResult, Box<dyn std::error::Error>> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let flags = if run.dry_run {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+    } else {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+    };
+    let db = Connection::open_with_flags(run.db_path, flags)?;
+    db.busy_timeout(std::time::Duration::from_secs(30))?;
+    db.pragma_update(None, "foreign_keys", "ON")?;
+    check_new_batch(&db, run.batch)?;
+
+    let cutoff_ms = run.now_ms.saturating_sub(i64::from(run.older_than_hours) * 60 * 60 * 1_000);
+    let (plan, left_ids) = plan_leftovers(&db, cutoff_ms, run.now_ms)?;
+    let dir = std::path::absolute(run.files_dir)?;
+    if dir.to_str().is_none() {
+        return Err("--files-dir must be valid UTF-8.".into());
+    }
+    let paths = leftover_paths(&dir, &plan)?;
+    let dir_exists = dir.exists();
+    if dir_exists {
+        let meta = std::fs::metadata(&dir)?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "{} must be a folder only its owner can open (0700). Name a new folder.",
+                dir.display()
+            )
+            .into());
+        }
+    }
+    let mut result = MoveLeftoversResult {
+        batch: run.batch.to_owned(),
+        dry_run: run.dry_run,
+        left_ids,
+        ..Default::default()
+    };
+    if run.dry_run || plan.is_empty() {
+        for (bot, rows) in plan {
+            let ids: Vec<i64> = rows.iter().map(|r| r.row.id).collect();
+            result.moved += ids.len();
+            result.bots.push(MovedForBot { bot, todo_id: None, count: ids.len(), ids });
+        }
+        return Ok(result);
+    }
+
+    let backup_str = run.backup_path.to_str().ok_or("Backup path must be valid UTF-8.")?;
+    if let Some(parent) = run.backup_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    // VACUUM INTO fills an empty file, so the backup is private from its first byte.
+    create_private(run.backup_path)
+        .map_err(|e| format!("Cannot create backup file {}: {e}", run.backup_path.display()))?;
+    if let Err(error) = db.execute("VACUUM INTO ?1", [backup_str]) {
+        let _ = std::fs::remove_file(run.backup_path);
+        return Err(error.into());
+    }
+    if std::fs::metadata(run.backup_path)?.len() == 0 {
+        return Err("Database backup failed to produce a non-empty file.".into());
+    }
+    result.backup_path = Some(run.backup_path.display().to_string());
+
+    let mut made = MadeFiles::default();
+    if !dir_exists {
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        made.dir = Some(dir);
+    }
+    for (bot, rows) in &plan {
+        made.write(&paths[bot], &leftover_file_text(rows))?;
+    }
+    after_files(&db)?;
+
+    db.execute_batch(include_str!("../migrate-helper-in-review-cleanup.sql"))?;
+    let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
+    check_new_batch(&tx, run.batch)?;
+    let (mut current, _) = plan_leftovers(&tx, cutoff_ms, run.now_ms)?;
+    for (bot, planned) in plan {
+        let current = current.remove(&bot).unwrap_or_default();
+        let (rows, changed): (Vec<_>, Vec<_>) =
+            planned.into_iter().partition(|row| current.contains(row));
+        let path = &paths[&bot];
+        if !changed.is_empty() {
+            result.changed_meanwhile_ids.extend(changed.iter().map(|r| r.row.id));
+            // The file must list exactly what is moved.
+            made.remove(path)?;
+            if rows.is_empty() {
+                continue;
+            }
+            made.write(path, &leftover_file_text(&rows))?;
+        }
+        let (todo_id, _) = add_passive_todo(
+            &tx,
+            &bot,
+            &leftover_title(rows.len()),
+            &leftover_file_detail(path),
+            run.now_ms,
+            |_| run.batch.to_owned(),
+        )?;
+        dismiss_leftovers(&tx, rows.iter().map(|r| &r.row), run.batch, todo_id, run.now_ms)?;
+        let ids: Vec<i64> = rows.iter().map(|r| r.row.id).collect();
+        result.moved += ids.len();
+        result.bots.push(MovedForBot { bot, todo_id: Some(todo_id), count: ids.len(), ids });
+    }
+    tx.commit()?;
+    made.keep = result.moved > 0;
+    Ok(result)
+}
+
+/// Standalone CLI command: `swarmhub-herdr cleanup-helper-todos --dry-run | --apply | --undo | --restore-reopened | --move-leftovers`.
 /// Never runs automatically on server startup or inside migrations.
 pub(crate) fn cleanup_cli() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "Usage:\n  swarmhub-herdr cleanup-helper-todos --dry-run [--db PATH] [--cutoff-ms N]\n  swarmhub-herdr cleanup-helper-todos --apply [--db PATH] [--cutoff-ms N] [--expect-file PATH] [--backup PATH] [--ids-out PATH] [--batch NAME]\n  swarmhub-herdr cleanup-helper-todos --undo [--db PATH] [--batch NAME]\n  swarmhub-herdr cleanup-helper-todos --restore-reopened [--db PATH] [--batch NAME]";
     let args: Vec<String> = std::env::args().skip(2).collect();
+    println!("{}", cleanup_run(&args)?);
+    Ok(())
+}
+
+/// Runs the command and returns what it prints.
+fn cleanup_run(args: &[String]) -> Result<String, Box<dyn std::error::Error>> {
+    const USAGE: &str = "Usage:\n  swarmhub-herdr cleanup-helper-todos --dry-run [--db PATH] [--cutoff-ms N]\n  swarmhub-herdr cleanup-helper-todos --apply [--db PATH] [--cutoff-ms N] [--expect-file PATH] [--backup PATH] [--ids-out PATH] [--batch NAME]\n  swarmhub-herdr cleanup-helper-todos --undo [--db PATH] [--batch NAME]\n  swarmhub-herdr cleanup-helper-todos --restore-reopened [--db PATH] [--batch NAME]\n  swarmhub-herdr cleanup-helper-todos --move-leftovers --batch NAME --files-dir DIR [--db PATH] [--backup PATH] [--older-than-hours N] [--dry-run]";
     let mut mode: Option<&str> = None;
     let mut db_path: Option<std::path::PathBuf> = None;
     let mut backup_path: Option<std::path::PathBuf> = None;
     let mut ids_out_path: Option<std::path::PathBuf> = None;
     let mut expect_path: Option<std::path::PathBuf> = None;
     let mut cutoff_ms: Option<i64> = None;
-    let mut batch = CLEANUP_HELPER_BATCH.to_owned();
+    let mut batch: Option<String> = None;
+    let mut move_mode = false;
+    let mut files_dir: Option<std::path::PathBuf> = None;
+    let mut older_than_hours: Option<u32> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -3047,6 +3643,21 @@ pub(crate) fn cleanup_cli() -> Result<(), Box<dyn std::error::Error>> {
             "--apply" => mode = Some("apply"),
             "--undo" => mode = Some("undo"),
             "--restore-reopened" => mode = Some("restore-reopened"),
+            "--move-leftovers" => move_mode = true,
+            "--files-dir" => {
+                i += 1;
+                files_dir = Some(std::path::PathBuf::from(
+                    args.get(i).ok_or("--files-dir requires a path")?,
+                ));
+            }
+            "--older-than-hours" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--older-than-hours requires a number")?;
+                older_than_hours = Some(
+                    raw.parse()
+                        .map_err(|_| format!("Invalid --older-than-hours value: {raw}"))?,
+                );
+            }
             "--db" => {
                 i += 1;
                 db_path = Some(std::path::PathBuf::from(
@@ -3081,19 +3692,30 @@ pub(crate) fn cleanup_cli() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--batch" => {
                 i += 1;
-                batch = args.get(i).ok_or("--batch requires a name")?.clone();
+                batch = Some(args.get(i).ok_or("--batch requires a name")?.clone());
             }
             "-h" | "--help" => {
-                println!("{USAGE}");
-                return Ok(());
+                return Ok(USAGE.to_owned());
             }
             other => return Err(format!("Unknown argument: {other}\n{USAGE}").into()),
         }
         i += 1;
     }
 
-    let Some(mode) = mode else {
-        return Err(format!("Specify one of --dry-run, --apply, --undo, or --restore-reopened.\n{USAGE}").into());
+    if move_mode {
+        if !matches!(mode, None | Some("dry-run"))
+            || cutoff_ms.is_some()
+            || expect_path.is_some()
+            || ids_out_path.is_some()
+        {
+            return Err(format!("--move-leftovers cannot be combined with these options.\n{USAGE}").into());
+        }
+    } else if files_dir.is_some() || older_than_hours.is_some() {
+        return Err(format!("--files-dir and --older-than-hours need --move-leftovers.\n{USAGE}").into());
+    }
+    let mode_is_dry_run = mode == Some("dry-run");
+    let Some(mode) = (if move_mode { Some("move-leftovers") } else { mode }) else {
+        return Err(format!("Specify one of --dry-run, --apply, --undo, --restore-reopened, or --move-leftovers.\n{USAGE}").into());
     };
     let db_path = match db_path {
         Some(p) => p,
@@ -3103,8 +3725,28 @@ pub(crate) fn cleanup_cli() -> Result<(), Box<dyn std::error::Error>> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
+    if move_mode {
+        let batch = batch.ok_or("--move-leftovers requires --batch NAME")?;
+        let files_dir = files_dir.ok_or("--move-leftovers requires --files-dir DIR")?;
+        let backup_path = backup_path.unwrap_or_else(|| {
+            db_path
+                .with_file_name("backups")
+                .join(format!("workspace-before-leftover-results-{now_ms}.sqlite3"))
+        });
+        let result = move_leftovers(&MoveLeftovers {
+            db_path: &db_path,
+            files_dir: &files_dir,
+            backup_path: &backup_path,
+            batch: &batch,
+            older_than_hours: older_than_hours.unwrap_or(LEFTOVER_DEFAULT_HOURS),
+            dry_run: mode_is_dry_run,
+            now_ms,
+        })?;
+        return Ok(serde_json::to_string_pretty(&result)?);
+    }
+    let batch = batch.unwrap_or_else(|| CLEANUP_HELPER_BATCH.to_owned());
 
-    match mode {
+    let printed = match mode {
         "dry-run" => {
             let db = Connection::open_with_flags(
                 &db_path,
@@ -3114,7 +3756,7 @@ pub(crate) fn cleanup_cli() -> Result<(), Box<dyn std::error::Error>> {
             let effective_cutoff_ms =
                 cutoff_ms.unwrap_or_else(|| now_ms.saturating_sub(CLEANUP_CONCERNS_CUTOFF_MS));
             let report = cleanup_helper_in_review_dry_run(&db, effective_cutoff_ms, now_ms)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            serde_json::to_string_pretty(&report)?
         }
         "apply" => {
             let base_dir = db_path
@@ -3140,38 +3782,32 @@ pub(crate) fn cleanup_cli() -> Result<(), Box<dyn std::error::Error>> {
                 expect_path.as_deref(),
                 now_ms,
             )?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
+            serde_json::to_string_pretty(&result)?
         }
         "undo" => {
             let db = Connection::open(&db_path)?;
             db.busy_timeout(std::time::Duration::from_secs(30))?;
             db.pragma_update(None, "foreign_keys", "ON")?;
             let undo = cleanup_helper_in_review_undo(&db, &batch)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
+            serde_json::to_string_pretty(&serde_json::json!({
                     "batch": batch,
                     "restored": undo.restored,
                     "removed_added": undo.removed_added,
                     "kept_added": undo.kept_added,
                 }))?
-            );
         }
         "restore-reopened" => {
             let db = Connection::open(&db_path)?;
             db.busy_timeout(std::time::Duration::from_secs(30))?;
             db.pragma_update(None, "foreign_keys", "ON")?;
             let ids = cleanup_helper_restore_reopened(&db, &batch, now_ms)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
+            serde_json::to_string_pretty(
                     &serde_json::json!({"batch": batch, "restored": ids.len(), "ids": ids})
                 )?
-            );
         }
         _ => unreachable!(),
-    }
-    Ok(())
+    };
+    Ok(printed)
 }
 
 /// Re-opens a helper's auto-tracked todo to `in_progress` if a follow-up task is sent via `helper send`.
@@ -6613,6 +7249,19 @@ mod tests {
     }
 
     #[test]
+    fn a_collected_todo_keeps_naming_its_results_when_it_is_started() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let (id, _) = add_passive_todo(&db, "alpha", "Check 2 results", "Results are in /x.md.", 1000, |_| "b".into()).unwrap();
+        for status in ["in_progress", "queued", "in_progress"] {
+            let todo = transition(&db, "alpha", id, status, None, None, 2000).unwrap().unwrap().unwrap();
+            assert_eq!(todo.detail.as_deref(), Some("Results are in /x.md."), "{status}");
+        }
+        let done = transition(&db, "alpha", id, "done", None, None, 3000).unwrap().unwrap().unwrap();
+        assert_eq!(done.detail, None);
+    }
+
+    #[test]
     fn a_todo_reopened_after_the_helpers_answer_is_not_settled_by_that_answer_again() {
         let (_dir, history) = setup();
         let db = history.db().unwrap();
@@ -8164,12 +8813,12 @@ mod tests {
         assert_eq!(status(201), "dismissed", "old replied dismisses as absorbed by parent");
         assert_eq!(detail(201).as_deref(), Some(ABSORBED_BY_PARENT_REASON));
         assert_eq!(status(202), "in_review", "<48h not swept");
-        assert_eq!(status(203), "in_review", "unreplied not swept");
+        assert_eq!(status(203), "dismissed", "unreplied moves to the collecting Todo");
         assert_eq!(status(204), "in_progress", "old CONCERNS reopens to owning bot, never closed");
         assert_eq!(status(205), "dismissed", "old chain PASS dismisses as absorbed by parent");
         assert_eq!(status(206), "in_review", "non-helper not swept");
-        assert_eq!(status(207), "in_review", "failed delivery not swept");
-        assert_eq!(status(208), "in_review", "newer unreplied followup not swept");
+        assert_eq!(status(207), "dismissed", "failed delivery moves to the collecting Todo");
+        assert_eq!(status(208), "dismissed", "newer unreplied followup moves to the collecting Todo");
         assert_eq!(status(209), "in_review", "reply <48h ago not swept");
         assert_eq!(status(210), "in_progress", "stored chain FAIL verdict reopens to owning bot, never closed");
         assert_eq!(detail(210).as_deref(), Some(REVIEW_FAIL_DETAIL));
@@ -8201,6 +8850,11 @@ mod tests {
         // backup + id file verification, and undo).
         let undone_sweep = cleanup_helper_in_review_undo(&db, SWEEP_HELPER_BATCH).unwrap();
         assert_eq!(undone_sweep.restored, 4);
+        let leftovers: String = db
+            .query_row("SELECT batch FROM bot_todo_cleanup_added", [], |r| r.get(0))
+            .unwrap();
+        let undone_leftovers = cleanup_helper_in_review_undo(&db, &leftovers).unwrap();
+        assert_eq!((undone_leftovers.restored, undone_leftovers.removed_added), (3, 1));
         assert_eq!(undone_sweep.removed_added, 0);
         assert_eq!(status(201), "in_review");
         assert_eq!(detail(201).as_deref(), Some("Awaiting review"));
@@ -8989,5 +9643,442 @@ mod tests {
             assert_eq!(undone.removed_added, 4);
             assert_eq!(undone.kept_added, 0);
         }
+    }
+
+    const HOUR: i64 = 3_600_000;
+    const LEFTOVER_NOW: i64 = 1_000 * HOUR;
+
+    /// A finished helper of `bot` whose answer the bot never replied to.
+    fn seed_leftover(db: &Connection, id: i64, bot: &str, updated_ms: i64) {
+        seed_helper_review_case(
+            db, id, id, id + 10_000, bot, &format!("Secret task {id}"), "Awaiting review",
+            updated_ms, updated_ms, None,
+        );
+        db.execute("UPDATE bot_outbox SET outcome = NULL WHERE id = ?1", [id + 10_000]).unwrap();
+    }
+
+    fn seed_answer(db: &Connection, id: i64, source: &str, text: &str) {
+        db.execute(
+            "INSERT INTO journal(id,reply_for,core_id,address,created_ms,agent,kind,state,text,detail,at_ms)
+             SELECT ?1 + 50000, launch_key, core_id, address, created_ms, agent, 'reply', 'saved', ?2, ?3, at_ms
+             FROM journal WHERE id = ?1",
+            params![id, text, source],
+        )
+        .unwrap();
+    }
+
+    /// One row for every outcome: 1-3 are leftovers, 4-9 must stay.
+    fn seed_every_reason(db: &Connection, base: i64, bot: &str, at: i64) {
+        for n in 1..=9 {
+            seed_leftover(db, base + n, bot, at);
+        }
+        let run = |sql: &str, n: i64| assert_eq!(db.execute(sql, [n]).unwrap(), 1, "{sql}");
+        run("UPDATE helper_followups SET cancelled = 1 WHERE launch = ?1", base + 2);
+        run("UPDATE bot_outbox SET state = 'failed' WHERE id = ?1", base + 10_003);
+        run("UPDATE bot_outbox SET state = 'deferred', typed_ms = NULL WHERE id = ?1", base + 10_004);
+        run("UPDATE bot_outbox SET state = 'pending', typed_ms = NULL WHERE id = ?1", base + 10_005);
+        run("UPDATE bot_outbox SET outcome = 'replied', typed_ms = 1 WHERE id = ?1", base + 10_006);
+        run(
+            "INSERT INTO helper_review_chains(source_launch,source_task,bot,base,source_name,source_summary,instruction,state,created_ms)
+             SELECT launch,launch,bot,'main','s','sum','','running',1 FROM helper_followups WHERE launch = ?1",
+            base + 7,
+        );
+        run("UPDATE bot_todos SET helper_launch = NULL WHERE id = ?1", base + 8);
+        // Old Todo, but the bot got the answer only an hour ago.
+        db.execute("UPDATE bot_outbox SET typed_ms = ?2 WHERE id = ?1", params![base + 10_009, LEFTOVER_NOW - HOUR])
+            .unwrap();
+    }
+
+    fn todo_state(db: &Connection, id: i64) -> (String, Option<String>, i64) {
+        db.query_row("SELECT status, detail, updated_ms FROM bot_todos WHERE id = ?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap()
+    }
+
+    fn in_review(db: &Connection) -> Vec<i64> {
+        db.prepare("SELECT id FROM bot_todos WHERE status = 'in_review' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn count(db: &Connection, from: &str) -> i64 {
+        db.query_row(&format!("SELECT count(*) FROM {from}"), [], |r| r.get(0)).unwrap()
+    }
+
+    struct Move {
+        dir: tempfile::TempDir,
+        history: History,
+    }
+
+    impl Move {
+        fn new() -> Self {
+            let (dir, history) = setup();
+            Self { dir, history }
+        }
+
+        fn files(&self) -> std::path::PathBuf {
+            self.dir.path().join("private").join("results")
+        }
+
+        fn run_with(
+            &self,
+            batch: &str,
+            dry_run: bool,
+            meanwhile: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+        ) -> Result<MoveLeftoversResult, String> {
+            move_leftovers_with(
+                &MoveLeftovers {
+                    db_path: self.history.file(),
+                    files_dir: &self.files(),
+                    backup_path: &self.dir.path().join(format!("{batch}.sqlite3")),
+                    batch,
+                    older_than_hours: LEFTOVER_DEFAULT_HOURS,
+                    dry_run,
+                    now_ms: LEFTOVER_NOW,
+                },
+                meanwhile,
+            )
+            .map_err(|e| e.to_string())
+        }
+
+        fn run(&self, batch: &str) -> Result<MoveLeftoversResult, String> {
+            self.run_with(batch, false, |_| Ok(()))
+        }
+    }
+
+    #[test]
+    fn leftovers_move_once_per_reason_and_age_without_waking_anyone() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = Move::new();
+        let old = LEFTOVER_NOW - 24 * HOUR;
+        {
+            let db = m.history.db().unwrap();
+            seed_every_reason(&db, 100, "alpha", old);
+            seed_leftover(&db, 120, "alpha", old + 1); // one millisecond too young
+            seed_leftover(&db, 130, "beta", old);
+            seed_leftover(&db, 140, "gone", old);
+            seed_answer(&db, 101, "Codex", "Found ```a``` hole\n# Not a heading");
+            seed_answer(&db, 102, crate::helpers::STOPPED_SOURCE, "half done");
+            // A FAIL verdict nobody answered moves too, and the file says so.
+            db.execute("UPDATE bot_todos SET detail = 'Review FAIL — needs fixes' WHERE id = 103", []).unwrap();
+        }
+        let left = BTreeMap::from([("bot_removed", vec![140])]);
+
+        let dry = m.run_with("one", true, |_| panic!("a dry run writes nothing")).unwrap();
+        assert_eq!((dry.moved, &dry.backup_path, &dry.left_ids), (4, &None, &left));
+        assert_eq!(dry.bots[0], MovedForBot { bot: "alpha".into(), todo_id: None, count: 3, ids: vec![101, 102, 103] });
+        assert!(!m.files().exists() && !m.dir.path().join("one.sqlite3").exists());
+        assert_eq!(in_review(&m.history.db().unwrap()).len(), 12);
+
+        let done = m.run("one").unwrap();
+        assert_eq!((done.moved, &done.left_ids), (4, &left));
+        assert!(done.changed_meanwhile_ids.is_empty());
+        let printed = serde_json::to_string(&done).unwrap();
+        assert!(!printed.contains("Secret") && !printed.contains("hole"), "{printed}");
+
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let file = m.files().join("leftover-helper-results-Alpha.md");
+        assert_eq!((mode(&m.files()), mode(&file)), (0o700, 0o600));
+        assert_eq!(mode(&m.dir.path().join("one.sqlite3")), 0o600);
+        let text = std::fs::read_to_string(&file).unwrap();
+        for part in [
+            "#todo-101: w101", "Waiting since: 1970-02-10", "Secret task 101", "Last stored answer",
+            "````text\nFound ```a``` hole\n# Not a heading\n````", "#todo-102: w102",
+            "No final answer is stored; the helper ended first.", "half done",
+            "Review verdict: Fail", "No answer is stored for this helper.",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        assert!(!text.contains("#todo-104"));
+
+        let db = m.history.db().unwrap();
+        let backup = Connection::open(m.dir.path().join("one.sqlite3")).unwrap();
+        assert_eq!(in_review(&backup).len(), 12, "the backup comes first");
+        assert_eq!(in_review(&db), [104, 105, 106, 107, 108, 109, 120, 140]);
+        let id = done.bots[0].todo_id.unwrap();
+        for moved in [101, 102, 103] {
+            let (status, detail, at) = todo_state(&db, moved);
+            assert_eq!((status.as_str(), at), ("dismissed", LEFTOVER_NOW));
+            assert_eq!(detail.unwrap(), format!("Leftover, moved to #todo-{id}, result not verified"));
+        }
+        let todo = one(&db, "alpha", id).unwrap().unwrap();
+        assert_eq!(
+            todo.title,
+            "Check 3 leftover helper results: finish or reopen what still matters, dismiss the rest with a reason"
+        );
+        assert_eq!((todo.status.as_str(), todo.source.as_str()), ("queued", "bot"));
+        let detail = todo.detail.unwrap();
+        assert!(detail.contains(file.to_str().unwrap()), "{detail}");
+        assert!(detail.contains("Security, payments and production first"));
+
+        // Nothing is woken: not by the scheduler hours later, nor by a person's own wake request.
+        let sent = count(&db, "bot_outbox");
+        assert_eq!(head(&db, "alpha").unwrap(), None);
+        assert_eq!(count(&db, "bot_todo_wakes"), 0);
+        drop(db);
+        for hours in [0, 1, 30] {
+            assert_eq!(tick(&m.history, LEFTOVER_NOW + hours * HOUR), 0);
+        }
+        crate::bots::testing::at(&m.history, LEFTOVER_NOW, &Default::default(), |ctx| user_wake(ctx, "alpha"));
+        let db = m.history.db().unwrap();
+        assert_eq!((count(&db, "bot_outbox"), count(&db, "bot_todo_wakes")), (sent, 0));
+
+        // Once the bot changes it, it is ordinary work and the scheduler does start it.
+        db.execute("UPDATE bot_todos SET updated_ms = updated_ms + 1 WHERE id = ?1", [id]).unwrap();
+        assert_eq!(head(&db, "alpha").unwrap(), Some(id));
+    }
+
+    #[test]
+    fn leftovers_second_run_and_undo_with_touched_and_untouched_todos() {
+        let m = Move::new();
+        let old = LEFTOVER_NOW - 72 * HOUR;
+        for (id, bot) in [(1, "alpha"), (2, "alpha"), (3, "beta"), (4, "beta")] {
+            seed_leftover(&m.history.db().unwrap(), 200 + id, bot, old);
+        }
+        let done = m.run("one").unwrap();
+        assert_eq!(done.moved, 4);
+        let todos = count(&m.history.db().unwrap(), "bot_todos");
+        assert!(m.run("one").unwrap_err().contains("exists already"));
+        for reserved in ["", SWEEP_HELPER_BATCH, CLEANUP_HELPER_BATCH, "sweep_48h_leftovers:7"] {
+            assert!(m.run(reserved).unwrap_err().contains("reserved"), "{reserved}");
+        }
+        let again = m.run("two").unwrap();
+        assert_eq!((again.moved, again.bots.len(), again.backup_path), (0, 0, None));
+
+        let db = m.history.db().unwrap();
+        assert_eq!(count(&db, "bot_todos"), todos, "a second run adds nothing");
+        // Beta started its Todo and took one result up again.
+        let (alpha, beta) = (done.bots[0].todo_id.unwrap(), done.bots[1].todo_id.unwrap());
+        transition(&db, "beta", beta, "in_progress", None, None, LEFTOVER_NOW + 1).unwrap().unwrap();
+        transition(&db, "beta", 204, "in_progress", None, None, LEFTOVER_NOW + 1).unwrap().unwrap();
+        let undone = cleanup_helper_in_review_undo(&db, "one").unwrap();
+        assert_eq!(undone, HelperCleanupUndoResult { restored: 3, removed_added: 1, kept_added: 1 });
+        for id in [201, 202, 203] {
+            assert_eq!(todo_state(&db, id), ("in_review".into(), Some("Awaiting review".into()), old));
+        }
+        assert_eq!(todo_state(&db, 204).0, "in_progress");
+        assert!(one(&db, "alpha", alpha).unwrap().is_none());
+        assert_eq!(todo_state(&db, beta).0, "in_progress");
+        drop(db);
+        // The files of the undone run are never overwritten.
+        assert!(m.run("three").unwrap_err().contains("exists already"));
+        assert_eq!(in_review(&m.history.db().unwrap()), [201, 202, 203]);
+    }
+
+    #[test]
+    fn leftovers_changed_meanwhile_are_skipped_and_a_failed_step_leaves_nothing() {
+        let m = Move::new();
+        let old = LEFTOVER_NOW - 72 * HOUR;
+        for (id, bot) in [(1, "alpha"), (2, "alpha"), (3, "alpha"), (4, "beta")] {
+            seed_leftover(&m.history.db().unwrap(), 300 + id, bot, old);
+        }
+        let before = count(&m.history.db().unwrap(), "bot_todos");
+
+        // The transaction cannot finish: Alpha's part is already done when Beta's fails.
+        let broken = m.run_with("broken", false, |db| {
+            db.execute_batch(
+                "CREATE TRIGGER stop BEFORE UPDATE ON bot_todos WHEN OLD.id = 304
+                 BEGIN SELECT raise(ABORT, 'disk full'); END;",
+            )
+        });
+        assert!(broken.unwrap_err().contains("disk full"));
+        {
+            let db = m.history.db().unwrap();
+            db.execute_batch("DROP TRIGGER stop").unwrap();
+            assert_eq!(in_review(&db), [301, 302, 303, 304]);
+            assert_eq!(count(&db, "bot_todos"), before);
+            assert_eq!(count(&db, "bot_todo_status_cleanups") + count(&db, "bot_todo_cleanup_added"), 0);
+        }
+        assert!(!m.files().exists(), "its files are gone too");
+
+        // 301 is taken up, 302 gets a new answer, and Beta's only row is finished.
+        let done = m
+            .run_with("one", false, |db| {
+                seed_answer(db, 302, "Codex", "late answer");
+                db.execute("UPDATE bot_todos SET status = 'in_progress', updated_ms = 5 WHERE id = 301", [])?;
+                db.execute("UPDATE bot_todos SET status = 'done', updated_ms = 5 WHERE id = 304", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!((done.moved, done.changed_meanwhile_ids), (1, vec![301, 302, 304]));
+        assert_eq!(done.bots.len(), 1);
+        let files: Vec<_> = std::fs::read_dir(m.files()).unwrap().map(|f| f.unwrap().path()).collect();
+        assert_eq!(files.len(), 1, "no file for a bot with nothing left");
+        let text = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(text.contains("1 result,") && text.contains("#todo-303") && !text.contains("#todo-302"));
+        let db = m.history.db().unwrap();
+        assert_eq!(todo_state(&db, 301).0, "in_progress");
+        assert_eq!(todo_state(&db, 302).0, "in_review");
+        assert_eq!(todo_state(&db, 304).0, "done");
+    }
+
+    #[test]
+    fn leftover_files_get_safe_distinct_names_and_a_private_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = Move::new();
+        {
+            let db = m.history.db().unwrap();
+            for (n, name) in ["../Ops / Team", "ops team", "Żółć", "Üé"].iter().enumerate() {
+                let bot = format!("b{n}");
+                db.execute(
+                    "INSERT INTO bots (id, name, agent_name, main, created_ms, updated_ms) VALUES (?1, ?2, ?1, 0, 1, 1)",
+                    params![bot, name],
+                )
+                .unwrap();
+                seed_leftover(&db, 400 + n as i64, &bot, 1000);
+            }
+        }
+        std::fs::create_dir_all(m.files()).unwrap();
+        std::fs::set_permissions(m.files(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(m.run("one").unwrap_err().contains("0700"));
+        std::fs::set_permissions(m.files(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(m.run("one").unwrap().moved, 4);
+        let mut names: Vec<_> = std::fs::read_dir(m.files())
+            .unwrap()
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["Ops-Team", "bot-2", "bot", "ops-team-2"].map(|n| format!("leftover-helper-results-{n}.md"))
+        );
+    }
+
+    #[test]
+    fn leftover_command_reads_its_options_and_prints_only_ids() {
+        let m = Move::new();
+        seed_leftover(&m.history.db().unwrap(), 501, "alpha", 1000);
+        let call = |line: &[&str]| {
+            let mut args: Vec<String> = line.iter().map(|a| (*a).to_owned()).collect();
+            args.extend(["--db".into(), m.history.file().to_str().unwrap().into()]);
+            cleanup_run(&args).map_err(|e| e.to_string())
+        };
+        let files = m.files();
+        let files = files.to_str().unwrap();
+        assert!(call(&["--move-leftovers", "--files-dir", files]).unwrap_err().contains("--batch"));
+        assert!(call(&["--move-leftovers", "--batch", "x"]).unwrap_err().contains("--files-dir"));
+        assert!(call(&["--move-leftovers", "--batch", "x", "--undo"]).unwrap_err().contains("combined"));
+        assert!(call(&["--dry-run", "--files-dir", files]).unwrap_err().contains("need --move-leftovers"));
+        assert!(call(&["--move-leftovers", "--older-than-hours", "-1"]).unwrap_err().contains("Invalid"));
+
+        let run = ["--move-leftovers", "--batch", "x", "--files-dir", files];
+        let too_young = call(&[&run[..], &["--older-than-hours", "4294967295", "--dry-run"]].concat()).unwrap();
+        assert!(too_young.contains("\"moved\": 0"), "{too_young}");
+        assert!(call(&[&run[..], &["--dry-run"]].concat()).unwrap().contains("\"todo_id\": null"));
+        assert_eq!(in_review(&m.history.db().unwrap()), [501]);
+        let printed = call(&run).unwrap();
+        assert!(printed.contains("501") && !printed.contains("Secret"), "{printed}");
+        assert!(call(&["--undo", "--batch", "x"]).unwrap().contains("\"restored\": 1"));
+        assert_eq!(in_review(&m.history.db().unwrap()), [501]);
+    }
+
+    #[test]
+    fn sweep_collects_unanswered_results_into_one_untouched_todo_per_bot() {
+        let (_dir, history) = setup();
+        let old = LEFTOVER_NOW - 48 * HOUR;
+        {
+            let db = history.db().unwrap();
+            seed_leftover(&db, 590, "alpha", old); // from before the sweep existed
+            db.execute("UPDATE bot_todo_sweep_start SET after_todo_id = 590", []).unwrap();
+            seed_every_reason(&db, 600, "alpha", old);
+            seed_leftover(&db, 620, "alpha", old + 1);
+            seed_leftover(&db, 630, "beta", old);
+            for (id, note) in [(640, "Review CONCERNS — fix"), (641, "Review FAIL — fix")] {
+                seed_leftover(&db, id, "alpha", old);
+                db.execute("UPDATE bot_todos SET detail = ?2 WHERE id = ?1", params![id, note]).unwrap();
+            }
+        }
+        let collected = |bot: &str| -> Vec<BotTodo> {
+            open_local(&history.db().unwrap(), bot, 200).unwrap()
+        };
+        let sent = count(&history.db().unwrap(), "bot_outbox");
+        assert_eq!(tick(&history, LEFTOVER_NOW), 0);
+        // 606 was answered long ago and flagged afterwards, 640 and 641 carry findings: all stay.
+        assert_eq!(
+            in_review(&history.db().unwrap()),
+            [590, 604, 605, 606, 607, 608, 609, 620, 640, 641]
+        );
+        let first = collected("alpha").remove(0);
+        assert!(first.title.starts_with("Check 3 leftover helper results: finish or reopen"));
+        assert_eq!(
+            first.detail.as_deref().unwrap(),
+            "Security, payments and production first. Read a result with `swarmhub-herdr helper read NAME`: w601, w602, w603"
+        );
+        assert!(collected("beta")[0].title.starts_with("Check 1 leftover helper result:"));
+        assert!(todo_state(&history.db().unwrap(), 601).1.unwrap().contains(&format!("#todo-{}", first.id)));
+
+        // The next sweep finds one more and adds it (609 reached its bot too recently); the one after that changes nothing.
+        for hours in [1, 2] {
+            assert_eq!(tick(&history, LEFTOVER_NOW + hours * HOUR), 0);
+            let todos = collected("alpha");
+            assert_eq!(todos.len(), 1);
+            assert_eq!((todos[0].id, todos[0].updated_ms), (first.id, first.created_ms));
+            assert!(todos[0].title.starts_with("Check 4 leftover"), "{}", todos[0].title);
+            assert!(todos[0].detail.as_deref().unwrap().ends_with("w602, w603, w620"));
+        }
+        assert_eq!(count(&history.db().unwrap(), "bot_outbox"), sent, "nobody was woken");
+        assert_eq!(count(&history.db().unwrap(), "bot_todo_wakes"), 0);
+
+        // Once the bot has started it, later results get a Todo of their own.
+        let later = LEFTOVER_NOW + 3 * HOUR;
+        {
+            let db = history.db().unwrap();
+            transition(&db, "alpha", first.id, "in_progress", None, None, later).unwrap().unwrap();
+            seed_leftover(&db, 650, "alpha", later - 48 * HOUR);
+            assert_eq!(sweep_stale_helper_in_review(&db, later).unwrap(), 1);
+            assert_eq!(sweep_stale_helper_in_review(&db, later).unwrap(), 0);
+        }
+        let todos = collected("alpha");
+        assert_eq!(todos.len(), 2);
+        let second = todos.iter().find(|t| t.id != first.id).unwrap();
+        assert!(second.title.starts_with("Check 1 leftover"));
+
+        let db = history.db().unwrap();
+        let undo = |id| cleanup_helper_in_review_undo(&db, &format!("{SWEEP_LEFTOVER_BATCH_PREFIX}{id}")).unwrap();
+        assert_eq!(undo(second.id), HelperCleanupUndoResult { restored: 1, removed_added: 1, kept_added: 0 });
+        assert_eq!(undo(first.id), HelperCleanupUndoResult { restored: 4, removed_added: 0, kept_added: 1 });
+        assert_eq!(todo_state(&db, 601), ("in_review".into(), Some("Awaiting review".into()), old));
+    }
+
+    #[test]
+    fn sweep_detail_names_thirty_helpers_at_most_and_marks_reused_names() {
+        let names: Vec<String> = (0..30).map(|n| format!("h{n}")).collect();
+        let detail = sweep_leftover_detail(&names, 45);
+        assert!(detail.ends_with("h29, +15 more"), "{detail}");
+        let long: Vec<String> = (0..30).map(|n| format!("a-helper-name-of-{n:03}")).collect();
+        let detail = sweep_leftover_detail(&long, 30);
+        assert!(detail.chars().count() <= DETAIL_MAX_CHARS && detail.ends_with(" more"), "{detail}");
+
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        db.execute("UPDATE bot_todo_sweep_start SET after_todo_id = 0", []).unwrap();
+        for id in [701, 702] {
+            seed_leftover(&db, id, "alpha", 1000);
+            db.execute("UPDATE helpers SET name = 'easy-1' WHERE launch = ?1", [id]).unwrap();
+            db.execute("UPDATE bot_todos SET helper_name = 'easy-1' WHERE id = ?1", [id]).unwrap();
+        }
+        assert_eq!(sweep_stale_helper_in_review(&db, LEFTOVER_NOW).unwrap(), 2);
+        let detail = open_local(&db, "alpha", 9).unwrap()[0].detail.clone().unwrap();
+        assert!(detail.ends_with("NAME`: easy-1 (older one, #todo-701), easy-1"), "{detail}");
+    }
+
+    #[test]
+    fn helper_read_finds_an_ended_helper_behind_many_newer_ones() {
+        let (_dir, history) = setup();
+        {
+            let db = history.db().unwrap();
+            for id in 800..870 {
+                seed_leftover(&db, id, "alpha", 1000);
+            }
+            seed_answer(&db, 800, "Codex", "The oldest answer");
+        }
+        let read = |name| crate::helpers::fixture::read_ended(&history, "c", "root-p", "alpha-1", name);
+        assert!(read("w800").unwrap().contains("The oldest answer"));
+        assert!(read("w869").is_some());
+        assert!(read("nobody").is_none());
     }
 }

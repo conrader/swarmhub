@@ -214,6 +214,12 @@ impl PendingStore {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire(&self, state: &str) {
+        self.entries.lock().unwrap().get_mut(state).unwrap().until =
+            Instant::now() - Duration::from_secs(1);
+    }
+
     pub(crate) fn take(&self, workspace_path: &Path, candidate_state: &str) -> Result<Option<PendingAuth>, ApiError> {
         match self.take_if(workspace_path, candidate_state, |_| true)? {
             crate::PendingTake::Taken(item) => Ok(Some(item)),
@@ -941,6 +947,22 @@ pub(crate) async fn finish_oauth_callback(
     error: Option<&str>,
 ) -> Response {
     finish_oauth_callback_with_endpoints(w, pending, &OAuthEndpoints::default(), code, error).await
+}
+
+/// Completes a flow already taken from the pending store, for the JSON hand-over from the iPhone app.
+pub(crate) async fn complete_handover(
+    w: &Workspace,
+    pending: PendingAuth,
+    endpoints: &OAuthEndpoints,
+    code: &str,
+) -> Result<ConnectedAccount, String> {
+    let vault = w
+        .vault
+        .as_ref()
+        .ok_or_else(|| "SwarmHub Vault is not configured on this server.".to_owned())?;
+    complete_pending_with_endpoints(&w.history, vault, pending, endpoints, code)
+        .await
+        .map_err(|err| safe_callback_error(&err).to_owned())
 }
 
 async fn finish_oauth_callback_with_endpoints(

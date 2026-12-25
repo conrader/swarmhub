@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum RootTab: Hashable {
-    case bots, todos, approvals, settings
+    case bots, todos, board, approvals, settings
 }
 
 @main
@@ -43,6 +43,12 @@ struct RootView: View {
                         )
                     }
                     .badge(store.fleetTodos.openBadgeCount)
+                    Tab(L10n.tr("Message board"), systemImage: "tray.full", value: RootTab.board) {
+                        FleetMessageBoardView(
+                            connection: connection,
+                            isActive: phase == .active && selectedTab == .board
+                        )
+                    }
                     Tab(L10n.tr("Approvals"), systemImage: "checkmark.shield", value: RootTab.approvals) {
                         ApprovalsView(connection: connection, isActive: phase == .active && selectedTab == .approvals)
                     }

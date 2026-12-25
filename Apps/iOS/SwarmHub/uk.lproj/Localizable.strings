@@ -190,7 +190,12 @@
 "Copied" = "Скопійовано";
 "Auto-hides after 30s" = "Автоматично сховається через 30 с";
 "Could not reveal secret." = "Не вдалося показати секрет.";
+"Message board" = "Дошка повідомлень";
 "Default" = "За замовчуванням";
 "Default (%@)" = "За замовчуванням (%@)";
 "%@ (unavailable)" = "%@ (недоступно)";
 "Applies to new sessions. Default is %@." = "Застосовується до нових сесій. За замовчуванням: %@.";
+
+/* Integrations */
+"Integrations" = "Інтеграції";
+"Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "Gmail, Google Диск, Google Календар і месенджери, якими можуть користуватися боти.";

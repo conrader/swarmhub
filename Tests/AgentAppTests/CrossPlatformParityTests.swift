@@ -392,4 +392,63 @@ struct CrossPlatformParityTests {
         // Duplicated private iOS todo row struct must be removed now that SharedTodoRowView is shared.
         #expect(!iosTodosView.contains("struct BotTodoRow"))
     }
+
+    @Test func messageBoardIsSharedReadOnlyAndAlignedAcrossMacOSAndIOS() throws {
+        let coreModels = try readRepoFile("Packages/SwarmHubCore/Sources/SwarmHubCore/MessageBoardModels.swift")
+        let coreEndpoints = try readRepoFile("Packages/SwarmHubCore/Sources/SwarmHubCore/SwarmHubEndpoint.swift")
+        let coreClient = try readRepoFile("Packages/SwarmHubCore/Sources/SwarmHubCore/SwarmHubAPIClient.swift")
+        let sharedViews = try readRepoFile("Packages/SwarmHubUI/Sources/SwarmHubUI/SharedMessageBoardViews.swift")
+        let macClient = try readRepoFile("Sources/AgentApp/Backends/HerdrClient.swift")
+        let macView = try readRepoFile("Sources/AgentApp/Views/FleetMessageBoardView.swift")
+        let macSidebar = try readRepoFile("Sources/AgentApp/Views/SidebarView.swift")
+        let iosAPI = try readRepoFile("Apps/iOS/SwarmHub/WorkspaceAPI.swift")
+        let iosView = try readRepoFile("Apps/iOS/SwarmHub/FleetMessageBoardView.swift")
+        let iosApp = try readRepoFile("Apps/iOS/SwarmHub/SwarmHubApp.swift")
+
+        // Shared models, endpoints, and read-only API calls exist in SwarmHubCore.
+        #expect(coreModels.contains("public struct FleetBoardEntry"))
+        #expect(coreModels.contains("public enum FleetBoardGrouping"))
+        #expect(coreModels.contains("collapsedByDefault: Bool { self == .closed }"))
+        #expect(coreEndpoints.contains("/api/fleet/board"))
+        #expect(coreEndpoints.contains("func fleetBoardEntry(id: Int64)"))
+        #expect(coreClient.contains("func fleetBoard("))
+        #expect(coreClient.contains("func fleetBoardEntry(id: Int64)"))
+
+        // Both macOS and iOS delegate board API calls to SwarmHubCore and use SwarmHubUI views.
+        for requiredCall in ["coreAPI.fleetBoard(", "coreAPI.fleetBoardEntry("] {
+            #expect(macClient.contains(requiredCall), "macOS HerdrClient must delegate \(requiredCall) to SwarmHubCore")
+            #expect(iosAPI.contains(requiredCall), "iOS WorkspaceAPI must delegate \(requiredCall) to SwarmHubCore")
+        }
+        for (path, source) in [
+            ("Sources/AgentApp/Views/FleetMessageBoardView.swift", macView),
+            ("Apps/iOS/SwarmHub/FleetMessageBoardView.swift", iosView),
+        ] {
+            for token in ["import SwarmHubUI", "SharedMessageBoardListView", "SharedMessageBoardDetailView"] {
+                #expect(source.contains(token), "\(path) must use shared token '\(token)'")
+            }
+        }
+        #expect(macSidebar.contains("SidebarMessageBoardButton"))
+        #expect(iosApp.contains("FleetMessageBoardView("))
+
+        // Strictly read-only: no mutation actions or Approve buttons in shared or platform board views.
+        for (path, source) in [
+            ("Packages/SwarmHubUI/Sources/SwarmHubUI/SharedMessageBoardViews.swift", sharedViews),
+            ("Sources/AgentApp/Views/FleetMessageBoardView.swift", macView),
+            ("Apps/iOS/SwarmHub/FleetMessageBoardView.swift", iosView),
+        ] {
+            for forbidden in ["onClaim", "onRelease", "onClose", "onAssign", "onApprove", "board_claim", "board_close"] {
+                #expect(!source.contains(forbidden), "Message board must be read-only: found '\(forbidden)' in \(path)")
+            }
+        }
+
+        // Urgent and Overdue badges must be rendered as text, not only colour.
+        #expect(sharedViews.contains(#"SwarmHubL10n.tr("Urgent")"#))
+        #expect(sharedViews.contains(#"SwarmHubL10n.tr("Overdue")"#))
+
+        // Key board strings must be translated across locales.
+        for key in ["Waiting", "Claimed", "Closed", "Urgent", "Overdue"] {
+            #expect(SwarmHubL10n.tr(key, locale: "pl") != key, "\(key) needs a Polish translation")
+        }
+        #expect(L10n.tr("Message board", locale: "pl") != "Message board")
+    }
 }

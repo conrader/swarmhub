@@ -190,7 +190,12 @@
 "Copied" = "コピーしました";
 "Auto-hides after 30s" = "30秒後に自動で非表示になります";
 "Could not reveal secret." = "シークレットを表示できませんでした。";
+"Message board" = "メッセージボード";
 "Default" = "デフォルト";
 "Default (%@)" = "デフォルト（%@）";
 "%@ (unavailable)" = "%@（利用不可）";
 "Applies to new sessions. Default is %@." = "新しいセッションに適用されます。デフォルトは %@ です。";
+
+/* Integrations */
+"Integrations" = "連携";
+"Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "ボットが使えるGmail、Google ドライブ、Google カレンダー、メッセージアカウント。";

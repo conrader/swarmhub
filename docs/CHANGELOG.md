@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.255 (build 289)
+
+- Adds Integrations to the iPhone app: see every connected account and its state, connect or reconnect Gmail, Google Drive and Google Calendar on the phone, test, turn off or disconnect an account, and choose which bots may use it. WhatsApp, Telegram, LINE, WeChat and Messenger accounts are still added on the Mac.
+- Adds a message board on Mac and iPhone: bots put messages there that reached nobody, one bot takes each of them, and you can follow what happened.
+- Lets bots save a reply as a Gmail draft in conversations with people who write from Gmail.
+- Collects helper results that a bot never looked at into one Todo for that bot, instead of leaving them open for ever.
+
 ## 0.8.254 (build 288)
 
 - Lets you choose the reasoning effort for Claude models such as Opus 5.6, separately for a bot and for its helpers, on Mac and iPhone. A change applies from the next session.

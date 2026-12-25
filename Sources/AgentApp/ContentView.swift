@@ -25,7 +25,7 @@ struct ContentView: View {
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     private var hasCompetingVaultSheet: Bool {
         (store.showingNewBot && store.herdrConfigured) || store.showingTemplateImport || store.showingGrokImport
-            || store.showingNewGroup || store.editingBot != nil || store.missionEditor != nil || store.showingCommandPalette || store.showingActivity || store.showingTodos || store.showingIntegrations || store.modalErrorMessage != nil || decisionTerminal != nil
+            || store.showingNewGroup || store.editingBot != nil || store.missionEditor != nil || store.showingCommandPalette || store.showingActivity || store.showingTodos || store.showingMessageBoard || store.showingIntegrations || store.modalErrorMessage != nil || decisionTerminal != nil
     }
 
     private func openDecisionTerminal(for bot: Bot) {
@@ -196,6 +196,7 @@ struct ContentView: View {
         }) { CommandPaletteView(selectCommand: { pendingCommand = $0 }, openSetup: { store.openSetup(openWindow: openWindow) }) }
         .sheet(isPresented: $store.showingActivity) { WorkspaceActivityView() }
         .sheet(isPresented: $store.showingTodos) { FleetTodosView() }
+        .sheet(isPresented: $store.showingMessageBoard) { FleetMessageBoardView() }
         .sheet(isPresented: $store.showingIntegrations) { IntegrationsHubView() }
         .modifier(WorkspaceApprovalReader())
         .modifier(HerdrVaultPrompts(anotherSheet: hasCompetingVaultSheet))

@@ -185,6 +185,16 @@ pub(crate) async fn answer(
             return super::write(&w.history, |ctx| rules::final_status(ctx, &core_id, key, id, &text))
                 .map_err(|_| STORAGE.to_owned())?;
         }
+        Ask::BoardPost { .. }
+        | Ask::BoardList { .. }
+        | Ask::BoardClaim { .. }
+        | Ask::BoardRelease { .. }
+        | Ask::BoardClose { .. }
+        | Ask::WaitRegister { .. } => {
+            // Board tools never wake the whole fleet on post/claim/wait.
+            return super::write(&w.history, |ctx| perform(ctx, key, ask, &templates))
+                .map_err(|_| STORAGE.to_owned())?;
+        }
         Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } => {
             completion_command(w, &core_id, key, ask).await
         }
@@ -592,7 +602,56 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
             })
         }
         Ask::TodoList => Ok(super::todos::list_text(ctx.db, &bot)?),
+        Ask::BoardPost { request } => {
+            match super::board::post_entry(ctx, &bot, &request)? {
+                Ok((entry, matches)) => Ok(super::board::format_posted(&entry, &matches)),
+                Err(why) => Err(why),
+            }
+        }
+        Ask::BoardList { filter } => {
+            let state_label = match super::board::normalize_state_filter(filter.state.as_deref(), "open") {
+                Ok(label) => label,
+                Err(why) => return Ok(Err(why)),
+            };
+            match super::board::list_entries(ctx.db, &filter, "open")? {
+                Ok(entries) => Ok(super::board::format_list(&entries, state_label)),
+                Err(why) => Err(why),
+            }
+        }
+        Ask::BoardClaim { id } => {
+            match super::board::claim_entry(ctx, &bot, id)? {
+                Ok(entry) => Ok(super::board::format_claimed(&entry)),
+                Err(why) => Err(why),
+            }
+        }
+        Ask::BoardRelease { id, reason } => {
+            match super::board::release_entry(ctx, &bot, id, reason.as_deref())? {
+                Ok(entry) => Ok(super::board::format_released(&entry)),
+                Err(why) => Err(why),
+            }
+        }
+        Ask::BoardClose { id, reason } => {
+            match super::board::close_entry(ctx, &bot, id, reason.as_deref())? {
+                Ok(entry) => Ok(super::board::format_closed(&entry)),
+                Err(why) => Err(why),
+            }
+        }
+        Ask::WaitRegister { request } => {
+            match super::board::register_wait(ctx, &bot, &request)? {
+                Ok(wait) => Ok(super::board::format_wait_registered(&wait)),
+                Err(why) => Err(why),
+            }
+        }
     })
+}
+
+#[cfg(test)]
+pub(super) fn perform_for_test(
+    ctx: &super::Ctx<'_>,
+    key: &str,
+    ask: Ask,
+) -> rusqlite::Result<Result<String, String>> {
+    perform(ctx, key, ask, &[])
 }
 
 /// The person stopped this agent, or ended its session: every exchange its bot is part of ends, asks and
@@ -930,6 +989,7 @@ async fn tick(
             crate::triggers::release_waiting(ctx)?;
             crate::triggers::tell_quiet_change(ctx)?;
             rules::given_back_waiting(ctx)?;
+            super::board::escalate_overdue(ctx)?;
             plans::note_main(ctx)?;
             super::todos::advance(ctx)?;
             let wa_drafts = crate::whatsapp_integration::ready_approved_draft_ids(ctx.db)?;

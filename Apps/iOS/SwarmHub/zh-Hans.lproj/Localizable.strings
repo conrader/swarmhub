@@ -190,7 +190,12 @@
 "Copied" = "已复制";
 "Auto-hides after 30s" = "30 秒后自动隐藏";
 "Could not reveal secret." = "无法显示密钥。";
+"Message board" = "消息看板";
 "Default" = "默认";
 "Default (%@)" = "默认（%@）";
 "%@ (unavailable)" = "%@（不可用）";
 "Applies to new sessions. Default is %@." = "适用于新会话。默认为 %@。";
+
+/* Integrations */
+"Integrations" = "集成";
+"Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use." = "机器人可使用的 Gmail、Google 云端硬盘、Google 日历和消息账户。";

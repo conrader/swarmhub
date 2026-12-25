@@ -274,6 +274,13 @@ impl FlowStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn expire(&self, state: &str) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.iter_mut().find(|flow| flow.state == state).unwrap().until =
+            Instant::now() - Duration::from_secs(1);
+    }
+
+    #[cfg(test)]
     pub(crate) fn take(&self, candidate_state: &str) -> Result<Option<PendingFlow>, ApiError> {
         match self.take_if(candidate_state, |_| true)? {
             crate::PendingTake::Taken(flow) => Ok(Some(flow)),
@@ -661,6 +668,53 @@ pub(crate) fn take_pending_if(
     global_flows().take_if(state, allow)
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct OAuthEndpoints {
+    pub token_url: Url,
+    pub userinfo_url: Url,
+    pub https_only: bool,
+}
+
+impl Default for OAuthEndpoints {
+    fn default() -> Self {
+        Self {
+            token_url: Url::parse(TOKEN_URL).expect("fixed token URL"),
+            userinfo_url: Url::parse(USERINFO_URL).expect("fixed userinfo URL"),
+            https_only: true,
+        }
+    }
+}
+
+/// Completes a flow already taken from the pending store. Shared by the browser callback and the
+/// JSON hand-over from the iPhone app. Returns the account ID and email.
+pub(crate) async fn complete_handover(
+    w: &Workspace,
+    flow: PendingFlow,
+    endpoints: &OAuthEndpoints,
+    code: &str,
+) -> Result<(String, String), String> {
+    let vault = w
+        .vault
+        .as_ref()
+        .ok_or_else(|| "SwarmHub Vault is not configured.".to_owned())?;
+    let creds = resolve_credentials(&w.history, Some(vault))
+        .map_err(|_| "Could not read Google OAuth client credentials from Vault.".to_owned())?
+        .ok_or_else(|| "Google OAuth client credentials are not configured.".to_owned())?;
+    let client = http_client(endpoints.https_only)
+        .map_err(|_| "Could not initialize HTTP client.".to_owned())?;
+    complete_exchange(
+        &w.history,
+        vault,
+        &creds,
+        flow,
+        code,
+        &client,
+        &endpoints.token_url,
+        &endpoints.userinfo_url,
+    )
+    .await
+}
+
 pub(crate) async fn finish_oauth_callback(
     w: Workspace,
     flow: PendingFlow,
@@ -674,28 +728,7 @@ pub(crate) async fn finish_oauth_callback(
         let code = code
             .filter(|c| !c.is_empty())
             .ok_or_else(|| "Missing OAuth authorization code.".to_owned())?;
-        let vault = w
-            .vault
-            .as_ref()
-            .ok_or_else(|| "SwarmHub Vault is not configured.".to_owned())?;
-        let creds = resolve_credentials(&w.history, Some(vault))
-            .map_err(|_| "Could not read Google OAuth client credentials from Vault.".to_owned())?
-            .ok_or_else(|| "Google OAuth client credentials are not configured.".to_owned())?;
-        let client = http_client(true)
-            .map_err(|_| "Could not initialize HTTP client.".to_owned())?;
-        let token_url = Url::parse(TOKEN_URL).expect("fixed token URL");
-        let userinfo_url = Url::parse(USERINFO_URL).expect("fixed userinfo URL");
-        let (_id, email) = complete_exchange(
-            &w.history,
-            vault,
-            &creds,
-            flow,
-            code,
-            &client,
-            &token_url,
-            &userinfo_url,
-        )
-        .await?;
+        let (_id, email) = complete_handover(&w, flow, &OAuthEndpoints::default(), code).await?;
         Ok(email)
     }
     .await;

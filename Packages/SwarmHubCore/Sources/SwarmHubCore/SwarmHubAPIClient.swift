@@ -156,6 +156,25 @@ public struct SwarmHubAPIClient<Transport: SwarmHubHTTPTransport>: Sendable {
         try await send(.fleetTodos(), as: type)
     }
 
+    // MARK: - Fleet Message Board (Read-Only)
+
+    public func fleetBoard(
+        state: String? = nil,
+        channel: String? = nil,
+        bot: String? = nil,
+        limit: Int? = nil
+    ) async throws -> FleetBoardSnapshot {
+        try await send(
+            .fleetBoard(state: state, channel: channel, bot: bot, limit: limit),
+            as: FleetBoardSnapshot.self
+        )
+    }
+
+    public func fleetBoardEntry(id: Int64) async throws -> FleetBoardEntryDetail {
+        let endpoint = try build { try .fleetBoardEntry(id: id) }
+        return try await send(endpoint, as: FleetBoardEntryDetail.self, allowEmptyObject: false)
+    }
+
     public func createTodo(
         botID: String,
         title: String,

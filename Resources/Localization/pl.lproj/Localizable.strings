@@ -336,6 +336,11 @@
 "This chat has no completed exchanges to summarize." = "Ten czat nie ma ukończonych rozmów do podsumowania.";
 "A chat summary is already in progress." = "Przygotowywanie podsumowania czatu już trwa.";
 "The summary timed out. Try again." = "Przekroczono czas przygotowywania podsumowania. Spróbuj ponownie.";
+"Message board" = "Tablica wiadomości";
+"Older workspace server without Message board: %@." = "Starszy serwer przestrzeni roboczej bez tablicy wiadomości: %@.";
+"Refresh" = "Odśwież";
+"Refresh message board" = "Odśwież tablicę wiadomości";
+"Unrouted messages across your fleet (read-only)" = "Nieprzypisane wiadomości w całej flocie (tylko do odczytu)";
 "Effort" = "Poziom";
 "Reasoning effort" = "Poziom rozumowania";
 "Bot reasoning effort" = "Poziom rozumowania bota";

@@ -32,6 +32,14 @@ struct SettingsView: View {
                         Label(L10n.tr("Bots"), systemImage: "bubble.left.and.bubble.right")
                     }
                 }
+                Section {
+                    NavigationLink {
+                        MobileIntegrationsView(connection: store.connectionID)
+                    } label: {
+                        Label(L10n.tr("Integrations"), systemImage: "link")
+                    }
+                    .accessibilityIdentifier("settings.integrations")
+                } footer: { Text(L10n.tr("Gmail, Google Drive, Google Calendar, and messaging accounts your bots can use.")) }
                 Section(L10n.tr("Security")) {
                     NavigationLink {
                         MobileVaultView(connection: store.connectionID)
