@@ -51,6 +51,7 @@ pub(crate) mod rules;
 pub(crate) mod circuit_breaker;
 pub(crate) mod subtasks;
 pub(crate) mod todo_autotrack;
+pub(crate) mod dialogs;
 pub(crate) mod todos;
 pub(crate) mod turn_guard;
 

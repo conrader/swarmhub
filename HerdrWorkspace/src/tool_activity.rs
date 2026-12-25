@@ -22,6 +22,7 @@ const DETAIL_CHARS: usize = 200;
 const NAME_LIMIT: usize = 64;
 const CALL_LIMIT: usize = 128;
 const CALLS: usize = 32;
+const COMMAND_LIMIT: usize = 16 * 1024;
 const SESSIONS: usize = 256;
 const KEEP: Duration = Duration::from_secs(30 * 60);
 
@@ -96,6 +97,10 @@ struct Event {
     tool: String,
     detail: Option<String>,
     call: Option<String>,
+    /// The whole command of a shell call, which the terminal cuts off in a prompt. Kept in memory only, and
+    /// only until the call ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
 }
 
 /// One line on the live socket. `activity` tells it apart from the reply previews that share the socket.
@@ -140,6 +145,7 @@ impl Frame {
                 tool: "exec_command".to_owned(),
                 detail: Some(command),
                 call: Some(id.to_owned()),
+                command: None,
             },
             steps: None,
         };
@@ -163,6 +169,7 @@ impl Frame {
                 .call
                 .as_deref()
                 .is_none_or(|call| call.len() <= CALL_LIMIT && plain(call))
+            && self.activity.command.as_deref().is_none_or(|command| command.len() <= COMMAND_LIMIT)
             && self
                 .steps
                 .as_deref()
@@ -182,6 +189,8 @@ pub(crate) struct Call {
     completed_ms: Option<u64>,
     #[serde(skip)]
     call: Option<String>,
+    #[serde(skip)]
+    command: Option<String>,
     #[serde(skip)]
     at: Instant,
 }
@@ -287,6 +296,7 @@ impl Activity {
             if event.phase != Phase::Started {
                 call.completed_ms.get_or_insert(now_ms);
                 call.finished = true;
+                call.command = None;
                 call.failed |= event.phase == Phase::Failed;
                 call.at = now;
             }
@@ -326,6 +336,7 @@ impl Activity {
             seq: self.last_seq,
             tool: event.tool,
             detail: event.detail,
+            command: event.command.filter(|_| event.phase == Phase::Started),
             finished: event.phase != Phase::Started,
             failed: event.phase == Phase::Failed,
             started_ms: (event.phase == Phase::Started).then_some(now_ms),
@@ -357,6 +368,13 @@ impl Activity {
         // Hooks can overlap. A quick operation can finish while an older one still runs.
         let call = if latest.finished { recent.find(|c| !c.finished).unwrap_or(latest) } else { latest };
         Some(HelperActivity { label: sidebar_label(&call.tool, call.detail.as_deref()), running: !call.finished })
+    }
+
+    /// The whole commands of the shell calls of `key` that have not ended, newest last.
+    pub(crate) fn open_commands(&self, key: &str) -> Vec<(u64, String)> {
+        self.sessions.get(key).map_or_else(Vec::new, |calls| {
+            calls.iter().filter(|c| !c.finished).filter_map(|c| Some((c.seq, c.command.clone()?))).collect()
+        })
     }
 
     /// How many tool calls the launch made since the workspace started, when any was seen.
@@ -468,6 +486,11 @@ pub(crate) fn send(
             tool: clean(tool, NAME_LIMIT),
             detail,
             call: call.filter(|id| id.len() <= CALL_LIMIT),
+            command: input
+                .filter(|_| phase == Phase::Started && tool == "Bash")
+                .and_then(|input| input.get("command")?.as_str())
+                .filter(|command| command.len() <= COMMAND_LIMIT)
+                .map(str::to_owned),
         },
         steps,
     };

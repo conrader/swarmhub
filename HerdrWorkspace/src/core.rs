@@ -1427,6 +1427,27 @@ impl Core {
             Ok(Ok(screen)) if dialog_visible(&screen.text))
     }
 
+    /// The screen of a session that shows something other than its message box. `Ok(None)`: the box is there.
+    pub(crate) async fn dialog_screen(&self, agent: &Terminal) -> Result<Option<String>, Failure> {
+        if agent.uses_opencode_api() {
+            return Ok(None);
+        }
+        match timeout(Duration::from_millis(400), self.read_screen(agent)).await {
+            Ok(Ok(screen)) if screen.is_complete() => Ok((!message_box_visible(&screen.text))
+                .then(|| crate::person_profile::strip_prompt_context(screen.text))),
+            Ok(Err(failure)) => Err(failure),
+            _ => Err(Failure::Uncertain),
+        }
+    }
+
+    /// Presses the key of one recognised option. Only `bots::dialogs::choose` calls this, directly after it
+    /// read the screen again.
+    pub(crate) async fn press_choice(&self, agent: &Terminal, key: &str) -> Result<(), Failure> {
+        self.rpc::<serde::de::IgnoredAny>("terminal.keys", json!({"terminal":agent.address,"keys":[key]}), 5, true)
+            .await
+            .map(|_| ())
+    }
+
     /// What a session waiting at a dialog shows, for a note: one line, secrets masked, cut.
     pub(crate) async fn dialog_text(&self, agent: &Terminal) -> Option<String> {
         let screen = timeout(Duration::from_millis(400), self.output(agent)).await.ok()?.ok()?;
@@ -2580,15 +2601,19 @@ fn unframe(line: &str) -> &str {
     line.strip_prefix('│').and_then(|rest| rest.strip_suffix('│')).map_or(line, str::trim)
 }
 
-fn screen_tail(screen: &str) -> Vec<&str> {
-    // Gemini and some dialogs draw a frame, with `│` at both ends of every line.
-    let mut lines: Vec<&str> = screen.trim_end().lines().rev().take(40).map(unframe).collect();
+pub(crate) fn unframed_lines(screen: &str, limit: usize) -> Vec<&str> {
+    let mut lines: Vec<&str> = screen.trim_end().lines().rev().take(limit).map(unframe).collect();
     lines.reverse();
     lines
 }
 
+fn screen_tail(screen: &str) -> Vec<&str> {
+    // Gemini and some dialogs draw a frame, with `│` at both ends of every line.
+    unframed_lines(screen, 40)
+}
+
 /// A border of the message box. Claude Code can write the session's name into the upper one.
-fn is_box_border(line: &str) -> bool {
+pub(crate) fn is_box_border(line: &str) -> bool {
     is_horizontal_rule(line)
         || (line.starts_with("───") && line.ends_with('─'))
         || (line.starts_with(['▀', '▄']) && line.chars().all(|c| matches!(c, '▀' | '▄')))

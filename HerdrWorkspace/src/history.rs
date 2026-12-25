@@ -2092,6 +2092,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-episode-search-events.sql"),
         include_str!("migrate-email-drafts-from.sql"),
         include_str!("migrate-gmail-drafts.sql"),
+        include_str!("migrate-dialogs.sql"),
     ]
 }
 

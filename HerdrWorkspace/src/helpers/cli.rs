@@ -28,6 +28,8 @@ pub(crate) const USAGE: &str = "Helpers (another agent for one task; the workspa
   swarmhub-herdr helper read NAME [--lines N]     its latest answer, or the last N lines of its screen
   swarmhub-herdr helper send NAME TEXT            give it a follow-up
   swarmhub-herdr helper stop NAME                 end it when you no longer need it
+  swarmhub-herdr helper prompts                   list dialogs open in the terminals of your helpers
+  swarmhub-herdr helper choose ID OPTION [REASON] choose one listed option of such a dialog
   swarmhub-herdr helper approvals                 list pending approval prompts for your helpers
   swarmhub-herdr helper approve ID [REASON]       approve a pending prompt for one of your helpers
   swarmhub-herdr helper deny ID [REASON]          deny a pending prompt for one of your helpers";
@@ -287,6 +289,22 @@ fn parse(
             Command::Call(Action::Stop {
                 name: name(&words)?,
             })
+        }
+        "prompts" => {
+            alone(&words, 0)?;
+            Command::Call(Action::Prompts)
+        }
+        "choose" => {
+            let [id, option, reason @ ..] = words.as_slice() else {
+                return Err(format!("Give the dialog's ID and one option.\n{USAGE}"));
+            };
+            let id = id
+                .parse::<i64>()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or_else(|| format!("The dialog's ID must be a positive whole number.\n{USAGE}"))?;
+            let reason = (!reason.is_empty()).then(|| reason.join(" "));
+            Command::Call(Action::Choose { id, option: option.to_string(), reason })
         }
         "approvals" => {
             alone(&words, 0)?;
@@ -1559,6 +1577,14 @@ mod tests {
                 name: "easy-1".into()
             }))
         );
+        assert_eq!(parsed("prompts"), Ok(Command::Call(Action::Prompts)));
+        assert_eq!(
+            parsed("choose 7 2 not needed"),
+            Ok(Command::Call(Action::Choose { id: 7, option: "2".into(), reason: Some("not needed".into()) }))
+        );
+        for wrong in ["choose", "choose 7", "choose x 2", "choose 0 2", "prompts all"] {
+            assert!(parsed(wrong).is_err(), "{wrong}");
+        }
         assert_eq!(parsed("approvals"), Ok(Command::Call(Action::Approvals)));
         assert_eq!(
             parsed("approve 42"),
