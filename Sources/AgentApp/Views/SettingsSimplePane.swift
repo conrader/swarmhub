@@ -321,6 +321,13 @@ struct SettingsSimplePane: View {
 
                 SettingsRowDivider()
 
+                SettingsControlRow(title: SimpleCopy.appIcon, detail: SimpleCopy.appIconCaption) {
+                    SegmentedChoice(title: SimpleCopy.appIcon, options: [("Light", SimpleCopy.light), ("Dark", SimpleCopy.dark)], selection: $appIcon)
+                        .frame(width: 170)
+                }
+
+                SettingsRowDivider()
+
                 SettingsControlRow(title: SimpleCopy.accent, detail: SimpleCopy.accentCaption) {
                     HStack(spacing: 8) {
                         ForEach(AppTheme.accentNames, id: \.self) { name in
@@ -349,13 +356,6 @@ struct SettingsSimplePane: View {
                             .accessibilityAddTraits(accent == name ? .isSelected : [])
                         }
                     }
-                }
-
-                SettingsRowDivider()
-
-                SettingsControlRow(title: SimpleCopy.appIcon, detail: SimpleCopy.appIconCaption) {
-                    SegmentedChoice(title: SimpleCopy.appIcon, options: [("Light", SimpleCopy.light), ("Dark", SimpleCopy.dark)], selection: $appIcon)
-                        .frame(width: 170)
                 }
 
                 SettingsRowDivider()
