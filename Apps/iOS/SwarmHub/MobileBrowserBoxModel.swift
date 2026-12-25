@@ -243,6 +243,13 @@ import UIKit
         }
     }
 
+    /// Only the state: while a ticket is on its way the box goes from starting to running.
+    func refreshWhileOpening() async {
+        guard case .opening = link, let next = try? await api.browserBoxStatus(botID: botID) else { return }
+        guard case .opening = link, !retired else { return }
+        state = next.state
+    }
+
     /// Hands back control by closing the control WebSocket immediately, then reopening a Watch stream.
     func handBack() async {
         rightClickMode = false

@@ -34,6 +34,8 @@ import {
 
 export { buildUploadInterceptorScript };
 
+import { cleanFile, DATA_TOOLS, ProtectedValues, savedFiles, WorldGuard } from "./protected-fields.mjs";
+
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const V10_KEY = crypto.pbkdf2Sync("peanuts", "saltysalt", 1, 16, "sha1");
 const V10_IV = Buffer.alloc(16, " ");
@@ -814,16 +816,32 @@ export async function resolveActivePageTarget(
   return pages.find((p) => originOf(p.url) !== null) || pages[0];
 }
 
-async function withPageCdp(upstreamPort, targetIdHint, fn, { tabIndex = null } = {}) {
+/**
+ * The target of a tab as Playwright lists it. Chrome's own list has another order, and with Playwright
+ * attached every tab says it is visible and focused, so neither can tell which tab is meant.
+ */
+export function targetOfTab(pages, tab, orders) {
+  for (const order of orders) {
+    const page = pages.find((p) => p.id === order[tab.index]);
+    if (page && page.url === tab.url) return page;
+  }
+  const same = pages.filter((p) => p.url === tab.url);
+  if (same.length === 1) return same[0];
+  throw new Error(`Could not tell which open tab is tab ${tab.index}. Select the tab with browser_tabs and try again.`);
+}
+
+async function withPageCdp(upstreamPort, targetIdHint, fn, { tabIndex = null, pick = null } = {}) {
   const targets = await httpRequestJson(upstreamPort, "/json/list");
   const pages = Array.isArray(targets)
     ? targets.filter((t) => t && t.type === "page" && t.webSocketDebuggerUrl)
     : [];
-  const target = await resolveActivePageTarget(pages, {
-    targetIdHint,
-    tabIndex,
-    probeVisibility: (page) => probePageVisibility(upstreamPort, page),
-  });
+  const target = pick
+    ? pick(pages)
+    : await resolveActivePageTarget(pages, {
+        targetIdHint,
+        tabIndex,
+        probeVisibility: (page) => probePageVisibility(upstreamPort, page),
+      });
   const parsed = new URL(target.webSocketDebuggerUrl);
   const { socket, leftover } = await connectRawWs(
     parsed.hostname,
@@ -984,6 +1002,8 @@ export function startVisualProxy(options = {}) {
   const loginDataPath = options.loginDataPath ?? process.env.LOGIN_DATA_PATH ?? "/profile/Default/Login Data";
   const filesDir = options.filesDir ?? process.env.SWARMHUB_FILES_DIR ?? "/files";
   const glideDelayMs = Number(options.glideDelayMs ?? process.env.GLIDE_DELAY_MS ?? 150);
+  // Chrome mode (the person's own Chrome): only the protected-field guard, nothing drawn or activated there.
+  const protectOnly = Boolean(options.protectOnly);
   const foregroundThrottleMs = Number(options.foregroundThrottleMs ?? process.env.FOREGROUND_THROTTLE_MS ?? 1000);
 
   const state = {
@@ -1002,6 +1022,29 @@ export function startVisualProxy(options = {}) {
 
   // Track active proxy connections so control API can broadcast overlay updates immediately.
   const activeProxies = new Set();
+  const protectedValues = new ProtectedValues();
+
+  /** Takes protected values out of a tool's texts and saved files, or says why it cannot be sure. */
+  async function handleProtect(body) {
+    const tool = typeof body?.tool === "string" ? body.tool : "";
+    const texts = Array.isArray(body?.texts) ? body.texts.map(String) : [];
+    const since = Number(body?.since) || 0;
+    const data = DATA_TOOLS.has(tool);
+    const seen = await Promise.all([...activeProxies].map((proxy) => proxy.guard.collect(since)));
+    let reason = "";
+    if (seen.some((s) => s.unmasked > 0)) reason = "a page did not take the field protection";
+    else if (data && seen.some((s) => s.unchecked > 0)) reason = "a page did not answer";
+    else if (data && seen.some((s) => s.dialog)) reason = "a dialog is open in the page";
+    for (const file of savedFiles(filesDir, texts, body?.filename, since)) {
+      try {
+        cleanFile(file, protectedValues, { data, reason });
+      } catch {
+        reason ||= "a saved file could not be read";
+      }
+    }
+    if (reason) return { ok: false, reason };
+    return { ok: true, texts: texts.map((text) => protectedValues.redact(text, { data })) };
+  }
 
   function currentOverlayInit() {
     const fresh = state.narration && Date.now() < state.narrationUntil;
@@ -1041,6 +1084,11 @@ export function startVisualProxy(options = {}) {
   async function handleFillSavedLogin(body) {
     const requestedUsername = typeof body?.username === "string" ? body.username.trim() : "";
     const tabIndex = body?.tab !== undefined && body?.tab !== null ? body.tab : null;
+    const listed = body?.listedTab;
+    const pick =
+      listed && Number.isInteger(listed.index) && typeof listed.url === "string"
+        ? (pages) => targetOfTab(pages, listed, [...activeProxies].reverse().map((proxy) => proxy.pageTargets()))
+        : null;
     return withPageCdp(
       upstreamPort,
       state.lastActiveTargetId,
@@ -1159,7 +1207,7 @@ export function startVisualProxy(options = {}) {
         username: account.username,
         filledUsername,
       };
-    }, { tabIndex });
+    }, { tabIndex, pick });
   }
 
   async function handleFileUpload(body) {
@@ -1283,32 +1331,47 @@ export function startVisualProxy(options = {}) {
     const pageSessions = new Set(isDirectPage ? [""] : []);
     const sessionTargetIds = new Map();
     const pendingSetAutoAttachIds = new Set();
-    const internalIds = new Set();
-    let internalSeq = 900_000_000;
+    const INTERNAL_FIRST = 900_000_000;
+    let internalSeq = INTERNAL_FIRST;
+    const internalReplies = new Map();
 
     function sendInternal(method, params, sessionId) {
-      if (upSocket.destroyed) return;
+      if (upSocket.destroyed) return 0;
       const id = ++internalSeq;
-      internalIds.add(id);
-      if (internalIds.size > 500) {
-        const first = internalIds.values().next().value;
-        internalIds.delete(first);
-      }
       const msg = { id, method, params };
       if (sessionId) msg.sessionId = sessionId;
       try {
         upSocket.write(encodeWsFrame(JSON.stringify(msg), 0x1, true));
-      } catch {}
+      } catch {
+        return 0;
+      }
+      return id;
     }
 
+    /** Like `sendInternal`, with Chrome's answer; `timeoutMs` 0 waits as long as the connection lives. */
+    function callInternal(method, params, sessionId, timeoutMs) {
+      return new Promise((resolve) => {
+        const id = sendInternal(method, params, sessionId);
+        if (!id) return resolve(null);
+        internalReplies.set(id, resolve);
+        if (timeoutMs > 0) {
+          setTimeout(() => {
+            if (internalReplies.delete(id)) resolve(null);
+          }, timeoutMs).unref?.();
+        }
+      });
+    }
+    const guard = new WorldGuard(callInternal, protectedValues);
+
     function installOverlay(sessionId) {
+      if (protectOnly) return;
       const script = `${buildOverlayBootstrapScript(currentOverlayInit())};\n${buildUploadInterceptorScript()}`;
       sendInternal("Page.addScriptToEvaluateOnNewDocument", { source: script }, sessionId);
       sendInternal("Runtime.evaluate", { expression: script, silent: true }, sessionId);
     }
 
     function ensureTabForeground(sid, targetId, { skipBringToFront = false, force = false } = {}) {
-      if (!targetId) return;
+      if (!targetId || protectOnly) return;
       state.lastActiveTargetId = targetId;
       const now = Date.now();
       const changed = targetId !== state.lastActivatedTargetId;
@@ -1327,6 +1390,9 @@ export function startVisualProxy(options = {}) {
     }
 
     const proxyHandle = {
+      guard,
+      /** The open pages in the order Playwright met them: its tab order. */
+      pageTargets: () => [...pageSessions].map((sid) => sessionTargetIds.get(sid)).filter(Boolean),
       evalOnActivePages(expr) {
         for (const sid of pageSessions) {
           sendInternal("Runtime.evaluate", { expression: expr, silent: true }, sid);
@@ -1356,6 +1422,7 @@ export function startVisualProxy(options = {}) {
       }
 
       const sid = typeof msg.sessionId === "string" ? msg.sessionId : "";
+      guard.used(sid);
       if (!sid && msg.method === "Target.setAutoAttach" && msg.id !== undefined && msg.id !== null) {
         pendingSetAutoAttachIds.add(msg.id);
       }
@@ -1384,7 +1451,7 @@ export function startVisualProxy(options = {}) {
         }
       }
 
-      if (msg.method === "Input.dispatchMouseEvent" && msg.params) {
+      if (msg.method === "Input.dispatchMouseEvent" && msg.params && !protectOnly) {
         const { type, x, y, button } = msg.params;
         if (typeof x === "number" && typeof y === "number") {
           if (type === "mouseMoved") {
@@ -1461,10 +1528,13 @@ export function startVisualProxy(options = {}) {
         try {
           msg = JSON.parse(payload.toString("utf8"));
         } catch {}
-        if (msg && typeof msg.id === "number" && internalIds.has(msg.id)) {
-          internalIds.delete(msg.id);
-          return; // Swallow responses to our injected overlay commands.
+        if (msg && typeof msg.id === "number" && msg.id > INTERNAL_FIRST && msg.id <= internalSeq) {
+          internalReplies.get(msg.id)?.(msg);
+          internalReplies.delete(msg.id);
+          return; // Swallow responses to our own commands.
         }
+        // Before Playwright hears of a new world, so the field protection runs there first.
+        if (msg && guard.see(msg)) return;
         if (msg && !msg.sessionId && msg.id !== undefined && msg.id !== null && pendingSetAutoAttachIds.has(msg.id)) {
           pendingSetAutoAttachIds.delete(msg.id);
         }
@@ -1524,6 +1594,8 @@ export function startVisualProxy(options = {}) {
       if (closed) return;
       closed = true;
       activeProxies.delete(proxyHandle);
+      for (const resolve of internalReplies.values()) resolve(null);
+      internalReplies.clear();
       clientSocket.destroy();
       upSocket.destroy();
     }
@@ -1558,7 +1630,7 @@ export function startVisualProxy(options = {}) {
     let size = 0;
     for await (const chunk of req) {
       size += chunk.length;
-      if (size > 64 * 1024) {
+      if (size > (req.url === "/protect" ? 64 * 1024 * 1024 : 64 * 1024)) {
         return sendJson(413, { ok: false, error: "Payload too large" });
       }
       chunks.push(chunk);
@@ -1571,6 +1643,15 @@ export function startVisualProxy(options = {}) {
         return sendJson(400, { ok: false, error: "Invalid JSON" });
       }
     }
+
+    if (req.url === "/protect") {
+      try {
+        return sendJson(200, await handleProtect(body));
+      } catch {
+        return sendJson(500, { ok: false, reason: "the check failed" });
+      }
+    }
+    if (protectOnly) return sendJson(404, { ok: false, error: "Not found" });
 
     if (req.url === "/narrate") {
       const explicit = body?.explicit !== false;
