@@ -430,8 +430,7 @@ private struct ChatTranscriptRows: View {
             if bot.messages.isEmpty && bot.grokHistoryCount == 0 { ChatWelcome(bot: bot) }
             if bot.showsReleaseNotesExample && !bot.isDemo && bot.backend == .herdr {
                 FirstTaskChoices(entry: store.drafts.entry(for: bot.id), intake: store.attachmentIntake(for: bot.id),
-                                 server: store.herdrServer(for: bot),
-                                 openIntegrations: { store.place = .integrations }) { store.draftFirstTask($0, for: bot) }
+                                 server: store.herdrServer(for: bot)) { store.draftFirstTask($0, for: bot) }
             } else if bot.showsReleaseNotesExample {
                 ReleaseNotesExampleButton(entry: store.drafts.entry(for: bot.id)) {
                     store.drafts.set(ReleaseNotesExample.prompt, for: bot.id)
@@ -498,6 +497,7 @@ private struct ChatTranscriptRows: View {
                 }
             }
             if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
+            if !viewport.hasLater { AfterFirstAnswer(bot: bot) }
             if bot.backend == .herdr, !bot.isReadOnlyArchive, !viewport.hasLater, !viewport.hasMountedLater, viewport.mountedRange.upperBound >= shown.count {
                 HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), inTranscript: true)
                     .padding(.horizontal, 16)

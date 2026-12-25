@@ -54,8 +54,9 @@ struct SetupFlow: Equatable {
     enum Step: String, CaseIterable, Equatable {
         case welcome, herdr, ais, mainBot, moreBots, projects
 
-        /// The four core steps shown in the top step indicator.
-        static let coreSteps: [Step] = [.welcome, .herdr, .ais, .mainBot]
+        /// The steps everyone goes through, shown at the top of the window. The bot's own screen, more bots and
+        /// projects are only shown to a person who asks for them (or whose server already has bots).
+        static let coreSteps: [Step] = [.welcome, .herdr, .ais]
 
         /// Whether this step can be skipped without blocking setup completion.
         var isOptional: Bool { self == .moreBots || self == .projects }
@@ -261,12 +262,12 @@ struct SetupFlow: Equatable {
         }
     }
 
-    /// Progress state for each of the four core steps in the wizard's top step bar.
+    /// Progress state for each of the core steps in the wizard's top step bar.
     func progressState(for candidate: Step) -> StepProgressState {
         guard let candidateIndex = Step.coreSteps.firstIndex(of: candidate) else {
             return step == candidate ? .current : .upcoming
         }
-        if step.isOptional { return .completed }
+        if step.isOptional || step == .mainBot { return .completed }
         if candidateIndex < stepIndex { return .completed }
         if candidateIndex == stepIndex { return .current }
         return .upcoming
@@ -295,6 +296,16 @@ struct SetupFlow: Equatable {
             let defaultAddress = HerdrServerDraft(kind: .address).address
             return (typed.isEmpty || typed == defaultAddress) ? nil : problem
         }
+    }
+
+    /// The short way from "Your AI" into the chat: the first bot with its suggested name on the AI that is ready. nil
+    /// while no AI is ready, and on a server that already has bots, where the person says which one is the main bot.
+    var quickStart: (bot: String, ai: String)? {
+        guard step == .ais, herdrBots.isEmpty else { return nil }
+        var next = self
+        next.apply(.advance)
+        guard next.step == .mainBot, next.mainBotReady, let offer = next.herdrOffer, let program = offer.program(next.mainBot.template) else { return nil }
+        return (next.mainBotName, offer.label(program))
     }
 
     /// Skips an optional step (clearing any unsubmitted optional choices on that step) and advances if another step follows.

@@ -13,8 +13,9 @@ struct SetupAIsStep: View {
         if flow.aiOfferNeedsRefresh { return WizardCopy.aiRefreshFailed }
         if flow.aiMutationWorking { return WizardCopy.aiState(.working) }
         let rows = flow.assignmentAIRows
+        if rows.contains(where: { $0.state == .signedIn }), let start = flow.quickStart { return WizardCopy.quickStart(start.bot, ai: start.ai) }
         if let signedIn = rows.first(where: { $0.state == .signedIn }) { return WizardCopy.aiDetected(signedIn.name) }
-        return rows.isEmpty ? WizardCopy.aiMissing : WizardCopy.aiUnverified
+        return rows.isEmpty ? WizardCopy.aiNeedOne : WizardCopy.aiUnverified
     }
 
     /// What the buttons do (`SetupView`): install, add, sign in and update one AI, and read them all again.
@@ -25,20 +26,45 @@ struct SetupAIsStep: View {
     var update: (HerdrAIRow) -> Void = { _ in }
     var checkUpdates: (() -> Void)? = nil
     var unavailableMutations: Set<HerdrAIRow.Mutation> = []
+    var exploreSamples: (() -> Void)? = nil
+    @State private var showOthers = false
+    @State private var showNoAccount = false
+    @State private var showDone = false
+
+    /// What is in view and what is folded: every AI that is ready, busy or needs a look; with none ready, also the one
+    /// that is the fewest steps away. The server's order decides between equals.
+    static func split(_ rows: [HerdrAIRow]) -> (shown: [HerdrAIRow], others: [HerdrAIRow]) {
+        func busyOrFailed(_ row: HerdrAIRow) -> Bool {
+            if case .failed = row.state { return true }
+            return row.state == .working || row.state == .checking || row.needsPreparationRetry || row.preparationUnverified || row.updateStatus != nil
+        }
+        var shown = Set(rows.filter { $0.usable || busyOrFailed($0) }.map(\.id))
+        if shown.isEmpty, let nearest = rows.enumerated().min(by: { (distance($0.element), $0.offset) < (distance($1.element), $1.offset) }) { shown = [nearest.element.id] }
+        return (rows.filter { shown.contains($0.id) }, rows.filter { !shown.contains($0.id) })
+    }
+
+    /// How far an AI is from answering, by what this window can do for it.
+    private static func distance(_ row: HerdrAIRow) -> Int {
+        switch row.state {
+        case .signedOut(canSignIn: true), .unknown(canSignIn: true): 0
+        case .notAdded where row.canAdd: 1
+        case .notInstalled(canInstall: true, _): 2
+        default: 3
+        }
+    }
 
     var body: some View {
         VStack(spacing: 22) {
-            HeroHeader(title: WizardCopy.aiTitle, detail: WizardCopy.aiIntro(flow.herdrServer?.name ?? "")) {
+            HeroHeader(title: WizardCopy.aiTitle, detail: WizardCopy.aiIntro) {
                 SymbolTile(symbol: "sparkles", colour: AppColor.plum, size: 60)
             }
             VStack(alignment: .leading, spacing: 8) {
                 if let rows = flow.aiRows?.map({ $0.blocking(unavailableMutations) }) {
-                    if !rows.isEmpty {
-                        let guidance = Self.guidance(for: flow, reading: reading)
+                    let guidance = Self.guidance(for: flow, reading: reading)
+                    if flow.aisReady || flow.aiOfferNeedsRefresh {
                         let tone: SetupInlineBanner.Tone = flow.aiOfferNeedsRefresh ? .caution : (flow.aisReady ? .good : .neutral)
                         let symbol = flow.aiOfferNeedsRefresh ? "exclamationmark.triangle.fill" : (flow.aisReady ? "checkmark.circle.fill" : "sparkles")
                         SetupInlineBanner(symbol: symbol, text: guidance, tone: tone)
-                            .onChange(of: guidance, initial: true) { _, value in AccessibilityNotification.Announcement(value).post() }
                     }
                     if rows.isEmpty { StatusCard(kind: .warning, title: WizardCopy.noAIsTitle, detail: WizardCopy.noAIsDetail) }
                     if rows.isEmpty || !unavailableMutations.isEmpty || rows.contains(where: \.needsWorkspaceUpdate) {
@@ -47,16 +73,29 @@ struct SetupAIsStep: View {
                         }
                         SettingsPaneButton(title: "Software Update…", pane: .updates)
                     }
-                    ForEach(rows) { row in
-                        SetupAIRowView(row: row, install: install, add: add, signIn: signIn, update: update)
-                            .disabled(flow.aiOfferNeedsRefresh || flow.aiMutationWorking)
-                    }
-                    HStack(spacing: 8) {
-                        if flow.aisReady {
-                            Text(WizardCopy.aiReadyNote)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    let parts = Self.split(rows)
+                    list(parts.shown, first: !flow.aisReady)
+                        .onChange(of: guidance, initial: true) { _, value in AccessibilityNotification.Announcement(value).post() }
+                    VStack(alignment: .leading, spacing: 12) {
+                        if !parts.others.isEmpty {
+                            QuietFold(title: WizardCopy.aiOthers, isOpen: $showOthers) { VStack(spacing: 8) { list(parts.others) } }
                         }
+                        if !rows.isEmpty, !flow.aisReady {
+                            QuietFold(title: WizardCopy.aiNoAccount, isOpen: $showNoAccount) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(WizardCopy.aiNoAccountDetail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                    if let exploreSamples { Button(SetupCopy.sampleLink, action: exploreSamples) }
+                                }
+                            }
+                        }
+                        // What setting this Mac up did, in the service's own sentences.
+                        if let did = flow.localReport?.did, !did.isEmpty {
+                            QuietFold(title: WizardCopy.whatWasDone, isOpen: $showDone) {
+                                Text(did.joined(separator: "\n")).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }.padding(.top, 8)
+                    HStack(spacing: 8) {
                         Spacer()
                         if let checkUpdates, rows.contains(where: { $0.canUpdate || $0.installedVersion != nil }) {
                             Button(WizardCopy.aiCheckUpdates, action: checkUpdates).controlSize(.small)
@@ -71,6 +110,14 @@ struct SetupAIsStep: View {
             }.frame(maxWidth: AppleMetrics.column)
         }
     }
+
+    /// `first`: the first of them is the one thing to do on this step, so its button is the prominent one.
+    private func list(_ rows: [HerdrAIRow], first: Bool = false) -> some View {
+        ForEach(rows) { row in
+            SetupAIRowView(row: row, install: install, add: add, signIn: signIn, update: update, prominent: first && row.id == rows.first?.id)
+                .disabled(flow.aiOfferNeedsRefresh || flow.aiMutationWorking)
+        }
+    }
 }
 
 /// One AI: its mark, its name, how it stands in a few words, and the one thing to do next.
@@ -80,6 +127,7 @@ struct SetupAIRowView: View {
     let add: (HerdrAIRow) -> Void
     let signIn: (HerdrAIRow) -> Void
     var update: (HerdrAIRow) -> Void = { _ in }
+    var prominent = false
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
@@ -107,7 +155,7 @@ struct SetupAIRowView: View {
                 Button(WizardCopy.aiUpdate) { update(row) }
                     .accessibilityLabel(WizardCopy.aiUpdateAccessibility(row.name, to: target))
             }
-            action
+            if prominent { action.buttonStyle(.appleProminent) } else { action }
         }
         .padding(.horizontal, 14).padding(.vertical, 10).appleCard(padding: 0)
         .accessibilityElement(children: .contain).accessibilityLabel(row.name + ": " + status)

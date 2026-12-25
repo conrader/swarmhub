@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// Visual step progression bar pinned at the top of the setup wizard.
-/// Shows the four core steps (Where, Connect, Your AIs, Main bot) with completed checkmarks,
-/// active accent highlight, and a quiet Optional pill when on More bots or Projects.
+/// Shows the steps everyone goes through with completed checkmarks and the current one marked, and a quiet pill on the
+/// screens after them: the bot's own, More bots and Projects.
 struct SetupStepIndicator: View {
     let flow: SetupFlow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -16,7 +16,7 @@ struct SetupStepIndicator: View {
                     connector(completed: state == .completed)
                 }
             }
-            if flow.step.isOptional {
+            if !SetupFlow.Step.coreSteps.contains(flow.step) {
                 optionalBadge
                     .padding(.leading, 10)
                     .transition(.opacity)
@@ -77,7 +77,7 @@ struct SetupStepIndicator: View {
     }
 
     private var optionalBadge: some View {
-        Text(WizardCopy.optionalBadge)
+        Text(flow.step == .mainBot ? WizardCopy.mainStep : WizardCopy.optionalBadge)
             .font(.caption2.weight(.semibold))
             .foregroundStyle(.secondary)
             .padding(.horizontal, 8)

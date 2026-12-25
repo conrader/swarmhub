@@ -182,7 +182,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
 @Test func theWizardsWordsArePlain() throws {
     let lower = WizardCopy.all.map { $0.lowercased() }
     for word in ["token", "mock", "keychain", "template"] { #expect(!lower.contains { $0.contains(word) }, "the wizard says \(word)") }
-    #expect(WizardCopy.steps.count == 5 && WizardCopy.stepLabel(3) == "Step 4 of 5: Main bot" && WizardCopy.stepLabel(2) == "Step 3 of 5: Your AIs" && !WizardCopy.all.contains(""))
+    #expect(WizardCopy.steps.count == SetupFlow.Step.coreSteps.count && WizardCopy.stepLabel(2) == "Step 3 of 3: Your AI" && !WizardCopy.all.contains(""))
     for word in ["terminal", "shell", "command line"] { #expect(!lower.contains { $0.contains(word) }, "the wizard sends nobody to a \(word)") }
     #expect(WizardCopy.addBots(1) == "Add 1 bot" && WizardCopy.createBots(3) == "Create 3 bots" && WizardCopy.canRun("One", count: 1) == "Your bots can run on One.")
     // The wizard's views take their words from the copy enums, like the rest of the setup window.
@@ -406,7 +406,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(SetupAIsStep.guidance(for: flow, reading: false) == WizardCopy.aiUnverified)
     flow.apply(.aiRows([unknown, readyWizardAIs[1]]))
     #expect(flow.assignmentAIRows.map(\.id) == ["two", "one"])
-    #expect(SetupAIsStep.guidance(for: flow, reading: false) == WizardCopy.aiDetected(programTwo.name))
+    #expect(SetupAIsStep.guidance(for: flow, reading: false) == WizardCopy.quickStart(WizardCopy.suggestedName, ai: programTwo.name))
     #expect(SetupAIsStep.guidance(for: flow, reading: true) == WizardCopy.aiChecking)
     flow.apply(.aiOfferRefreshFailed)
     #expect(SetupAIsStep.guidance(for: flow, reading: false) == WizardCopy.aiRefreshFailed)
@@ -417,7 +417,6 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(flow.progressState(for: .welcome) == .current)
     #expect(flow.progressState(for: .herdr) == .upcoming)
     #expect(flow.progressState(for: .ais) == .upcoming)
-    #expect(flow.progressState(for: .mainBot) == .upcoming)
     #expect(!flow.canSkipStep)
 
     flow.apply(.pickHerdr(.ssh))
@@ -440,7 +439,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(flow.readyAICount == 2 && flow.signedInAICount == 1)
 
     flow.apply(.advance)
-    #expect(flow.step == .mainBot && flow.progressState(for: .ais) == .completed && flow.progressState(for: .mainBot) == .current)
+    #expect(flow.step == .mainBot && SetupFlow.Step.coreSteps.allSatisfy { flow.progressState(for: $0) == .completed }, "the bot's own screen comes after the steps everyone goes through")
     flow.mainBot.name = "Ada"
     flow.mainBot.instructions = "Keep answers crisp."
     flow.apply(.advance)
@@ -517,4 +516,72 @@ private func throughAIs(_ flow: inout SetupFlow) {
     for word in ["token", "mock", "keychain", "template", "terminal", "shell", "command line"] {
         #expect(!lower.contains { $0.contains(word) }, "ManagedHosting says \(word)")
     }
+}
+
+/// The short way: with an AI ready, "Your AI" can end in the chat with the suggested bot; nothing has to be typed.
+@MainActor @Test func aReadyAIIsEnoughForTheFirstBot() throws {
+    var flow = SetupFlow(); flow.apply(.pickHerdr(.ssh)); flow.herdr.sshDestination = "box.example.com"
+    flow.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: serverOffer)))
+    #expect(flow.quickStart == nil)
+    flow.apply(.advance)
+    #expect(flow.quickStart == nil, "the AIs are still being read")
+    var rows = readyWizardAIs; rows[0].state = .signedOut(canSignIn: true); rows[1].state = .signedOut(canSignIn: true)
+    flow.apply(.aiRows(rows))
+    #expect(flow.quickStart == nil, "no AI is signed in: no bot is promised")
+    rows[1].state = .signedIn; flow.apply(.aiRows(rows))
+    let start = try #require(flow.quickStart)
+    #expect(start.bot == WizardCopy.suggestedName && start.ai == serverOffer.label(programTwo) && flow.step == .ais, "asking changes nothing")
+    flow.apply(.advance)
+    let store = wizardStore()
+    let bot = try store.commitSetupWizard(server: flow.herdrServer, key: nil, main: flow.mainBot, more: flow.moreChosen, offer: flow.herdrOffer, aiRows: flow.assignmentAIRows)
+    #expect(store.bots.count == 1 && bot.name == start.bot && store.herdrTemplate(for: bot) == "two")
+    #expect(!store.startsHerdrHelpers(bot) && store.herdrAsksFirst(bot), "nothing is allowed that the person did not choose")
+    // A server that already has bots asks which one is the main bot.
+    var known = SetupFlow(); known.apply(.pickHerdr(.ssh)); known.herdr.sshDestination = "box.example.com"
+    known.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: serverOffer), bots: [HerdrSetupBot(id: UUID(), name: "Research", isMain: false)]))
+    known.apply(.advance); known.apply(.aiRows(readyWizardAIs))
+    #expect(known.aisReady && known.quickStart == nil)
+}
+
+@MainActor @Test func yourAIShowsTheNearestOneAndFoldsTheRest() {
+    func row(_ id: String, _ state: HerdrAIRow.State, template: String? = nil) -> HerdrAIRow { HerdrAIRow(id: id, name: id, template: template, state: state) }
+    let manual = row("a", .notInstalled(canInstall: false, how: "By hand.")), install = row("b", .notInstalled(canInstall: true, how: "")), other = row("c", .notInstalled(canInstall: true, how: ""))
+    let out = row("d", .signedOut(canSignIn: true), template: "d"), signedIn = row("e", .signedIn, template: "e"), failed = row("f", .failed("No answer."))
+    #expect(SetupAIsStep.split([manual, install, other]).shown.map(\.id) == ["b"], "one that can be installed here, in the server's order")
+    #expect(SetupAIsStep.split([manual, install, out]).shown.map(\.id) == ["d"], "a sign-in is nearer than an installation")
+    #expect(SetupAIsStep.split([install, out, signedIn, failed]).shown.map(\.id) == ["e", "f"], "what is ready and what went wrong are never folded")
+    let all = [manual, install, other, out, signedIn, failed], parts = SetupAIsStep.split(all)
+    #expect(Set((parts.shown + parts.others).map(\.id)) == Set(all.map(\.id)), "every AI stays reachable")
+    #expect(SetupAIsStep.split([]).shown.isEmpty)
+}
+
+@Test func aStoppedServiceOnThisMacCanBeSetUpAgain() throws {
+    let local = HerdrServerDraft(kind: .local), here = try #require(local.server(id: ""))
+    let stopped = HerdrSetupOutcome.failed(HerdrSetupProblem.noCore.line(for: here))
+    #expect(SetupView.canRepair(stopped, draft: local, installed: true))
+    #expect(!SetupView.canRepair(stopped, draft: local, installed: false), "nothing of ours is on this Mac")
+    #expect(!SetupView.canRepair(.failed(HerdrSetupProblem.wrongKey.line(for: here)), draft: local, installed: true), "a refused key is never set up over")
+    #expect(!SetupView.canRepair(stopped, draft: HerdrServerDraft(kind: .ssh), installed: true))
+}
+
+@MainActor @Test func whatWasLeftOutComesAfterTheFirstAnswer() {
+    let bot = Bot(name: "Ada", backend: .herdr)
+    #expect(!AfterFirstAnswer.shows(for: bot, among: [bot]))
+    bot.messages = [ChatMessage(role: .user, content: "Hello")]
+    #expect(!AfterFirstAnswer.shows(for: bot, among: [bot]), "not while the answer is awaited")
+    bot.messages.append(ChatMessage(role: .assistant, content: "Hello."))
+    #expect(AfterFirstAnswer.shows(for: bot, among: [bot]))
+    #expect(!AfterFirstAnswer.shows(for: bot, among: [bot, Bot(name: "Second", backend: .herdr)]))
+    bot.messages.append(ChatMessage(role: .user, content: "More"))
+    #expect(!AfterFirstAnswer.shows(for: bot, among: [bot]))
+}
+
+@Test func theFirstRunSpeaksEveryLanguage() {
+    for locale in L10n.supportedLocales where locale != "en" {
+        for key in ["Where should your bots run?", "Set up this Mac", "Connect one AI", "Start Chatting", "I don’t have an AI account", "What next?"] {
+            #expect(L10n.tr(key, locale: locale) != key, "\(key) is not translated in \(locale)")
+        }
+        #expect(L10n.tr("Your first bot is called %@ and uses %@. You can change both later.", "Ada", "One", locale: locale).contains("Ada"))
+    }
+    #expect(!ManagedHosting.isAvailable || ManagedHosting.defaultProvisioningState == .readyToLaunch)
 }
