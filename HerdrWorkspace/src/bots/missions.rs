@@ -710,6 +710,7 @@ fn has_urgent_work_since(db: &rusqlite::Connection, since_ms: Option<i64>) -> ru
                 SELECT 1 FROM bot_todo_cleanup_added a
                 WHERE a.todo_id = t.id AND t.status = 'queued' AND t.updated_ms = a.created_ms
             )
+            AND NOT (t.status = 'queued' AND EXISTS (SELECT 1 FROM bot_todo_waits w WHERE w.todo_id = t.id))
             AND NOT EXISTS (
                 SELECT 1 FROM bot_todo_deps d
                 JOIN bot_todos dep ON dep.id = d.depends_on_id
@@ -748,6 +749,7 @@ fn bot_has_urgent_todo(db: &rusqlite::Connection, bot_id: &str) -> rusqlite::Res
                 SELECT 1 FROM bot_todo_cleanup_added a
                 WHERE a.todo_id = t.id AND t.status = 'queued' AND t.updated_ms = a.created_ms
             )
+            AND NOT (t.status = 'queued' AND EXISTS (SELECT 1 FROM bot_todo_waits w WHERE w.todo_id = t.id))
             AND (upper(t.title) LIKE '%P0%' OR upper(t.title) LIKE '%P1%'
                  OR upper(coalesce(t.detail, '')) LIKE '%P0%' OR upper(coalesce(t.detail, '')) LIKE '%P1%'
                  OR upper(t.title) LIKE '%URGENT%')",
@@ -979,6 +981,7 @@ fn new_delta_for_bot(
                    SELECT 1 FROM bot_todo_cleanup_added a
                    WHERE a.todo_id = t.id AND t.status = 'queued' AND t.updated_ms = a.created_ms
                )
+               AND NOT (t.status = 'queued' AND EXISTS (SELECT 1 FROM bot_todo_waits w WHERE w.todo_id = t.id))
                AND NOT EXISTS (
                    SELECT 1 FROM bot_todo_deps d
                    JOIN bot_todos dep ON dep.id = d.depends_on_id
@@ -1040,10 +1043,11 @@ fn in_review_todos_for_bot(
 
 fn open_non_helper_todos_count(db: &rusqlite::Connection, bot_id: &str) -> rusqlite::Result<i64> {
     db.prepare_cached(
-        "SELECT count(*) FROM bot_todos
+        "SELECT count(*) FROM bot_todos t
          WHERE bot = ?1
            AND coalesce(source, 'bot') != 'helper'
-           AND status IN ('queued','in_progress')",
+           AND status IN ('queued','in_progress')
+           AND NOT (t.status = 'queued' AND EXISTS (SELECT 1 FROM bot_todo_waits w WHERE w.todo_id = t.id))",
     )?
     .query_row([bot_id], |r| r.get(0))
 }
@@ -1133,6 +1137,7 @@ fn stale_todos_for_bot(
                    SELECT 1 FROM bot_todo_cleanup_added a
                    WHERE a.todo_id = t.id AND t.status = 'queued' AND t.updated_ms = a.created_ms
                )
+               AND NOT (t.status = 'queued' AND EXISTS (SELECT 1 FROM bot_todo_waits w WHERE w.todo_id = t.id))
                AND (
                    (t.status IN ('queued', 'in_progress') AND t.updated_ms < ?2)
                    OR (?4 = 0 AND t.status = 'in_progress' AND t.updated_ms < ?3)
@@ -1166,6 +1171,7 @@ fn ready_todos_for_bot(db: &rusqlite::Connection, bot_id: &str) -> rusqlite::Res
                    SELECT 1 FROM bot_todo_cleanup_added a
                    WHERE a.todo_id = t.id AND t.status = 'queued' AND t.updated_ms = a.created_ms
                )
+               AND NOT (t.status = 'queued' AND EXISTS (SELECT 1 FROM bot_todo_waits w WHERE w.todo_id = t.id))
                AND NOT EXISTS (
                    SELECT 1 FROM bot_todo_deps d
                    JOIN bot_todos dep ON dep.id = d.depends_on_id
@@ -4649,6 +4655,14 @@ mod tests {
             // QueuedBot: one fresh queued (12h) and one stale queued (30h).
             mk_todo("QueuedBot", "Fresh queued", "queued", 12);
             mk_todo("QueuedBot", "Stale queued 30h", "queued", 30);
+            // One that waits is neither open work nor stale, however old it is.
+            mk_todo("QueuedBot", "P0 waits for Alice 90h", "queued", 90);
+            db.execute(
+                "INSERT INTO bot_todo_waits(todo_id, what, next_text, next_ms, since_ms)
+                 VALUES (last_insert_rowid(), 'Alice', '2099-01-01', ?1, ?2)",
+                params![now + HOUR, now - 90 * HOUR],
+            )
+            .unwrap();
 
             // InProgBot: one fresh in_progress (4h) and one stale in_progress (8h, no helper/handoff).
             mk_todo("InProgBot", "Fresh in_progress", "in_progress", 4);

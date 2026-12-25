@@ -968,7 +968,21 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             id: required_id(args, "id")?,
             reason: required_str(args, "reason")?.to_owned(),
         },
-        "todo_dismiss" => cli::Ask::TodoDismiss { id: required_id(args, "id")? },
+        "todo_dismiss" => cli::Ask::TodoDismiss {
+            id: required_id(args, "id")?,
+            reason: optional_todo_arg(args, "reason")?,
+        },
+        "todo_wait" => cli::Ask::TodoWait {
+            id: required_id(args, "id")?,
+            what: optional_todo_arg(args, "for")?.ok_or("Argument `for` is required.")?,
+            next: optional_todo_arg(args, "next")?.ok_or("Argument `next` is required.")?,
+        },
+        "todo_edit" => cli::Ask::TodoEdit {
+            id: required_id(args, "id")?,
+            title: optional_todo_arg(args, "title")?,
+            detail: optional_todo_arg(args, "detail")?,
+            eta: optional_todo_arg(args, "eta")?,
+        },
         "board_post" => {
             let suggested_bots = match args.get("suggested_bots") {
                 None | Some(Value::Null) => Vec::new(),
@@ -1851,10 +1865,10 @@ fn tool_definitions_for(
         },
         {
             "name": "todo_dismiss",
-            "description": "Dismiss a task that no longer needs attention.",
+            "description": "Dismiss a task that no longer needs attention. Say why in `reason`.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"id": {"type": "integer", "minimum": 1}},
+                "properties": {"id": {"type": "integer", "minimum": 1}, "reason": {"type": "string"}},
                 "required": ["id"],
                 "additionalProperties": false
             }
@@ -2755,6 +2769,7 @@ fn tool_definitions_for(
             .unwrap()
             .extend(crate::episodic_memory::mcp_definitions());
     }
+    tools.as_array_mut().unwrap().extend(super::todo_waits::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::gcal_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::gdrive_integration::tool_definitions());
     tools.as_array_mut().unwrap().extend(crate::gmail_integration::mcp_definitions_for_caps(
@@ -2925,7 +2940,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 123);
+        assert_eq!(tools.len(), 125);
 
         let listed_none = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
@@ -2942,7 +2957,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(none_names.len(), 117);
+        assert_eq!(none_names.len(), 119);
         for omitted in [
             "gmail_search",
             "gmail_read",
@@ -2969,7 +2984,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 118);
+        assert_eq!(draft_names.len(), 120);
         assert!(draft_names.contains(&"gmail_draft"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
@@ -2990,7 +3005,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 119);
+        assert_eq!(send_only_names.len(), 121);
         assert!(send_only_names.contains(&"gmail_draft"));
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
@@ -3006,6 +3021,8 @@ mod tests {
             "playbook_disable",
             "todo_add_plan",
             "todo_review",
+            "todo_wait",
+            "todo_edit",
             "gcal_calendars",
             "gcal_events",
             "gcal_freebusy",
@@ -3307,7 +3324,18 @@ mod tests {
             ),
             ("todo_done", json!({"id":8}), TodoDone { id: 8 }),
             ("todo_fail", json!({"id":8,"reason":"Blocked"}), TodoFail { id: 8, reason: "Blocked".into() }),
-            ("todo_dismiss", json!({"id":8}), TodoDismiss { id: 8 }),
+            ("todo_dismiss", json!({"id":8}), TodoDismiss { id: 8, reason: None }),
+            ("todo_dismiss", json!({"id":8,"reason":"Obsolete"}), TodoDismiss { id: 8, reason: Some("Obsolete".into()) }),
+            (
+                "todo_wait",
+                json!({"id":8,"for":"Alice's answer","next":"2031-05-04"}),
+                TodoWait { id: 8, what: "Alice's answer".into(), next: "2031-05-04".into() },
+            ),
+            (
+                "todo_edit",
+                json!({"id":8,"detail":"New words"}),
+                TodoEdit { id: 8, title: None, detail: Some("New words".into()), eta: None },
+            ),
             (
                 "board_post",
                 json!({
@@ -3395,6 +3423,8 @@ mod tests {
             ("todo_start", json!({"id":8,"force":"true"})),
             ("todo_done", json!({"id":0})),
             ("todo_fail", json!({"id":8})),
+            ("todo_wait", json!({"id":8,"for":"Alice"})),
+            ("todo_wait", json!({"id":8,"next":"2031-05-04"})),
         ] {
             assert!(parse_tool_call(name, &args).is_err());
         }

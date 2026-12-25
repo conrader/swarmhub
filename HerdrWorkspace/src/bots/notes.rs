@@ -220,7 +220,7 @@ pub(crate) fn standing_with_playbooks(
         ));
     }
     note.push_str(&format!(
-        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan`. Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Verify and close your own work with `todo_done`, use `todo_dismiss` for obsolete work, `todo_review` only for a check by a named bot, Jarvis or review helper, never the person, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain. Once daily when idle with open Todos, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
+        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan`. Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Verify and close your own work with `todo_done`, use `todo_dismiss` for obsolete work, `todo_review` only for a check by a named bot, Jarvis or review helper, never the person, `todo_wait` with what for and the next check date when it must wait, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain. Once daily when idle with open Todos, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
     ));
     note.push_str("\n- Given a secret or asked to remember one? Run `vault request` or `vault propose` AND `playbook_upsert` now. Chrome/Vault key names only, never values. `playbook_verify` after success.");
     note.push_str("\n- Board: `board_list`/`board_claim` for unrouted messages, `wait_register` for expected ones (no secrets/private content).");
@@ -425,6 +425,7 @@ pub(crate) fn todo_context_excluding(
     exclude_ids: &[i64],
 ) -> rusqlite::Result<String> {
     const SHOWN: usize = 6;
+    const WAITING_SHOWN: usize = 3;
     let mut items = super::todos::open_local(db, bot, 200)?;
     if !exclude_ids.is_empty() {
         items.retain(|t| !exclude_ids.contains(&t.id));
@@ -432,6 +433,11 @@ pub(crate) fn todo_context_excluding(
     if items.is_empty() {
         return Ok(String::new());
     }
+    let short = |value: &str, budget: usize| {
+        let single = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        super::rotation::clip_bytes(&single, budget)
+    };
+    let (waiting, items): (Vec<_>, Vec<_>) = items.into_iter().partition(|todo| todo.waiting.is_some());
     let mut text = format!("{TODO_LEAD} (use `todo_list` for the queue):");
     let blocked = items
         .iter()
@@ -441,10 +447,6 @@ pub(crate) fn todo_context_excluding(
         .iter()
         .filter(|todo| todo.status != "queued" || !todo.is_blocked());
     for todo in ready.take(SHOWN) {
-        let short = |value: &str, budget: usize| {
-            let single = value.split_whitespace().collect::<Vec<_>>().join(" ");
-            super::rotation::clip_bytes(&single, budget)
-        };
         text.push_str(&format!(
             "\n- #todo-{} [{}] {}",
             todo.id,
@@ -467,6 +469,12 @@ pub(crate) fn todo_context_excluding(
     }
     if items.len() - blocked > SHOWN {
         text.push_str("\n- More open tasks are available via `todo_list`.");
+    }
+    if !waiting.is_empty() {
+        text.push_str(&format!("\nWaiting ({}), not open work:", waiting.len()));
+        for todo in waiting.iter().take(WAITING_SHOWN) {
+            text.push_str(&format!("\n- {}", short(&super::todo_waits::line(todo, &short(&todo.title, 60)), 180)));
+        }
     }
     Ok(super::rotation::clip_bytes(
         &crate::secret_mask::mask(&text),

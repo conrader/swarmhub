@@ -12,7 +12,7 @@
 //! 5. Failed `helper_followups` outbox rows are retried once with a 30-minute deadline and their linked todo
 //!    is marked ready (`queued`) for the next wake.
 
-use super::{Ctx, notes, rules, todos};
+use super::{Ctx, notes, rules, todo_waits, todos};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 
@@ -20,6 +20,7 @@ pub(crate) const BOOT_TODOS_LEAD: &str = "[Open Todos from DB]";
 pub(crate) const BOOT_TODOS_MAX_BYTES: usize = 1_200;
 const BOOT_TODOS_MAX_ITEMS: usize = 12;
 const BOOT_TITLE_MAX_BYTES: usize = 80;
+const BOOT_WAITING_MAX_ITEMS: usize = 3;
 
 pub(crate) const STEER_SETTLE_GRACE_MS: i64 = 3 * 1_000;
 pub(crate) const HELPER_FOLLOWUP_RETRY_DEADLINE_MS: i64 = 30 * 60 * 1_000;
@@ -404,34 +405,57 @@ fn looks_like_short_task(raw: &str, normalized: &str) -> bool {
     tokens.len() >= 2 && tokens.iter().any(|t| t.chars().count() >= 4)
 }
 
-fn topic_matches_todo(msg_raw: &str, msg_stems: &HashSet<String>, msg_refs: &HashSet<String>, todo: &todos::BotTodo) -> bool {
-    let todo_text = match &todo.detail {
-        Some(detail) => format!("{} {}", todo.title, detail),
-        None => todo.title.clone(),
+/// Words that turn up in the Todos of any bot and so say nothing about which one is meant (as stems).
+const EVERYDAY_STEMS: &[&str] = &[
+    "bots", "todo", "todos", "task", "tasks", "agent", "agents", "progra", "server", "person", "messag",
+    "projec", "apps", "applic", "boty", "botów", "botow", "botom", "botami", "zadani", "zadań", "zadan",
+    "agenta", "agenci", "serwer", "wiadom", "aplika",
+];
+
+/// The open Todo a message is clearly about, if there is exactly one best match. Only the title counts:
+/// the detail also holds words SwarmHub wrote and every message attached earlier, so each of them would
+/// make the next unrelated one match.
+fn clear_topic_match(raw: &str, normalized: &str, open: &[&todos::BotTodo]) -> Option<i64> {
+    let topic = |text: &str| -> HashSet<String> {
+        content_stems(text).into_iter().filter(|stem| !EVERYDAY_STEMS.contains(&stem.as_str())).collect()
     };
-    if !msg_refs.is_empty() {
-        let todo_refs = extract_numeric_refs(&todo_text);
-        if msg_refs.iter().any(|r| todo_refs.contains(r)) {
-            return true;
+    let message = topic(raw);
+    // "Co z migracją?" asks about the one thing it names. "Uruchom Safari" is an order of its own.
+    let asks_about_one = message.len() == 1
+        && raw.trim().chars().count() <= 45
+        && (raw.contains('?') || !normalized.split_whitespace().any(|word| SHORT_TASK_VERBS.contains(&word)));
+    let mut best: Option<(usize, i64)> = None;
+    let mut tied = false;
+    for todo in open {
+        let title = topic(&todo.title);
+        let shared = message.intersection(&title).count();
+        // Two shared words are chance in a long text: they must be much of the title and of the message.
+        let clear = (shared >= 2 && shared * 2 >= title.len() && shared * 3 >= message.len())
+            || (shared == 1 && asks_about_one);
+        if !clear {
+            continue;
+        }
+        match best {
+            Some((most, _)) if shared < most => {}
+            Some((most, _)) if shared == most => tied = true,
+            _ => (best, tied) = (Some((shared, todo.id)), false),
         }
     }
-    if msg_stems.is_empty() {
-        return false;
+    best.filter(|_| !tied).map(|(_, id)| id)
+}
+
+/// The newest open Todo that has one of the message's `#123` numbers in its title or detail.
+fn todo_with_number(raw: &str, open: &[&todos::BotTodo]) -> Option<i64> {
+    let refs = extract_numeric_refs(raw);
+    if refs.is_empty() {
+        return None;
     }
-    let todo_stems = content_stems(&todo_text);
-    if todo_stems.is_empty() {
-        return false;
-    }
-    let shared = msg_stems.intersection(&todo_stems).count();
-    if shared >= 2 {
-        return true;
-    }
-    // Single shared non-verb topic noun matches ONLY when the message introduces no other topic
-    // nouns (e.g., short check-in "co z migracją?" / "Safari?"). Otherwise create a new todo.
-    if shared == 1 && msg_stems.len() == 1 && msg_raw.trim().chars().count() <= 45 {
-        return true;
-    }
-    false
+    open.iter()
+        .find(|todo| {
+            let text = format!("{} {}", todo.title, todo.detail.as_deref().unwrap_or_default());
+            !extract_numeric_refs(&text).is_disjoint(&refs)
+        })
+        .map(|todo| todo.id)
 }
 
 /// Decides whether a person message should be skipped, reuse an open todo, or create a new one.
@@ -454,7 +478,7 @@ pub(crate) fn classify_person_message(
         return Ok(PersonMessageDecision::Skip("yes_no_reply"));
     }
 
-    // Load open local todos (in_progress / in_review) ordered by most recently updated.
+    // The open local todos, those worked on first, then by most recently updated.
     let mut stmt = db.prepare_cached(
         "SELECT t.id, t.bot, b.name, t.title, t.status, t.source,
                 t.helper_launch, t.helper_name, t.eta, t.detail,
@@ -464,57 +488,38 @@ pub(crate) fn classify_person_message(
          JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL
          WHERE t.bot = ?1
            AND t.source IN ('bot', 'user')
-           AND t.status IN ('in_progress', 'in_review')
+           AND t.status NOT IN ('done', 'dismissed')
          ORDER BY
-           CASE t.status WHEN 'in_progress' THEN 0 ELSE 1 END,
+           CASE t.status WHEN 'in_progress' THEN 0 WHEN 'in_review' THEN 1 ELSE 2 END,
            t.updated_ms DESC,
-           t.id DESC
-         LIMIT 25",
+           t.id DESC",
     )?;
-    let open: Vec<todos::BotTodo> = stmt
-        .query_map([bot_id], |row| {
-            Ok(todos::BotTodo {
-                id: row.get(0)?,
-                bot_id: row.get(1)?,
-                bot_name: row.get(2)?,
-                title: row.get(3)?,
-                status: row.get(4)?,
-                source: row.get(5)?,
-                helper_launch: row.get(6)?,
-                helper_name: row.get(7)?,
-                eta: row.get(8)?,
-                detail: row.get(9)?,
-                created_ms: row.get(10)?,
-                updated_ms: row.get(11)?,
-                completed_ms: row.get(12)?,
-                parent_id: row.get(13)?,
-                sort_order: row.get(14)?,
-                depends_on: Vec::new(),
-                blocked_by: Vec::new(),
-                external_ref: row.get(15)?,
-                source_url: row.get(16)?,
-            })
-        })?
+    let mut open: Vec<todos::BotTodo> = stmt
+        .query_map([bot_id], todos::read_todo)?
         .collect::<rusqlite::Result<_>>()?;
     drop(stmt);
 
-    // Explicit `#todo-<id>` reference always reuses that open todo.
+    todo_waits::attach(db, &mut open)?;
+
+    // A named `#todo-<id>` always means that open todo, whatever its state.
     if let Some(ref_id) = extract_explicit_todo_ref(trimmed)
         && open.iter().any(|t| t.id == ref_id)
     {
         return Ok(PersonMessageDecision::Reuse(ref_id));
     }
 
-    // Strong topic / numeric-reference overlap with an open todo reuses it (and appends the
-    // follow-up request to its detail). Leading words like "also" / "przy okazji" alone never
-    // trigger reuse; when unsure, create a new todo.
-    let msg_stems = content_stems(trimmed);
-    let msg_refs = extract_numeric_refs(trimmed);
-    if let Some(matched) = open
+    // Otherwise attach only on another named number (`#412`) or a clear match with a todo that is worked
+    // on or waits, never because a todo happens to be open. When unsure, create a new one: a request
+    // hidden in the detail of an unrelated todo gets lost.
+    let current: Vec<&todos::BotTodo> = open
         .iter()
-        .find(|t| topic_matches_todo(trimmed, &msg_stems, &msg_refs, t))
+        .filter(|t| matches!(t.status.as_str(), "in_progress" | "in_review" | todo_waits::WAITING))
+        .take(25)
+        .collect();
+    if let Some(id) = todo_with_number(trimmed, &current)
+        .or_else(|| clear_topic_match(trimmed, &normalized, &current))
     {
-        return Ok(PersonMessageDecision::Reuse(matched.id));
+        return Ok(PersonMessageDecision::Reuse(id));
     }
 
     // Short non-task fragments (after checking explicit todo refs & topic match).
@@ -743,7 +748,7 @@ pub(crate) fn track_person_task(
             let next_detail = append_followup_detail(current_detail.as_deref(), task_id, cleaned);
             db.execute(
                 "UPDATE bot_todos SET detail = ?3, updated_ms = max(updated_ms, ?4)
-                 WHERE id = ?1 AND bot = ?2 AND status IN ('in_progress', 'in_review')",
+                 WHERE id = ?1 AND bot = ?2 AND status NOT IN ('done', 'dismissed')",
                 params![existing_id, bot_id, next_detail, now_ms],
             )?;
             let _ = db.execute(
@@ -1415,6 +1420,8 @@ pub(crate) fn format_open_todos_for_boot_excluding(
     if items.is_empty() {
         return Ok(String::new());
     }
+    let (waiting, mut items): (Vec<_>, Vec<_>) = items.into_iter().partition(|t| t.waiting.is_some());
+    let header = if items.is_empty() { format!("{BOOT_TODOS_LEAD} No open work.") } else { header };
     // Prioritize in_progress and in_review first, then failed, then unblocked queued, then blocked queued.
     items.sort_by_key(|t| {
         let rank = match t.status.as_str() {
@@ -1460,6 +1467,18 @@ pub(crate) fn format_open_todos_for_boot_excluding(
             let more = footer(omitted);
             if out.len() + more.len() <= limit {
                 out.push_str(&more);
+            }
+        }
+        if !waiting.is_empty() {
+            let mut group = format!("\nWaiting ({}), not open work:", waiting.len());
+            for todo in waiting.iter().take(BOOT_WAITING_MAX_ITEMS) {
+                let title = super::rotation::clip_bytes(&todo.title, BOOT_TITLE_MAX_BYTES);
+                let line = todo_waits::line(todo, &title);
+                group.push_str(&format!("\n- {}", super::rotation::clip_bytes(&line, 200)));
+            }
+            // Open work comes first: the group is left out when there is no room for it.
+            if crate::secret_mask::mask(&format!("{out}{group}")).len() <= limit {
+                out.push_str(&group);
             }
         }
         let masked = crate::secret_mask::mask(&out);
@@ -1812,6 +1831,60 @@ mod tests {
             cases.len(),
             wrong
         );
+    }
+
+    #[test]
+    fn a_message_is_not_attached_to_an_unrelated_open_todo() {
+        let (_dir, history) = testing::journal(&["Alpha"]);
+        let bot = testing::bot(&history, "Alpha");
+        let db = history.db().unwrap();
+        let mut now = 1_700_000_000_000_i64;
+        let mut task = 200;
+        let mut track = |text: &str| {
+            now += 60_000;
+            task += 1;
+            track_person_task(&db, &bot.id, task, text, now).unwrap().unwrap()
+        };
+        let (replace, _) = track("Replace the old Zephyr program with Quill, the bots should keep their settings");
+        // Set-up of bots shares only everyday words with the open todo.
+        let (setup, created) = track(
+            "Set up two new bots for the garden project: one waters the plants, one writes a weekly report. \
+             Give both the same settings as the kitchen bots and tell me when they run",
+        );
+        assert!(created && setup != replace, "attached to #todo-{setup}");
+        // The words SwarmHub itself writes into a detail are no topic.
+        let (own_words, created) = track("Every person should get a message in the morning, tracked per day");
+        assert!(created && ![setup, replace].contains(&own_words), "attached to #todo-{own_words}");
+        // An order that shares one word is not a question about the open todo.
+        let (order, created) = track("Uruchom Quill");
+        assert!(created && order != replace, "attached to #todo-{order}");
+        // What was attached earlier does not widen the topic.
+        let (named, created) = track(&format!("#todo-{replace} must also move the lantern archive and violet folders"));
+        assert_eq!((named, created), (replace, false));
+        let (lantern, created) = track("Clean the lantern archive");
+        assert!(created && lantern != replace, "attached to #todo-{lantern}");
+        // A clear match still attaches.
+        assert_eq!(track("Replace Zephyr with Quill in the settings as well"), (replace, false));
+        // Two that match equally well are no clear match.
+        let (first, _) = track("Prune the apricot hedge near the gate");
+        let (second, _) = track("Water the apricot trees by the lake");
+        let (asked, created) = track("How is the apricot?");
+        assert!(created && ![first, second].contains(&asked), "attached to #todo-{asked}");
+        // A named todo gets the message while it waits or stands in the queue, and stays as it is.
+        for (id, wait) in [(first, true), (second, false)] {
+            db.execute("UPDATE bot_todos SET status = 'queued' WHERE id = ?1", [id]).unwrap();
+            if wait {
+                db.execute(
+                    "INSERT INTO bot_todo_waits(todo_id, what, next_text, next_ms, since_ms)
+                     VALUES (?1, 'Alice', '2099-01-01', 4070908800000, 1)",
+                    [id],
+                ).unwrap();
+            }
+            assert_eq!(track(&format!("#todo-{id} Alice said yes to the violet one")), (id, false));
+            let todo = todos::one(&db, &bot.id, id).unwrap().unwrap();
+            assert_eq!(todo.status, if wait { "waiting" } else { "queued" });
+            assert!(todo.detail.unwrap().contains("Alice said yes"));
+        }
     }
 
     #[test]
