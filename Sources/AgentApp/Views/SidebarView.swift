@@ -277,6 +277,10 @@ private struct SidebarQuotaFooter: View {
                 }
             }.font(.caption).foregroundStyle(.secondary)
                 .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
+        } else if isVisible, store.herdrConfigured {
+            // The load stands only here since it left the message box, so it must not depend on a quota being known.
+            QuotaServerLoad(server: store.theHerdrServer).id(store.theHerdrServer).font(.caption).foregroundStyle(.secondary)
+                .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
         }
     }
 }
