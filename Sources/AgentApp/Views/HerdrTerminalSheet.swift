@@ -179,7 +179,7 @@ struct AISignInSheet: View {
     }
 
     /// What may be typed into the program: one line of printable characters, so a pasted text cannot press keys in it.
-    static func code(from text: String) -> String? {
+    nonisolated static func code(from text: String) -> String? {
         let code = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...4096).contains(code.utf8.count), code.utf8.allSatisfy({ (0x21...0x7E).contains($0) }) else { return nil }
         return code
@@ -225,7 +225,7 @@ struct AISignInSheet: View {
         } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
 
-    static func hint(code: Bool) -> String {
+    nonisolated static func hint(code: Bool) -> String {
         code ? L10n.tr("Open the page on any device, sign in, and enter this code there.")
              : L10n.tr("Open the page and sign in. If it shows a code, paste it here.")
     }

@@ -238,7 +238,7 @@ struct SetupView: View {
                     }
                 case .mainBot:
                     if !flow.isLastWizardStep && flow.herdrOffer != nil {
-                        Button("More options") { failure = nil; flow.apply(.advance) }.disabled(!flow.mainBotReady)
+                        Button(L10n.tr("More options")) { failure = nil; flow.apply(.advance) }.disabled(!flow.mainBotReady)
                     }
                     Button(failure == nil ? finishTitle : "Retry saving bot", action: leaveMainBot).buttonStyle(.appleProminent)
                         .disabled(!flow.mainBotReady).keyboardShortcut(.defaultAction)

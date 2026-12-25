@@ -60,7 +60,7 @@ struct SettingsSectionCard<HeaderAccessory: View, Content: View>: View {
             if let title, !title.isEmpty {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(title)
+                        Text(L10n.tr(title))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                             .accessibilityAddTraits(.isHeader)
@@ -131,10 +131,10 @@ struct SettingsControlRow<Control: View>: View {
                 SymbolTile(symbol: symbol, colour: colour, size: 26)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
+                Text(L10n.tr(title))
                     .font(.body.weight(.medium))
                 if let detail, !detail.isEmpty {
-                    Text(detail)
+                    Text(L10n.tr(detail))
                         .font(.callout)
                         .foregroundStyle(AppColor.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
@@ -154,7 +154,7 @@ struct SettingsInfoRow<Value: View>: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(label)
+            Text(L10n.tr(label))
                 .font(.body)
                 .foregroundStyle(.secondary)
             Spacer(minLength: 12)

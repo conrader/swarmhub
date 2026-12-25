@@ -30,7 +30,7 @@ enum WizardCopy {
     static var steps: [String] { [SetupCopy.test, L10n.tr("Your AI")] }
     static var mainStep: String { L10n.tr("Your bot") }
     /// The optional step after the bots, on a server that can add project servers.
-    static let projectsStep = "Projects"
+    static var projectsStep: String { L10n.tr("Projects") }
     /// `name`: the step's own name where it is not one of them (the projects, which come last wherever they are offered).
     static func stepLabel(_ index: Int, of count: Int = steps.count, name: String? = nil) -> String { stepOf(index, count) + ": " + (name ?? steps[min(max(index, 0), steps.count - 1)]) }
     static func stepOf(_ index: Int, _ count: Int = steps.count) -> String { L10n.tr("Step %@ of %@", String(index + 1), String(count)) }
@@ -58,25 +58,25 @@ enum WizardCopy {
     }
 
     static var next: String { L10n.tr("Continue") }
-    static let skipForNow = "Skip for now"
+    static var skipForNow: String { L10n.tr("Skip for now") }
     static var optionalBadge: String { L10n.tr("Optional") }
     static var trySamplesInstead: String { L10n.tr("Look around with sample bots first") }
-    static let allowHelpers = "Give this bot instructions for starting helpers"
-    static let allowHelpersDetail = "Lets this bot start helper sessions for longer or parallel tasks."
+    static var allowHelpers: String { L10n.tr("Give this bot instructions for starting helpers") }
+    static var allowHelpersDetail: String { L10n.tr("Lets this bot start helper sessions for longer or parallel tasks.") }
 
     static var useServer: String { L10n.tr("Use a server instead") }
 
     // 1 Where bots run. The places keep the titles Settings uses for them (`SetupCopy.herdrLocalTitle` and the rest).
     static var welcomeTitle: String { L10n.tr("Welcome to %@", AppConstants.name) }
     static var welcomeIntro: String { L10n.tr("Your bots answer in chats and work on tasks for you. You need an account with one AI service.") }
-    static let welcomeSavedTitle = "Set up a bot"
-    static let welcomeSavedIntro = "Choose your server to check its AIs and set up or switch your main bot."
+    static var welcomeSavedTitle: String { L10n.tr("Set up a bot") }
+    static var welcomeSavedIntro: String { L10n.tr("Choose your server to check its AIs and set up or switch your main bot.") }
     static var privacy: String { L10n.tr("Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply.") }
     static var resumeTitle: String { L10n.tr("Resume setup") }
     static var resume: String { L10n.tr("Choose Connect to go on with the setup. Only your choice of computer was remembered.") }
     static var whereTitle: String { L10n.tr("Where should your bots run?") }
     static var sshDetail: String { L10n.tr("Connect to a server you already run over SSH or Tailscale.") }
-    static let addressDetail = "For a server whose port you already forwarded to this Mac."
+    static var addressDetail: String { L10n.tr("For a server whose port you already forwarded to this Mac.") }
     /// The fold on the first step that holds the way few people need.
     static var otherWays: String { L10n.tr("Advanced") }
 
@@ -88,20 +88,20 @@ enum WizardCopy {
     static var localIntro: String { L10n.tr("%@ checks whether this Mac is ready for your bots.", AppConstants.name) }
     static var localSetupIntro: String { L10n.tr("%@ installs a background service, Herdr Core to keep your bots running, and a folder for their work. You can remove the service later in Settings.", AppConstants.name) }
     static var sshIntro: String { L10n.tr("Enter the address you use to sign in over SSH, such as user@my-server. %@ asks before it installs anything there.", AppConstants.name) }
-    static let addressIntro = "Give its address and access key."
+    static var addressIntro: String { L10n.tr("Give its address and access key.") }
     static var details: String { L10n.tr("Connection details") }
-    static func connected(_ name: String) -> String { "\(name) is ready" }
+    static func connected(_ name: String) -> String { L10n.tr("%@ is ready", name) }
     static var notConnected: String { L10n.tr("Not connected yet") }
-    static let notReady = "Connected, but not ready yet"
+    static var notReady: String { L10n.tr("Connected, but not ready yet") }
     static let copy = "Copy"
     static let copied = "Copied"
-    static func canRun(_ names: String, count: Int) -> String { "Your bots can run on \(names)." }
-    static let connectDetailsHint = "Need a custom port, SSH key, or access key? Open Connection details below."
+    static func canRun(_ names: String, count: Int) -> String { L10n.tr("Your bots can run on %@.", names) }
+    static var connectDetailsHint: String { L10n.tr("Need a custom port, SSH key, or access key? Open Connection details below.") }
     static var localDownloadRecovery: String { L10n.tr("Check your internet connection, then try again.") }
     /// Connected to a server that has no AI for bots yet: the next step gets one.
-    static let noAIsYet = "Next, add an AI for your bots."
-    static func nothingHere(port: Int) -> String { "This Mac is not set up to run bots yet" }
-    static let nothingElse = "Or go back and choose a server that is already set up."
+    static var noAIsYet: String { L10n.tr("Next, add an AI for your bots.") }
+    static func nothingHere(port: Int) -> String { L10n.tr("This Mac is not set up to run bots yet") }
+    static var nothingElse: String { L10n.tr("Or go back and choose a server that is already set up.") }
 
     // 2 Connect, on a Mac where nothing runs yet: the app sets it up after one clear yes.
     static var serviceItem: String { L10n.tr("The %@ service", AppConstants.name) }
@@ -118,7 +118,7 @@ enum WizardCopy {
     static var answersDetail: String {
         L10n.tr("Each AI asks once whether it may work in your bots’ folder and run the commands %@ gives it to show its steps and save its replies. %@ answers yes to these two for you. An AI also uses settings files it finds in a folder it trusts. Anything else it asks stays yours to answer.", AppConstants.name, AppConstants.name)
     }
-    static let whatWasDone = "What was set up"
+    static var whatWasDone: String { L10n.tr("What was set up") }
     static var setUp: String { L10n.tr("Set Up This Mac") }
     static var settingUp: String { L10n.tr("Setting Up…") }
     static var fetching: String { "Downloading the \(AppConstants.name) service…" }
@@ -146,27 +146,27 @@ enum WizardCopy {
     static var aiAdd: String { L10n.tr("Add") }
     static let aiRetryPreparation = "Retry preparation"
     static var aiSignIn: String { L10n.tr("Sign in") }
-    static let aiUpdate = "Update"
-    static let aiUpdating = "Updating…"
-    static let aiCheckUpdates = "Check for Updates"
+    static var aiUpdate: String { L10n.tr("Update") }
+    static var aiUpdating: String { L10n.tr("Updating…") }
+    static var aiCheckUpdates: String { L10n.tr("Check for Updates") }
     static func aiVersion(_ version: String) -> String { "v\(version)" }
     static func aiUpdateAvailable(from: String, to: String) -> String { "Update available: \(from) → \(to)" }
     static func aiUpdateAccessibility(_ name: String, to version: String) -> String { "Update \(name) to \(version)" }
     static func aiUpdated(_ name: String) -> String { "Updated \(name)." }
     static func aiDetected(_ name: String) -> String { "\(name) is signed in. Continue to choose your bot’s AI." }
-    static let aiUnverified = "Sign-in couldn’t be verified. You can continue, but your first message may require sign-in."
-    static let aiRefreshFailed = "Couldn’t confirm the connection. Check again before continuing."
+    static var aiUnverified: String { L10n.tr("Sign-in couldn’t be verified. You can continue, but your first message may require sign-in.") }
+    static var aiRefreshFailed: String { L10n.tr("Couldn’t confirm the connection. Check again before continuing.") }
     static var aiStatusReady: String { L10n.tr("Ready") }
-    static let aiNeedOne = "Sign in to one AI to continue."
+    static var aiNeedOne: String { L10n.tr("Sign in to one AI to continue.") }
     static let noAIsTitle = "This server lists no AIs"
     static let noAIsDetail = "Update the server in Settings → Software Update, then check again."
     /// What a row says about its AI.
     static func aiState(_ state: HerdrAIRow.State) -> String {
         switch state {
-        case .checking: "Checking…"
+        case .checking: L10n.tr("Checking…")
         case .notInstalled(true, _): L10n.tr("Not installed")
         case .notInstalled(false, let how): how.isEmpty ? L10n.tr("Not installed") : L10n.tr("Not installed") + ". " + how
-        case .notAdded: "Installed. Add it to use it with your bots."
+        case .notAdded: L10n.tr("Installed. Add it to use it with your bots.")
         case .signedOut(true): L10n.tr("Signed out")
         case .signedOut(false): "Signed out. Update the server to sign in from here."
         case .signedIn: L10n.tr("Signed in")
@@ -177,57 +177,57 @@ enum WizardCopy {
     }
 
     // 4 The main bot
-    static let mainTitle = "Your main bot"
-    static let mainIntro = "The bot you talk to first. It can set up other bots for you."
+    static var mainTitle: String { L10n.tr("Your main bot") }
+    static var mainIntro: String { L10n.tr("The bot you talk to first. It can set up other bots for you.") }
     static func reading(_ server: String) -> String { "Checking \(server)…" }
     static let mainChoice = "Main bot"
-    static let mainNew = "A new bot"
+    static var mainNew: String { L10n.tr("A new bot") }
     static func mainExisting(_ name: String, isMain: Bool) -> String { isMain ? "\(name) (the main bot now)" : name }
     /// Under the name of the server's main bot, where the bots of a server are offered as tiles.
     static let mainNow = "The main bot now"
     /// Under the model a bot starts on unless another is chosen.
-    static let defaultNote = "Default"
-    static let name = "Name"
-    static let instructions = "Instructions"
-    static let instructionsFold = "Instructions (optional)"
-    static let instructionsPrompt = "Optional: what it should know or do"
-    static let avatar = "Avatar"
-    static let avatarHelp = "Choose its avatar"
-    static let avatarHint = "Choose a shape and a color."
+    static var defaultNote: String { L10n.tr("Default") }
+    static var name: String { L10n.tr("Name") }
+    static var instructions: String { L10n.tr("Instructions") }
+    static var instructionsFold: String { L10n.tr("Instructions (optional)") }
+    static var instructionsPrompt: String { L10n.tr("Optional: what it should know or do") }
+    static var avatar: String { L10n.tr("Avatar") }
+    static var avatarHelp: String { L10n.tr("Choose its avatar") }
+    static var avatarHint: String { L10n.tr("Choose a shape and a color.") }
     static let program = "AI"
-    static let model = "Model"
+    static var model: String { L10n.tr("Model") }
     static func defaultModel(_ name: String) -> String { "\(name) (default)" }
-    static func runsOn(_ server: String) -> String { "You can change all of this later." }
+    static func runsOn(_ server: String) -> String { L10n.tr("You can change all of this later.") }
     static func keeps(_ name: String, server: String, isMain: Bool) -> String {
         isMain ? "\(name) stays your main bot on \(server), just as it is."
             : "\(name) becomes your main bot on \(server). Nothing else about it changes."
     }
-    static let nameMissing = "Give your main bot a name."
+    static var nameMissing: String { L10n.tr("Give your main bot a name.") }
     static func nameTaken(_ name: String) -> String { "You already have a bot named \(name) here. Choose another name, or pick that bot above." }
     static let programMissing = "Choose an AI."
     /// Only a suggestion: the field is editable.
     static let suggestedName = "Jarvis"
 
     // 5 More bots
-    static let moreTitle = "More bots"
+    static var moreTitle: String { L10n.tr("More bots") }
     static func moreIntro(server: String, main: String) -> String {
         "Optional. Add a bot for another AI now, or ask \(main) for more bots later."
     }
     static func moreDetail(_ program: String, model: String?) -> String {
         model.map { "Starts on \($0)." } ?? "Picks its own model."
     }
-        static func create(_ name: String) -> String { "Create \(name)" }
-    static let createMain = "Create main bot"
+        static func create(_ name: String) -> String { L10n.tr("Create %@", name) }
+    static var createMain: String { L10n.tr("Create main bot") }
     static func createBots(_ count: Int) -> String { "Create \(count) bots" }
     static func addBots(_ count: Int) -> String { count == 1 ? "Add 1 bot" : "Add \(count) bots" }
-    static let finish = "Finish"
+    static var finish: String { L10n.tr("Finish") }
 
     // 6 Projects on other servers (optional)
-    static let projectsTitle = "Where are your projects?"
+    static var projectsTitle: String { L10n.tr("Where are your projects?") }
     static func projectsIntro(server: String, main: String) -> String {
         "Optional. Choose the folders \(main) may use on \(server) or another server."
     }
-    static let projectsSkip = "You can skip this and add projects later in Settings."
+    static var projectsSkip: String { L10n.tr("You can skip this and add projects later in Settings.") }
     static let projectsReading = "Checking for project servers…"
     static let projectsUnavailable = "Project servers cannot be added here yet"
     static let projectsFirst = "Name a first project"

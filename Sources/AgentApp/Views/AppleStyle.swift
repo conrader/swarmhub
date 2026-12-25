@@ -38,10 +38,10 @@ struct HeroHeader<Mark: View>: View {
     var body: some View {
         VStack(spacing: 8) {
             mark().padding(.bottom, 6)
-            Text(title).font(.system(size: 26, weight: .bold)).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            Text(L10n.tr(title)).font(.system(size: 26, weight: .bold)).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
             if let detail {
-                Text(detail).font(.body).foregroundStyle(AppColor.secondaryText).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                Text(L10n.tr(detail)).font(.body).foregroundStyle(AppColor.secondaryText).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: AppleMetrics.column)
             }
         }.frame(maxWidth: .infinity)
@@ -309,8 +309,8 @@ struct SettingBlock<Control: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: AppleMetrics.partSpacing) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline).accessibilityAddTraits(.isHeader)
-                if let detail, !detail.isEmpty { Text(detail).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true) }
+                Text(L10n.tr(title)).font(.headline).accessibilityAddTraits(.isHeader)
+                if let detail, !detail.isEmpty { Text(L10n.tr(detail)).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true) }
             }
             control()
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -329,8 +329,8 @@ struct SettingSwitch: View {
         HStack(alignment: .top, spacing: 12) {
             if let symbol { SymbolTile(symbol: symbol, colour: colour, size: 28) }
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline)
-                if let detail, !detail.isEmpty { Text(detail).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true) }
+                Text(L10n.tr(title)).font(.headline)
+                if let detail, !detail.isEmpty { Text(L10n.tr(detail)).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true) }
             }
             Spacer(minLength: 8)
             Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.appleSwitch).accessibilityLabel(title)
@@ -351,7 +351,7 @@ struct StandaloneField: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+            Text(L10n.tr(title)).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
             Group {
                 if secure { SecureField(title, text: $text, prompt: Text(prompt)) }
                 else if let lines { TextField(title, text: $text, prompt: Text(prompt), axis: .vertical).lineLimit(lines) }
@@ -378,8 +378,8 @@ struct StatusCard<Extra: View>: View {
         HStack(alignment: .top, spacing: 12) {
             mark.frame(width: 24, height: 24)
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.headline).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                if let detail, !detail.isEmpty { Text(detail).font(.callout).foregroundStyle(AppColor.secondaryText).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+                Text(L10n.tr(title)).font(.headline).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                if let detail, !detail.isEmpty { Text(L10n.tr(detail)).font(.callout).foregroundStyle(AppColor.secondaryText).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
                 extra()
             }
             Spacer(minLength: 0)
@@ -448,7 +448,7 @@ struct QuietFold<Content: View>: View {
             Button { isOpen.toggle() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).rotationEffect(.degrees(isOpen ? 90 : 0))
-                    Text(title).font(.subheadline.weight(.medium))
+                    Text(L10n.tr(title)).font(.subheadline.weight(.medium))
                 }.foregroundStyle(.secondary).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityValue(isOpen ? Text(verbatim: "open") : Text(verbatim: "folded"))
             if isOpen { content().transition(.opacity) }
@@ -963,21 +963,31 @@ struct SegmentedChoice<Value: Hashable>: View {
     let options: [(value: Value, name: String)]
     @Binding var selection: Value
 
+    /// Every name is readable: where they do not all fit in one row, the same choice is a menu.
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            row
+            Picker(title, selection: $selection) {
+                ForEach(Array(options.enumerated()), id: \.offset) { _, option in Text(L10n.tr(option.name)).tag(option.value) }
+            }.pickerStyle(.menu).labelsHidden().fixedSize().accessibilityLabel(title)
+        }
+    }
+
+    private var row: some View {
         HStack(spacing: 2) {
             ForEach(Array(options.enumerated()), id: \.offset) { _, option in
                 let selected = option.value == selection
                 Button { selection = option.value } label: {
                     HStack(spacing: 4) {
                         if selected { Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).accessibilityHidden(true) }
-                        Text(option.name).font(.system(size: 12, weight: selected ? .semibold : .regular)).lineLimit(1)
+                        Text(L10n.tr(option.name)).font(.system(size: 12, weight: selected ? .semibold : .regular)).lineLimit(1)
                     }
                     .foregroundStyle(selected ? AnyShapeStyle(AppColor.onAccent) : AnyShapeStyle(.primary))
                     .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 22)
                     .background(selected ? AnyShapeStyle(TintShapeStyle()) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).accessibilityLabel(option.name).accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+                .buttonStyle(.plain).accessibilityLabel(L10n.tr(option.name)).accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
             }
         }
         .padding(2).background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))

@@ -104,6 +104,26 @@ private let roundPrefix = ProcessInfo.processInfo.environment["SWARMHUB_ROUND_PR
         }
     }
 
+    /// Every part of Servers and the sign-in to an AI at the smallest size, in English and German.
+    @Test(.enabled(if: !roundDirectory.isEmpty)) func serverPartsAndSignIn() async throws {
+        let fixture = Self.fixture(), server = fixture.store.theHerdrServer
+        defer { L10n.renderLocale = nil }
+        let start = HerdrClient.SignInStart(agent: .init(address: "t1", createdMs: 1), program: "Claude Code")
+        let page = "https://example.com/sign-in"
+        for language in ["en", "de"] {
+            L10n.renderLocale = language
+            for part in HerdrSettingsSection.Part.allCases {
+                try await Self.write("servers-\(language)-\(part)", ScrollView { HerdrSettingsSection(part: part).padding(20) }, NSSize(width: 540, height: 520), store: fixture.store, schemes: [.light])
+            }
+            for (name, status) in [("paste", HerdrClient.SignInStatus(live: true, url: page)), ("code", .init(live: true, url: page, code: "K7QX-4NP2R")), ("waiting", .init(live: true))] {
+                try await Self.write("signin-\(language)-\(name)", AISignInSheet(server: server, start: start, finished: {}, preview: status), NSSize(width: 560, height: 460), store: fixture.store, schemes: [.light])
+            }
+            fixture.store.open(fixture.store.bots[0]); fixture.store.place = .integrations
+            let window = try #require(await SnapshotRenderer.contentPNG(store: fixture.store, size: NSSize(width: 900, height: 600), scheme: .light))
+            try window.write(to: URL(fileURLWithPath: roundDirectory, isDirectory: true).appending(path: "\(roundPrefix)-sidebar-\(language).png"))
+        }
+    }
+
     @Test(.enabled(if: !roundDirectory.isEmpty)) func longGermanHeader() async throws {
         let fixture = Self.fixture()
         func text(_ key: String) -> String { L10n.tr(key, locale: "de") }

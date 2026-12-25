@@ -170,7 +170,8 @@ struct SetupHerdrStep: View {
     var body: some View {
         VStack(spacing: 22) {
             if isFirstPage {
-                HeroHeader(title: WizardCopy.welcomeTitle, detail: WizardCopy.welcomeIntro) { SetupAppMark() }
+                // Without the mark while something is agreed to: the switch then is in view at the smallest size too.
+                HeroHeader(title: WizardCopy.welcomeTitle, detail: WizardCopy.welcomeIntro) { if flow.localSetup == nil { SetupAppMark() } }
             } else {
                 HeroHeader(title: header, detail: intro) { SymbolTile(symbol: flow.herdr.kind.mark.symbol, colour: flow.herdr.kind.mark.colour, size: 60) }
             }
