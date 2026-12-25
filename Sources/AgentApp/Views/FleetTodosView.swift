@@ -152,8 +152,13 @@ struct FleetTodosView: View {
         }
     }
 
-    private func emptyState(symbol: String, title: String, detail: String) -> some View {
-        FrameStateView(kind: symbol == "exclamationmark.triangle" ? .failed : .empty, symbol: symbol, title: title, detail: detail)
+    /// A failure looks as in every other place; a list with nothing in it as on the iPhone.
+    @ViewBuilder private func emptyState(symbol: String, title: String, detail: String) -> some View {
+        if symbol == "exclamationmark.triangle" {
+            FrameStateView(kind: .failed, title: title, detail: detail)
+        } else {
+            SharedEmptyTodosView(symbol: symbol, title: title, detail: detail).frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
     /// Every word typed is somewhere in one of the item's texts, whatever its case or accents.

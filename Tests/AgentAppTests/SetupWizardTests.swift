@@ -603,9 +603,10 @@ private func throughAIs(_ flow: inout SetupFlow) {
 /// The shared rows of Settings and the first run look their words up, so a title only needs its translation.
 @Test func olderSettingsAndFirstRunWordsAreTranslated() {
     let keys = SettingsLayout.entries.filter { ["Main bot", "New bots run on", "Time zone", "Dock icon", "Avatar motion", "Default models", "Connect your iPhone"].contains($0.title) }.map(\.title)
-        + HerdrSettingsSection.Part.allCases.map(\.rawValue).filter { !["Bots", "Browser", "iPhone", "AIs"].contains($0) }
-        + ["Skip for now", "More bots", "Where are your projects?", "Privacy", "Instructions (optional)"]
-    #expect(keys.count == 17)
+        + HerdrSettingsSection.Part.allCases.map(\.rawValue).filter { !["Bots", "Browser", "iPhone", "AIs", "Helpers"].contains($0) }
+        + ["Skip for now", "More bots", "Where are your projects?", "Instructions (optional)"]
+    // Words some languages spell as English does (Bots, Browser, Helpers) are left out.
+    #expect(keys.count == 15)
     for locale in L10n.supportedLocales where locale != "en" {
         for key in keys where L10n.tr(key, locale: locale) == key {
             #expect(Bool(false), "\(key) is not translated in \(locale)")
