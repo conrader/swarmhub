@@ -25,6 +25,8 @@ jobs:
         run: bash scripts/release-preflight.sh
         env: { SWARMHUB_PREFLIGHT_BASE: origin/main }
   mac-tests:
+    needs: preflight
+    if: always()
     runs-on: xcode-27
     timeout-minutes: 90
     steps:
@@ -35,6 +37,8 @@ jobs:
           set -o pipefail
           swift test --no-parallel --skip BotSwitchBenchmarkTests 2>&1 | tee test.log | grep -E "error:|✘|failed|Test run|Executed" | tail -80
   iphone-tests:
+    needs: mac-tests
+    if: always()
     runs-on: xcode-27
     timeout-minutes: 90
     steps:
@@ -44,4 +48,7 @@ jobs:
         run: |
           set -o pipefail
           D=$(xcrun simctl list devices available | grep -E "iPhone 17 \(" | head -1 | grep -oE "[0-9A-F-]{36}")
-          xcodebuild -project Apps/iOS/SwarmHub.xcodeproj -scheme SwarmHub -destination "id=$D" -derivedDataPath dd CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log | grep -E "error:|✘|failed|Test run|Executed|TEST" | tail -100
+          xcodebuild -project Apps/iOS/SwarmHub.xcodeproj -scheme SwarmHub -destination "id=$D" -derivedDataPath dd -resultBundlePath r.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log | grep -E "error:|✘|failed|Test run|Executed|TEST" | tail -100
+      - name: Why iPhone tests failed
+        if: failure()
+        run: xcrun xcresulttool get test-results summary --path r.xcresult | grep -E "failureText|testName|passedTests|failedTests|skippedTests" | cut -c1-600
