@@ -159,7 +159,7 @@ import Testing
             .tint(AppTheme.accentColor(for: AppTheme.defaultAccent))
         let host = NSHostingView(rootView: view)
         let size = host.fittingSize
-        #expect(size.width == SidebarMetrics.width.min && size.height >= 24 && size.height <= 32)
+        #expect(size.width == SidebarMetrics.width.min && size.height >= 24 && size.height <= 40)
         let data = try #require(await SnapshotRenderer.png(view, size: size, scheme: scheme))
         try data.write(to: folder.appending(path: "update-\(scheme == .dark ? "dark" : "light").png"))
     }

@@ -615,19 +615,20 @@ import Testing
         store.herdrAgentReadings[bot.id] = reading
         let own = try await render()
 
-        // The light text of the card and both actions stands out against the dark chat in each region.
-        // The transcript and composer sit outside these crops.
-        let card = CGRect(x: 30, y: 334, width: 240, height: 85)
-        let helperTerminal = CGRect(x: 555, y: 334, width: 107, height: 85)
-        let details = CGRect(x: 664, y: 334, width: 66, height: 85)
+        // The card stands under the header, wherever the bot and the message box leave it. Read it, do not count pixels at a place.
+        func words(_ image: CGImage) async throws -> String {
+            let body = try #require(image.cropping(to: CGRect(x: 0, y: 54, width: size.width, height: size.height - 54)))
+            return try await recognizedLines(in: body).joined(separator: "\n")
+        }
         func headerHasTerminal(_ image: CGImage) async throws -> Bool {
             let header = try #require(image.cropping(to: CGRect(x: 0, y: 0, width: size.width, height: 54)))
             return try await recognizedLines(in: header).contains { $0.contains("Terminal") }
         }
-        for region in [card, helperTerminal, details] {
-            #expect(try lightPixels(in: region, of: live) > 30)
-            #expect(try lightPixels(in: region, of: ended) == 0)
-            #expect(try lightPixels(in: region, of: own) == 0)
+        let shown = try await words(live)
+        #expect(shown.contains("Build Scout") && shown.contains("Details"), "\(shown)")
+        for image in [ended, own] {
+            let shown = try await words(image)
+            #expect(shown.contains("The build is ready") && !shown.contains("Scout") && !shown.contains("Helper agents"), "\(shown)")
         }
         #expect(try await !headerHasTerminal(live))
         #expect(try await !headerHasTerminal(ended))
@@ -647,20 +648,6 @@ import Testing
             #expect(fixture.store.inspectorTerminal != nil)
         }
     }
-
-    private func lightPixels(in region: CGRect, of image: CGImage) throws -> Int {
-        let crop = try #require(image.cropping(to: region))
-        let bitmap = NSBitmapImageRep(cgImage: crop)
-        var count = 0
-        for y in 0..<bitmap.pixelsHigh {
-            for x in 0..<bitmap.pixelsWide {
-                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
-                if min(color.redComponent, color.greenComponent, color.blueComponent) > 0.58 { count += 1 }
-            }
-        }
-        return count
-    }
-
     @Test func helperDisclosuresFollowTheChildrenLeftInTheSidebar() throws {
         let store = makeStore(), bot = Bot(name: "GameDev", backend: .herdr)
         let root = HerdrHelperParent(botID: bot.id)
