@@ -230,10 +230,16 @@ impl Output {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 pub struct Delivery {
     pub status: Option<String>,
     pub started: Option<bool>,
+    #[serde(skip)]
+    pub(crate) blocked_window: Option<BlockedWindow>,
+    /// Set only when a blocked modal window stopped the send before any
+    /// `terminal.send` / `send_reviewed` RPC was issued (nothing was typed).
+    #[serde(skip)]
+    pub(crate) blocked_before_send: bool,
 }
 
 #[derive(Deserialize)]
@@ -1017,7 +1023,12 @@ impl Core {
                 break "The helper terminal did not become ready.";
             }
             if idle && let Some(welcome) = settled.take() {
-                let mut result = self.send_terminal(terminal, task, Some("idle")).await;
+                let mut result = match crate::person_profile::validate_prompt(task)
+                    .and_then(|()| terminal.require_live())
+                {
+                    Ok(()) => self.send_terminal_rpc(&terminal.address, task, Some("idle")).await,
+                    Err(error) => Err(error),
+                };
                 // Identical frames can hide ongoing PTY writes during startup.
                 // Core refused before typing, so collect two fresh frames and
                 // recheck the launch under the original readiness deadline.
@@ -1041,7 +1052,12 @@ impl Core {
                     let first_refused = result.as_ref().is_err_and(|error| {
                         matches!(crate::delivery_failure(error).0, crate::history::State::NotSent)
                     });
-                    result = self.send_terminal(terminal, task, Some("idle")).await;
+                    result = match crate::person_profile::validate_prompt(task)
+                        .and_then(|()| terminal.require_live())
+                    {
+                        Ok(()) => self.send_terminal_rpc(&terminal.address, task, Some("idle")).await,
+                        Err(error) => Err(error),
+                    };
                     if result.is_err() && !first_refused {
                         return;
                     }
@@ -1237,9 +1253,21 @@ impl Core {
         crate::person_profile::validate_prompt(task)?;
         agent.require_live()?;
         let key = agent.launch_key().ok_or(Failure::Missing)?;
+        let (address, effective_state) = match self.precheck_idle_send(agent, state).await? {
+            PreSendCheck::Blocked(window) => {
+                return Ok(Delivery {
+                    status: agent.status.as_ref().map(|s| s.state.clone()),
+                    started: Some(false),
+                    blocked_window: Some(window),
+                    blocked_before_send: true,
+                });
+            }
+            PreSendCheck::Proceed { address, if_state } => (address, if_state),
+        };
         let params = json!({
-            "expected_core": role.core, "terminal": agent.address, "created_ms": agent.created_ms,
-            "launch_key": key, "expected_command_sha256": role.command_sha256, "text": task, "if": state,
+            "expected_core": role.core, "terminal": address, "created_ms": agent.created_ms,
+            "launch_key": key, "expected_command_sha256": role.command_sha256, "text": task,
+            "if": effective_state.as_deref(),
         });
         #[derive(Deserialize)]
         struct Accepted {
@@ -1330,6 +1358,68 @@ impl Core {
         .await;
     }
 
+    async fn send_terminal_rpc(
+        &self,
+        address: &str,
+        task: &str,
+        if_state: Option<&str>,
+    ) -> Result<TerminalSend, Failure> {
+        let mut params = json!({"terminal": address, "text": task});
+        if let Some(state) = if_state {
+            params["if"] = json!(state);
+        }
+        self.rpc("terminal.send", params, 135, true).await
+    }
+
+    /// Reads an idle/done terminal screen once (<= 400 ms) before typing so text+Enter is never
+    /// typed into a modal window (permission prompt, trust dialog, `/auto-mode-setup`, etc.).
+    /// Never runs for working sessions, explicit `if: "working"` sends, or the OpenCode API.
+    /// An unreadable or incomplete screen keeps today's behaviour (`Proceed`).
+    async fn precheck_idle_send(
+        &self,
+        agent: &Terminal,
+        if_state: Option<&str>,
+    ) -> Result<PreSendCheck, Failure> {
+        if agent.uses_opencode_api() || matches!(if_state, Some("working" | "running")) {
+            return Ok(PreSendCheck::Proceed {
+                address: agent.address.clone(),
+                if_state: if_state.map(str::to_owned),
+            });
+        }
+        let idle_or_done = agent
+            .status
+            .as_ref()
+            .is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"));
+        if !idle_or_done {
+            return Ok(PreSendCheck::Proceed {
+                address: agent.address.clone(),
+                if_state: if_state.map(str::to_owned),
+            });
+        }
+        match self.probe_blocked_window(agent).await {
+            Ok(None) | Err(()) => Ok(PreSendCheck::Proceed {
+                address: agent.address.clone(),
+                if_state: if_state.map(str::to_owned),
+            }),
+            Ok(Some(BlockedWindow::ClaudeAutoModeSetup)) => {
+                match self.dismiss_auto_mode_setup(agent).await {
+                    Ok(Some(current)) => Ok(PreSendCheck::Proceed {
+                        if_state: if_state
+                            .or_else(|| current.retry_state())
+                            .map(str::to_owned),
+                        address: current.address,
+                    }),
+                    Ok(None) => Err(Failure::Rejected(
+                        "status_mismatch".into(),
+                        "The terminal state changed while closing a modal window.".into(),
+                    )),
+                    Err(still) => Ok(PreSendCheck::Blocked(still)),
+                }
+            }
+            Ok(Some(window)) => Ok(PreSendCheck::Blocked(window)),
+        }
+    }
+
     pub(crate) async fn send_terminal(
         &self,
         agent: &Terminal,
@@ -1338,11 +1428,21 @@ impl Core {
     ) -> Result<TerminalSend, Failure> {
         crate::person_profile::validate_prompt(task)?;
         agent.require_live()?;
-        let mut params = json!({"terminal":agent.address,"text":task});
-        if let Some(state) = if_state {
-            params["if"] = json!(state);
+        match self.precheck_idle_send(agent, if_state).await? {
+            PreSendCheck::Blocked(window) => Ok(TerminalSend {
+                delivery: Delivery {
+                    status: agent.status.as_ref().map(|s| s.state.clone()),
+                    started: Some(false),
+                    blocked_window: Some(window),
+                    blocked_before_send: true,
+                },
+                turn: Some(agent.turn()),
+            }),
+            PreSendCheck::Proceed { address, if_state } => {
+                self.send_terminal_rpc(&address, task, if_state.as_deref())
+                    .await
+            }
         }
-        self.rpc("terminal.send", params, 135, true).await
     }
 
     /// A send that didn't observe a start gets one recovery write, after checking the live screen.
@@ -1356,7 +1456,7 @@ impl Core {
         allow_write: impl Fn(bool) -> bool,
     ) -> Result<Delivery, Failure> {
         let TerminalSend { mut delivery, turn } = sent;
-        if agent.uses_opencode_api() {
+        if delivery.blocked_window.is_some() || agent.uses_opencode_api() {
             return Ok(delivery);
         }
         let was_working = agent
@@ -1388,8 +1488,85 @@ impl Core {
         if screen.complete == Some(false) {
             return Ok(delivery);
         }
-        let Some(has_input) = composer_input(&screen.text, probe) else {
-            return Ok(delivery);
+        let has_input = match composer_input(&screen.text, probe) {
+            Some(ComposerInput::SentPrompt) => true,
+            Some(ComposerInput::Empty) => false,
+            Some(ComposerInput::OtherInput) => return Ok(delivery),
+            None => {
+                let Some(window) = is_session_blocked_window(&current, &screen.text) else {
+                    return Ok(delivery);
+                };
+                if window != BlockedWindow::ClaudeAutoModeSetup {
+                    delivery.blocked_window = Some(window);
+                    return Ok(delivery);
+                }
+                if !matches!(
+                    timeout(Duration::from_millis(400), self.identify()).await,
+                    Ok(Ok(hello)) if hello.supports("terminal.keys")
+                ) {
+                    delivery.blocked_window = Some(window);
+                    return Ok(delivery);
+                }
+                let Some(current) = self.still_waiting(agent, turn, &mut delivery).await else {
+                    return Ok(delivery);
+                };
+                if observed() {
+                    delivery.started = Some(true);
+                    return Ok(delivery);
+                }
+                if !allow_write(false) {
+                    delivery.blocked_window = Some(window);
+                    return Ok(delivery);
+                }
+                let esc = self.rpc::<serde::de::IgnoredAny>(
+                    "terminal.keys",
+                    json!({"terminal":current.address,"keys":["esc"]}),
+                    5,
+                    true,
+                );
+                if !matches!(timeout_at(until, esc).await, Ok(Ok(_))) {
+                    delivery.blocked_window = Some(window);
+                    return Ok(delivery);
+                }
+                sleep(Duration::from_millis(250)).await;
+                let Some(current) = self.still_waiting(agent, turn, &mut delivery).await else {
+                    return Ok(delivery);
+                };
+                if observed() {
+                    delivery.started = Some(true);
+                    return Ok(delivery);
+                }
+                let Ok(Ok(after)) =
+                    timeout(Duration::from_millis(400), self.read_screen(&current)).await
+                else {
+                    delivery.blocked_window = Some(window);
+                    return Ok(delivery);
+                };
+                if !after.is_complete()
+                    || composer_input(&after.text, probe) != Some(ComposerInput::Empty)
+                {
+                    delivery.blocked_window =
+                        detect_blocked_window(&after.text).or(Some(window));
+                    return Ok(delivery);
+                }
+                let Some(state) = current.retry_state() else {
+                    delivery.blocked_window = Some(window);
+                    return Ok(delivery);
+                };
+                if !allow_write(false) {
+                    return Ok(delivery);
+                }
+                return match self.send_terminal_rpc(&current.address, prompt, Some(state)).await {
+                    Ok(retry) if retry.delivery.started == Some(true) => Ok(retry.delivery),
+                    Err(Failure::Rejected(kind, _))
+                        if matches!(kind.as_str(), "blocked" | "status_mismatch") =>
+                    {
+                        self.still_waiting(agent, turn, &mut delivery).await;
+                        Ok(delivery)
+                    }
+                    _ => Ok(delivery),
+                };
+            }
         };
         let initial_state = current.retry_state().map(str::to_owned);
         if !has_input && initial_state.is_none() {
@@ -1438,7 +1615,7 @@ impl Core {
             return Ok(delivery);
         }
         // Core guards the retry at the write boundary. The send keeps its own RPC deadline.
-        match self.send_terminal(&current, prompt, Some(state)).await {
+        match self.send_terminal_rpc(&current.address, prompt, Some(state)).await {
             Ok(retry) if retry.delivery.started == Some(true) => Ok(retry.delivery),
             // A status change can refuse the retry after the first send went through.
             Err(Failure::Rejected(kind, _)) if matches!(kind.as_str(), "blocked" | "status_mismatch") => {
@@ -1481,7 +1658,7 @@ impl Core {
             if !screen.is_complete() {
                 return Ok(delivery);
             }
-            let stuck_input = composer_input(&screen.text, probe) == Some(true);
+            let stuck_input = composer_input(&screen.text, probe) == Some(ComposerInput::SentPrompt);
             let bg_idle = crate::antigravity_agent::idle_with_background_tasks(&screen.text);
             if !stuck_input && !bg_idle {
                 return Ok(delivery);
@@ -1507,8 +1684,14 @@ impl Core {
         if !screen.is_complete() {
             return Ok(delivery);
         }
-        let Some(has_input) = composer_input(&screen.text, probe) else {
-            return Ok(delivery);
+        let has_input = match composer_input(&screen.text, probe) {
+            Some(ComposerInput::SentPrompt) => true,
+            Some(ComposerInput::Empty) => false,
+            Some(ComposerInput::OtherInput) => {
+                delivery.started = Some(false);
+                return Ok(delivery);
+            }
+            None => return Ok(delivery),
         };
         if has_input {
             if !matches!(
@@ -1551,8 +1734,8 @@ impl Core {
                             timeout(Duration::from_millis(400), self.read_screen(&after)).await
                             && after_screen.is_complete()
                         {
-                            let still_stuck =
-                                composer_input(&after_screen.text, probe) == Some(true);
+                            let still_stuck = composer_input(&after_screen.text, probe)
+                                == Some(ComposerInput::SentPrompt);
                             let still_bg_idle =
                                 crate::antigravity_agent::idle_with_background_tasks(
                                     &after_screen.text,
@@ -1600,7 +1783,7 @@ impl Core {
         // Only guard with `if: "idle"` when Core actually reports "idle"; when Core still reports
         // "working"/"running" due to a hanging background task, omit `if` so Core accepts the retry.
         let if_guard = current.retry_state();
-        match self.send_terminal(&current, prompt, if_guard).await {
+        match self.send_terminal_rpc(&current.address, prompt, if_guard).await {
             Ok(mut retry) => {
                 if retry.delivery.started == Some(false) && observed() {
                     retry.delivery.started = Some(true);
@@ -1701,6 +1884,87 @@ impl Core {
             true,
         )
         .await
+    }
+
+    /// Reads an idle/done terminal screen once and reports whether a modal menu blocks its composer.
+    /// Returns `Ok(Some(window))` when blocked, `Ok(None)` when the screen is readable and unblocked,
+    /// and `Err(())` when the screen could not be read or was incomplete.
+    pub(crate) async fn probe_blocked_window(
+        &self,
+        agent: &Terminal,
+    ) -> Result<Option<BlockedWindow>, ()> {
+        let idle_or_done = agent
+            .status
+            .as_ref()
+            .is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"));
+        if !idle_or_done || agent.uses_opencode_api() {
+            return Ok(None);
+        }
+        let Ok(Ok(screen)) = timeout(Duration::from_millis(400), self.read_screen(agent)).await
+        else {
+            return Err(());
+        };
+        if !screen.is_complete() {
+            return Err(());
+        }
+        Ok(detect_blocked_window(&screen.text))
+    }
+
+    /// Sends Escape once to dismiss Claude Code's `/auto-mode-setup` settings window before typing,
+    /// then re-reads the screen and returns `Ok(Some(current))` only if an empty message field is
+    /// back on the same live idle/done launch at the same turn. Returns `Ok(None)` if the session
+    /// exited, changed launch, or moved on while dismissing, and `Err(window)` if still blocked.
+    pub(crate) async fn dismiss_auto_mode_setup(
+        &self,
+        agent: &Terminal,
+    ) -> Result<Option<Terminal>, BlockedWindow> {
+        if !matches!(
+            timeout(Duration::from_millis(400), self.identify()).await,
+            Ok(Ok(hello)) if hello.supports("terminal.keys")
+        ) {
+            return Err(BlockedWindow::ClaudeAutoModeSetup);
+        }
+        let Some(current) = self.live_same_launch(agent).await else {
+            return Ok(None);
+        };
+        if !current
+            .status
+            .as_ref()
+            .is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
+            || current.turn() != agent.turn()
+        {
+            return Ok(None);
+        }
+        let esc = self.rpc::<serde::de::IgnoredAny>(
+            "terminal.keys",
+            json!({"terminal": current.address, "keys": ["esc"]}),
+            5,
+            true,
+        );
+        if !matches!(timeout(Duration::from_secs(2), esc).await, Ok(Ok(_))) {
+            return Err(BlockedWindow::ClaudeAutoModeSetup);
+        }
+        sleep(Duration::from_millis(250)).await;
+        let Some(current) = self.live_same_launch(agent).await else {
+            return Ok(None);
+        };
+        if !current
+            .status
+            .as_ref()
+            .is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
+            || current.turn() != agent.turn()
+        {
+            return Ok(None);
+        }
+        let Ok(Ok(after)) = timeout(Duration::from_millis(400), self.read_screen(&current)).await
+        else {
+            return Err(BlockedWindow::ClaudeAutoModeSetup);
+        };
+        if after.is_complete() && composer_input(&after.text, "") == Some(ComposerInput::Empty) {
+            Ok(Some(current))
+        } else {
+            Err(detect_blocked_window(&after.text).unwrap_or(BlockedWindow::ClaudeAutoModeSetup))
+        }
     }
 
     /// Deliver only Escape. The generic interrupt may select a different stop key.
@@ -1985,8 +2249,50 @@ fn has_footer_mode_prefix(lower: &str) -> bool {
     false
 }
 
+pub(crate) fn is_menu_footer(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(['>', '❯', '›', '|', '`', '-', '*', '•'])
+        || trimmed.ends_with('|')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("task(s)")
+        || lower.contains("/tasks")
+        || lower.contains("background task")
+        || lower.contains("? for shortcuts")
+        || lower.contains("press up to edit queued messages")
+        || lower.contains("shift+tab to cycle")
+    {
+        return false;
+    }
+    let has_cancel = lower.contains("esc to cancel")
+        || lower.contains("esc to go back")
+        || lower.contains("esc to close")
+        || lower.contains("esc to exit")
+        || lower.contains("esc to dismiss");
+    let has_navigate = lower.contains("to navigate") || lower.contains("↑/↓");
+    let has_toggle = lower.contains("to toggle") || lower.contains("space to");
+    let has_confirm = lower.contains("enter to confirm")
+        || lower.contains("enter to select")
+        || lower.contains("enter to continue")
+        || lower.contains("enter to submit")
+        || lower.contains("enter to accept");
+    (has_cancel && (has_navigate || has_toggle || has_confirm))
+        || (has_navigate && (has_toggle || has_confirm))
+}
+
+fn is_menu_selection_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix(['❯', '›', '▸', '▶', '→', '>']) else {
+        return false;
+    };
+    rest.starts_with(char::is_whitespace) && !rest.trim().is_empty()
+}
+
 pub(crate) fn is_composer_footer(line: &str) -> bool {
-    if line.starts_with(['>', '❯', '$']) {
+    if line.starts_with(['>', '❯', '$']) || is_menu_footer(line) {
         return false;
     }
     if is_horizontal_rule(line) || is_background_task_banner(line) {
@@ -2085,8 +2391,19 @@ fn composer_slice_matches_prompt(lines: &[&str], prompt: &str) -> bool {
     }) || spaced.to_ascii_lowercase().contains("[pasted")
 }
 
-/// `Some(true)` means the composer shows input, `Some(false)` means a bare prompt, and `None` means unknown.
-pub(crate) fn composer_input(screen: &str, prompt: &str) -> Option<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComposerInput {
+    /// Bare prompt or placeholder text; no user input in the composer.
+    Empty,
+    /// Composer contains the message we just sent (or a collapsed `[Pasted` marker right after our paste).
+    SentPrompt,
+    /// Composer contains non-placeholder text that does not match the message we just sent (foreign draft or suggestion).
+    OtherInput,
+}
+
+/// Inspects the composer area at the bottom of the screen.
+/// `None` means the screen does not show a recognizable composer field.
+pub(crate) fn composer_input(screen: &str, prompt: &str) -> Option<ComposerInput> {
     let mut tail: Vec<_> = screen.trim_end().lines().rev().take(30).collect();
     tail.reverse();
 
@@ -2121,25 +2438,122 @@ pub(crate) fn composer_input(screen: &str, prompt: &str) -> Option<bool> {
         let line = slice[idx].trim();
         if let Some(rest) = line.strip_prefix(['>', '❯', '$']) {
             if composer_slice_matches_prompt(&slice[idx..], prompt) {
-                return Some(true);
+                return Some(ComposerInput::SentPrompt);
             }
             if is_composer_placeholder(rest) {
                 if idx + 1 == slice.len() {
-                    return Some(false);
+                    return Some(ComposerInput::Empty);
                 }
                 return None;
             }
             if idx + 1 == slice.len() && rest.starts_with(char::is_whitespace) {
-                return Some(true);
+                return Some(ComposerInput::OtherInput);
             }
             return None;
         }
     }
 
     if composer_slice_matches_prompt(&slice[box_start..], prompt) {
-        return Some(true);
+        return Some(ComposerInput::SentPrompt);
     }
     None
+}
+
+enum PreSendCheck {
+    Proceed {
+        address: String,
+        if_state: Option<String>,
+    },
+    Blocked(BlockedWindow),
+}
+
+const CLAUDE_AUTO_MODE_SETUP_TITLE: &str = "Teach auto mode about your environment?";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BlockedWindow {
+    /// Claude Code's `/auto-mode-setup` full-screen settings window (exact title and footer match).
+    ClaudeAutoModeSetup,
+    /// Any other interactive menu or modal window blocking the composer.
+    Other { signature: String },
+}
+
+impl BlockedWindow {
+    pub(crate) fn signature(&self) -> &str {
+        match self {
+            Self::ClaudeAutoModeSetup => "claude_auto_mode_setup",
+            Self::Other { signature } => signature,
+        }
+    }
+}
+
+/// Recognizes a full-screen or bottom modal menu blocking the session with no message field.
+/// Ordinary prose, quoted menus above a real message field, and Antigravity's
+/// `esc to cancel · 1 task(s)` footer return `None`.
+pub(crate) fn detect_blocked_window(screen: &str) -> Option<BlockedWindow> {
+    if composer_input(screen, "").is_some() {
+        return None;
+    }
+    let mut tail: Vec<&str> = screen.trim_end().lines().rev().take(30).collect();
+    tail.reverse();
+
+    let mut end = tail.len();
+    while end > 0 && tail[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    if end > 0 && is_horizontal_rule(tail[end - 1].trim()) {
+        end -= 1;
+        while end > 0 && tail[end - 1].trim().is_empty() {
+            end -= 1;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+
+    let footer_idx = end - 1;
+    let footer_line = tail[footer_idx].trim();
+    if !is_menu_footer(footer_line) {
+        return None;
+    }
+
+    let mut panel_start = 0usize;
+    for idx in (0..footer_idx).rev() {
+        if is_horizontal_rule(tail[idx].trim()) {
+            panel_start = idx + 1;
+            break;
+        }
+    }
+    let panel = &tail[panel_start..footer_idx];
+    if !panel.iter().any(|line| is_menu_selection_line(line)) {
+        return None;
+    }
+
+    let footer_lower = footer_line.to_ascii_lowercase();
+    let is_auto_mode_title = panel
+        .iter()
+        .any(|line| line.trim() == CLAUDE_AUTO_MODE_SETUP_TITLE);
+    let is_auto_mode_footer = footer_lower.contains("to navigate")
+        && footer_lower.contains("to toggle")
+        && footer_lower.contains("esc to cancel");
+    if is_auto_mode_title && is_auto_mode_footer {
+        return Some(BlockedWindow::ClaudeAutoModeSetup);
+    }
+
+    let title = panel
+        .iter()
+        .map(|line| line.trim())
+        .find(|line| !line.is_empty() && !is_menu_selection_line(line))
+        .unwrap_or(footer_line);
+    let signature = format!("{}|{}", prompt_probe(title), prompt_probe(footer_line));
+    Some(BlockedWindow::Other { signature })
+}
+
+pub(crate) fn is_session_blocked_window(agent: &Terminal, screen: &str) -> Option<BlockedWindow> {
+    let idle_or_done = agent
+        .status
+        .as_ref()
+        .is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"));
+    idle_or_done.then(|| detect_blocked_window(screen)).flatten()
 }
 
 impl Terminal {
@@ -3270,7 +3684,10 @@ mod tests {
         retry_delay: Duration,
         allow_write: impl Fn(bool) -> bool,
     ) -> (Delivery, Vec<Value>) {
-        let mut script = vec![("terminal.send", json!({"status":"idle","started":started,"turn":3}))];
+        let mut script = vec![
+            ("terminal.read", json!({"text":">\n"})),
+            ("terminal.send", json!({"status":"idle","started":started,"turn":3})),
+        ];
         script.extend(steps);
         let (delivery, calls) = scripted_send(script, retry_delay, allow_write).await;
         (delivery.unwrap(), calls)
@@ -3351,19 +3768,19 @@ mod tests {
         use axum::http::StatusCode;
         for (steps, expected_state, expected_status) in [
             (vec![("disconnect", Value::Null)], "not_sent", StatusCode::SERVICE_UNAVAILABLE),
-            (vec![retry.clone()], "not_sent", StatusCode::UNPROCESSABLE_ENTITY),
+            (vec![bare.clone(), retry.clone()], "not_sent", StatusCode::UNPROCESSABLE_ENTITY),
             // Same refusal, this time after an accepted paste.
-            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), retry], "start_not_observed", StatusCode::OK),
+            (vec![bare.clone(), first.clone(), idle.clone(), bare.clone(), idle.clone(), retry], "start_not_observed", StatusCode::OK),
             // The RPC listener disappears just before the recovery write.
-            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), ("disconnect", Value::Null)], "start_not_observed", StatusCode::OK),
-            (vec![first.clone(), idle.clone(), ("terminal.read", json!({"text":PROMPT})), ("hello", hello(true)),
+            (vec![bare.clone(), first.clone(), idle.clone(), bare.clone(), idle.clone(), ("disconnect", Value::Null)], "start_not_observed", StatusCode::OK),
+            (vec![bare.clone(), first.clone(), idle.clone(), ("terminal.read", json!({"text":PROMPT})), ("hello", hello(true)),
                   idle.clone(), ("terminal.keys", refused)], "start_not_observed", StatusCode::OK),
-            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), mismatch.clone(),
+            (vec![bare.clone(), first.clone(), idle.clone(), bare.clone(), idle.clone(), mismatch.clone(),
                   ("terminal.get", terminal("error", 3))], "start_not_observed", StatusCode::OK),
-            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(),
+            (vec![bare.clone(), first.clone(), idle.clone(), bare.clone(), idle.clone(),
                   ("terminal.send", json!({"error":{"message":"Needs input","data":{"kind":"blocked"}}})),
                   ("terminal.get", terminal("blocked", 3))], "start_not_observed", StatusCode::OK),
-            (vec![first, idle.clone(), bare, idle, mismatch, ("terminal.get", terminal("working", 3))], "sent", StatusCode::OK),
+            (vec![bare.clone(), first, idle.clone(), bare, idle, mismatch, ("terminal.get", terminal("working", 3))], "sent", StatusCode::OK),
         ] {
             let (id, _) = db.start_task("core", &agent, PROMPT, None, false, &[]).unwrap();
             let (result, _) = scripted_send(steps, Duration::ZERO, |_| true).await;
@@ -3402,8 +3819,8 @@ mod tests {
             ("terminal.get", terminal("idle", 3)),
             ("terminal.send", json!({"status":"working","started":true,"turn":3})),
         ], Duration::from_secs(3), |_| true).await;
-        assert_eq!(calls[2]["params"]["lines"], 0);
-        assert_eq!(calls[4]["params"]["if"], "idle");
+        assert_eq!(calls[3]["params"]["lines"], 0);
+        assert_eq!(calls[5]["params"]["if"], "idle");
         assert_eq!(delivery.started, Some(true));
         assert_eq!(delivery.status.as_deref(), Some("working"));
     }
@@ -3436,14 +3853,14 @@ Completed the previous turn.\n\
 >\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(agy_bare, PROMPT), Some(false));
+        assert_eq!(composer_input(agy_bare, PROMPT), Some(ComposerInput::Empty));
 
         let agy_placeholder = "\
 ────────────────────────────────────────────────────────────────────────────────\n\
 > Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(agy_placeholder, PROMPT), Some(false));
+        assert_eq!(composer_input(agy_placeholder, PROMPT), Some(ComposerInput::Empty));
 
         let agy_fresh_launch_1_5_25 = "\
 ┃ Auto is now the default agent mode\n\
@@ -3452,18 +3869,18 @@ Completed the previous turn.\n\
 > Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(agy_fresh_launch_1_5_25, PROMPT), Some(false));
+        assert_eq!(composer_input(agy_fresh_launch_1_5_25, PROMPT), Some(ComposerInput::Empty));
 
         let agy_typed = "\
 ────────────────────────────────────────────────────────────────────────────────\n\
 > hello\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(agy_typed, PROMPT), Some(true));
+        assert_eq!(composer_input(agy_typed, PROMPT), Some(ComposerInput::OtherInput));
 
         // User-typed generic phrases must NOT be treated as empty placeholders.
-        assert_eq!(composer_input("> ask anything about the build\n", PROMPT), Some(true));
-        assert_eq!(composer_input("> type a message to the user\n", PROMPT), Some(true));
+        assert_eq!(composer_input("> ask anything about the build\n", PROMPT), Some(ComposerInput::OtherInput));
+        assert_eq!(composer_input("> type a message to the user\n", PROMPT), Some(ComposerInput::OtherInput));
 
         // Prose containing words like "below" or "follow" with middle dots must NOT be treated as footer.
         assert_eq!(composer_input(">\nSee details below · follow the steps\n", PROMPT), None);
@@ -3471,7 +3888,7 @@ Completed the previous turn.\n\
         // Unrecognized text below a bare prompt still yields None.
         assert_eq!(composer_input(">\nUnrecognized content below the prompt\n", PROMPT), None);
 
-        // Live `agy` mid-turn queued-steer banner above an empty composer must return Some(false),
+        // Live `agy` mid-turn queued-steer banner above an empty composer must return Empty,
         // never matching the queued banner or echoed scrollback as stuck unsubmitted input.
         let agy_queued_steer = "\
 ⢿  Running command... 5s\n\
@@ -3480,7 +3897,7 @@ Completed the previous turn.\n\
 >\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   Press up to edit queued messages                  auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(agy_queued_steer, PROMPT), Some(false));
+        assert_eq!(composer_input(agy_queued_steer, PROMPT), Some(ComposerInput::Empty));
 
         // Echoed prompt in scrollback above the composer box must not trigger when `>` is bare.
         let agy_echoed_in_scrollback = "\
@@ -3490,9 +3907,9 @@ Completed the previous turn.\n\
 >\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   esc to cancel                                     auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(agy_echoed_in_scrollback, PROMPT), Some(false));
+        assert_eq!(composer_input(agy_echoed_in_scrollback, PROMPT), Some(ComposerInput::Empty));
 
-        // Multi-line prompt genuinely stuck inside the composer box still returns Some(true).
+        // Multi-line prompt genuinely stuck inside the composer box still returns SentPrompt.
         let agy_multiline_stuck = "\
 Earlier reply\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
@@ -3500,7 +3917,7 @@ Earlier reply\n\
   Thanks.\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(agy_multiline_stuck, PROMPT), Some(true));
+        assert_eq!(composer_input(agy_multiline_stuck, PROMPT), Some(ComposerInput::SentPrompt));
 
         // Stranded prompt beginning with Plan mode: or Ask mode: still matches the sent probe before placeholder check.
         let plan_prompt = "Plan mode: refactor auth middleware";
@@ -3509,7 +3926,7 @@ Earlier reply\n\
 > Plan mode: refactor auth middleware\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(plan_stuck, plan_prompt), Some(true));
+        assert_eq!(composer_input(plan_stuck, plan_prompt), Some(ComposerInput::SentPrompt));
 
         let ask_prompt = "Ask mode: explain the retry queue";
         let ask_stuck = "\
@@ -3517,7 +3934,7 @@ Earlier reply\n\
 > Ask mode: explain the retry queue\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(ask_stuck, ask_prompt), Some(true));
+        assert_eq!(composer_input(ask_stuck, ask_prompt), Some(ComposerInput::SentPrompt));
 
         // Transient Esc hints (`press esc again to rewind` / `Press Esc again to clear`)
         // below the composer box must be treated as footer chrome, never blinding input checks.
@@ -3529,7 +3946,7 @@ Finished the turn.\n\
 ● [06:01:12] npm run dev ... running\n\
   press esc again to rewind\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
-        assert_eq!(composer_input(agy_rewind_bare, PROMPT), Some(false));
+        assert_eq!(composer_input(agy_rewind_bare, PROMPT), Some(ComposerInput::Empty));
 
         let agy_clear_typed = "\
 ────────────────────────────────────────────────────────────────────────────────\n\
@@ -3537,7 +3954,7 @@ Finished the turn.\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   Press Esc again to clear\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(agy_clear_typed, PROMPT), Some(true));
+        assert_eq!(composer_input(agy_clear_typed, PROMPT), Some(ComposerInput::OtherInput));
     }
 
     #[tokio::test]
@@ -3600,7 +4017,7 @@ Started background server.\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
 ● [18:29:09] npm run dev ... running\n\
   esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(bare_with_bg, PROMPT), Some(false));
+        assert_eq!(composer_input(bare_with_bg, PROMPT), Some(ComposerInput::Empty));
 
         let placeholder_with_bg = "\
 Started background server.\n\
@@ -3609,7 +4026,7 @@ Started background server.\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
 ● [18:29:09] cargo test ... running\n\
   esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(placeholder_with_bg, PROMPT), Some(false));
+        assert_eq!(composer_input(placeholder_with_bg, PROMPT), Some(ComposerInput::Empty));
 
         let unsubmitted_with_bg = "\
 Started background server.\n\
@@ -3618,9 +4035,15 @@ Started background server.\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
 ● [18:29:09] npm run dev ... running\n\
   esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(unsubmitted_with_bg, "check the server logs"), Some(true));
-        // Even if the probe doesn't match, non-placeholder text in `>` above the bg banner is detected.
-        assert_eq!(composer_input(unsubmitted_with_bg, PROMPT), Some(true));
+        assert_eq!(
+            composer_input(unsubmitted_with_bg, "check the server logs"),
+            Some(ComposerInput::SentPrompt)
+        );
+        // Foreign non-placeholder text in `>` above the bg banner is detected as OtherInput (never empty, never Enter).
+        assert_eq!(
+            composer_input(unsubmitted_with_bg, PROMPT),
+            Some(ComposerInput::OtherInput)
+        );
 
         // A bulleted timestamp line without a running/background status word is not treated as footer.
         assert!(!is_background_task_banner("● [18:29:09] finished step"));
@@ -3783,7 +4206,7 @@ Started background server.\n\
             ("terminal.get", terminal("idle", 3)),
             ("terminal.send", json!({"status":"working","started":true,"turn":3})),
         ]).await;
-        assert_eq!(calls[4]["params"]["if"], "idle");
+        assert_eq!(calls[5]["params"]["if"], "idle");
         assert_eq!(delivery.started, Some(true));
     }
 
@@ -3835,7 +4258,7 @@ Started background server.\n\
             ("terminal.keys", json!({"status":"idle","turn":3})),
             ("terminal.get", terminal("working", 3)),
         ]).await;
-        assert_eq!(calls[5]["params"]["keys"], json!(["enter"]));
+        assert_eq!(calls[6]["params"]["keys"], json!(["enter"]));
         assert_eq!(delivery.started, Some(true));
     }
 
@@ -3847,10 +4270,435 @@ Started background server.\n\
     }
 
     #[tokio::test]
-    async fn a_collapsed_paste_or_nonempty_composer_gets_one_enter_and_no_second_paste() {
-        for screen in ["[Pasted text +10 lines]\n", "❯ [pasted text]\n", "> Visible text\n\n"] {
+    async fn a_collapsed_paste_gets_one_enter_and_foreign_draft_gets_no_enter() {
+        for screen in ["[Pasted text +10 lines]\n", "❯ [pasted text]\n"] {
             assert_one_enter(screen).await;
         }
+        // Foreign draft or CLI suggestion in the composer must NEVER receive Enter or a second paste.
+        for foreign in [
+            "> Visible text\n\n",
+            "❯ Try \"refactor auth.rs\"\n",
+            "────────────────────────────────────────\n❯ Zażółć gęślą jaźń 🚀\n────────────────────────────────────────\n  ? for shortcuts\n",
+        ] {
+            let (delivery, calls) = terminal_send(Some(false), vec![
+                ("terminal.get", terminal("idle", 3)),
+                ("terminal.read", json!({"text": foreign})),
+            ]).await;
+            assert_eq!(delivery.started, Some(false), "foreign draft must stay start_not_observed: {foreign:?}");
+            assert!(calls.iter().all(|c| c["method"] != "terminal.keys"), "foreign draft must not receive Enter");
+            assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 1);
+        }
+        // Polish text and emoji that match our own sent prompt still get one Enter.
+        let polish_prompt = "Sprawdź logi wdrożenia i daj znać 🚀";
+        let polish_screen = format!(
+            "────────────────────────────────────────\n❯ {polish_prompt}\n────────────────────────────────────────\n  ? for shortcuts\n"
+        );
+        assert_eq!(
+            composer_input(&polish_screen, polish_prompt),
+            Some(ComposerInput::SentPrompt)
+        );
+        assert_eq!(
+            composer_input(&polish_screen, "Inny tekst użytkownika ✨"),
+            Some(ComposerInput::OtherInput)
+        );
+    }
+
+    const AUTO_MODE_SETUP_SCREEN: &str = "\
+❯ /auto-mode-setup\n\
+\n\
+────────────────────────────────────────\n\
+  Teach auto mode about your environment?\n\
+\n\
+  Claude Code reads this project, your recent Claude sessions, and optionally your shell history\n\
+  and other repositories. Claude analyzes this data and customizes auto mode to make better\n\
+  decisions.\n\
+\n\
+    How you use Claude here     Mixed\n\
+  ❯ Also scan shell history     on\n\
+    Also scan your other repos  off\n\
+\n\
+    Continue\n\
+\n\
+  ↑/↓ to navigate · space to toggle · esc to cancel\n";
+
+    #[test]
+    fn detect_blocked_window_recognizes_menus_and_ignores_real_composers_and_quoted_menus() {
+        // Exact real-world /auto-mode-setup screen: no composer, recognized as ClaudeAutoModeSetup.
+        assert_eq!(composer_input(AUTO_MODE_SETUP_SCREEN, PROMPT), None);
+        assert_eq!(
+            detect_blocked_window(AUTO_MODE_SETUP_SCREEN),
+            Some(BlockedWindow::ClaudeAutoModeSetup)
+        );
+        let idle_agent: Terminal = serde_json::from_value(terminal("idle", 3)).unwrap();
+        let done_agent: Terminal = serde_json::from_value(terminal("done", 3)).unwrap();
+        let working_agent: Terminal = serde_json::from_value(terminal("working", 3)).unwrap();
+        assert_eq!(
+            is_session_blocked_window(&idle_agent, AUTO_MODE_SETUP_SCREEN),
+            Some(BlockedWindow::ClaudeAutoModeSetup)
+        );
+        assert_eq!(
+            is_session_blocked_window(&done_agent, AUTO_MODE_SETUP_SCREEN),
+            Some(BlockedWindow::ClaudeAutoModeSetup)
+        );
+        assert_eq!(
+            is_session_blocked_window(&working_agent, AUTO_MODE_SETUP_SCREEN),
+            None
+        );
+
+        // Quoted menu in an answer ABOVE a real message field must NOT count.
+        let quoted_above_composer = format!(
+            "Here is what the menu looked like:\n{AUTO_MODE_SETUP_SCREEN}\n\
+             ────────────────────────────────────────────────────────────────────────────────\n\
+             ❯\n\
+             ────────────────────────────────────────────────────────────────────────────────\n\
+               ? for shortcuts\n"
+        );
+        assert_eq!(
+            composer_input(&quoted_above_composer, PROMPT),
+            Some(ComposerInput::Empty)
+        );
+        assert_eq!(detect_blocked_window(&quoted_above_composer), None);
+
+        // Antigravity's `esc to cancel · 1 task(s)` footer must NOT count.
+        let agy_bg_footer = "\
+Started background server.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert_eq!(detect_blocked_window(agy_bg_footer), None);
+
+        // Even with a bulleted option above Antigravity's footer, it must NOT count.
+        let agy_list_and_bg_footer = "\
+  ❯ Option one\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert_eq!(detect_blocked_window(agy_list_and_bg_footer), None);
+
+        // Permission question, trust window, login window, and Polish/emoji dialog count as Other (never ClaudeAutoModeSetup).
+        let permission_screen = "\
+────────────────────────────────────────\n\
+  Do you want to run `rm -rf build`?\n\
+\n\
+  ❯ 1. Yes\n\
+    2. No\n\
+\n\
+  Enter to confirm · Esc to cancel\n";
+        assert!(matches!(
+            detect_blocked_window(permission_screen),
+            Some(BlockedWindow::Other { .. })
+        ));
+
+        let trust_screen = "\
+────────────────────────────────────────\n\
+  Do you trust the files in this folder?\n\
+  ❯ 1. Yes, proceed\n\
+    2. No, exit\n\
+  Enter to confirm · Esc to cancel\n";
+        assert!(matches!(
+            detect_blocked_window(trust_screen),
+            Some(BlockedWindow::Other { .. })
+        ));
+
+        let polish_menu = "\
+────────────────────────────────────────\n\
+  Wybierz środowisko wdrożenia 🚀\n\
+  ❯ Produkcja (żółć)\n\
+    Staging\n\
+  ↑/↓ to navigate · Enter to confirm · Esc to cancel\n";
+        assert!(matches!(
+            detect_blocked_window(polish_menu),
+            Some(BlockedWindow::Other { .. })
+        ));
+
+        // Ordinary prose mentioning menu shortcuts without a selection mark must NOT count.
+        let ordinary_prose = "\
+You can press ↑/↓ to navigate · space to toggle · esc to cancel when the dialog appears.\n";
+        assert_eq!(detect_blocked_window(ordinary_prose), None);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_setup_gets_one_escape_and_one_resend_when_empty_composer_returns() {
+        let empty_claude = "\
+────────────────────────────────────────\n\
+❯ \n\
+────────────────────────────────────────\n\
+  ? for shortcuts\n";
+        let (delivery, calls) = terminal_send(Some(false), vec![
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN})),
+            ("hello", hello(true)),
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.keys", json!({"status": "idle", "turn": 3})),
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text": empty_claude})),
+            ("terminal.send", json!({"status": "working", "started": true, "turn": 3})),
+        ]).await;
+        assert_eq!(delivery.started, Some(true));
+        assert!(delivery.blocked_window.is_none());
+        let key_calls: Vec<_> = calls.iter().filter(|c| c["method"] == "terminal.keys").collect();
+        assert_eq!(key_calls.len(), 1);
+        assert_eq!(key_calls[0]["params"]["keys"], json!(["esc"]));
+        assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 2);
+        assert_eq!(calls[9]["params"]["if"], "idle");
+    }
+
+    #[tokio::test]
+    async fn auto_mode_setup_respects_allow_write_and_never_resends_if_window_stays() {
+        // Vetoed by allow_write -> no Escape, no second paste, blocked_window reported.
+        let (delivery, calls) = terminal_send_with_policy(
+            Some(false),
+            vec![
+                ("terminal.get", terminal("idle", 3)),
+                ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN})),
+                ("hello", hello(true)),
+                ("terminal.get", terminal("idle", 3)),
+            ],
+            Duration::ZERO,
+            |_| false,
+        )
+        .await;
+        assert_eq!(delivery.started, Some(false));
+        assert_eq!(delivery.blocked_window, Some(BlockedWindow::ClaudeAutoModeSetup));
+        assert!(calls.iter().all(|c| c["method"] != "terminal.keys"));
+        assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 1);
+
+        // Escape sent once, but screen still shows the settings window -> NO second Escape, NO resend.
+        let (delivery, calls) = terminal_send(Some(false), vec![
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN})),
+            ("hello", hello(true)),
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.keys", json!({"status": "idle", "turn": 3})),
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN})),
+        ]).await;
+        assert_eq!(delivery.started, Some(false));
+        assert_eq!(delivery.blocked_window, Some(BlockedWindow::ClaudeAutoModeSetup));
+        assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.keys").count(), 1);
+        assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn permission_trust_login_and_unknown_windows_are_never_closed_or_answered() {
+        for screen in [
+            "────────────────────────────────────────\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n  Enter to confirm · Esc to cancel\n",
+            "────────────────────────────────────────\n  Do you trust the files in this folder?\n  ❯ 1. Yes, proceed\n  Enter to confirm · Esc to cancel\n",
+            "────────────────────────────────────────\n  Select login method\n  ❯ Claude account\n  ↑/↓ to navigate · Enter to select · Esc to cancel\n",
+            "────────────────────────────────────────\n  Unknown settings dialog\n  ❯ Option A  on\n  ↑/↓ to navigate · space to toggle · esc to cancel\n",
+        ] {
+            let (delivery, calls) = terminal_send(Some(false), vec![
+                ("terminal.get", terminal("idle", 3)),
+                ("terminal.read", json!({"text": screen})),
+            ]).await;
+            assert_eq!(delivery.started, Some(false));
+            assert!(matches!(delivery.blocked_window, Some(BlockedWindow::Other { .. })), "{screen}");
+            assert!(calls.iter().all(|c| c["method"] != "terminal.keys"), "must never send keys to {screen}");
+            assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn precheck_blocks_permission_and_unknown_windows_with_zero_send_and_zero_keys() {
+        for screen in [
+            "────────────────────────────────────────\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n  Enter to confirm · Esc to cancel\n",
+            "────────────────────────────────────────\n  Wybierz opcję wdrożenia 🚀\n  ❯ Produkcja (żółć)\n    Staging\n  ↑/↓ to navigate · space to toggle · esc to cancel\n",
+        ] {
+            let (result, calls) = scripted_send(
+                vec![("terminal.read", json!({"text": screen, "complete": true}))],
+                Duration::ZERO,
+                |_| true,
+            )
+            .await;
+            let delivery = result.unwrap();
+            assert_eq!(delivery.started, Some(false));
+            assert!(delivery.blocked_before_send);
+            assert!(matches!(delivery.blocked_window, Some(BlockedWindow::Other { .. })), "{screen}");
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["method"], "terminal.read");
+            assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 0);
+            assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.keys").count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn precheck_auto_mode_window_gets_one_escape_then_one_send_or_zero_if_stuck() {
+        let empty_claude = "────────────────────────────────────────\n❯ \n────────────────────────────────────────\n  ? for shortcuts\n";
+        let (result, calls) = scripted_send(
+            vec![
+                ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN, "complete": true})),
+                ("hello", hello(true)),
+                ("terminal.get", terminal("idle", 3)),
+                ("terminal.keys", json!({"status": "idle", "turn": 3})),
+                ("terminal.get", terminal("idle", 3)),
+                ("terminal.read", json!({"text": empty_claude, "complete": true})),
+                ("terminal.send", json!({"status": "working", "started": true, "turn": 3})),
+            ],
+            Duration::ZERO,
+            |_| true,
+        )
+        .await;
+        let delivery = result.unwrap();
+        assert_eq!(delivery.started, Some(true));
+        assert!(delivery.blocked_window.is_none());
+        assert!(!delivery.blocked_before_send);
+        let key_calls: Vec<_> = calls.iter().filter(|c| c["method"] == "terminal.keys").collect();
+        assert_eq!(key_calls.len(), 1);
+        assert_eq!(key_calls[0]["params"]["keys"], json!(["esc"]));
+        let send_calls: Vec<_> = calls.iter().filter(|c| c["method"] == "terminal.send").collect();
+        assert_eq!(send_calls.len(), 1);
+        assert_eq!(send_calls[0]["params"]["if"], "idle");
+
+        // Escape does not close the window -> 1 Escape, 0 terminal.send.
+        let (stuck, stuck_calls) = scripted_send(
+            vec![
+                ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN, "complete": true})),
+                ("hello", hello(true)),
+                ("terminal.get", terminal("idle", 3)),
+                ("terminal.keys", json!({"status": "idle", "turn": 3})),
+                ("terminal.get", terminal("idle", 3)),
+                ("terminal.read", json!({"text": AUTO_MODE_SETUP_SCREEN, "complete": true})),
+            ],
+            Duration::ZERO,
+            |_| true,
+        )
+        .await;
+        let stuck = stuck.unwrap();
+        assert_eq!(stuck.started, Some(false));
+        assert_eq!(stuck.blocked_window, Some(BlockedWindow::ClaudeAutoModeSetup));
+        assert!(stuck.blocked_before_send);
+        assert_eq!(stuck_calls.iter().filter(|c| c["method"] == "terminal.keys").count(), 1);
+        assert_eq!(stuck_calls.iter().filter(|c| c["method"] == "terminal.send").count(), 0);
+    }
+
+    #[tokio::test]
+    async fn precheck_unreadable_or_incomplete_screen_still_sends_and_working_or_opencode_skips_read() {
+        // Unreadable (RPC error) and incomplete screen keep today's behaviour and still send.
+        for read_reply in [
+            json!({"error": {"message": "read failed", "data": {"kind": "unavailable"}}}),
+            json!({"text": AUTO_MODE_SETUP_SCREEN, "complete": false}),
+        ] {
+            let (result, calls) = scripted_send(
+                vec![
+                    ("terminal.read", read_reply),
+                    ("terminal.send", json!({"status": "working", "started": true, "turn": 3})),
+                ],
+                Duration::ZERO,
+                |_| true,
+            )
+            .await;
+            let delivery = result.unwrap();
+            assert_eq!(delivery.started, Some(true));
+            assert!(delivery.blocked_window.is_none());
+            assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 1);
+        }
+
+        // Working terminal skips pre-send terminal.read completely.
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(connections.recv().await.unwrap());
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "terminal.send");
+            let reply = json!({"jsonrpc":"2.0","id":req["id"],"result":{"status":"working","started":true,"turn":3}});
+            stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        });
+        let working_agent: Terminal = serde_json::from_value(terminal("working", 3)).unwrap();
+        let sent = CONNECTIONS
+            .scope(connect, Core(PathBuf::new()).send_terminal(&working_agent, PROMPT, None))
+            .await
+            .unwrap();
+        assert_eq!(sent.delivery.started, Some(true));
+        server.await.unwrap();
+
+        // OpenCode API terminal skips pre-send terminal.read completely.
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(connections.recv().await.unwrap());
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "terminal.send");
+            let reply = json!({"jsonrpc":"2.0","id":req["id"],"result":{"status":"working","started":true,"turn":3}});
+            stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        });
+        let mut opencode_val = terminal("idle", 3);
+        opencode_val["labels"]["swarmhub.workspace"] = json!("agent");
+        opencode_val["labels"]["swarmhub.launch"] = json!("launch-opencode");
+        opencode_val["labels"]["swarmhub.direct-template"] = json!("opencode");
+        let opencode_agent: Terminal = serde_json::from_value(opencode_val).unwrap();
+        assert!(opencode_agent.uses_opencode_api());
+        let sent = CONNECTIONS
+            .scope(connect, Core(PathBuf::new()).send_terminal(&opencode_agent, PROMPT, None))
+            .await
+            .unwrap();
+        assert_eq!(sent.delivery.started, Some(true));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_reviewed_prechecks_idle_and_skips_working() {
+        let role = crate::bot_agent_settings::ReviewedRole {
+            bot: "bot-1".into(),
+            core: "core-1".into(),
+            template: "reviewed".into(),
+            program: "claude".into(),
+            command_sha256: "a".repeat(64),
+        };
+        let permission = "────────────────────────────────────────\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n  Enter to confirm · Esc to cancel\n";
+        // Idle reviewed terminal with permission window: 1 terminal.read, 0 REVIEWED_SEND, 0 terminal.keys.
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let server = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            while let Some(stream) = connections.recv().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                methods.push(req["method"].as_str().unwrap().to_owned());
+                let result = match req["method"].as_str().unwrap() {
+                    "terminal.read" => json!({"text": permission, "complete": true}),
+                    other => panic!("unexpected RPC on blocked reviewed idle session: {other}"),
+                };
+                let reply = json!({"jsonrpc":"2.0","id":req["id"],"result":result});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+            methods
+        });
+        let mut idle_val = terminal("idle", 3);
+        idle_val["labels"]["swarmhub.launch"] = json!("launch-reviewed");
+        let idle_agent: Terminal = serde_json::from_value(idle_val).unwrap();
+        let delivery = CONNECTIONS
+            .scope(connect, Core(PathBuf::new()).send_reviewed(&role, &idle_agent, PROMPT, Some("idle")))
+            .await
+            .unwrap();
+        assert_eq!(delivery.started, Some(false));
+        assert!(delivery.blocked_before_send);
+        assert!(matches!(delivery.blocked_window, Some(BlockedWindow::Other { .. })));
+        assert_eq!(server.await.unwrap(), vec!["terminal.read".to_owned()]);
+
+        // Working reviewed steer (`state = Some("working")`): skips terminal.read completely.
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(connections.recv().await.unwrap());
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], REVIEWED_SEND);
+            let reply = json!({"jsonrpc":"2.0","id":req["id"],"result":{"accepted":true,"status":"working","started":true,"turn":3}});
+            stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        });
+        let mut working_val = terminal("working", 3);
+        working_val["labels"]["swarmhub.launch"] = json!("launch-reviewed");
+        let working_agent: Terminal = serde_json::from_value(working_val).unwrap();
+        let delivery = CONNECTIONS
+            .scope(connect, Core(PathBuf::new()).send_reviewed(&role, &working_agent, PROMPT, Some("working")))
+            .await
+            .unwrap();
+        assert_eq!(delivery.started, Some(true));
+        assert!(delivery.blocked_window.is_none());
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -3950,6 +4798,7 @@ Started background server.\n\
                             "labels": labels
                         })
                     }
+                    "terminal.read" => json!({"text": ">\n", "complete": true}),
                     "terminal.send" => {
                         sent_srv.lock().unwrap().push(req["params"].clone());
                         json!({"status": "working", "started": true, "turn": 1})
@@ -4091,6 +4940,7 @@ Started background server.\n\
                         };
                         snapshot
                     }
+                    "terminal.read" => json!({"text": ">\n", "complete": true}),
                     "terminal.send" => {
                         sends += 1;
                         assert_eq!(req["params"]["if"], "idle");
@@ -4287,6 +5137,13 @@ mod workspace_tests {
 
 impl TerminalSend {
     pub(crate) fn confirmed() -> Self {
-        Self { delivery: Delivery { status: Some("working".into()), started: Some(true) }, turn: None }
+        Self {
+            delivery: Delivery {
+                status: Some("working".into()),
+                started: Some(true),
+                ..Delivery::default()
+            },
+            turn: None,
+        }
     }
 }

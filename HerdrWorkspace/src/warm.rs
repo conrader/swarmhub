@@ -718,7 +718,9 @@ async fn send_prompt(
         {
             mark(&w.history, launch, "delivered_ms").map_err(|_| Failure::Uncertain)?;
         }
-        shown.delivered(&w.history);
+        if delivery.blocked_window.is_none() {
+            shown.delivered(&w.history);
+        }
         return Ok(delivery);
     }
     if agent.uses_opencode_api() {
@@ -783,7 +785,7 @@ async fn send_prompt(
                 {
                     let _ = mark(&w.history, launch, "delivered_ms");
                 }
-                if outcome.is_ok() {
+                if outcome.as_ref().is_ok_and(|d| d.blocked_window.is_none()) {
                     shown.delivered(&w.history);
                 }
                 return outcome;
@@ -862,7 +864,9 @@ pub(crate) async fn send_completion(
     } else {
         w.core.send_completion(core, agent, prompt).await?
     };
-    shown.delivered(&w.history);
+    if delivery.blocked_window.is_none() {
+        shown.delivered(&w.history);
+    }
     if delivery.started == Some(false) && probe.is_some_and(|p| p.observed(&w.history)) {
         delivery.started = Some(true);
     }

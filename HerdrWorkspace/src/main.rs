@@ -3549,7 +3549,9 @@ fn finish_steer_task(
 ) -> Result<core::Delivery, Failure> {
     match outcome {
         Ok(mut delivery) => {
-            let state = if delivery.started == Some(false) {
+            let state = if delivery.blocked_before_send {
+                DeliveryState::NotSent
+            } else if delivery.started == Some(false) {
                 DeliveryState::StartNotObserved
             } else {
                 DeliveryState::Sent
@@ -3753,6 +3755,16 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
                 return Err(err.into());
             }
         };
+        if let Some(ref window) = delivery.blocked_window {
+            bots::desk::note_blocked_window_for_launch(
+                &w.history,
+                key,
+                &agent.address,
+                window,
+                Some((record, false)),
+                None,
+            );
+        }
         let delivered = delivery.started != Some(false);
         if !delivered {
             rollback_person_delivery(&w.history, tracked_bot.as_deref(), record);
@@ -3890,6 +3902,16 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
             return Err(err.into());
         }
     };
+    if let Some(ref window) = delivery.blocked_window {
+        bots::desk::note_blocked_window_for_launch(
+            &w.history,
+            key,
+            &agent.address,
+            window,
+            Some((record, false)),
+            None,
+        );
+    }
     let delivered = delivery.started != Some(false);
     if !delivered {
         // Nothing delivers it later: the person sees it as not started and sends it again.
@@ -4086,7 +4108,7 @@ async fn send_message_inner(
         })?
     {
         bots::desk::kick();
-        return message_receipt(record, Ok(core::Delivery { status: None, started: None }));
+        return message_receipt(record, Ok(core::Delivery::default()));
     }
     fast_desk::TaskStatus::resume(&w, record, arrival, &agent);
     // Only the winning admission may upload files. A refused or duplicate POST
@@ -4231,6 +4253,7 @@ async fn send_message_inner(
         }
     }
     // The journal keeps the person's own words; a bot's agent is typed the person's message first with any waiting quiet tells below a separator.
+    let base_prompt = prompt.clone();
     let (prompt, riding) = bots::desk::with_person_riders_for_task(&w.history, &agent, Some(record), prompt);
     let queued = warm::starting(&w.history, &agent);
     if queued && body.client_message_id.is_some() {
@@ -4248,7 +4271,12 @@ async fn send_message_inner(
     }
     let (prompt, tracked_bot) =
         track_person_delivery(&w.history, bot_id.as_deref(), record, &body.text, prompt);
+    enum DirectOutcome {
+        Sent(core::Delivery),
+        Queued,
+    }
     let person_text = body.text;
+    let core_id = hello.core.id.clone();
     let action = tokio::spawn(async move {
         let _turn = task_turn(&w, &agent.address, agent.created_ms).await;
         let wait = if queued {
@@ -4256,8 +4284,143 @@ async fn send_message_inner(
         } else {
             warm::Wait::Held
         };
-        let sent =
-            type_recorded_task_with_riders(&w, &agent, record, prompt, wait, riding.clone()).await;
+        let enqueue_for_blocked = |window: Option<&core::BlockedWindow>| -> bool {
+            bots::desk::release_person_riders(&w.history, &riding);
+            if w.history
+                .enqueue_person_pending_with_triage(
+                    bot_id.as_deref(),
+                    &core_id,
+                    &agent,
+                    record,
+                    &base_prompt,
+                    false,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            if let Ok(db) = w.history.db() {
+                let _ = db.execute(
+                    "UPDATE journal SET detail=?2 WHERE id=?1 AND state='pending'",
+                    rusqlite::params![record, bots::desk::BLOCKED_WINDOW_WAIT],
+                );
+                if !queued
+                    && let Some(ref key) = bot_launch_key
+                {
+                    mirror_person_message_for_launch(&db, key, record, &person_text, has_files);
+                }
+            }
+            if let Some(window) = window
+                && let Some(ref key) = bot_launch_key
+            {
+                bots::desk::note_blocked_window_for_launch(
+                    &w.history,
+                    key,
+                    &agent.address,
+                    window,
+                    Some((record, true)),
+                    None,
+                );
+            }
+            bots::desk::kick();
+            true
+        };
+        // Preserve FIFO order behind any already-pending person message (e.g. from an earlier
+        // blocked-window send) so a second direct message never overtakes the first.
+        let already_pending = w.history.db().is_ok_and(|db| {
+            let _ = History::expire_stale_person_pending(&db);
+            History::has_person_pending_for_session(
+                &db,
+                bot_id.as_deref(),
+                &core_id,
+                &agent.address,
+                agent.created_ms,
+            )
+            .unwrap_or(false)
+        });
+        if already_pending {
+            let probed = if let Some(ref key) = bot_launch_key
+                && bots::desk::has_blocked_window(&w.history, key)
+            {
+                w.core.probe_blocked_window(&agent).await.ok().flatten()
+            } else {
+                None
+            };
+            if enqueue_for_blocked(probed.as_ref()) {
+                return Ok(DirectOutcome::Queued);
+            }
+        }
+        if let Some(ref key) = bot_launch_key
+            && bots::desk::has_blocked_window(&w.history, key)
+        {
+            match w.core.probe_blocked_window(&agent).await {
+                Ok(Some(window)) => {
+                    if enqueue_for_blocked(Some(&window)) {
+                        return Ok(DirectOutcome::Queued);
+                    }
+                }
+                Ok(None) => bots::desk::clear_blocked_window(&w.history, key),
+                Err(()) => {
+                    if enqueue_for_blocked(None) {
+                        return Ok(DirectOutcome::Queued);
+                    }
+                }
+            }
+        }
+        let previous_active = agent.launch_key().and_then(|key| {
+            w.history.db().ok().and_then(|db| {
+                db.query_row(
+                    "SELECT task_id,is_user,dispatched_ms FROM session_active_task WHERE launch_key=?1",
+                    [key],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+                )
+                .ok()
+            })
+        });
+        if let Some(key) = agent.launch_key() {
+            let _ = w.history.set_active_task_from_journal(key, record);
+        }
+        let outcome = w
+            .send_to_agent_waiting_with_riders(&agent, prompt, None, Some(record), wait, riding.clone())
+            .await;
+        if let Ok(ref delivery) = outcome
+            && delivery.blocked_before_send
+            && let Some(ref window) = delivery.blocked_window
+        {
+            if let Some(key) = agent.launch_key()
+                && let Ok(db) = w.history.db()
+            {
+                if let Some((prev_task, is_user, dispatched)) = previous_active {
+                    let _ = db.execute(
+                        "UPDATE session_active_task SET task_id=?3,is_user=?4,dispatched_ms=?5
+                         WHERE launch_key=?1 AND task_id=?2",
+                        rusqlite::params![key, record, prev_task, is_user, dispatched],
+                    );
+                } else {
+                    let _ = db.execute(
+                        "DELETE FROM session_active_task WHERE launch_key=?1 AND task_id=?2",
+                        rusqlite::params![key, record],
+                    );
+                }
+            }
+            if enqueue_for_blocked(Some(window)) {
+                return Ok(DirectOutcome::Queued);
+            }
+        }
+        let sent = finish_task(&w.history, record, outcome);
+        if let Ok(ref delivery) = sent
+            && let Some(ref window) = delivery.blocked_window
+            && let Some(ref key) = bot_launch_key
+        {
+            bots::desk::note_blocked_window_for_launch(
+                &w.history,
+                key,
+                &agent.address,
+                window,
+                Some((record, false)),
+                None,
+            );
+        }
         if sent.is_ok() {
             bots::desk::person_rode(&w.history, &riding, record);
             if !queued
@@ -4277,7 +4440,7 @@ async fn send_message_inner(
                 let _ = bots::rules::delete_person_message(&db, record);
             }
         }
-        sent
+        sent.map(DirectOutcome::Sent)
     });
     if queued {
         return Ok((
@@ -4285,7 +4448,15 @@ async fn send_message_inner(
             Json(json!({"task_id":record,"status":null,"started":null,"queued":true})),
         ).into_response());
     }
-    message_receipt(record, action.await.unwrap_or(Err(Failure::Uncertain)))
+    match action.await.unwrap_or(Err(Failure::Uncertain)) {
+        Ok(DirectOutcome::Queued) => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"task_id": record, "queued": true, "priority": "person"})),
+        )
+            .into_response()),
+        Ok(DirectOutcome::Sent(delivery)) => message_receipt(record, Ok(delivery)),
+        Err(err) => message_receipt(record, Err(err)),
+    }
 }
 
 fn duplicate_message_receipt(receipt: history::MessageReceipt) -> Response {
@@ -4367,12 +4538,14 @@ fn finish_task(
 ) -> Result<core::Delivery, Failure> {
     match outcome {
         Ok(mut delivery) => {
-            let state = if delivery.started == Some(false) {
-                DeliveryState::StartNotObserved
+            let (state, detail) = if delivery.blocked_before_send {
+                (DeliveryState::NotSent, Some(bots::desk::BLOCKED_WINDOW_WAIT))
+            } else if delivery.started == Some(false) {
+                (DeliveryState::StartNotObserved, None)
             } else {
-                DeliveryState::Sent
+                (DeliveryState::Sent, None)
             };
-            let saved = history.finish_state(record, state, None, None).map_err(|_| Failure::Uncertain)?;
+            let saved = history.finish_state(record, state, detail, None).map_err(|_| Failure::Uncertain)?;
             if delivery.started == Some(false) && saved == "sent" {
                 delivery.started = Some(true);
             }

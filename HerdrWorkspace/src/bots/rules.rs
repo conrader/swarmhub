@@ -2096,6 +2096,7 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         .prepare_cached(
             &format!("SELECT id FROM bot_outbox WHERE state='pending' AND give_up_ms<=?1 AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)
                AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)
+               AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='blocked_window_bot:'||bot_outbox.bot)
                AND NOT {} ORDER BY id", super::quota_fallback::held_row()),
         )?
         .query_map([ctx.now], |row| row.get(0))?
