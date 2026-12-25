@@ -4232,9 +4232,24 @@ fn sync_live_steps_at(
     let Ok(Some(log)) = Transcript::read(&path, STEPS_READ_LIMIT) else {
         return;
     };
-    match latest_transcript_steps(&log) {
-        Some(steps) => drafts.apply_steps(launch_key, steps),
-        None => drafts.clear_steps(launch_key),
+    show_transcript_steps(history, drafts, launch_key, latest_transcript_steps(&log));
+}
+
+/// Shows the checklist of the transcript's newest turn, or ends the one before when that turn has none.
+fn show_transcript_steps(
+    history: &history::History,
+    drafts: &crate::live_reply::Drafts,
+    launch_key: &str,
+    steps: Option<Vec<crate::todo_steps::TodoStep>>,
+) {
+    let at = history::now();
+    let Some(steps) = steps else {
+        drafts.plans(|plans| plans.close_native(launch_key, at));
+        return;
+    };
+    let turn = history.reader().ok().and_then(|db| crate::turn_steps::turn(&db, launch_key).ok().flatten());
+    if let Some(turn) = turn {
+        drafts.plans(|plans| plans.polled(launch_key, turn, steps, at));
     }
 }
 
@@ -4400,10 +4415,7 @@ pub(crate) fn start_step_polling(w: crate::Workspace) {
                     };
                     // On failure the stamp remains stale for the next tick.
                     let _ = poll_transcript(history.file(), &key, &conversation, &path, &mut seen, |log| {
-                        match latest_transcript_steps(log) {
-                            Some(steps) => drafts.apply_steps(&key, steps),
-                            None => drafts.clear_steps(&key),
-                        }
+                        show_transcript_steps(&history, &drafts, &key, latest_transcript_steps(log));
                         match latest_transcript_draft(log) {
                             Some(draft) => drafts.apply_antigravity_draft(&key, draft.id, draft.text),
                             None => drafts.clear_antigravity_draft(&key),

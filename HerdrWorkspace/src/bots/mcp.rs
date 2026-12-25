@@ -1055,6 +1055,11 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 }),
             }
         }
+        "steps" => cli::Ask::Steps {
+            change: Box::new(
+                serde_json::from_value(args.clone()).map_err(|error| format!("Wrong arguments: {error}"))?,
+            ),
+        },
         "goal_status" => cli::Ask::GoalStatus,
         "mission_status" => cli::Ask::MissionStatus,
         "mission_board" => cli::Ask::MissionBoard,
@@ -2757,6 +2762,25 @@ fn tool_definitions_for(
             }
         }
     ]);
+    // Added here: one more entry above would reach the recursion limit of `json!`.
+    if let Some(tools) = tools.as_array_mut() {
+        tools.push(json!({
+            "name": "steps",
+            "description": "Show the person your plan as a live list in the chat: for work with 3+ parts or longer than a minute, not for a quick answer. Start with `intro` and `steps`, in the language of the person's last message and in plain words: what they get, no commands, files, code words or secrets. Step 1 becomes current. Then one call per change: `done` makes the next step current. Mark a step done only when it really is. When the plan changes, send `steps` again: finished steps with the same words stay finished.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "intro": {"type": "string", "description": "One sentence: what the person gets."},
+                    "steps": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 8},
+                    "done": {"type": "array", "items": {"type": "integer"}},
+                    "failed": {"type": "array", "items": {"type": "integer"}},
+                    "skipped": {"type": "array", "items": {"type": "integer"}},
+                    "current": {"type": "integer"}
+                },
+                "additionalProperties": false
+            }
+        }));
+    }
     tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
     if include_episodic_memory {
         tools
@@ -2935,7 +2959,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 125);
+        assert_eq!(tools.len(), 126);
 
         let listed_none = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
@@ -2952,7 +2976,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(none_names.len(), 119);
+        assert_eq!(none_names.len(), 120);
         for omitted in [
             "gmail_search",
             "gmail_read",
@@ -2979,7 +3003,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 120);
+        assert_eq!(draft_names.len(), 121);
         assert!(draft_names.contains(&"gmail_draft"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
@@ -3000,7 +3024,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 121);
+        assert_eq!(send_only_names.len(), 122);
         assert!(send_only_names.contains(&"gmail_draft"));
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
@@ -3357,6 +3381,11 @@ mod tests {
                 },
             ),
             ("board_claim", json!({"id": 4}), BoardClaim { id: 4 }),
+            (
+                "steps",
+                json!({"done": [2]}),
+                Steps { change: Box::new(crate::turn_steps::Change { done: vec![2], ..Default::default() }) },
+            ),
             (
                 "board_release",
                 json!({"id": 4, "reason": "Wrong owner"}),

@@ -1,8 +1,8 @@
 //! One agent session as a stream of Server-Sent Events, so a client follows a turn without polling.
 //!
 //! `GET /api/agents/{address}/{created_ms}/events` answers with a `snapshot` and then sends what changes: saved
-//! rows (`history`), the reply so far (`draft`, `draft_append`), tool calls (`tool`), the agent's state and status
-//! (`agent`) and its running helpers (`helpers`). Everything is read from the same places as the polling routes
+//! rows (`history`), the reply so far (`draft`, `draft_append`), tool calls (`tool`), the turn's list of steps
+//! (`steps`, `plan`), the agent's state and status (`agent`) and its running helpers (`helpers`). Everything is read from the same places as the polling routes
 //! (`/api/history/…`, `…/draft`, `/api/workspace`, `…/helpers`), so both show the same ids and the same `seq`.
 //!
 //! A stream holds no queue of changes. It is woken when something may have changed, reads the current state and
@@ -15,7 +15,9 @@ use crate::{
     helpers,
     history::{Page, StoreError},
     live_reply::{self, Draft},
+    todo_steps::TodoStep,
     tool_activity::Call,
+    turn_steps::View,
 };
 use axum::{
     Router,
@@ -118,6 +120,8 @@ async fn follow(
         rows: BTreeMap::new(),
         draft: None,
         tools: Vec::new(),
+        steps: Vec::new(),
+        plan: None,
         agent: Value::Null,
         helpers: Value::Null,
         helper_failures: 0,
@@ -157,6 +161,11 @@ struct Snapshot<'a> {
     history: Page,
     draft: &'a Option<Draft>,
     tools: &'a [Call],
+    /// The running turn's list, as the draft route has it.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    steps: &'a [TodoStep],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: &'a Option<View>,
     /// `null` until the session's first task is recorded.
     helpers: &'a Value,
 }
@@ -177,6 +186,8 @@ struct Stream {
     draft: Option<Draft>,
     /// `seq` and whether its end was sent.
     tools: Vec<(u64, bool)>,
+    steps: Vec<TodoStep>,
+    plan: Option<View>,
     agent: Value,
     helpers: Value,
     helper_failures: u8,
@@ -429,6 +440,8 @@ impl Stream {
             .map(|call| (call.seq(), call.finished()))
             .collect();
         self.draft = preview.draft;
+        self.steps = preview.steps;
+        self.plan = preview.plan;
         self.agent = self.view(agent).map_err(|_| Over)?;
         self.helpers = self.listing().await.unwrap_or(Value::Null);
         self.send(event(
@@ -441,6 +454,8 @@ impl Stream {
                 history,
                 draft: &self.draft,
                 tools: &preview.tools,
+                steps: &self.steps,
+                plan: &self.plan,
                 helpers: &self.helpers,
             },
         ))
@@ -508,6 +523,15 @@ impl Stream {
             .iter()
             .map(|call| (call.seq(), call.finished()))
             .collect();
+        // `steps` is what apps read that do not know `plan`. An empty list and `null` end it.
+        if self.plan != preview.plan {
+            self.send(event("plan", &preview.plan)).await?;
+            self.plan = preview.plan;
+        }
+        if self.steps != preview.steps {
+            self.send(event("steps", &preview.steps)).await?;
+            self.steps = preview.steps;
+        }
         if let Some((name, change)) = draft_change(&self.draft, &preview.draft) {
             self.send(event(name, &change)).await?;
             self.draft = preview.draft;
@@ -596,6 +620,56 @@ mod tests {
         let snapshot = timeout(Duration::from_secs(3), resumed.next()).await.unwrap().unwrap().unwrap();
         let snapshot = String::from_utf8_lossy(&snapshot);
         assert!(snapshot.contains("event: snapshot") && snapshot.contains(reference) && snapshot.contains("reconnecting"), "{snapshot}");
+        core_task.abort();
+    }
+
+    #[tokio::test]
+    async fn steps_reach_an_open_stream_and_move_to_the_answer_when_the_turn_ends() {
+        use crate::steer_turn_tests::{spawn_mock_core, test_workspace};
+        use futures_util::StreamExt;
+        use tokio::{io::AsyncWriteExt, net::UnixStream};
+
+        let (root, history) = crate::bots::testing::journal(&["Atlas"]);
+        let key = crate::bots::testing::session(&history, "Atlas", "t1");
+        let core = root.path().join("core.sock");
+        let (_, _, core_task) = spawn_mock_core(&core, json!({
+            "address":"t1","created_ms":42,"name":"Atlas","state":"live","template":"fixture",
+            "status":{"state":"working"},"labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
+        }));
+        let w = test_workspace(core, history.clone());
+        live_reply::listen(w.clone()).unwrap();
+        let mut events = follow(State(w.clone()), Path(("t1".into(), 42)), Query(Resume { after: None }))
+            .await.unwrap().into_body().into_data_stream();
+        let mut until = async |wanted: &str| {
+            let mut seen = String::new();
+            while !seen.contains(wanted) {
+                let next = timeout(Duration::from_secs(5), events.next()).await;
+                seen.push_str(&String::from_utf8_lossy(&next.expect(wanted).unwrap().unwrap()));
+            }
+            seen
+        };
+        until("event: snapshot").await;
+        let change = |value: Value| serde_json::from_value::<crate::turn_steps::Change>(value).unwrap();
+        let list = change(json!({"intro":"You get a report.","steps":["Collect","Compare","Write"]}));
+        crate::turn_steps::command(&w, &key, &list).unwrap();
+        // Apps that know only `steps` see the same list.
+        let seen = until("event: steps").await;
+        assert!(seen.contains("event: plan") && seen.contains(r#""status":"in_progress""#), "{seen}");
+        assert!(seen.contains("You get a report.") && seen.contains(r#""state":"live""#), "{seen}");
+
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,reply_for)
+                 VALUES('core','t1',42,'agent','reply','received','Here it is.',1,?1)", [&key]).unwrap();
+            db.execute("DELETE FROM session_active_task", []).unwrap();
+        }
+        let mut socket = UnixStream::connect(history.file().with_file_name("replies.sock")).await.unwrap();
+        socket.write_all(format!("{}\n", json!({"key":key,"reply_wake":true})).as_bytes()).await.unwrap();
+        let seen = until("data: []").await;
+        assert!(seen.contains("event: plan\ndata: null") && seen.contains("event: steps"), "{seen}");
+        let page = serde_json::to_string(&history.page("core", "t1", 42, None).unwrap()).unwrap();
+        assert!(page.contains(r#""state":"ended""#) && page.contains(r#""status":"unfinished""#), "{page}");
         core_task.abort();
     }
 
