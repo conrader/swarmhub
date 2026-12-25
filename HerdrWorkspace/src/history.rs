@@ -121,6 +121,9 @@ pub struct Item {
     is_user_message: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     client_message_id: Option<String>,
+    /// The list of steps the bot showed for this answer, or for a task that got none (`turn_steps`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<crate::turn_steps::View>,
 }
 
 #[derive(Serialize)]
@@ -1023,6 +1026,7 @@ impl History {
                 populate_task_files(db, &mut items)?;
                 populate_proposals(db, &mut items)?;
                 populate_reply_links(db, &mut items)?;
+                populate_plans(db, &mut items)?;
             }
             return Ok(Page {
                 items,
@@ -1046,6 +1050,7 @@ impl History {
             populate_task_files(db, &mut items)?;
             populate_proposals(db, &mut items)?;
             populate_reply_links(db, &mut items)?;
+            populate_plans(db, &mut items)?;
         }
         Ok(chronological_page_with_limit(items, limit))
     }
@@ -2334,6 +2339,7 @@ pub(crate) fn migrate(
     metadata.execute_batch(include_str!("migrate-dispatch-attempts.sql"))?;
     metadata.execute_batch(include_str!("migrate-helper-in-review-cleanup.sql"))?;
     metadata.execute_batch(include_str!("migrate-bot-board.sql"))?;
+    metadata.execute_batch(include_str!("migrate-turn-steps.sql"))?;
     metadata.execute_batch(include_str!("migrate-trigger-refusals.sql"))?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;
@@ -3418,7 +3424,15 @@ fn item(row: &Row<'_>) -> rusqlite::Result<Item> {
         answer_id: None,
         is_user_message: None,
         client_message_id: row.get(19)?,
+        plan: None,
     })
+}
+
+fn populate_plans(db: &Connection, items: &mut [Item]) -> rusqlite::Result<()> {
+    for item in items {
+        item.plan = crate::turn_steps::of_row(db, item.id, &item.kind)?;
+    }
+    Ok(())
 }
 
 fn populate_reply_links(db: &Connection, items: &mut [Item]) -> rusqlite::Result<()> {

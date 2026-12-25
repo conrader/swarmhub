@@ -24,7 +24,7 @@ pub(crate) fn normalize_status(raw: &str) -> &'static str {
     }
 }
 
-fn clean_title(raw: &str) -> Option<String> {
+pub(crate) fn clean_title(raw: &str) -> Option<String> {
     let plain: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })

@@ -41,9 +41,12 @@ pub(crate) struct Preview {
     pub draft: Option<Draft>,
     /// The launch's newest tool calls, oldest first (`tool_activity`).
     pub tools: Vec<crate::tool_activity::Call>,
-    /// The launch's latest checklist steps (`todo_steps`).
+    /// The steps of the running turn's list (`turn_steps`), for apps that do not know `plan`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<crate::todo_steps::TodoStep>,
+    /// The same list with its sentence and whether it waits for a helper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::turn_steps::View>,
 }
 
 /// Standalone live checklist update sent on the live socket (e.g. Codex `turn/plan/updated`).
@@ -89,7 +92,7 @@ struct DraftState {
     antigravity: HashMap<String, Draft>,
     group: group_preview::Previews,
     tools: crate::tool_activity::Activity,
-    steps: HashMap<String, Vec<crate::todo_steps::TodoStep>>,
+    plans: crate::turn_steps::Plans,
     codex_health: HashMap<String, Vec<Health>>,
 }
 
@@ -109,7 +112,8 @@ impl DraftState {
                     })
                 })
                 .or_else(|| self.antigravity.get(key).cloned()),
-            steps: self.steps.get(key).cloned().unwrap_or_default(),
+            steps: self.plans.steps(key),
+            plan: self.plans.view(key),
         }
     }
 
@@ -153,28 +157,14 @@ impl DraftState {
         self.antigravity.insert(key.to_owned(), next);
         true
     }
-
-    fn apply_steps(&mut self, key: &str, steps: Vec<crate::todo_steps::TodoStep>) -> bool {
-        if steps.is_empty() {
-            return self.steps.remove(key).is_some();
-        }
-        if self.steps.get(key).is_some_and(|existing| existing == &steps) {
-            return false;
-        }
-        if !self.steps.contains_key(key) && self.steps.len() >= STEPS_SESSIONS {
-            if let Some(evict) = self.steps.keys().next().cloned() {
-                self.steps.remove(&evict);
-            }
-        }
-        self.steps.insert(key.to_owned(), steps);
-        true
-    }
 }
 
 struct Shared {
     state: Mutex<DraftState>,
     /// Counts the changes to a reply so far or a tool call, for the event streams (`events`).
     changed: watch::Sender<u64>,
+    /// A list of steps waits to be saved (`turn_steps`).
+    plan_changed: tokio::sync::Notify,
 }
 
 #[derive(Clone)]
@@ -185,6 +175,7 @@ impl Default for Drafts {
         Self(Arc::new(Shared {
             state: Mutex::default(),
             changed: watch::Sender::new(0),
+            plan_changed: tokio::sync::Notify::new(),
         }))
     }
 }
@@ -228,14 +219,17 @@ impl Drafts {
     }
 
     /// The tool calls of a launch that ended (`tool_activity::Activity::take_count`).
-    /// Also clears any live checklist steps and Antigravity draft held for the ended launch.
+    /// Also ends the launch's list of steps and clears its Antigravity draft.
     pub(crate) fn ended_tool_calls(&self, key: &str) -> Result<Option<u64>, StoreError> {
         let mut state = self.lock().map_err(|_| StoreError)?;
-        let cleared_steps = state.steps.remove(key).is_some();
+        let cleared_steps = state.plans.close(key, crate::history::now());
         let cleared_agy = state.antigravity.remove(key).is_some();
         let cleared_fast = state.fast_desk.remove(key).is_some();
         let count = state.tools.take_count(key);
         drop(state);
+        if cleared_steps {
+            self.0.plan_changed.notify_one();
+        }
         if cleared_steps || cleared_agy || cleared_fast {
             self.announce();
         }
@@ -262,37 +256,42 @@ impl Drafts {
         }
     }
 
-    /// Replaces the live checklist steps for `key`. An empty slice clears the entry.
+    /// Reads or changes the lists of steps (`turn_steps`). Tells the event streams and the saver when there is
+    /// something for them.
+    pub(crate) fn plans<T>(&self, work: impl FnOnce(&mut crate::turn_steps::Plans) -> T) -> Option<T> {
+        let mut state = self.lock().ok()?;
+        let shown = state.plans.shown();
+        let done = work(&mut state.plans);
+        let (changed, unsaved) = (state.plans.shown() != shown, state.plans.has_unsaved());
+        drop(state);
+        if unsaved {
+            self.0.plan_changed.notify_one();
+        }
+        if changed {
+            self.announce();
+        }
+        Some(done)
+    }
+
+    pub(crate) async fn plan_changed(&self) {
+        self.0.plan_changed.notified().await;
+    }
+
+    /// Replaces the live checklist steps for `key` in a turn that is not known. An empty list ends it.
+    #[cfg(test)]
     pub(crate) fn apply_steps(&self, key: &str, steps: Vec<crate::todo_steps::TodoStep>) {
-        if let Ok(mut state) = self.lock()
-            && state.apply_steps(key, steps)
-        {
-            drop(state);
-            self.announce();
-        }
+        let turn = crate::turn_steps::Turn { task: 0, by_person: true, answered: false };
+        self.plans(|plans| plans.native(key, turn, steps, crate::history::now()));
     }
 
-    /// Removes any live checklist steps for `key`.
+    /// Ends the live list of `key`, because its session ends: open steps show as not finished.
     pub(crate) fn clear_steps(&self, key: &str) {
-        if let Ok(mut state) = self.lock()
-            && state.steps.remove(key).is_some()
-        {
-            drop(state);
-            self.announce();
-        }
+        self.plans(|plans| plans.close(key, crate::history::now()));
     }
 
-    /// Returns all launches with non-empty live checklist steps.
+    /// Returns all launches with a live list of steps.
     pub(crate) fn all_steps(&self) -> Vec<(String, Vec<crate::todo_steps::TodoStep>)> {
-        let Ok(state) = self.lock() else {
-            return Vec::new();
-        };
-        state
-            .steps
-            .iter()
-            .filter(|(_, steps)| !steps.is_empty())
-            .map(|(key, steps)| (key.clone(), steps.clone()))
-            .collect()
+        self.lock().map(|state| state.plans.all()).unwrap_or_default()
     }
 
     /// As if a hook had reported this tool call on the live socket.
@@ -433,6 +432,10 @@ fn launch_exists(w: &Workspace, key: &str) -> bool {
         })
 }
 
+fn current_turn(w: &Workspace, key: &str) -> Option<crate::turn_steps::Turn> {
+    crate::turn_steps::turn(&*w.history.reader().ok()?, key).ok()?
+}
+
 pub fn listen(w: Workspace) -> io::Result<()> {
     let path = w.history.file().with_file_name("replies.sock");
     match fs::symlink_metadata(&path) {
@@ -483,6 +486,7 @@ async fn read_updates(w: Workspace, socket: UnixStream, source: u64) {
                 w.drafts.clear_antigravity_draft(&wake.key);
                 w.drafts.clear_fast_draft(&wake.key);
                 w.history.notify_changed();
+                crate::turn_steps::answered(&w, &wake.key);
                 crate::bots::desk::kick();
             }
             continue;
@@ -492,17 +496,24 @@ async fn read_updates(w: Workspace, socket: UnixStream, source: u64) {
                 && grouped.is_none()
                 && update.valid()
                 && launch_exists(&w, &update.key)
-                && let Ok(mut drafts) = w.drafts.lock()
             {
                 let key = update.key.clone();
-                let steps = update.steps.take();
-                drafts
-                    .tools
-                    .apply(update, crate::history::now().max(0) as u64);
-                if let Some(steps) = steps {
-                    drafts.apply_steps(&key, steps);
-                }
+                let (steps, task) = (update.steps.take(), update.task.take());
+                let turn = (steps.is_some() || task.is_some()).then(|| current_turn(&w, &key)).flatten();
+                let at = crate::history::now();
+                let Ok(mut drafts) = w.drafts.lock() else { break };
+                drafts.tools.apply(update, at.max(0) as u64);
                 drop(drafts);
+                if let Some(turn) = turn {
+                    w.drafts.plans(|plans| {
+                        if let Some(steps) = steps {
+                            plans.native(&key, turn, steps, at);
+                        }
+                        if let Some(task) = task {
+                            plans.native_task(&key, turn, &task, at);
+                        }
+                    });
+                }
                 w.drafts.announce();
             }
             break;
@@ -522,13 +533,10 @@ async fn read_updates(w: Workspace, socket: UnixStream, source: u64) {
                 && grouped.is_none()
                 && update.valid()
                 && launch_exists(&w, &update.key)
-                && let Ok(mut drafts) = w.drafts.lock()
+                && let Some(turn) = current_turn(&w, &update.key)
             {
-                let changed = drafts.apply_steps(&update.key, update.steps);
-                drop(drafts);
-                if changed {
-                    w.drafts.announce();
-                }
+                w.drafts
+                    .plans(|plans| plans.native(&update.key, turn, update.steps, crate::history::now()));
             }
             break;
         }
@@ -654,7 +662,7 @@ async fn current(
             && !drafts.claude.visible()
             && drafts.antigravity.is_empty()
             && drafts.tools.is_empty()
-            && drafts.steps.is_empty()
+            && drafts.plans.is_empty()
     };
     if empty {
         return Ok(Json(Preview::default()));

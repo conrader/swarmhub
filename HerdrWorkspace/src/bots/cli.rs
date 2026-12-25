@@ -70,6 +70,8 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot todo fail ID REASON    mark a todo failed with a reason
   swarmhub-herdr bot todo dismiss ID        dismiss a todo
   swarmhub-herdr bot todo list              list your open todos
+  swarmhub-herdr bot steps \"SENTENCE\" STEP STEP STEP...   show the person your plan: what they get, then 3-8 steps
+  swarmhub-herdr bot steps done|failed|skipped|current N  mark step N (or `-` for JSON on stdin); the next one becomes current
   swarmhub-herdr bot board post --channel CH --sender S --summary TEXT [--account A] [--message-ref REF] [--thread-id TID] [--subject SUBJ] [--link URL] [--urgency normal|urgent] [--suggested BOT,...]  (or `-` for JSON on stdin; one-line summary + link only, never secrets or private message contents)
   swarmhub-herdr bot board list [--state open|claimed|closed|all] [--channel CH] [--limit N]
   swarmhub-herdr bot board claim ID         atomically claim an open board entry (first claim wins)
@@ -386,6 +388,10 @@ pub(crate) enum Ask {
     },
     WaitRegister {
         request: Box<super::board::WaitRequest>,
+    },
+    /// The list of steps of the bot's running turn.
+    Steps {
+        change: Box<crate::turn_steps::Change>,
     },
 }
 
@@ -1304,6 +1310,37 @@ fn parse(
                 }
                 _ => return Err(TODO_USAGE.into()),
             }
+        }
+        ("bot", "steps") => {
+            const STEPS_USAGE: &str = "Use bot steps \"SENTENCE\" STEP STEP STEP..., bot steps done|failed|skipped N [N...], bot steps current N, or bot steps - (JSON on stdin).";
+            let change = match rest {
+                ["-"] => serde_json::from_str(&text(&["-"], "Send the steps as JSON on stdin.")?)
+                    .map_err(|e| format!("Invalid steps JSON: {e}"))?,
+                [mark @ ("done" | "failed" | "skipped" | "current"), numbers @ ..] => {
+                    let numbers = numbers
+                        .iter()
+                        .map(|n| n.trim_start_matches('#').parse::<usize>().ok().filter(|n| *n > 0))
+                        .collect::<Option<Vec<_>>>()
+                        .filter(|numbers| !numbers.is_empty())
+                        .ok_or(STEPS_USAGE)?;
+                    let mut change = crate::turn_steps::Change::default();
+                    match (*mark, numbers.as_slice()) {
+                        ("done", _) => change.done = numbers,
+                        ("failed", _) => change.failed = numbers,
+                        ("skipped", _) => change.skipped = numbers,
+                        (_, [number]) => change.current = Some(*number),
+                        _ => return Err(STEPS_USAGE.into()),
+                    }
+                    change
+                }
+                [intro, steps @ ..] if !steps.is_empty() => crate::turn_steps::Change {
+                    intro: Some((*intro).to_owned()),
+                    steps: Some(steps.iter().map(|step| (*step).to_owned()).collect()),
+                    ..Default::default()
+                },
+                _ => return Err(STEPS_USAGE.into()),
+            };
+            Ask::Steps { change: Box::new(change) }
         }
         ("bot", "board") => {
             const BOARD_USAGE: &str = "Use bot board post --channel CH --sender S --summary TEXT [--account A] [--message-ref REF] [--thread-id TID] [--subject SUBJ] [--link URL] [--urgency normal|urgent] [--suggested BOT,...] (or post -), list [--state open|claimed|closed|all] [--channel CH] [--limit N], claim ID, release ID [--reason TEXT], or close ID [--reason TEXT].";
@@ -2645,6 +2682,26 @@ mod tests {
         assert!(parsed("bot", "inbox list --max-age-hours nope").is_err());
         assert!(parsed("bot", "inbox approve email_draft 0").is_err());
         assert!(parsed("bot", "inbox dismiss").is_err());
+    }
+
+    #[test]
+    fn reads_bot_steps_commands() {
+        use crate::turn_steps::Change;
+        let steps = |change| Ask::Steps { change: Box::new(change) };
+        assert_eq!(ask("bot", "steps done 2 3"), steps(Change { done: vec![2, 3], ..Default::default() }));
+        assert_eq!(ask("bot", "steps failed #2"), steps(Change { failed: vec![2], ..Default::default() }));
+        assert_eq!(ask("bot", "steps current 4"), steps(Change { current: Some(4), ..Default::default() }));
+        assert_eq!(
+            ask("bot", "steps Plan one two three"),
+            steps(Change {
+                intro: Some("Plan".into()),
+                steps: Some(vec!["one".into(), "two".into(), "three".into()]),
+                ..Default::default()
+            })
+        );
+        for wrong in ["steps", "steps done", "steps done 0", "steps current 1 2", "steps Plan"] {
+            assert!(parsed("bot", wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

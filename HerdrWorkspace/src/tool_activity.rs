@@ -46,6 +46,66 @@ struct Hook {
     #[serde(rename = "toolCall")]
     tool_call: Option<AntigravityToolCall>,
     error: Option<Value>,
+    #[serde(default)]
+    tool_response: MadeTask,
+}
+
+/// The id of a task that `TaskCreate` made. Any other tool result is skipped while parsing, never held.
+#[derive(Default)]
+struct MadeTask(Option<String>);
+
+impl<'de> Deserialize<'de> for MadeTask {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Id {
+            Text(String),
+            Number(u64),
+            Other(serde::de::IgnoredAny),
+        }
+        struct Look(bool);
+        impl<'de> serde::de::Visitor<'de> for Look {
+            type Value = Option<String>;
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                out.write_str("a tool result")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut found = None;
+                while let Some(name) = map.next_key::<String>()? {
+                    if self.0 && name == "task" {
+                        found = map.next_value_seed(Look(false))?;
+                    } else if !self.0 && name == "id" {
+                        found = match map.next_value::<Id>()? {
+                            Id::Text(id) => Some(id),
+                            Id::Number(id) => Some(id.to_string()),
+                            Id::Other(_) => None,
+                        };
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(found)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(None) }
+        }
+        impl<'de> serde::de::DeserializeSeed<'de> for Look {
+            type Value = Option<String>;
+            fn deserialize<D: serde::Deserializer<'de>>(self, input: D) -> Result<Self::Value, D::Error> {
+                input.deserialize_any(self)
+            }
+        }
+        input.deserialize_any(Look(true)).map(Self)
+    }
 }
 
 fn hook_failed(error: Option<&Value>) -> bool {
@@ -106,6 +166,9 @@ pub(crate) struct Frame {
     activity: Event,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<crate::todo_steps::TodoStep>>,
+    /// One change of Claude's own task list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<crate::turn_steps::NativeTask>,
 }
 
 impl Frame {
@@ -142,6 +205,7 @@ impl Frame {
                 call: Some(id.to_owned()),
             },
             steps: None,
+            task: None,
         };
         frame.valid().then_some(frame)
     }
@@ -167,6 +231,7 @@ impl Frame {
                 .steps
                 .as_deref()
                 .is_none_or(crate::todo_steps::valid_steps)
+            && self.task.as_ref().is_none_or(crate::turn_steps::NativeTask::valid)
     }
 }
 
@@ -438,7 +503,11 @@ fn report(decision: &mut Option<&'static str>) {
         }
         return;
     }
-    send(&journal, key, phase, &tool, input, call_id);
+    let made = hook.tool_response.0.as_deref();
+    let task = input
+        .filter(|_| phase == Phase::Finished)
+        .and_then(|input| crate::turn_steps::NativeTask::read(&tool, input, made));
+    send_with_task(&journal, key, phase, &tool, input, call_id, task);
 }
 
 /// Tells the running workspace that a tool call of launch `key` started or ended. Gives up at once when the
@@ -450,6 +519,18 @@ pub(crate) fn send(
     tool: &str,
     input: Option<&Value>,
     call: Option<String>,
+) {
+    send_with_task(journal, key, phase, tool, input, call, None);
+}
+
+fn send_with_task(
+    journal: &std::path::Path,
+    key: String,
+    phase: Phase,
+    tool: &str,
+    input: Option<&Value>,
+    call: Option<String>,
+    task: Option<crate::turn_steps::NativeTask>,
 ) {
     let detail = if phase == Phase::Started {
         input.and_then(|input| detail(tool, input))
@@ -470,6 +551,7 @@ pub(crate) fn send(
             call: call.filter(|id| id.len() <= CALL_LIMIT),
         },
         steps,
+        task,
     };
     if !frame.valid() {
         return;
@@ -569,6 +651,25 @@ mod tests {
             json!({"key":KEY,"activity":{"phase":phase,"tool":tool,"detail":null,"call":call}}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn reads_only_the_id_of_a_made_task_from_a_tool_result() {
+        for (result, id) in [
+            (r#"{"task":{"id":"7","subject":"Read"}}"#, Some("7")),
+            (r#"{"task":{"id":7}}"#, Some("7")),
+            (r#"{"id":"3","task":"no"}"#, None),
+            (r#"{"stdout":"x","task":[1]}"#, None),
+            (r#""a whole file""#, None),
+            (r#"[{"task":{"id":"1"}}]"#, None),
+            ("null", None),
+            ("12.5", None),
+        ] {
+            let hook = format!(r#"{{"hook_event_name":"PostToolUse","tool_name":"TaskCreate","tool_response":{result}}}"#);
+            let hook: Hook = serde_json::from_str(&hook).unwrap();
+            assert_eq!(hook.tool_response.0.as_deref(), id, "{result}");
+        }
+        assert!(serde_json::from_str::<Hook>(r#"{"hook_event_name":"PreToolUse"}"#).unwrap().tool_response.0.is_none());
     }
 
     #[test]

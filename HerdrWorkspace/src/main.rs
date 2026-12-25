@@ -128,6 +128,7 @@ mod todo_steps;
 mod tool_activity;
 mod transcripts;
 mod triggers;
+mod turn_steps;
 mod update;
 mod vault;
 mod warm;
@@ -544,6 +545,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             "SwarmHub live reply previews unavailable; final replies can still be saved: {error}"
         );
     }
+    turn_steps::start(workspace.clone());
     antigravity_agent::start_step_polling(workspace.clone());
     antigravity_agent::start_quota_probe(workspace.clone());
     codex_agent::start_quota_probe(workspace.clone());
