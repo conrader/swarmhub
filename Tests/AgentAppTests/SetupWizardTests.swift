@@ -613,3 +613,8 @@ private func throughAIs(_ flow: inout SetupFlow) {
         }
     }
 }
+
+@Test func theNoAccountHintIsItsOwnSentence() {
+    #expect(!WizardCopy.aiNoAccountDetail.contains("%@"))
+    #expect(WizardCopy.aiNoAccountDetail != WizardCopy.quickStart("%@", ai: "%@"))
+}

@@ -136,7 +136,7 @@ enum WizardCopy {
     static var aiIntro: String { L10n.tr("Your bots think with an AI service you have an account with. One is enough.") }
     static var aiOthers: String { L10n.tr("Use another AI") }
     static var aiNoAccount: String { L10n.tr("I don’t have an AI account") }
-    static var aiNoAccountDetail: String { L10n.tr("Your first bot is called %@ and uses %@. You can change both later.") }
+    static var aiNoAccountDetail: String { L10n.tr("Create one on the website of the company that makes the AI, then come back here. Some need a paid plan, which that company charges for. Until then you can look around with sample bots.") }
     static func quickStart(_ bot: String, ai: String) -> String { L10n.tr("Your first bot is called %@ and uses %@. You can change both later.", bot, ai) }
     static var startChatting: String { L10n.tr("Start Chatting") }
     static var customizeBot: String { L10n.tr("Customize Bot…") }
