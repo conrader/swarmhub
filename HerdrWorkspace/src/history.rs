@@ -2101,7 +2101,6 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-episode-search-events.sql"),
         include_str!("migrate-email-drafts-from.sql"),
         include_str!("migrate-gmail-drafts.sql"),
-        include_str!("migrate-dialogs.sql"),
     ]
 }
 
@@ -2346,6 +2345,7 @@ pub(crate) fn migrate(
     metadata.execute_batch(include_str!("migrate-bot-todo-waits.sql"))?;
     metadata.execute_batch(include_str!("migrate-bot-board.sql"))?;
     metadata.execute_batch(include_str!("migrate-turn-steps.sql"))?;
+    metadata.execute_batch(include_str!("migrate-dialogs.sql"))?;
     metadata.execute_batch(include_str!("migrate-trigger-refusals.sql"))?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;

@@ -807,6 +807,10 @@ pub(crate) fn start(w: Workspace) {
             let Ok(mut agents) = w.agents().await else {
                 continue;
             };
+            // Sessions of a holder that is slow to answer are missing from the list, not over.
+            if !w.holder_answers().await {
+                continue;
+            }
             crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
             let live: HashMap<String, Option<bool>> = agents
                 .iter()

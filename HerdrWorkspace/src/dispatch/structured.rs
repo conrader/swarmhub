@@ -1710,6 +1710,9 @@ fn is_safe_swarmhub_mcp_tool(name: &str) -> bool {
             | "helper_after"
             | "helper_send"
             | "helper_stop"
+            | "helper_prompts"
+            // Presses only what the server leaves to bots; the person's options are refused there.
+            | "helper_choose"
             | "todo_list"
             | "todo_add"
             | "todo_add_plan"

@@ -1,5 +1,5 @@
-BEGIN IMMEDIATE;
 -- Dialogs open in the terminals of bots and their helpers, and who chose what in them.
+-- A side table without a new user_version: the previous release still opens this database on rollback.
 CREATE TABLE IF NOT EXISTS dialogs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     launch TEXT NOT NULL,
@@ -23,6 +23,3 @@ CREATE TABLE IF NOT EXISTS dialogs (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS dialogs_live_idx ON dialogs(launch) WHERE state IN ('open','answering');
 CREATE INDEX IF NOT EXISTS dialogs_launch_idx ON dialogs(launch, id);
-
-PRAGMA user_version = 178;
-COMMIT;

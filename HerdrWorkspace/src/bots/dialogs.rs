@@ -501,7 +501,10 @@ pub(crate) async fn refresh(w: &Workspace, agents: &[Terminal], at: i64) {
             present.insert(key.to_owned());
             let state = agent.status.as_ref().map_or("", |status| status.state.as_str());
             let signs_in = agent.status.as_ref().and_then(|status| status.kind.as_deref()) == Some("auth");
-            !signs_in && (state == "blocked" || known.contains(key) || (helpers.contains(key) && matches!(state, "idle" | "done")))
+            !signs_in
+                && (state == "blocked" || known.contains(key) || (helpers.contains(key) && matches!(state, "idle" | "done")))
+                // A structured session has no screen to read: its questions are approvals.
+                && !matches!(crate::dispatch::structured::route(&w.history, agent, None), Ok(Some(_)))
         })
         .collect();
     look(w, &look_at, at).await;
