@@ -336,3 +336,16 @@
 "This chat has no completed exchanges to summarize." = "У цьому чаті немає завершених обмінів повідомленнями для підсумку.";
 "A chat summary is already in progress." = "Підсумок чату вже готується.";
 "The summary timed out. Try again." = "Час очікування підсумку вичерпано. Спробуйте ще раз.";
+"Effort" = "Рівень";
+"Reasoning effort" = "Рівень міркування";
+"Bot reasoning effort" = "Рівень міркування бота";
+"Helper reasoning effort" = "Рівень міркування помічника";
+"%@ reasoning effort" = "Рівень міркування: %@";
+"Effort for new sessions" = "Рівень для нових сесій";
+"Default" = "За замовчуванням";
+"Default (%@)" = "За замовчуванням (%@)";
+"%@ (unavailable)" = "%@ (недоступно)";
+"Default is %@." = "За замовчуванням: %@.";
+"Saving…" = "Збереження…";
+"Applies to new sessions." = "Застосовується до нових сесій.";
+"Overrides the server effort for this bot’s helpers." = "Перевизначає рівень сервера для помічників цього бота.";

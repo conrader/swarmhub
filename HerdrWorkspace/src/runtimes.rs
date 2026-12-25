@@ -1,7 +1,7 @@
 use crate::core::{Template, valid_name};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap, env, ffi::OsString, fs::OpenOptions, io::Read,
+    collections::{BTreeMap, BTreeSet}, env, ffi::OsString, fs::OpenOptions, io::Read,
     os::unix::fs::OpenOptionsExt, path::Path,
 };
 
@@ -130,9 +130,25 @@ impl ModelAgent {
     }
 
     /// Appends harness-supported thinking effort flags when `plain` (no fixed template args)
-    /// and `EFFORT_ENV` carries a valid `EffortHint`.
+    /// and `EFFORT_ENV` carries a valid effort token or `EffortHint`.
     pub(crate) fn add_effort_arg(self, args: &mut Vec<OsString>, plain: bool) {
         if !plain {
+            return;
+        }
+        if matches!(self, Self::Claude) {
+            let Ok(raw) = env::var(EFFORT_ENV) else {
+                return;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            // Keep exact validated Claude effort tokens (`low`, `medium`, `high`, `xhigh`, `max`)
+            // without folding `xhigh`/`max` down to `high`, while still accepting adaptive hints.
+            let Some(level) = claude_effort_arg_value(trimmed) else {
+                return;
+            };
+            args.extend([OsString::from("--effort"), OsString::from(level)]);
             return;
         }
         let Some(effort) = Self::env_effort() else {
@@ -201,7 +217,7 @@ impl ModelTarget {
     }
 }
 
-/// A Codex model advertises its own effort tokens. Only literal tokens may reach -c.
+/// A model advertises its own effort tokens. Only literal tokens may reach `-c` or `--effort`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub(crate) struct CodexEffort(String);
@@ -221,9 +237,119 @@ impl TryFrom<String> for CodexEffort {
         {
             Ok(Self(value))
         } else {
-            Err("Use a Codex reasoning effort token of up to 64 ASCII letters, digits, dots, underscores or dashes.")
+            Err("Use a reasoning effort token of up to 64 ASCII letters, digits, dots, underscores or dashes.")
         }
     }
+}
+
+/// Confirmed Claude Code default effort level for a model that supports effort.
+/// Source: Anthropic Platform Docs (`platform.claude.com/docs`, Effort parameter):
+/// Opus 5.6, Opus 5.5, Sonnet 5.6, and Haiku 5.5 default to `medium`; every other
+/// effort-supporting Claude model defaults to `high`.
+pub(crate) fn claude_default_effort(
+    id: &str,
+    label: Option<&str>,
+    supported: &[CodexEffort],
+) -> Option<CodexEffort> {
+    if supported.is_empty() {
+        return None;
+    }
+    let base = strip_bracket_variant(id).to_ascii_lowercase();
+    let label_lower = label.map(|l| l.trim().to_ascii_lowercase());
+    let has_medium_label = label_lower.as_deref().is_some_and(|l| {
+        l.contains("opus 5.6")
+            || l.contains("opus 5.5")
+            || l.contains("sonnet 5.6")
+            || l.contains("haiku 5.5")
+    });
+    let has_other_version_label = label_lower.as_deref().is_some_and(|l| {
+        !has_medium_label && l.bytes().any(|b| b.is_ascii_digit())
+    });
+    let is_medium_default = matches_claude_prefix(&base, "claude-opus-5-6")
+        || matches_claude_prefix(&base, "claude-opus-5-5")
+        || matches_claude_prefix(&base, "claude-sonnet-5-6")
+        || matches_claude_prefix(&base, "claude-haiku-5-5")
+        || has_medium_label
+        || (matches!(base.as_str(), "opus" | "sonnet" | "haiku") && !has_other_version_label);
+    let wanted = if is_medium_default { "medium" } else { "high" };
+    supported.iter().find(|e| e.as_str() == wanted).cloned()
+}
+
+/// Confirmed Claude Code effort levels per model ID (ignoring `[1m]` bracket variants).
+/// Sources:
+/// - Installed Claude Code CLI 2.1.358 (`claude --help` + `initialize` `control_response` models):
+///   `opus` (`claude-opus-5-6`), `sonnet` (`claude-sonnet-5-6`), `haiku` (`claude-haiku-5-5`),
+///   `fable` (`claude-fable-5-2`), `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-1`,
+///   `claude-sonnet-5`, `claude-opus-5`, `claude-fable-5`, `claude-opus-4-8`, `claude-opus-4-7`,
+///   `claude-mythos-5-2`, `claude-mythos-5-1` -> `low, medium, high, xhigh, max`;
+///   `claude-opus-4-6` -> `low, medium, high, max` (no `xhigh`);
+///   `claude-haiku-4-5-20251001` -> no effort support.
+/// - Anthropic Platform Docs (`platform.claude.com/docs`, Effort parameter): defaults and 4.7+/5.x support.
+/// Unconfirmed and older models receive no effort list.
+pub(crate) fn claude_effort_options(id: &str, label: Option<&str>) -> EffortOptions {
+    let base = strip_bracket_variant(id).to_ascii_lowercase();
+    let levels: &[&str] = if matches!(base.as_str(), "opus" | "sonnet" | "haiku" | "fable")
+        || matches_claude_prefix(&base, "claude-opus-5-6")
+        || matches_claude_prefix(&base, "claude-opus-5-5")
+        || matches_claude_prefix(&base, "claude-opus-5")
+        || matches_claude_prefix(&base, "claude-sonnet-5-6")
+        || matches_claude_prefix(&base, "claude-sonnet-5-5")
+        || matches_claude_prefix(&base, "claude-sonnet-5")
+        || matches_claude_prefix(&base, "claude-haiku-5-5")
+        || matches_claude_prefix(&base, "claude-fable-5-2")
+        || matches_claude_prefix(&base, "claude-fable-5-1")
+        || matches_claude_prefix(&base, "claude-fable-5")
+        || matches_claude_prefix(&base, "claude-mythos-5-2")
+        || matches_claude_prefix(&base, "claude-mythos-5-1")
+        || matches_claude_prefix(&base, "claude-opus-4-8")
+        || matches_claude_prefix(&base, "claude-opus-4-7")
+    {
+        &["low", "medium", "high", "xhigh", "max"]
+    } else if matches_claude_prefix(&base, "claude-opus-4-6") {
+        &["low", "medium", "high", "max"]
+    } else {
+        return EffortOptions::default();
+    };
+    let supported_efforts: Vec<CodexEffort> = levels
+        .iter()
+        .map(|level| CodexEffort((*level).to_owned()))
+        .collect();
+    let default_effort = claude_default_effort(id, label, &supported_efforts);
+    EffortOptions {
+        supported_efforts,
+        default_effort,
+    }
+}
+
+fn claude_effort_arg_value(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+fn strip_bracket_variant(id: &str) -> &str {
+    id.strip_suffix(']')
+        .and_then(|s| s.rsplit_once('['))
+        .filter(|(base, variant)| !base.is_empty() && !variant.trim().is_empty())
+        .map_or(id, |(base, _)| base)
+}
+
+fn matches_claude_prefix(lower_base: &str, prefix: &str) -> bool {
+    lower_base == prefix
+        || lower_base
+            .strip_prefix(prefix)
+            .is_some_and(|rest| {
+                // Match dated snapshots like `claude-opus-4-6-20260205`, but not `claude-opus-5-5`
+                // when checking `claude-opus-5` (still safe since both are 5-level, and exact for 4-6).
+                rest.starts_with('-')
+                    && rest[1..].len() == 8
+                    && rest[1..].bytes().all(|b| b.is_ascii_digit())
+            })
 }
 
 impl rusqlite::types::FromSql for CodexEffort {
@@ -298,6 +424,8 @@ struct Entry {
     models: Vec<ModelChoice>,
     #[serde(skip)]
     discovered_efforts: BTreeMap<String, EffortOptions>,
+    #[serde(skip)]
+    discovered_no_effort: BTreeSet<String>,
     model_transport: Option<ModelTransport>,
     #[serde(default)]
     discover_models: Option<bool>,
@@ -384,6 +512,18 @@ impl Catalog {
         match entries {
             Some(mut entries) => {
                 model_discovery::apply_cached_efforts(journal, &mut entries);
+                // Enrich confirmed Claude presets when a saved catalog predates effort metadata.
+                for entry in entries.values_mut() {
+                    if entry.harness.eq_ignore_ascii_case("Claude Code") {
+                        for preset in &mut entry.models {
+                            if preset.effort == EffortOptions::default()
+                                && !entry.discovered_no_effort.contains(&preset.id)
+                            {
+                                preset.effort = claude_effort_options(&preset.id, Some(&preset.label));
+                            }
+                        }
+                    }
+                }
                 Self { entries, warning: None }
             }
             None => Self {
@@ -395,8 +535,60 @@ impl Catalog {
         }
     }
 
-    /// Absent metadata (including older bridges) permits any safe token.
+    /// Absent metadata on Codex (including older bridges) permits any safe token.
+    /// For Claude Code, only confirmed models and levels are supported; older models without
+    /// effort support and Codex-only levels (such as `persistent` or `ultra`) return `false`.
     pub(crate) fn supports_effort(&self, template: &str, model: &str, effort: &str) -> bool {
+        self.supports_effort_for_kind(self.kind_by_name(template), template, model, effort)
+    }
+
+    pub(crate) fn supports_effort_for_kind(
+        &self,
+        kind: Option<&str>,
+        template: &str,
+        model: &str,
+        effort: &str,
+    ) -> bool {
+        let is_claude = kind == Some("claude")
+            || (kind.is_none()
+                && self
+                    .entries
+                    .get(template)
+                    .is_some_and(|entry| entry.harness.eq_ignore_ascii_case("Claude Code")));
+        if is_claude {
+            let entry = self
+                .entries
+                .get(template)
+                .filter(|entry| entry.harness.eq_ignore_ascii_case("Claude Code"));
+            let model = if model.is_empty() {
+                match entry.and_then(|entry| entry.models.first()) {
+                    Some(first) => first.id.as_str(),
+                    None => return false,
+                }
+            } else {
+                model
+            };
+            if let Some(entry) = entry {
+                if let Some(options) = entry.discovered_efforts.get(model) {
+                    return !options.supported_efforts.is_empty()
+                        && options.supported_efforts.iter().any(|e| e.as_str() == effort);
+                }
+                if entry.discovered_no_effort.contains(model) {
+                    return false;
+                }
+                if let Some(preset) = entry.models.iter().find(|m| m.id == model)
+                    && !preset.effort.supported_efforts.is_empty()
+                {
+                    return preset.effort.supported_efforts.iter().any(|e| e.as_str() == effort);
+                }
+            }
+            let known = claude_effort_options(model, None);
+            return !known.supported_efforts.is_empty()
+                && known.supported_efforts.iter().any(|e| e.as_str() == effort);
+        }
+        if matches!(kind, Some(other) if other != "codex") {
+            return false;
+        }
         let Some(entry) = self.entries.get(template) else { return true };
         let options = entry.discovered_efforts.get(model)
             .or_else(|| entry.models.iter().find(|m| m.id == model).map(|m| &m.effort));
@@ -405,8 +597,121 @@ impl Catalog {
         })
     }
 
-    pub(crate) fn codex_default_model(&self, template: &str) -> Option<&str> {
+    /// Supported effort levels known for `(template, model)` from catalog or cached discovery.
+    pub(crate) fn supported_efforts(&self, template: &str, model: &str) -> Vec<&str> {
+        let Some(entry) = self.entries.get(template) else { return Vec::new() };
+        let options = entry.discovered_efforts.get(model)
+            .or_else(|| entry.models.iter().find(|m| m.id == model).map(|m| &m.effort));
+        options
+            .map(|o| o.supported_efforts.iter().map(CodexEffort::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    /// Default effort level known for `(template, model)` from catalog or cached discovery.
+    pub(crate) fn default_effort(&self, template: &str, model: &str) -> Option<&str> {
+        let entry = self.entries.get(template)?;
+        let options = entry.discovered_efforts.get(model)
+            .or_else(|| entry.models.iter().find(|m| m.id == model).map(|m| &m.effort))?;
+        options.default_effort.as_ref().map(CodexEffort::as_str)
+    }
+
+    /// Usable, non-retired template names in offered order (non-beta before beta).
+    pub(crate) fn valid_template_names(&self, templates: &[Template]) -> Vec<String> {
+        self.offered(templates.to_vec())
+            .into_iter()
+            .filter(|choice| choice.error.is_none())
+            .map(|choice| choice.name)
+            .collect()
+    }
+
+    /// Usable template names accepted for helper/review tier selection (`helpers::fit`).
+    pub(crate) fn valid_helper_template_names(&self, templates: &[Template]) -> Vec<String> {
+        let mut names = Vec::new();
+        for name in self.valid_template_names(templates) {
+            if let Some(tmpl) = templates.iter().find(|t| t.name == name)
+                && !crate::opencode_agent::first_task::OptIn::requested(tmpl)
+                && self.model_target(tmpl).is_some()
+            {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    /// Known model IDs for `template` (catalog presets + any cached discovered models).
+    pub(crate) fn known_model_ids(&self, journal: Option<&Path>, template: &Template) -> Vec<String> {
+        let mut ids = Vec::new();
+        if let Some((_, models)) = self.models(template) {
+            for model in models {
+                if !ids.contains(&model.id) {
+                    ids.push(model.id.clone());
+                }
+            }
+        }
+        if let Some(journal) = journal {
+            for discovered in model_discovery::cached_models(journal, &template.name) {
+                if !ids.contains(&discovered.id) {
+                    ids.push(discovered.id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// Detailed model choices for `template` combining catalog presets with cached discovery.
+    pub(crate) fn detailed_models(&self, journal: Option<&Path>, template: &Template) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some((_, models)) = self.models(template) {
+            for m in models {
+                seen.insert(m.id.clone());
+                let efforts = self.supported_efforts(&template.name, &m.id);
+                let default_effort = self.default_effort(&template.name, &m.id);
+                out.push(serde_json::json!({
+                    "id": m.id,
+                    "label": m.label,
+                    "provider": m.provider,
+                    "supported_efforts": efforts,
+                    "default_effort": default_effort,
+                }));
+            }
+        }
+        if let Some(journal) = journal {
+            for m in model_discovery::cached_models(journal, &template.name) {
+                if seen.insert(m.id.clone()) {
+                    let efforts: Vec<&str> = m.effort.supported_efforts.iter().map(CodexEffort::as_str).collect();
+                    let default_effort = m.effort.default_effort.as_ref().map(CodexEffort::as_str);
+                    out.push(serde_json::json!({
+                        "id": m.id,
+                        "label": m.label,
+                        "provider": m.provider,
+                        "supported_efforts": efforts,
+                        "default_effort": default_effort,
+                    }));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn default_model(&self, template: &str) -> Option<&str> {
         self.entries.get(template)?.models.first().map(|m| m.id.as_str())
+    }
+
+    pub(crate) fn kind_by_name(&self, template: &str) -> Option<&'static str> {
+        let entry = self.entries.get(template)?;
+        match entry.harness.as_str() {
+            "Codex" => Some("codex"),
+            "Claude Code" => Some("claude"),
+            "OpenCode" => Some("opencode"),
+            "Antigravity CLI" => Some("antigravity"),
+            GEMINI => Some("gemini"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn supports_effort_kind(&self, template: &Template) -> bool {
+        matches!(self.kind(template), Some("codex" | "claude"))
     }
 
     pub fn runtime(&self, template: &Template) -> Runtime {
@@ -1095,6 +1400,59 @@ mod tests {
             let mut sonnet_args = vec!["--model".into(), "sonnet".into()];
             ModelAgent::Claude.add_model_arg(&mut sonnet_args).unwrap();
             assert_eq!(sonnet_args, ["--model", "sonnet"]);
+        }
+    }
+
+    #[test]
+    fn claude_effort_options_cover_only_confirmed_models_and_preserve_exact_levels() {
+        let five: Vec<&str> = ["low", "medium", "high", "xhigh", "max"].into();
+        let four: Vec<&str> = ["low", "medium", "high", "max"].into();
+        fn levels(opts: &super::EffortOptions) -> Vec<&str> {
+            opts.supported_efforts.iter().map(super::CodexEffort::as_str).collect()
+        }
+
+        for (id, label, expected_default) in [
+            ("opus", Some("Opus 5.6"), "medium"),
+            ("sonnet", Some("Sonnet 5.6"), "medium"),
+            ("sonnet[1m]", Some("Sonnet 5.6 (1M)"), "medium"),
+            ("haiku", Some("Haiku 5.5"), "medium"),
+            ("claude-opus-5-5", Some("Opus 5.5"), "medium"),
+            ("fable", Some("Fable 5.2"), "high"),
+            ("claude-sonnet-5-5", Some("Sonnet 5.5"), "high"),
+            ("claude-opus-4-7", Some("Opus 4.7"), "high"),
+            ("claude-opus-4-8", Some("Opus 4.8"), "high"),
+            ("claude-mythos-5-2", Some("Mythos 5.2"), "high"),
+        ] {
+            let opts = super::claude_effort_options(id, label);
+            assert_eq!(levels(&opts), five, "{id}");
+            assert_eq!(opts.default_effort.as_ref().map(super::CodexEffort::as_str), Some(expected_default), "{id}");
+        }
+
+        let opus_46 = super::claude_effort_options("claude-opus-4-6", Some("Opus 4.6"));
+        assert_eq!(levels(&opus_46), four);
+        assert_eq!(opus_46.default_effort.as_ref().map(super::CodexEffort::as_str), Some("high"));
+
+        for unsupported in [
+            "claude-haiku-4-5-20251001",
+            "claude-haiku-4-5",
+            "claude-sonnet-4-5",
+            "claude-3-5-sonnet-20241022",
+            "claude-unknown-future",
+        ] {
+            assert_eq!(super::claude_effort_options(unsupported, None), super::EffortOptions::default(), "{unsupported}");
+        }
+
+        // Exact pass-through for Claude `--effort`: `xhigh` and `max` must never fold to `high`.
+        assert_eq!(super::claude_effort_arg_value("low"), Some("low"));
+        assert_eq!(super::claude_effort_arg_value("medium"), Some("medium"));
+        assert_eq!(super::claude_effort_arg_value("high"), Some("high"));
+        assert_eq!(super::claude_effort_arg_value("xhigh"), Some("xhigh"));
+        assert_eq!(super::claude_effort_arg_value("max"), Some("max"));
+        assert_eq!(super::claude_effort_arg_value(""), None);
+        assert_eq!(super::claude_effort_arg_value("   "), None);
+        // Codex-only levels must never reach Claude `--effort`.
+        for codex_only in ["persistent", "ultra", "minimal", "none", "future-v2"] {
+            assert_eq!(super::claude_effort_arg_value(codex_only), None, "{codex_only}");
         }
     }
 }

@@ -43,7 +43,14 @@ const CLAUDE_MODELS_REQUEST: &str =
     "{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}\n";
 const MAX_CLAUDE_MODELS_BYTES: usize = 512 * 1024;
 
-fn parse_claude_initialize_models(line: &str) -> Option<Vec<(String, String)>> {
+struct DiscoveredClaudeModel {
+    id: String,
+    label: String,
+    supported_efforts: Vec<crate::runtimes::CodexEffort>,
+    default_effort: Option<crate::runtimes::CodexEffort>,
+}
+
+fn parse_claude_initialize_models(line: &str) -> Option<Vec<DiscoveredClaudeModel>> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
     if value.get("type")?.as_str()? != "control_response" {
         return None;
@@ -70,8 +77,36 @@ fn parse_claude_initialize_models(line: &str) -> Option<Vec<(String, String)>> {
             .map(str::trim)
             .filter(|label| !label.is_empty() && label.len() <= 160 && !label.chars().any(char::is_control))
             .unwrap_or(id);
+        let resolved = item
+            .get("resolvedModel")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut supported_efforts = Vec::new();
+        if item.get("supportsEffort").and_then(serde_json::Value::as_bool) == Some(true)
+            && let Some(levels) = item.get("supportedEffortLevels").and_then(serde_json::Value::as_array)
+        {
+            for level in levels {
+                if let Some(raw) = level.as_str()
+                    && let Ok(token) = crate::runtimes::CodexEffort::try_from(raw.to_owned())
+                    && !supported_efforts.contains(&token)
+                {
+                    supported_efforts.push(token);
+                }
+            }
+        }
+        let default_effort = crate::runtimes::claude_default_effort(
+            resolved.unwrap_or(id),
+            Some(label),
+            &supported_efforts,
+        );
         if seen.insert(id.to_owned()) {
-            models.push((id.to_owned(), label.to_owned()));
+            models.push(DiscoveredClaudeModel {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                supported_efforts,
+                default_effort,
+            });
         }
     }
     Some(models)
@@ -124,8 +159,18 @@ fn claude_models() -> Result<(), Box<dyn std::error::Error>> {
     }
     drop(child);
     let models = found.ok_or("Claude Code did not return a model list.")?;
-    for (id, label) in models {
-        println!("{id}\t{label}");
+    for model in models {
+        let supported = model
+            .supported_efforts
+            .iter()
+            .map(crate::runtimes::CodexEffort::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        let default = model
+            .default_effort
+            .as_ref()
+            .map_or("", crate::runtimes::CodexEffort::as_str);
+        println!("{}\t{}\t{}\t{}", model.id, model.label, supported, default);
     }
     Ok(())
 }
@@ -1165,5 +1210,64 @@ mod status_line_tests {
         // A line that is already SwarmHub's is not run twice.
         let (_, theirs) = status_line_settings("/hub", Some(json!({"command":"'/hub' claude-statusline"})));
         assert_eq!(theirs, None);
+    }
+
+    #[test]
+    fn parses_claude_initialize_models_with_per_model_effort_levels() {
+        let line = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "models",
+                "response": {
+                    "models": [
+                        {
+                            "value": "default",
+                            "resolvedModel": "claude-opus-5-6",
+                            "displayName": "Default (recommended)",
+                            "supportsEffort": true,
+                            "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+                        },
+                        {
+                            "value": "opus",
+                            "resolvedModel": "claude-opus-5-6",
+                            "displayName": "Opus 5.6",
+                            "supportsEffort": true,
+                            "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+                        },
+                        {
+                            "value": "claude-opus-4-6",
+                            "resolvedModel": "claude-opus-4-6",
+                            "displayName": "Opus 4.6",
+                            "supportsEffort": true,
+                            "supportedEffortLevels": ["low", "medium", "high", "max"]
+                        },
+                        {
+                            "value": "claude-haiku-4-5-20251001",
+                            "resolvedModel": "claude-haiku-4-5-20251001",
+                            "displayName": "Haiku 4.5"
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let models = super::parse_claude_initialize_models(&line).unwrap();
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "opus");
+        assert_eq!(
+            models[0].supported_efforts.iter().map(crate::runtimes::CodexEffort::as_str).collect::<Vec<_>>(),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(models[0].default_effort.as_ref().map(crate::runtimes::CodexEffort::as_str), Some("medium"));
+        assert_eq!(models[1].id, "claude-opus-4-6");
+        assert_eq!(
+            models[1].supported_efforts.iter().map(crate::runtimes::CodexEffort::as_str).collect::<Vec<_>>(),
+            ["low", "medium", "high", "max"]
+        );
+        assert_eq!(models[1].default_effort.as_ref().map(crate::runtimes::CodexEffort::as_str), Some("high"));
+        assert_eq!(models[2].id, "claude-haiku-4-5-20251001");
+        assert!(models[2].supported_efforts.is_empty());
+        assert!(models[2].default_effort.is_none());
     }
 }

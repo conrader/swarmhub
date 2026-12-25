@@ -336,3 +336,16 @@
 "This chat has no completed exchanges to summarize." = "Ten czat nie ma ukończonych rozmów do podsumowania.";
 "A chat summary is already in progress." = "Przygotowywanie podsumowania czatu już trwa.";
 "The summary timed out. Try again." = "Przekroczono czas przygotowywania podsumowania. Spróbuj ponownie.";
+"Effort" = "Poziom";
+"Reasoning effort" = "Poziom rozumowania";
+"Bot reasoning effort" = "Poziom rozumowania bota";
+"Helper reasoning effort" = "Poziom rozumowania pomocnika";
+"%@ reasoning effort" = "Poziom rozumowania: %@";
+"Effort for new sessions" = "Poziom dla nowych sesji";
+"Default" = "Domyślny";
+"Default (%@)" = "Domyślny (%@)";
+"%@ (unavailable)" = "%@ (niedostępny)";
+"Default is %@." = "Domyślny to %@.";
+"Saving…" = "Zapisywanie…";
+"Applies to new sessions." = "Dotyczy nowych sesji.";
+"Overrides the server effort for this bot’s helpers." = "Nadpisuje ustawienie poziomu serwera dla pomocników tego bota.";

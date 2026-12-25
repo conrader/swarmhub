@@ -2,20 +2,24 @@
 //! (Gmail, Google Drive, Google Calendar, WhatsApp).
 //!
 //! Only the main bot or operator may administer settings and rights. A bot can also change
-//! its own Codex effort settings. Updates reuse canonical validators, emit non-notifying audit rows
+//! its own reasoning effort settings. Updates reuse canonical validators, emit non-notifying audit rows
 //! in `bot_history`, and trigger `History::notify_changed()` in `bots::desk`.
 
 use super::{Bot, Ctx, Registration, notes};
 use crate::bot_agent_settings::{
-    self, AgentSettingsPatch, ContextRotationValue, EffectivePolicy, EffortPatch,
+    self, AgentSettingsPatch, ContextRotationValue, EffectivePolicy, EffortPatch, SessionCapValue,
+    TierPatch,
 };
+use crate::command_reviewer::Candidate;
+use crate::helpers::policy::Policy as HelperPolicy;
+use crate::runtimes::Catalog;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(crate) const RIGHTS_MAIN_ONLY: &str =
     "Only the main bot can update bot integration rights.";
-pub(crate) const SETTINGS_MAIN_ONLY: &str = "Only the main bot can change settings beyond your own Codex reasoning effort.";
+pub(crate) const SETTINGS_MAIN_ONLY: &str = "Only the main bot can change settings beyond your own reasoning effort.";
 pub(crate) const RIGHTS_READ_MAIN_ONLY: &str =
     "Only the main bot can inspect another bot's integration rights.";
 pub(crate) const SETTINGS_READ_MAIN_ONLY: &str =
@@ -29,11 +33,15 @@ pub(crate) struct BotSettingsEdit {
     #[serde(flatten)]
     pub effort: EffortPatch,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub autonomy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,6 +52,16 @@ pub(crate) struct BotSettingsEdit {
     pub document_read_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_rotation_tokens: Option<ContextRotationValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub helper_choice: Option<TierPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub helper_review_choice: Option<TierPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_reviewer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer_bot_id: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_cap_cents: Option<SessionCapValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sleeping: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,9 +78,11 @@ pub(crate) struct BotSettingsEdit {
 
 impl BotSettingsEdit {
     pub(crate) fn has_bot_row_changes(&self) -> bool {
-        self.template.is_some()
+        self.name.is_some()
+            || self.template.is_some()
             || self.model.is_some()
             || self.instructions.is_some()
+            || self.projects.is_some()
             || self.sleeping.is_some()
             || self.takes_messages.is_some()
             || self.may_message.is_some()
@@ -78,7 +98,19 @@ impl BotSettingsEdit {
             review_every_tool: self.review_every_tool,
             document_read_only: self.document_read_only,
             context_rotation_tokens: self.context_rotation_tokens,
+            choice: self.helper_choice.clone(),
+            review_choice: self.helper_review_choice.clone(),
+            command_reviewer: self.command_reviewer.clone(),
+            reviewer_bot_id: self.reviewer_bot_id.clone(),
+            session_cap_cents: self.session_cap_cents,
         }
+    }
+
+    pub(crate) fn needs_templates(&self) -> bool {
+        self.effort.needs_validation()
+            || self.template.is_some()
+            || self.model.is_some()
+            || self.agent_patch().needs_templates()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -344,9 +376,137 @@ pub(crate) fn rights_set(
         .expect("rights update serializes")))
 }
 
-fn render_settings_view(db: &Connection, bot: &Bot) -> rusqlite::Result<Value> {
+fn render_settings_view(
+    db: &Connection,
+    bot: &Bot,
+    templates: &[crate::core::Template],
+) -> rusqlite::Result<Value> {
     let agent = bot_agent_settings::for_bot(db, &bot.id)?;
     let policy = EffectivePolicy::load(db, &bot.id)?;
+    let ws_settings = super::Settings::load(db)?;
+    let journal_path = db.path().filter(|p| !p.is_empty()).map(std::path::Path::new);
+    let catalog = journal_path.map(Catalog::load).unwrap_or_default();
+    let (helper_policy, helper_policy_problem) = match journal_path.map(HelperPolicy::load) {
+        Some(Ok(hp)) => (Some(hp), None),
+        Some(Err(unusable)) => (None, Some(unusable.for_owner().to_owned())),
+        None => (None, None),
+    };
+
+    let own_template = (!bot.template.is_empty()).then_some(bot.template.as_str());
+    let inherited_template = super::desk::configured_template("", templates, &catalog)
+        .map(|t| t.name.as_str());
+    let resolved_template = super::desk::bot_template(bot, templates, &catalog);
+    let effective_template = resolved_template
+        .map(|t| t.name.as_str())
+        .or(own_template)
+        .or(inherited_template);
+
+    let own_model = (!bot.model.is_empty()).then_some(bot.model.as_str());
+    let inherited_model: Option<String> = resolved_template.and_then(|t| {
+        super::desk::fleet_default(t, &catalog, &ws_settings.default_models).or_else(|| {
+            catalog
+                .models(t)
+                .and_then(|(_, offered)| offered.first().map(|m| m.id.clone()))
+        })
+    }).or_else(|| {
+        effective_template.and_then(|t| catalog.default_model(t).map(str::to_owned))
+    });
+    let effective_model: Option<String> = resolved_template
+        .and_then(|t| super::desk::bot_model(bot, t, &catalog, &ws_settings.default_models))
+        .or_else(|| own_model.map(str::to_owned))
+        .or_else(|| inherited_model.clone());
+
+    let inherited_effort = effective_template.and_then(|t| {
+        effective_model
+            .as_deref()
+            .and_then(|m| catalog.default_effort(t, m))
+    });
+    let effective_effort = agent
+        .reasoning_effort
+        .as_ref()
+        .map(|e| e.as_str())
+        .or(inherited_effort);
+
+    let server_helper_tiers: Value = helper_policy
+        .as_ref()
+        .map(|hp| {
+            let mut map = serde_json::Map::new();
+            for (diff, tier) in hp.tiers() {
+                map.insert(
+                    diff.name().to_owned(),
+                    json!({
+                        "template": tier.template,
+                        "model": tier.model,
+                        "reasoning_effort": hp.effort(diff, tier),
+                    }),
+                );
+            }
+            Value::Object(map)
+        })
+        .unwrap_or(Value::Null);
+    let effective_helper_choice = if let Some(choice) = &agent.choice {
+        json!(choice)
+    } else if !server_helper_tiers.is_null() {
+        server_helper_tiers.clone()
+    } else {
+        json!({ "template": effective_template, "model": effective_model })
+    };
+
+    let server_review_tier: Value = helper_policy
+        .as_ref()
+        .and_then(|hp| hp.review.as_ref())
+        .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+        .unwrap_or(Value::Null);
+    let effective_review_choice = if let Some(review) = &agent.review_choice {
+        json!(review)
+    } else {
+        server_review_tier.clone()
+    };
+
+    let inherited_helper_effort: Value = if let Some(choice) = &agent.choice {
+        json!(catalog.default_effort(&choice.template, &choice.model))
+    } else if let Some(hp) = &helper_policy {
+        let mut map = serde_json::Map::new();
+        for (diff, tier) in hp.tiers() {
+            let eff = hp
+                .effort(diff, tier)
+                .map(|e| e.as_str())
+                .or_else(|| catalog.default_effort(&tier.template, &tier.model));
+            map.insert(diff.name().to_owned(), json!(eff));
+        }
+        Value::Object(map)
+    } else {
+        json!(inherited_effort)
+    };
+    let effective_helper_effort = if let Some(own) = &agent.helper_reasoning_effort {
+        json!(own)
+    } else {
+        inherited_helper_effort.clone()
+    };
+
+    let inherited_autonomy = if agent.auto_mode {
+        bot_agent_settings::Autonomy::Balanced
+    } else {
+        bot_agent_settings::Autonomy::Careful
+    };
+    let inherited_context_rotation = ws_settings.auto_rotate_context_tokens as i64;
+    let effective_context_rotation = agent
+        .context_rotation_tokens
+        .unwrap_or(inherited_context_rotation);
+    let effective_command_reviewer = if let Some(bot_id) = &agent.reviewer_bot_id {
+        json!({ "kind": "bot", "reviewer_bot_id": bot_id })
+    } else {
+        json!({ "kind": "model", "command_reviewer": agent.command_reviewer })
+    };
+
+    let pair = |own: Value, inherited: Value, effective: Value| {
+        json!({
+            "own": own,
+            "inherited": inherited,
+            "effective": effective,
+        })
+    };
+
     Ok(json!({
         "bot": {
             "id": bot.id,
@@ -356,6 +516,7 @@ fn render_settings_view(db: &Connection, bot: &Bot) -> rusqlite::Result<Value> {
             "template": bot.template,
             "model": bot.model,
             "instructions": bot.instructions,
+            "projects": bot.projects,
             "sleeping": bot.sleeping,
             "takes_messages": bot.takes_messages,
             "may_message": bot.may_message,
@@ -377,6 +538,8 @@ fn render_settings_view(db: &Connection, bot: &Bot) -> rusqlite::Result<Value> {
             "helper_reasoning_effort": agent.helper_reasoning_effort,
             "helper_template": agent.choice.as_ref().map(|t| &t.template),
             "helper_model": agent.choice.as_ref().map(|t| &t.model),
+            "helper_review_template": agent.review_choice.as_ref().map(|t| &t.template),
+            "helper_review_model": agent.review_choice.as_ref().map(|t| &t.model),
             "helper_models": {
                 "choice": agent.choice,
                 "review_choice": agent.review_choice,
@@ -387,14 +550,127 @@ fn render_settings_view(db: &Connection, bot: &Bot) -> rusqlite::Result<Value> {
             "reviewed_role": agent.reviewed_role,
         },
         "effective_policy": policy,
+        "helper_policy": helper_policy,
+        "helper_policy_problem": helper_policy_problem,
+        "resolved": {
+            "name": pair(json!(bot.name), Value::Null, json!(bot.name)),
+            "template": pair(json!(own_template), json!(inherited_template), json!(effective_template)),
+            "model": pair(json!(own_model), json!(inherited_model), json!(effective_model)),
+            "instructions": pair(json!(bot.instructions), json!(""), json!(bot.instructions)),
+            "projects": pair(json!(bot.projects), json!([]), json!(bot.projects)),
+            "sleeping": pair(json!(bot.sleeping), json!(false), json!(bot.sleeping)),
+            "takes_messages": pair(json!(bot.takes_messages), json!(true), json!(bot.takes_messages)),
+            "may_message": pair(json!(bot.may_message), json!(true), json!(bot.may_message)),
+            "takes_initiative": pair(json!(bot.takes_initiative), json!(true), json!(bot.takes_initiative)),
+            "notifications": pair(json!(bot.notifications), json!(true), json!(bot.notifications)),
+            "fallback": pair(json!(bot.fallback), json!(true), json!(bot.fallback)),
+            "autonomy": pair(json!(agent.autonomy), json!(inherited_autonomy), json!(agent.effective_autonomy())),
+            "auto_mode": pair(json!(agent.auto_mode), json!(true), json!(agent.auto_mode)),
+            "review_every_tool": pair(json!(agent.review_every_tool), json!(false), json!(agent.review_every_tool)),
+            "document_read_only": pair(json!(agent.document_read_only), json!(false), json!(agent.document_read_only)),
+            "context_rotation_tokens": pair(
+                json!(agent.context_rotation_tokens),
+                json!(inherited_context_rotation),
+                json!(effective_context_rotation),
+            ),
+            "reasoning_effort": pair(json!(agent.reasoning_effort), json!(inherited_effort), json!(effective_effort)),
+            "helper_choice": pair(json!(agent.choice), server_helper_tiers, effective_helper_choice),
+            "helper_review_choice": pair(json!(agent.review_choice), server_review_tier, effective_review_choice),
+            "helper_reasoning_effort": pair(
+                json!(agent.helper_reasoning_effort),
+                inherited_helper_effort,
+                effective_helper_effort,
+            ),
+            "command_reviewer": pair(
+                json!(agent.command_reviewer),
+                json!("off"),
+                effective_command_reviewer.clone(),
+            ),
+            "reviewer_bot_id": pair(
+                json!(agent.reviewer_bot_id),
+                Value::Null,
+                effective_command_reviewer,
+            ),
+            "session_cap_cents": pair(
+                json!(agent.session_cap_cents),
+                Value::Null,
+                json!(agent.session_cap_cents),
+            ),
+        },
     }))
 }
 
-/// Shows a bot's row settings, agent settings, and effective policy.
+/// Lists valid templates, models, supported effort levels, and eligible reviewer bots.
+pub(crate) fn settings_models(
+    ctx: &Ctx<'_>,
+    template_filter: Option<&str>,
+    templates: &[crate::core::Template],
+) -> rusqlite::Result<Result<String, String>> {
+    let journal_path = ctx.db.path().filter(|p| !p.is_empty()).map(std::path::Path::new);
+    let catalog = journal_path.map(Catalog::load).unwrap_or_default();
+    let defaults = super::Settings::load(ctx.db)?.default_models;
+    let usable_names = catalog.valid_template_names(templates);
+    let filter = template_filter.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut template_views = Vec::new();
+    for name in &usable_names {
+        if let Some(wanted) = filter
+            && !name.eq_ignore_ascii_case(wanted)
+            && name.strip_prefix("swarmhub-").is_none_or(|short| !short.eq_ignore_ascii_case(wanted))
+        {
+            continue;
+        }
+        let Some(tmpl) = templates.iter().find(|t| t.name == *name) else {
+            continue;
+        };
+        let runtime = catalog.runtime(tmpl);
+        let models = catalog.detailed_models(journal_path, tmpl);
+        let default_model = super::desk::fleet_default(tmpl, &catalog, &defaults).or_else(|| {
+            catalog
+                .models(tmpl)
+                .and_then(|(_, offered)| offered.first().map(|m| m.id.clone()))
+        });
+        template_views.push(json!({
+            "name": tmpl.name,
+            "description": tmpl.description,
+            "runtime": runtime,
+            "beta": catalog.beta(tmpl),
+            "default_model": default_model,
+            "accepts_custom_model_id": catalog.model_target(tmpl).is_some(),
+            "models": models,
+        }));
+    }
+    if let Some(wanted) = filter && template_views.is_empty() {
+        let valid = if usable_names.is_empty() {
+            "No usable templates are available on this server.".to_owned()
+        } else {
+            format!("Valid templates: {}.", usable_names.join(", "))
+        };
+        return Ok(Err(format!("Unknown or unavailable template {wanted:?}. {valid}")));
+    }
+
+    let reviewer_bots: Vec<Candidate> = super::all(ctx.db)?
+        .iter()
+        .filter_map(|b| Candidate::resolve(b, templates, &catalog, &defaults))
+        .collect();
+    let helper_policy = journal_path.and_then(|p| HelperPolicy::load(p).ok());
+    let body = json!({
+        "templates": template_views,
+        "command_reviewers": ["off", "haiku", "sonnet", "opus"],
+        "reviewer_bots": reviewer_bots,
+        "autonomy_levels": ["careful", "balanced", "full", "inherit"],
+        "server_helper_policy": helper_policy,
+    });
+    Ok(Ok(serde_json::to_string_pretty(&body)
+        .expect("settings models view serializes")))
+}
+
+/// Shows a bot's row settings, agent settings, resolved (own/inherited/effective) values, and effective policy.
 pub(crate) fn settings_show(
     ctx: &Ctx<'_>,
     actor: Option<&Bot>,
     bot: Option<&str>,
+    templates: &[crate::core::Template],
 ) -> rusqlite::Result<Result<String, String>> {
     let target = match bot {
         Some(name) => match resolve_bot(ctx.db, name)? {
@@ -409,13 +685,13 @@ pub(crate) fn settings_show(
     if actor.is_some_and(|caller| !caller.main && caller.id != target.id) {
         return Ok(Err(SETTINGS_READ_MAIN_ONLY.into()));
     }
-    let view = render_settings_view(ctx.db, &target)?;
+    let view = render_settings_view(ctx.db, &target, templates)?;
     Ok(Ok(serde_json::to_string_pretty(&view)
         .expect("settings view serializes")))
 }
 
 /// Patches a bot's row settings (`bots`) and/or agent settings (`bot_agent_settings`).
-/// Self-service edits are restricted to Codex effort.
+/// Self-service edits are restricted to reasoning effort.
 pub(crate) fn settings_set(
     ctx: &Ctx<'_>,
     actor: Option<&Bot>,
@@ -436,28 +712,110 @@ pub(crate) fn settings_set(
     {
         return Ok(Err(SETTINGS_MAIN_ONLY.into()));
     }
+
+    let journal_path = ctx.db.path().filter(|p| !p.is_empty()).map(std::path::Path::new);
+    let catalog = journal_path.map(Catalog::load).unwrap_or_default();
+
+    // Validate requested template and model against Core's live templates when available,
+    // naming the valid choices on error.
+    if let Some(raw_template) = edit.template.as_deref().map(str::trim)
+        && !raw_template.is_empty()
+    {
+        if crate::runtimes::retired_name(raw_template) {
+            let valid = catalog.valid_template_names(templates);
+            let suffix = if valid.is_empty() {
+                String::new()
+            } else {
+                format!(" Valid templates: {}.", valid.join(", "))
+            };
+            return Ok(Err(format!("{}{suffix}", crate::runtimes::GEMINI_RETIRED)));
+        }
+        if !templates.is_empty()
+            && super::desk::configured_template(raw_template, templates, &catalog).is_none()
+        {
+            let valid = catalog.valid_template_names(templates);
+            let choices = if valid.is_empty() {
+                "No usable templates are available on this server.".to_owned()
+            } else {
+                format!("Valid templates: {}.", valid.join(", "))
+            };
+            return Ok(Err(format!(
+                "Unknown or unavailable template {raw_template:?}. {choices}"
+            )));
+        }
+    }
     // A model ID belongs to its template. Save the same default we validate on a switch.
     if edit.model.is_none() && edit.template.as_deref().is_some_and(|t| t.trim() != target.template) {
         edit.model = Some(String::new());
     }
-    // Validate agent settings BEFORE any DB mutation so validation failures leave zero writes.
-    if edit.effort != EffortPatch::default()
-        && let Err(reason) = edit.effort.validate(ctx.db, &target.id, edit.template.as_deref(), edit.model.as_deref(), templates)?
+    if let Some(raw_model) = edit.model.as_deref().map(str::trim)
+        && !raw_model.is_empty()
+        && raw_model != "@provider-default"
+        && !templates.is_empty()
     {
-        return Ok(Err(reason.into()));
+        let eff_template_name = edit
+            .template
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(target.template.as_str());
+        if let Some(tmpl) = super::desk::configured_template(eff_template_name, templates, &catalog) {
+            match catalog.model_target(tmpl) {
+                None => {
+                    return Ok(Err(format!(
+                        "Template {:?} does not accept a model override.",
+                        tmpl.name
+                    )));
+                }
+                Some(model_target) if !model_target.accepts(raw_model) => {
+                    let known = catalog.known_model_ids(journal_path, tmpl);
+                    let choices = if known.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Valid models for {}: {}.", tmpl.name, known.join(", "))
+                    };
+                    return Ok(Err(format!(
+                        "Model {raw_model:?} is not valid for template {:?}.{choices}",
+                        tmpl.name
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
     }
+
+    // Validate agent settings BEFORE any DB mutation so validation failures leave zero writes.
     let agent_patch = edit.agent_patch();
-    let validated_agent =
-        match bot_agent_settings::validate_settings_patch(ctx.db, &target.id, &agent_patch)? {
-            Ok(v) => v,
-            Err(err) => return Ok(Err(err)),
-        };
+    let validated_agent = match bot_agent_settings::validate_settings_patch_with_context(
+        ctx.db,
+        &target.id,
+        &agent_patch,
+        actor.is_some(),
+        templates,
+        journal_path,
+    )? {
+        Ok(v) => v,
+        Err(err) => return Ok(Err(err.message)),
+    };
+    if edit.effort != EffortPatch::default()
+        && let Err(reason) = edit.effort.validate_with_helper(
+            ctx.db,
+            &target.id,
+            edit.template.as_deref(),
+            edit.model.as_deref(),
+            validated_agent.choice_override(),
+            templates,
+        )?
+    {
+        return Ok(Err(reason));
+    }
     let updated_bot = if edit.has_bot_row_changes() {
         let wanted = Registration {
             id: target.id.clone(),
+            name: edit.name.clone(),
             template: edit.template.clone(),
             model: edit.model.clone(),
             instructions: edit.instructions.clone(),
+            projects: edit.projects.clone(),
             sleeping: edit.sleeping,
             takes_messages: edit.takes_messages,
             may_message: edit.may_message,
@@ -485,7 +843,7 @@ pub(crate) fn settings_set(
         summary
     );
     record_audit(ctx, &updated_bot.id, "bot_settings", &audit)?;
-    let view = render_settings_view(ctx.db, &updated_bot)?;
+    let view = render_settings_view(ctx.db, &updated_bot, templates)?;
     Ok(Ok(serde_json::to_string_pretty(&view)
         .expect("settings view serializes")))
 }
@@ -737,11 +1095,11 @@ mod tests {
                 .unwrap_err(),
             RIGHTS_READ_MAIN_ONLY
         );
-        assert_eq!(
-            write(&history, |ctx| settings_show(ctx, Some(&shop), Some("Infra")))
+        assert!(
+            write(&history, |ctx| settings_show(ctx, Some(&shop), Some("Infra"), &[]))
                 .unwrap()
-                .unwrap_err(),
-            SETTINGS_READ_MAIN_ONLY
+                .unwrap_err()
+                == SETTINGS_READ_MAIN_ONLY
         );
         assert!(
             write(&history, |ctx| rights_show(ctx, Some(&shop), None))
@@ -749,7 +1107,7 @@ mod tests {
                 .is_ok()
         );
         assert!(
-            write(&history, |ctx| settings_show(ctx, Some(&shop), Some("Shop")))
+            write(&history, |ctx| settings_show(ctx, Some(&shop), Some("Shop"), &[]))
                 .unwrap()
                 .is_ok()
         );
@@ -1264,5 +1622,505 @@ mod tests {
                 .context_rotation_tokens,
             None
         );
+    }
+
+    #[test]
+    fn main_bot_manages_all_new_settings_resets_efforts_show_and_models() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop", "Reviewer"]);
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shop = testing::bot(&history, "Shop");
+        let reviewer = testing::bot(&history, "Reviewer");
+
+        // Seed projects, runtime catalog, and server helper policy.
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO projects(id,name,machine,folder,note,created_ms)
+                 VALUES (101,'Alpha','local','/tmp/a','',1),
+                        (102,'Beta','local','/tmp/b','',2);",
+            )
+            .unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE bots SET template='claude' WHERE id=?1", [&reviewer.id])
+            .unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE bots SET template='', model='' WHERE id=?1", [&shop.id])
+            .unwrap();
+        std::fs::write(
+            history.file().with_file_name("runtime-catalog.json"),
+            r#"{
+                "claude":{"harness":"Claude Code","models":[
+                    {"id":"sonnet","label":"Sonnet","provider":"Anthropic"},
+                    {"id":"haiku","label":"Haiku","provider":"Anthropic"}
+                ]},
+                "codex":{"harness":"Codex","models":[
+                    {"id":"model-a","label":"Model A","provider":"OpenAI","supported_efforts":["low","persistent"],"default_effort":"low"},
+                    {"id":"model-b","label":"Model B","provider":"OpenAI","supported_efforts":["low","ultra"],"default_effort":"low"}
+                ]}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            history.file().with_file_name("helper-policy.json"),
+            r#"{
+                "max_running": 4,
+                "difficulties": {
+                    "easy": {"template": "codex", "model": "model-a", "reasoning_effort": "low"},
+                    "hard": {"template": "claude", "model": "sonnet"}
+                },
+                "review": {"template": "claude", "model": "haiku"}
+            }"#,
+        )
+        .unwrap();
+        let templates = vec![
+            crate::core::Template {
+                name: "claude".into(),
+                description: "Claude Code".into(),
+                error: None,
+                command: "/usr/bin/swarmhub-herdr run-claude".into(),
+            },
+            crate::core::Template {
+                name: "codex".into(),
+                description: "Codex".into(),
+                error: None,
+                command: "/usr/bin/swarmhub-herdr run-codex".into(),
+            },
+        ];
+
+        // 5. `show` reports own, inherited, effective values + server helper policy.
+        let initial_str = write(&history, |ctx| {
+            settings_show(ctx, Some(&jarvis), Some("Shop"), &templates)
+        })
+        .unwrap()
+        .unwrap();
+        let initial: Value = serde_json::from_str(&initial_str).unwrap();
+        assert_eq!(initial["helper_policy"]["max_running"], 4);
+        assert_eq!(initial["resolved"]["template"]["own"], Value::Null);
+        assert_eq!(initial["resolved"]["template"]["inherited"], "claude");
+        assert_eq!(initial["resolved"]["template"]["effective"], "claude");
+        assert_eq!(initial["resolved"]["model"]["own"], Value::Null);
+        assert_eq!(initial["resolved"]["model"]["inherited"], "sonnet");
+        assert_eq!(initial["resolved"]["model"]["effective"], "sonnet");
+        assert_eq!(initial["resolved"]["helper_choice"]["own"], Value::Null);
+        assert_eq!(initial["resolved"]["helper_choice"]["inherited"]["easy"]["model"], "model-a");
+        assert_eq!(initial["resolved"]["helper_choice"]["effective"]["easy"]["model"], "model-a");
+        assert_eq!(initial["resolved"]["helper_review_choice"]["own"], Value::Null);
+        assert_eq!(initial["resolved"]["helper_review_choice"]["inherited"]["model"], "haiku");
+        assert_eq!(initial["resolved"]["helper_review_choice"]["effective"]["model"], "haiku");
+
+        // 6. `settings_models` lists valid templates, models, supported efforts, reviewer bots, helper policy.
+        let models_str = write(&history, |ctx| settings_models(ctx, None, &templates))
+            .unwrap()
+            .unwrap();
+        let models_json: Value = serde_json::from_str(&models_str).unwrap();
+        let tmpl_names: Vec<&str> = models_json["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tmpl_names, vec!["claude", "codex"]);
+        let codex_entry = models_json["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "codex")
+            .unwrap();
+        assert_eq!(codex_entry["models"][0]["supported_efforts"], json!(["low", "persistent"]));
+        assert_eq!(codex_entry["models"][0]["default_effort"], "low");
+        assert_eq!(models_json["reviewer_bots"][0]["id"], reviewer.id);
+        assert_eq!(models_json["server_helper_policy"]["max_running"], 4);
+        let filtered_err = write(&history, |ctx| settings_models(ctx, Some("nope"), &templates))
+            .unwrap()
+            .unwrap_err();
+        assert!(filtered_err.contains("claude") && filtered_err.contains("codex"), "{filtered_err}");
+
+        // 2. Helper model + helper effort in ONE call checked against the NEW model:
+        //    unsupported effort for model-a fails with zero writes.
+        let bad_combo = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                "Shop",
+                BotSettingsEdit {
+                    helper_choice: Some(TierPatch::Set(crate::helpers::policy::Tier {
+                        template: "codex".into(),
+                        model: "model-a".into(),
+                    })),
+                    effort: EffortPatch {
+                        helper_reasoning_effort: Some(Some(
+                            crate::runtimes::CodexEffort::try_from("ultra".to_owned()).unwrap(),
+                        )),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &templates,
+            )
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(bad_combo.contains("low") && bad_combo.contains("persistent"), "{bad_combo}");
+        assert!(bot_agent_settings::for_bot(&history.db().unwrap(), &shop.id).unwrap().choice.is_none());
+
+        //    supported effort for model-b succeeds in one call!
+        let good_combo = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                "Shop",
+                BotSettingsEdit {
+                    name: Some("Shop Renamed".into()),
+                    projects: Some(vec![101, 102]),
+                    template: Some("codex".into()),
+                    model: Some("model-a".into()),
+                    helper_choice: Some(TierPatch::Set(crate::helpers::policy::Tier {
+                        template: "codex".into(),
+                        model: "model-b".into(),
+                    })),
+                    helper_review_choice: Some(TierPatch::Set(crate::helpers::policy::Tier {
+                        template: "claude".into(),
+                        model: "sonnet".into(),
+                    })),
+                    effort: EffortPatch {
+                        helper_reasoning_effort: Some(Some(
+                            crate::runtimes::CodexEffort::try_from("ultra".to_owned()).unwrap(),
+                        )),
+                        ..Default::default()
+                    },
+                    reviewer_bot_id: Some(Some("Reviewer".into())),
+                    session_cap_cents: Some(SessionCapValue::Cents(500)),
+                    ..Default::default()
+                },
+                &templates,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let after: Value = serde_json::from_str(&good_combo).unwrap();
+        assert_eq!(after["bot"]["name"], "Shop Renamed");
+        assert_eq!(after["bot"]["projects"], json!([101, 102]));
+        assert_eq!(after["bot"]["template"], "codex");
+        assert_eq!(after["bot"]["model"], "model-a");
+        assert_eq!(after["agent_settings"]["helper_template"], "codex");
+        assert_eq!(after["agent_settings"]["helper_model"], "model-b");
+        assert_eq!(after["agent_settings"]["helper_review_template"], "claude");
+        assert_eq!(after["agent_settings"]["helper_review_model"], "sonnet");
+        assert_eq!(after["agent_settings"]["helper_reasoning_effort"], "ultra");
+        assert_eq!(after["agent_settings"]["reviewer_bot_id"], reviewer.id);
+        assert_eq!(after["agent_settings"]["command_reviewer"], "off");
+        assert_eq!(after["agent_settings"]["session_cap_cents"], 500);
+        assert_eq!(after["resolved"]["helper_choice"]["own"]["model"], "model-b");
+        assert_eq!(after["resolved"]["helper_choice"]["effective"]["model"], "model-b");
+        assert_eq!(after["resolved"]["helper_choice"]["inherited"]["easy"]["model"], "model-a");
+
+        // 3. Session cap: main bot may lower (500 -> 250), never raise (250 -> 400) or clear.
+        assert!(
+            write(&history, |ctx| {
+                settings_set(
+                    ctx,
+                    Some(&jarvis),
+                    &shop.id,
+                    BotSettingsEdit {
+                        session_cap_cents: Some(SessionCapValue::Cents(250)),
+                        ..Default::default()
+                    },
+                    &templates,
+                )
+            })
+            .unwrap()
+            .is_ok()
+        );
+        for refused_cap in [SessionCapValue::Cents(400), SessionCapValue::Clear] {
+            let err = write(&history, |ctx| {
+                settings_set(
+                    ctx,
+                    Some(&jarvis),
+                    &shop.id,
+                    BotSettingsEdit {
+                        session_cap_cents: Some(refused_cap),
+                        ..Default::default()
+                    },
+                    &templates,
+                )
+            })
+            .unwrap()
+            .unwrap_err();
+            assert!(err.contains("Only the person"), "{err}");
+        }
+        // Person (actor = None) can raise and clear.
+        assert!(
+            write(&history, |ctx| {
+                settings_set(
+                    ctx,
+                    None,
+                    &shop.id,
+                    BotSettingsEdit {
+                        session_cap_cents: Some(SessionCapValue::Clear),
+                        ..Default::default()
+                    },
+                    &templates,
+                )
+            })
+            .unwrap()
+            .is_ok()
+        );
+
+        // 1. Reset every new setting to inherited/default value.
+        let reset_str = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                &shop.id,
+                BotSettingsEdit {
+                    template: Some(String::new()),
+                    model: Some(String::new()),
+                    projects: Some(Vec::new()),
+                    helper_choice: Some(TierPatch::Inherit),
+                    helper_review_choice: Some(TierPatch::Inherit),
+                    command_reviewer: Some("inherit".into()),
+                    effort: EffortPatch {
+                        helper_reasoning_effort: Some(None),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &templates,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let reset: Value = serde_json::from_str(&reset_str).unwrap();
+        assert_eq!(reset["bot"]["template"], "");
+        assert_eq!(reset["bot"]["model"], "");
+        assert_eq!(reset["bot"]["projects"], json!([]));
+        assert!(reset["agent_settings"]["helper_template"].is_null());
+        assert!(reset["agent_settings"]["helper_review_template"].is_null());
+        assert!(reset["agent_settings"]["reviewer_bot_id"].is_null());
+        assert_eq!(reset["agent_settings"]["command_reviewer"], "off");
+        assert_eq!(reset["resolved"]["helper_choice"]["own"], Value::Null);
+        assert_eq!(reset["resolved"]["helper_choice"]["effective"]["easy"]["model"], "model-a");
+
+        // 4. document_read_only stays one-way; non-main bot cannot use any new field on itself.
+        assert!(
+            write(&history, |ctx| {
+                settings_set(
+                    ctx,
+                    Some(&jarvis),
+                    &shop.id,
+                    BotSettingsEdit {
+                        document_read_only: Some(true),
+                        ..Default::default()
+                    },
+                    &templates,
+                )
+            })
+            .unwrap()
+            .is_ok()
+        );
+        let dro_err = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                &shop.id,
+                BotSettingsEdit {
+                    document_read_only: Some(false),
+                    ..Default::default()
+                },
+                &templates,
+            )
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(dro_err.contains("read-only document access"), "{dro_err}");
+
+        let reloaded_shop = testing::bot(&history, "Shop Renamed");
+        for forbidden in [
+            BotSettingsEdit { name: Some("Hijack".into()), ..Default::default() },
+            BotSettingsEdit { projects: Some(vec![101]), ..Default::default() },
+            BotSettingsEdit { helper_choice: Some(TierPatch::Inherit), ..Default::default() },
+            BotSettingsEdit { helper_review_choice: Some(TierPatch::Inherit), ..Default::default() },
+            BotSettingsEdit { command_reviewer: Some("haiku".into()), ..Default::default() },
+            BotSettingsEdit { reviewer_bot_id: Some(Some("Reviewer".into())), ..Default::default() },
+            BotSettingsEdit { session_cap_cents: Some(SessionCapValue::Cents(100)), ..Default::default() },
+        ] {
+            let err = write(&history, |ctx| {
+                settings_set(ctx, Some(&reloaded_shop), &reloaded_shop.id, forbidden, &templates)
+            })
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(err, SETTINGS_MAIN_ONLY);
+        }
+
+        // Unknown bot template or invalid project ID is refused cleanly.
+        let unknown_tmpl = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                &shop.id,
+                BotSettingsEdit {
+                    template: Some("does-not-exist".into()),
+                    ..Default::default()
+                },
+                &templates,
+            )
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(unknown_tmpl.contains("claude") && unknown_tmpl.contains("codex"), "{unknown_tmpl}");
+
+        let bad_project = write(&history, |ctx| {
+            settings_set(
+                ctx,
+                Some(&jarvis),
+                &shop.id,
+                BotSettingsEdit {
+                    projects: Some(vec![999_999]),
+                    ..Default::default()
+                },
+                &templates,
+            )
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(bad_project.contains("project"), "{bad_project}");
+    }
+
+    #[test]
+    fn every_app_route_per_bot_setting_is_available_to_main_bot_or_excepted() {
+        // Exhaustively destructure `Registration` (POST /api/bots/{id}) so adding a new field
+        // fails to compile until it is either wired into `BotSettingsEdit`+CLI+MCP+`show` OR
+        // explicitly added to the short exception list below with a reason.
+        //
+        // Route-level exceptions (not exposed to main bot):
+        // - `Registration.main`: moving the main-bot role is a human-only privilege boundary.
+        // - `/api/bot-effective-policy/{bot}` (`hard_brakes`, spend caps): human-only safety boundary.
+        // - `/api/bots/{id}/turn-transport`, `/api/bots/{id}/session-backend`: internal runtime plumbing.
+        //
+        // Field-level exceptions on `Registration`:
+        // - `id`: route path identifier (immutable primary key).
+        // - `agent_name`: immutable runtime journal identity after creation.
+        // - `main`: human-only role transfer (above).
+        // - `mission`: creation-only initial mission (managed via `bot mission set`).
+        // - `base_revision`, `base`: HTTP optimistic concurrency metadata for app sync.
+        // - `expected_tool_review`, `verified_role`: Core wrapper verification for reviewed role creation.
+        let Registration {
+            name: _,
+            template: _,
+            model: _,
+            instructions: _,
+            projects: _,
+            may_message: _,
+            takes_messages: _,
+            takes_initiative: _,
+            sleeping: _,
+            notifications: _,
+            fallback: _,
+            // Documented exceptions:
+            id: _,
+            agent_name: _,
+            main: _,
+            mission: _,
+            base_revision: _,
+            base: _,
+            expected_tool_review: _,
+            verified_role: _,
+        } = Registration::default();
+
+        // Populate every field on `BotSettingsEdit` and verify `resolved` in `settings_show`
+        // covers every per-bot setting from both `/api/bots/{id}` and `/api/bot-agent-settings/{bot}`.
+        let full = BotSettingsEdit {
+            effort: EffortPatch {
+                reasoning_effort: Some(None),
+                helper_reasoning_effort: Some(None),
+            },
+            name: Some("Bot".into()),
+            template: Some("codex".into()),
+            model: Some("gpt-5.4".into()),
+            instructions: Some("Hi".into()),
+            projects: Some(vec![]),
+            autonomy: Some("balanced".into()),
+            auto_mode: Some(true),
+            review_every_tool: Some(false),
+            document_read_only: Some(true),
+            context_rotation_tokens: Some(ContextRotationValue::Inherit),
+            helper_choice: Some(TierPatch::Inherit),
+            helper_review_choice: Some(TierPatch::Inherit),
+            command_reviewer: Some("off".into()),
+            reviewer_bot_id: Some(None),
+            session_cap_cents: Some(SessionCapValue::Cents(100)),
+            sleeping: Some(false),
+            takes_messages: Some(true),
+            may_message: Some(true),
+            takes_initiative: Some(true),
+            notifications: Some(true),
+            fallback: Some(true),
+        };
+        let edit_json = serde_json::to_value(&full).unwrap();
+        let edit_obj = edit_json.as_object().unwrap();
+
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let jarvis = testing::bot(&history, "Jarvis");
+        let shown = write(&history, |ctx| settings_show(ctx, Some(&jarvis), Some("Shop"), &[]))
+            .unwrap()
+            .unwrap();
+        let view: Value = serde_json::from_str(&shown).unwrap();
+        let resolved = view["resolved"].as_object().unwrap();
+
+        let required_settings = [
+            // From POST /api/bots/{id} (`Registration`)
+            "name",
+            "template",
+            "model",
+            "instructions",
+            "projects",
+            "sleeping",
+            "takes_messages",
+            "may_message",
+            "takes_initiative",
+            "notifications",
+            "fallback",
+            // From POST /api/bot-agent-settings/{bot} (`Settings` / `Edit`)
+            "autonomy",
+            "auto_mode",
+            "review_every_tool",
+            "document_read_only",
+            "context_rotation_tokens",
+            "reasoning_effort",
+            "helper_reasoning_effort",
+            "helper_choice",
+            "helper_review_choice",
+            "command_reviewer",
+            "reviewer_bot_id",
+            "session_cap_cents",
+        ];
+        for key in required_settings {
+            assert!(
+                edit_obj.contains_key(key),
+                "per-bot setting `{key}` missing from BotSettingsEdit"
+            );
+            let entry = resolved
+                .get(key)
+                .unwrap_or_else(|| panic!("per-bot setting `{key}` missing from settings_show resolved"));
+            assert!(
+                entry.get("own").is_some()
+                    && entry.get("inherited").is_some()
+                    && entry.get("effective").is_some(),
+                "settings_show resolved.{key} must include own, inherited, and effective"
+            );
+        }
+        // Excluded fields must NOT exist on BotSettingsEdit.
+        for forbidden in ["main", "hard_brakes", "internal_spend_cap", "transport", "session_backend"] {
+            assert!(!edit_obj.contains_key(forbidden), "forbidden setting `{forbidden}` exposed");
+            assert!(
+                serde_json::from_value::<BotSettingsEdit>(json!({ forbidden: true })).is_err(),
+                "BotSettingsEdit must reject `{forbidden}`"
+            );
+        }
     }
 }

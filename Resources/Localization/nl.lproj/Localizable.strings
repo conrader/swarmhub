@@ -336,3 +336,16 @@
 "This chat has no completed exchanges to summarize." = "Deze chat heeft geen afgeronde berichten om samen te vatten.";
 "A chat summary is already in progress." = "Er wordt al een chatsamenvatting gemaakt.";
 "The summary timed out. Try again." = "De samenvatting heeft een time-out gekregen. Probeer het opnieuw.";
+"Effort" = "Inspanning";
+"Reasoning effort" = "Redeneerinspanning";
+"Bot reasoning effort" = "Redeneerinspanning van bot";
+"Helper reasoning effort" = "Redeneerinspanning van helper";
+"%@ reasoning effort" = "Redeneerinspanning voor %@";
+"Effort for new sessions" = "Inspanning voor nieuwe sessies";
+"Default" = "Standaard";
+"Default (%@)" = "Standaard (%@)";
+"%@ (unavailable)" = "%@ (niet beschikbaar)";
+"Default is %@." = "Standaard is %@.";
+"Saving…" = "Opslaan…";
+"Applies to new sessions." = "Geldt voor nieuwe sessies.";
+"Overrides the server effort for this bot’s helpers." = "Overschrijft de serverinspanning voor de helpers van deze bot.";

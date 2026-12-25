@@ -70,12 +70,32 @@ pub(super) fn configure(
     command.env_remove(ENABLED);
     // Never replace explicit user --session-id, resume/continue, print mode,
     // or any other specialized launch. Pass those arguments through intact.
-    let model_only = args.len() == 2
-        && args[0] == "--model"
-        && args[1]
-            .to_str()
-            .is_some_and(|model| crate::runtimes::ModelAgent::Claude.accepts(model));
-    if !requested || !(args.is_empty() || model_only) {
+    let standard_args = {
+        let mut i = 0;
+        let mut ok = true;
+        let mut seen_model = false;
+        let mut seen_effort = false;
+        while i < args.len() {
+            if !seen_model
+                && args[i] == "--model"
+                && args.get(i + 1).and_then(|v| v.to_str()).is_some_and(|m| crate::runtimes::ModelAgent::Claude.accepts(m))
+            {
+                seen_model = true;
+                i += 2;
+            } else if !seen_effort
+                && args[i] == "--effort"
+                && args.get(i + 1).and_then(|v| v.to_str()).is_some_and(|e| matches!(e, "low" | "medium" | "high" | "xhigh" | "max"))
+            {
+                seen_effort = true;
+                i += 2;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        ok
+    };
+    if !requested || !standard_args {
         return;
     }
     let hook = format!("{} claude-preview-hook", shell_quote(executable));
@@ -443,6 +463,7 @@ mod tests {
             vec!["--resume".into(), MESSAGE.into()],
             vec!["--session-id".into(), MESSAGE.into()],
             vec!["-p".into()],
+            vec!["--effort".into(), "persistent".into()],
         ] {
             let mut current = args.clone();
             let mut settings = json!({"hooks":{}});
@@ -456,6 +477,31 @@ mod tests {
             );
             assert_eq!(current, args);
             assert!(settings["hooks"]["MessageDisplay"].is_null());
+        }
+    }
+
+    #[test]
+    fn preview_remains_enabled_with_model_and_validated_effort_args() {
+        for initial in [
+            vec![],
+            vec!["--model".into(), "opus".into()],
+            vec!["--effort".into(), "xhigh".into()],
+            vec!["--model".into(), "opus".into(), "--effort".into(), "max".into()],
+        ] {
+            let mut current = initial.clone();
+            let mut settings = json!({"hooks":{}});
+            configure(
+                true,
+                "/bin/false",
+                LAUNCH,
+                &mut settings,
+                &mut current,
+                &mut Command::new("/bin/true"),
+            );
+            assert_eq!(&current[..initial.len()], &initial[..]);
+            assert_eq!(current.len(), initial.len() + 2);
+            assert_eq!(current[initial.len()], "--session-id");
+            assert!(settings["hooks"]["MessageDisplay"].is_array());
         }
     }
 }

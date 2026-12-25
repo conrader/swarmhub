@@ -336,3 +336,16 @@
 "This chat has no completed exchanges to summarize." = "이 채팅에는 요약할 완료된 대화가 없습니다.";
 "A chat summary is already in progress." = "채팅 요약이 이미 진행 중입니다.";
 "The summary timed out. Try again." = "요약 시간이 초과되었습니다. 다시 시도해 주세요.";
+"Effort" = "추론 수준";
+"Reasoning effort" = "추론 수준";
+"Bot reasoning effort" = "봇 추론 수준";
+"Helper reasoning effort" = "도우미 추론 수준";
+"%@ reasoning effort" = "%@ 추론 수준";
+"Effort for new sessions" = "새 세션의 추론 수준";
+"Default" = "기본값";
+"Default (%@)" = "기본값(%@)";
+"%@ (unavailable)" = "%@(사용 불가)";
+"Default is %@." = "기본값은 %@입니다.";
+"Saving…" = "저장 중…";
+"Applies to new sessions." = "새 세션에 적용됩니다.";
+"Overrides the server effort for this bot’s helpers." = "이 봇의 도우미에 대한 서버 추론 수준 설정을 재정의합니다.";

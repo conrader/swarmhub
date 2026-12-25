@@ -190,10 +190,10 @@ pub(crate) const STARTER_CATALOG: &str = r#"{
     "provider": "Anthropic",
     "discover_models": true,
     "models": [
-      {"id": "opus", "label": "Opus 5.6", "provider": "Anthropic"},
-      {"id": "sonnet", "label": "Sonnet 5.6", "provider": "Anthropic"},
-      {"id": "fable", "label": "Fable 5.2", "provider": "Anthropic"},
-      {"id": "haiku", "label": "Haiku 5.5", "provider": "Anthropic"}
+      {"id": "opus", "label": "Opus 5.6", "provider": "Anthropic", "supported_efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium"},
+      {"id": "sonnet", "label": "Sonnet 5.6", "provider": "Anthropic", "supported_efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium"},
+      {"id": "fable", "label": "Fable 5.2", "provider": "Anthropic", "supported_efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "high"},
+      {"id": "haiku", "label": "Haiku 5.5", "provider": "Anthropic", "supported_efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium"}
     ]
   },
   "swarmhub-antigravity": {"harness":"Antigravity CLI","provider":"Google","discover_models":true},

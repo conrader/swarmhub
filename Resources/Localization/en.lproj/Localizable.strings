@@ -336,3 +336,16 @@
 "This chat has no completed exchanges to summarize." = "This chat has no completed exchanges to summarize.";
 "A chat summary is already in progress." = "A chat summary is already in progress.";
 "The summary timed out. Try again." = "The summary timed out. Try again.";
+"Effort" = "Effort";
+"Reasoning effort" = "Reasoning effort";
+"Bot reasoning effort" = "Bot reasoning effort";
+"Helper reasoning effort" = "Helper reasoning effort";
+"%@ reasoning effort" = "%@ reasoning effort";
+"Effort for new sessions" = "Effort for new sessions";
+"Default" = "Default";
+"Default (%@)" = "Default (%@)";
+"%@ (unavailable)" = "%@ (unavailable)";
+"Default is %@." = "Default is %@.";
+"Saving…" = "Saving…";
+"Applies to new sessions." = "Applies to new sessions.";
+"Overrides the server effort for this bot’s helpers." = "Overrides the server effort for this bot’s helpers.";

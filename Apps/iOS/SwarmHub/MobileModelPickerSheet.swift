@@ -116,7 +116,41 @@ enum MobileModelChoice {
         let rawLevels = selected?.supportedEfforts ?? []
         var seen = Set<String>()
         let levels = rawLevels.filter { !$0.isEmpty && seen.insert($0).inserted }
-        return (levels, selected?.defaultEffort)
+        let defaultLevel = selected?.defaultEffort.flatMap { $0.isEmpty ? nil : $0 }
+        return (levels, defaultLevel)
+    }
+
+    /// Returns `effort` when supported by `modelID` in `models`; otherwise `nil` (Default).
+    static func resolvedEffort(
+        _ effort: String?,
+        for modelID: String,
+        in models: [Workspace.Template.Model]
+    ) -> String? {
+        guard let effort, !effort.isEmpty else { return nil }
+        let options = effortOptions(for: modelID, in: models)
+        return options.levels.contains(effort) ? effort : nil
+    }
+
+    /// Clear "Default" label that names the model's default effort level when the server reports one.
+    static func defaultEffortLabel(defaultLevel: String?, locale: String? = nil) -> String {
+        if let defaultLevel, !defaultLevel.isEmpty {
+            return L10n.tr("Default (%@)", defaultLevel, locale: locale)
+        }
+        return L10n.tr("Default", locale: locale)
+    }
+
+    static func unavailableEffortLabel(_ level: String, locale: String? = nil) -> String {
+        L10n.tr("%@ (unavailable)", level, locale: locale)
+    }
+
+    static func effortFooterText(saving: Bool, defaultLevel: String?, locale: String? = nil) -> String {
+        if saving {
+            return L10n.tr("Saving effort setting…", locale: locale)
+        }
+        if let defaultLevel, !defaultLevel.isEmpty {
+            return L10n.tr("Applies to new sessions. Default is %@.", defaultLevel, locale: locale)
+        }
+        return L10n.tr("Applies to new sessions.", locale: locale)
     }
 
     /// Compact label shown in the ChatView model pill, derived strictly from bot settings and live workspace templates.
@@ -406,15 +440,36 @@ struct MobileModelPickerSheet: View {
             }
             .onChange(of: selectedTemplate) { _, next in
                 guard let template = availableTemplates.first(where: { $0.name == next }) else { return }
+                let known = discoveredModels[template.name] ?? template.models ?? []
                 if !template.takesModel {
                     selectedModel = MobileModelChoice.recommended
-                } else if !MobileModelChoice.isRecommended(selectedModel) {
-                    let known = discoveredModels[template.name] ?? template.models ?? []
-                    if !known.contains(where: { $0.id == selectedModel }) {
+                    selectedEffort = nil
+                } else {
+                    if !MobileModelChoice.isRecommended(selectedModel),
+                       !known.contains(where: { $0.id == selectedModel }) {
                         selectedModel = MobileModelChoice.recommended
                     }
+                    if !known.isEmpty {
+                        selectedEffort = MobileModelChoice.resolvedEffort(
+                            selectedEffort,
+                            for: selectedModel,
+                            in: known
+                        )
+                    }
                 }
-                Task { await discoverModels(for: template) }
+                Task { await discoverModels(for: template, reconcileEffort: true) }
+            }
+            .onChange(of: selectedModel) { _, next in
+                guard let template = activeTemplate else { return }
+                if !template.takesModel {
+                    selectedEffort = nil
+                } else if !offeredModels.isEmpty {
+                    selectedEffort = MobileModelChoice.resolvedEffort(
+                        selectedEffort,
+                        for: next,
+                        in: offeredModels
+                    )
+                }
             }
         }
     }
@@ -530,37 +585,29 @@ struct MobileModelPickerSheet: View {
     @ViewBuilder
     private var effortSection: some View {
         Section {
-            Picker("Reasoning Effort", selection: Binding(
+            Picker(L10n.tr("Reasoning Effort"), selection: Binding(
                 get: { selectedEffort },
                 set: { next in
                     selectedEffort = next
-                    Task { await applyEffort(next) }
-                }
-            )) {
-                Text("Default (Auto)").tag(nil as String?)
-                if let current = selectedEffort, !effortOptions.levels.contains(current) {
-                    Text("\(current) (unavailable)").tag(Optional(current))
-                }
-                ForEach(effortOptions.levels, id: \.self) { level in
-                    if effortOptions.defaultLevel == level {
-                        Text("\(level) (default)").tag(Optional(level))
-                    } else {
-                        Text(verbatim: level).tag(Optional(level))
+                    if !hasModelChanges {
+                        Task { await applyEffort(next) }
                     }
                 }
+            )) {
+                Text(MobileModelChoice.defaultEffortLabel(defaultLevel: effortOptions.defaultLevel)).tag(nil as String?)
+                if let current = selectedEffort, !effortOptions.levels.contains(current) {
+                    Text(MobileModelChoice.unavailableEffortLabel(current)).tag(Optional(current))
+                }
+                ForEach(effortOptions.levels, id: \.self) { level in
+                    Text(verbatim: level).tag(Optional(level))
+                }
             }
-            .disabled(savingEffort)
+            .disabled(savingEffort || savingModel)
             .accessibilityIdentifier("modelPicker.effort")
         } header: {
-            Text("Reasoning Effort")
+            Text(L10n.tr("Reasoning Effort"))
         } footer: {
-            if savingEffort {
-                Text("Saving effort setting…")
-            } else if let defaultLevel = effortOptions.defaultLevel {
-                Text("Applies to new sessions. Runtime default is \(defaultLevel).")
-            } else {
-                Text("Applies to new sessions.")
-            }
+            Text(MobileModelChoice.effortFooterText(saving: savingEffort, defaultLevel: effortOptions.defaultLevel))
         }
     }
 
@@ -614,7 +661,7 @@ struct MobileModelPickerSheet: View {
         }
     }
 
-    private func discoverModels(for template: Workspace.Template) async {
+    private func discoverModels(for template: Workspace.Template, reconcileEffort: Bool = false) async {
         guard template.takesModel else { return }
         loadingModels = true
         discoveryError = nil
@@ -622,6 +669,13 @@ struct MobileModelPickerSheet: View {
         do {
             let models = try await store.loadRuntimeModels(for: template, in: connection)
             discoveredModels[template.name] = models
+            if reconcileEffort, activeTemplate?.name == template.name {
+                selectedEffort = MobileModelChoice.resolvedEffort(
+                    selectedEffort,
+                    for: selectedModel,
+                    in: models
+                )
+            }
         } catch {
             discoveryError = error.localizedDescription
         }
@@ -638,6 +692,25 @@ struct MobileModelPickerSheet: View {
                 model: selectedModel,
                 in: connection
             )
+            // Without a model list (still loading, failed, older server) nothing is known about the
+            // levels, so a saved effort stays. The server ignores a level the model lacks.
+            let levelsKnown = activeTemplate?.takesModel != true || !offeredModels.isEmpty
+            if agentSettings?.supportsReasoningEffort == true, levelsKnown {
+                let resolved = MobileModelChoice.resolvedEffort(
+                    selectedEffort,
+                    for: selectedModel,
+                    in: offeredModels
+                )
+                if resolved != agentSettings?.reasoningEffort {
+                    let saved = try await store.updateBotReasoningEffort(
+                        for: currentBot,
+                        effort: resolved,
+                        in: connection
+                    )
+                    agentSettings = saved
+                    selectedEffort = saved.reasoningEffort
+                }
+            }
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

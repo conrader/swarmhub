@@ -455,7 +455,8 @@ extension AppStore {
     /// A chat may open before the first workspace poll has supplied the bot's effort.
     func refreshChatModel(for bot: Bot) async {
         guard let reading = await refreshHerdrAgentReading(for: bot),
-              reading.runtime?.modelAgent == "Codex", let server = reading.catalogServer,
+              HerdrEffortOptions(models: [reading.model].compactMap { $0 }).isAvailable,
+              let server = reading.catalogServer,
               herdrPolling.botBox(for: bot.id).codexEffort?.server != server else { return }
         _ = try? await loadCodexEffort(for: bot, on: server)
     }
@@ -472,7 +473,7 @@ extension AppStore {
     }
 
     /// The bridge validates the effort against its registered model, so sync a recent model change first.
-    func saveCodexEffort(_ value: String?, for bot: Bot, on server: HerdrServer) async throws {
+    func saveCodexEffort(_ value: String?, for bot: Bot, on server: HerdrServer, notifyChoiceChanged: Bool = true) async throws {
         let box = herdrPolling.botBox(for: bot.id)
         guard !box.savingCodexEffort else { return }
         box.savingCodexEffort = true
@@ -486,6 +487,28 @@ extension AppStore {
         let saved = try await herdrClient(for: server).setReasoningEffort(value, for: bot.id)
         guard herdrServer(for: bot) == server else { return }
         box.recordCodexEffort(saved.reasoningEffort, on: server)
-        if launchWorkEnabled { await herdrChoiceChanged(for: bot) }
+        if notifyChoiceChanged, launchWorkEnabled { await herdrChoiceChanged(for: bot) }
+    }
+
+    /// When a bot changes model to one that does not support its current effort override (or reports no levels),
+    /// return the saved effort to Default (`nil`) so the UI and server stay aligned.
+    @discardableResult
+    func resetUnsupportedEffortIfNeeded(for bot: Bot, on server: HerdrServer, options: HerdrEffortOptions, notifyChoiceChanged: Bool = false) async -> Bool {
+        guard options.isKnown, bots.contains(where: { $0 === bot }), herdrServer(for: bot) == server else { return false }
+        let box = herdrPolling.botBox(for: bot.id)
+        if box.codexEffort?.server != server {
+            guard (try? await loadCodexEffort(for: bot, on: server)) != nil else { return false }
+        }
+        guard let saved = box.codexEffort, saved.server == server,
+              let current = saved.level, !current.isEmpty,
+              !options.supports(current) else {
+            return false
+        }
+        do {
+            try await saveCodexEffort(nil, for: bot, on: server, notifyChoiceChanged: notifyChoiceChanged)
+            return true
+        } catch {
+            return false
+        }
     }
 }

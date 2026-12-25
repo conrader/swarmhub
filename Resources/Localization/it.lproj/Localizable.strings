@@ -336,3 +336,16 @@
 "This chat has no completed exchanges to summarize." = "Questa chat non ha scambi completati da riepilogare.";
 "A chat summary is already in progress." = "È già in corso un riepilogo della chat.";
 "The summary timed out. Try again." = "Tempo scaduto per il riepilogo. Riprova.";
+"Effort" = "Impegno";
+"Reasoning effort" = "Impegno di ragionamento";
+"Bot reasoning effort" = "Impegno di ragionamento del bot";
+"Helper reasoning effort" = "Impegno di ragionamento dell’assistente";
+"%@ reasoning effort" = "Impegno di ragionamento per %@";
+"Effort for new sessions" = "Impegno per le nuove sessioni";
+"Default" = "Predefinito";
+"Default (%@)" = "Predefinito (%@)";
+"%@ (unavailable)" = "%@ (non disponibile)";
+"Default is %@." = "Il valore predefinito è %@.";
+"Saving…" = "Salvataggio…";
+"Applies to new sessions." = "Si applica alle nuove sessioni.";
+"Overrides the server effort for this bot’s helpers." = "Sostituisce l’impegno del server per gli assistenti di questo bot.";

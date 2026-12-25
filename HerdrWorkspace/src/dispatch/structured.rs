@@ -1656,6 +1656,7 @@ fn is_safe_swarmhub_mcp_tool(name: &str) -> bool {
             | "bot_delivery_read"
             | "bot_rights_show"
             | "bot_settings_show"
+            | "bot_settings_models"
             | "bot_ask"
             | "bot_tell"
             | "bot_handoff"

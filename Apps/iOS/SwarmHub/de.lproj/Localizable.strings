@@ -190,3 +190,7 @@
 "Copied" = "Kopiert";
 "Auto-hides after 30s" = "Wird nach 30 Sek. automatisch ausgeblendet";
 "Could not reveal secret." = "Geheimnis konnte nicht angezeigt werden.";
+"Default" = "Standard";
+"Default (%@)" = "Standard (%@)";
+"%@ (unavailable)" = "%@ (nicht verfügbar)";
+"Applies to new sessions. Default is %@." = "Gilt für neue Sitzungen. Standard ist %@.";

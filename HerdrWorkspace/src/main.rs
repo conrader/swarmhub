@@ -2575,10 +2575,13 @@ async fn launch_agent(
     };
     let selected_model = runtime.model_id.clone();
     if let Some(level) = &body.reasoning_effort
-        && (catalog.kind(&template) != Some("codex")
-            || !selected_model.as_deref().is_some_and(|id| catalog.supports_effort(&template.name, id, level.as_str())))
+        && (!catalog.supports_effort_kind(&template)
+            || !selected_model
+                .as_deref()
+                .or_else(|| (catalog.kind(&template) == Some("claude")).then(|| catalog.default_model(&template.name)).flatten())
+                .is_some_and(|id| catalog.supports_effort_for_kind(catalog.kind(&template), &template.name, id, level.as_str())))
     {
-        return Err(Failure::Input("Choose a reasoning effort supported by the selected Codex model.").into());
+        return Err(Failure::Input("Choose a reasoning effort supported by the selected model.").into());
     }
     let runtime = serde_json::to_string(&runtime).map_err(|_| StoreError)?;
     let launch_projects = projects::wanted(&w.history, &body.projects)?
@@ -2631,7 +2634,7 @@ async fn launch_agent(
             || named.as_ref().is_some_and(|bot| bot.id == *id));
         (owner, vault_owner, settings, effective_effort)
     };
-    // A bot pin wins over adaptive hints only on the actual Codex template (including fallback).
+    // A bot pin wins over adaptive hints on Codex and Claude templates (including fallback).
     let launch_effort = body.reasoning_effort.as_ref().map(runtimes::CodexEffort::as_str)
         .or_else(|| settings.launch_effort(&catalog, &template, selected_model.as_deref(), effective_effort))
         .map(str::to_owned);
