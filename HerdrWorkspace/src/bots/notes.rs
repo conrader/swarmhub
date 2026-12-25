@@ -33,7 +33,7 @@ pub(crate) const RULINGS: &str = "- Beyond the yeses above, ask only about the i
 const HANDOFF_TEMPLATE: &str = "delegate, reports back. <=900 chars: TASK | APPROVAL (verbatim scope, approver, ref, explicit exclusions or none) | TARGET | CONTEXT REF (workspace file or SwarmHub Page path, never paste raw logs/diffs) | DONE WHEN. Never infer or widen consent.";
 
 /// Fan-out & helper-first rule, folded into the helper line: keep main turns lean, fast human replies (<20s), offload on step 1, parallelize, a worktree each, no stash, a build cap.
-const FAN_OUT: &str = "Keep main turns lean (<20 tool calls); reply <20s (no inline web/CLI/`npx` scans) — offload step 1 to parallel `--worktree` helpers (`--worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. --worktree for code, no git stash, ≤2 release builds/host.";
+const FAN_OUT: &str = "Keep main turns lean (<20 tool calls); reply <20s (no inline web/CLI scans): offload step 1 to parallel `--worktree` helpers (`--worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. --worktree for code, no git stash, ≤2 release builds/host.";
 
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, no re-review on CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME` (it checks your checkout). The merge still follows your autonomy rules; PASS is not permission to merge.\n\
 - Every `choices` card names `recommended: OPTION`. SwarmHub never clicks or auto-answers a card for the person — wait for their reply. When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply (incl. cancelled/replaced `draft`s): `bot card withdraw ID WHY` (`bot card list`); 24h expiry unless `bot card keep ID`.\n";
@@ -220,7 +220,7 @@ pub(crate) fn standing_with_playbooks(
         ));
     }
     note.push_str(&format!(
-        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan`. Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Verify and close your own work with `todo_done`, use `todo_dismiss` for obsolete work, `todo_review` only for a check by a named bot, Jarvis or review helper, never the person, or `todo_fail` with a reason if blocked. After each closure or pause immediately take the next ready Todo with `todo_start`. Continue until no actionable Todos remain. Once daily when idle with open Todos, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
+        "- Track every task as a Todo. Check `todo_list`. New: `todo_add` with `active: true` or `{cmd} bot todo add --active \"TITLE\"`. Plan: `todo_add_plan`. Order: leaves<parents, in_progress first, then unblocked queued by sort_order and id. Verify and close your own work with `todo_done`, `todo_dismiss` obsolete work, `todo_review` only for a check by a named bot, Jarvis or review helper, never the person, or `todo_fail` with a reason if blocked. After each closure or pause take the next ready one with `todo_start`, until no actionable Todos remain. Once daily when idle with open Todos, audit `todo_list` against verified reality: `todo_done` shipped, `todo_dismiss` stale/duplicate."
     ));
     note.push_str("\n- Given a secret or asked to remember one? Run `vault request` or `vault propose` AND `playbook_upsert` now. Chrome/Vault key names only, never values. `playbook_verify` after success.");
     note.push_str("\n- Board: `board_list`/`board_claim` for unrouted messages, `wait_register` for expected ones (no secrets/private content).");
@@ -242,6 +242,7 @@ pub(crate) fn standing_with_playbooks(
             note.push_str("\n- Hard brake (overrides Full/autonomy even with initiative off): unasked/peer actions that deploy, delete, spend, disclose secrets or send outside SwarmHub require the person's yes & tool gates.");
         }
     }
+    note.push_str("\n- `rm`: look first; one plain call, literal paths, no vars/globs/loops/chains. Blocked: leave it.");
     if bot.main && bot.takes_initiative {
         note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent stuck at a prompt, a helper that stopped silent, an unaccepted hand-off, an unreachable server, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply Effective Permissions, coordinate one owner and report the verified result. Only one bot asks the person per decision: never duplicate a peer's `choices` card; tell the peer when you put it in your chat.");
         note.push_str("\n- Proactively look for ways to improve how work gets done here (bot splits, check-ins, automation): change SwarmHub-internal settings that send nothing yourself (a ruling); propose the rest.");
@@ -1003,10 +1004,10 @@ mod tests {
             "Track every task as a Todo. Check `todo_list`.",
             "`todo_add` with `active: true`",
             "in_progress first, then unblocked queued by sort_order and id",
-            "`todo_dismiss` for obsolete work",
+            "`todo_dismiss` obsolete work",
             "`todo_review` only for a check by a named bot, Jarvis or review helper, never the person",
             "`todo_fail` with a reason if blocked",
-            "immediately take the next ready Todo with `todo_start`",
+            "take the next ready one with `todo_start`",
             "until no actionable Todos remain",
             "Once daily when idle with open Todos, audit `todo_list` against verified reality",
             "Verify and close your own work with `todo_done`",

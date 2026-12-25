@@ -459,6 +459,15 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 lines,
             });
         }
+        "helper_prompts" => return Ok(Action::Prompts),
+        "helper_choose" => {
+            let id = args.get("id").and_then(Value::as_i64).filter(|id| *id > 0).ok_or("Argument `id` must be a positive integer.")?;
+            let reason = match args.get("reason") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(required_str(args, "reason")?.to_owned()),
+            };
+            return Ok(Action::Choose { id, option: required_str(args, "option")?.to_owned(), reason });
+        }
         "helper_after" => {
             return Ok(Action::After {
                 name: required_str(args, "name")?.to_owned(),
@@ -2756,6 +2765,7 @@ fn tool_definitions_for(
             .extend(crate::episodic_memory::mcp_definitions());
     }
     tools.as_array_mut().unwrap().extend(crate::gcal_integration::mcp_definitions());
+    tools.as_array_mut().unwrap().extend(super::dialogs::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::gdrive_integration::tool_definitions());
     tools.as_array_mut().unwrap().extend(crate::gmail_integration::mcp_definitions_for_caps(
         include_gmail_read,
@@ -2925,7 +2935,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 123);
+        assert_eq!(tools.len(), 125);
 
         let listed_none = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
@@ -2942,7 +2952,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(none_names.len(), 117);
+        assert_eq!(none_names.len(), 119);
         for omitted in [
             "gmail_search",
             "gmail_read",
@@ -2969,7 +2979,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 118);
+        assert_eq!(draft_names.len(), 120);
         assert!(draft_names.contains(&"gmail_draft"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
@@ -2990,7 +3000,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 119);
+        assert_eq!(send_only_names.len(), 121);
         assert!(send_only_names.contains(&"gmail_draft"));
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
@@ -3098,6 +3108,8 @@ mod tests {
             "helper_start",
             "helper_list",
             "helper_read",
+            "helper_prompts",
+            "helper_choose",
             "helper_after",
             "helper_send",
             "helper_stop",

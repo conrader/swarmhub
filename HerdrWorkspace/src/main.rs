@@ -671,6 +671,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(desktop::routes())
         .merge(browser_box::routes())
         .merge(approvals::routes())
+        .merge(bots::dialogs::routes())
         .merge(parks::routes())
         .merge(job_reviews::routes())
         .merge(outbound::routes())

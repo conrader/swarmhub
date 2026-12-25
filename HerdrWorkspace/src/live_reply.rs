@@ -219,6 +219,10 @@ impl Drafts {
         Ok(self.lock().map_err(|_| StoreError)?.tools.helper_activity(key, since_ms))
     }
 
+    pub(crate) fn open_commands(&self, key: &str) -> Vec<(u64, String)> {
+        self.lock().map(|state| state.tools.open_commands(key)).unwrap_or_default()
+    }
+
     /// Returns `(total_calls_for_launch, retained_recent_calls_since_ms)` for per-turn tool counting.
     pub(crate) fn tool_call_counts(&self, key: &str, since_ms: i64) -> Result<(u64, u64), StoreError> {
         let state = self.lock().map_err(|_| StoreError)?;
