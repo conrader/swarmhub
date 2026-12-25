@@ -255,20 +255,22 @@ async fn a_deletion_check_is_the_persons_yes_and_ends_quietly_at_its_deadline() 
     fleet.set("test_screen", json!(deletion("0:01")));
     assert!(choose(&fleet.w, id, "2", None, By::Bot(&fleet.owner)).await.unwrap_err().contains("time ran out"));
     assert!(fleet.keys().is_empty());
+    assert_eq!((fleet.record(id).0.as_str(), fleet.quiet_lines().len()), ("expired", 1));
+    assert_eq!(fleet.see(now()).await, None, "its last second is no new dialog");
 
     // Nobody answers: the card is gone at the deadline, with one quiet line and nothing unread.
     fleet.set("test_screen", json!(deletion("1:29")));
-    let again = fleet.see(start + 1_000).await.unwrap();
+    let again = fleet.see(start + 10_000).await.unwrap();
     assert_ne!(again, id);
-    assert!(cards(&fleet.history.db().unwrap(), start + 91_000).unwrap().is_empty());
+    assert!(cards(&fleet.history.db().unwrap(), start + 100_000).unwrap().is_empty());
     fleet.set("test_screen", json!(BOX));
     for _ in 0..2 {
-        assert_eq!(fleet.see(start + 91_000).await, None);
+        assert_eq!(fleet.see(start + 100_000).await, None);
     }
     assert_eq!(fleet.record(again).0, "expired");
     let lines = fleet.quiet_lines();
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].0.contains("Nothing was deleted") && !lines[0].1);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|(text, unread)| text.contains("Nothing was deleted") && !unread));
     assert!(choose(&fleet.w, again, "2", None, By::Person).await.is_err());
 }
 
@@ -318,4 +320,32 @@ async fn a_restart_during_an_answer_never_presses_twice_and_held_messages_go_out
     }
     let sent = fleet.sends.lock().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_owned()).collect::<Vec<_>>().join("\n");
     assert!(sent.find("first follow-up").unwrap() < sent.find("second follow-up").unwrap(), "{sent}");
+}
+
+/// Two dialogs one after the other in the same turn: the note about the first goes, the second gets its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owners_note_names_the_dialog_that_is_open() {
+    let fleet = fleet(OFFER);
+    let owner = testing::bot(&fleet.history, "Operator").id;
+    let notes = || -> Vec<String> {
+        let db = fleet.history.db().unwrap();
+        let mut stmt = db.prepare("SELECT text FROM bot_outbox WHERE bot=?1 AND state='pending'").unwrap();
+        stmt.query_map([&owner], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let mut seen = desk::Seen::default();
+    let start = now();
+    let mut last = 0;
+    for screen in [OFFER.to_owned(), question("❯ 1. Postgres\n  2. SQLite\n  3. Type something.")] {
+        fleet.set("test_screen", json!(screen));
+        desk::watch_at(&fleet.w, &mut seen, start + last).await;
+        let id = open_for(&fleet.history.db().unwrap(), HELPER).unwrap().id;
+        let told = notes();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains(&format!("helper choose {id} OPTION")), "{told:?}");
+        last += 5_000;
+    }
+    // One that answers itself is not worth a note, and the old note goes with its dialog.
+    fleet.set("test_screen", json!(deletion("1:29")));
+    desk::watch_at(&fleet.w, &mut seen, start + last).await;
+    assert!(notes().is_empty(), "{:?}", notes());
 }

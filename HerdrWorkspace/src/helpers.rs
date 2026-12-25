@@ -93,6 +93,8 @@ pub(crate) const UNREGISTERED: &str =
     "This terminal is not a SwarmHub agent session, so it has no helpers. Do the task yourself.";
 const NESTED: &str = "Helpers cannot start helpers. Do the task yourself, or say in your answer that it should be split.";
 const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
+/// The part about deletions: in the week to 2026-12-25 every command Claude Code's check stopped was a script of
+/// several lines, chained, with variables, most of them with loops, here-documents or `ssh`.
 const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. You are stopped after your final answer (unless background tasks are still running in your session), so finish all work before giving your final answer.\nNever poll in a loop: no `manage_task(status/list)` loops, no repeated `read_file` on `task-*.log`, and no `grep`/`tail`/`ps`/`ssh ... ps` polling loops. Instead, pass `WaitMsBeforeAsync` + `NotificationTimeoutSeconds` (or run one bounded synchronous shell command) and end your turn with no tool calls to wait reactively for completion.\nBudget: aim for <80 calls and <150k context. You will be hard-stopped at 150 calls or 220k context—if approaching the limit, wrap up, save/commit your progress, and report cleanly so the parent can split follow-up work.\nWrite a deletion so that Claude Code's check can read it: look at the target first, then one plain `rm` with full literal paths, alone in its command. No variables, wildcards, command substitution, loops, here-documents or chained commands around it, and none of them inside `ssh`. When a deletion was blocked, do not try it another way: leave the file and say so.";
 
 /// Builds the helper prompt with static rules before `Task: {task}` and any per-helper dynamic
@@ -104,10 +106,6 @@ fn build_helper_message(task: &str, plan: Option<&worktree::Plan>) -> String {
         Some(plan) => format!("{BRIEF} {} Task: {task}\n\n{}", worktree::RULES, plan.assignment()),
     }
 }
-
-/// How bots and helpers are to write deletions. In the last seven days every command this check stopped was a
-/// script of several lines: chained, with variables, most of them with loops, here-documents or `ssh`.
-pub(crate) const DELETIONS: &str = "Write a deletion so that Claude Code's check can read it: look at the target first, then one plain `rm` with full literal paths, alone in its command. No variables, wildcards, command substitution, loops, here-documents or chained commands around it, and none of them inside `ssh`. When a deletion was blocked, do not try it another way: leave the file and say so.";
 
 const SOFT_CALL_LIMIT: u32 = 80;
 const SOFT_CONTEXT_LIMIT: i64 = 150_000;

@@ -4415,7 +4415,7 @@ struct PendingRecoveryBookkeeping {
 
 /// What the watch has seen before, to tell something new from something that lasts.
 #[derive(Default)]
-struct Seen {
+pub(super) struct Seen {
     /// When each agent was first seen at a prompt, by launch key.
     blocked: BTreeMap<String, i64>,
     /// When each live bot terminal was first seen in a non-quota `"error"` state, by launch key.
@@ -4596,7 +4596,11 @@ fn withdraw_closed_prompts(ctx: &super::Ctx<'_>, open: &BTreeSet<String>) -> rus
         .collect::<rusqlite::Result<_>>()?;
     for (id, key, text, told) in flags {
         let launch = key.strip_prefix("blocked:").and_then(|rest| rest.rsplit_once(':')).map(|(launch, _)| launch);
-        if launch.is_none_or(|launch| open.contains(launch)) {
+        let ended = key
+            .rsplit_once("-d")
+            .and_then(|(_, id)| id.parse().ok())
+            .is_some_and(|id| !super::dialogs::is_open(ctx.db, id));
+        if launch.is_none_or(|launch| open.contains(launch) && !ended) {
             continue;
         }
         let note = format!("{PROMPT_NOTE_PREFIX}{key}");
@@ -5095,7 +5099,7 @@ fn due_people(db: &rusqlite::Connection, at: i64) -> rusqlite::Result<std::colle
     )?.query_map([at], |row| row.get(0))?.collect()
 }
 
-async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
+pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     seen.round = seen.round.wrapping_add(1);
     let mut recovered_any =
         retry_pending_recovery_bookkeeping(&w.history, &mut seen.pending_recovery_bookkeeping);
@@ -5227,7 +5231,7 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
             let counting = agents
                 .iter()
                 .filter_map(|agent| agent.launch_key())
-                .filter(|key| super::dialogs::open_for(&db, key).is_some_and(|open| !open.is_due(at)))
+                .filter(|key| super::dialogs::open_for(&db, key).is_some_and(|open| open.counts_down(at)))
                 .map(str::to_owned)
                 .collect();
             (due, counting)
@@ -5678,7 +5682,10 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     let mut prompt_notes: Vec<(Prompted, String, String, String)> = Vec::new();
     for found in prompted {
         let agent = &agents[found.agent];
-        let flag = format!("blocked:{}:{}", found.key, agent.turn());
+        // The dialog's id is part of it: a second dialog in the same turn is told too.
+        let dialog = w.history.reader().ok().and_then(|db| super::dialogs::open_for(&db, &found.key));
+        let id = dialog.as_ref().map(|open| format!("-d{}", open.id)).unwrap_or_default();
+        let flag = format!("blocked:{}:{}{id}", found.key, agent.turn());
         let known = w.history.reader().is_ok_and(|db| {
             db.query_row("SELECT EXISTS(SELECT 1 FROM bot_flags WHERE key=?1)", [&flag], |r| r.get(0)).unwrap_or(false)
         });
@@ -5695,8 +5702,7 @@ async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
             agent.address,
             shown.unwrap_or_default(),
         );
-        let advice = w.history.reader().ok().and_then(|db| super::dialogs::open_for(&db, &found.key)).map(|open| open.advice());
-        let to_owner = match advice.filter(|_| found.helper) {
+        let to_owner = match dialog.map(|open| open.advice()).filter(|_| found.helper) {
             Some(advice) => text.replace(ASK_PERSON, &advice),
             None => text.clone(),
         };
