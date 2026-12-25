@@ -5853,6 +5853,9 @@ mod steer_turn_tests {
                                     })
                                 }
                             }
+                            "terminal.read" => json!({
+                                "jsonrpc": "2.0", "id": id, "result": {"text": ">\n", "complete": true}
+                            }),
                             other => panic!("unexpected mock core method: {other}"),
                         };
                         let line = format!("{resp}\n");
@@ -6044,9 +6047,11 @@ Started background server.\n\
         ) -> tokio::task::JoinHandle<()> {
             let listener = UnixListener::bind(socket).unwrap();
             let state = Arc::new(Mutex::new(initial_state.to_owned()));
+            let typed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     let state = state.clone();
+                    let typed = typed.clone();
                     let agent_name = agent_name.clone();
                     let key = key.clone();
                     tokio::spawn(async move {
@@ -6090,6 +6095,11 @@ Started background server.\n\
                                         }
                                     })
                                 }
+                                // The message box before the text is typed, a screen that cannot be read after it.
+                                "terminal.read" if typed.load(std::sync::atomic::Ordering::SeqCst) => json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": {"text": "", "complete": false}
+                                }),
                                 "terminal.read" => json!({
                                     "jsonrpc": "2.0", "id": id,
                                     "result": {"text": ">\n", "complete": true}
@@ -6104,6 +6114,7 @@ Started background server.\n\
                                             "error": {"message": "Terminal is idle", "data": {"kind": "status_mismatch"}}
                                         })
                                     } else {
+                                        typed.store(true, std::sync::atomic::Ordering::SeqCst);
                                         json!({
                                             "jsonrpc": "2.0", "id": id,
                                             "result": {"status": "idle", "started": false, "turn": 2}
