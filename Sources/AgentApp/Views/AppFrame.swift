@@ -19,6 +19,8 @@ enum FrameMetrics {
     /// The smallest a sheet with this frame gets; a German title and two actions still fit.
     static let sheetMinimum = CGSize(width: 560, height: 460)
     static let readingWidth: CGFloat = ReadingMetrics.width
+    /// The widest a list or grid gets in a place.
+    static let placeWidth: CGFloat = 980
 }
 
 enum FramePresentation: Equatable {
@@ -70,7 +72,7 @@ struct AppFrame<Actions: View, Bar: View, Content: View>: View {
                idealWidth: presentation == .sheet ? 680 : nil,
                minHeight: presentation == .sheet ? FrameMetrics.sheetMinimum.height : nil,
                idealHeight: presentation == .sheet ? 560 : nil)
-        .background(AppColor.chat)
+        .background(presentation == .page ? AppColor.panel : AppColor.chat)
     }
 }
 
@@ -171,7 +173,7 @@ struct FrameSearchField: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+            Image(systemName: "magnifyingglass").foregroundStyle(AppColor.secondaryText).accessibilityHidden(true)
             TextField(prompt, text: $text).textFieldStyle(.plain).focused($focused).accessibilityLabel(prompt)
                 .onExitCommand { if text.isEmpty { focused = false } else { text = "" } }
             if !text.isEmpty {
