@@ -84,6 +84,38 @@ private let roundPrefix = ProcessInfo.processInfo.environment["SWARMHUB_ROUND_PR
         try await Self.write("mission", MissionSheet(bot: store.bots[0], draft: ""), NSSize(width: 560, height: 560), store: store)
         try await Self.write("shortcuts", KeyboardShortcutsView(), NSSize(width: 520, height: 600), store: store)
         try await Self.write("import-template", TemplateImportView(), NSSize(width: 560, height: 480), store: store)
-        try await Self.write("import-grok", GrokImportSheet(store: store), NSSize(width: 560, height: 480), store: store)
+    }
+
+    /// Only what 0.8.255 did not have: places in the window, the search, and the smallest window with German text.
+    @Test(.enabled(if: !roundDirectory.isEmpty)) func placesAndSearch() async throws {
+        let fixture = Self.fixture()
+        let store = fixture.store
+        try await Self.write("settings-search", SettingsView(query: "model"), NSSize(width: 860, height: 700), store: store)
+        try await Self.write("settings-smallest", SettingsView(query: "server"), NSSize(width: 760, height: 420), store: store, schemes: [.light])
+        store.open(store.bots[0])
+        let folder = URL(fileURLWithPath: roundDirectory, isDirectory: true)
+        for place in WorkspacePlace.allCases {
+            store.launchWorkEnabled = place == .integrations
+            store.place = place
+            for (scheme, suffix) in [(ColorScheme.light, "light"), (.dark, "dark")] {
+                let data = try #require(await SnapshotRenderer.contentPNG(store: store, size: NSSize(width: 1120, height: 760), scheme: scheme))
+                try data.write(to: folder.appending(path: "\(roundPrefix)-window-\(place.rawValue)-\(suffix).png"))
+            }
+        }
+    }
+
+    @Test(.enabled(if: !roundDirectory.isEmpty)) func longGermanHeader() async throws {
+        let fixture = Self.fixture()
+        func text(_ key: String) -> String { L10n.tr(key, locale: "de") }
+        let frame = AppFrame(title: text("Integrations"), subtitle: text("Connect your accounts once and choose which bots can use them"), symbol: "link", back: {}) {
+            Button(text("Connect another account"), systemImage: "plus") {}.buttonStyle(.appleProminent)
+            FrameRefreshButton(busy: false) {}
+        } bar: {
+            FrameSearchField(prompt: text("Search integrations"), text: .constant(""))
+        } content: {
+            FrameStateView(kind: .empty, symbol: "magnifyingglass", title: text("No results"), detail: L10n.tr("Nothing matches “%@”.", "Straßenbahnhaltestelle", locale: "de"),
+                           actionTitle: text("Clear search")) {}
+        }
+        try await Self.write("frame-german-smallest", frame, NSSize(width: 560, height: 460), store: fixture.store, schemes: [.light])
     }
 }

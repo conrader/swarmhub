@@ -33,10 +33,8 @@ struct WhatsNewPane: View {
 
     var body: some View {
         SettingsPageContainer(
-            title: SettingsLayout.Pane.whatsNew.rawValue,
-            subtitle: "Release history and highlights included in this build.",
-            symbol: SettingsLayout.Pane.whatsNew.icon,
-            colour: SettingsLayout.Pane.whatsNew.colour
+            title: SettingsLayout.Pane.whatsNew.title,
+            subtitle: "Release history and highlights included in this build."
         ) {
             if ReleaseNote.bundled.isEmpty {
                 SettingsSectionCard {

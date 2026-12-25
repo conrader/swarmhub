@@ -1,19 +1,21 @@
 import SwiftUI
 
-/// Settings: one window, its panes listed at the left as System Settings lists them (`SettingsLayout.Pane`). It
-/// opens on General.
+/// Settings: one window, its panes listed at the left as System Settings lists them (`SettingsLayout.groups`), with a
+/// search over every setting above them. It opens on General.
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
     @State private var pane = SettingsLayout.Pane.general
     @State private var serverAIsRequest: HerdrServer?
+    @State private var serverPartRequest: HerdrSettingsSection.Part?
+    @State private var query: String
+    @State private var found: SettingsLayout.Entry.ID?
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     @ObservedObject private var updateNotice = UpdateNotice.shared
 
-    private static let sidebarGroups: [(title: String?, panes: [SettingsLayout.Pane])] = [
-        (nil, [.general]),
-        ("Workspace", [.servers, .fleetNotes, .vault]),
-        ("Application", [.updates, .whatsNew, .about])
-    ]
+    /// `query` (renders) opens Settings on a search.
+    init(query: String = "") { _query = State(initialValue: query) }
+
+    private var searching: Bool { query.contains { !$0.isWhitespace } }
 
     var body: some View {
         Group {
@@ -21,85 +23,19 @@ struct SettingsView: View {
                 WorkspaceStatus(title: SimpleCopy.previewOff, symbol: "gearshape").padding().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 NavigationSplitView {
-                    List(selection: $pane) {
-                        ForEach(Array(Self.sidebarGroups.enumerated()), id: \.offset) { _, group in
-                            if let title = group.title {
-                                Section {
-                                    ForEach(group.panes) { item in sidebarRow(item) }
-                                } header: {
-                                    Text(title)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(AppColor.secondaryText)
-                                }
-                            } else {
-                                ForEach(group.panes) { item in sidebarRow(item) }
-                            }
-                        }
+                    VStack(spacing: 0) {
+                        FrameSearchField(prompt: L10n.tr("Search settings"), text: $query)
+                            .padding(.horizontal, 10).padding(.vertical, 8)
+                        if searching { results } else { panes }
                     }
-                    .listStyle(.sidebar)
-                    .scrollContentBackground(.hidden)
                     .background(AppColor.sidebar)
-                    .navigationSplitViewColumnWidth(min: 196, ideal: 208, max: 236)
+                    .navigationSplitViewColumnWidth(min: 208, ideal: 220, max: 260)
                 } detail: {
-                    Group {
-                        switch pane {
-                        case .general:
-                            SettingsSimplePane()
-                        case .servers:
-                            ScrollViewReader { proxy in
-                                ScrollView {
-                                    VStack(alignment: .leading, spacing: SettingsMetrics.sectionSpacing) {
-                                        SettingsAccountPane(serverAIsRequest: $serverAIsRequest)
-                                    }
-                                    .padding(SettingsMetrics.pagePadding)
-                                    .frame(maxWidth: SettingsMetrics.maxContentWidth, alignment: .leading)
-                                    .frame(maxWidth: .infinity, alignment: .center)
-                                    .id(SettingsLayout.Pane.servers)
-                                }
-                                .onChange(of: serverAIsRequest, initial: true) { _, request in
-                                    if request != nil { proxy.scrollTo(SettingsLayout.Pane.servers, anchor: .top) }
-                                }
-                            }
-                        case .fleetNotes:
-                            let server = store.theHerdrServer
-                            SettingsPageContainer(
-                                title: SettingsLayout.Pane.fleetNotes.title,
-                                subtitle: "Shared workspace notes visible to every bot on its next turn.",
-                                symbol: SettingsLayout.Pane.fleetNotes.icon,
-                                colour: SettingsLayout.Pane.fleetNotes.colour
-                            ) {
-                                HerdrFleetNotesSection(server: server)
-                                    // A changed endpoint may keep the same server ID. Clear the editor in that case too.
-                                    .id(server)
-                            }
-                        case .vault:
-                            HerdrVaultSettings()
-                        case .updates:
-                            ScrollView {
-                                SoftwareUpdatePane()
-                                    .padding(SettingsMetrics.pagePadding)
-                                    .frame(maxWidth: SettingsMetrics.maxContentWidth, alignment: .leading)
-                                    .frame(maxWidth: .infinity, alignment: .center)
-                            }
-                        case .whatsNew:
-                            WhatsNewPane()
-                        case .about:
-                            SettingsPageContainer(
-                                title: SettingsLayout.Pane.about.title,
-                                subtitle: "Version, build details, diagnostics, and open-source licences.",
-                                symbol: SettingsLayout.Pane.about.icon,
-                                colour: SettingsLayout.Pane.about.colour
-                            ) {
-                                SettingsSectionCard {
-                                    UpdateCheckRow()
-                                }
-                                SettingsAboutPane()
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(AppColor.panel)
-                    .navigationTitle(pane.title)
+                    detail
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(AppColor.panel)
+                        // The pane names itself in its header; the window says which window it is.
+                        .navigationTitle(L10n.tr("Settings"))
                 }
             }
         }
@@ -107,6 +43,82 @@ struct SettingsView: View {
         .background(AppColor.panel)
         .tint(AppTheme.accentColor(for: accent))
         .onChange(of: store.settingsDestination, initial: true) { showRequestedDestination() }
+        .onChange(of: found) { _, id in
+            if let id, let entry = SettingsLayout.entries.first(where: { $0.id == id }) { show(entry.destination) }
+        }
+        .onChange(of: query) { found = nil }
+    }
+
+    private var panes: some View {
+        List(selection: $pane) {
+            ForEach(Array(SettingsLayout.groups.enumerated()), id: \.offset) { _, group in
+                if let title = group.title {
+                    Section {
+                        ForEach(group.panes) { item in sidebarRow(item) }
+                    } header: {
+                        Text(L10n.tr(title))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AppColor.secondaryText)
+                    }
+                } else {
+                    ForEach(group.panes) { item in sidebarRow(item) }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
+    }
+
+    /// Choosing a result, with the mouse or the arrow keys, shows its pane and keeps the list.
+    @ViewBuilder private var results: some View {
+        let entries = SettingsLayout.search(query)
+        if entries.isEmpty {
+            FrameStateView(kind: .empty, symbol: "magnifyingglass", title: L10n.tr("No results"),
+                           detail: L10n.tr("Nothing matches “%@”.", query))
+        } else {
+            List(entries, selection: $found) { entry in
+                HStack(spacing: 9) {
+                    SymbolTile(symbol: entry.home.icon, colour: entry.home.colour, size: 22)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(L10n.tr(entry.title)).font(.system(size: 13)).lineLimit(2)
+                        Text(entry.place).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(1)
+                    }
+                }
+                .padding(.vertical, 3)
+                .accessibilityElement(children: .combine)
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+        }
+    }
+
+    @ViewBuilder private var detail: some View {
+        switch pane {
+        case .general, .appearance, .notifications:
+            SettingsSimplePane(pane: pane).id(pane)
+        case .servers:
+            SettingsPageContainer(title: pane.title) {
+                SettingsAccountPane(serverAIsRequest: $serverAIsRequest, serverPartRequest: $serverPartRequest)
+            }
+        case .fleetNotes:
+            let server = store.theHerdrServer
+            SettingsPageContainer(title: pane.title, subtitle: "Shared workspace notes visible to every bot on its next turn.") {
+                HerdrFleetNotesSection(server: server)
+                    // A changed endpoint may keep the same server ID. Clear the editor in that case too.
+                    .id(server)
+            }
+        case .vault:
+            HerdrVaultSettings()
+        case .updates:
+            SettingsPageContainer(title: pane.title) { SoftwareUpdatePane() }
+        case .whatsNew:
+            WhatsNewPane()
+        case .about:
+            SettingsPageContainer(title: pane.title) {
+                SettingsSectionCard { UpdateCheckRow() }
+                SettingsAboutPane()
+            }
+        }
     }
 
     private func sidebarRow(_ item: SettingsLayout.Pane) -> some View {
@@ -126,16 +138,26 @@ struct SettingsView: View {
         .padding(.vertical, 3)
         .tag(item)
     }
+
     private func showRequestedDestination() {
         guard let requested = store.settingsDestination else { return }
         store.settingsDestination = nil
-        switch requested {
+        query = ""
+        show(requested)
+    }
+
+    private func show(_ destination: SettingsLayout.Destination) {
+        switch destination {
         case .pane(let destination):
             serverAIsRequest = nil
+            serverPartRequest = nil
             pane = destination
         case .serverAIs(let server):
             guard store.theHerdrServer == server else { return }
             serverAIsRequest = server
+            pane = .servers
+        case .serverPart(let part):
+            serverPartRequest = part
             pane = .servers
         }
     }

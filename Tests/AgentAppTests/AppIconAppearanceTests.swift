@@ -117,7 +117,7 @@ import Testing
     // The app's own two-part choice, whose chosen half is filled with the accent and ticked (`SegmentedChoice`).
     #expect(pane.contains(#"SegmentedChoice(title: SimpleCopy.appIcon, options: [("Light", SimpleCopy.light), ("Dark", SimpleCopy.dark)], selection: $appIcon)"#))
     #expect(SimpleCopy.appIcon == "App icon" && SimpleCopy.all.contains(SimpleCopy.appIcon))
-    #expect(SettingsLayout.home(of: "appearance.appIcon") == .general)
+    #expect(SettingsLayout.home(of: "appearance.appIcon") == .appearance)
 }
 
 @MainActor @Test func bothThemeIconsAreBundledAndDiffer() throws {

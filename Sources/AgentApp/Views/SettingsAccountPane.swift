@@ -6,10 +6,11 @@ struct SettingsAccountPane: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.openWindow) private var openWindow
     @Binding var serverAIsRequest: HerdrServer?
+    @Binding var serverPartRequest: HerdrSettingsSection.Part?
 
     var body: some View {
         VStack(alignment: .leading, spacing: SettingsMetrics.sectionSpacing) {
-            HerdrSettingsSection(serverAIsRequest: $serverAIsRequest)
+            HerdrSettingsSection(serverAIsRequest: $serverAIsRequest, partRequest: $serverPartRequest)
             SettingsGrokSection()
             if store.canReviewStoreBackups {
                 SettingsSectionCard(title: "Backups") {

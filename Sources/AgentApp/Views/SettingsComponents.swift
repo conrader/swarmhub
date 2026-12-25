@@ -4,50 +4,30 @@ import SwiftUI
 /// aesthetic with centered reading width, grouped surface cards, crisp section headers, and aligned control rows.
 enum SettingsMetrics {
     static let maxContentWidth: CGFloat = ReadingMetrics.width
-    static let pagePadding: CGFloat = 24
-    static let sectionSpacing: CGFloat = 20
-    static let cardCorner: CGFloat = 12
+    static let pagePadding: CGFloat = FrameMetrics.contentPadding
+    static let sectionSpacing: CGFloat = FrameMetrics.sectionSpacing
+    static let cardCorner: CGFloat = FrameMetrics.cardCorner
     static let rowPadX: CGFloat = 14
     static let rowPadY: CGFloat = 11
 }
 
-/// Standard scrolling container for every Settings pane so all panes share the same rhythm, width, and top header.
+/// Every Settings pane: the shared header with the pane's name and, where it helps, one sentence; the groups scroll under it.
 struct SettingsPageContainer<Content: View>: View {
     let title: String
     var subtitle: String? = nil
-    var symbol: String? = nil
-    var colour: Color = AppColor.sky
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: SettingsMetrics.sectionSpacing) {
-                if symbol != nil || subtitle != nil {
-                    HStack(alignment: .center, spacing: 12) {
-                        if let symbol {
-                            SymbolTile(symbol: symbol, colour: colour, size: 32)
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(title)
-                                .font(.title2.weight(.semibold))
-                                .accessibilityAddTraits(.isHeader)
-                            if let subtitle, !subtitle.isEmpty {
-                                Text(subtitle)
-                                    .font(.callout)
-                                    .foregroundStyle(AppColor.secondaryText)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.bottom, 2)
-                }
-                content()
+        AppFrame(title: title, subtitle: subtitle, actions: { EmptyView() }) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: SettingsMetrics.sectionSpacing, content: content)
+                    .padding(SettingsMetrics.pagePadding)
+                    .frame(maxWidth: SettingsMetrics.maxContentWidth, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
             }
-            .padding(SettingsMetrics.pagePadding)
-            .frame(maxWidth: SettingsMetrics.maxContentWidth, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .center)
+            .background(AppColor.panel)
         }
+        .environment(\.framePresentation, .page)
     }
 }
 

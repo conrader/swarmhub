@@ -384,10 +384,8 @@ struct HerdrVaultSettings: View {
 
     var body: some View {
         SettingsPageContainer(
-            title: SettingsLayout.Pane.vault.rawValue,
-            subtitle: "Encrypted secrets stored on your workspace server and permanent bot access grants.",
-            symbol: SettingsLayout.Pane.vault.icon,
-            colour: SettingsLayout.Pane.vault.colour
+            title: SettingsLayout.Pane.vault.title,
+            subtitle: "Encrypted secrets stored on your workspace server and permanent bot access grants."
         ) {
             SettingsSectionCard(title: "Saved secrets") {
                 HStack(spacing: 8) {
