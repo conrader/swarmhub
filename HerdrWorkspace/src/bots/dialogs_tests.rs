@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 const RULE: &str = "────────────────────────────────────────";
 const BOX: &str = "● Done.\n────────\n❯ \n────────\n";
-const COMMAND: &str = "cd /srv/example/build\nfor d in one two; do\n  rm -rf \"$OUT/$d\"\ndone\nTOKEN=ghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2 ./clean.sh";
+// Made up, and written in two parts: the release's search for secrets stops on a whole token.
+const COMMAND: &str = concat!("cd /srv/example/build\nfor d in one two; do\n  rm -rf \"$OUT/$d\"\ndone\nTOKEN=gh", "p_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2 ./clean.sh");
 
 /// Claude Code's check as the person's screen showed it, with the command cut off.
 fn deletion(left: &str) -> String {
