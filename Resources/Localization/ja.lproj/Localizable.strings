@@ -336,6 +336,11 @@
 "This chat has no completed exchanges to summarize." = "このチャットには要約できる完了済みのやり取りがありません。";
 "A chat summary is already in progress." = "チャットの要約はすでに進行中です。";
 "The summary timed out. Try again." = "要約がタイムアウトしました。もう一度お試しください。";
+"Message board" = "メッセージボード";
+"Older workspace server without Message board: %@." = "メッセージボード非対応の古いワークスペースサーバー: %@。";
+"Refresh" = "更新";
+"Refresh message board" = "メッセージボードを更新";
+"Unrouted messages across your fleet (read-only)" = "フリート全体の未割り当てメッセージ（読み取り専用）";
 "Effort" = "推論の深さ";
 "Reasoning effort" = "推論の深さ";
 "Bot reasoning effort" = "ボットの推論の深さ";

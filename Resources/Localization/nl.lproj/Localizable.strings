@@ -336,6 +336,11 @@
 "This chat has no completed exchanges to summarize." = "Deze chat heeft geen afgeronde berichten om samen te vatten.";
 "A chat summary is already in progress." = "Er wordt al een chatsamenvatting gemaakt.";
 "The summary timed out. Try again." = "De samenvatting heeft een time-out gekregen. Probeer het opnieuw.";
+"Message board" = "Berichtenbord";
+"Older workspace server without Message board: %@." = "Oudere werkruimteserver zonder berichtenbord: %@.";
+"Refresh" = "Vernieuwen";
+"Refresh message board" = "Berichtenbord vernieuwen";
+"Unrouted messages across your fleet (read-only)" = "Niet-toegewezen berichten in je vloot (alleen-lezen)";
 "Effort" = "Inspanning";
 "Reasoning effort" = "Redeneerinspanning";
 "Bot reasoning effort" = "Redeneerinspanning van bot";

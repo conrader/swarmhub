@@ -75,6 +75,7 @@ struct SidebarView: View {
                         if changed { store.objectWillChange.send() }
                     }
                 SidebarTodosButton(store: store)
+                SidebarMessageBoardButton(store: store)
             }.padding(.horizontal, SidebarMetrics.listInset).padding(.vertical, 4)
             ReviewUpdatesButton()
             let layout = store.sidebarLayout
@@ -309,6 +310,28 @@ private struct SidebarTodosButton: View {
             .accessibilityValue(todoCount == 0 ? "None" : "\(todoCount) open")
             .help("Fleet todos across all bots")
             .accessibilityIdentifier("sidebar.todos")
+    }
+}
+
+/// Entry point to the read-only fleet Message board sheet (no badge or background polling).
+private struct SidebarMessageBoardButton: View {
+    let store: AppStore
+
+    var body: some View {
+        Button {
+            UIClickDiagnostics.shared.recordUIAction(action: "open_message_board", source: "sidebar_message_board_button")
+            store.showOnlyAttention = false; store.showingMessageBoard = true
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "tray.full").foregroundStyle(.secondary)
+                Text(L10n.tr("Message board")).font(.callout.weight(.medium))
+                Spacer()
+            }
+            .padding(.horizontal, 9).frame(height: 28).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .accessibilityLabel(L10n.tr("Message board"))
+            .help(L10n.tr("Unrouted messages across your fleet (read-only)"))
+            .accessibilityIdentifier("sidebar.messageBoard")
     }
 }
 

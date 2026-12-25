@@ -53,6 +53,8 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/fleet-policy", get(fleet_policy))
         .route("/api/bots/fleet-notes", get(fleet_notes).post(set_fleet_note))
         .route("/api/fleet/todos", get(super::fleet_todos::route))
+        .route("/api/fleet/board", get(fleet_board_list))
+        .route("/api/fleet/board/{id}", get(fleet_board_entry))
         .route("/api/bots/events", get(events))
         .route("/api/bots/{id}", post(update))
         .route("/api/bots/{id}/remove", post(remove))
@@ -906,6 +908,62 @@ fn save_fleet_note(history: &crate::history::History, bytes: &[u8]) -> Result<Va
 
 async fn set_fleet_note(State(w): State<Workspace>, bytes: Bytes) -> Response {
     answered(save_fleet_note(&w.history, &bytes).map(|view| Json(view).into_response()))
+}
+
+#[derive(Deserialize, Default)]
+struct FleetBoardQuery {
+    state: Option<String>,
+    channel: Option<String>,
+    bot: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn fleet_board_list(
+    State(w): State<Workspace>,
+    Query(query): Query<FleetBoardQuery>,
+) -> Response {
+    if let Err(err) = super::board::normalize_state_filter(query.state.as_deref(), "all") {
+        return invalid(&err).into_response();
+    }
+    let filter = super::board::ListFilter {
+        state: query.state,
+        channel: query.channel,
+        bot: query.bot,
+        limit: query.limit,
+    };
+    let generated_ms = crate::history::now();
+    crate::history_http::read(&w.history, move |db| {
+        let counts = super::board::counts(db)?;
+        let entries = super::board::list_entries(db, &filter, "all")?.unwrap_or_default();
+        Ok(json!({
+            "generated_ms": generated_ms,
+            "counts": counts,
+            "entries": entries,
+        }))
+    })
+    .await
+    .map(|body| Json(body).into_response())
+    .unwrap_or_else(IntoResponse::into_response)
+}
+
+async fn fleet_board_entry(State(w): State<Workspace>, Path(id): Path<i64>) -> Response {
+    if id <= 0 {
+        return invalid("Board entry id must be a positive integer.").into_response();
+    }
+    match crate::history_http::read(&w.history, move |db| {
+        super::board::get_entry_with_history(db, id)
+    })
+    .await
+    {
+        Ok(Some(detail)) => Json(detail).into_response(),
+        Ok(None) => refusal(
+            StatusCode::NOT_FOUND,
+            "board_unknown",
+            "No board entry with this id exists.",
+        )
+        .into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 /// Saves a bot and ends what the change ends.
@@ -5586,5 +5644,181 @@ mod tests {
             "both SSE clients must share the single post-invalidation fleet snapshot recompute"
         );
         workspace.approvals.clear_test_pending(777);
+    }
+
+    #[tokio::test]
+    async fn fleet_board_read_api_auth_filters_history_and_read_only() {
+        let (scratch, history) = testing::journal(&["Main", "Comms", "Alpha"]);
+        let comms = testing::bot(&history, "Comms");
+        let alpha = testing::bot(&history, "Alpha");
+        let set = Settings::default();
+        let t0 = 1_798_000_000_000i64;
+
+        let post_req = |sender: &str, channel: &str, summary: &str| super::super::board::PostRequest {
+            channel: channel.into(),
+            account: "ops@example.test".into(),
+            message_ref: format!("ref-{sender}"),
+            thread_id: format!("thr-{sender}"),
+            sender: sender.into(),
+            subject: format!("Subject {sender}"),
+            summary: summary.into(),
+            link: format!("gmail://ref-{sender}"),
+            urgency: "normal".into(),
+            suggested_bots: vec!["Alpha".into()],
+        };
+
+        let open_id = testing::at(&history, t0, &set, |ctx| {
+            super::super::board::post_entry(ctx, &comms, &post_req("OpenVendor", "email", "Open item"))
+        })
+        .unwrap()
+        .0
+        .id;
+        let claimed_id = testing::at(&history, t0 + 1_000, &set, |ctx| {
+            super::super::board::post_entry(ctx, &comms, &post_req("ClaimedVendor", "whatsapp", "Claimed item"))
+        })
+        .unwrap()
+        .0
+        .id;
+        testing::at(&history, t0 + 2_000, &set, |ctx| {
+            super::super::board::claim_entry(ctx, &alpha, claimed_id)
+        })
+        .unwrap();
+        let closed_id = testing::at(&history, t0 + 3_000, &set, |ctx| {
+            super::super::board::post_entry(ctx, &comms, &post_req("ClosedVendor", "email", "Closed item"))
+        })
+        .unwrap()
+        .0
+        .id;
+        testing::at(&history, t0 + 4_000, &set, |ctx| {
+            super::super::board::claim_entry(ctx, &alpha, closed_id)
+        })
+        .unwrap();
+        testing::at(&history, t0 + 5_000, &set, |ctx| {
+            super::super::board::close_entry(ctx, &alpha, closed_id, Some("Done"))
+        })
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "b".repeat(64);
+        let app = crate::workspace_router(crate::Workspace {
+            core: crate::Core(scratch.path().join("core.sock")),
+            history: history.clone(),
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            browser_boxes: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            port,
+            token: token.clone(),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let origin = base.clone();
+
+        // Unauthenticated requests are rejected with 401 (same auth as other fleet endpoints).
+        let unauth_list = client.get(format!("{base}/api/fleet/board")).send().await.unwrap();
+        assert_eq!(unauth_list.status(), StatusCode::UNAUTHORIZED);
+        let unauth_one = client
+            .get(format!("{base}/api/fleet/board/{open_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_one.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated list returns open first, then claimed, then closed, plus counts.
+        let list_resp = client
+            .get(format!("{base}/api/fleet/board"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json: Value = serde_json::from_slice(&list_resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(list_json["counts"], json!({"open": 1, "claimed": 1, "closed": 1}));
+        let entries = list_json["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["id"], open_id);
+        assert_eq!(entries[1]["id"], claimed_id);
+        assert_eq!(entries[2]["id"], closed_id);
+
+        // State filter works; invalid state returns 422.
+        let open_only = client
+            .get(format!("{base}/api/fleet/board?state=open"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(open_only.status(), StatusCode::OK);
+        let open_json: Value = serde_json::from_slice(&open_only.bytes().await.unwrap()).unwrap();
+        assert_eq!(open_json["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(open_json["entries"][0]["id"], open_id);
+
+        let bad_state = client
+            .get(format!("{base}/api/fleet/board?state=bogus"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_state.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Single entry includes full history; missing id returns 404.
+        let one_resp = client
+            .get(format!("{base}/api/fleet/board/{closed_id}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(one_resp.status(), StatusCode::OK);
+        let one_json: Value = serde_json::from_slice(&one_resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(one_json["entry"]["id"], closed_id);
+        assert_eq!(one_json["entry"]["state"], "closed");
+        let actions: Vec<&str> = one_json["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["action"].as_str().unwrap())
+            .collect();
+        assert_eq!(actions, vec!["posted", "claimed", "closed"]);
+
+        let missing = client
+            .get(format!("{base}/api/fleet/board/99999"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // People cannot write via the HTTP API in this release (405 Method Not Allowed).
+        let write_list = client
+            .post(format!("{base}/api/fleet/board"))
+            .bearer_auth(&token)
+            .header("Origin", &origin)
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(write_list.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let write_one = client
+            .patch(format!("{base}/api/fleet/board/{open_id}"))
+            .bearer_auth(&token)
+            .header("Origin", &origin)
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(write_one.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        server.abort();
     }
 }

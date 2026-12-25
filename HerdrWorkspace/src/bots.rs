@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 mod blocks;
 pub(crate) mod admin;
+pub(crate) mod board;
 pub(crate) mod browser;
 pub(crate) mod card_defaults;
 pub(crate) mod card_life;

@@ -607,6 +607,21 @@ struct HerdrClient: Sendable {
         try await coreAPI.fleetTodos(as: FleetTodosResponse.self)
     }
 
+    /// Global fleet message board (`GET /api/fleet/board`, read-only).
+    func fleetBoard(
+        state: String? = nil,
+        channel: String? = nil,
+        bot: String? = nil,
+        limit: Int? = nil
+    ) async throws -> FleetBoardSnapshot {
+        try await coreAPI.fleetBoard(state: state, channel: channel, bot: bot, limit: limit)
+    }
+
+    /// Single fleet message board entry with full history (`GET /api/fleet/board/{id}`, read-only).
+    func fleetBoardEntry(id: Int64) async throws -> FleetBoardEntryDetail {
+        try await coreAPI.fleetBoardEntry(id: id)
+    }
+
     func listPlaybooks(botID: String) async throws -> [BotPlaybook] {
         try await coreAPI.listPlaybooks(botID: botID)
     }

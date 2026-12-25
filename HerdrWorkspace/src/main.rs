@@ -399,6 +399,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if command == "cleanup-helper-todos" {
             return bots::todos::cleanup_cli();
         }
+        if command == "import-board" {
+            return bots::board::import_cli();
+        }
         if let Some(program) = command.to_str().and_then(|s| s.strip_prefix("run-")) {
             ai_accounts::apply_template_home(program)?;
         }

@@ -69,6 +69,12 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot todo fail ID REASON    mark a todo failed with a reason
   swarmhub-herdr bot todo dismiss ID        dismiss a todo
   swarmhub-herdr bot todo list              list your open todos
+  swarmhub-herdr bot board post --channel CH --sender S --summary TEXT [--account A] [--message-ref REF] [--thread-id TID] [--subject SUBJ] [--link URL] [--urgency normal|urgent] [--suggested BOT,...]  (or `-` for JSON on stdin; one-line summary + link only, never secrets or private message contents)
+  swarmhub-herdr bot board list [--state open|claimed|closed|all] [--channel CH] [--limit N]
+  swarmhub-herdr bot board claim ID         atomically claim an open board entry (first claim wins)
+  swarmhub-herdr bot board release ID [--reason TEXT]   release your claimed entry back to open
+  swarmhub-herdr bot board close ID [--reason TEXT]     close an entry you own (or main bot)
+  swarmhub-herdr bot wait register [--sender S] [--company C] [--order-or-thread REF] [--topic T] [--expires-days N]   register an expected message (default 14 days; never include secrets or private contents)
       TEXT `-` reads standard input. Quote a NAME of several words.
 Check-ins (the server brings you back to something, also with the app closed):
   swarmhub-herdr checkin in 30m WHAT          once; also: at 17:30 [--timezone=Europe/Warsaw]
@@ -356,6 +362,28 @@ pub(crate) enum Ask {
         id: i64,
     },
     TodoList,
+    BoardPost {
+        request: Box<super::board::PostRequest>,
+    },
+    BoardList {
+        filter: super::board::ListFilter,
+    },
+    BoardClaim {
+        id: i64,
+    },
+    BoardRelease {
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    BoardClose {
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    WaitRegister {
+        request: Box<super::board::WaitRequest>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1268,6 +1296,156 @@ fn parse(
                     }
                 }
                 _ => return Err(TODO_USAGE.into()),
+            }
+        }
+        ("bot", "board") => {
+            const BOARD_USAGE: &str = "Use bot board post --channel CH --sender S --summary TEXT [--account A] [--message-ref REF] [--thread-id TID] [--subject SUBJ] [--link URL] [--urgency normal|urgent] [--suggested BOT,...] (or post -), list [--state open|claimed|closed|all] [--channel CH] [--limit N], claim ID, release ID [--reason TEXT], or close ID [--reason TEXT].";
+            let board_id = |word: Option<&&str>| -> Result<i64, String> {
+                word.and_then(|w| w.trim_start_matches('#').parse::<i64>().ok())
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| "Give a positive board entry id, e.g. `bot board claim 12`.".to_owned())
+            };
+            match rest {
+                ["post", "-"] => {
+                    let raw = text(&["-"], "Send a JSON board post request on stdin.")?;
+                    let request: super::board::PostRequest = serde_json::from_str(&raw)
+                        .map_err(|e| format!("Invalid board post JSON: {e}"))?;
+                    Ask::BoardPost { request: Box::new(request) }
+                }
+                ["post", tail @ ..] => {
+                    let mut channel = None;
+                    let mut account = String::new();
+                    let mut message_ref = String::new();
+                    let mut thread_id = String::new();
+                    let mut sender = None;
+                    let mut subject = String::new();
+                    let mut summary = None;
+                    let mut link = String::new();
+                    let mut urgency = "normal".to_owned();
+                    let mut suggested_bots: Vec<String> = Vec::new();
+                    let mut i = 0;
+                    while i < tail.len() {
+                        let flag = tail[i];
+                        let (key, val, step) = match flag.split_once('=') {
+                            Some((k, v)) => (k, v, 1),
+                            None => (flag, *tail.get(i + 1).ok_or(BOARD_USAGE)?, 2),
+                        };
+                        match key {
+                            "--channel" if channel.is_none() => channel = Some(val.to_owned()),
+                            "--account" => account = val.to_owned(),
+                            "--message-ref" => message_ref = val.to_owned(),
+                            "--thread-id" => thread_id = val.to_owned(),
+                            "--sender" if sender.is_none() => sender = Some(val.to_owned()),
+                            "--subject" => subject = val.to_owned(),
+                            "--summary" if summary.is_none() => summary = Some(val.to_owned()),
+                            "--link" => link = val.to_owned(),
+                            "--urgency" => urgency = val.to_owned(),
+                            "--suggested" => {
+                                for bot_name in val.split(',') {
+                                    let b = bot_name.trim();
+                                    if !b.is_empty() {
+                                        suggested_bots.push(b.to_owned());
+                                    }
+                                }
+                            }
+                            _ => return Err(BOARD_USAGE.into()),
+                        }
+                        i += step;
+                    }
+                    Ask::BoardPost {
+                        request: Box::new(super::board::PostRequest {
+                            channel: channel.ok_or("Provide --channel.")?,
+                            account,
+                            message_ref,
+                            thread_id,
+                            sender: sender.ok_or("Provide --sender.")?,
+                            subject,
+                            summary: summary.ok_or("Provide --summary.")?,
+                            link,
+                            urgency,
+                            suggested_bots,
+                        }),
+                    }
+                }
+                ["list", tail @ ..] => {
+                    let mut filter = super::board::ListFilter::default();
+                    let mut i = 0;
+                    while i < tail.len() {
+                        let flag = tail[i];
+                        let (key, val, step) = match flag.split_once('=') {
+                            Some((k, v)) => (k, v, 1),
+                            None => (flag, *tail.get(i + 1).ok_or(BOARD_USAGE)?, 2),
+                        };
+                        match key {
+                            "--state" if filter.state.is_none() => filter.state = Some(val.to_owned()),
+                            "--channel" if filter.channel.is_none() => filter.channel = Some(val.to_owned()),
+                            "--bot" if filter.bot.is_none() => filter.bot = Some(val.to_owned()),
+                            "--limit" if filter.limit.is_none() => {
+                                let n = val.parse::<usize>().ok().filter(|n| *n > 0)
+                                    .ok_or("--limit must be a positive integer.")?;
+                                filter.limit = Some(n);
+                            }
+                            _ => return Err(BOARD_USAGE.into()),
+                        }
+                        i += step;
+                    }
+                    Ask::BoardList { filter }
+                }
+                ["claim", number] => Ask::BoardClaim { id: board_id(Some(number))? },
+                ["release", number, tail @ ..] => {
+                    let reason = match tail {
+                        [] => None,
+                        ["--reason", words @ ..] => Some(text(words, "Write the reason after --reason.")?),
+                        _ => return Err(BOARD_USAGE.into()),
+                    };
+                    Ask::BoardRelease { id: board_id(Some(number))?, reason }
+                }
+                ["close", number, tail @ ..] => {
+                    let reason = match tail {
+                        [] => None,
+                        ["--reason", words @ ..] => Some(text(words, "Write the reason after --reason.")?),
+                        _ => return Err(BOARD_USAGE.into()),
+                    };
+                    Ask::BoardClose { id: board_id(Some(number))?, reason }
+                }
+                _ => return Err(BOARD_USAGE.into()),
+            }
+        }
+        ("bot", "wait") => {
+            const WAIT_USAGE: &str = "Use bot wait register [--sender S] [--company C] [--order-or-thread REF] [--topic T] [--expires-days N] (or register -).";
+            match rest {
+                ["register", "-"] => {
+                    let raw = text(&["-"], "Send a JSON wait request on stdin.")?;
+                    let request: super::board::WaitRequest = serde_json::from_str(&raw)
+                        .map_err(|e| format!("Invalid wait JSON: {e}"))?;
+                    Ask::WaitRegister { request: Box::new(request) }
+                }
+                ["register", tail @ ..] => {
+                    let mut req = super::board::WaitRequest::default();
+                    let mut i = 0;
+                    while i < tail.len() {
+                        let flag = tail[i];
+                        let (key, val, step) = match flag.split_once('=') {
+                            Some((k, v)) => (k, v, 1),
+                            None => (flag, *tail.get(i + 1).ok_or(WAIT_USAGE)?, 2),
+                        };
+                        match key {
+                            "--sender" => req.sender = val.to_owned(),
+                            "--company" => req.company = val.to_owned(),
+                            "--order-or-thread" => req.order_or_thread = val.to_owned(),
+                            "--topic" => req.topic = val.to_owned(),
+                            "--expires-days" if req.expires_in_days.is_none() => {
+                                let d = val.parse::<u64>().ok().filter(|n| *n > 0)
+                                    .ok_or("--expires-days must be a positive integer.")?;
+                                req.expires_in_days = Some(d);
+                            }
+                            _ => return Err(WAIT_USAGE.into()),
+                        }
+                        i += step;
+                    }
+                    Ask::WaitRegister { request: Box::new(req) }
+                }
+                _ => return Err(WAIT_USAGE.into()),
             }
         }
         ("bot", "completion") => {
@@ -2455,5 +2633,64 @@ mod tests {
         assert!(parsed("bot", "inbox list --max-age-hours nope").is_err());
         assert!(parsed("bot", "inbox approve email_draft 0").is_err());
         assert!(parsed("bot", "inbox dismiss").is_err());
+    }
+
+    #[test]
+    fn reads_bot_board_and_wait_commands() {
+        assert_eq!(
+            ask(
+                "bot",
+                "board post --channel email --sender Acme --summary Unrouted_invoice --urgency urgent --suggested Alpha,Beta"
+            ),
+            Ask::BoardPost {
+                request: Box::new(super::super::board::PostRequest {
+                    channel: "email".into(),
+                    account: String::new(),
+                    message_ref: String::new(),
+                    thread_id: String::new(),
+                    sender: "Acme".into(),
+                    subject: String::new(),
+                    summary: "Unrouted_invoice".into(),
+                    link: String::new(),
+                    urgency: "urgent".into(),
+                    suggested_bots: vec!["Alpha".into(), "Beta".into()],
+                })
+            }
+        );
+        assert_eq!(
+            ask("bot", "board list --state open --channel email --limit 25"),
+            Ask::BoardList {
+                filter: super::super::board::ListFilter {
+                    state: Some("open".into()),
+                    channel: Some("email".into()),
+                    bot: None,
+                    limit: Some(25),
+                }
+            }
+        );
+        assert_eq!(ask("bot", "board claim #7"), Ask::BoardClaim { id: 7 });
+        assert_eq!(
+            ask("bot", "board release 7 --reason wrong bot"),
+            Ask::BoardRelease { id: 7, reason: Some("wrong bot".into()) }
+        );
+        assert_eq!(
+            ask("bot", "board close 7 --reason handled"),
+            Ask::BoardClose { id: 7, reason: Some("handled".into()) }
+        );
+        assert_eq!(
+            ask("bot", "wait register --company Acme --order-or-thread ORD-9 --expires-days 7"),
+            Ask::WaitRegister {
+                request: Box::new(super::super::board::WaitRequest {
+                    sender: String::new(),
+                    company: "Acme".into(),
+                    order_or_thread: "ORD-9".into(),
+                    topic: String::new(),
+                    expires_in_days: Some(7),
+                })
+            }
+        );
+        assert!(parsed("bot", "board claim 0").is_err());
+        assert!(parsed("bot", "board post --channel email").is_err());
+        assert!(parsed("bot", "wait register --expires-days nope").is_err());
     }
 }

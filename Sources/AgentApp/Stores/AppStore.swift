@@ -54,6 +54,7 @@ import AppKit
     }
     @Published var showingActivity = false
     @Published var showingTodos = false
+    @Published var showingMessageBoard = false
     @Published var showingIntegrations = false
     @Published var integrationStatusServer: HerdrServer?
     /// Live checklist steps for each bot's active turn, keyed by `bot.id`.
@@ -71,6 +72,10 @@ import AppKit
     var fleetTodosInFlight: [String: UUID] = [:]
     @Published var fleetTodosUnsupported: Set<String> = []
     @Published var fleetTodosErrors: [String: String] = [:]
+    @Published var fleetBoardByServer: [String: FleetBoardSnapshot] = [:]
+    var fleetBoardInFlight: [String: UUID] = [:]
+    @Published var fleetBoardUnsupported: Set<String> = []
+    @Published var fleetBoardErrors: [String: String] = [:]
 
     static let inspectorTabKey = "swarmhub.inspector.tab"
     static let inspectorVisibleKey = "swarmhub.inspector.visible"

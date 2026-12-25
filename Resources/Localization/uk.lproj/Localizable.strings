@@ -336,6 +336,11 @@
 "This chat has no completed exchanges to summarize." = "У цьому чаті немає завершених обмінів повідомленнями для підсумку.";
 "A chat summary is already in progress." = "Підсумок чату вже готується.";
 "The summary timed out. Try again." = "Час очікування підсумку вичерпано. Спробуйте ще раз.";
+"Message board" = "Дошка повідомлень";
+"Older workspace server without Message board: %@." = "Старіший сервер робочого простору без дошки повідомлень: %@.";
+"Refresh" = "Оновити";
+"Refresh message board" = "Оновити дошку повідомлень";
+"Unrouted messages across your fleet (read-only)" = "Нерозподілені повідомлення в усьому флоті (лише читання)";
 "Effort" = "Рівень";
 "Reasoning effort" = "Рівень міркування";
 "Bot reasoning effort" = "Рівень міркування бота";

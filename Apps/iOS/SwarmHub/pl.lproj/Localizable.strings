@@ -190,6 +190,7 @@
 "Copied" = "Skopiowano";
 "Auto-hides after 30s" = "Ukryje się automatycznie po 30 s";
 "Could not reveal secret." = "Nie udało się odsłonić sekretu.";
+"Message board" = "Tablica wiadomości";
 "Default" = "Domyślny";
 "Default (%@)" = "Domyślny (%@)";
 "%@ (unavailable)" = "%@ (niedostępny)";

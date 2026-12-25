@@ -34,6 +34,10 @@ import SwiftUI
     private(set) var isFleetSSEConnected = false
     private(set) var connectedChatSSEBotIDs: Set<String> = []
     private(set) var fleetTodos = FleetTodosSnapshot()
+    private(set) var fleetBoard = FleetBoardSnapshot()
+    private(set) var fleetBoardLoaded = false
+    private(set) var fleetBoardLoading = false
+    private(set) var fleetBoardUnsupported = false
 
     func isChatSSEConnected(for botID: String) -> Bool {
         connectedChatSSEBotIDs.contains(botID)
@@ -41,6 +45,7 @@ import SwiftUI
     var problem: String?
     var approvalsProblem: String?
     var fleetTodosProblem: String?
+    var fleetBoardProblem: String?
     var pendingBotNavigation: String?
     var refreshing = false
     private(set) var serverVersion: String?
@@ -165,9 +170,14 @@ import SwiftUI
         chatSSERunTokens.removeAll()
         fleetSSELastEntryID = nil
         fleetTodos = FleetTodosSnapshot()
+        fleetBoard = FleetBoardSnapshot()
+        fleetBoardLoaded = false
+        fleetBoardLoading = false
+        fleetBoardUnsupported = false
         problem = nil
         approvalsProblem = nil
         fleetTodosProblem = nil
+        fleetBoardProblem = nil
         pendingBotNavigation = nil
         serverVersion = nil
         layout = nil
@@ -2555,6 +2565,47 @@ import SwiftUI
             guard connection == connectionID else { return }
             fleetTodosProblem = error.localizedDescription
         }
+    }
+
+    /// Refreshes `GET /api/fleet/board` while the Message board tab is active (never called while hidden).
+    func refreshFleetBoard(in connection: UUID) async {
+        guard !Task.isCancelled, let api = api(for: connection) else { return }
+        if !fleetBoardLoaded { fleetBoardLoading = true }
+        defer {
+            if connection == connectionID {
+                fleetBoardLoading = false
+                // A cancelled request (a quick tab change) has shown nothing yet.
+                if !Task.isCancelled { fleetBoardLoaded = true }
+            }
+        }
+        do {
+            let next = try await api.fleetBoard()
+            guard !Task.isCancelled, connection == connectionID else { return }
+            if !fleetBoard.contentEquals(next) || fleetBoard.generatedMs != next.generatedMs {
+                fleetBoard = next
+            }
+            if fleetBoardUnsupported { fleetBoardUnsupported = false }
+            if fleetBoardProblem != nil { fleetBoardProblem = nil }
+        } catch WorkspaceAPI.Failure.http(404, _) {
+            guard !Task.isCancelled, connection == connectionID else { return }
+            fleetBoard = FleetBoardSnapshot()
+            fleetBoardUnsupported = true
+            fleetBoardProblem = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, connection == connectionID else { return }
+            let message = error.localizedDescription
+            if fleetBoardProblem != message { fleetBoardProblem = message }
+        }
+    }
+
+    /// Fetches `GET /api/fleet/board/{id}` (entry + history timeline) for the tapped board row.
+    func fetchFleetBoardEntry(id: Int64, in connection: UUID) async throws -> FleetBoardEntryDetail {
+        guard let api = api(for: connection) else {
+            throw WorkspaceAPI.Failure.connectionLost
+        }
+        return try await api.fleetBoardEntry(id: id)
     }
 
     // MARK: Persistent SSE Streaming

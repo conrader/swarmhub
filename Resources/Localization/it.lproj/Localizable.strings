@@ -336,6 +336,11 @@
 "This chat has no completed exchanges to summarize." = "Questa chat non ha scambi completati da riepilogare.";
 "A chat summary is already in progress." = "È già in corso un riepilogo della chat.";
 "The summary timed out. Try again." = "Tempo scaduto per il riepilogo. Riprova.";
+"Message board" = "Bacheca messaggi";
+"Older workspace server without Message board: %@." = "Server dell’area di lavoro meno recente senza bacheca messaggi: %@.";
+"Refresh" = "Aggiorna";
+"Refresh message board" = "Aggiorna bacheca messaggi";
+"Unrouted messages across your fleet (read-only)" = "Messaggi non assegnati nella tua flotta (sola lettura)";
 "Effort" = "Impegno";
 "Reasoning effort" = "Impegno di ragionamento";
 "Bot reasoning effort" = "Impegno di ragionamento del bot";

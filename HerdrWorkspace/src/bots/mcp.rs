@@ -969,6 +969,83 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             reason: required_str(args, "reason")?.to_owned(),
         },
         "todo_dismiss" => cli::Ask::TodoDismiss { id: required_id(args, "id")? },
+        "board_post" => {
+            let suggested_bots = match args.get("suggested_bots") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| "Argument `suggested_bots` must be an array of strings.".to_owned())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => return Err("Argument `suggested_bots` must be an array of strings.".into()),
+            };
+            cli::Ask::BoardPost {
+                request: Box::new(super::board::PostRequest {
+                    channel: required_str(args, "channel")?.to_owned(),
+                    account: optional_str(args, "account").unwrap_or_default(),
+                    message_ref: optional_str(args, "message_ref").unwrap_or_default(),
+                    thread_id: optional_str(args, "thread_id").unwrap_or_default(),
+                    sender: required_str(args, "sender")?.to_owned(),
+                    subject: optional_str(args, "subject").unwrap_or_default(),
+                    summary: required_str(args, "summary")?.to_owned(),
+                    link: optional_str(args, "link").unwrap_or_default(),
+                    urgency: optional_str(args, "urgency").unwrap_or_else(|| "normal".to_owned()),
+                    suggested_bots,
+                }),
+            }
+        }
+        "board_list" => {
+            let limit = match args.get("limit") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .filter(|n| *n > 0)
+                        .ok_or("Argument `limit` must be a positive integer.")?
+                        as usize,
+                ),
+            };
+            cli::Ask::BoardList {
+                filter: super::board::ListFilter {
+                    state: optional_str(args, "state"),
+                    channel: optional_str(args, "channel"),
+                    bot: optional_str(args, "bot"),
+                    limit,
+                },
+            }
+        }
+        "board_claim" => cli::Ask::BoardClaim {
+            id: required_id(args, "id")?,
+        },
+        "board_release" => cli::Ask::BoardRelease {
+            id: required_id(args, "id")?,
+            reason: optional_str(args, "reason"),
+        },
+        "board_close" => cli::Ask::BoardClose {
+            id: required_id(args, "id")?,
+            reason: optional_str(args, "reason"),
+        },
+        "wait_register" => {
+            let expires_in_days = match args.get("expires_in_days") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .filter(|n| *n > 0)
+                        .ok_or("Argument `expires_in_days` must be a positive integer.")?,
+                ),
+            };
+            cli::Ask::WaitRegister {
+                request: Box::new(super::board::WaitRequest {
+                    sender: optional_str(args, "sender").unwrap_or_default(),
+                    company: optional_str(args, "company").unwrap_or_default(),
+                    order_or_thread: optional_str(args, "order_or_thread").unwrap_or_default(),
+                    topic: optional_str(args, "topic").unwrap_or_default(),
+                    expires_in_days,
+                }),
+            }
+        }
         "goal_status" => cli::Ask::GoalStatus,
         "mission_status" => cli::Ask::MissionStatus,
         "mission_board" => cli::Ask::MissionBoard,
@@ -1671,6 +1748,94 @@ fn tool_definitions_for(
                 "type": "object",
                 "properties": {"id": {"type": "integer", "minimum": 1}},
                 "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "board_post",
+            "description": "Post an unrouted message to the shared bot message board so the right bot can claim it. One-line summary (max 280 chars) and link only: NEVER post secrets, passwords, codes, tokens, card/bank numbers, or private family/health/HR/legal message contents (route those to their owner or Admin instead). Posting does not wake the whole fleet.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": {"type": "string", "description": "Source channel (e.g. email, whatsapp, telegram). Max 40 chars."},
+                    "account": {"type": "string", "description": "Optional mailbox or chat account. Max 120 chars."},
+                    "message_ref": {"type": "string", "description": "Optional message id or archive path. Max 240 chars."},
+                    "thread_id": {"type": "string", "description": "Optional conversation/thread id. Max 160 chars."},
+                    "sender": {"type": "string", "description": "Sender name or address. Max 160 chars."},
+                    "subject": {"type": "string", "description": "Optional short subject line. Max 200 chars."},
+                    "summary": {"type": "string", "description": "Single-line summary (max 280 chars, no secrets or private message body)."},
+                    "link": {"type": "string", "description": "Optional link to the original message. Max 500 chars."},
+                    "urgency": {"type": "string", "enum": ["normal", "urgent"], "description": "normal (escalates after 2h) or urgent (escalates after 15m)."},
+                    "suggested_bots": {"type": "array", "items": {"type": "string"}, "description": "Optional suggested bot names (max 8)."}
+                },
+                "required": ["channel", "sender", "summary"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "board_list",
+            "description": "List shared bot message board entries (open first, then claimed, then closed). Defaults to open entries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "state": {"type": "string", "enum": ["open", "claimed", "closed", "all"]},
+                    "channel": {"type": "string"},
+                    "bot": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+                },
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "board_claim",
+            "description": "Atomically claim an open board entry. First claim wins; if already claimed, returns who owns it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "integer", "minimum": 1}},
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "board_release",
+            "description": "Release a claimed board entry back to open (only the claiming bot or main bot). Never include secrets or private message contents in reason (max 240 chars).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "minimum": 1},
+                    "reason": {"type": "string", "description": "Optional short reason (max 240 chars)."}
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "board_close",
+            "description": "Close a board entry you own (or as main bot). Never include secrets or private message contents in reason (max 240 chars).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "minimum": 1},
+                    "reason": {"type": "string", "description": "Optional short closing note (max 240 chars)."}
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "wait_register",
+            "description": "Register an expected incoming message on the shared waiting list (default expiry 14 days, max 90). Provide at least one of sender, company, order_or_thread, or topic. Never include secrets or private message contents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sender": {"type": "string", "description": "Expected sender (max 160 chars)."},
+                    "company": {"type": "string", "description": "Expected company or vendor (max 160 chars)."},
+                    "order_or_thread": {"type": "string", "description": "Expected order number or thread id (max 160 chars)."},
+                    "topic": {"type": "string", "description": "Expected topic (max 200 chars)."},
+                    "expires_in_days": {"type": "integer", "minimum": 1, "maximum": 90}
+                },
+                "required": [],
                 "additionalProperties": false
             }
         },
@@ -2760,7 +2925,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 117);
+        assert_eq!(tools.len(), 123);
 
         let listed_none = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
@@ -2777,7 +2942,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(none_names.len(), 111);
+        assert_eq!(none_names.len(), 117);
         for omitted in [
             "gmail_search",
             "gmail_read",
@@ -2804,7 +2969,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 112);
+        assert_eq!(draft_names.len(), 118);
         assert!(draft_names.contains(&"gmail_draft"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
@@ -2825,7 +2990,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 113);
+        assert_eq!(send_only_names.len(), 119);
         assert!(send_only_names.contains(&"gmail_draft"));
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
@@ -3143,6 +3308,66 @@ mod tests {
             ("todo_done", json!({"id":8}), TodoDone { id: 8 }),
             ("todo_fail", json!({"id":8,"reason":"Blocked"}), TodoFail { id: 8, reason: "Blocked".into() }),
             ("todo_dismiss", json!({"id":8}), TodoDismiss { id: 8 }),
+            (
+                "board_post",
+                json!({
+                    "channel": "email",
+                    "sender": "Acme",
+                    "summary": "Unrouted invoice",
+                    "urgency": "urgent",
+                    "suggested_bots": ["Alpha"]
+                }),
+                BoardPost {
+                    request: Box::new(super::super::board::PostRequest {
+                        channel: "email".into(),
+                        account: String::new(),
+                        message_ref: String::new(),
+                        thread_id: String::new(),
+                        sender: "Acme".into(),
+                        subject: String::new(),
+                        summary: "Unrouted invoice".into(),
+                        link: String::new(),
+                        urgency: "urgent".into(),
+                        suggested_bots: vec!["Alpha".into()],
+                    }),
+                },
+            ),
+            (
+                "board_list",
+                json!({"state": "open", "channel": "email", "limit": 10}),
+                BoardList {
+                    filter: super::super::board::ListFilter {
+                        state: Some("open".into()),
+                        channel: Some("email".into()),
+                        bot: None,
+                        limit: Some(10),
+                    },
+                },
+            ),
+            ("board_claim", json!({"id": 4}), BoardClaim { id: 4 }),
+            (
+                "board_release",
+                json!({"id": 4, "reason": "Wrong owner"}),
+                BoardRelease { id: 4, reason: Some("Wrong owner".into()) },
+            ),
+            (
+                "board_close",
+                json!({"id": 4, "reason": "Handled"}),
+                BoardClose { id: 4, reason: Some("Handled".into()) },
+            ),
+            (
+                "wait_register",
+                json!({"company": "Acme", "topic": "invoice", "expires_in_days": 14}),
+                WaitRegister {
+                    request: Box::new(super::super::board::WaitRequest {
+                        sender: String::new(),
+                        company: "Acme".into(),
+                        order_or_thread: String::new(),
+                        topic: "invoice".into(),
+                        expires_in_days: Some(14),
+                    }),
+                },
+            ),
         ];
         for (name, arguments, ask) in cases {
             assert!(tool_definitions().as_array().unwrap().iter().any(|tool| {

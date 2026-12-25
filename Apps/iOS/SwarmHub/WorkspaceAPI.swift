@@ -347,6 +347,12 @@ struct WorkspaceAPI: Sendable {
     }
     func approvals() async throws -> Approvals { try await get("/api/approvals?pending_only=true") }
     func fleetTodos() async throws -> FleetTodosSnapshot { try await coreAPI.fleetTodos() }
+    func fleetBoard(state: String? = nil, channel: String? = nil, bot: String? = nil, limit: Int? = nil) async throws -> FleetBoardSnapshot {
+        try await coreAPI.fleetBoard(state: state, channel: channel, bot: bot, limit: limit)
+    }
+    func fleetBoardEntry(id: Int64) async throws -> FleetBoardEntryDetail {
+        try await coreAPI.fleetBoardEntry(id: id)
+    }
 
     // MARK: Vault
 
