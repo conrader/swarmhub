@@ -69,8 +69,35 @@ fn token(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
 }
 
+/// An RFC 5322 Message-ID as other mail services write it, for example Gmail's long
+/// `<CA+abc=x_y@mail.gmail.com>`. It is not an address and need not look like one. Printable ASCII
+/// without spaces, line breaks or inner brackets cannot start another header.
 pub(crate) fn message_id(value: &str) -> bool {
-    value.strip_prefix('<').and_then(|v| v.strip_suffix('>')).is_some_and(mailbox)
+    value.len() <= 512
+        && value.strip_prefix('<').and_then(|v| v.strip_suffix('>')).is_some_and(|id| {
+            id.bytes().all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>')
+                && id.rsplit_once('@').is_some_and(|(left, right)| !left.is_empty() && !right.is_empty())
+        })
+}
+
+#[test]
+fn message_ids_of_other_mail_services_are_accepted_and_header_breaks_are_not() {
+    let long = format!("<CA+{}=x_y-z@mail.gmail.com>", "aB3".repeat(24));
+    for id in [
+        long.as_str(),
+        "<0100019a+b/c=d$e@email.amazonses.com>",
+        "<SN6PR01MB1234.prod.example@[192.0.2.1]>",
+        "<msg1@outbound.swarmhub.invalid>",
+    ] {
+        assert!(message_id(id), "{id}");
+    }
+    let huge = format!("<{}@example.com>", "a".repeat(600));
+    for id in [
+        "", "<>", "<@>", "<a@>", "<@b>", "a@b", "<ab>", "<a@b", "<a b@c>", "<a@b>\r\nBcc: x@example.com",
+        "<a\r\nBcc: x@example.com>", "<a@b> <c@d>", "<a@b><c@d>", "<\u{e9}@b>", huge.as_str(),
+    ] {
+        assert!(!message_id(id), "{id:?}");
+    }
 }
 
 fn phone(value: &str) -> bool {

@@ -8691,7 +8691,7 @@ mod tests {
                                     "threadId": id,
                                     "payload": {
                                         "headers": [
-                                            { "name": "Message-ID", "value": "<last-msg-42@mail.example.com>" },
+                                            { "name": "Message-ID", "value": "<CA+Kx7=aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3_q-Z@mail.example.com>" },
                                             { "name": "Subject", "value": "Re: Quarterly Roadmap" }
                                         ]
                                     }
@@ -8957,8 +8957,8 @@ mod tests {
             let last = payloads.last().unwrap();
             assert_eq!(last["message"]["threadId"], "thr_9001");
             let eml = decode_gmail_base64(last["message"]["raw"].as_str().unwrap()).unwrap();
-            assert!(eml.contains("In-Reply-To: <last-msg-42@mail.example.com>\r\n"), "{eml}");
-            assert!(eml.contains("References: <last-msg-42@mail.example.com>\r\n"), "{eml}");
+            assert!(eml.contains("In-Reply-To: <CA+Kx7=aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3_q-Z@mail.example.com>\r\n"), "{eml}");
+            assert!(eml.contains("References: <CA+Kx7=aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3aB3_q-Z@mail.example.com>\r\n"), "{eml}");
         }
 
         // (b) Non-readable bot (draft_only) passing ONLY thread_id MUST fail with clear message & ZERO read calls.
