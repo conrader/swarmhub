@@ -4,9 +4,10 @@ extension AppStore {
     // Pinning and folding affect availability. Message recency only affects order.
     var visibleChatCount: Int { SidebarLayout.make(chats: unhiddenChats, organisation: sidebar).navigationOrder.count }
 
-    /// Match sidebar order (pinned first, then open sections; folded rows are skipped), skip hidden conversations, and wrap at either end.
+    /// Match the list as it is drawn (folded rows are skipped), skip hidden conversations, and wrap at either end.
     func moveChatSelection(by offset: Int) {
-        let chats = sidebarLayout.navigationOrder
+        let byID = Dictionary(sidebarLayout.chats.map { ($0.id, $0) }) { first, _ in first }
+        let chats = sidebarPlan.visible.compactMap { byID[$0] }
         let count = chats.count
         guard count > 0 else { return }
         let current = chats.firstIndex { $0.id == (selectedGroup?.id ?? selectedBot?.id) }

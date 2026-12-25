@@ -9,18 +9,22 @@ struct AvatarMarkView: View {
     var facing: AvatarFacing = .forward; var context: AvatarMotionContext = .focus; var calm = false
     var isSelected = false
     var fillHex: String?
+    var pose: AvatarPose = .resting
+    /// Counts the hops asked for since the mark appeared; one more is exactly one hop.
+    var hops = 0
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let type = AvatarKitMap.body(for: shape).type
         let hex = fillHex ?? colour.hex(dark: colorScheme == .dark)
+        let facing = pose.facing(facing)
         ZStack {
             if mode == .still {
-                AvatarStillMark(type: type, colourHex: hex, size: size, facing: facing).equatable().transition(.opacity)
+                AvatarStillMark(type: type, colourHex: hex, size: size, facing: facing, asleep: pose == .asleep).equatable().transition(.opacity)
             } else {
                 AvatarLiveMark(type: type, colourHex: hex, size: size, seed: AvatarKitMap.kitSeed(seed),
-                               facing: facing, playback: AvatarMotion.playback(mode: mode, context: context, calm: calm, isSelected: isSelected)).equatable().transition(.opacity)
+                               facing: facing, playback: AvatarMotion.playback(mode: mode, context: context, calm: calm, isSelected: isSelected, hops: hops)).equatable().transition(.opacity)
             }
         }
         .frame(width: size, height: size)
@@ -34,6 +38,7 @@ struct AvatarMarkView: View {
 struct AvatarStillMark: View, Equatable {
     let type: BotAvatarType; let colourHex: String; let size: CGFloat
     var facing: AvatarFacing = .forward
+    var asleep = false
 
     static func config(type: BotAvatarType, colourHex: String) -> BotAvatarDrawConfig {
         var config = BotAvatarDrawConfig(type: type, color: BotColor(colourHex))
@@ -47,7 +52,7 @@ struct AvatarStillMark: View, Equatable {
         let config = Self.config(type: type, colourHex: colourHex)
         Color.clear.frame(width: size, height: size).overlay {
             Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { context, canvas in
-                drawBotAvatarFrame(&context, box: Double(canvas.width) / BOT_AVATAR_OVERSCAN, pose: facing.kitGaze.restPose(), cfg: config, state: BotAvatarRenderState())
+                drawBotAvatarFrame(&context, box: Double(canvas.width) / BOT_AVATAR_OVERSCAN, pose: asleep ? .rest(.sleeping) : facing.kitGaze.restPose(), cfg: config, state: BotAvatarRenderState())
             }
             .frame(width: size * BOT_AVATAR_OVERSCAN, height: size * BOT_AVATAR_OVERSCAN)
             .offset(y: -BOT_AVATAR_RISE * size)
@@ -128,28 +133,31 @@ extension AvatarFacing {
     }
 }
 
-/// Selects the library's ready-made states and tap gesture; contains no animation curves or pose overrides.
+/// Selects the library's ready-made states, gaze and tap gesture.
 struct AvatarPlayback: Equatable {
     let state: BotAvatarState; let jump: BotAvatarJumpConfig; let speed: Double; let reaction: Int; let scenario: String
 }
 
 extension AvatarMotion {
-    static func playback(mode: AvatarMotionMode, context: AvatarMotionContext, calm: Bool, isSelected: Bool = false) -> AvatarPlayback {
-        let state: BotAvatarState
-        let reaction: Int
-        let scenario: String
-        let speed: Double
+    /// A step's hop is small and straight; the jump at the end of a job is the only one with a turn.
+    static let hop = BotAvatarJumpConfig(height: 10, time: 0.46, spin: 0, lean: 0, every: 0)
+    static let turn = BotAvatarJumpConfig(every: 0)
+
+    static func playback(mode: AvatarMotionMode, context: AvatarMotionContext, calm: Bool, isSelected: Bool = false, hops: Int = 0) -> AvatarPlayback {
+        let state: BotAvatarState = mode == .asleep ? .sleeping : .default
+        let scenario: String, speed: Double
         switch mode {
         case .still, .idle:
-            state = .default; reaction = 0; scenario = context == .list ? "idle" : "focused"
+            scenario = context == .list ? "idle" : "focused"
             speed = isSelected || context == .focus ? 0.6 : 0.55
-        case .hovered: state = .default; reaction = 0; scenario = "attentive"; speed = 0.6
-        case .working: state = .working; reaction = 0; scenario = "working"; speed = 0.5
-        case .waiting: state = .sleeping; reaction = 0; scenario = "waiting"; speed = 0.55
-        case .celebrating: state = .default; reaction = 1; scenario = "completion"; speed = 1
+        case .hovered: scenario = "attentive"; speed = 0.6
+        case .working: scenario = "working"; speed = 0.6
+        case .waiting: scenario = "waiting"; speed = 0.55
+        case .celebrating: scenario = "completion"; speed = 1
+        case .asleep: scenario = "asleep"; speed = 0.5
         }
-        // Random jumps stay disabled in every context; only work and successful replies use lively motion.
-        return AvatarPlayback(state: state, jump: BotAvatarJumpConfig(every: 0),
-                              speed: calm ? 0.35 : speed, reaction: calm ? 0 : reaction, scenario: scenario)
+        // Nothing jumps by itself: `every` is 0, and one more in `hops` is one hop.
+        return AvatarPlayback(state: state, jump: mode == .celebrating ? turn : hop,
+                              speed: calm ? 0.35 : speed, reaction: calm ? 0 : hops, scenario: scenario)
     }
 }

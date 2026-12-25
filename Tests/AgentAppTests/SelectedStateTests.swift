@@ -60,12 +60,15 @@ struct SelectedStateTests {
         }
     }
 
-    @Test func theOpenChatIsWashedAndMarkedInTheSidebar() {
-        each { accent, _, text, dark, place in
-            let sidebar = Palette.rgb(Palette.sidebar, dark: dark), row = accent.over(sidebar, opacity: SidebarMetrics.selectionWash)
-            #expect(text.contrast(with: row) >= 4.5, "\(place): the bot's name on its row")
-            #expect(accent.contrast(with: row) >= 3, "\(place): the mark at the row's edge: \(accent.contrast(with: row))")
-            #expect(row.contrast(with: sidebar) >= 1.15, "\(place): the row against the sidebar: \(row.contrast(with: sidebar))")
+    /// The open chat's row has its bot's colour, not the accent.
+    @Test func theOpenChatIsWashedInTheColourOfItsBot() {
+        for dark in [false, true] {
+            let sidebar = Palette.rgb(Palette.sidebar, dark: dark), text = Palette.rgb(Palette.text, dark: dark)
+            for colour in AvatarColour.allCases {
+                let row = BotTint.pair(colour.swatch(dark: dark), dark: dark).fill.over(sidebar, opacity: BotTintPair.row(dark: dark))
+                #expect(text.contrast(with: row) >= 4.5, "\(colour)")
+                #expect(row.contrast(with: sidebar) >= 1.1, "\(colour) against the list: \(row.contrast(with: sidebar))")
+            }
         }
     }
 

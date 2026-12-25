@@ -22,6 +22,8 @@ struct SidebarLayout {
         var key: String { id?.uuidString ?? "unsectioned" }
     }
 
+    /// Every chat of the list, newest message first.
+    var chats: [SidebarChat] = []
     let pinned: [SidebarChat]
     let sections: [Bucket]
     /// Pinned first, then the rows of the open buckets, top to bottom. Keyboard navigation walks this.
@@ -32,7 +34,7 @@ struct SidebarLayout {
         if organisation.pinned.isEmpty && organisation.sections.isEmpty {
             let bucket = Bucket(id: nil, name: "Unsectioned", showsHeader: false, isCollapsed: false, chats: chats,
                                 hasUnread: chats.contains { $0.isUnread })
-            return SidebarLayout(pinned: [], sections: [bucket], navigationOrder: chats)
+            return SidebarLayout(chats: chats, pinned: [], sections: [bucket], navigationOrder: chats)
         }
         var byID: [UUID: SidebarChat] = [:]
         for chat in chats { byID[chat.id] = chat }
@@ -65,6 +67,6 @@ struct SidebarLayout {
         }
         var order = pinned
         for bucket in buckets where !bucket.isCollapsed { order += bucket.chats }
-        return SidebarLayout(pinned: pinned, sections: buckets, navigationOrder: order)
+        return SidebarLayout(chats: chats, pinned: pinned, sections: buckets, navigationOrder: order)
     }
 }

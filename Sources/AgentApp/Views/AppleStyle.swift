@@ -783,19 +783,16 @@ struct AppleProminentButtonStyle: ButtonStyle {
         HoverButtonSurface { hovered in
             configuration.label
                 .font(.system(size: m.font, weight: .semibold))
-                .foregroundStyle(AppColor.onAccent)
+                .foregroundStyle(AppColor.onMain)
                 .lineLimit(1)
                 .padding(.horizontal, m.padX)
                 .frame(height: m.height)
-                .background(TintShapeStyle(), in: shape)
-                .overlay {
-                    shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
-                }
+                .background(AppColor.main, in: shape)
                 .overlay {
                     if configuration.isPressed {
-                        shape.fill(Color.black.opacity(0.16))
+                        shape.fill(AppColor.onMain.opacity(0.18))
                     } else if hovered && isEnabled {
-                        shape.fill(Color.white.opacity(0.08))
+                        shape.fill(AppColor.onMain.opacity(0.10))
                     }
                 }
                 .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)

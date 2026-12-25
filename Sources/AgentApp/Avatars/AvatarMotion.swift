@@ -63,6 +63,18 @@ import SwiftUI
     static let completionCooldown = AvatarCompletions.cooldown
     @Published private(set) var completions: [UUID: Date] = [:]
     private var rule = AvatarCompletions()
+    /// One counter for each bot, so a finished step draws only that bot again.
+    @Observable @MainActor final class Steps { fileprivate(set) var finished = 0 }
+    private var steps: [UUID: Steps] = [:]
+
+    func steps(of bot: UUID) -> Steps {
+        if let known = steps[bot] { return known }
+        let made = Steps(); steps[bot] = made
+        return made
+    }
+
+    /// One finished step is one hop.
+    func stepFinished(_ bot: UUID) { steps(of: bot).finished += 1 }
 
     func completed(_ bot: Bot, now: Date = .now) {
         if rule.completed(bot.id.uuidString.lowercased(), now: now) { completions[bot.id] = now }

@@ -341,6 +341,8 @@ import AppKit
     var teamSynced: [String: (signature: Int, members: [HerdrClient.TeamMember], at: Date, ok: Bool)] = [:]
     /// Servers whose sidebar layout is being read or written now (`AppStore+SidebarLayoutSync.swift`).
     var sidebarLayoutSyncing: Set<String> = []
+    /// The order of the list, and whether its rows may move now.
+    let sidebarArranger = SidebarArranger()
     /// Servers without `/api/app/layout`, and when to look again.
     var sidebarLayoutUnsupported: [String: Date] = [:]
     /// Each server's bot revisions as its history feed last listed them (`TeamSync`).

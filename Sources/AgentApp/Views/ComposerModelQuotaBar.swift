@@ -443,19 +443,6 @@ struct ComposerModelQuotaBar: View {
                 .chromeProbe("composer_model")
                 .layoutPriority(2)
             Spacer(minLength: 0)
-            if isHostActive, bot.backend == .herdr, !bot.isDemo, !bot.isReadOnlyArchive {
-                ComposerServerLoad(server: server, load: store.herdrPolling.serverLoad(for: server))
-                    .foregroundStyle(.secondary)
-                    .chromeProbe("composer_server_load")
-            }
-            quotaControl(
-                projection.quota,
-                popoverQuotas: popoverQuotas,
-                activeRowID: projection.matchedRow?.id,
-                server: server
-            )
-                .chromeProbe("composer_quota")
-                .layoutPriority(1)
         }
         .font(.caption)
         .padding(.horizontal, 10)

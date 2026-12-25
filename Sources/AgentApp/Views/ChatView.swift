@@ -256,6 +256,7 @@ struct PooledChatView: View {
                 .layoutPriority(1)
         }.background(AppColor.chat)
             .environment(\.chatChoiceKeys, bot.isReadOnlyArchive ? nil : actions.choiceKeys)
+            .environment(\.chatBotTint, bot.colours)
             .environment(\.appStoreRef, store.storeRef)
             .sheet(item: $terminal) { target in HerdrTerminalSheet(bot: bot, agent: target.agent, title: target.title) }
             .onChange(of: bot.id) { _, next in
@@ -594,6 +595,13 @@ private struct ChatComposerHost: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            if !bot.isReadOnlyArchive { ChatBotStand(store: store, bot: bot, typing: !draft.isEmpty).modifier(ReadingInset()) }
+            messageBox
+        }
+    }
+
+    private var messageBox: some View {
         AttachmentComposer(intake: intake, content: composer)
         .background(ComposerFocusListener(chatID: bot.id, signal: store.composerFocusSignal) {
             wantsFocus = true
