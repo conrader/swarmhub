@@ -1862,6 +1862,7 @@ mod tests {
                                 "core": {"id": "core"},
                                 "methods": ["terminal.get", "terminal.send"]
                             }),
+                            "terminal.read" => serde_json::json!({"text": ">\n", "complete": true}),
                             "terminal.get" => {
                                 let addr = req["params"]["terminal"].as_str().unwrap_or("");
                                 terms_clone
