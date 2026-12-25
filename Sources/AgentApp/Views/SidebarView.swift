@@ -179,7 +179,7 @@ struct SidebarView: View {
         .task(id: integrationServer) {
             guard store.launchWorkEnabled, let server = integrationServer, let client = try? store.herdrClient(for: server) else { return }
             guard let connected = await client.integrationConnectionStatus(),
-                  !Task.isCancelled, self.integrationServer == server, !store.showingIntegrations else { return }
+                  !Task.isCancelled, self.integrationServer == server, store.place != .integrations else { return }
             if connected {
                 store.integrationStatusServer = server
             } else if store.integrationStatusServer == server {
@@ -297,7 +297,7 @@ private struct SidebarTodosButton: View {
         let todoCount = store.herdrPolling.todos.openBadgeCount
         Button {
             UIClickDiagnostics.shared.recordUIAction(action: "open_fleet_todos", source: "sidebar_todos_button")
-            store.showOnlyAttention = false; store.showingTodos = true
+            store.place = .todos
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: "checklist").foregroundStyle(.secondary)
@@ -305,30 +305,30 @@ private struct SidebarTodosButton: View {
                 Spacer()
                 if todoCount > 0 { Text("\(todoCount)").font(.caption.monospacedDigit()) }
             }
-            .padding(.horizontal, 9).frame(height: 28).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("Todos")
+            .modifier(SidebarPlaceRow(selected: store.workspaceSelection.place == .todos))
+        }.buttonStyle(.plain).accessibilityAddTraits(store.workspaceSelection.place == .todos ? .isSelected : []).accessibilityLabel("Todos")
             .accessibilityValue(todoCount == 0 ? "None" : "\(todoCount) open")
             .help("Fleet todos across all bots")
             .accessibilityIdentifier("sidebar.todos")
     }
 }
 
-/// Entry point to the read-only fleet Message board sheet (no badge or background polling).
+/// Entry point to the read-only fleet Message board (no badge or background polling).
 private struct SidebarMessageBoardButton: View {
     let store: AppStore
 
     var body: some View {
         Button {
             UIClickDiagnostics.shared.recordUIAction(action: "open_message_board", source: "sidebar_message_board_button")
-            store.showOnlyAttention = false; store.showingMessageBoard = true
+            store.place = .messageBoard
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: "tray.full").foregroundStyle(.secondary)
                 Text(L10n.tr("Message board")).font(.callout.weight(.medium))
                 Spacer()
             }
-            .padding(.horizontal, 9).frame(height: 28).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+            .modifier(SidebarPlaceRow(selected: store.workspaceSelection.place == .messageBoard))
+        }.buttonStyle(.plain).accessibilityAddTraits(store.workspaceSelection.place == .messageBoard ? .isSelected : [])
             .accessibilityLabel(L10n.tr("Message board"))
             .help(L10n.tr("Unrouted messages across your fleet (read-only)"))
             .accessibilityIdentifier("sidebar.messageBoard")
@@ -401,6 +401,16 @@ private struct SidebarSessionScrollView<Content: View>: View {
     }
 }
 
+/// Inbox, Todos and Message board mark the open one the same way.
+private struct SidebarPlaceRow: ViewModifier {
+    let selected: Bool
+    func body(content: Content) -> some View {
+        content.padding(.horizontal, 9).frame(height: 28)
+            .background(selected ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+    }
+}
+
 struct SidebarAttentionButton: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.workspaceApprovals) private var inboxes
@@ -422,10 +432,8 @@ struct SidebarAttentionButton: View {
                 if count > 0 || coverage.detail != nil {
                     Text(coverage.badge(count)).font(.caption.monospacedDigit())
                 }
-            }.padding(.horizontal, 9).frame(height: 28)
-                .background(store.showOnlyAttention ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("Inbox").accessibilityValue(coverage.accessibleCount(count))
+            }.modifier(SidebarPlaceRow(selected: store.showOnlyAttention))
+        }.buttonStyle(.plain).accessibilityAddTraits(store.showOnlyAttention ? .isSelected : []).accessibilityLabel("Inbox").accessibilityValue(coverage.accessibleCount(count))
             .help(coverage.detail ?? "Pending requests, interrupted replies and failed checks.")
     }
 }

@@ -354,3 +354,15 @@
 "Saving…" = "Saving…";
 "Applies to new sessions." = "Applies to new sessions.";
 "Overrides the server effort for this bot’s helpers." = "Overrides the server effort for this bot’s helpers.";
+"Search settings" = "Search settings";
+"Search todos" = "Search todos";
+"Search integrations" = "Search integrations";
+"No results" = "No results";
+"Nothing matches “%@”." = "Nothing matches “%@”.";
+"Loading…" = "Loading…";
+"Open todos across your fleet" = "Open todos across your fleet";
+"Integrations" = "Integrations";
+"Connect your accounts once and choose which bots can use them" = "Connect your accounts once and choose which bots can use them";
+"Connect another account" = "Connect another account";
+"Advanced integration options" = "Advanced integration options";
+"Checking connections…" = "Checking connections…";

@@ -354,3 +354,15 @@
 "Saving…" = "Guardando…";
 "Applies to new sessions." = "Se aplica a nuevas sesiones.";
 "Overrides the server effort for this bot’s helpers." = "Anula el nivel del servidor para los asistentes de este bot.";
+"Search settings" = "Buscar en los ajustes";
+"Search todos" = "Buscar tareas";
+"Search integrations" = "Buscar integraciones";
+"No results" = "Sin resultados";
+"Nothing matches “%@”." = "Nada coincide con «%@».";
+"Loading…" = "Cargando…";
+"Open todos across your fleet" = "Tareas abiertas de todos los bots";
+"Integrations" = "Integraciones";
+"Connect your accounts once and choose which bots can use them" = "Conecta tus cuentas una vez y elige qué bots pueden usarlas";
+"Connect another account" = "Conectar otra cuenta";
+"Advanced integration options" = "Opciones avanzadas de integración";
+"Checking connections…" = "Comprobando conexiones…";

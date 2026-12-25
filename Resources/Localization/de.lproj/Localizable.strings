@@ -354,3 +354,15 @@
 "Saving…" = "Speichern…";
 "Applies to new sessions." = "Gilt für neue Sitzungen.";
 "Overrides the server effort for this bot’s helpers." = "Überschreibt den Server-Aufwand für die Helfer dieses Bots.";
+"Search settings" = "Einstellungen durchsuchen";
+"Search todos" = "Aufgaben durchsuchen";
+"Search integrations" = "Integrationen durchsuchen";
+"No results" = "Keine Ergebnisse";
+"Nothing matches “%@”." = "Nichts passt zu „%@“.";
+"Loading…" = "Wird geladen…";
+"Open todos across your fleet" = "Offene Aufgaben aller Bots";
+"Integrations" = "Integrationen";
+"Connect your accounts once and choose which bots can use them" = "Konten einmal verbinden und auswählen, welche Bots sie nutzen dürfen";
+"Connect another account" = "Weiteres Konto verbinden";
+"Advanced integration options" = "Erweiterte Integrationsoptionen";
+"Checking connections…" = "Verbindungen werden geprüft…";

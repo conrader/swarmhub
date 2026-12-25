@@ -47,15 +47,36 @@ import AppKit
         get { workspaceSelection.showOnlyAttention }
         set {
             if workspaceSelection.showOnlyAttention != newValue {
-                if newValue { messageHighlight.clear() }
+                if newValue { messageHighlight.clear(); place = nil }
                 workspaceSelection.showOnlyAttention = newValue
             }
         }
     }
     @Published var showingActivity = false
-    @Published var showingTodos = false
-    @Published var showingMessageBoard = false
-    @Published var showingIntegrations = false
+    /// Todos, the message board or Integrations in the chat's room (`WorkspacePlace`), nil while a chat or the inbox shows.
+    var place: WorkspacePlace? {
+        get { workspaceSelection.place }
+        set {
+            guard workspaceSelection.place != newValue else { return }
+            if newValue != nil {
+                messageHighlight.clear()
+                if workspaceSelection.showOnlyAttention { workspaceSelection.showOnlyAttention = false }
+                if inspectorTerminal != nil { inspectorTerminal = nil }
+                compactPane = nil
+            }
+            workspaceSelection.place = newValue
+        }
+    }
+    /// The selected chat is behind the inbox or a place.
+    var coversChat: Bool { workspaceSelection.coversChat }
+
+    /// Leaves a place for the chat that was open before it, as selecting that chat would.
+    func closePlace() {
+        guard place != nil else { return }
+        if let group = selectedGroup { open(group) }
+        else if let bot = selectedBot { open(bot, helper: openHerdrHelper) }
+        else { place = nil }
+    }
     @Published var integrationStatusServer: HerdrServer?
     /// Live checklist steps for each bot's active turn, keyed by `bot.id`.
     /// Stored in `herdrPolling` so streaming step updates only invalidate the active bot's scoped observers.
@@ -89,6 +110,7 @@ import AppKit
     }
 
     func previewInInspector(_ request: TerminalBrowserRequest, fallbackBot: Bot? = nil) {
+        if place != nil { closePlace() }
         if !showOnlyAttention, selectedGroup == nil, selectedBot == nil, let fallbackBot { open(fallbackBot) }
         inspectorTerminal = request
         revealDetails()

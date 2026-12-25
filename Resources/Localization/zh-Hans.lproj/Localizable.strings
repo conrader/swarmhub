@@ -354,3 +354,15 @@
 "Saving…" = "正在保存…";
 "Applies to new sessions." = "适用于新会话。";
 "Overrides the server effort for this bot’s helpers." = "覆盖此机器人助手的服务器推理深度设置。";
+"Search settings" = "搜索设置";
+"Search todos" = "搜索待办事项";
+"Search integrations" = "搜索集成";
+"No results" = "无结果";
+"Nothing matches “%@”." = "没有与“%@”匹配的内容。";
+"Loading…" = "正在载入…";
+"Open todos across your fleet" = "所有机器人的未完成待办事项";
+"Integrations" = "集成";
+"Connect your accounts once and choose which bots can use them" = "一次性连接账户，并选择哪些机器人可以使用";
+"Connect another account" = "连接其他账户";
+"Advanced integration options" = "高级集成选项";
+"Checking connections…" = "正在检查连接…";

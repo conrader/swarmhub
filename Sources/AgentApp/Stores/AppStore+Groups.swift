@@ -81,8 +81,9 @@ extension AppStore {
 
     func open(_ group: GroupChat, remember: Bool = true, preserveScrollTarget: Bool = false) {
         if inspectorTerminal != nil { inspectorTerminal = nil }
-        let wasAway = showOnlyAttention
+        let wasAway = coversChat
         if showOnlyAttention { showOnlyAttention = false }
+        if place != nil { place = nil }
         openHerdrHelper = nil
         let switching = wasAway || selectedGroup?.id != group.id
         if !preserveScrollTarget {

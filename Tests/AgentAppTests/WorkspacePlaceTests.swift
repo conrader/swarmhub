@@ -1,0 +1,54 @@
+import Foundation
+import Testing
+@testable import AgentApp
+
+@MainActor struct WorkspacePlaceTests {
+    private func makeStore() -> (AppStore, Bot, Bot) {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let first = Bot(name: "Garden", backend: .herdr), second = Bot(name: "Library", backend: .herdr)
+        store.bots = [first, second]
+        store.open(first)
+        return (store, first, second)
+    }
+
+    @Test func aPlaceTakesTheChatsRoomAndClosingItBringsTheChatBack() {
+        let (store, first, _) = makeStore()
+        for place in WorkspacePlace.allCases {
+            store.place = place
+            #expect(store.coversChat && store.workspaceSelection.hasDetail && !store.workspaceSelection.hasDirectBot && !store.workspaceSelection.hasInspector)
+            #expect(store.openConversation == nil && !store.workspaceSelection.isDirectBotSelected(first.id))
+            store.closePlace()
+            #expect(store.place == nil && store.selectedBot === first && store.workspaceSelection.hasDirectBot && store.workspaceSelection.hasInspector)
+        }
+    }
+
+    @Test func choosingAChatOrTheInboxLeavesAPlace() {
+        let (store, first, second) = makeStore()
+        store.place = .todos
+        store.open(first)
+        #expect(store.place == nil, "the chat that was already selected")
+        store.place = .messageBoard
+        store.open(second)
+        #expect(store.place == nil && store.selectedBot === second)
+        store.place = .integrations
+        store.showOnlyAttention = true
+        #expect(store.place == nil)
+        store.place = .todos
+        #expect(!store.showOnlyAttention, "one of them at a time")
+    }
+
+    @Test func commandsWorkFromAPlaceExceptDetails() {
+        let (store, _, _) = makeStore()
+        AppCommand.integrations.performWorkspaceAction(in: store)
+        #expect(store.place == .integrations)
+        #expect(AppCommand.newAgent.isEnabled(in: store) && AppCommand.quickSwitcher.isEnabled(in: store))
+        #expect(!AppCommand.toggleInfo.isEnabled(in: store) && !AppCommand.overview.isEnabled(in: store))
+    }
+
+    @Test func searchIgnoresCaseAccentsAndWordOrder() {
+        let items = ["Order seeds", "Café plan", "Watering plan"]
+        #expect(FleetTodosView.matching("", in: items) { [$0] } == items)
+        #expect(FleetTodosView.matching("PLAN water", in: items) { [$0] } == ["Watering plan"])
+        #expect(FleetTodosView.matching("cafe", in: items) { [$0] } == ["Café plan"])
+    }
+}
