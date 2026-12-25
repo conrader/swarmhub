@@ -202,6 +202,8 @@
 
 /* Voice messages */
 "Record voice message" = "音声メッセージを録音";
+"Slide left to cancel" = "左にスライドしてキャンセル";
+"Release to cancel" = "指を離してキャンセル";
 "Cancel recording" = "録音をキャンセル";
 "Send voice message" = "音声メッセージを送信";
 "Transcribing…" = "文字起こし中…";

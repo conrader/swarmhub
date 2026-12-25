@@ -133,6 +133,10 @@ final class IOSVoiceAudioRecorder: VoiceAudioRecording {
         try session.setActive(true)
 
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var folder = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? folder.setResourceValues(values)
         let targetURL = directory.appendingPathComponent("voice-\(UUID().uuidString).m4a")
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
@@ -415,8 +419,6 @@ extension WorkspaceAPI {
 @Observable
 final class VoiceMessageController {
     nonisolated static let maxDurationSeconds: TimeInterval = 300
-    /// Leftover crash recordings older than 24 hours are swept automatically on app launch.
-    nonisolated static let maxLeftoverAge: TimeInterval = 24 * 60 * 60
 
     enum Phase: Equatable {
         case idle
@@ -491,6 +493,8 @@ final class VoiceMessageController {
     private var timerTask: Task<Void, Never>?
     private var transcriptionTask: Task<Void, Never>?
     private var recordingStartedAt: Date?
+    /// The first start waits for the microphone permission; a second tap must not open a second recorder.
+    private var isStarting = false
     private var level: Float = 0
 
     init(
@@ -502,8 +506,8 @@ final class VoiceMessageController {
     }
 
     nonisolated static func defaultDirectory() -> URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("SwarmHubVoiceMessages", isDirectory: true)
+        // Not the temporary folder: iOS empties that one while the app is closed.
+        URL.applicationSupportDirectory.appendingPathComponent("VoiceMessages", isDirectory: true)
     }
 
     nonisolated static func encodeBotDirectoryName(_ botID: String) -> String {
@@ -535,64 +539,41 @@ final class VoiceMessageController {
         root.appendingPathComponent(encodeBotDirectoryName(botID), isDirectory: true)
     }
 
-    /// Crash-recovery rule for leftover voice files on app launch:
-    /// - Recent (< `maxAge`), non-empty recordings attributed to a bot (`b_<base64url(botID)>/...`)
-    ///   are returned so that bot's chat surfaces them with Send or Discard (keeping only the newest per bot).
-    /// - Empty (0-byte), stale (>= `maxAge`), duplicate older, or unattributed files are deleted immediately
-    ///   so leftover audio never accumulates silently on disk.
-    nonisolated static func scanLeftoverRecordings(
-        in root: URL = defaultDirectory(),
-        now: Date = Date(),
-        maxAge: TimeInterval = maxLeftoverAge
-    ) -> [String: URL] {
+    /// The recordings that were never delivered, by the bot whose chat they belong to (`b_<base64url(botID)>/…`). They
+    /// stay until the person sends or discards them, whatever their age; a chat offers its newest one first.
+    /// Only files that cannot be sent are removed: empty ones, and those no bot can be found for.
+    nonisolated static func scanLeftoverRecordings(in root: URL = defaultDirectory()) -> [String: URL] {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
-            at: root,
-            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey],
-            options: [.skipsHiddenFiles]
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
         ) else {
             return [:]
         }
 
         var recovered: [String: URL] = [:]
         for entry in entries {
-            let values = try? entry.resourceValues(forKeys: [.isDirectoryKey])
-            if values?.isDirectory != true {
-                // Unattributed loose file: delete so nothing sits unnoticed.
+            guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true,
+                  let botID = decodeBotDirectoryName(entry.lastPathComponent) else {
                 try? fm.removeItem(at: entry)
                 continue
             }
-            guard let botID = decodeBotDirectoryName(entry.lastPathComponent) else {
-                try? fm.removeItem(at: entry)
-                continue
-            }
+            let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
             let files = (try? fm.contentsOfDirectory(
-                at: entry,
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey],
-                options: [.skipsHiddenFiles]
+                at: entry, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
             )) ?? []
-
-            var candidates: [(url: URL, modified: Date)] = []
+            var newest: (url: URL, modified: Date)?
             for file in files {
-                let res = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey])
-                let isRegular = res?.isRegularFile ?? false
-                let size = res?.fileSize ?? 0
-                let modified = res?.contentModificationDate ?? res?.creationDate ?? .distantPast
-                let age = now.timeIntervalSince(modified)
-                let ext = file.pathExtension.lowercased()
-                let isSupportedExt = ext == "m4a" || ext == "wav"
-                if !isRegular || !isSupportedExt || size <= 0 || age >= maxAge {
+                let values = try? file.resourceValues(forKeys: keys)
+                guard values?.isRegularFile == true, (values?.fileSize ?? 0) > 0,
+                      ["m4a", "wav"].contains(file.pathExtension.lowercased()) else {
                     try? fm.removeItem(at: file)
-                } else {
-                    candidates.append((file, modified))
+                    continue
                 }
+                let modified = values?.contentModificationDate ?? .distantPast
+                if newest.map({ modified > $0.modified }) ?? true { newest = (file, modified) }
             }
-            candidates.sort { $0.modified > $1.modified }
-            if let newest = candidates.first {
+            if let newest {
                 recovered[botID] = newest.url
-                for older in candidates.dropFirst() {
-                    try? fm.removeItem(at: older.url)
-                }
             } else {
                 try? fm.removeItem(at: entry)
             }
@@ -612,7 +593,9 @@ final class VoiceMessageController {
         onTranscript: @escaping @MainActor (String) -> Bool
     ) async {
         // Never overwrite or delete an earlier failed or pending recording: require Send/Retry or Discard first.
-        guard phase.canStartNewRecording else { return }
+        guard phase.canStartNewRecording, !isStarting else { return }
+        isStarting = true
+        defer { isStarting = false }
         if case .failed(nil, _, _) = phase {
             phase = .idle
         }
@@ -794,6 +777,15 @@ final class VoiceMessageController {
         if phase.isRecording {
             handleUnexpectedStop(notice: L10n.tr("Voice recording stopped when SwarmHub moved to the background."))
         }
+    }
+
+    /// The connection to this chat's server ends. The recording stays on disk and is offered again with that server.
+    func keepRecordingForLater() {
+        if phase.isRecording {
+            handleUnexpectedStop(notice: L10n.tr("Voice recording was interrupted."))
+        }
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
     }
 
     /// Attaches a leftover recording found on launch after a crash so the user can Send or Discard it.

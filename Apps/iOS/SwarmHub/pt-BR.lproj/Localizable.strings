@@ -202,6 +202,8 @@
 
 /* Voice messages */
 "Record voice message" = "Gravar mensagem de voz";
+"Slide left to cancel" = "Deslize para a esquerda para cancelar";
+"Release to cancel" = "Solte para cancelar";
 "Cancel recording" = "Cancelar gravação";
 "Send voice message" = "Enviar mensagem de voz";
 "Transcribing…" = "Transcrevendo…";

@@ -202,6 +202,8 @@
 
 /* Voice messages */
 "Record voice message" = "录制语音消息";
+"Slide left to cancel" = "向左滑动以取消";
+"Release to cancel" = "松开以取消";
 "Cancel recording" = "取消录音";
 "Send voice message" = "发送语音消息";
 "Transcribing…" = "正在转录…";

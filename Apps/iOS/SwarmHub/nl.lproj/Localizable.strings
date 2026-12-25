@@ -202,6 +202,8 @@
 
 /* Voice messages */
 "Record voice message" = "Spraakbericht opnemen";
+"Slide left to cancel" = "Veeg naar links om te annuleren";
+"Release to cancel" = "Laat los om te annuleren";
 "Cancel recording" = "Opname annuleren";
 "Send voice message" = "Spraakbericht verzenden";
 "Transcribing…" = "Transcriberen…";

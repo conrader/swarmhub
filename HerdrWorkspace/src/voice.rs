@@ -65,8 +65,7 @@ pub(crate) enum VoiceEngine {
         program: PathBuf,
         args: Vec<String>,
     },
-    /// Local / Tailscale-only HTTP transcription worker (e.g. `mini-m1` -> `mini-m4`
-    /// over Tailscale). Public internet hosts are refused.
+    /// HTTP transcription worker on this computer, the local network or Tailscale. Public internet hosts are refused.
     LocalHttp {
         url: String,
         token: Option<String>,
@@ -1452,7 +1451,7 @@ mod tests {
             "http://100.64.0.10:8791/transcribe",
             "http://192.168.1.50:8791/transcribe",
             "http://10.0.0.5:8791/transcribe",
-            "http://mini-m4.local:8791/transcribe",
+            "http://voice-worker.local:8791/transcribe",
         ] {
             let u = reqwest::Url::parse(ok).unwrap();
             assert!(is_allowed_local_url(&u), "expected allowed: {ok}");

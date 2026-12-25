@@ -65,7 +65,8 @@ struct ComposerTextBox: UIViewRepresentable {
     /// Empties the box now, and keeps a late result of the ended dictation from putting `sent` back.
     func clear(sent: String) { view?.clear(sent: sent) }
 
-    func endEditing() { view?.resignFirstResponder() }
+    /// Ends a dictation, so that a voice recording gets the microphone. The keyboard stays as it is.
+    func endComposition() { view?.endComposition() }
 }
 
 final class ComposerTextView: UITextView {
@@ -128,16 +129,19 @@ final class ComposerTextView: UITextView {
     func clear(sent: String) {
         writing = true
         defer { writing = false }
-        if isFirstResponder {
-            // A dictation belongs to the first responder and ends with it. Both steps run in one pass of the main
-            // thread, so no key is lost and the keyboard does not move.
-            UIView.performWithoutAnimation {
-                if parking.becomeFirstResponder() { becomeFirstResponder() }
-            }
-            parking.text = ""
-        }
+        endComposition()
         write("")
         echo = SentTextEcho(sent: sent)
+    }
+
+    /// A dictation belongs to the first responder and ends with it. Both steps run in one pass of the main thread, so no
+    /// key is lost and the keyboard does not move.
+    func endComposition() {
+        guard isFirstResponder else { return }
+        UIView.performWithoutAnimation {
+            if parking.becomeFirstResponder() { becomeFirstResponder() }
+        }
+        parking.text = ""
     }
 
     /// Called for each change of the text view. Returns whether the draft should take it.

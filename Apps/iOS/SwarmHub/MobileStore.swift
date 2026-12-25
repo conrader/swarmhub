@@ -147,9 +147,7 @@ import SwiftUI
         for timer in heldBurstTimers.values { timer.cancel() }
         heldBurstTimers.removeAll()
         heldBursts.removeAll()
-        for voice in voiceControllers.values where voice.phase.isRecording || voice.phase.isTranscribing {
-            voice.cancelRecording()
-        }
+        for voice in voiceControllers.values { voice.keepRecordingForLater() }
         voiceControllers.removeAll()
         chats.removeAll()
         activeChatBotIDs.removeAll()
@@ -230,6 +228,7 @@ import SwiftUI
         journals[file] = selected
         journal = selected
         restore(selected)
+        recoverLeftoverVoiceRecordings()
 
         let cacheFile = ChatHistoryCache.file(for: api, directory: journalDirectory)
         let cache = historyCaches[cacheFile] ?? ChatHistoryCache(file: cacheFile)
@@ -436,10 +435,7 @@ import SwiftUI
             uploader: HerdrMeetingUploadClient { apiHolder.store?.api },
             recordingsDirectory: recordingsDirectory ?? PendingMeetingStore.defaultDirectory()
         )
-        defer {
-            apiHolder.store = self
-            recoverLeftoverVoiceRecordings()
-        }
+        defer { apiHolder.store = self }
         if let given {
             address = given.base.absoluteString
             api = given
@@ -1753,11 +1749,17 @@ import SwiftUI
 
     // MARK: Voice Messages
 
+    /// Undelivered recordings stay with the server they were made for, like the drafts in its journal.
+    private var voiceRecordingsDirectory: URL {
+        let pairing = journal?.file.deletingPathExtension().lastPathComponent ?? "unpaired"
+        return voiceRecordingsRoot.appendingPathComponent(pairing, isDirectory: true)
+    }
+
     func voiceController(for botID: String, in connection: UUID) -> VoiceMessageController {
         guard connection == connectionID else {
             return VoiceMessageController(
                 recorder: voiceRecorderFactory(),
-                recordingsDirectory: VoiceMessageController.directory(forBotID: botID, root: voiceRecordingsRoot)
+                recordingsDirectory: VoiceMessageController.directory(forBotID: botID, root: voiceRecordingsDirectory)
             )
         }
         if let existing = voiceControllers[botID] {
@@ -1765,7 +1767,7 @@ import SwiftUI
         }
         let created = VoiceMessageController(
             recorder: voiceRecorderFactory(),
-            recordingsDirectory: VoiceMessageController.directory(forBotID: botID, root: voiceRecordingsRoot)
+            recordingsDirectory: VoiceMessageController.directory(forBotID: botID, root: voiceRecordingsDirectory)
         )
         voiceControllers[botID] = created
         return created
@@ -1783,8 +1785,8 @@ import SwiftUI
         }
     }
 
-    func recoverLeftoverVoiceRecordings(now: Date = Date()) {
-        let recovered = VoiceMessageController.scanLeftoverRecordings(in: voiceRecordingsRoot, now: now)
+    private func recoverLeftoverVoiceRecordings() {
+        let recovered = VoiceMessageController.scanLeftoverRecordings(in: voiceRecordingsDirectory)
         for (botID, url) in recovered {
             let controller = voiceController(for: botID, in: connectionID)
             controller.recoverLeftoverRecording(audioURL: url)

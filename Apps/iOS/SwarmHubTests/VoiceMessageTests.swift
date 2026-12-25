@@ -9,6 +9,7 @@ private final class MockVoiceRecorder: VoiceAudioRecording {
     var recordedDuration: TimeInterval = 4.2
     var audioBytes: Data = Data("fake-m4a-audio".utf8)
     var startCount = 0
+    var startDelay: Duration = .zero
     var cancelled = false
     var stopCount = 0
     private var currentURL: URL?
@@ -21,6 +22,7 @@ private final class MockVoiceRecorder: VoiceAudioRecording {
     ) async throws {
         startCount += 1
         if let startError { throw startError }
+        if startDelay > .zero { try await Task.sleep(for: startDelay) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent("mock-\(UUID().uuidString).m4a")
         try audioBytes.write(to: url)
@@ -402,53 +404,84 @@ struct VoiceMessageTests {
     }
 
     // Fix 7: Crash leftover rule — recent attributed audio surfaces as readyToSend; stale/empty/unattributed is swept.
-    @Test @MainActor func leftoverCrashAudioRecoversRecentAttributedFileAndSweepsStaleEmptyAndUnattributed() throws {
+    private static func pairingFolder(for api: WorkspaceAPI, voiceRoot: URL, journalDir: URL) -> URL {
+        let journal = ChatJournal.file(for: api, directory: journalDir)
+        return voiceRoot.appendingPathComponent(journal.deletingPathExtension().lastPathComponent, isDirectory: true)
+    }
+
+    @Test @MainActor func undeliveredRecordingsComeBackAtAnyAgeAndOnlyUnusableFilesAreRemoved() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("voice-crash-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
-        let voiceRoot = dir.appendingPathComponent("voice")
         let journalDir = dir.appendingPathComponent("journal")
-        try FileManager.default.createDirectory(at: voiceRoot, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: journalDir, withIntermediateDirectories: true)
-
-        let now = Date()
-        let botDir = VoiceMessageController.directory(forBotID: "bot-crash", root: voiceRoot)
-        try FileManager.default.createDirectory(at: botDir, withIntermediateDirectories: true)
-
-        let recentURL = botDir.appendingPathComponent("voice-recent.m4a")
-        try Data("recent-audio".utf8).write(to: recentURL)
-        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-60)], ofItemAtPath: recentURL.path)
-
-        let olderDupURL = botDir.appendingPathComponent("voice-older.m4a")
-        try Data("older-audio".utf8).write(to: olderDupURL)
-        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-600)], ofItemAtPath: olderDupURL.path)
-
-        let staleBotDir = VoiceMessageController.directory(forBotID: "bot-stale", root: voiceRoot)
-        try FileManager.default.createDirectory(at: staleBotDir, withIntermediateDirectories: true)
-        let staleURL = staleBotDir.appendingPathComponent("voice-stale.m4a")
-        try Data("stale-audio".utf8).write(to: staleURL)
-        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-(25 * 3600))], ofItemAtPath: staleURL.path)
-
-        let emptyBotDir = VoiceMessageController.directory(forBotID: "bot-empty", root: voiceRoot)
-        try FileManager.default.createDirectory(at: emptyBotDir, withIntermediateDirectories: true)
-        let emptyURL = emptyBotDir.appendingPathComponent("voice-empty.m4a")
-        try Data().write(to: emptyURL)
-
-        let looseURL = voiceRoot.appendingPathComponent("unattributed.m4a")
-        try Data("orphan".utf8).write(to: looseURL)
-
         let api = WorkspaceAPI(base: URL(string: "https://example.ts.net:8444")!, token: "tok")
+        let voiceRoot = dir.appendingPathComponent("voice")
+        let folder = Self.pairingFolder(for: api, voiceRoot: voiceRoot, journalDir: journalDir)
+
+        func file(_ name: String, bot: String?, text: String = "audio", age: TimeInterval = 60) throws -> URL {
+            let parent = bot.map { VoiceMessageController.directory(forBotID: $0, root: folder) } ?? folder
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            let url = parent.appendingPathComponent(name)
+            try Data(text.utf8).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(-age)], ofItemAtPath: url.path)
+            return url
+        }
+        let newest = try file("voice-newest.m4a", bot: "bot-crash")
+        let earlier = try file("voice-earlier.m4a", bot: "bot-crash", age: 600)
+        let old = try file("voice-old.m4a", bot: "bot-old", age: 30 * 24 * 3600)
+        let empty = try file("voice-empty.m4a", bot: "bot-empty", text: "")
+        let loose = try file("unattributed.m4a", bot: nil)
+
         let store = MobileStore(api: api, journalDirectory: journalDir, voiceRecordingsDirectory: voiceRoot)
+        func offered(_ bot: String) -> String? {
+            store.voiceController(for: bot, in: store.connectionID).phase.readyToSendAudioURL?.lastPathComponent
+        }
+        #expect(offered("bot-crash") == newest.lastPathComponent)
+        #expect(offered("bot-old") == old.lastPathComponent)
+        #expect(offered("bot-empty") == nil)
+        for kept in [newest, earlier, old] { #expect(FileManager.default.fileExists(atPath: kept.path)) }
+        for removed in [empty, loose] { #expect(!FileManager.default.fileExists(atPath: removed.path)) }
+    }
 
-        // Recent non-empty attributed file is surfaced on that bot's controller for Send or Discard.
-        let recoveredController = store.voiceController(for: "bot-crash", in: store.connectionID)
-        #expect(recoveredController.phase.readyToSendAudioURL == recentURL)
-        #expect(FileManager.default.fileExists(atPath: recentURL.path))
+    @Test @MainActor func anotherServerNeitherDropsNorShowsARecording() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("voice-servers-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = WorkspaceAPI(base: URL(string: "https://one.example.ts.net:8444")!, token: "tok")
+        let second = WorkspaceAPI(base: URL(string: "https://two.example.ts.net:8444")!, token: "tok")
+        let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(#"{"core":"c","agents":[],"templates":[]}"#.utf8))
+        let store = MobileStore(api: first, journalDirectory: dir.appendingPathComponent("journal"),
+                                voiceRecordingsDirectory: dir.appendingPathComponent("voice"))
+        store.voiceRecorderFactory = { MockVoiceRecorder() }
 
-        // Older duplicate, stale (>24h), empty (0-byte), and unattributed loose files were swept cleanly.
-        #expect(!FileManager.default.fileExists(atPath: olderDupURL.path))
-        #expect(!FileManager.default.fileExists(atPath: staleURL.path))
-        #expect(!FileManager.default.fileExists(atPath: emptyURL.path))
-        #expect(!FileManager.default.fileExists(atPath: looseURL.path))
+        let controller = store.voiceController(for: "bot", in: store.connectionID)
+        await controller.startRecording(transcriber: SequenceTranscriber([])) { _ in true }
+        #expect(controller.phase.isRecording)
+
+        store.activate(second, workspace: workspace)
+        #expect(store.voiceController(for: "bot", in: store.connectionID).phase.isIdle)
+        store.activate(first, workspace: workspace)
+        let back = try #require(store.voiceController(for: "bot", in: store.connectionID).phase.readyToSendAudioURL)
+        #expect(FileManager.default.fileExists(atPath: back.path))
+    }
+
+    @Test @MainActor func twoQuickTapsOpenOneRecorder() async {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("voice-twice-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let recorder = MockVoiceRecorder()
+        recorder.startDelay = .milliseconds(50)
+        let controller = VoiceMessageController(recorder: recorder, recordingsDirectory: dir)
+        async let one: Void = controller.startRecording(transcriber: SequenceTranscriber([])) { _ in true }
+        async let two: Void = controller.startRecording(transcriber: SequenceTranscriber([])) { _ in true }
+        _ = await (one, two)
+        #expect(recorder.startCount == 1)
+        #expect(controller.phase.isRecording)
+        controller.cancelRecording()
+    }
+
+    @Test func slidingAHeldMicrophoneLeftCancels() {
+        #expect(VoiceHold(moved: 0) == .send)
+        #expect(VoiceHold(moved: 120) == .send)
+        #expect(VoiceHold(moved: -79) == .send)
+        #expect(VoiceHold(moved: -80) == .cancel)
     }
 
     @Test @MainActor func failureKeepsRecordingForRetryAndDeletesAfterRetrySucceeds() async throws {

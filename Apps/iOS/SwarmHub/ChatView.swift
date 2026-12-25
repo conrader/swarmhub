@@ -27,6 +27,8 @@ struct ChatView: View {
     @State private var photoProblem: String?
     @State private var initialNoticesScope: NoticesFetchScope?
     @State private var box = ComposerBox()
+    @State private var voiceHold: VoiceHold?
+    @State private var lastSend: ContinuousClock.Instant?
 
     private var voice: VoiceMessageController {
         store.voiceController(for: bot.id, in: connection)
@@ -597,6 +599,7 @@ struct ChatView: View {
         let attachments = readyAttachments
         syncDraftToStore(immediately: false)
         store.submit(text, attachments: attachments, to: bot, in: connection)
+        lastSend = .now
         let clearedText = connection == store.connectionID && store.chats[bot.id]?.draft.isEmpty == true
         let clearedFiles = connection == store.connectionID && store.chats[bot.id]?.draftAttachments.isEmpty == true
         if clearedText && !text.isEmpty {
@@ -608,6 +611,16 @@ struct ChatView: View {
             pendingPhotos = []
             lastSyncedAttachments = []
             photoProblem = nil
+        }
+    }
+
+    private func startVoiceRecording(held: Bool) {
+        // The microphone takes the place of Send as the box empties: the second tap of a double tap is not for it.
+        if !held, let lastSend, lastSend.duration(to: .now) < .milliseconds(700) { return }
+        box.endComposition()
+        store.stopOtherActiveVoiceRecordings(except: bot.id)
+        Task {
+            await voice.startRecording(transcriber: voiceTranscriber, onTranscript: makeVoiceTranscriptHandler())
         }
     }
 
@@ -680,6 +693,7 @@ struct ChatView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("chat.voicePending")
             }
             if case .failed(let audioURL, _, let voiceError) = voice.phase {
@@ -710,6 +724,7 @@ struct ChatView: View {
                     .accessibilityLabel(L10n.tr("Discard voice recording"))
                     .accessibilityIdentifier("chat.voiceDiscard")
                 }
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("chat.voiceError")
             }
             if !pendingPhotos.isEmpty {
@@ -725,56 +740,7 @@ struct ChatView: View {
                     Spacer(minLength: 0)
                 }
             }
-            switch voice.phase {
-            case .recording(let elapsed, let level):
-                HStack(spacing: 10) {
-                    Button {
-                        voice.cancelRecording()
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(.red)
-                            .frame(width: 34, height: 34)
-                    }
-                    .accessibilityLabel(L10n.tr("Cancel recording"))
-                    .accessibilityIdentifier("chat.voiceCancel")
-
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 8, height: 8)
-                        Text(VoiceMessageController.formattedElapsed(elapsed))
-                            .font(.subheadline.monospacedDigit().weight(.medium))
-                            .accessibilityIdentifier("chat.voiceElapsed")
-                        GeometryReader { proxy in
-                            let fraction = CGFloat(max(0.08, min(1.0, level)))
-                            Capsule()
-                                .fill(Color.red.opacity(0.22))
-                                .overlay(alignment: .leading) {
-                                    Capsule()
-                                        .fill(Color.red)
-                                        .frame(width: max(6, proxy.size.width * fraction))
-                                }
-                        }
-                        .frame(height: 6)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
-
-                    Button {
-                        voice.sendRecording(
-                            transcriber: voiceTranscriber,
-                            onTranscript: makeVoiceTranscriptHandler()
-                        )
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 30))
-                    }
-                    .accessibilityLabel(L10n.tr("Send voice message"))
-                    .accessibilityIdentifier("chat.voiceSend")
-                }
-            case .transcribing:
+            if voice.phase.isTranscribing {
                 HStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
@@ -791,15 +757,25 @@ struct ChatView: View {
                     .accessibilityIdentifier("chat.voiceCancelTranscribing")
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
-            case .idle, .readyToSend, .failed:
+                .padding(.vertical, 6)
+                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
+            }
+            messageRow
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    /// The box with its round button. The button beside an empty box is the microphone, and it stays the same view while
+    /// it records, so a finger that holds it is not lost.
+    private var messageRow: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            let working = store.isBotWorking(bot, in: connection)
+            let hasDraft = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingPhotos.isEmpty
+            let recording = voice.phase.isRecording
+            let slotsLeft = max(0, TaskAttachment.maxCount - pendingPhotos.count)
+            ZStack(alignment: .bottom) {
                 HStack(alignment: .bottom, spacing: 8) {
-                    let working = store.isBotWorking(bot, in: connection)
-                    let hasDraft = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !readyAttachments.isEmpty
-                    let stopping = store.isStopping(bot)
-                    let slotsLeft = max(0, TaskAttachment.maxCount - pendingPhotos.count)
-                    let canStartVoice = connection == store.connectionID && store.api != nil && voice.phase.canStartNewRecording
                     PhotosPicker(
                         selection: $pickedPhotos,
                         maxSelectionCount: max(1, slotsLeft),
@@ -816,44 +792,88 @@ struct ChatView: View {
                     .accessibilityIdentifier("chat.attachPhotos")
                     ComposerTextBox(placeholder: String(localized: "Message \(bot.name)"), text: $draft, identifier: "chat.input", box: box)
                         .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
-                    if working {
-                        Button {
-                            Task { await store.stop(bot, in: connection) }
-                        } label: {
-                            Image(systemName: "stop.circle.fill").font(.system(size: 30))
-                        }
-                        .disabled(stopping)
-                        .accessibilityLabel("Stop").accessibilityIdentifier("chat.stop")
-                    }
-                    Button {
-                        box.endEditing()
-                        store.stopOtherActiveVoiceRecordings(except: bot.id)
-                        Task {
-                            await voice.startRecording(
-                                transcriber: voiceTranscriber,
-                                onTranscript: makeVoiceTranscriptHandler()
-                            )
-                        }
-                    } label: {
-                        Image(systemName: "mic.circle.fill")
-                            .font(.system(size: 30))
-                            .foregroundStyle(canStartVoice ? Color.accentColor : Color.secondary.opacity(0.4))
-                    }
-                    .disabled(!canStartVoice)
-                    .accessibilityLabel(L10n.tr("Record voice message"))
-                    .accessibilityIdentifier("chat.voiceRecord")
-                    if hasDraft {
-                        Button(action: sendDraft) {
-                            Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
-                        }
-                        .disabled(isEncodingPhotos || hasInvalidAttachmentBatch || !chat.canSend(draft, attachments: readyAttachments))
-                        .accessibilityLabel("Send").accessibilityIdentifier("chat.send")
-                    }
+                }
+                // Hidden, not removed: the keyboard stays open for the next message.
+                .opacity(recording ? 0 : 1)
+                .allowsHitTesting(!recording)
+                .accessibilityHidden(recording)
+                if case .recording(let elapsed, let level) = voice.phase {
+                    recordingRow(elapsed: elapsed, level: level)
                 }
             }
+            if working && !recording {
+                Button {
+                    Task { await store.stop(bot, in: connection) }
+                } label: {
+                    Image(systemName: "stop.circle.fill").font(.system(size: 30))
+                }
+                .disabled(store.isStopping(bot))
+                .accessibilityLabel("Stop").accessibilityIdentifier("chat.stop")
+            }
+            if recording || !hasDraft {
+                VoiceRecordButton(
+                    isRecording: recording,
+                    isEnabled: connection == store.connectionID && store.api != nil && voice.phase.canStartNewRecording,
+                    hold: $voiceHold,
+                    start: startVoiceRecording,
+                    send: { voice.sendRecording(transcriber: voiceTranscriber, onTranscript: makeVoiceTranscriptHandler()) },
+                    cancel: { voice.cancelRecording() }
+                )
+            } else {
+                Button(action: sendDraft) {
+                    Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
+                }
+                .disabled(isEncodingPhotos || hasInvalidAttachmentBatch || !chat.canSend(draft, attachments: readyAttachments))
+                .accessibilityLabel("Send").accessibilityIdentifier("chat.send")
+            }
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-        .background(.bar)
+    }
+
+    private func recordingRow(elapsed: TimeInterval, level: Float) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                voice.cancelRecording()
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(.red)
+                    .frame(width: 34, height: 34)
+            }
+            .accessibilityLabel(L10n.tr("Cancel recording"))
+            .accessibilityIdentifier("chat.voiceCancel")
+
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 8, height: 8)
+                Text(VoiceMessageController.formattedElapsed(elapsed))
+                    .font(.subheadline.monospacedDigit().weight(.medium))
+                    .accessibilityIdentifier("chat.voiceElapsed")
+                if let voiceHold {
+                    Text(voiceHold == .cancel ? L10n.tr("Release to cancel") : L10n.tr("Slide left to cancel"))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .frame(maxWidth: .infinity)
+                } else {
+                    GeometryReader { proxy in
+                        let fraction = CGFloat(max(0.08, min(1.0, level)))
+                        Capsule()
+                            .fill(Color.red.opacity(0.22))
+                            .overlay(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.red)
+                                    .frame(width: max(6, proxy.size.width * fraction))
+                            }
+                    }
+                    .frame(height: 6)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
+        }
     }
 
     private var attachmentPreviewStrip: some View {

@@ -202,6 +202,8 @@
 
 /* Voice messages */
 "Record voice message" = "Record voice message";
+"Slide left to cancel" = "Slide left to cancel";
+"Release to cancel" = "Release to cancel";
 "Cancel recording" = "Cancel recording";
 "Send voice message" = "Send voice message";
 "Transcribing…" = "Transcribing…";

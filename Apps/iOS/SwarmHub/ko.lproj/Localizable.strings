@@ -202,6 +202,8 @@
 
 /* Voice messages */
 "Record voice message" = "음성 메시지 녹음";
+"Slide left to cancel" = "왼쪽으로 밀어 취소";
+"Release to cancel" = "손을 떼면 취소";
 "Cancel recording" = "녹음 취소";
 "Send voice message" = "음성 메시지 보내기";
 "Transcribing…" = "전사 중…";

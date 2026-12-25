@@ -202,6 +202,8 @@
 
 /* Voice messages */
 "Record voice message" = "Записати голосове повідомлення";
+"Slide left to cancel" = "Проведіть ліворуч, щоб скасувати";
+"Release to cancel" = "Відпустіть, щоб скасувати";
 "Cancel recording" = "Скасувати запис";
 "Send voice message" = "Надіслати голосове повідомлення";
 "Transcribing…" = "Транскрибування…";

@@ -78,8 +78,10 @@ private final class ChatServer: @unchecked Sendable {
                 self.sentTexts.append(message["text"] as? String ?? "")
                 response = ["task_id": self.sentTexts.count]
             }
+            let noVoice = parts.first == "POST" && parts[1] == "/api/voice/transcribe"
+            if noVoice { response = ["code": "voice_not_configured", "error": "Voice transcription is not set up."] }
+            let status = unavailable || noVoice ? "503 Service Unavailable" : "200 OK"
             let answer = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
-            let status = unavailable ? "503 Service Unavailable" : "200 OK"
             let headers = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(answer.count)\r\nConnection: close\r\n\r\n"
             connection.send(content: Data(headers.utf8) + answer, completion: .contentProcessed { _ in connection.cancel() })
         }
@@ -260,6 +262,8 @@ final class ChatNavigationTests: XCTestCase {
 
         let input = app.textViews["chat.input"]
         XCTAssertTrue(input.wait(for: \.isHittable, toEqual: true, timeout: 12))
+        let microphone = app.buttons["chat.voiceRecord"]
+        XCTAssertTrue(microphone.isHittable, "The microphone stands beside the empty box")
         input.tap()
         let composed = expectation(for: NSPredicate(format: "value == %@", dictated), evaluatedWith: input)
         wait(for: [composed], timeout: 5)
@@ -269,6 +273,8 @@ final class ChatNavigationTests: XCTestCase {
         XCTAssertTrue(app.staticTexts[dictated].waitForExistence(timeout: 5), "The message shows as a bubble")
         XCTAssertEqual(input.value as? String, "", "The box is empty when the bubble shows")
         XCTAssertLessThan(input.frame.height, height, "The empty box is one line again")
+        XCTAssertTrue(microphone.isHittable)
+        XCTAssertFalse(app.buttons["chat.voiceCancel"].exists, "The second tap does not start a recording")
 
         // The box still has the keyboard: typing needs no tap.
         input.typeText("Next")
@@ -281,5 +287,44 @@ final class ChatNavigationTests: XCTestCase {
         screenshot.name = "Message box after sending"
         screenshot.lifetime = .keepAlways
         add(screenshot)
+    }
+
+    @MainActor func testARecordingWaitsWhenTheServerCannotTranscribe() throws {
+        continueAfterFailure = false
+        let server = try ChatServer(takesMessages: true)
+        defer { server.stop() }
+        let port = try server.start()
+        let app = XCUIApplication()
+        app.launchArguments = ["-ServerAddress", "http://127.0.0.1:\(port)", "-ServerToken", "fixture", "-OpenBot", "Alpha"]
+        app.launch()
+        defer { app.terminate() }
+        let microphone = app.buttons["chat.voiceRecord"]
+        let cancel = app.buttons["chat.voiceCancel"]
+        XCTAssertTrue(microphone.wait(for: \.isHittable, toEqual: true, timeout: 12))
+
+        microphone.tap()
+        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons.element(boundBy: 1)
+        if allow.waitForExistence(timeout: 2) { allow.tap() }
+        guard cancel.waitForExistence(timeout: 5) else { throw XCTSkip("This machine has no microphone to record from") }
+        cancel.tap()
+        XCTAssertTrue(microphone.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.textViews["chat.input"].isHittable)
+
+        // Held for two seconds: letting go sends. The server has no transcription, so the recording waits.
+        microphone.press(forDuration: 2)
+        let retry = app.buttons["chat.voiceRetry"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Voice transcription is not set up on this server."].exists)
+        XCTAssertTrue(app.textViews["chat.input"].isHittable, "Writing stays possible")
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Voice message without transcription"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["chat.voiceSendPending"].waitForExistence(timeout: 12), "The recording is kept")
+        app.buttons["chat.voiceDiscardPending"].tap()
+        XCTAssertTrue(microphone.wait(for: \.isEnabled, toEqual: true, timeout: 3))
     }
 }
