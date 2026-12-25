@@ -754,8 +754,10 @@ mod tests {
         assert_eq!(json["waiting"]["next_ms"], T0 + 3 * DAY + 540 * MINUTE);
         assert_eq!(todos::open(&db, &bot, false, 200).unwrap().last().unwrap().status, "waiting");
 
+        drop(db);
         bots.ask(T0, "Alpha", Ask::TodoDone { id: open }).unwrap();
         assert_eq!(bots.ask(T0, "Alpha", Ask::TodoList).unwrap(), format!("No open todos.\n{group}"));
+        let db = bots.history.db().unwrap();
         let boot = super::super::todo_autotrack::format_open_todos_for_boot(&db, &bot, T0, 1_200).unwrap();
         assert!(boot.starts_with("[Open Todos from DB] No open work.\nWaiting (1)"), "{boot}");
     }
@@ -777,12 +779,18 @@ mod tests {
         let before = version(&db);
         // What that server does knows nothing of waits; back on this one, the started one does not wait.
         db.execute("UPDATE bot_todos SET status = 'in_progress' WHERE id = ?1", [started]).unwrap();
-        let again = History::open_at(bots.history.file().parent().unwrap()).unwrap();
+        drop(db);
+        // Closed first: one server at a time has the folder.
+        let Bots { _dir: dir, history, .. } = bots;
+        let folder = history.file().parent().unwrap().to_owned();
+        drop(history);
+        let again = History::open_at(&folder).unwrap();
         let db = again.db().unwrap();
         assert_eq!(version(&db), before);
         db.execute("UPDATE bot_todos SET status = 'queued' WHERE id = ?1", [started]).unwrap();
         let bot = testing::id_of("Alpha");
         assert_eq!(todos::one(&db, &bot, id).unwrap().unwrap().status, WAITING);
         assert_eq!(todos::one(&db, &bot, started).unwrap().unwrap().status, "queued");
+        drop(dir);
     }
 }
