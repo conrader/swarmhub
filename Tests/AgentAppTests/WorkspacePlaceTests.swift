@@ -64,6 +64,18 @@ import Testing
         #expect(!AppCommand.toggleInfo.isEnabled(in: store) && !AppCommand.overview.isEnabled(in: store))
     }
 
+    /// The places were sheets that switched the shortcut off; as places they must not record for a chat nobody sees.
+    @Test func aVoiceMessageNeedsAChatThatCanBeSeen() {
+        let (store, first, _) = makeStore()
+        #expect(store.currentVoiceMessageTarget() == .bot(first.id))
+        for place in WorkspacePlace.allCases {
+            store.place = place
+            #expect(store.currentVoiceMessageTarget() == nil)
+        }
+        store.closePlace()
+        #expect(store.currentVoiceMessageTarget() == .bot(first.id))
+    }
+
     @Test func searchIgnoresCaseAccentsAndWordOrder() {
         let items = ["Order seeds", "Café plan", "Watering plan"]
         #expect(FleetTodosView.matching("", in: items) { [$0] } == items)
