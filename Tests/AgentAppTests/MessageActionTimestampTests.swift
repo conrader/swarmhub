@@ -215,7 +215,8 @@ import Testing
         let quiet = ChatMessage(role: .user, content: "Quiet message", createdAt: createdAt)
         // The bubble always shows its own time with the receipt; only the timestamp next to the buttons stays hidden.
         try await withAccessibleBlock(MessageView(message: quiet), fixture: fixture, size: .init(width: 600, height: 220)) { host in
-            #expect(try await mountedText(host).contains("Quiet message"))
+            let visible = try await mountedText(host)
+            #expect(visible.contains("Quiet message"), "Rendered text: \(visible)")
             #expect(element("message.actionTimestamp", in: host) == nil)
         }
 
