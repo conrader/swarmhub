@@ -419,6 +419,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if command == "import-board" {
             return bots::board::import_cli();
         }
+        if command == "board-compare" {
+            return bots::board::compare::cli();
+        }
         if let Some(program) = command.to_str().and_then(|s| s.strip_prefix("run-")) {
             ai_accounts::apply_template_home(program)?;
         }
@@ -3571,6 +3574,7 @@ fn set_steer_task_state(history: &History, id: i64, state: &str) -> Result<(), S
          WHERE id = ?2",
         rusqlite::params![state, id],
     )?;
+    episodic_memory::task_delivered(&db, id, Some("steer"), state);
     Ok(())
 }
 

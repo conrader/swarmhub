@@ -30,21 +30,21 @@ use rusqlite::{Connection, params};
 use std::{
     sync::{
         OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicI64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use tokio::sync::{Mutex, Notify};
 
-/// Default foreground query embed timeout (`1500ms` so `memory_search` stays well under `p95 < 800ms`
-/// when healthy and fails over rapidly to FTS5 if Ollama stalls).
-pub(crate) const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Default foreground query embed timeout. A cold model load or one index chunk already on the
+/// embedder's single slot can take over 1.5 s; a complete answer is worth one more second.
+pub(crate) const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_millis(2500);
 const MIN_QUERY_TIMEOUT_MS: u64 = 200;
 const MAX_QUERY_TIMEOUT_MS: u64 = 15_000;
 
-/// Bounded batch sizing (`1..=6` chunks, default `4`, `<= ~6,000` chars, concurrency = 1) so an
-/// in-flight batch on `mini-m4` Ollama (`-np 1`) completes in ~350–500ms instead of queueing
-/// foreground `memory_search` queries for seconds during backfill drain.
+/// Bounded batch sizing (`1..=6` chunks, default `4`, `<= ~6,000` chars) for one SQLite commit.
+/// Each chunk is its own request: the embedder has one slot, and a query that arrives behind a
+/// four-chunk request waited about 2.5 s.
 pub(crate) const DEFAULT_BATCH_CHUNKS: usize = 4;
 pub(crate) const MAX_BATCH_CHUNKS: usize = 6;
 pub(crate) const MAX_BATCH_CHARS: usize = 6_000;
@@ -64,6 +64,14 @@ const MAX_BACKOFF_SECS: u64 = 30 * 60;
 
 static ACTIVE_FOREGROUND_QUERIES: AtomicUsize = AtomicUsize::new(0);
 static PENDING_EPISODES_HINT: AtomicUsize = AtomicUsize::new(0);
+/// Ollama unloads the model 20 minutes after its last use; loading it again outlasts a query.
+const EMBEDDER_WARM_MS: i64 = 10 * 60_000;
+/// Keep the model loaded this long after a pilot bot or its helper was last given work.
+const ACTIVE_MS: i64 = 30 * 60_000;
+const WARM_RETRY_MS: i64 = 60_000;
+static LAST_EMBED_MS: AtomicI64 = AtomicI64::new(0);
+static LAST_WARM_TRY_MS: AtomicI64 = AtomicI64::new(0);
+static ACTIVE_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
 static WORKER_NOTIFY: OnceLock<Notify> = OnceLock::new();
 static WORKER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static BOT_STORAGE_CAP_COUNTERS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
@@ -135,6 +143,55 @@ impl Drop for ForegroundQueryGuard {
 
 pub(crate) fn foreground_query_active() -> bool {
     ACTIVE_FOREGROUND_QUERIES.load(Ordering::Acquire) > 0
+}
+
+pub(crate) fn embedded_now() {
+    LAST_EMBED_MS.store(history::now(), Ordering::Release);
+}
+
+/// Whether to load the model now: not used lately, and not tried within the last minute.
+pub(crate) fn warm_due(now: i64, last_embed: i64, last_try: i64) -> bool {
+    now - last_embed >= EMBEDDER_WARM_MS && now - last_try >= WARM_RETRY_MS
+}
+
+/// A pilot bot starts a turn: have the model loaded by the time it searches.
+pub(crate) fn note_activity() {
+    ACTIVE_UNTIL_MS.store(history::now() + ACTIVE_MS, Ordering::Release);
+    warm_if_cold();
+}
+
+/// One tiny request with the long index timeout. A query that gives up cancels its own load;
+/// this one lets the load finish.
+pub(crate) fn warm_if_cold() {
+    let now = history::now();
+    let tried = LAST_WARM_TRY_MS.load(Ordering::Acquire);
+    if cfg!(test) || !warm_due(now, LAST_EMBED_MS.load(Ordering::Acquire), tried) {
+        return;
+    }
+    let (Some(embedder), Ok(runtime)) = (configured_embedder(), tokio::runtime::Handle::try_current()) else {
+        return;
+    };
+    if LAST_WARM_TRY_MS.compare_exchange(tried, now, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        runtime.spawn(async move {
+            if embedder.embed_batch(&["warm".to_owned()], false).await.is_ok() {
+                embedded_now();
+            }
+        });
+    }
+}
+
+/// Embeds chunk by chunk and lets every waiting query go first.
+async fn embed_chunks(embedder: &dyn Embedder, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+    let mut vectors = Vec::with_capacity(texts.len());
+    for text in texts {
+        let waited = std::time::Instant::now();
+        while foreground_query_active() && waited.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        vectors.extend(embedder.embed_batch(std::slice::from_ref(text), false).await?);
+        embedded_now();
+    }
+    Ok(vectors)
 }
 
 /// Non-blocking signal from ingestion when a new pending episode is committed.
@@ -468,7 +525,7 @@ pub(crate) async fn drain_one_batch(
     let vectors = if texts.is_empty() {
         Vec::new()
     } else {
-        match embedder.embed_batch(&texts, false).await {
+        match embed_chunks(embedder, &texts).await {
             Ok(vecs) => vecs,
             Err(err) => {
                 stats.embed_error = Some(err);
@@ -562,7 +619,7 @@ pub(crate) async fn drain_one_batch(
                     committed_episodes += 1;
                 }
             }
-            let mut bot_cap_outcomes: Vec<(String, bool)> = Vec::with_capacity(touched_bots.len());
+            let mut bot_cap_outcomes: Vec<(String, bool, usize)> = Vec::with_capacity(touched_bots.len());
             for bot_id in &touched_bots {
                 let bot_has_pending: bool = tx
                     .query_row(
@@ -572,16 +629,27 @@ pub(crate) async fn drain_one_batch(
                     )
                     .unwrap_or(false);
                 let enforced = should_enforce_storage_cap_for_bot(bot_id, !bot_has_pending);
-                if enforced {
-                    let _ = ingest::enforce_bot_storage_cap(&tx, bot_id, max_bot_bytes);
-                }
-                bot_cap_outcomes.push((bot_id.clone(), enforced));
+                let evicted = if enforced {
+                    ingest::enforce_bot_storage_cap(&tx, bot_id, max_bot_bytes).unwrap_or(1)
+                } else {
+                    0
+                };
+                bot_cap_outcomes.push((bot_id.clone(), enforced, evicted));
             }
             tx.commit()
                 .map_err(|e| format!("Failed to commit episodic vectors: {e}"))?;
-            for (bot_id, enforced) in &bot_cap_outcomes {
+            for (bot_id, enforced, evicted) in &bot_cap_outcomes {
                 record_storage_cap_batch_committed(bot_id, *enforced);
-                search::invalidate_bot_cache(bot_id);
+                if *evicted > 0 {
+                    search::invalidate_bot_cache(bot_id);
+                    continue;
+                }
+                // Keep the resident index: only the rows of these episodes change.
+                let added: Vec<(i64, Vec<u8>)> = prepared_chunks.iter().zip(vectors.iter())
+                    .filter(|(chunk, _)| chunk.bot_id == *bot_id && active_episodes.contains(&chunk.episode_id))
+                    .map(|(chunk, vector)| (chunk.episode_id, encode_f16_le(vector)))
+                    .collect();
+                search::update_bot_cache(bot_id, &[], &added);
             }
             let has_more = has_pending_episodes(&db).unwrap_or(false);
             Ok((committed_episodes, committed_chunks, has_more))
@@ -717,6 +785,9 @@ pub(crate) fn start_background_worker(history: History) {
             if !is_feature_enabled() {
                 draining_backlog = false;
                 continue;
+            }
+            if history::now() < ACTIVE_UNTIL_MS.load(Ordering::Acquire) {
+                warm_if_cold();
             }
 
             // Periodic 90-day TTL cleanup (at most once every 6 hours).
