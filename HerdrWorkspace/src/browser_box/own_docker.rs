@@ -114,7 +114,10 @@ const SOCKET_PATH_MAX: usize = 103;
 
 /// Read by Lima before Colima's own rules, and the first rule that matches wins: a port the VM opens on all its
 /// addresses is never opened on the Mac. Without this, Colima opens such a port on every address of the Mac.
-const OVERRIDE: &str = "portForwards:\n- guestIP: 0.0.0.0\n  guestIPMustBeZero: true\n  proto: any\n  ignore: true\n";
+/// Nor is a system port of the VM: its name server on 127.0.0.1:53 made Lima listen on port 53 of every address
+/// (it turned other computers away, but Browser Box needs no such port). A box's own ports are above 1023.
+const OVERRIDE: &str = "portForwards:\n- guestIP: 0.0.0.0\n  guestIPMustBeZero: true\n  proto: any\n  ignore: true\n\
+- guestIP: 127.0.0.1\n  guestPortRange: [1, 1023]\n  proto: any\n  ignore: true\n";
 
 const START_LIMIT: Duration = Duration::from_secs(10 * 60);
 const STOP_LIMIT: Duration = Duration::from_secs(120);
