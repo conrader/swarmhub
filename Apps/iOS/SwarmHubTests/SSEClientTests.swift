@@ -724,6 +724,7 @@ private func sseFrame(_ event: String, _ json: String, crlf: Bool = false) -> St
     )
     try await f.next("/api/approvals").finishJSON(#"{"pending":[]}"#)
     try await f.next("/api/email-drafts/pending").finishStatus(404)
+    try await f.next("/api/vault/requests").finishStatus(404)
     try await f.next("/api/bots/history").finishJSON(#"{"items":[],"more":false}"#)
     try await f.next("/api/workspace").finishJSON(
         #"{"core":"c1","agents":[{"address":"t2","name":"jarvis","state":"live","created_ms":200,"status":{"state":"working"}}],"templates":[]}"#

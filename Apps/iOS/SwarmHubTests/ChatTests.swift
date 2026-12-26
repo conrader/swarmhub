@@ -734,6 +734,7 @@ private struct TranscriptFixtureView: View {
         try await fixture.next("/api/browser-box/bot").finish(#"{"bot":"a"}"#)
         try await fixture.next("/api/fleet/todos").finish("{}")
         try await fixture.next("/api/email-drafts/pending").finish(#"{"drafts":[]}"#)
+        try await fixture.next("/api/vault/requests").finish("[]")
         return (refresh, held)
     }
 
@@ -1214,6 +1215,7 @@ private struct TranscriptFixtureView: View {
     try await f.next("/api/browser-box/bot").finish(#"{"bot":null}"#)
     try await f.next("/api/fleet/todos").finish("{}")
     try await f.next("/api/email-drafts/pending").finish(#"{"drafts":[]}"#)
+    try await f.next("/api/vault/requests").finish("[]")
     bgWorkspace.finish(workingWorkspace)
 
     let stopTask = Task { await f.store.stop(chatBot, in: f.connection) }

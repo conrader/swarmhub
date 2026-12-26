@@ -459,11 +459,16 @@ struct MobileBrowserBoxTests {
         #expect(controlSocket.cancelled)
         #expect(model.resumeWatchingOnForeground == true)
 
+        // The box says "opening" before its request leaves, so wait for the request itself.
+        func ticketRequests() -> [URLRequest] {
+            BrowserBoxMockURLProtocol.recorded(host).filter { $0.httpMethod == "POST" && $0.url?.path == iosBotPath }
+        }
+        let before = ticketRequests().count
         model.handleScenePhase(.active)
-        await waitUntil { model.link == .opening(control: false) }
+        await waitUntil { ticketRequests().count > before }
 
-        let posts = BrowserBoxMockURLProtocol.recorded(host).filter { $0.httpMethod == "POST" && $0.url?.path == iosBotPath }
-        let lastPost = try? #require(posts.last)
-        #expect(lastPost.map { requestBodyJSON($0)["control"] as? Bool } == false)
+        #expect(model.link == .opening(control: false))
+        // The poll watched, the person took over, and the foreground only watches again.
+        #expect(ticketRequests().map { requestBodyJSON($0)["control"] as? Bool } == [false, true, false])
     }
 }

@@ -120,15 +120,24 @@ private struct BoxHost: View {
         let f = try await BoxFixture()
         defer { f.close() }
         try await f.settleLayout()
+        /// The height the text itself takes, as the text view lays it out.
+        func textHeight() -> CGFloat {
+            f.view.sizeThatFits(CGSize(width: f.view.bounds.width, height: .greatestFiniteMagnitude)).height
+        }
         let one = f.view.bounds.height
-        let line = try #require(f.view.font).lineHeight
-        #expect(abs(one - (line + 16)) < 2)
+        #expect(abs(one - textHeight()) < 1.5)
         f.view.insertText(Array(repeating: "line", count: 3).joined(separator: "\n"))
         try await f.settleLayout()
-        #expect(abs(f.view.bounds.height - (line * 3 + 16)) < 3)
-        f.view.insertText(String(repeating: "\nline", count: 9))
+        let three = f.view.bounds.height
+        #expect(three > one * 1.5 && abs(three - textHeight()) < 1.5)
+        f.view.insertText(String(repeating: "\nline", count: 3))
         try await f.settleLayout()
-        #expect(abs(f.view.bounds.height - (line * 6 + 16)) < 3)
+        let six = f.view.bounds.height
+        #expect(six > three * 1.5 && abs(six - textHeight()) < 1.5, "All six lines show in full")
+        f.view.insertText(String(repeating: "\nline", count: 6))
+        try await f.settleLayout()
+        #expect(abs(f.view.bounds.height - six) < 1.5, "From the seventh line on the box scrolls")
+        #expect(textHeight() > six * 1.5)
         _ = f.send()
         try await f.settleLayout()
         #expect(abs(f.view.bounds.height - one) < 1)
