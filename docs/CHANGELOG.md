@@ -9,6 +9,8 @@ Server 0.2.178.
 - A routine check-in that ends with nothing to report no longer shows in the chat, the list of bots or the activity list.
 - An alert about a window in a bot's session is sent only when a window is seen twice. It is marked as settled when the window closes.
 - Messages held for a busy helper are typed in order while it works.
+- The main bot offers a dedicated bot when you bring up a new, ongoing topic that no bot covers. It asks at most once per topic and creates the bot only when you say yes.
+- Adds voice messages to the Mac app: record one beside the empty message box. Speech recognition has to be set up on the server.
 
 ## 0.8.255 (build 289)
 
