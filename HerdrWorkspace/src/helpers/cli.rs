@@ -1219,7 +1219,9 @@ mod tests {
             let ok = std::process::Command::new("git").arg("-C").arg(dir.path()).args(args).output().unwrap().status.success();
             assert!(ok, "git {args:?}");
         };
-        git(&["init", "-q", "-b", "main"]);
+        // `init -b` needs git 2.28, and the branch has to be `main` whatever the machine's default is.
+        git(&["init", "-q"]);
+        git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "T"]);
         std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
