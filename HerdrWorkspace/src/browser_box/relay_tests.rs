@@ -3020,7 +3020,12 @@ async fn handoff_releases_both_locks_before_the_watch_probe() {
     let path = r.data().join("browser-box.lock");
     assert!(r.boxes.page_probe.set(Arc::new(move |_, _| {
         let file = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
-        file.try_lock().expect("lifecycle guard held during CDP probe");
+        // A program that another test is just starting holds a copy of the guard for a moment.
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while file.try_lock().is_err() {
+            assert!(std::time::Instant::now() < until, "lifecycle guard held during CDP probe");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _held = lock.try_lock().expect("bot lock held during CDP probe");
         Ok(fake_page_tab("T1", "https://example.org/", "Example", None, None))
     })).is_ok());
