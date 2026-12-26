@@ -490,6 +490,8 @@ fn unpack(files: &Files, downloads: &Path, root: &Path, place: &Path) -> Result<
         fs::set_permissions(bin.join("colima"), fs::Permissions::from_mode(0o700))?;
         untar(&downloads.join(files.lima.name), new.path(), |path| {
             (path == Path::new("bin/limactl")
+                // Colima refuses to start without Lima's small wrapper script, too.
+                || path == Path::new("bin/lima")
                 || path.starts_with("share/lima")
                 || path == Path::new("share/doc/lima/LICENSE"))
             .then(|| path.to_path_buf())
@@ -497,7 +499,7 @@ fn unpack(files: &Files, downloads: &Path, root: &Path, place: &Path) -> Result<
         untar(&downloads.join(files.docker.name), new.path(), |path| {
             (path == Path::new("docker/docker")).then(|| "bin/docker".into())
         })?;
-        for program in ["bin/limactl", "bin/docker"] {
+        for program in ["bin/lima", "bin/limactl", "bin/docker"] {
             if !new.path().join(program).is_file() {
                 return Err(io::Error::other(format!("{program} is missing")));
             }

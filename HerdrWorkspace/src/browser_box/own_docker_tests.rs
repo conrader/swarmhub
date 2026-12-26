@@ -74,7 +74,7 @@ impl Mac {
         let program = fs::read_to_string(fake_cli(&vm_cli, 1, &running).join("docker")).unwrap();
         let served = HashMap::from([
             ("colima".to_string(), COLIMA.as_bytes().to_vec()),
-            ("lima.tar.gz".into(), archive(&[("./bin/limactl", "lima"), ("./share/lima/agent", "agent"), ("./share/man/x", "no")])),
+            ("lima.tar.gz".into(), archive(&[("./bin/lima", "lima"), ("./bin/limactl", "lima"), ("./share/lima/agent", "agent"), ("./share/man/x", "no")])),
             ("docker.tgz".into(), archive(&[("docker/docker", &program), ("docker/other", "no")])),
             ("vm.raw.gz".into(), vec![7; 200_000]),
         ]);
@@ -194,7 +194,7 @@ async fn what_was_downloaded_is_checked_and_put_in_place_privately() {
     let seen = mac.install().await.unwrap();
     assert!(seen.is_sorted() && seen.last() == Some(&missing));
     let programs = mac.root().join("t1");
-    for (file, mode) in [("bin/colima", 0o700), ("bin/limactl", 0o700), ("bin/docker", 0o700), ("share/lima/agent", 0o700), ("vm.raw.gz", 0o600)] {
+    for (file, mode) in [("bin/colima", 0o700), ("bin/lima", 0o700), ("bin/limactl", 0o700), ("bin/docker", 0o700), ("share/lima/agent", 0o700), ("vm.raw.gz", 0o600)] {
         assert_eq!(fs::metadata(programs.join(file)).unwrap().permissions().mode() & 0o777, mode, "{file}");
     }
     assert_eq!(fs::metadata(&programs).unwrap().permissions().mode() & 0o777, 0o700);
