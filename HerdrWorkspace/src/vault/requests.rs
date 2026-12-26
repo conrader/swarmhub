@@ -21,6 +21,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod capture;
 mod local;
 mod output;
 mod proposal;
@@ -41,7 +42,8 @@ pub(crate) const NOTE: &str = r#"[SwarmHub notes — Vault]
 When the person shares a credential, password, passcode, PIN or API key in chat or asks you to remember one, you MUST immediately do both, even if you have the value in context:
 1. With a hidden chat reference run "$SWARMHUB_PUBLISHER" vault propose --name NAME --from-chat REF. Otherwise (also if expired) run "$SWARMHUB_PUBLISHER" vault request --name NAME --label LABEL --description DESCRIPTION. Ask the person to save or approve in Vault. For an existing name with a new value ask them to replace it in Vault. Never ask for secrets in chat.
 2. Use playbook_upsert for a bot-local service checklist (slug vault-<lowercase-key-with-hyphens>) with only the Vault key name (e.g. REVOLUT_PASSCODE), service trigger and access steps. Use REF only with --from-chat. Keep values and hints out of playbooks, notes, files, chat, logs, commands and tool arguments. Never pipe a chat literal. Reserve --stdin for trusted non-logging producers.
-An unavailable status means no current approval for this name. It does not mean the session expired. Report pending, denied or unavailable honestly. Never claim saved until confirmed. Saving a proposal grants no access. For use, request access, check vault status --name NAME and only when approved use vault exec --name NAME -- COMMAND."#;
+An unavailable status means no current approval for this name. It does not mean the session expired. Report pending, denied or unavailable honestly. Never claim saved until confirmed. Saving a proposal grants no access. For use, request access, check vault status --name NAME and only when approved use vault exec --name NAME -- COMMAND.
+When the person wants a key or token that a website issues, do not hand them steps to make and copy it. If you hold the browser, make it yourself with browser_vault_capture. Otherwise ask the bot that holds the browser to make it with browser_vault_capture, name NAME and for_bot your name. The server reads the key and no bot sees it. The person gets one card that saves it and lets that bot use it. You are woken with the result."#;
 
 #[derive(Serialize, Clone)]
 struct Request {
@@ -53,6 +55,9 @@ struct Request {
     needs_value: bool,
     proposal: bool,
     can_allow_permanently: bool,
+    /// Set when a browser bot made the key and it waits here (`capture`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture: Option<capture::Card>,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +93,8 @@ struct Session {
 enum Grant {
     Pending(Option<super::Stored>),
     Proposal(Box<Proposal>),
+    /// Read from a page: saved and allowed for one bot by one decision.
+    Captured(Box<Proposal>),
     Saved(super::Stored),
     Approved {
         entry: super::Stored,
@@ -102,6 +109,7 @@ struct Record {
     request: Request,
     expires: i64,
     grant: Grant,
+    made: Option<capture::Made>,
 }
 
 type SessionRequests = HashMap<(String, String), Record>;
@@ -224,10 +232,12 @@ impl Desk {
     fn list(&self, at: i64) -> Result<Vec<Request>, StoreError> {
         self.staged.lock().map_err(|_| StoreError)?.retain(|_, (_, expiry, _)| *expiry > at);
         let mut records = self.records.lock().map_err(|_| StoreError)?;
-        records.retain(|_, record| record.expires > at);
+        // A captured key that ran out stays for the sweep, which tells its bots.
+        records.retain(|_, record| record.expires > at || matches!(record.grant, Grant::Captured(_)));
         let mut pending: Vec<_> = records
             .values()
-            .filter(|record| matches!(record.grant, Grant::Pending(_) | Grant::Proposal(_)))
+            .filter(|record| record.expires > at
+                && matches!(record.grant, Grant::Pending(_) | Grant::Proposal(_) | Grant::Captured(_)))
             .collect();
         pending.sort_unstable_by(|a, b| (a.expires, &a.request.id).cmp(&(b.expires, &b.request.id)));
         Ok(pending.into_iter().map(|record| record.request.clone()).collect())
@@ -261,17 +271,20 @@ impl Desk {
         if grants::authorized(db, vault, session.owner.as_deref(), name)?.is_some() {
             return Ok("approved");
         }
-        records.retain(|_, record| record.expires > at);
-        let key = (session.launch.clone(), name.to_ascii_lowercase());
+        records.retain(|_, record| record.expires > at || matches!(record.grant, Grant::Captured(_)));
+        let key = capture::record_key(&records, &session.launch, session.owner.as_deref(), name, at);
         if let Some(record) = records.get(&key) {
             let state = record.status(db, name, at)?;
-            if matches!(record.grant, Grant::Proposal(_)) || (proposal.is_some() && matches!(record.grant, Grant::Pending(_))) {
+            if matches!(record.grant, Grant::Proposal(_))
+                || (proposal.is_some() && matches!(record.grant, Grant::Pending(_) | Grant::Captured(_))) {
                 return Ok("busy");
             }
             if matches!(state, "approved" | "pending") {
                 return Ok(state);
             }
         }
+        // An ended captured key leaves its place to the launch's own request.
+        let key = (session.launch.clone(), key.1);
         let pending = records.values()
             .filter(|record| matches!(record.grant, Grant::Pending(_) | Grant::Proposal(_)))
             .count();
@@ -295,10 +308,12 @@ impl Desk {
                     needs_value: proposal.is_none() && entry.is_none(),
                     proposal: proposal.is_some(),
                     can_allow_permanently: proposal.is_none() && owner.is_some(),
+                    capture: None,
                 },
                 owner: owner.map(|bot| bot.id),
                 expires: at + if proposal.is_some() { PROPOSAL_MS } else { PENDING_MS },
                 grant: proposal.map_or(Grant::Pending(entry), |p| Grant::Proposal(Box::new(p))),
+                made: None,
             },
         );
         Ok("pending")
@@ -320,7 +335,7 @@ impl Desk {
             return Ok("approved");
         }
         records
-            .get(&(session.launch.clone(), name.to_ascii_lowercase()))
+            .get(&capture::record_key(&records, &session.launch, session.owner.as_deref(), name, at))
             .map_or(Ok("unavailable"), |record| record.status(db, name, at))
     }
 
@@ -347,6 +362,12 @@ impl Desk {
         at: i64,
     ) -> Result<String, ApiError> {
         let mut records = self.records.lock().map_err(|_| StoreError)?;
+        let captured = records.iter()
+            .find(|(_, record)| record.request.id == id && record.expires > at && matches!(record.grant, Grant::Captured(_)))
+            .map(|(key, _)| key.clone());
+        if let Some(key) = captured {
+            return Self::resolve_capture(&mut records, &key, db, vault, &action, value, at);
+        }
         let record = records
             .values_mut()
             .find(|record| record.request.id == id && record.expires > at)
@@ -463,7 +484,7 @@ impl Desk {
                 values.push((name.clone(), vault.open(&entry)?));
                 continue;
             }
-            let key = (session.launch.clone(), name.to_ascii_lowercase());
+            let key = capture::record_key(&records, &session.launch, session.owner.as_deref(), name, at);
             let record = records.get(&key).ok_or(StoreError)?;
             if record.status(&tx, name, at)? != "approved" {
                 return Err(StoreError);
@@ -491,6 +512,7 @@ impl Desk {
         &self,
         db: &Connection,
         vault: &Vault,
+        bot: &str,
         launch: &str,
         name: &str,
         at: i64,
@@ -499,7 +521,7 @@ impl Desk {
             return Ok(None);
         }
         let mut records = self.records.lock().map_err(|_| StoreError)?;
-        let key = (launch.to_string(), name.to_ascii_lowercase());
+        let key = capture::record_key(&records, launch, Some(bot), name, at);
         let Some(record) = records.get_mut(&key) else {
             return Ok(None);
         };
@@ -525,10 +547,16 @@ impl Desk {
     }
 }
 
-fn wake(db: &Connection, bot: &str, id: &str, name: &str, action: &Action, at: i64) -> Result<(), StoreError> {
+fn post_wake(db: &Connection, bot: &str, text: &str, at: i64) -> Result<(), StoreError> {
     use crate::bots::{Ctx, Settings, rules::{Post, post}};
     let set = Settings::load(db)?;
     let ctx = Ctx { db, now: at, set: &set, zone: set.zone(), cmd: &crate::bots::command() };
+    let outbox = post(&ctx, Post { bot, text, cause: "outcome", ..Default::default() })?;
+    db.execute("INSERT INTO vault_wakes(outbox) VALUES(?1)", [outbox])?;
+    Ok(())
+}
+
+fn wake(db: &Connection, bot: &str, id: &str, name: &str, action: &Action, at: i64) -> Result<(), StoreError> {
     // Only the generated request ID and validated environment name enter the journal.
     let approved = |scope: &str| {
         format!("approved ({scope}). Resume the blocked task now. Check Vault status before use and report if access is unavailable.")
@@ -542,10 +570,7 @@ fn wake(db: &Connection, bot: &str, id: &str, name: &str, action: &Action, at: i
         Action::AllowPermanently => approved("permanent access for this bot until revoked"),
         Action::Cancel => "denied. Continue without this secret.".into(),
     };
-    let text = format!("[SwarmHub] Vault request {id} for {name} was {outcome}");
-    let outbox = post(&ctx, Post { bot, text: &text, cause: "outcome", ..Default::default() })?;
-    db.execute("INSERT INTO vault_wakes(outbox) VALUES(?1)", [outbox])?;
-    Ok(())
+    post_wake(db, bot, &format!("[SwarmHub] Vault request {id} for {name} was {outcome}"), at)
 }
 
 impl Record {
@@ -554,7 +579,7 @@ impl Record {
             return Ok("unavailable");
         }
         Ok(match &self.grant {
-            Grant::Pending(_) | Grant::Proposal(_) => "pending",
+            Grant::Pending(_) | Grant::Proposal(_) | Grant::Captured(_) => "pending",
             Grant::Saved(entry) if saved(db, name)?.as_ref() == Some(entry) => "saved",
             Grant::Saved(_) => "unavailable",
             Grant::Cancelled => "cancelled",

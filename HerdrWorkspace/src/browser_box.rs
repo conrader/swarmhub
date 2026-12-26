@@ -12,6 +12,7 @@ mod routes;
 pub(crate) mod runtime;
 mod secrets;
 mod setup;
+pub(crate) mod vault_capture;
 pub(crate) mod vault_fill;
 pub(crate) mod watch;
 
@@ -305,6 +306,10 @@ pub(crate) type Notify = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 #[cfg(test)]
 pub(crate) type PageProbeFn =
     Arc<dyn Fn(&str, keys::PageProbeQuery) -> Result<keys::PageProbeOutcome, String> + Send + Sync>;
+/// Optional answers to the server's own page expressions (tests): the tab asked for, the expression.
+#[cfg(test)]
+pub(crate) type PageEvalFn =
+    Arc<dyn Fn(Option<&str>, &str) -> Result<keys::EvalAnswers, String> + Send + Sync>;
 /// Optional CDP password preflight/fill override (tests).
 #[cfg(test)]
 pub(crate) type PasswordFillFn = Arc<
@@ -544,6 +549,10 @@ pub(crate) struct Boxes {
     /// Optional read-only page probe override for tests.
     #[cfg(test)]
     pub(crate) page_probe: std::sync::OnceLock<PageProbeFn>,
+    /// Keeps other browser calls out while a key is captured into Vault.
+    pub(crate) capture: vault_capture::Gate,
+    #[cfg(test)]
+    pub(crate) page_answers: std::sync::OnceLock<PageEvalFn>,
     /// Optional password preflight/fill override for tests.
     #[cfg(test)]
     pub(crate) password_fill: std::sync::OnceLock<PasswordFillFn>,
@@ -585,6 +594,9 @@ impl Default for Boxes {
             webauthn_connect: std::sync::OnceLock::new(),
             #[cfg(test)]
             page_probe: std::sync::OnceLock::new(),
+            capture: vault_capture::Gate::default(),
+            #[cfg(test)]
+            page_answers: std::sync::OnceLock::new(),
             #[cfg(test)]
             password_fill: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -1383,6 +1395,27 @@ impl Boxes {
             handle.request_probe_page(query)?
         };
         keys::await_probe_page(rx).await
+    }
+
+    /// Runs the server's own expression in one tab of the bot's box, or in all of them.
+    pub(crate) async fn page_eval(
+        &self,
+        bot: &str,
+        session: Option<String>,
+        expression: String,
+    ) -> Result<keys::EvalAnswers, String> {
+        #[cfg(test)]
+        if let Some(answers) = self.page_answers.get() {
+            return answers(session.as_deref(), &expression);
+        }
+        let rx = {
+            let guard = self.webauthn.lock().unwrap_or_else(|e| e.into_inner());
+            let handle = guard.get(bot).ok_or(
+                "Browser Box is not running or its Chrome is not connected. Open the page first.",
+            )?;
+            handle.request_evaluate(session, expression)?
+        };
+        keys::await_evaluate(rx).await
     }
 
     pub(crate) async fn fill_password(
