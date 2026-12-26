@@ -110,7 +110,7 @@ extension ChatStanding {
             if plan.isWaiting { return plan.waitingLabel(locale: L10n.renderLocale) }
             if place == .working, let intro = plan.intro { return intro }
         }
-        switch place {
+        return switch place {
         case .needsYou: L10n.tr("%@ waits for you", name)
         case .working: sentence
         case .finished, .resting: sleeping ? L10n.tr("%@ is asleep and wakes when you write", name) : L10n.tr("%@ is ready", name)
