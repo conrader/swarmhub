@@ -1,0 +1,74 @@
+# Runs the iPhone app's tests on GitHub's Mac. Only for branches named ci/mac-*; holds no secrets.
+name: Mac checks
+on:
+  push:
+    branches: ["ci/mac-*"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-refs/heads/ci/mac-base-255
+  cancel-in-progress: false
+env:
+  XC: xcodebuild -project Apps/iOS/SwarmHub.xcodeproj -scheme SwarmHub -derivedDataPath dd -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO
+  BASE: 511934c72d74a35282d9c786e0df5781b2494221
+jobs:
+  iphone-tests:
+    runs-on: xcode-27
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+      - name: Simulator
+        timeout-minutes: 8
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer; xcodebuild -version
+          D=$(xcrun simctl list devices available | grep -E "iPhone 17 \(" | head -1 | grep -oE "[0-9A-F-]{36}")
+          echo "D=$D" >> "$GITHUB_ENV"; cp .github/ZZTimeoutProbeTests.swift "$RUNNER_TEMP/"
+      - name: Released version, build
+        if: always()
+        timeout-minutes: 25
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          git fetch -q --depth=1 origin "$BASE" && git checkout -qf "$BASE" && git log --oneline -1
+          cp "$RUNNER_TEMP/ZZTimeoutProbeTests.swift" Apps/iOS/SwarmHubTests/
+          $XC -destination "id=$D" build-for-testing 2>&1 | grep --line-buffered -aE "✘|PROBE|error:|Test run with|Executed|TEST EXECUTE|BUILD" | cut -c1-500
+      - name: Released version, the tests in question
+        if: always()
+        timeout-minutes: 8
+        continue-on-error: true
+        run: |
+          $XC -destination "id=$D" -resultBundlePath b1.xcresult '-only-testing:SwarmHubTests/overlappingRefreshesCoalesceIntoASingleNetworkRoundTrip()' '-only-testing:SwarmHubTests/stopIgnoresStaleInFlightBackgroundRefresh()' '-only-testing:SwarmHubTests/switchingPairingsWhileTheNewDirectoryIsHeldIsolatesBothChats()' '-only-testing:SwarmHubTests/refreshPresenceAndHelpersDoesNotClobberNewerHelperListsFromConcurrentFullRefresh()' -only-testing:SwarmHubTests/MobileVaultTests -only-testing:SwarmHubTests/MobileModelHelperMissionTests -only-testing:SwarmHubTests/MobileBrowserBoxTests test-without-building 2>&1 | grep --line-buffered -aE "✘|PROBE|error:|Test run with|Executed|TEST EXECUTE|BUILD" | cut -c1-500
+          xcrun xcresulttool get test-results summary --path b1.xcresult | grep -E "failureText|testName|passedTests|failedTests|skippedTests" | cut -c1-700
+      - name: How long the app waits for a silent server
+        if: always()
+        timeout-minutes: 6
+        continue-on-error: true
+        run: |
+          $XC -destination "id=$D" -only-testing:SwarmHubTests/ZZTimeoutProbeTests test-without-building 2>&1 | grep --line-buffered -aE "✘|PROBE|error:|Test run with|Executed|TEST EXECUTE|BUILD" | cut -c1-500
+      - name: Build with the fixes
+        if: always()
+        timeout-minutes: 25
+        run: |
+          set -o pipefail
+          rm Apps/iOS/SwarmHubTests/ZZTimeoutProbeTests.swift
+          git checkout -qf "$GITHUB_SHA" && git log --oneline -1 && git status --short Apps | head -3
+          $XC -destination "id=$D" build-for-testing 2>&1 | grep --line-buffered -aE "✘|PROBE|error:|Test run with|Executed|TEST EXECUTE|BUILD" | cut -c1-500
+      - name: All unit and UI tests with the fixes
+        if: always()
+        timeout-minutes: 25
+        run: |
+          set -o pipefail
+          $XC -destination "id=$D" -resultBundlePath f1.xcresult test-without-building 2>&1 | grep --line-buffered -aE "✘|PROBE|error:|Test run with|Executed|TEST EXECUTE|BUILD" | cut -c1-500
+      - name: Numbers with the fixes
+        if: always()
+        timeout-minutes: 3
+        run: |
+          xcrun xcresulttool get test-results summary --path f1.xcresult | grep -E "failureText|testName|passedTests|failedTests|skippedTests" | cut -c1-700
+      - name: Released version, the slow email draft test
+        if: always()
+        timeout-minutes: 18
+        continue-on-error: true
+        run: |
+          git checkout -qf "$BASE" && git log --oneline -1
+          $XC -destination "id=$D" -resultBundlePath b2.xcresult '-only-testing:SwarmHubTests/EmailDraftCardsTests/refreshApprovalsSurfacesNon404DraftErrorsWhilePreservingApprovals()' test 2>&1 | grep --line-buffered -aE "✘|PROBE|error:|Test run with|Executed|TEST EXECUTE|BUILD" | cut -c1-500
+          xcrun xcresulttool get test-results summary --path b2.xcresult | grep -E "failureText|testName|passedTests|failedTests|skippedTests" | cut -c1-700
