@@ -77,6 +77,7 @@ pub(crate) fn routes() -> Router<Workspace> {
             post(type_totp),
         )
         .route("/api/browser-box", get(server_status).post(server_set))
+        .route("/api/browser-box/install", post(install))
         .route("/api/browser-box/bot", get(holder).post(give))
         .route("/api/browser-box/release-handoff", post(release_handoff))
 }
@@ -205,21 +206,79 @@ struct Turn {
 /// Whether the browser box is on for this server, and what it would run on (`service browser status`).
 async fn server_status(State(w): State<Workspace>) -> Json<serde_json::Value> {
     let status = super::setup::status(super::data(&w), &w.browser_boxes.folders(), w.browser_boxes.image()).await;
-    Json(with_waiting_for_person(&w, with_holder(&w, status)))
+    Json(whole(&w, status).await)
+}
+
+/// A setup status with what only the bridge knows: the install job, who has the browser, and what waits for the person.
+async fn whole(w: &Workspace, status: serde_json::Value) -> serde_json::Value {
+    let boxes = &w.browser_boxes;
+    let status = super::install::with_install(
+        &boxes.host, &boxes.job, super::data(w), &boxes.folders(), boxes.image(), status,
+    ).await;
+    with_waiting_for_person(w, with_holder(w, status))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nothing {}
+
+/// Installs what Browser Box needs on a Mac, starts it and turns the box on, as a job of the server that goes on
+/// without this request. A second request gets the job that runs. Like the switch, it is the person's: a bot has no
+/// access token.
+async fn install(State(w): State<Workspace>, Json(Nothing {}): Json<Nothing>) -> Response {
+    let conflict = |why: String| (StatusCode::CONFLICT, Json(json!({"error": why}))).into_response();
+    let boxes = &w.browser_boxes;
+    if !boxes.job.setting_up() {
+        if let Some(why) = super::install::refusal(&boxes.host, super::data(&w), &boxes.folders()).await {
+            return conflict(why);
+        }
+        match boxes.job.begin(true) {
+            Some(run) => {
+                run.step("download");
+                drop(set_up(&w, run, None, true));
+            }
+            None if boxes.job.setting_up() => {} // Another request was first.
+            None => return conflict(super::install::BUSY.into()),
+        }
+    }
+    (StatusCode::ACCEPTED, server_status(State(w)).await).into_response()
+}
+
+/// Runs the job on its own, so that it survives the app closing.
+fn set_up(
+    w: &Workspace, run: super::install::Run, daemon: Option<String>, install: bool,
+) -> tokio::task::JoinHandle<Result<serde_json::Value, String>> {
+    let w = w.clone();
+    tokio::spawn(async move {
+        let boxes = &w.browser_boxes;
+        let approval = daemon.as_deref().map_or(super::setup::RootfulApproval::None, super::setup::RootfulApproval::Status);
+        let order = super::install::Order { approval, requested: None, install };
+        let on = super::install::turn_on(
+            &boxes.host, &run, (super::data(&w), &boxes.folders(), boxes.image()), order, &mut |_| {},
+        ).await;
+        run.finish(on.as_ref().err().map(String::as_str));
+        on
+    })
 }
 
 /// Turns the box on (the same refusals as `service browser enable`, as a 409) or off.
 async fn server_set(State(w): State<Workspace>, Json(turn): Json<Turn>) -> Response {
     let (data, folders, image) = (super::data(&w), w.browser_boxes.folders(), w.browser_boxes.image());
     let done = if turn.enabled {
-        let approval = match (turn.allow_rootful, turn.daemon.as_deref()) {
-            (true, Some(daemon)) => super::setup::RootfulApproval::Status(daemon),
-            (false, None) => super::setup::RootfulApproval::None,
+        let daemon = match (turn.allow_rootful, turn.daemon) {
+            (true, Some(daemon)) => Some(daemon),
+            (false, None) => None,
             _ => return (StatusCode::CONFLICT, Json(json!({
                 "error": "Refresh Browser Box settings and confirm the current Docker daemon."
             }))).into_response(),
         };
-        super::setup::enable_selected(data, &folders, image, approval, None, &mut |_| {}).await
+        match w.browser_boxes.job.begin(true) {
+            Some(run) => set_up(&w, run, daemon, false).await
+                .unwrap_or_else(|_| Err("Setting up Browser Box was interrupted. Try again.".into())),
+            None => Err(super::install::BUSY.into()),
+        }
+    } else if w.browser_boxes.job.setting_up() {
+        Err(super::install::BUSY.into())
     } else {
         let done = super::setup::disable_with(data, &folders, image, || {
             w.browser_boxes.chrome.invalidate_pairing();
@@ -228,14 +287,18 @@ async fn server_set(State(w): State<Workspace>, Json(turn): Json<Turn>) -> Respo
         }).await;
         // Drops the records of boxes the runtime just stopped.
         w.browser_boxes.sweep(data).await;
-        done
+        w.browser_boxes.job.forget();
+        match super::setup::rest(data, false).await {
+            Ok(()) => done,
+            Err(why) => done.and(Err(why)),
+        }
     };
     match done {
         Ok(mut value) => {
             if let Some(fields) = value.as_object_mut() {
                 fields.remove("did");
             }
-            Json(with_waiting_for_person(&w, with_holder(&w, value))).into_response()
+            Json(whole(&w, value).await).into_response()
         }
         Err(why) => (StatusCode::CONFLICT, Json(json!({"error":why}))).into_response(),
     }

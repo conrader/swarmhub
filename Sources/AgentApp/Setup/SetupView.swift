@@ -5,6 +5,7 @@ import SwiftUI
 /// wizard: where bots run, Connect, the server's AIs, the main bot and the optional bots. Back and Cancel on every step; closing the
 /// window counts as Cancel. Return goes on when the step is complete, Escape closes, and only the last button saves the bot
 /// (`AppStore.commitSetupWizard`): it then closes the window on the main bot's chat, with the keyboard in its composer.
+/// Where the server can give the bots a browser and has none on, the window stays for that one optional offer.
 struct SetupView: View {
     static let windowID = "setup"
     @EnvironmentObject private var store: AppStore
@@ -35,6 +36,8 @@ struct SetupView: View {
     /// The project servers of the server being set up, read with the access key Test used; a render passes a state in.
     @State private var projects: HerdrProjectsModel?
     var presetProjects: HerdrProjectsModel?
+    /// The browser of the server being set up, read quietly once Connect reached it; offered when the bots are saved.
+    @State private var browser: BrowserBoxSwitch?
     /// A render of a step that scrolls can ask for a taller window, so all of the step is in the picture.
     var presetHeight: CGFloat?
 
@@ -75,7 +78,7 @@ struct SetupView: View {
         .onChange(of: flow.herdrFailure) { _, reason in
             if let reason { AccessibilityNotification.Announcement(reason).post() }
         }
-        .onChange(of: flow.herdrServer) { _, _ in unavailableAIMutations = [] }
+        .onChange(of: flow.herdrServer) { _, server in unavailableAIMutations = []; readBrowser(on: server) }
         .onChange(of: flow.step, initial: true) { _, step in
             readProjects(step); progressFocused = true
             if step == .ais, preset == nil { readAIs() }
@@ -123,6 +126,10 @@ struct SetupView: View {
             if let model = presetProjects ?? projects {
                 SetupProjectsStep(flow: $flow, model: model)
             }
+        case .browser:
+            if let browser, let server = flow.herdrServer {
+                SetupBrowserStep(model: browser, server: server, store: store, main: flow.mainBotName)
+            }
         }
     }
 
@@ -143,8 +150,10 @@ struct SetupView: View {
     /// Closes this window: through SwiftUI, and directly when it is still there a moment later.
     private func closeWindow() {
         dismiss()
-        DispatchQueue.main.async { NSApp?.windows.first { $0.isVisible && $0.title == SetupCopy.windowTitle }?.close() }
+        DispatchQueue.main.async { setupWindow?.close() }
     }
+
+    private var setupWindow: NSWindow? { NSApp?.windows.first { $0.isVisible && $0.title == SetupCopy.windowTitle } }
 
     /// Back on the left, the step dots in the middle, Cancel and the default button (Return) on the right.
     private var footer: some View {
@@ -157,7 +166,10 @@ struct SetupView: View {
                         .disabled(flow.localSetup?.isInstalling == true || flow.aiMutationWorking)
                 }
                 Spacer()
-                Button(SetupCopy.cancel, action: cancel).keyboardShortcut(.cancelAction).disabled(flow.localSetup?.isInstalling == true)
+                // The browser is offered after everything is saved: there is nothing left to cancel.
+                if flow.step != .browser {
+                    Button(SetupCopy.cancel, action: cancel).keyboardShortcut(.cancelAction).disabled(flow.localSetup?.isInstalling == true)
+                }
                 switch flow.step {
                 case .welcome:
                     Button(WizardCopy.next, action: pickPlace).buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
@@ -230,6 +242,8 @@ struct SetupView: View {
                     .buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
                 case .projects:
                     Button(failure == nil ? (flow.mainProjects.isEmpty ? "Finish without projects" : finishTitle) : "Retry saving bot", action: finishWizard).buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
+                case .browser:
+                    if let browser { SetupBrowserFooter(model: browser, close: closeWindow) }
                 }
             }.controlSize(.large)
         }
@@ -247,7 +261,7 @@ struct SetupView: View {
     private func restart() {
         cancelLocalDownload()
         abandonHerdr()
-        flow = preset ?? SetupFlow(); testing = presetTesting; failure = nil; finished = false; projects = nil; aiSignIn = nil
+        flow = preset ?? SetupFlow(); testing = presetTesting; failure = nil; finished = false; projects = nil; browser = nil; aiSignIn = nil
         savedHostID = preset == nil && store.herdrConfigured ? store.theHerdrServer.id : nil
         if preset == nil, savedHostID == nil, !store.hasRealBots {
             flow = FirstRun.resume(in: store.defaults)
@@ -262,6 +276,18 @@ struct SetupView: View {
         guard step == .projects, projects == nil, presetProjects == nil, let server = flow.herdrServer else { return }
         let key = flow.herdrKey, store = store
         projects = HerdrProjectsModel { try store.herdrClient(for: server, token: key) }
+    }
+
+    /// Asks the connected server once, beside the other steps, whether its bots could have a browser. No answer, an
+    /// older server or a browser that is on already: nothing is offered and nothing waits.
+    private func readBrowser(on server: HerdrServer?) {
+        browser = nil
+        guard preset == nil, let server else { return }
+        let key = flow.herdrKey, store = store, model = BrowserBoxSwitch()
+        model.client = { try store.herdrClient(for: server, token: key) }
+        model.installPlace = BrowserBoxSwitch.installPlace(for: server)
+        browser = model
+        Task { await model.readOffer() }
     }
 
     private func cancel() { cancelLocalDownload(); FirstRun.dismissed(store.defaults, hasBots: FirstRun.hasRealAgents(store.bots)); abandonHerdr(); dismiss() }
@@ -628,7 +654,11 @@ struct SetupView: View {
                                                    projects: flow.step == .projects ? flow.mainProjects : [])
             finished = true
             store.open(main); store.composerFocus = main.id
-            showMainWindow(); closeWindow()
+            showMainWindow()
+            guard browser?.offersInSetupWindow == true else { closeWindow(); return }
+            // The main bot's chat is open behind; this window keeps only the offer.
+            flow.offerBrowser()
+            DispatchQueue.main.async { setupWindow?.makeKeyAndOrderFront(nil) }
         } catch { failure = SetupCopy.failed }
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "swarmhub-herdr"
-version = "0.2.177"
+version = "0.2.178"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -35,6 +35,8 @@ rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
+# Unpacks the pinned Lima and Docker CLI archives of the browser box on a Mac (`browser_box::own_docker`).
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "process", "sync", "time"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }

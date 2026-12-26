@@ -170,6 +170,10 @@ pub(crate) fn standing(
 /// When a bot shows its plan in the chat (`turn_steps`).
 const STEPS: &str = "- Work with 3+ parts or over a minute: first show a plan with MCP `steps` (`bot steps`), plainly, in the language of the person's last message. Tick only what is done.\n";
 
+/// When the main bot offers the person a bot of its own for a new topic, and when it keeps quiet about it. Part of
+/// its initiative, so the person's switch turns it off. Every byte here leaves less room for its mission journal.
+const NEW_BOT_OFFER: &str = "- When the person brings up a genuinely new, distinct, ongoing topic, project or workflow no bot covers, answer first, then ask whether to create a dedicated bot for it and say why it is worth it: clean, isolated context and memory; own workspace, permissions and schedule; parallel background work without cluttering this chat. Never for quick one-off questions; at most once per topic; after a no or no answer, drop it for good. Only on a yes, create it right away with `bot_create`.";
+
 /// What a bot's agent reads once, with its first task: how to behave towards the person, and the commands.
 /// Kept free of volatile per-launch state (active/sleeping peers, Browser Box holder, standing mission)
 /// so Standing instructions + `notes::standing_with_playbooks` stay byte-identical across rotated sessions
@@ -238,7 +242,7 @@ pub(crate) fn standing_with_playbooks(
         note.push_str(&format!("\n- Jobs: `{cmd} bot job submit KEY -`, `bot job review -`, `bot completion inbox`, `bot completion ack JOB:ATTEMPT`, `{cmd} bot park file ID -`. Escalate at the limit."));
     }
     if bot.main {
-        note.push_str(&format!("\n- When the person directly asks you to create a bot and does not require prior confirmation (honoring any confirmation-first policy in your instructions), create it immediately via MCP `bot_create` or `{cmd} bot create NAME --instructions TEXT` (no separate approval card)."));
+        note.push_str(&format!("\n- When the person directly asks you to create a bot, create it immediately via MCP `bot_create` or `{cmd} bot create NAME --instructions TEXT` (no separate approval card), unless your instructions say to confirm first."));
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
         note.push_str(&format!("\n- You can inspect and update any bot's settings (MCP bot_settings_show / bot_settings_models / bot_settings_set or `{cmd} bot settings show|models|set ...`), renew a bot's idle session (MCP bot_session_renew or `{cmd} bot renew BOT`), and manage integration rights for Gmail, Google Drive, Google Calendar, WhatsApp, Telegram, LINE, and WeChat (MCP bot_rights_show / bot_rights_set or `{cmd} bot rights show|set ...`)."));
         note.push_str(&format!("\n- When the person asks you to review, approve, or dismiss pending SwarmHub Inbox items (email drafts, skill/memory/note proposals, open bot cards), use MCP `inbox_list` / `inbox_approve` / `inbox_dismiss` or `{cmd} bot inbox list|approve|dismiss ...`."));
@@ -251,6 +255,8 @@ pub(crate) fn standing_with_playbooks(
     if bot.main && bot.takes_initiative {
         note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent stuck at a prompt, a helper that stopped silent, an unaccepted hand-off, an unreachable server, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply Effective Permissions, coordinate one owner and report the verified result. Only one bot asks the person per decision: never duplicate a peer's `choices` card; tell the peer when you put it in your chat.");
         note.push_str("\n- Proactively look for ways to improve how work gets done here (bot splits, check-ins, automation): change SwarmHub-internal settings that send nothing yourself (a ruling); propose the rest.");
+        note.push('\n');
+        note.push_str(NEW_BOT_OFFER);
         if connected_ais.len() >= 2 {
             let ais = connected_ais.iter().map(|name| line(name)).collect::<Vec<_>>().join(", ");
             note.push_str(&format!(
@@ -780,18 +786,30 @@ pub(crate) fn main_note_lines(note: &str) -> Option<Vec<String>> {
         .collect()
 }
 
+/// Whether a reply is the quiet answer and not one word more. A reply that adds why there is nothing to tell is
+/// quiet too (`is_quiet`), but it says something, so the chat keeps it.
+pub(crate) fn says_only_quiet(reply: &str) -> bool {
+    // Most replies are longer than the answer with any marks around it, and are not looked at.
+    reply.len() <= 80 && is_quiet(reply) && plain(reply) == QUIET.to_lowercase()
+}
+
 /// Whether a reply to a recurring check-in says that there is nothing to tell.
 pub(crate) fn is_quiet(reply: &str) -> bool {
-    let plain: String = reply
+    let plain = plain(reply);
+    let quiet = QUIET.to_lowercase();
+    plain == quiet || (plain.starts_with(&quiet) && reply.chars().count() <= 80)
+}
+
+/// The words of a reply in lower case, without marks.
+fn plain(reply: &str) -> String {
+    reply
         .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_lowercase();
-    let quiet = QUIET.to_lowercase();
-    plain == quiet || (plain.starts_with(&quiet) && reply.chars().count() <= 80)
+        .to_lowercase()
 }
 
 #[cfg(test)]
@@ -966,6 +984,48 @@ mod tests {
         assert!(all[0].main && main.contains(line));
         let other = standing(&all[1], "swarmhub-herdr", false, Autonomy::Balanced, &[]);
         assert!(!other.contains("fleet note"));
+    }
+
+    #[test]
+    fn the_main_bot_offers_a_dedicated_bot_for_a_new_ongoing_topic_without_nagging() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let all: Vec<Bot> = ["Jarvis", "Infra"].iter().map(|name| testing::bot(&history, name)).collect();
+        assert!(all[0].main && all[0].takes_initiative && !all[1].main);
+        for level in [Autonomy::Careful, Autonomy::Balanced, Autonomy::Full] {
+            let main = standing(&all[0], "swarmhub-herdr", true, level, &["Claude".into(), "Codex".into()]);
+            let offers: Vec<_> = main.lines().filter(|line| line.contains("a dedicated bot for it")).collect();
+            assert_eq!(offers, [NEW_BOT_OFFER], "{level:?}");
+            for said in [
+                // When: a new lasting topic of the person's that no bot has yet, and after the answer itself.
+                "When the person brings up a genuinely new, distinct, ongoing topic, project or workflow no bot covers",
+                "answer first, then ask whether to create a dedicated bot for it",
+                // Why it is worth it.
+                "say why it is worth it",
+                "clean, isolated context and memory",
+                "own workspace, permissions and schedule",
+                "parallel background work without cluttering this chat",
+                // When not.
+                "Never for quick one-off questions",
+                "at most once per topic",
+                "after a no or no answer, drop it for good",
+                // Nothing is created before the yes, and nothing more is asked after it.
+                "Only on a yes, create it right away with `bot_create`",
+            ] {
+                assert!(offers[0].contains(said), "{level:?} {said}");
+            }
+            // A bot the person asks for is still created at once, or confirmed first where they want that.
+            assert!(main.contains("When the person directly asks you to create a bot, create it immediately via MCP `bot_create` or `swarmhub-herdr bot create NAME --instructions TEXT` (no separate approval card), unless your instructions say to confirm first."));
+            assert!(crate::core::validate_task(&main).is_ok());
+            // Only the main bot can create bots, so no other bot offers one.
+            let other = standing(&all[1], "swarmhub-herdr", true, level, &[]);
+            assert!(!other.contains("a dedicated bot for it") && !other.contains("bot_create"), "{level:?}");
+            // A main bot whose initiative the person turned off offers nothing, but creates what they ask for.
+            let quiet = Bot { takes_initiative: false, ..all[0].clone() };
+            let quiet = standing(&quiet, "swarmhub-herdr", true, level, &[]);
+            assert!(!quiet.contains("a dedicated bot for it") && quiet.contains("`bot_create`"), "{level:?}");
+        }
+        // It is read at every start and shares one task with the main bot's mission journal.
+        assert!(NEW_BOT_OFFER.len() <= 500, "{} bytes", NEW_BOT_OFFER.len());
     }
 
     #[test]
@@ -1242,6 +1302,17 @@ mod tests {
             "Nothing to report on the build, but the deploy failed twice and somebody should look at the logs soon.",
         ] {
             assert!(!is_quiet(loud), "{loud}");
+            assert!(!says_only_quiet(loud), "{loud}");
+        }
+        for only in ["NOTHING TO REPORT", "nothing to report.", "**Nothing to report**", " `NOTHING TO REPORT` \n"] {
+            assert!(says_only_quiet(only), "{only}");
+        }
+        for more in [
+            "Nothing to report: the flag file is not there yet.",
+            "NOTHING TO REPORT\n\nThe deploy failed.",
+            "Nothing to report 2",
+        ] {
+            assert!(!says_only_quiet(more), "{more}");
         }
     }
 

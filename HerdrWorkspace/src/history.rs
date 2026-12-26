@@ -1062,6 +1062,25 @@ impl History {
         Ok(chronological_page_with_limit(items, limit))
     }
 
+    /// The rows a quiet turn took out of the conversation, with no text, oldest first: those among the session's
+    /// newest 200 rows up to `through`. A reader that holds one of them drops it on receiving it like this.
+    pub(crate) fn withdrawn(
+        db: &Connection,
+        core: &str,
+        address: &str,
+        created: u64,
+        through: i64,
+    ) -> rusqlite::Result<Vec<Item>> {
+        db.prepare_cached(
+            "SELECT j.id,j.kind,j.state,'',NULL,j.at_ms,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+             FROM (SELECT id FROM journal WHERE core_id=?1 AND address=?2 AND created_ms=?3 AND id<=?4
+                   ORDER BY id DESC LIMIT 200) recent
+             CROSS JOIN quiet_turns q ON q.id=recent.id CROSS JOIN journal j ON j.id=q.id ORDER BY j.id",
+        )?
+        .query_map(params![core, address, created, through], item)?
+        .collect()
+    }
+
     pub fn direct_thread(
         db: &Connection,
         core: &str,
@@ -1744,14 +1763,15 @@ impl History {
     }
 
     fn expire_stale_person_pending_at(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
-        // A message held for an open window waits as long as that window is there.
-        const EXPIRED: &str = "(bot_message=0 AND state = 'pending' AND created_at_ms <= ?1
+        // A message held because no message box was seen waits as long as its session is there.
+        let holds = crate::bots::desk::HOLDS.join("','");
+        let expired = format!("(bot_message=0 AND state = 'pending' AND created_at_ms <= ?1
                 AND NOT EXISTS (SELECT 1 FROM journal held WHERE held.id=person_pending.task
-                    AND held.detail='Waiting for a window in the bot session to be closed.'))
-            OR (state = 'delivering' AND COALESCE(claimed_at_ms, created_at_ms) <= ?2)";
+                    AND held.detail IN ('{holds}')))
+            OR (state = 'delivering' AND COALESCE(claimed_at_ms, created_at_ms) <= ?2)");
         let waiting_cutoff = now_ms.saturating_sub(Self::PERSON_PENDING_TTL_MS);
         let delivery_cutoff = now_ms.saturating_sub(Self::PERSON_DELIVERING_TTL_MS);
-        if !db.prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM person_pending WHERE {EXPIRED})"))?
+        if !db.prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM person_pending WHERE {expired})"))?
             .query_row(params![waiting_cutoff, delivery_cutoff], |row| row.get::<_, bool>(0))?
         {
             return Ok(0);
@@ -1760,7 +1780,7 @@ impl History {
         // Recheck under the write lock so a concurrent claim or release uses the current state.
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
         tx.prepare_cached(&format!(
-            "WITH expired AS (SELECT task, state FROM person_pending WHERE {EXPIRED})
+            "WITH expired AS (SELECT task, state FROM person_pending WHERE {expired})
              UPDATE journal
              SET state = CASE expired.state WHEN 'pending' THEN 'not_sent' ELSE 'unconfirmed' END,
                  client_message_id = CASE expired.state WHEN 'pending' THEN NULL ELSE client_message_id END,
@@ -1772,7 +1792,7 @@ impl History {
         .execute(params![waiting_cutoff, delivery_cutoff])?;
         let count = tx.prepare_cached(&format!(
             "UPDATE person_pending SET state = 'failed', finished_ms = ?3, prompt = ''
-             WHERE {EXPIRED}"
+             WHERE {expired}"
         ))?
         .execute(params![waiting_cutoff, delivery_cutoff, now_ms])?;
         tx.commit()?;
@@ -2350,6 +2370,7 @@ pub(crate) fn migrate(
     metadata.execute_batch(include_str!("migrate-turn-steps.sql"))?;
     metadata.execute_batch(include_str!("migrate-dialogs.sql"))?;
     metadata.execute_batch(include_str!("migrate-trigger-refusals.sql"))?;
+    metadata.execute_batch(include_str!("migrate-quiet-turns.sql"))?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;
     // Idempotent burst membership schema and hot-path indexes.
@@ -3294,6 +3315,7 @@ fn publish_reply_with_links(
         if stale {
             return Ok((true, Some(reply_id)));
         }
+        let _ = crate::bots::quiet_turns::settle(db, launch_key, reply_id, clean_text);
         // Salvage writes directly to the journal. Record positive evidence
         // for finish_state only when a final reply wins the launch race.
         let pending_review: Option<i64> = db.query_row(
@@ -4335,6 +4357,23 @@ mod tests {
             .query_row("SELECT state FROM journal WHERE id = ?1", [task], |r| r.get(0))
             .unwrap();
         assert_eq!(state, "unconfirmed");
+    }
+
+    #[test]
+    fn a_message_held_for_its_message_box_never_expires_in_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let agent: Terminal =
+            serde_json::from_value(serde_json::json!({"state":"live","address":"t1","created_ms":10})).unwrap();
+        let mut details: Vec<Option<&str>> = crate::bots::desk::HOLDS.into_iter().map(Some).collect();
+        details.push(None);
+        for detail in &details {
+            let (task, _) = history.start_task("core", &agent, "Held msg", None, false, &[]).unwrap();
+            history.enqueue_person_pending(None, "core", &agent, task, "Held msg").unwrap();
+            history.db().unwrap().execute("UPDATE journal SET detail=?2 WHERE id=?1", params![task, detail]).unwrap();
+        }
+        let later = now() + History::PERSON_PENDING_TTL_MS + 1_000;
+        assert_eq!(History::expire_stale_person_pending_at(&history.db().unwrap(), later).unwrap(), 1);
     }
 
     #[test]

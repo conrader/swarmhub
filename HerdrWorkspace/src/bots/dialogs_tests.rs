@@ -296,7 +296,7 @@ async fn a_restart_during_an_answer_never_presses_twice_and_held_messages_go_out
     let agent = fleet.w.core.agent("t9", 42).await.unwrap();
     for text in ["first follow-up", "second follow-up"] {
         let (record, _) = fleet.history.start_task("core", &agent, text, None, false, &[]).unwrap();
-        assert!(crate::deliver_or_hold(&fleet.w, "core", &agent, record, text.into()).await.unwrap());
+        assert!(crate::deliver_or_hold(&fleet.w, "core", &agent, record, text.into()).await.unwrap().is_some());
     }
     // The server stopped after it took the id.
     fleet
@@ -321,6 +321,42 @@ async fn a_restart_during_an_answer_never_presses_twice_and_held_messages_go_out
     }
     let sent = fleet.sends.lock().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_owned()).collect::<Vec<_>>().join("\n");
     assert!(sent.find("first follow-up").unwrap() < sent.find("second follow-up").unwrap(), "{sent}");
+}
+
+/// A working helper whose screen could not be read for a moment: its follow-ups do not wait for the turn's end.
+#[tokio::test(flavor = "multi_thread")]
+async fn follow_ups_held_for_an_unread_screen_go_into_the_running_turn_in_order() {
+    let fleet = fleet(BOX);
+    fleet.set("status", json!({"state": "working"}));
+    fleet.set("test_torn", json!(true));
+    let agent = fleet.w.core.agent("t9", 42).await.unwrap();
+    let texts = ["first follow-up", "second follow-up", "third follow-up"];
+    for text in texts {
+        let (record, _) = fleet.history.start_task("core", &agent, text, None, false, &[]).unwrap();
+        let held = crate::deliver_or_hold(&fleet.w, "core", &agent, record, text.into()).await.unwrap();
+        assert_eq!(held, Some(desk::SCREEN_WAIT), "{text}");
+    }
+    assert!(fleet.sends.lock().unwrap().is_empty());
+
+    fleet.set("test_torn", json!(false));
+    desk::watch_at(&fleet.w, &mut desk::Seen::default(), now() + 60_000).await;
+    let pending = || crate::History::pending_person_messages(&fleet.history.db().unwrap()).unwrap();
+    while let Some(message) = pending().into_iter().next() {
+        assert!(desk::deliver_person(&fleet.w, &message).await, "the helper is still working");
+    }
+    {
+        let sends = fleet.sends.lock().unwrap();
+        assert_eq!(sends.len(), 3);
+        for (call, text) in sends.iter().zip(texts) {
+            assert!(call["text"].as_str().unwrap().contains(text), "{call}");
+        }
+    }
+
+    // One that was queued for the end of the turn still waits for it.
+    let (record, _) = fleet.history.start_task("core", &agent, "after the turn", None, false, &[]).unwrap();
+    fleet.history.enqueue_person_pending(None, "core", &agent, record, "after the turn").unwrap();
+    assert!(!desk::deliver_person(&fleet.w, &pending()[0]).await);
+    assert_eq!(fleet.sends.lock().unwrap().len(), 3);
 }
 
 /// Two dialogs one after the other in the same turn: the note about the first goes, the second gets its own.

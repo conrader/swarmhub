@@ -2801,10 +2801,10 @@ pub(crate) fn floor(ctx: &Ctx<'_>, key: &str) -> rusqlite::Result<()> {
 }
 
 /// What the workspace typed as the task with this journal row.
-struct Typed {
-    task: i64,
+pub(super) struct Typed {
+    pub(super) task: i64,
     uncertain: bool,
-    outbox: i64,
+    pub(super) outbox: i64,
     cause: String,
     message: Option<i64>,
     checkin: Option<i64>,
@@ -2814,31 +2814,37 @@ struct Typed {
     mission: Option<i64>,
 }
 
-/// A reply the agent of `bot` saved (journal row `reply`, for the launch `key`). This is where a turn the
-/// workspace started ends:
-/// - blocks in the reply that address another bot are passed on as messages;
-/// - a turn that another bot's ask or hand-off started and that ended with it still open gets one reminder;
-/// - a recurring check-in that reports nothing leaves nothing;
-/// - anything else the bot wrote after something the workspace typed is put into its history as what it said.
-///   The row carries the reply's journal id, so an app that followed the same turn shows it once.
-pub(crate) fn on_reply(
-    ctx: &Ctx<'_>,
-    bot: &Bot,
-    key: &str,
-    reply: i64,
-    text: &str,
-) -> rusqlite::Result<()> {
-    let db = ctx.db;
-    // Automatic choice defaults are disabled (no-op).
-    super::card_defaults::record_isolated(ctx, bot, key, reply, text);
-    // Every card of the reply is open until it is answered, replaced, out of date or withdrawn (`card_life`).
-    super::card_life::record_isolated(ctx, bot, key, reply, text);
+/// What was typed into the turn that a reply ends.
+pub(super) struct Turn {
+    /// The journal rows of its tasks, oldest first.
+    tasks: Vec<i64>,
+    /// Those of them the workspace typed.
+    pub(super) typed: Vec<Typed>,
+    newest_person_task: bool,
+}
+
+impl Turn {
+    /// The newest thing typed before the reply came from the workspace, so the reply is the bot speaking by itself.
+    fn ours(&self) -> bool {
+        self.typed.last().is_some_and(|item| Some(&item.task) == self.tasks.last())
+    }
+
+    /// Nothing the person wrote is part of the turn at all.
+    pub(super) fn only_ours(&self) -> bool {
+        self.ours() && self.typed.len() == self.tasks.len()
+    }
+}
+
+/// The turn that ends with the reply `reply` of the launch `key`. `past`: the reply is an old one, and a Stop
+/// after it has no say in where its turn began.
+pub(super) fn turn(db: &Connection, key: &str, reply: i64, past: bool) -> rusqlite::Result<Turn> {
     // The turn that ends with this reply began after the reply before it, or after the person's last Stop.
     let previous: i64 = db.query_row(
         "SELECT max(coalesce((SELECT max(id) FROM journal WHERE reply_for=?1 AND kind='reply' AND id<?2
                                 AND answers_task IS NULL AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice' AND detail IS NOT 'whatsapp_draft' AND detail IS NOT 'telegram_draft' AND detail IS NOT 'line_draft' AND detail IS NOT 'wechat_draft' AND detail IS NOT 'messenger_draft'),0),
-                    coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='floor:'||?1),0))",
-        params![key, reply],
+                    coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='floor:'||?1
+                                AND (NOT ?3 OR CAST(value AS INTEGER)<?2)),0))",
+        params![key, reply, past],
         |row| row.get(0),
     )?;
     let tasks: Vec<i64> = db
@@ -2885,10 +2891,31 @@ pub(crate) fn on_reply(
             typed.push(item);
         }
     }
-    // `ours`: the newest thing typed before this reply came from the workspace, so the reply is the bot speaking
-    // by itself. `only_ours`: nothing the person wrote is part of the turn at all.
-    let ours = typed.last().is_some_and(|item| Some(&item.task) == tasks.last());
-    let only_ours = ours && typed.len() == tasks.len();
+    Ok(Turn { tasks, typed, newest_person_task })
+}
+
+/// A reply the agent of `bot` saved (journal row `reply`, for the launch `key`). This is where a turn the
+/// workspace started ends:
+/// - blocks in the reply that address another bot are passed on as messages;
+/// - a turn that another bot's ask or hand-off started and that ended with it still open gets one reminder;
+/// - a recurring check-in or a trigger wake that reports nothing leaves nothing (`quiet_turns`);
+/// - anything else the bot wrote after something the workspace typed is put into its history as what it said.
+///   The row carries the reply's journal id, so an app that followed the same turn shows it once.
+pub(crate) fn on_reply(
+    ctx: &Ctx<'_>,
+    bot: &Bot,
+    key: &str,
+    reply: i64,
+    text: &str,
+) -> rusqlite::Result<()> {
+    let db = ctx.db;
+    // Automatic choice defaults are disabled (no-op).
+    super::card_defaults::record_isolated(ctx, bot, key, reply, text);
+    // Every card of the reply is open until it is answered, replaced, out of date or withdrawn (`card_life`).
+    super::card_life::record_isolated(ctx, bot, key, reply, text);
+    let turn = turn(db, key, reply, false)?;
+    let (ours, only_ours) = (turn.ours(), turn.only_ours());
+    let Turn { tasks, typed, newest_person_task } = turn;
     let newest = typed.last();
     let visible = blocks::visible(text);
     if let Some(task) = tasks.last() {
@@ -3078,6 +3105,8 @@ pub(crate) fn on_reply(
         )?;
         let _ = super::todos::on_helper_followup_replied(db, item.outbox, ctx.now)?;
     }
+    // Marked when the reply was saved. Asked again, because what rode with the task may be known only now.
+    let hidden = super::quiet_turns::settle(db, key, reply, text)?;
     let mut quiet = false;
     if let Some(checkin) = typed.iter().rev().find_map(|typed| typed.checkin) {
         quiet = only_ours && newest.is_some_and(|typed| typed.quiet) && notes::is_quiet(&visible);
@@ -3100,7 +3129,7 @@ pub(crate) fn on_reply(
         entry(ctx, &bot.id, "said", prose, About { journal: Some(reply), ..About::default() }, true, true)?;
         return goal_news(ctx);
     }
-    if quiet || (visible.is_empty() && blocks::blocks(text).is_empty()) {
+    if quiet || hidden || (visible.is_empty() && blocks::blocks(text).is_empty()) {
         return goal_news(ctx);
     }
     if !ours {
@@ -3904,6 +3933,7 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
         .prepare_cached(&format!(
             "SELECT id,bot,kind,text,at_ms,unread,notify,code,journal,checkin,promise,message,final_status_work,final_status_by FROM bot_history
              WHERE id>?1 AND id<?2 AND {scope} AND {kind_filter}
+               AND (journal IS NULL OR journal NOT IN (SELECT id FROM quiet_turns))
              ORDER BY id {} LIMIT ?5",
             if newest_first { "DESC" } else { "ASC" }
         ))?

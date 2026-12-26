@@ -1142,13 +1142,9 @@ async fn manage(
             }
             let next = next_step(&name);
             Ok(Reply {
-                text: if held {
-                    format!(
-                        "Held for {name}, not typed: a window or prompt is open in its terminal ({}). It is typed by itself, in order, when the message box is back. Do not send it again. {next}",
-                        terminal.address
-                    )
-                } else {
-                    format!("Sent to {name}. {next}")
+                text: match held {
+                    Some(why) => format!("{} {next}", held_text(&name, &terminal.address, why)),
+                    None => format!("Sent to {name}. {next}"),
                 },
                 ..Reply::default()
             })
@@ -1180,6 +1176,22 @@ async fn manage(
                 ..Reply::default()
             })
         }
+    }
+}
+
+/// What the sender of a held follow-up reads. Only a window that was seen is called one.
+fn held_text(name: &str, address: &str, why: &str) -> String {
+    use crate::bots::desk::{BLOCKED_WINDOW_WAIT, SCREEN_WAIT};
+    match why {
+        BLOCKED_WINDOW_WAIT => format!(
+            "Held for {name}, not typed: a window or prompt is open in its terminal ({address}). It is typed by itself, in order, when the message box is back. Do not send it again."
+        ),
+        SCREEN_WAIT => format!(
+            "Held for {name}, not typed yet: the message box in its terminal ({address}) could not be seen just now, which happens while the computer is busy. No window was seen. SwarmHub looks again within seconds and types the message by itself, in order, also while {name} is working. Do not send it again."
+        ),
+        _ => format!(
+            "Held for {name}, not typed yet: an earlier message to it is still waiting. This one is typed by itself right after it. Do not send it again."
+        ),
     }
 }
 
@@ -3683,6 +3695,16 @@ pub(crate) async fn listing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_follow_up_names_a_window_only_when_one_was_seen() {
+        use crate::bots::desk::{BLOCKED_WINDOW_WAIT, QUEUE_WAIT, SCREEN_WAIT};
+        assert!(held_text("sub", "t9", BLOCKED_WINDOW_WAIT).contains("a window or prompt is open in its terminal (t9)"));
+        for why in [SCREEN_WAIT, QUEUE_WAIT] {
+            let text = held_text("sub", "t9", why);
+            assert!(!text.contains("is open") && text.contains("Do not send it again."), "{text}");
+        }
+    }
 
     #[test]
     fn codex_effort_overrides_each_global_tier_only_for_the_owning_bots_coding_helpers() {

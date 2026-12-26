@@ -28,9 +28,12 @@ use tokio::time::{Instant, sleep};
 
 /// The note a launch that collects results gives its agent.
 pub(crate) const RESULTS_HINT: &str = "To share a finished file, move it into the folder named by the SWARMHUB_RESULTS environment variable after writing it. SwarmHub will add it to this conversation.";
-/// Rows of agents that wait for their first message: left out wherever a conversation is listed.
+/// The rows a person reads. Left out wherever a conversation is listed: rows of agents that wait for their first
+/// message, and turns that told the person nothing (`bots::quiet_turns`). Both sides compare the journal's id
+/// alone, which SQLite does in the index, before it reads the row.
 pub(crate) const SHOWN: &str =
-    "journal.id NOT IN (SELECT launch FROM warm_launches WHERE first_task_ms IS NULL)";
+    "journal.id NOT IN (SELECT launch FROM warm_launches WHERE first_task_ms IS NULL)
+     AND journal.id NOT IN (SELECT id FROM quiet_turns)";
 /// What a refused task says its reason is, in `kind`.
 pub(crate) const NOT_READY: &str = "not_ready";
 

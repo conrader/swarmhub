@@ -261,7 +261,7 @@ async fn set_turn_transport(
 }
 
 /// The directory as the app reads it: every bot with its counts, the main bot, the settings.
-fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
+pub(super) fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
     directory_inner(db, None)
 }
 
@@ -525,6 +525,8 @@ fn agents_by_bot(
 }
 
 /// Newest non-helper conversation line (`task`/`reply`) in `journal` for one candidate `agent` name of `bot`.
+/// A turn that told the person nothing is no line, and a recurring check-in is none while its answer is awaited:
+/// it would move the bot up for a minute every time it fires. One that got no answer is a line again.
 fn newest_said_for_agent(
     db: &rusqlite::Connection,
     agent: &str,
@@ -536,6 +538,9 @@ fn newest_said_for_agent(
          FROM journal j
          WHERE j.agent = ?1
            AND j.kind IN ('task', 'reply')
+           AND j.id NOT IN (SELECT id FROM quiet_turns)
+           AND NOT EXISTS (SELECT 1 FROM bot_outbox o
+                           WHERE o.task = j.id AND o.checkin IS NOT NULL AND o.quiet = 1 AND o.outcome IS NULL)
            AND (j.parent_bot_id IS NULL OR j.parent_bot_id = ?2)
            AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)
            AND (j.reply_for IS NULL OR NOT EXISTS (
