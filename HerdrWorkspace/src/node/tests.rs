@@ -51,16 +51,16 @@ fn fixture() -> tempfile::TempDir {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     init(path).unwrap();
     // Fresh throwaway CA, same-CA unpinned leaf, and an unrelated client root. The openssl of macOS signs with
-    // SHA-1 unless told otherwise.
+    // SHA-1 and spells the curve out unless told otherwise.
     let output=std::process::Command::new("sh").current_dir(path).arg("-ec").arg(r#"
 umask 077
 for ca in ca rogue; do
-    openssl req -x509 -sha256 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=$ca -keyout $ca.key -out $ca.pem
+    openssl req -x509 -sha256 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -pkeyopt ec_param_enc:named_curve -nodes -days 1 -subj /CN=$ca -keyout $ca.key -out $ca.pem
 done
 for name in server client other rsi untrusted; do
     ca=ca
     if [ "$name" = untrusted ]; then ca=rogue; fi
-    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=$name -keyout $name.key -out req
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -pkeyopt ec_param_enc:named_curve -nodes -subj /CN=$name -keyout $name.key -out req
     printf "subjectAltName=IP:127.0.0.1\n" > ext
     openssl x509 -req -sha256 -in req -CA $ca.pem -CAkey $ca.key -CAcreateserial -days 1 -extfile ext -out $name.pem
 done
