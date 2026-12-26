@@ -113,7 +113,7 @@ import Testing
     #expect(pane.contains("@AppStorage(AppIconAppearance.preferenceKey) private var appIcon = AppIconAppearance.defaultPreference"))
     let theme = try #require(pane.range(of: "ThemeTile(value: value")), appIcon = try #require(pane.range(of: "SegmentedChoice(title: SimpleCopy.appIcon"))
     let accent = try #require(pane.range(of: "SettingsControlRow(title: SimpleCopy.accent,"))
-    #expect(theme.upperBound < appIcon.lowerBound && appIcon.upperBound < accent.lowerBound, "Theme, App icon, Accent")
+    #expect(theme.upperBound < accent.lowerBound && accent.upperBound < appIcon.lowerBound, "One card: Theme, Accent, App icon")
     // The app's own two-part choice, whose chosen half is filled with the accent and ticked (`SegmentedChoice`).
     #expect(pane.contains(#"SegmentedChoice(title: SimpleCopy.appIcon, options: [("Light", SimpleCopy.light), ("Dark", SimpleCopy.dark)], selection: $appIcon)"#))
     #expect(SimpleCopy.appIcon == "App icon" && SimpleCopy.all.contains(SimpleCopy.appIcon))
