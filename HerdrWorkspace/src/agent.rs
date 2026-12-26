@@ -704,7 +704,7 @@ fn turn_off_setup_offer(settings: &mut serde_json::Value) {
 const STATUS_LINE_ENV: &str = "SWARMHUB_CLAUDE_STATUS_LINE";
 
 /// Claude Code's settings folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
-fn claude_config_dir() -> PathBuf {
+pub(crate) fn claude_config_dir() -> PathBuf {
     env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|folder| !folder.is_empty())
         .map(PathBuf::from)

@@ -852,6 +852,11 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
     } else {
         None
     };
+    let helper_auto = if every_tool || settings_unavailable || automatic.is_some() || helper_auto.is_some() {
+        helper_auto
+    } else {
+        only_reads(&w, &launch, &request, antigravity_command.as_deref()).await
+    };
     let auto_approve = !settings_unavailable && (automatic.is_some() || helper_auto.is_some());
     let reviewer = command_reviewer_advice(
         every_tool,
@@ -1005,6 +1010,49 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
     {
         rules.remember(id, launch, session, agent, read);
     }
+}
+
+/// Reading needs no question from a bot in auto mode, or from its helper: `read_only` proves that the call only reads.
+/// Codex is left out. It asks when a command wants to leave its sandbox, and its request does not say so.
+async fn only_reads(w: &Workspace, launch: &str, request: &HookRequest, antigravity: Option<&str>) -> Option<HelperAuto> {
+    let (tool, input) = match request.provider {
+        Provider::Claude => (request.tool.clone(), request.input.get().to_owned()),
+        Provider::Antigravity | Provider::AntigravityAcp => ("Bash".to_owned(), antigravity?.to_owned()),
+        _ => return None,
+    };
+    let free = w.history.db().ok().and_then(|db| reads_without_asking(&db, launch).ok()).unwrap_or(false);
+    if !free {
+        return None;
+    }
+    let cwd = request.cwd.clone();
+    let check = tokio::task::spawn_blocking(move || crate::read_only::only_reads(&tool, &cwd, &input));
+    let reads = matches!(timeout(Duration::from_secs(3), check).await, Ok(Ok(true)));
+    (reads && launch_live(w, launch).await).then(|| HelperAuto {
+        reviewer_bot_id: None,
+        reviewer_name: "Read-only policy".to_owned(),
+        assessment: "Only reads, so it ran without a question",
+    })
+}
+
+/// Whether this launch is a bot's, or a helper's of a bot, that runs in auto mode and does not ask first.
+fn reads_without_asking(db: &rusqlite::Connection, launch: &str) -> rusqlite::Result<bool> {
+    let parent: Option<String> = db
+        .query_row(
+            "SELECT h.parent_key FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1",
+            [launch],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let owner = parent.as_deref().unwrap_or(launch);
+    // A launch nobody owns has default settings, which the person never chose for it.
+    if !matches!(crate::bots::of_launch(db, owner)?, crate::bots::Who::Bot(_)) {
+        return Ok(false);
+    }
+    let settings = crate::bot_agent_settings::for_launch(db, owner)?;
+    Ok(settings.auto_mode
+        && !settings.review_every_tool
+        && !settings.document_read_only
+        && settings.effective_autonomy() != crate::bot_agent_settings::Autonomy::Careful)
 }
 
 fn matching_rule(w: &Workspace, launch: &str, session: &str, read: &ExactRead) -> Option<i64> {
@@ -1673,7 +1721,7 @@ fn path_within_cwd(cwd: &str, raw_target: &str) -> Option<PathBuf> {
     Some(norm_target)
 }
 
-fn is_sensitive_path(raw: &str) -> bool {
+pub(crate) fn is_sensitive_path(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     for needle in [
         "~/.ssh",
@@ -1765,6 +1813,30 @@ mod helper_auto_tests {
             params![bot_id, autonomy, review_every_tool],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn only_bots_in_auto_mode_and_their_helpers_read_without_asking() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        let (_, launch) = history.start_launch("core", &bot.agent_name, "Task.", None, "{}", "").unwrap().unwrap();
+        history.db().unwrap().execute("UPDATE journal SET parent_bot_id=?1 WHERE launch_key=?2", params![bot.id, launch]).unwrap();
+        let helper = spawn_helper_launch(&history, &launch, "reader");
+        let nested = spawn_helper_launch(&history, &helper, "nested");
+        let (_, nobody) = history.start_launch("core", "loose", "Task.", None, "{}", "").unwrap().unwrap();
+        let free = |key: &str| reads_without_asking(&history.db().unwrap(), key).unwrap();
+        for (autonomy, every_tool, expected) in
+            [("full", false, true), ("balanced", false, true), ("careful", false, false), ("full", true, false)]
+        {
+            set_bot_policy(&history, &bot.id, autonomy, every_tool);
+            assert_eq!((free(&launch), free(&helper)), (expected, expected), "{autonomy} {every_tool}");
+        }
+        set_bot_policy(&history, &bot.id, "full", false);
+        assert!(!free(&nobody) && !free(&nested), "a launch without a bot asks as before");
+        for off in ["auto_mode=0", "auto_mode=1, document_read_only=1"] {
+            history.db().unwrap().execute(&format!("UPDATE bot_agent_settings SET {off}"), []).unwrap();
+            assert!(!free(&launch) && !free(&helper), "{off}");
+        }
     }
 
     fn spawn_helper_launch(history: &History, parent_key: &str, name: &str) -> String {

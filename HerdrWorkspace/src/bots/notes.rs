@@ -108,7 +108,8 @@ pub(crate) fn asking(level: Autonomy) -> &'static str {
          - Ask the person and wait for their yes only before: deleting data that cannot be made again or restored (documents, databases, backups, repos, mail), sending something out of this server to other people (email, posts, messages), spending money, or deploying to production. Ask once, with what you recommend, and keep working. Their yes — or an explicit yes relayed by the main bot — authorizes that exact action.\n\
          - When the person tells you not to ask about a kind of action, that is their yes for it from then on: do not ask about it again.\n\
          - Work nobody asked you for (something you noticed, something a note from SwarmHub tells you): look into it when looking only reads, then report what you found and what you recommend. Start changing it only with the person's yes.\n",
-        Autonomy::Full => "- Execute routine authorized work within Effective Permissions without asking. Wait for the person's decision before acting on any configured hard brake. Tool approval gates still apply. After fixing a blocker, resume the authorized task, verify the result and report back.\n",
+        Autonomy::Full => "- Execute routine authorized work within Effective Permissions without asking. Wait for the person's decision before acting on any configured hard brake. Tool approval gates still apply. After fixing a blocker, resume the authorized task, verify the result and report back.\n\
+         - Reading needs no yes: look, list, search and check what the task needs, and never ask the person first. Only passwords, keys, sign-ins, private messages you have no grant for, and what the person closed stay a question. If a safety check refuses a read, do not go around it: say once what it refused.\n",
     }
 }
 
@@ -917,6 +918,7 @@ mod tests {
                     line.contains("authorized work") || line.contains("irreversible")
             }).collect();
             assert_eq!(lines, expected);
+            assert!(note.contains("Reading needs no yes") && note.contains("If a safety check refuses a read, do not go around it"));
         }
     }
 
