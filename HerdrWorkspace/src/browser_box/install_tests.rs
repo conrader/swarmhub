@@ -257,5 +257,5 @@ async fn a_real_box_opens_a_page() {
     boxes.stop(&data, "probe", true).await.unwrap();
     assert!(format!("{}{}", answers[1], answers[2]).contains("Example Domain"), "{answers:?}");
     println!("private address: {}", answers[3].chars().take(300).collect::<String>());
-    assert!(answers[3].contains("\"isError\":true") || answers[3].contains("ERR_"), "{}", answers[3]);
+    assert!(answers[3].contains("Blocked by SwarmHub"), "{}", answers[3]);
 }
