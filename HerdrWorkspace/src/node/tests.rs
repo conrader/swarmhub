@@ -46,7 +46,8 @@ fn address_boundaries() {
 }
 
 fn fixture() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    // The node refuses a folder behind a link, and the temp folder of macOS is behind one.
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let path = dir.path();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     init(path).unwrap();
