@@ -213,23 +213,11 @@ import Testing
         let fixture = offline()
         let createdAt = Calendar.current.startOfDay(for: .now).addingTimeInterval(9 * 3600 + 15 * 60)
         let quiet = ChatMessage(role: .user, content: "Quiet message", createdAt: createdAt)
-        let size = NSSize(width: 600, height: 220)
-        _ = NSApplication.shared
-        let host = NSHostingView(rootView: MessageView(message: quiet)
-            .environmentObject(fixture.store)
-            .defaultAppStorage(fixture.store.defaults)
-            .environment(\.colorScheme, .light)
-            .background(Color.white)
-            .frame(width: size.width, height: size.height))
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                              styleMask: [.borderless], backing: .buffered, defer: true)
-        window.isReleasedWhenClosed = false
-        window.contentView = host
-        host.frame = NSRect(origin: .zero, size: size)
-        defer { window.contentView = nil; window.close() }
-        let visible = try await mountedText(host)
-        #expect(visible.contains("Quiet message"))
-        #expect(!visible.contains(MessageActionTimestamp.label(for: createdAt)), "Rendered text: \(visible)")
+        // The bubble always shows its own time with the receipt; only the timestamp next to the buttons stays hidden.
+        try await withAccessibleBlock(MessageView(message: quiet), fixture: fixture, size: .init(width: 600, height: 220)) { host in
+            #expect(try await mountedText(host).contains("Quiet message"))
+            #expect(element("message.actionTimestamp", in: host) == nil)
+        }
 
         let system = ChatMessage(role: .system, content: "System note", createdAt: createdAt)
         try await withAccessibleBlock(MessageView(message: system).environment(\.showTranscriptActions, true),
