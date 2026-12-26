@@ -1,0 +1,74 @@
+# Runs the iPhone app's tests on GitHub's Mac. Only for branches named ci/mac-*; holds no secrets.
+name: Mac checks
+on:
+  push:
+    branches: ["ci/mac-*"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-refs/heads/ci/mac-base-255
+  cancel-in-progress: true
+env:
+  XC: xcodebuild -project Apps/iOS/SwarmHub.xcodeproj -scheme SwarmHub -derivedDataPath dd -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO
+  BASE: 511934c72d74a35282d9c786e0df5781b2494221
+jobs:
+  iphone-tests:
+    runs-on: xcode-27
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+      - name: Simulator
+        timeout-minutes: 8
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer; xcodebuild -version
+          D=$(xcrun simctl list devices available | grep -E "iPhone 17 \(" | head -1 | grep -oE "[0-9A-F-]{36}")
+          echo "D=$D" >> "$GITHUB_ENV"; cp .github/ZZTimeoutProbeTests.swift "$RUNNER_TEMP/"
+      - name: Build
+        timeout-minutes: 25
+        run: |
+          set -o pipefail
+          $XC -destination "id=$D" build-for-testing 2>&1 | tee build.log | grep -E "error:|BUILD"
+      - name: Unit tests, first round
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          $XC -destination "id=$D" -resultBundlePath r1.xcresult -only-testing:SwarmHubTests test-without-building 2>&1 | tee test1.log | grep -aE "✘|Test run with|TEST EXECUTE"
+      - name: Unit tests, second round
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          $XC -destination "id=$D" -resultBundlePath r2.xcresult -only-testing:SwarmHubTests test-without-building 2>&1 | tee test2.log | grep -aE "✘|Test run with|TEST EXECUTE"
+      - name: UI tests
+        timeout-minutes: 55
+        run: |
+          set -o pipefail
+          $XC -destination "id=$D" -resultBundlePath r3.xcresult -only-testing:SwarmHubUITests test-without-building 2>&1 | tee test3.log | grep -aE "✘|error:|Test Case|Test run with|Executed|TEST EXECUTE" | cut -c1-600
+      - name: Released version, build
+        if: always()
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          git fetch -q --depth=1 origin "$BASE" && git checkout -qf "$BASE" && git log --oneline -1
+          $XC -destination "id=$D" build-for-testing 2>&1 | grep -E "error:|BUILD"
+      - name: Released version, unit tests without the slow one
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          $XC -destination "id=$D" -resultBundlePath r4.xcresult -only-testing:SwarmHubTests -skip-testing:SwarmHubTests/EmailDraftCardsTests test-without-building 2>&1 | grep -aE "✘|Test run with|TEST EXECUTE"
+      - name: How long the released app waits for a silent server
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          cp "$RUNNER_TEMP/ZZTimeoutProbeTests.swift" Apps/iOS/SwarmHubTests/
+          $XC -destination "id=$D" -only-testing:SwarmHubTests/ZZTimeoutProbeTests test 2>&1 | grep -aE "PROBE|error:|✘|Test run with" | tail -20
+      - name: Released version, the slow tests
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          $XC -destination "id=$D" -resultBundlePath r5.xcresult -only-testing:SwarmHubTests/EmailDraftCardsTests test-without-building 2>&1 | grep -aE "✘|Test run with|TEST EXECUTE"
+      - name: Why tests failed
+        if: always()
+        run: for r in r1 r2 r3 r4 r5; do echo "== $r"; xcrun xcresulttool get test-results summary --path $r.xcresult | grep -E "failureText|testName|passedTests|failedTests|skippedTests" | cut -c1-900; done
