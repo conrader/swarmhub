@@ -219,6 +219,8 @@ fn there_is_one_job_and_a_lost_one_is_said() {
 async fn a_real_box_opens_a_page() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let data = PathBuf::from(std::env::var("SWARMHUB_REAL_BOX").unwrap());
+    // A running server has its journal.
+    let _journal = crate::history::History::open_at(&data).unwrap();
     let boxes = Arc::new(Boxes::default());
     let asked = std::time::Instant::now();
     let stream = tokio::time::timeout(Duration::from_secs(300), boxes.connect(&data, "probe", crate::browser_box::Service::Tool))
