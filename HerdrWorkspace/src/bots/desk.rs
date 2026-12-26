@@ -6416,7 +6416,7 @@ pub(crate) mod tests {
         let standing = format!(
             "{}\n\n{}",
             notes::standing(&bot, "swarmhub-herdr", true, auto, &[]),
-            notes::dynamic_context(&bot, &[], "swarmhub-herdr", None, &"Mission context. ".repeat(200)),
+            notes::dynamic_context(&bot, &[], "swarmhub-herdr", None, &"Mission context. ".repeat(160)),
         );
         // A pre-existing agent needs the user's instructions inline. A warm launch
         // applies them later, inside a JSON envelope that the raw task budget cannot see.
