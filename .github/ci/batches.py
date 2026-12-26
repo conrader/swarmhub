@@ -11,18 +11,22 @@ print(len(names),'tests',flush=True); res={}; start=time.time()
 def read(text):
     for m in re.finditer(r'([✔✘]) Test (\w+)\([^)]*\)(?: with \d+ test cases?)? (?:passed|failed)',text): res[m[2]]='ok' if m[1]=='✔' and res.get(m[2])!='FAILED' else 'FAILED'
     return 'Test run with' in text and 'TIMED OUT' not in text
-for i in range(0,len(names),60):
-    left=names[i:i+60]
-    while left:
-        text=run(left,240); whole=read(text)
-        if whole: break
-        open_=[n for n in re.findall(r'◇ Test (\w+)\([^)]*\)(?: with \d+ test cases?)? started',text) if n in left and n not in res]
-        bad=open_[-1] if open_ else None
-        if bad: res[bad]='ENDED THE RUN'
-        rest=[n for n in left if n not in res]
-        if not bad and len(rest)==len(left): break
-        left=rest
-    if (i//60)%5==4: print(i+60,'done',round(time.time()-start),'s',flush=True)
+want=set(open('.github/ci/again.txt').read().split()); names=[n for n in names if n in want]; print(len(names),'to repeat',flush=True)
+def work(part):
+    # A group that ends early loses its output, so it is halved until the test that ends it stands alone.
+    part=[n for n in part if n not in res]
+    if not part: return
+    whole=read(run(part,60+6*len(part)))
+    if whole: return
+    left=[n for n in part if n not in res]
+    if len(part)==1:
+        if left: res[part[0]]='ENDED THE RUN'
+        return
+    if len(left)<len(part): return work(left)
+    h=len(left)//2; work(left[:h]); work(left[h:])
+for i in range(0,len(names),24):
+    work(names[i:i+24])
+    if (i//24)%5==4: print(i+24,'done',round(time.time()-start),'s',flush=True)
 with open(out,'w') as f:
     for n in names: f.write(f'{n} {res.get(n,"not run")}\n')
 c={}
