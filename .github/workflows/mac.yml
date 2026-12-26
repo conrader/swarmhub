@@ -1,0 +1,33 @@
+# Runs the Mac app's tests on GitHub's Mac. Only for branches named ci/mac-*; holds no secrets.
+name: Mac checks
+on:
+  push:
+    branches: ["ci/mac-*"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-refs/heads/ci/mac-base-255
+  cancel-in-progress: false
+jobs:
+  mac-tests:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          set -o pipefail
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer; swift --version
+          swift build --build-tests 2>&1 | tee build.log | grep -E "error:|Compiling|Build complete" | tail -20
+      - name: Voice messages, message box and what they touch
+        run: |
+          set -o pipefail
+          swift test --skip-build --no-parallel --filter "VoiceMessageTests|ComposerCompositionTests|AppCommandsTests|AppIconAppearanceTests|LocalizationTests|settingsOffersTheAppIconBesideTheTheme" 2>&1 | tee t1.log | grep --line-buffered -aE "error:|✘|Test run with|Fatal" | cut -c1-600
+      - name: All other tests
+        if: always()
+        run: |
+          set -o pipefail
+          swift test --skip-build --no-parallel --skip "BotSwitchBenchmarkTests|VoiceMessageTests|ComposerCompositionTests" 2>&1 | tee t2.log | grep --line-buffered -aE "error:|✘|Test run with|Fatal" | cut -c1-600
+      - name: The last lines before a crash
+        if: always()
+        run: tail -60 t2.log | cut -c1-400
