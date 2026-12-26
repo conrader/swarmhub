@@ -321,7 +321,14 @@ pub(super) async fn install(
     // The command line and the server are two programs that could download at once.
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(root.join("install.lock"))
         .map_err(|why| not_saved(&why))?;
-    lock.try_lock().map_err(|_| "SwarmHub is already downloading what Browser Box needs. Wait until that finishes, then try again.")?;
+    // A program this server is just starting holds a copy of the last try's lock for a moment.
+    let patient = tokio::time::Instant::now() + Duration::from_secs(2);
+    while lock.try_lock().is_err() {
+        if tokio::time::Instant::now() >= patient {
+            return Err("SwarmHub is already downloading what Browser Box needs. Wait until that finishes, then try again.".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let http = reqwest::Client::builder()
         .https_only(host.https_only)
         .connect_timeout(Duration::from_secs(20))
