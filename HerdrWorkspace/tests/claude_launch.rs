@@ -160,7 +160,7 @@ fn journal_with_launch(root: &Path, helper: bool) {
     let db = rusqlite::Connection::open(root.join("journal")).unwrap();
     db.execute_batch(
         "CREATE TABLE journal(id INTEGER PRIMARY KEY, launch_key TEXT, agent TEXT);
-         CREATE TABLE helpers(launch INTEGER);
+         CREATE TABLE helpers(launch INTEGER, is_review INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE bots(id TEXT, name TEXT, agent_name TEXT, main INTEGER, template TEXT, model TEXT,
            instructions TEXT, projects TEXT, may_message INTEGER, takes_messages INTEGER, takes_initiative INTEGER,
            notifications INTEGER, noted_launch TEXT, read_through INTEGER, created_ms INTEGER, updated_ms INTEGER,
@@ -234,6 +234,35 @@ fn claude_launch_adds_no_browser_for_a_helper() {
     let (settings, args) = launch(&mut claude(root.path()));
     assert!(!mcp_config(&args).contains("mcp-browser"));
     assert!(!settings["permissions"]["allow"].as_array().is_some_and(|a| a.contains(&json!("mcp__swarmhub_browser__*"))));
+}
+
+/// Nobody may be looking when Claude Code offers to set up auto mode, and messages wait behind that dialog.
+#[test]
+fn bot_and_helper_launches_turn_off_only_the_auto_mode_setup_offer() {
+    for helper in [false, true] {
+        for every_tool in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            journal_with_launch(root.path(), helper);
+            let own = root.path().join(".claude/settings.json");
+            fs::create_dir_all(own.parent().unwrap()).unwrap();
+            let before = r#"{"skillOverrides":{"deploy":"off"},"autoMode":{"environment":["$defaults"]}}"#;
+            fs::write(&own, before).unwrap();
+            let mut command = claude(root.path());
+            command.env("SWARMHUB_PROJECT_AUTO", "1");
+            if every_tool {
+                command.env("SWARMHUB_REVIEW_EVERY_TOOL", "1");
+            }
+            let (settings, args) = launch(&mut command);
+            let case = format!("helper: {helper}, every tool: {every_tool}");
+            assert_eq!(settings["skillOverrides"], json!({"auto-mode-setup": "off"}), "{case}");
+            // Auto mode, its rules and the permissions are what they were, and the person's file is not written.
+            let mode = if every_tool { "default" } else { "auto" };
+            assert_eq!(&args[..2], ["--permission-mode", mode], "{case}");
+            assert!(settings.get("autoMode").is_none(), "{case}");
+            assert!(!settings["permissions"].to_string().contains("auto-mode-setup"), "{case}");
+            assert_eq!(fs::read_to_string(&own).unwrap(), before, "{case}");
+        }
+    }
 }
 
 fn review_tool(root: &Path, tool: &str, launched_with_browser: bool) -> Value {
