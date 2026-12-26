@@ -3,8 +3,8 @@
 //! container runtime directly.
 
 use super::{
-    PULL_NOTE, cleanup, cleanup_runtime, prepare_image, read_settings, runtime,
-    runtime::{DockerTarget, Kind, ProbeIssue},
+    PULL_NOTE, cleanup, install::Run, own_docker, cleanup_runtime, prepare_image, read_settings, runtime,
+    runtime::{DockerSelection, DockerTarget, Kind, ProbeIssue},
     runtime_unavailable, update_settings, verify_runtime,
 };
 use serde_json::{Value, json};
@@ -49,12 +49,14 @@ pub(crate) enum RootfulApproval<'a> {
     Status(&'a str),
 }
 
-fn install_hint() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Install OrbStack (orbstack.dev) or Docker Desktop, then run this again."
-    } else {
-        "Install Docker in rootless mode (Podman is not supported yet), then run this again."
+/// What to do about a server without Docker.
+pub(super) fn install_hint(host: &own_docker::Host, data: &Path) -> String {
+    if !host.mac {
+        return "Install Docker in rootless mode (Podman is not supported yet), then run this again.".into();
     }
+    host.can_own(data).err().unwrap_or_else(|| {
+        "SwarmHub can install what Browser Box needs on this Mac by itself: choose Install in the Browser Box settings, or run `swarmhub-herdr service browser enable --install`.".into()
+    })
 }
 
 fn rootful_refusal() -> String {
@@ -130,7 +132,7 @@ pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Val
             } else {
                 "No container runtime is installed.".into()
             },
-            "image": image, "install": (!needs_legacy_recovery(&set) && set.docker.is_none()).then(install_hint),
+            "image": image, "install": (!needs_legacy_recovery(&set) && set.docker.is_none()).then(|| install_hint(&own_docker::Host::here(), data)),
             "workspace_data": data, "legacy_recovery": needs_legacy_recovery(&set),
             "diagnosis": diagnosis, "user": user, "socket": null, "prep_command": prep_command,
         });
@@ -145,6 +147,9 @@ pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Val
     let legacy_recovery = readiness.is_err() && needs_legacy_recovery(&set);
     let isolates = match readiness {
         Ok(()) => json!(true),
+        Err(_) if !found.known && own_docker::is_own(set.docker.as_ref(), data) => {
+            json!("SwarmHub's own Docker is not running. It starts by itself when Browser Box is used or turned on.")
+        }
         Err(why) => json!(why),
     };
     let (diagnosis, host) = match found.kind {
@@ -227,22 +232,26 @@ pub(crate) async fn enable(
     allow_rootful: bool,
     say: &mut (dyn FnMut(&str) + Send),
 ) -> Result<Value, String> {
-    enable_selected(data, folders, image, if allow_rootful { RootfulApproval::LocalCli } else { RootfulApproval::None }, None, say).await
+    enable_selected(data, folders, image, if allow_rootful { RootfulApproval::LocalCli } else { RootfulApproval::None }, None, None, None, say).await
 }
 
-pub(crate) async fn enable_selected(
+/// `own` is SwarmHub's own Docker, when that is the one to use; `run` shows the progress.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn enable_selected(
     data: &Path,
     folders: &[PathBuf],
     image: &str,
     approval: RootfulApproval<'_>,
     requested: Option<&DockerTarget>,
+    own: Option<&DockerSelection>,
+    run: Option<&Run>,
     say: &mut (dyn FnMut(&str) + Send),
 ) -> Result<Value, String> {
     let _setup = lifecycle_guard(data, true).await?;
     let set = read_settings(data).map_err(|why| format!("Could not read the browser settings: {why}"))?;
-    let saved = set.docker.as_ref().filter(|_| requested.is_none());
+    let saved = own.or(set.docker.as_ref()).filter(|_| requested.is_none());
     let Some(found) = runtime::find_kind(folders, None, saved, requested).await else {
-        let why = if saved.is_some() { runtime_unavailable(&set) } else { install_hint().into() };
+        let why = if saved.is_some() { runtime_unavailable(&set) } else { install_hint(&own_docker::Host::here(), data) };
         return Err(legacy_hint(&set, why));
     };
     found.can_isolate().await.map_err(|why| legacy_hint(&set, why))?;
@@ -297,8 +306,11 @@ pub(crate) async fn enable_selected(
             "Pulling the image {image} (this can take a few minutes)."
         ));
     }
-    prepare_image(&found, image, true, PULL_NOTE, Some(say)).await?;
+    prepare_image(&found, image, true, PULL_NOTE, Some(say), run).await?;
     say("The image is ready.");
+    if let Some(run) = run {
+        run.enabling();
+    }
     found.verify_binding().await?;
     if first_enable {
         runtime::prepare_first_enable(data)?;
@@ -391,6 +403,27 @@ pub(crate) async fn stop_all(data: &Path, folders: &[PathBuf]) -> Result<usize, 
     stop_all_locked(data, folders).await
 }
 
+/// SwarmHub's own Docker is this workspace's, and its VM is off.
+pub(super) fn asleep(set: &super::Settings, data: &Path) -> bool {
+    set.docker.as_ref().is_some_and(|own| own_docker::is_own(Some(own), data) && !own_docker::awake(own))
+}
+
+/// Shuts SwarmHub's own Docker down when Browser Box is off, or when the service is `removed`.
+pub(crate) async fn rest(data: &Path, removed: bool) -> Result<(), String> {
+    let own = || -> Result<Option<DockerSelection>, String> {
+        let set = read_settings(data).map_err(|why| format!("Could not read the browser settings: {why}"))?;
+        Ok(set.docker.filter(|own| (removed || !set.enabled) && own_docker::is_own(Some(own), data)))
+    };
+    if own()?.is_none() {
+        return Ok(());
+    }
+    let _setup = lifecycle_guard(data, true).await?;
+    match own()? {
+        Some(own) => own_docker::stop(&own, data).await,
+        None => Ok(()),
+    }
+}
+
 async fn stop_all_locked(data: &Path, folders: &[PathBuf]) -> Result<usize, String> {
     let set = read_settings(data).map_err(|why| format!("Could not read the browser settings: {why}"))?;
     let journal = cleanup::initialized(data)?;
@@ -410,6 +443,9 @@ async fn stop_all_locked(data: &Path, folders: &[PathBuf]) -> Result<usize, Stri
     }
     if marker.is_none() {
         return Err(format!("{LEGACY_MIGRATION} Restore the original workspace ID from backup."));
+    }
+    if asleep(&set, data) {
+        return Ok(0); // Nothing runs in a VM that is off. What it left there goes when it is used again.
     }
     let runtime = cleanup_runtime(folders, &set).await?;
     let daemon = runtime.daemon.as_deref().ok_or(runtime::DAEMON_HINT)?;

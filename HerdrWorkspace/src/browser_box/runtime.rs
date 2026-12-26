@@ -77,7 +77,27 @@ impl DockerTarget {
     }
 }
 
+/// Gets what a daemon answers, as it arrives.
+pub(super) type Seen = std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 impl DockerSelection {
+    /// SwarmHub's own Docker (`own_docker`), which no Docker context names.
+    pub(super) fn own(program: PathBuf, config: PathBuf, socket: &Path) -> Self {
+        DockerSelection { program, config, context: "default".into(), host: format!("unix://{}", socket.display()) }
+    }
+
+    pub(super) fn program(&self) -> &Path {
+        &self.program
+    }
+
+    pub(super) fn socket(&self) -> Option<&Path> {
+        self.host.strip_prefix("unix://").map(Path::new)
+    }
+
+    pub(super) async fn answers(&self) -> bool {
+        docker_identity(self).await.is_ok()
+    }
+
     pub(super) fn description(&self) -> String {
         format!("{} ({})", self.context, self.host)
     }
@@ -136,7 +156,7 @@ impl Locale {
 }
 
 const NAME: &str = "swarmhub-browser";
-const NO_ISOLATION: &str = "Apple's container cannot run the browser box: it cannot join a running container to a second network or publish a port on 127.0.0.1 only. Install OrbStack or Docker Desktop to use the browser box on this Mac.";
+const NO_ISOLATION: &str = "Apple's container cannot run the browser box: it cannot join a running container to a second network or publish a port on 127.0.0.1 only. Browser Box needs Docker here: SwarmHub's own, OrbStack or Docker Desktop.";
 const PODMAN_UNVERIFIED: &str = "Podman's isolation is not verified yet; use Docker (rootless preferred).";
 
 fn os(parts: &[&str]) -> Vec<OsString> {
@@ -590,7 +610,7 @@ impl Runtime {
                 Some(ProbeIssue::DaemonNotRunning { host }) => {
                     if cfg!(target_os = "macos") {
                         format!(
-                            "Docker is installed, but its daemon is not running at {host}. Open OrbStack or Docker Desktop, then run this again."
+                            "Docker is installed, but it is not running at {host}. Turning on Browser Box opens OrbStack or Docker Desktop; start any other Docker yourself, then try again."
                         )
                     } else {
                         format!(
@@ -632,8 +652,8 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn pull(&self, image: &str) -> Vec<OsString> {
-        os(&["pull", image])
+    pub(super) async fn pull(&self, image: &str, seen: Option<Seen>) -> Result<(), String> {
+        self.exec_bytes_full(os(&["pull", image]), Vec::new(), None, seen).await.map(|_| ())
     }
 
     pub(super) fn network_create(&self, owner: &Owner) -> Vec<OsString> {
@@ -901,7 +921,7 @@ impl Runtime {
         args: Vec<OsString>,
         input: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, String> {
-        self.exec_bytes_full(args, Vec::new(), input).await
+        self.exec_bytes_full(args, Vec::new(), input, None).await
     }
 
     /// Starts a long-running command (`run_chrome_tool`) with its stdin and stdout piped and stderr dropped,
@@ -909,7 +929,7 @@ impl Runtime {
     /// that, so the caller removes it too.
     pub(crate) async fn spawn(&self, args: Vec<OsString>) -> std::io::Result<RuntimeChild> {
         self.verify_binding().await.map_err(std::io::Error::other)?;
-        let (mut command, transport) = self.command(Vec::new()).map_err(std::io::Error::other)?;
+        let (mut command, transport) = self.command(Vec::new(), None).map_err(std::io::Error::other)?;
         let child = command
             .args(&args)
             .stdin(Stdio::piped())
@@ -937,6 +957,7 @@ impl Runtime {
     fn command(
         &self,
         env: Vec<(OsString, OsString)>,
+        seen: Option<Seen>,
     ) -> Result<(tokio::process::Command, Option<Transport>), String> {
         if let Some(error) = self.docker_probe_error {
             return Err(error.message());
@@ -955,7 +976,7 @@ impl Runtime {
                 }
                 let (observed_mode, observed) = identity(&binding, id, options);
                 observed_mode == rootless && observed == expected
-            }).map_err(|why| format!("Could not open the verified Docker transport: {why}"))?;
+            }, seen).map_err(|why| format!("Could not open the verified Docker transport: {why}"))?;
             docker_config(&mut command, &selection.config);
             DockerTarget::Host(transport.host()).select(&mut command);
             Some(transport)
@@ -974,7 +995,7 @@ impl Runtime {
         env: Vec<(OsString, OsString)>,
         input: Option<Vec<u8>>,
     ) -> Result<String, String> {
-        let bytes = self.exec_bytes_full(args, env, input).await?;
+        let bytes = self.exec_bytes_full(args, env, input, None).await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
@@ -983,10 +1004,12 @@ impl Runtime {
         args: Vec<OsString>,
         env: Vec<(OsString, OsString)>,
         input: Option<Vec<u8>>,
+        seen: Option<Seen>,
     ) -> Result<Vec<u8>, String> {
         let action = args.first().and_then(|a| a.to_str()).unwrap_or("");
         let limit = Duration::from_secs(match action {
-            "pull" => 15 * 60,
+            // Half a gigabyte, also over a slow connection.
+            "pull" => 60 * 60,
             "create" | "start" => 300,
             "run" => 120,
             "stop" | "rm" => 180,
@@ -994,7 +1017,7 @@ impl Runtime {
             _ => 30,
         });
         self.verify_binding().await?;
-        let (mut command, _transport) = self.command(env)?;
+        let (mut command, _transport) = self.command(env, seen)?;
         let command = command
             .args(&args)
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
