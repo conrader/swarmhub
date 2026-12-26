@@ -888,7 +888,7 @@ fn notice_queued_people(ctx: &super::Ctx<'_>) -> rusqlite::Result<()> {
         r.get::<_,i64>(0)?, r.get::<_,Option<String>>(1)?, r.get::<_,i64>(2)?, r.get::<_,String>(3)?,
     )))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (task, bot, created, detail) in waiting {
-        if detail == BLOCKED_WINDOW_WAIT {
+        if HOLDS.contains(&detail.as_str()) {
             continue;
         }
         let age = notes::span(ctx.now.saturating_sub(created) as u64 / 1000);
@@ -2556,6 +2556,18 @@ fn ready_outbox_at(db: &rusqlite::Connection, at: i64) -> Vec<Waiting> {
     .unwrap_or_default()
 }
 
+/// A follow-up to a helper and a steer are typed into a running turn. One that was held only because no message
+/// box was seen is typed there too, as soon as the box is back, and does not wait for the end of the turn.
+fn goes_mid_turn(w: &Workspace, item: &crate::history::PersonPending, agent: &Terminal) -> bool {
+    item.bot.is_none()
+        && !agent.uses_opencode_api()
+        && matches!(crate::dispatch::structured::route(&w.history, agent, None), Ok(None))
+        && w.history.reader().is_ok_and(|db| {
+            db.query_row("SELECT detail FROM journal WHERE id=?1", [item.task], |r| r.get::<_, Option<String>>(0))
+                .is_ok_and(|detail| detail.is_some_and(|detail| HOLDS.contains(&detail.as_str())))
+        })
+}
+
 /// Delivers the next queued person turn once its agent is free.
 pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> bool {
     use crate::{core::Failure, history::{History, State}};
@@ -2627,7 +2639,7 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
         }
     } else if agent.require_live().is_err()
         || agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "blocked" | "error"))
-        || effectively_working(w, &agent).await
+        || (!goes_mid_turn(w, item, &agent) && effectively_working(w, &agent).await)
         || agent.launch_key().is_some_and(|key| w.approvals.waits_on(key).unwrap_or(true))
     {
         return false;
@@ -2638,23 +2650,9 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
         agent
     };
     if let Some(key) = agent.launch_key()
-        && has_blocked_window(&w.history, key)
+        && let Some(reason) = still_held(w, &agent, key, Some(item.task), None, now()).await
     {
-        match w.core.probe_blocked_window(&agent).await {
-            Ok(Some(window)) => {
-                note_blocked_window_for_launch(
-                    &w.history,
-                    key,
-                    &agent.address,
-                    &window,
-                    Some((item.task, true)),
-                    None,
-                );
-                return waiting(BLOCKED_WINDOW_WAIT);
-            }
-            Ok(None) => clear_blocked_window(&w.history, key),
-            Err(()) => return waiting(BLOCKED_WINDOW_WAIT),
-        }
+        return waiting(reason);
     }
     if crate::bot_agent_settings::delivery(w, &agent, Some(&hello.core.id), item.bot.as_deref()).is_err() {
         return waiting("Waiting for the bot’s reviewed session.");
@@ -2787,13 +2785,13 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
                 for entry in &batch {
                     let _ = db.execute(
                         "UPDATE journal SET detail=?2 WHERE id=?1 AND state='pending'",
-                        params![entry.task, BLOCKED_WINDOW_WAIT],
+                        params![entry.task, wait_for(window)],
                     );
                 }
                 true
             });
             if released {
-                let _ = waiting(BLOCKED_WINDOW_WAIT);
+                let _ = waiting(wait_for(window));
                 if let Some(key) = agent.launch_key() {
                     for entry in &batch {
                         note_blocked_window_for_launch(
@@ -3773,26 +3771,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         return Outcome::Deferred;
     }
     let working = effectively_working(w, &agent).await;
-    if !working && has_blocked_window(&w.history, launch) {
-        match w.core.probe_blocked_window(&agent).await {
-            Ok(Some(window)) => {
-                note_blocked_window_for_launch(
-                    &w.history,
-                    launch,
-                    &agent.address,
-                    &window,
-                    None,
-                    Some(item.id),
-                );
-                hold_outbox_for_blocked_window(&w.history, &item.bot, item.id);
-                return Outcome::Deferred;
-            }
-            Ok(None) => clear_blocked_window(&w.history, launch),
-            Err(()) => {
-                hold_outbox_for_blocked_window(&w.history, &item.bot, item.id);
-                return Outcome::Deferred;
-            }
-        }
+    if !working && still_held(w, &agent, launch, None, Some(item.id), now()).await.is_some() {
+        hold_outbox_for_blocked_window(&w.history, &item.bot, item.id);
+        return Outcome::Deferred;
     }
     if item.todo && working { return Outcome::Deferred; }
     if item.trigger_steer && working {
@@ -4656,6 +4637,21 @@ fn helper_answered(db: &rusqlite::Connection, launch: i64, core_id: &str) -> rus
 }
 
 pub(crate) const BLOCKED_WINDOW_WAIT: &str = "Waiting for a window in the bot session to be closed.";
+/// Nobody has seen a window: the screen could not be read, or it shows neither a message box nor a menu.
+pub(crate) const SCREEN_WAIT: &str = "Waiting for the session to show its message box.";
+/// The message box is back, or an earlier message goes first.
+pub(crate) const QUEUE_WAIT: &str = "Waiting for its turn in this session.";
+/// Why a message that was not typed for lack of a message box still waits. It never expires with one of these.
+pub(crate) const HOLDS: [&str; 3] = [BLOCKED_WINDOW_WAIT, SCREEN_WAIT, QUEUE_WAIT];
+/// How long a window must have been there before a person hears of it. Many close within seconds.
+const SECOND_LOOK_MS: i64 = 4_000;
+/// How long a session may show neither its message box nor a window before a person hears of that.
+const SILENT_MS: i64 = 3 * 60_000;
+/// The pause before the next look at a screen that told nothing. It doubles with every such look.
+const LOOK_AGAIN_MS: i64 = 2_000;
+const LOOK_AGAIN_MAX_MS: i64 = 15_000;
+/// What a notice is about when no window is known.
+const SILENT: &str = "silent";
 const BLOCKED_WINDOW_STATE_PREFIX: &str = "blocked_window:";
 const BLOCKED_WINDOW_BOT_PREFIX: &str = "blocked_window_bot:";
 const AUTO_MODE_ESC_PREFIX: &str = "auto_mode_esc:";
@@ -4676,6 +4672,70 @@ struct BlockedWindowRecord {
     /// The one note about a long hold went out.
     #[serde(default)]
     told: bool,
+    /// Since when the window of `signature` is positively seen. 0: no window is known.
+    #[serde(default)]
+    seen_ms: i64,
+    /// Since when no look has told anything. 0: the last look saw a window.
+    #[serde(default)]
+    dark_ms: i64,
+    /// Looks that told nothing, one after the other, and when the next one is due.
+    #[serde(default)]
+    dark_looks: u32,
+    #[serde(default)]
+    next_look_ms: i64,
+    /// What the notice in the chat is about: the signature of a window, or `SILENT`. Empty without a notice.
+    #[serde(default)]
+    noticed: String,
+}
+
+impl BlockedWindowRecord {
+    fn window_open(&self) -> bool {
+        self.seen_ms > 0 && self.dark_ms == 0
+    }
+
+    fn wait(&self) -> &'static str {
+        if self.window_open() { BLOCKED_WINDOW_WAIT } else { SCREEN_WAIT }
+    }
+
+    /// Takes in what one look showed.
+    fn looked(&mut self, window: &crate::core::BlockedWindow, at: i64) {
+        let signature = window.signature();
+        if window.is_window() {
+            // An empty signature is a window somebody else reported without saying which.
+            let same = self.seen_ms > 0
+                && (signature.is_empty() || self.signature.is_empty() || self.signature == signature);
+            if !same {
+                self.seen_ms = at;
+            }
+            if !same || !signature.is_empty() {
+                signature.clone_into(&mut self.signature);
+            }
+            (self.dark_ms, self.dark_looks, self.next_look_ms) = (0, 0, 0);
+            return;
+        }
+        // A screen that was read and shows no window: it is gone. One that was not read says nothing about it.
+        if *window == crate::core::BlockedWindow::Unrecognised {
+            self.seen_ms = 0;
+        }
+        if self.seen_ms == 0 {
+            signature.clone_into(&mut self.signature);
+        }
+        if self.dark_ms == 0 {
+            self.dark_ms = at;
+        }
+        let pause = (LOOK_AGAIN_MS << self.dark_looks.min(3)).min(LOOK_AGAIN_MAX_MS);
+        self.dark_looks = self.dark_looks.saturating_add(1);
+        self.next_look_ms = at + pause;
+    }
+
+    /// What a person has to hear of by now.
+    fn due(&self, at: i64) -> Option<&str> {
+        if self.window_open() {
+            (!self.signature.is_empty() && at - self.seen_ms >= SECOND_LOOK_MS).then_some(self.signature.as_str())
+        } else {
+            (self.dark_ms > 0 && self.noticed.is_empty() && at - self.dark_ms >= SILENT_MS).then_some(SILENT)
+        }
+    }
 }
 
 /// How long messages are held before the owner bot hears of it, once.
@@ -4698,7 +4758,14 @@ fn blocked_window_record(db: &rusqlite::Connection, key: &str) -> Option<Blocked
         |row| row.get::<_, String>(0),
     )
     .ok()
-    .and_then(|raw| serde_json::from_str(&raw).ok())
+    .and_then(|raw| serde_json::from_str::<BlockedWindowRecord>(&raw).ok())
+    .map(|mut record| {
+        // Written by a version that did not note what its notice was about.
+        if record.notice_id != 0 && record.noticed.is_empty() {
+            record.noticed = record.signature.clone();
+        }
+        record
+    })
 }
 
 fn save_blocked_window(db: &rusqlite::Connection, key: &str, record: &BlockedWindowRecord) -> rusqlite::Result<()> {
@@ -4811,48 +4878,60 @@ pub(super) fn take_back(ctx: &super::Ctx<'_>, key: &str, why: &str) -> rusqlite:
     Ok(())
 }
 
-fn format_blocked_window_notice(
-    bot: &Bot,
-    address: &str,
-    person_count: usize,
-    bot_count: usize,
-    queued_person: bool,
-) -> String {
+/// The words of the one notice about a hold, for what it is about (`record.noticed`).
+fn hold_notice(bot: &Bot, address: &str, record: &BlockedWindowRecord) -> String {
     let name = notes::line(&bot.name);
-    let bot_phrase = match bot_count {
-        0 => String::new(),
-        1 => "1 message from another bot".to_owned(),
+    let (person, others) = (record.person_tasks.len(), record.bot_outbox.len());
+    let from_bots = match others {
+        0 | 1 => "1 message from another bot".to_owned(),
         n => format!("{n} messages from other bots"),
     };
-    if person_count > 0 {
-        let person_subject = if person_count == 1 {
-            "Your message".to_owned()
+    let yours = if person == 1 { "Your message".to_owned() } else { format!("Your {person} messages") };
+    let subject = match (person, others) {
+        (0, _) => from_bots,
+        (_, 0) => yours,
+        _ => format!("{yours} (and {from_bots})"),
+    };
+    if record.noticed == SILENT {
+        let (verb, it, itself) =
+            if person + others <= 1 { ("is", "It is", "itself") } else { ("are", "They are", "themselves") };
+        let why = if record.signature == crate::core::BlockedWindow::Unrecognised.signature() {
+            "has not shown a free message field"
         } else {
-            format!("Your {person_count} messages")
+            "has not answered"
         };
-        let subject = if bot_count == 0 {
-            person_subject
-        } else {
-            format!("{person_subject} (and {bot_phrase})")
-        };
-        let action = if queued_person {
-            "Open the terminal to answer or close it; waiting messages will be delivered automatically once the message field is back."
-        } else {
-            "Open the terminal to answer or close it, then resend your message."
-        };
-        format!(
-            "{subject} could not be delivered because a window is waiting in {name}'s session ({address}). {action}"
-        )
-    } else {
-        let subject = if bot_count == 1 {
-            "1 message from another bot".to_owned()
-        } else {
-            format!("{} messages from other bots", bot_count.max(1))
-        };
-        format!(
-            "{subject} could not be delivered because a window is waiting in {name}'s session ({address}). Open the terminal to answer or close it so waiting messages can be delivered."
-        )
+        return format!(
+            "{subject} {verb} still waiting: {name}'s session ({address}) {why} for more than 3 minutes. {it} delivered by {itself} as soon as that changes. You do not need to send anything again."
+        );
     }
+    let action = if person == 0 {
+        "Open the terminal to answer or close it so waiting messages can be delivered."
+    } else if record.queued_person && !record.unqueued_person {
+        "Open the terminal to answer or close it; waiting messages will be delivered automatically once the message field is back."
+    } else {
+        "Open the terminal to answer or close it, then resend your message."
+    };
+    format!(
+        "{subject} could not be delivered because a window is waiting in {name}'s session ({address}). {action}"
+    )
+}
+
+/// Marks the notice about a hold as settled: it says so, and it is not unread any more.
+fn settle_notice(db: &rusqlite::Connection, notice: i64, words: impl FnOnce(&str) -> String) -> rusqlite::Result<()> {
+    let name: Option<String> = db
+        .query_row(
+            "SELECT b.name FROM bot_history h JOIN bots b ON b.id=h.bot WHERE h.id=?1",
+            [notice],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(name) = name {
+        db.execute(
+            "UPDATE bot_history SET text=?2,unread=0,notify=0 WHERE id=?1",
+            params![notice, words(&notes::line(&name))],
+        )?;
+    }
+    Ok(())
 }
 
 fn has_blocked_window_on(db: &rusqlite::Connection, launch_key: &str) -> bool {
@@ -4954,8 +5033,34 @@ fn restore_outbox_for_blocked_window(
     Ok(())
 }
 
+/// The message box is back: nothing is held for this session any more.
 pub(crate) fn clear_blocked_window(history: &crate::History, launch_key: &str) {
+    end_hold(history, launch_key, false);
+}
+
+fn end_hold(history: &crate::History, launch_key: &str, session_ended: bool) {
     if let Ok(db) = history.db() {
+        if let Some(record) = blocked_window_record(&db, launch_key) {
+            for task in &record.person_tasks {
+                let _ = db.execute(
+                    "UPDATE journal SET detail=?2 WHERE id=?1 AND state='pending' AND detail IN (?3,?4)",
+                    params![task, QUEUE_WAIT, BLOCKED_WINDOW_WAIT, SCREEN_WAIT],
+                );
+            }
+            if record.notice_id != 0 {
+                let _ = settle_notice(&db, record.notice_id, |name| {
+                    if session_ended {
+                        return format!("Settled: this session of {name} has ended.");
+                    }
+                    let next = if record.unqueued_person {
+                        "If your message has no answer, send it again."
+                    } else {
+                        "Waiting messages are delivered by themselves, in order."
+                    };
+                    format!("Settled: {name}'s session takes messages again. {next}")
+                });
+            }
+        }
         let bot_ids: Vec<String> = db
             .prepare_cached("SELECT substr(key, ?1) FROM bot_state WHERE key LIKE ?2 AND value=?3")
             .and_then(|mut stmt| {
@@ -5004,6 +5109,55 @@ pub(crate) fn clear_blocked_window(history: &crate::History, launch_key: &str) {
     }
 }
 
+/// Why a message waits that was not typed because of `window`.
+pub(crate) fn wait_for(window: &crate::core::BlockedWindow) -> &'static str {
+    if window.is_window() { BLOCKED_WINDOW_WAIT } else { SCREEN_WAIT }
+}
+
+/// Puts a message behind the ones that already wait for this session, and says what they wait for.
+pub(crate) fn join_hold(history: &crate::History, launch_key: &str, task: i64) -> &'static str {
+    super::write(history, |ctx| {
+        let Some(mut record) = blocked_window_record(ctx.db, launch_key) else {
+            return Ok(QUEUE_WAIT);
+        };
+        if !record.person_tasks.contains(&task) {
+            record.person_tasks.push(task);
+            record.queued_person = true;
+            save_blocked_window(ctx.db, launch_key, &record)?;
+        }
+        Ok(record.wait())
+    })
+    .unwrap_or(QUEUE_WAIT)
+}
+
+/// One look at a session that messages are held for. `None`: nothing is held any more, its message box is back.
+/// Otherwise why they still wait. A screen that told nothing is left alone for a moment before the next look.
+async fn still_held(
+    w: &Workspace,
+    agent: &Terminal,
+    launch_key: &str,
+    person_task: Option<i64>,
+    bot_outbox: Option<i64>,
+    at: i64,
+) -> Option<&'static str> {
+    let record = w.history.reader().ok().and_then(|db| blocked_window_record(&db, launch_key))?;
+    if at < record.next_look_ms {
+        return Some(record.wait());
+    }
+    let window = match w.core.probe_blocked_window(agent).await {
+        Ok(None) => {
+            clear_blocked_window(&w.history, launch_key);
+            return None;
+        }
+        Ok(Some(window)) => window,
+        Err(()) => crate::core::BlockedWindow::Unreadable,
+    };
+    note_look(&w.history, launch_key, &agent.address, &window, person_task.map(|task| (task, true)), bot_outbox, at);
+    Some(wait_for(&window))
+}
+
+/// Notes that messages are held for a session, and what the look that held them showed. A person hears of a
+/// window only when a later look still sees it (`BlockedWindowRecord::due`).
 pub(crate) fn note_blocked_window_for_launch(
     history: &crate::History,
     launch_key: &str,
@@ -5012,124 +5166,106 @@ pub(crate) fn note_blocked_window_for_launch(
     person_task: Option<(i64, bool)>,
     bot_outbox: Option<i64>,
 ) {
+    note_look(history, launch_key, address, window, person_task, bot_outbox, now());
+}
+
+fn note_look(
+    history: &crate::History,
+    launch_key: &str,
+    address: &str,
+    window: &crate::core::BlockedWindow,
+    person_task: Option<(i64, bool)>,
+    bot_outbox: Option<i64>,
+    at: i64,
+) {
     let _ = super::write(history, |ctx| {
-        let bot = match super::of_launch(ctx.db, launch_key)? {
-            Who::Bot(bot) => bot,
-            // A helper has no chat to put a notice in. Its bot is told by the watch.
-            Who::Helper => {
-                let mut record = blocked_window_record(ctx.db, launch_key)
-                    .unwrap_or_else(|| BlockedWindowRecord { since_ms: ctx.now, ..Default::default() });
-                window.signature().clone_into(&mut record.signature);
-                if let Some((task, _)) = person_task
-                    && !record.person_tasks.contains(&task)
-                {
-                    record.person_tasks.push(task);
-                }
-                return save_blocked_window(ctx.db, launch_key, &record);
-            }
-            Who::Nobody => return Ok(()),
-        };
-        let state_key = format!("{BLOCKED_WINDOW_STATE_PREFIX}{launch_key}");
-        let existing: Option<BlockedWindowRecord> = ctx
-            .db
-            .query_row(
-                "SELECT value FROM bot_state WHERE key=?1",
-                [&state_key],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|raw| serde_json::from_str(&raw).ok());
-        let (since_ms, told) = existing
-            .as_ref()
-            .map_or((ctx.now, false), |rec| (rec.since_ms, rec.told));
-        let mut record = match existing {
-            Some(rec) if rec.signature == window.signature() => rec,
-            _ => BlockedWindowRecord {
-                since_ms,
-                told,
-                signature: window.signature().to_owned(),
-                notice_id: 0,
-                person_tasks: Vec::new(),
-                bot_outbox: Vec::new(),
-                queued_person: false,
-                unqueued_person: false,
-            },
-        };
-        let mut changed = record.notice_id == 0;
+        let ctx = &super::Ctx { now: at, ..*ctx };
+        let who = super::of_launch(ctx.db, launch_key)?;
+        if matches!(who, Who::Nobody) {
+            return Ok(());
+        }
+        let mut record = blocked_window_record(ctx.db, launch_key)
+            .unwrap_or_else(|| BlockedWindowRecord { since_ms: at, ..Default::default() });
+        record.looked(window, at);
         if let Some((task, queued)) = person_task {
             if !record.person_tasks.contains(&task) {
                 record.person_tasks.push(task);
-                changed = true;
             }
-            if queued && !record.queued_person {
+            if queued {
                 record.queued_person = true;
-                changed = true;
-            }
-            if !queued && !record.unqueued_person {
+            } else {
                 record.unqueued_person = true;
-                changed = true;
             }
         }
         if let Some(outbox) = bot_outbox
             && !record.bot_outbox.contains(&outbox)
         {
             record.bot_outbox.push(outbox);
-            changed = true;
         }
-        ctx.db.execute(
-            "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,?2)",
-            params![format!("{BLOCKED_WINDOW_BOT_PREFIX}{}", bot.id), launch_key],
-        )?;
-        if !changed {
-            return Ok(());
-        }
-        let all_queued = record.queued_person && !record.unqueued_person;
-        let text = format_blocked_window_notice(
-            &bot,
-            address,
-            record.person_tasks.len(),
-            record.bot_outbox.len(),
-            all_queued,
-        );
-        if record.notice_id == 0 {
-            let journal_id = person_task.map(|(t, _)| t).or_else(|| {
-                ctx.db
-                    .query_row(
-                        "SELECT id FROM journal WHERE launch_key=?1",
-                        [launch_key],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-            });
-            record.notice_id = rules::entry(
-                ctx,
-                &bot.id,
-                "notice",
-                &text,
-                rules::About {
-                    code: Some("session_blocked"),
-                    journal: journal_id,
-                    ..rules::About::default()
-                },
-                true,
-                true,
-            )?;
-        } else {
+        for task in &record.person_tasks {
             ctx.db.execute(
-                "UPDATE bot_history SET text=?2, unread=1 WHERE id=?1 AND bot=?3",
-                params![record.notice_id, text, bot.id],
+                "UPDATE journal SET detail=?2 WHERE id=?1 AND state='pending' AND detail IN (?3,?4) AND detail!=?2",
+                params![task, record.wait(), BLOCKED_WINDOW_WAIT, SCREEN_WAIT],
             )?;
         }
-        if let Ok(raw) = serde_json::to_string(&record) {
+        // A helper has no chat to put a notice in. Its bot is told by the watch.
+        if let Who::Bot(bot) = who {
             ctx.db.execute(
                 "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,?2)",
-                params![state_key, raw],
+                params![format!("{BLOCKED_WINDOW_BOT_PREFIX}{}", bot.id), launch_key],
+            )?;
+            tell_of_hold(ctx, &bot, launch_key, address, &mut record)?;
+        }
+        save_blocked_window(ctx.db, launch_key, &record)
+    });
+}
+
+/// One notice for one window, or one for a session that has been silent for minutes. What is added to it later
+/// changes its words and does not make it unread again.
+fn tell_of_hold(
+    ctx: &super::Ctx<'_>,
+    bot: &Bot,
+    launch_key: &str,
+    address: &str,
+    record: &mut BlockedWindowRecord,
+) -> rusqlite::Result<()> {
+    let about = record.due(ctx.now).filter(|about| *about != record.noticed).map(str::to_owned);
+    let Some(about) = about else {
+        if record.notice_id != 0 {
+            ctx.db.execute(
+                "UPDATE bot_history SET text=?2 WHERE id=?1 AND bot=?3 AND text!=?2",
+                params![record.notice_id, hold_notice(bot, address, record), bot.id],
             )?;
         }
-        Ok(())
-    });
+        return Ok(());
+    };
+    if record.notice_id != 0 {
+        settle_notice(ctx.db, record.notice_id, |name| {
+            format!("Settled: there is a newer notice about {name}'s session.")
+        })?;
+    }
+    record.noticed = about;
+    let journal: Option<i64> = match record.person_tasks.last() {
+        Some(task) => Some(*task),
+        None => ctx
+            .db
+            .query_row("SELECT id FROM journal WHERE launch_key=?1", [launch_key], |r| r.get(0))
+            .optional()?,
+    };
+    record.notice_id = rules::entry(
+        ctx,
+        &bot.id,
+        "notice",
+        &hold_notice(bot, address, record),
+        rules::About {
+            code: Some(if record.noticed == SILENT { "session_silent" } else { "session_blocked" }),
+            journal,
+            ..rules::About::default()
+        },
+        true,
+        true,
+    )?;
+    Ok(())
 }
 
 fn format_error_recovery_note(bot: &Bot, reason: &str, paused: bool) -> String {
@@ -5376,15 +5512,28 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
             .iter()
             .position(|a| a.require_live().is_ok() && a.launch_key() == Some(key.as_str()));
         match live {
-            Some(idx) if !matches!(w.core.probe_blocked_window(&agents[idx]).await, Ok(None)) => {
-                held_windows.push((idx, key));
-            }
-            _ => {
-                clear_blocked_window(&w.history, &key);
+            Some(idx) => held_windows.push((idx, key)),
+            None => {
+                end_hold(&w.history, &key, true);
                 cleared_any = true;
             }
         }
     }
+    // All at once: a screen that answers late must not keep the others waiting.
+    let looks: Vec<_> = held_windows
+        .iter()
+        .map(|(idx, key)| {
+            let (w, agent, key) = (w.clone(), agents[*idx].clone(), key.clone());
+            tokio::spawn(async move { still_held(&w, &agent, &key, None, None, at).await.is_some() })
+        })
+        .collect();
+    let mut held = Vec::new();
+    for look in looks {
+        held.push(look.await.unwrap_or(true));
+    }
+    cleared_any |= held.contains(&false);
+    let mut held = held.into_iter();
+    held_windows.retain(|_| held.next().unwrap_or(true));
     if cleared_any {
         kick();
     }
@@ -5518,12 +5667,13 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
                 flags.push(("auth", format!("auth:{key}:{}", agent.turn()), text));
             }
         }
-        // Windows Core does not report as blocked are known from the messages held for them.
+        // Windows Core does not report as blocked are known from the messages held for them. A session whose
+        // screen only cannot be read waits at no prompt.
         for (idx, key) in &held_windows {
             let Some(record) = blocked_window_record(&db, key) else { continue };
             let Some((bot, helper)) = owner(key) else { continue };
             let found = || Prompted { agent: *idx, key: key.clone(), bot: bot.clone(), helper };
-            if at - record.since_ms >= BLOCKED_MS && !still.contains(key) && !counting.contains(key) && !due.contains(key) {
+            if record.window_open() && at - record.seen_ms >= BLOCKED_MS && !still.contains(key) && !counting.contains(key) && !due.contains(key) {
                 prompted.push(found());
             }
             if at - record.since_ms >= HELD_NOTE_MS && !record.told {
@@ -5902,12 +6052,17 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         }
         for found in &long_held {
             let Some(mut record) = blocked_window_record(ctx.db, &found.key) else { continue };
-            let text = format!(
-                "{} {} has a window or prompt open in its terminal ({}), and messages to it have been held for 10 minutes. They stay in order and are typed when its message box is back. A person has to answer or close the window.",
+            let whose = format!(
+                "{} {}",
                 if found.helper { "A helper of the bot" } else { "The agent of the bot" },
                 notes::line(&found.bot),
-                agents[found.agent].address,
             );
+            let address = &agents[found.agent].address;
+            let text = if record.window_open() {
+                format!("{whose} has a window or prompt open in its terminal ({address}), and messages to it have been held for 10 minutes. They stay in order and are typed when its message box is back. A person has to answer or close the window.")
+            } else {
+                format!("{whose} does not show its message box in its terminal ({address}), and messages to it have been held for 10 minutes. No window was seen there: the session may only be slow. The messages stay in order and are typed when its message box is back. Do not send them again.")
+            };
             let key = format!("held:{}:{}", found.key, record.since_ms);
             if found.helper && helper_owner(ctx.db, &found.key).is_some_and(|bot| !bot.main) {
                 tell_helper_owner(ctx, &found.key, &key, &text)?;
@@ -8511,6 +8666,13 @@ Started the background server.\n\
                                 serde_json::json!({})
                             }
                             "terminal.read" => {
+                                // `test_slow_ms`: how late the screen comes. `test_torn`: it comes incomplete.
+                                let slow = terminals.lock().unwrap().iter()
+                                    .find(|t| t["address"] == req["params"]["terminal"])
+                                    .and_then(|t| t["test_slow_ms"].as_u64());
+                                if let Some(ms) = slow {
+                                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                                }
                                 let mut list = terminals.lock().unwrap();
                                 // Screens that are shown once each, before `test_screen`.
                                 if let Some(t) = list.iter_mut().find(|t| t["address"] == req["params"]["terminal"])
@@ -8520,7 +8682,8 @@ Started the background server.\n\
                                 }
                                 let asked = list.iter().find(|t| t["address"] == req["params"]["terminal"]).or(list.first());
                                 let text = asked.and_then(|t| t["test_screen"].as_str()).unwrap_or(">\n");
-                                serde_json::json!({"text": text, "complete": true})
+                                let torn = asked.is_some_and(|t| t["test_torn"] == true);
+                                serde_json::json!({"text": text, "complete": !torn})
                             }
                             "terminal.run" => {
                                 if let Some(gate) = &start_gate {
@@ -14483,7 +14646,8 @@ Done — finished background check-in.\n\
         let mut records = Vec::new();
         for text in ["first follow-up", "second follow-up", "third follow-up"] {
             let (record, _) = history.start_task("core", &agent, text, None, false, &[]).unwrap();
-            assert!(crate::deliver_or_hold(&w, "core", &agent, record, text.into()).await.unwrap(), "{text} is held");
+            let held = crate::deliver_or_hold(&w, "core", &agent, record, text.into()).await.unwrap();
+            assert_eq!(held, Some(BLOCKED_WINDOW_WAIT), "{text} is held");
             records.push(record);
         }
         assert!(sends.lock().unwrap().is_empty(), "nothing may reach the menu");
@@ -14601,7 +14765,8 @@ Done — finished background check-in.\n\
                 .unwrap()
         };
 
-        // 1. Direct person message #1 (Polish + emoji) hits the blocked window BEFORE typing -> 202 queued, 0 sends, 1 notice.
+        // 1. Direct person message #1 (Polish + emoji) hits the blocked window BEFORE typing -> 202 queued, 0 sends,
+        //    and 1 notice once a second look still sees the window.
         let msg1: crate::Message =
             serde_json::from_value(serde_json::json!({"text": "Sprawdź certyfikat SSL zażółć 🚀"})).unwrap();
         let resp1 = crate::send_message(w.clone(), "t1".into(), 42, msg1, Vec::new())
@@ -14609,6 +14774,9 @@ Done — finished background check-in.\n\
             .unwrap();
         assert_eq!(resp1.status(), axum::http::StatusCode::ACCEPTED);
         assert_eq!(send_calls.lock().unwrap().len(), 0);
+        assert!(notices().is_empty(), "the first look alarms nobody");
+        let mut seen = Seen::default();
+        watch_at(&w, &mut seen, now() + SECOND_LOOK_MS).await;
         let list = notices();
         assert_eq!(list.len(), 1);
         assert!(list[0].contains("Your message could not be delivered"), "{}", list[0]);
@@ -14704,9 +14872,9 @@ Done — finished background check-in.\n\
 
         // 4. Window closes -> watch_at clears blocked-window state -> person messages deliver once and in order, then bot message delivers.
         terminals.lock().unwrap()[0]["test_screen"] = serde_json::json!(">\n");
-        let mut seen = Seen::default();
         watch_at(&w, &mut seen, now()).await;
         assert!(!has_blocked_window(&history, &key));
+        assert!(notices().len() == 1 && notices()[0].starts_with("Settled: "), "{:?}", notices());
 
         loop {
             let head = {
@@ -14791,6 +14959,8 @@ Done — finished background check-in.\n\
             db.query_row("SELECT state FROM bot_outbox WHERE id=?1", [outbox2_id], |r| r.get(0)).unwrap()
         };
         assert_eq!(state2, "pending");
+        assert_eq!(notices().len(), 1);
+        watch_at(&w, &mut seen, now() + SECOND_LOOK_MS).await;
         let list = notices();
         assert_eq!(list.len(), 2, "new window after clear must create a new notice");
         assert!(list[1].contains("1 message from another bot could not be delivered"), "{}", list[1]);
@@ -14810,6 +14980,225 @@ Done — finished background check-in.\n\
         assert!(bot_text2.contains("Kolejna wiadomość bota 🔁"), "{bot_text2}");
 
         server.abort();
+    }
+
+    const MENU: &str = "────────────────\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n  Enter to confirm · Esc to cancel\n";
+    const EMPTY_BOX: &str = "────────────────\n❯ \n────────────────\n  ? for shortcuts\n";
+
+    /// The bot Operator with one resting session that shows `screen`.
+    struct Chat {
+        _scratch: tempfile::TempDir,
+        history: crate::History,
+        w: Workspace,
+        bot: Bot,
+        key: String,
+        terminals: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        sends: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Chat {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl Chat {
+        fn new(screen: &str) -> Self {
+            let (scratch, history) = testing::journal(&["Main", "Operator"]);
+            let bot = testing::bot(&history, "Operator");
+            let key = testing::session(&history, "Operator", "t1");
+            super::super::noted(&history, &bot.id, &key).unwrap();
+            let terminals = std::sync::Arc::new(std::sync::Mutex::new(vec![serde_json::json!({
+                "address": "t1", "created_ms": 42, "name": bot.agent_name, "state": "live", "template": "claude",
+                "status": {"state": "idle"}, "turn": 1,
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}, "test_screen": screen,
+            })]));
+            let sends: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+            let socket = scratch.path().join("chat.sock");
+            let server = spawn_mock_error_core(socket.clone(), terminals.clone(), Default::default(), sends.clone());
+            let w = test_workspace(&history, socket);
+            Self { _scratch: scratch, history, w, bot, key, terminals, sends, server }
+        }
+
+        fn set(&self, field: &str, value: serde_json::Value) {
+            self.terminals.lock().unwrap()[0][field] = value;
+        }
+
+        async fn say(&self, text: &str) -> axum::http::StatusCode {
+            let message: crate::Message = serde_json::from_value(serde_json::json!({"text": text})).unwrap();
+            crate::send_message(self.w.clone(), "t1".into(), 42, message, Vec::new()).await.unwrap().status()
+        }
+
+        /// Code, words and unread mark of every notice about a hold.
+        fn notices(&self) -> Vec<(String, String, bool)> {
+            let db = self.history.db().unwrap();
+            let mut stmt = db
+                .prepare("SELECT code,text,unread FROM bot_history WHERE bot=?1 AND code IN ('session_blocked','session_silent') ORDER BY id")
+                .unwrap();
+            stmt.query_map([&self.bot.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        }
+
+        fn waits(&self) -> Vec<Option<String>> {
+            let db = self.history.db().unwrap();
+            let mut stmt = db
+                .prepare("SELECT j.detail FROM person_pending p JOIN journal j ON j.id=p.task WHERE p.state='pending' ORDER BY p.id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+        }
+
+        fn prompt_flags(&self) -> i64 {
+            self.history
+                .db()
+                .unwrap()
+                .query_row("SELECT count(*) FROM bot_flags WHERE kind IN ('blocked','held')", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        /// Delivers everything that waits, and returns all that was ever typed.
+        async fn deliver_all(&self) -> String {
+            loop {
+                let next = crate::History::pending_person_messages(&self.history.db().unwrap()).unwrap();
+                let Some(next) = next.into_iter().next() else { break };
+                assert!(deliver_person(&self.w, &next).await, "{:?}", self.waits());
+            }
+            let sends = self.sends.lock().unwrap();
+            sends.iter().map(|call| call["text"].as_str().unwrap().to_owned()).collect::<Vec<_>>().join("\n")
+        }
+    }
+
+    #[test]
+    fn a_window_is_due_after_a_second_look_and_a_silent_session_after_minutes() {
+        use crate::core::BlockedWindow::{Other, Unreadable, Unrecognised};
+        let window = |signature: &str| Other { signature: signature.into() };
+        let mut record = BlockedWindowRecord::default();
+
+        // One look is not enough. A look that failed in between neither ends nor restarts it.
+        record.looked(&window("a"), 1_000);
+        assert_eq!((record.due(1_000), record.wait()), (None, BLOCKED_WINDOW_WAIT));
+        record.looked(&Unreadable, 3_000);
+        assert_eq!((record.due(60_000), record.wait()), (None, SCREEN_WAIT));
+        record.looked(&window("a"), 1_000 + SECOND_LOOK_MS);
+        assert_eq!(record.due(1_000 + SECOND_LOOK_MS), Some("a"));
+        // Another window has to be seen twice too. A report that does not say which window changes nothing.
+        record.looked(&window("b"), 10_000);
+        assert_eq!(record.due(10_000), None);
+        record.looked(&window(""), 10_000 + SECOND_LOOK_MS);
+        assert_eq!(record.due(10_000 + SECOND_LOOK_MS), Some("b"));
+
+        // Nothing told for minutes: once, and not in the words of a window.
+        let mut record = BlockedWindowRecord::default();
+        let mut at = 1_000;
+        let mut pauses = Vec::new();
+        for screen in [Unreadable, Unreadable, Unrecognised, Unreadable, Unreadable] {
+            record.looked(&screen, at);
+            assert_eq!(record.due(at), None);
+            pauses.push(record.next_look_ms - at);
+            at = record.next_look_ms;
+        }
+        assert_eq!(pauses, [2_000, 4_000, 8_000, 15_000, 15_000]);
+        assert_eq!(record.due(1_000 + SILENT_MS - 1), None);
+        assert_eq!(record.due(1_000 + SILENT_MS), Some(SILENT));
+        record.noticed = SILENT.into();
+        assert_eq!(record.due(1_000 + 10 * SILENT_MS), None);
+    }
+
+    #[tokio::test]
+    async fn a_screen_that_comes_late_delays_a_message_and_alarms_nobody() {
+        let chat = Chat::new(EMPTY_BOX);
+        // Longer than the first look waits, shorter than the next one.
+        chat.set("test_slow_ms", serde_json::json!(700));
+        assert!(chat.say("Check the late screen.").await.is_success());
+        assert!(chat.waits().is_empty(), "typed at once: {:?}", chat.waits());
+        assert_eq!(chat.sends.lock().unwrap().len(), 1);
+        assert!(chat.notices().is_empty() && !has_blocked_window(&chat.history, &chat.key));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_screen_holds_without_a_word_about_a_window_and_is_told_once_after_minutes() {
+        let chat = Chat::new(EMPTY_BOX);
+        chat.set("test_torn", serde_json::json!(true));
+        assert_eq!(chat.say("Read the first file.").await, axum::http::StatusCode::ACCEPTED);
+        assert_eq!(chat.say("Read the second file.").await, axum::http::StatusCode::ACCEPTED);
+        assert!(chat.sends.lock().unwrap().is_empty(), "nothing is typed blindly");
+        assert_eq!(chat.waits(), vec![Some(SCREEN_WAIT.to_owned()); 2]);
+
+        let start = now();
+        let mut seen = Seen::default();
+        for later in [SECOND_LOOK_MS, 30_000, BLOCKED_MS + 10_000, SILENT_MS - 20_000] {
+            watch_at(&chat.w, &mut seen, start + later).await;
+            assert!(chat.notices().is_empty(), "{:?}", chat.notices());
+        }
+        for later in [SILENT_MS + 20_000, SILENT_MS + 60_000] {
+            watch_at(&chat.w, &mut seen, start + later).await;
+            let told = chat.notices();
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(told[0].0 == "session_silent" && told[0].2);
+            assert!(told[0].1.starts_with("Your 2 messages are still waiting: Operator's session (t1) has not answered"), "{}", told[0].1);
+            assert!(!told[0].1.contains("window") && !told[0].1.contains("close"), "{}", told[0].1);
+        }
+        assert_eq!(chat.prompt_flags(), 0, "no bot is told of a prompt either");
+
+        // It answers again: the notice is settled and read, and both messages go out once, in order.
+        chat.set("test_torn", serde_json::json!(false));
+        watch_at(&chat.w, &mut seen, start + SILENT_MS + 120_000).await;
+        let told = chat.notices();
+        assert!(told.len() == 1 && told[0].1.starts_with("Settled: ") && !told[0].2, "{told:?}");
+        assert_eq!(chat.waits(), vec![Some(QUEUE_WAIT.to_owned()); 2]);
+        let typed = chat.deliver_all().await;
+        assert_eq!((typed.matches("Read the first file.").count(), typed.matches("Read the second file.").count()), (1, 1), "{typed}");
+        assert!(typed.find("Read the first file.") < typed.find("Read the second file."), "{typed}");
+    }
+
+    #[tokio::test]
+    async fn a_window_that_closes_within_seconds_alarms_nobody() {
+        let chat = Chat::new(MENU);
+        assert_eq!(chat.say("Continue with the report.").await, axum::http::StatusCode::ACCEPTED);
+        assert_eq!(chat.waits(), [Some(BLOCKED_WINDOW_WAIT.to_owned())]);
+        assert!(chat.sends.lock().unwrap().is_empty());
+        chat.set("test_screen", serde_json::json!(EMPTY_BOX));
+        let mut seen = Seen::default();
+        watch_at(&chat.w, &mut seen, now() + SECOND_LOOK_MS).await;
+        assert!(chat.notices().is_empty(), "{:?}", chat.notices());
+        assert_eq!(chat.deliver_all().await.matches("Continue with the report.").count(), 1);
+        assert_eq!(chat.sends.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_window_that_stays_alarms_once_and_its_notice_is_settled_when_it_closes() {
+        let chat = Chat::new(MENU);
+        chat.say("Write the summary.").await;
+        let start = now();
+        let mut seen = Seen::default();
+        watch_at(&chat.w, &mut seen, start + SECOND_LOOK_MS).await;
+        let told = chat.notices();
+        assert!(told.len() == 1 && told[0].0 == "session_blocked" && told[0].2, "{told:?}");
+        assert!(told[0].1.contains("because a window is waiting in Operator's session"), "{}", told[0].1);
+
+        // Read by the person. Another message, more looks and a look that failed make no second alarm of it.
+        chat.history.db().unwrap().execute("UPDATE bot_history SET unread=0", []).unwrap();
+        chat.say("Add the table.").await;
+        watch_at(&chat.w, &mut seen, start + 10_000).await;
+        chat.set("test_torn", serde_json::json!(true));
+        watch_at(&chat.w, &mut seen, start + 20_000).await;
+        chat.set("test_torn", serde_json::json!(false));
+        watch_at(&chat.w, &mut seen, start + 30_000).await;
+        let told = chat.notices();
+        assert!(told.len() == 1 && !told[0].2 && told[0].1.starts_with("Your 2 messages could not"), "{told:?}");
+        assert!(chat.sends.lock().unwrap().is_empty());
+        assert!(chat.terminals.lock().unwrap()[0]["test_keys"].is_null(), "no key reaches the menu");
+
+        chat.set("test_screen", serde_json::json!(EMPTY_BOX));
+        watch_at(&chat.w, &mut seen, start + 40_000).await;
+        let told = chat.notices();
+        assert!(told.len() == 1 && !told[0].2, "{told:?}");
+        assert_eq!(told[0].1, "Settled: Operator's session takes messages again. Waiting messages are delivered by themselves, in order.");
+        let typed = chat.deliver_all().await;
+        assert_eq!((typed.matches("Write the summary.").count(), typed.matches("Add the table.").count()), (1, 1), "{typed}");
+        assert!(typed.find("Write the summary.") < typed.find("Add the table."), "{typed}");
     }
 
     fn ready_outbox_ignoring_person(db: &rusqlite::Connection, bot: &str) -> Vec<Waiting> {

@@ -258,7 +258,7 @@ mod tests {
         let w = desk::tests::test_workspace(&history, socket.clone());
         let agent = w.core.agent("t1", 42).await.unwrap();
         let (record, _) = history.start_task("core", &agent, &text, None, false, &[]).unwrap();
-        assert!(!crate::deliver_or_hold(&w, "core", &agent, record, text.clone()).await.unwrap());
+        assert!(crate::deliver_or_hold(&w, "core", &agent, record, text.clone()).await.unwrap().is_none());
         assert_eq!(sends.lock().unwrap().len(), 1, "typed once");
         assert_eq!(terminals.lock().unwrap()[0]["test_keys"], json!(["enter"]), "submitted once");
 

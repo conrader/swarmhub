@@ -3780,8 +3780,8 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
             }
             Err(err) => Err(err),
         };
-        if held_by_window(&sent)
-            && let Some(held) = hold_steer(&w, &hello.core.id, &agent, key, record, &text, &body.text, !files.is_empty(), &sent)
+        if let Some(window) = held_by_window(&sent)
+            && let Some(held) = hold_steer(&w, &hello.core.id, &agent, key, record, &text, &body.text, !files.is_empty(), &window)
         {
             return Ok(held);
         }
@@ -3935,8 +3935,8 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         deliver_steer_fallback(&w, &agent, record, fallback_text).await
     };
 
-    if held_by_window(&outcome)
-        && let Some(held) = hold_steer(&w, &hello.core.id, &agent, key, record, &text, &body.text, !files.is_empty(), &outcome)
+    if let Some(window) = held_by_window(&outcome)
+        && let Some(held) = hold_steer(&w, &hello.core.id, &agent, key, record, &text, &body.text, !files.is_empty(), &window)
     {
         return Ok(held);
     }
@@ -3975,7 +3975,7 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     Ok(Json(json!({"delivered":delivered,"task_id":record})).into_response())
 }
 
-/// A steer that met a window waits in the queue of its session instead of being given back.
+/// A steer that met no message box waits in the queue of its session instead of being given back.
 #[allow(clippy::too_many_arguments)]
 fn hold_steer(
     w: &Workspace,
@@ -3986,12 +3986,9 @@ fn hold_steer(
     text: &str,
     shown: &str,
     has_files: bool,
-    outcome: &Result<core::Delivery, Failure>,
+    window: &core::BlockedWindow,
 ) -> Option<Response> {
-    let window = outcome.as_ref().ok().and_then(|delivery| delivery.blocked_window.as_ref());
-    if !hold_for_window(w, core_id, agent, record, text, window) {
-        return None;
-    }
+    hold_for_window(w, core_id, agent, record, text, Some(window))?;
     if let Ok(db) = w.history.db() {
         mirror_person_message_for_launch(&db, key, record, shown, has_files);
     }
@@ -4372,10 +4369,13 @@ async fn send_message_inner(
                 return false;
             }
             if let Ok(db) = w.history.db() {
-                let _ = db.execute(
-                    "UPDATE journal SET detail=?2 WHERE id=?1 AND state='pending'",
-                    rusqlite::params![record, bots::desk::BLOCKED_WINDOW_WAIT],
-                );
+                // Without a window it only waits behind an earlier message, like any other queued one.
+                if let Some(window) = window {
+                    let _ = db.execute(
+                        "UPDATE journal SET detail=?2 WHERE id=?1 AND state='pending'",
+                        rusqlite::params![record, bots::desk::wait_for(window)],
+                    );
+                }
                 if !queued
                     && let Some(ref key) = bot_launch_key
                 {
@@ -4414,7 +4414,7 @@ async fn send_message_inner(
             let probed = if let Some(ref key) = bot_launch_key
                 && bots::desk::has_blocked_window(&w.history, key)
             {
-                w.core.probe_blocked_window(&agent).await.ok().flatten()
+                w.core.probe_blocked_window(&agent).await.unwrap_or(Some(core::BlockedWindow::Unreadable))
             } else {
                 None
             };
@@ -4433,7 +4433,7 @@ async fn send_message_inner(
                 }
                 Ok(None) => bots::desk::clear_blocked_window(&w.history, key),
                 Err(()) => {
-                    if enqueue_for_blocked(None) {
+                    if enqueue_for_blocked(Some(&core::BlockedWindow::Unreadable)) {
                         return Ok(DirectOutcome::Queued);
                     }
                 }
@@ -4561,25 +4561,29 @@ async fn deliver_task(
     deliver_task_waiting(w, agent, record, prompt, warm::Wait::Held).await
 }
 
-/// For paths without a queue of their own: an open window is a refusal with its reason, never "sent".
+/// For paths without a queue of their own: a session without its message box is a refusal with its reason,
+/// never "sent".
 fn refuse_blocked(sent: core::Delivery) -> Result<core::Delivery, Failure> {
     if sent.blocked_before_send {
-        return Err(Failure::Rejected("blocked".into(), core::WINDOW_OPEN.into()));
+        return Err(sent.blocked_window.unwrap_or(core::BlockedWindow::Unreadable).refusal());
     }
     Ok(sent)
 }
 
-/// Whether nothing was typed because a window or prompt was open.
-fn held_by_window(outcome: &Result<core::Delivery, Failure>) -> bool {
+/// What was seen instead of the message box, when nothing was typed because of that.
+fn held_by_window(outcome: &Result<core::Delivery, Failure>) -> Option<core::BlockedWindow> {
     match outcome {
-        Ok(delivery) => delivery.blocked_before_send,
-        Err(Failure::Rejected(kind, _)) => kind == "blocked",
-        Err(_) => false,
+        Ok(delivery) if delivery.blocked_before_send => {
+            Some(delivery.blocked_window.clone().unwrap_or(core::BlockedWindow::Unreadable))
+        }
+        Err(Failure::Rejected(kind, why)) if kind == "blocked" => Some(core::BlockedWindow::of_refusal(why)),
+        _ => None,
     }
 }
 
 /// Keeps a recorded message in the queue of exactly this session. It stays there in order, through a
-/// restart too, and is typed when the message box is back (`desk::deliver_person`).
+/// restart too, and is typed when the message box is back (`desk::deliver_person`). Without a `window` it
+/// waits behind an earlier message. Returns why it waits, `None` when it could not be kept.
 fn hold_for_window(
     w: &Workspace,
     core_id: &str,
@@ -4587,54 +4591,56 @@ fn hold_for_window(
     record: i64,
     prompt: &str,
     window: Option<&core::BlockedWindow>,
-) -> bool {
-    if w.history.enqueue_person_pending_with_triage(None, core_id, agent, record, prompt, false).is_err() {
-        return false;
-    }
+) -> Option<&'static str> {
+    w.history.enqueue_person_pending_with_triage(None, core_id, agent, record, prompt, false).ok()?;
+    let why = match (window, agent.launch_key()) {
+        (Some(window), _) => bots::desk::wait_for(window),
+        (None, Some(key)) => bots::desk::join_hold(&w.history, key, record),
+        (None, None) => bots::desk::QUEUE_WAIT,
+    };
     if let Ok(db) = w.history.db() {
         let _ = db.execute(
             "UPDATE journal SET state='pending', detail=?2 WHERE id=?1 AND state IN ('pending','not_sent')",
-            rusqlite::params![record, bots::desk::BLOCKED_WINDOW_WAIT],
+            rusqlite::params![record, why],
         );
     }
-    if let Some(key) = agent.launch_key() {
+    if let (Some(window), Some(key)) = (window, agent.launch_key()) {
         bots::desk::note_blocked_window_for_launch(
             &w.history,
             key,
             &agent.address,
-            window.unwrap_or(&core::BlockedWindow::Unrecognised),
+            window,
             Some((record, true)),
             None,
         );
     }
     bots::desk::kick();
-    true
+    Some(why)
 }
 
-/// Types a follow-up into a helper, or holds it while a window is open there or older ones still wait.
-/// Says whether it was held.
+/// Types a follow-up into a helper, or holds it while its message box is not seen or older ones still wait.
+/// Says why it was held (`desk::HOLDS`), `None` when it was typed.
 pub(crate) async fn deliver_or_hold(
     w: &Workspace,
     core_id: &str,
     agent: &core::Terminal,
     record: i64,
     prompt: String,
-) -> Result<bool, Failure> {
+) -> Result<Option<&'static str>, Failure> {
     let queued = w.history.db().is_ok_and(|db| {
         History::has_person_pending_for_session(&db, None, core_id, &agent.address, agent.created_ms)
             .unwrap_or(false)
     });
     if queued {
-        return if hold_for_window(w, core_id, agent, record, &prompt, None) { Ok(true) } else { Err(Failure::Uncertain) };
+        return hold_for_window(w, core_id, agent, record, &prompt, None).map(Some).ok_or(Failure::Uncertain);
     }
     let outcome = deliver_task(w.clone(), agent.clone(), record, prompt.clone()).await;
-    if held_by_window(&outcome) {
-        let window = outcome.as_ref().ok().and_then(|delivery| delivery.blocked_window.as_ref());
-        if hold_for_window(w, core_id, agent, record, &prompt, window) {
-            return Ok(true);
-        }
+    if let Some(window) = held_by_window(&outcome)
+        && let Some(why) = hold_for_window(w, core_id, agent, record, &prompt, Some(&window))
+    {
+        return Ok(Some(why));
     }
-    outcome.and_then(refuse_blocked).map(|_| false)
+    outcome.and_then(refuse_blocked).map(|_| None)
 }
 
 /// Types a recorded task into its agent and records how that went.
@@ -4687,7 +4693,8 @@ fn finish_task(
     match outcome {
         Ok(mut delivery) => {
             let (state, detail) = if delivery.blocked_before_send {
-                (DeliveryState::NotSent, Some(bots::desk::BLOCKED_WINDOW_WAIT))
+                let why = delivery.blocked_window.as_ref().map_or(bots::desk::SCREEN_WAIT, bots::desk::wait_for);
+                (DeliveryState::NotSent, Some(why))
             } else if delivery.started == Some(false) {
                 (DeliveryState::StartNotObserved, None)
             } else {
