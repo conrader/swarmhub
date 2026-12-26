@@ -211,3 +211,49 @@ fn there_is_one_job_and_a_lost_one_is_said() {
     job.begin(true).unwrap().finish(None);
     assert!(job.value().is_null());
 }
+
+/// The whole way on a real Mac: the VM is off, a bot asks for the browser, and a page opens.
+/// `SWARMHUB_REAL_BOX` names a data folder where `service browser enable --install` was run.
+#[tokio::test]
+#[ignore = "needs a data folder with an installed Browser Box and the internet"]
+async fn a_real_box_opens_a_page() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let data = PathBuf::from(std::env::var("SWARMHUB_REAL_BOX").unwrap());
+    let boxes = Arc::new(Boxes::default());
+    let asked = std::time::Instant::now();
+    let stream = tokio::time::timeout(Duration::from_secs(300), boxes.connect(&data, "probe", crate::browser_box::Service::Tool))
+        .await
+        .unwrap()
+        .unwrap();
+    println!("box ready after {} s", asked.elapsed().as_secs());
+    let (read, mut write) = tokio::io::split(stream);
+    let mut lines = BufReader::new(read).lines();
+    let open = |url: &str| json!({"name": "browser_navigate", "arguments": {"url": url}});
+    let calls = [
+        ("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "probe", "version": "1"}})),
+        ("tools/call", open("https://example.com/")),
+        ("tools/call", json!({"name": "browser_snapshot", "arguments": {}})),
+        ("tools/call", open("http://192.168.5.2/")),
+    ];
+    let mut answers = Vec::new();
+    for (id, (method, params)) in calls.into_iter().enumerate() {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        write.write_all(format!("{call}\n").as_bytes()).await.unwrap();
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(90), lines.next_line()).await.unwrap().unwrap().unwrap();
+            let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if answer["id"] == json!(id) {
+                answers.push(line);
+                break;
+            }
+        }
+        if method == "initialize" {
+            write.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").await.unwrap();
+        }
+    }
+    println!("page after {} s", asked.elapsed().as_secs());
+    boxes.stop(&data, "probe", true).await.unwrap();
+    assert!(format!("{}{}", answers[1], answers[2]).contains("Example Domain"), "{answers:?}");
+    println!("private address: {}", answers[3].chars().take(300).collect::<String>());
+    assert!(answers[3].contains("\"isError\":true") || answers[3].contains("ERR_"), "{}", answers[3]);
+}
