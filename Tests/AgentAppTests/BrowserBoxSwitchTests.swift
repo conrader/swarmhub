@@ -658,7 +658,10 @@ private final class SetupServer: @unchecked Sendable {
 
 @Test @MainActor func anOlderServerIsAskedToTurnOnAsBefore() async throws {
     let refusal = "No container runtime is installed. Install Docker in rootless mode, then run this again."
-    let (c, host) = client { request -> (Int, Any) in request.httpMethod == "POST" ? (409, ["error": refusal]) : (200, noRuntime()) }
+    let (c, host) = client { request -> (Int, Any) in
+        guard request.httpMethod == "POST" else { return (200, noRuntime()) }
+        return (409, ["error": refusal])
+    }
     let switcher = model(c)
     await switcher.load()
     switcher.askInstall()
