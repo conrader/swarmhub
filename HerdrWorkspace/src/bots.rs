@@ -68,6 +68,11 @@ pub(crate) use routes::{BotsCache, routes};
 /// How an agent's shell reaches the commands: the workspace's own program, so an agent started by another
 /// build of it still talks to this one.
 pub(crate) fn command() -> String {
+    // The notes name it about twenty times and share one task of limited size. A test binary's own path is as long
+    // as the checkout it was built in, so what fits would depend on the machine: tests use an installed one's path.
+    if cfg!(test) {
+        return "/home/ada/.local/bin/swarmhub-herdr".to_owned();
+    }
     static COMMAND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     COMMAND
         .get_or_init(|| {
