@@ -353,6 +353,33 @@ pub(super) fn views_for_bot(
     )
 }
 
+pub(crate) const HELPER_VIEWS: &str =
+    "WITH parent_keys(key) AS (
+             SELECT ?1 UNION SELECT launch_key FROM journal
+             WHERE ?6 IS NOT NULL AND agent=?6 AND core_id=?2 AND launch_key IS NOT NULL
+         ), direct_recent AS (
+             SELECT h.launch FROM helpers h JOIN journal j ON j.id=h.launch
+             WHERE ?6 IS NULL AND h.parent_key=?1 AND j.core_id=?2 AND
+                 (?3!=0 OR (j.address IS NOT NULL AND j.created_ms IS NOT NULL
+                     AND j.launch_key NOT IN (SELECT value FROM json_each(?4))))
+             ORDER BY h.launch DESC LIMIT CASE WHEN ?3=0 THEN ?5 ELSE ?3 END
+         ), bot_recent AS (
+             -- Newest helper first: it stops after the limit instead of sorting every helper of the bot.
+             SELECT h.launch FROM helpers h CROSS JOIN journal j ON j.id=h.launch
+             WHERE ?6 IS NOT NULL AND +h.parent_key IN (SELECT key FROM parent_keys) AND +j.core_id=?2 AND
+                 (?3!=0 OR (j.address IS NOT NULL AND j.created_ms IS NOT NULL
+                     AND j.launch_key NOT IN (SELECT value FROM json_each(?4))))
+             ORDER BY h.launch DESC LIMIT CASE WHEN ?3=0 THEN ?5 ELSE ?3 END
+         ), selected AS (
+             SELECT launch FROM direct_recent UNION SELECT launch FROM bot_recent UNION SELECT ?7
+             UNION SELECT id FROM journal WHERE launch_key IN (SELECT value FROM json_each(?4))
+         )
+         SELECT j.id,j.launch_key,j.address,j.created_ms,j.agent,j.text,j.at_ms,j.state,
+                h.name,h.difficulty,h.template,h.model,j.detail,h.is_review
+         FROM selected CROSS JOIN helpers h ON h.launch=selected.launch CROSS JOIN journal j ON j.id=h.launch
+         WHERE j.core_id=?2 AND h.parent_key IN (SELECT key FROM parent_keys)
+         ORDER BY h.launch DESC";
+
 fn views_scoped(
     history: &History,
     core_id: &str,
@@ -376,30 +403,7 @@ fn views_scoped(
         None => None,
     };
     let mut rows = db.prepare_cached(
-        "WITH parent_keys(key) AS (
-             SELECT ?1 UNION SELECT launch_key FROM journal
-             WHERE ?6 IS NOT NULL AND agent=?6 AND core_id=?2 AND launch_key IS NOT NULL
-         ), direct_recent AS (
-             SELECT h.launch FROM helpers h JOIN journal j ON j.id=h.launch
-             WHERE ?6 IS NULL AND h.parent_key=?1 AND j.core_id=?2 AND
-                 (?3!=0 OR (j.address IS NOT NULL AND j.created_ms IS NOT NULL
-                     AND j.launch_key NOT IN (SELECT value FROM json_each(?4))))
-             ORDER BY h.launch DESC LIMIT CASE WHEN ?3=0 THEN ?5 ELSE ?3 END
-         ), bot_recent AS (
-             SELECT h.launch FROM helpers h JOIN journal j ON j.id=h.launch
-             WHERE ?6 IS NOT NULL AND h.parent_key IN (SELECT key FROM parent_keys) AND j.core_id=?2 AND
-                 (?3!=0 OR (j.address IS NOT NULL AND j.created_ms IS NOT NULL
-                     AND j.launch_key NOT IN (SELECT value FROM json_each(?4))))
-             ORDER BY h.launch DESC LIMIT CASE WHEN ?3=0 THEN ?5 ELSE ?3 END
-         ), selected AS (
-             SELECT launch FROM direct_recent UNION SELECT launch FROM bot_recent UNION SELECT ?7
-             UNION SELECT id FROM journal WHERE launch_key IN (SELECT value FROM json_each(?4))
-         )
-         SELECT j.id,j.launch_key,j.address,j.created_ms,j.agent,j.text,j.at_ms,j.state,
-                h.name,h.difficulty,h.template,h.model,j.detail,h.is_review
-         FROM selected JOIN helpers h ON h.launch=selected.launch JOIN journal j ON j.id=h.launch
-         WHERE j.core_id=?2 AND h.parent_key IN (SELECT key FROM parent_keys)
-         ORDER BY h.launch DESC",
+        HELPER_VIEWS,
     )?;
     let mut latest_task = db.prepare(
         "SELECT at_ms,state,
@@ -512,6 +516,26 @@ pub(crate) struct ViewCache {
     archived: std::sync::Mutex<Option<(i64, String, String, Vec<ArchivedParent>)>>,
 }
 
+pub(crate) const LAST_ANSWER: &str =
+    "WITH parent_keys(key) AS (
+                 SELECT ?1 UNION SELECT launch_key FROM journal
+                 WHERE ?3 IS NOT NULL AND agent=?3 AND core_id=?2 AND launch_key IS NOT NULL
+             )
+             -- Walks the replies from the newest, through indexes alone, to the first that answers a helper of this
+             -- parent. Asking each helper for its newest reply read thousands of rows after every commit.
+             SELECT h.launch FROM journal r INDEXED BY journal_reply_launches
+             CROSS JOIN journal k ON k.launch_key=r.reply_for
+             CROSS JOIN helpers h ON h.launch=k.id
+             CROSS JOIN journal j ON j.id=h.launch
+             WHERE r.kind='reply' AND r.reply_for IS NOT NULL
+               AND +h.parent_key IN (SELECT key FROM parent_keys) AND +j.core_id=?2
+               AND r.id=(SELECT id FROM helper_replies WHERE reply_for=j.launch_key
+                 ORDER BY boundary DESC,captured_ns DESC,id DESC LIMIT 1)
+               AND coalesce((SELECT after_id FROM journal_reply_boundaries WHERE reply_id=r.id),r.id)
+                 >=coalesce((SELECT max(t.id) FROM journal t WHERE t.kind='task' AND t.core_id=j.core_id
+                 AND t.address=j.address AND t.created_ms=j.created_ms),j.id)
+             ORDER BY r.id DESC LIMIT 1";
+
 impl ViewCache {
     fn last_answer(
         &self, db: &Connection, revision: i64, core: &str, parent: &str, bot: Option<&str>,
@@ -526,17 +550,7 @@ impl ViewCache {
         // A late reply can belong to any older child. Memoize that lookup until
         // SQLite reports a commit, including commits made by external hooks.
         let answer = db.prepare_cached(
-            "WITH parent_keys(key) AS (
-                 SELECT ?1 UNION SELECT launch_key FROM journal
-                 WHERE ?3 IS NOT NULL AND agent=?3 AND core_id=?2 AND launch_key IS NOT NULL
-             )
-             SELECT h.launch FROM helpers h JOIN journal j ON j.id=h.launch
-             JOIN helper_replies r ON r.id=(SELECT id FROM helper_replies WHERE reply_for=j.launch_key
-                 ORDER BY boundary DESC,captured_ns DESC,id DESC LIMIT 1)
-             WHERE h.parent_key IN (SELECT key FROM parent_keys) AND j.core_id=?2
-               AND r.boundary>=coalesce((SELECT max(t.id) FROM journal t WHERE t.kind='task' AND t.core_id=j.core_id
-                 AND t.address=j.address AND t.created_ms=j.created_ms),j.id)
-             ORDER BY r.id DESC LIMIT 1",
+            LAST_ANSWER,
         )?.query_row(params![parent, core, bot], |row| row.get(0)).optional()?;
         let mut cache = self.answers.lock().map_err(|_| StoreError)?;
         if revision >= cache.0 {

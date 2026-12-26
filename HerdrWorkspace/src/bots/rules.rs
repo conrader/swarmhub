@@ -631,6 +631,20 @@ fn normalize_tell_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+pub(crate) const RECENT_TELLS: &str =
+    "SELECT m.id, m.text
+             FROM bot_messages m
+             CROSS JOIN bot_outbox o ON o.message=m.id AND o.cause='message'
+             WHERE m.kind='tell' AND m.sender=?1 AND m.receiver=?2 AND m.sent_ms>=?3
+               AND o.state NOT IN ('dropped','failed')
+               AND NOT EXISTS (SELECT 1 FROM bot_history h WHERE h.message=m.id AND h.bot=m.receiver
+                               AND h.kind='message' AND h.notify=1)
+               AND NOT EXISTS (SELECT 1 FROM bot_fyi_events e WHERE e.sender=?1 AND e.receiver=?2 AND e.message=m.id)
+             ORDER BY m.id DESC LIMIT 32";
+
+pub(crate) const SENT_IN_WINDOW: &str =
+    "SELECT count(DISTINCT coalesce((SELECT group_id FROM bot_message_groups WHERE message=bot_messages.id),id)) FROM bot_messages WHERE sender=?1 AND kind IN ('ask','tell','handoff') AND sent_ms>?2";
+
 #[allow(clippy::too_many_arguments)]
 fn deliver(
     ctx: &Ctx<'_>,
@@ -678,15 +692,7 @@ fn deliver(
     if kind == Kind::Tell && !options.alert && event.is_none() {
         let normalized = normalize_tell_text(&text);
         let mut stmt = ctx.db.prepare_cached(
-            "SELECT m.id, m.text
-             FROM bot_messages m
-             JOIN bot_outbox o ON o.message=m.id AND o.cause='message'
-             WHERE m.kind='tell' AND m.sender=?1 AND m.receiver=?2 AND m.sent_ms>=?3
-               AND o.state NOT IN ('dropped','failed')
-               AND NOT EXISTS (SELECT 1 FROM bot_history h WHERE h.message=m.id AND h.bot=m.receiver
-                               AND h.kind='message' AND h.notify=1)
-               AND NOT EXISTS (SELECT 1 FROM bot_fyi_events e WHERE e.sender=?1 AND e.receiver=?2 AND e.message=m.id)
-             ORDER BY m.id DESC LIMIT 32",
+            RECENT_TELLS,
         )?;
         let rows = stmt.query_map(params![sender.id, receiver.id, ctx.now - TELL_DEDUPE_WINDOW_MS], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
@@ -772,7 +778,7 @@ fn deliver(
     }
     // A tell-everyone is one message to the limit: every row of it has its first row's id as group in bot_message_groups.
     let recent: u32 = ctx.db.query_row(
-        "SELECT count(DISTINCT coalesce((SELECT group_id FROM bot_message_groups WHERE message=bot_messages.id),id)) FROM bot_messages WHERE sender=?1 AND kind IN ('ask','tell','handoff') AND sent_ms>?2",
+        SENT_IN_WINDOW,
         params![sender.id, ctx.now - seconds(ctx.set.window_seconds)],
         |row| row.get(0),
     )?;
@@ -4273,6 +4279,19 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
     Ok(rows)
 }
 
+// Few messages are open at any time, so those are found by their state and not by going through a bot's messages.
+pub(crate) fn exchanges_sql(open: bool) -> String {
+    let which = if open {
+        "(+sender=?1 OR +receiver=?1) AND state IN ('open','accepted')"
+    } else {
+        "(sender=?1 OR receiver=?1)"
+    };
+    format!(
+        "SELECT {MESSAGE} FROM bot_messages WHERE {which} AND kind IN ('ask','tell','handoff')
+         ORDER BY id DESC LIMIT 100"
+    )
+}
+
 /// The asks, tells and hand-offs a bot sent or was sent, newest first; with `open`, only those not yet ended.
 pub(crate) fn exchanges(
     db: &Connection,
@@ -4280,11 +4299,8 @@ pub(crate) fn exchanges(
     open: bool,
 ) -> rusqlite::Result<Vec<MessageView>> {
     let found: Vec<Message> = db
-        .prepare_cached(&format!(
-            "SELECT {MESSAGE} FROM bot_messages WHERE (sender=?1 OR receiver=?1) AND kind IN ('ask','tell','handoff')
-               AND (?2=0 OR state IN ('open','accepted')) ORDER BY id DESC LIMIT 100"
-        ))?
-        .query_map(params![bot, open], read_message)?
+        .prepare_cached(&exchanges_sql(open))?
+        .query_map([bot], read_message)?
         .collect::<Result<_, _>>()?;
     Ok(found.into_iter().map(|message| view(db, message)).collect())
 }

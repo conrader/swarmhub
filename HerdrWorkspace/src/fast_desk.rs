@@ -1313,6 +1313,26 @@ async fn subscription_text(config: &FastDeskConfig, system: &str, user: &str) ->
     }).await.ok().flatten()
 }
 
+pub(crate) const RECENT_MESSAGES: &str =
+    "SELECT kind, text FROM journal WHERE id IN (
+            SELECT id FROM (
+                SELECT id FROM (
+                    SELECT id FROM journal
+                    WHERE parent_bot_id = ?1 AND (kind = 'reply' OR (kind = 'task' AND state = 'sent'))
+                      AND length(trim(text)) > 0
+                      AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = journal.id)
+                    ORDER BY id DESC LIMIT ?3)
+                UNION
+                SELECT id FROM (
+                    SELECT id FROM journal
+                    WHERE agent = ?2 AND kind IN ('task','reply')
+                      AND (kind = 'reply' OR (kind = 'task' AND state = 'sent'))
+                      AND length(trim(text)) > 0
+                      AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = journal.id)
+                    ORDER BY id DESC LIMIT ?3))
+            ORDER BY id DESC LIMIT ?3
+         ) ORDER BY id ASC";
+
 /// Loads up to `RECENT_MESSAGES_LIMIT` recent exchanges for the bot's session (oldest first).
 #[cfg(test)]
 pub(crate) fn load_recent_messages(
@@ -1321,16 +1341,8 @@ pub(crate) fn load_recent_messages(
     agent_name: &str,
 ) -> rusqlite::Result<Vec<RecentMessage>> {
     let mut stmt = db.prepare_cached(
-        "SELECT kind, text FROM (
-            SELECT id, kind, text
-            FROM journal
-            WHERE (parent_bot_id = ?1 OR agent = ?2)
-              AND (kind = 'reply' OR (kind = 'task' AND state = 'sent'))
-              AND length(trim(text)) > 0
-              AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = journal.id)
-            ORDER BY id DESC
-            LIMIT ?3
-         ) ORDER BY id ASC",
+        // Each branch walks its own index from the newest row, so neither reads the bot's whole history.
+        RECENT_MESSAGES,
     )?;
     let rows = stmt
         .query_map(params![bot_id, agent_name, RECENT_MESSAGES_LIMIT as i64], |r| {
@@ -3532,6 +3544,13 @@ pub(crate) fn statuses(
     project(db, task, workspace.map(|w| &w.drafts), workspace.map(|w| &w.approvals))
 }
 
+pub(crate) const TASK_STATUSES: &str =
+    "SELECT s.bot,s.client_id,s.task,s.revision,s.state,s.ack,j.state,
+            (SELECT a.launch_key FROM session_active_task a CROSS JOIN journal l ON l.launch_key=a.launch_key
+             WHERE +l.core_id=j.core_id AND l.address=j.address AND l.created_ms=j.created_ms
+             AND a.task_id=coalesce((SELECT lead FROM person_turn_members WHERE task=j.id),j.id)),s.observed_launch
+         FROM task_status s JOIN journal j ON j.id=s.task";
+
 fn project(
     db: &Connection,
     task: Option<i64>,
@@ -3539,11 +3558,7 @@ fn project(
     approvals: Option<&crate::approvals::Desk>,
 ) -> rusqlite::Result<Vec<Value>> {
     let mut sql = String::from(
-        "SELECT s.bot,s.client_id,s.task,s.revision,s.state,s.ack,j.state,
-            (SELECT a.launch_key FROM session_active_task a JOIN journal l ON l.launch_key=a.launch_key
-             WHERE l.core_id=j.core_id AND l.address=j.address AND l.created_ms=j.created_ms
-             AND a.task_id=coalesce((SELECT lead FROM person_turn_members WHERE task=j.id),j.id)),s.observed_launch
-         FROM task_status s JOIN journal j ON j.id=s.task");
+        TASK_STATUSES);
     if task.is_some() {
         sql.push_str(" WHERE s.task=?1");
     }

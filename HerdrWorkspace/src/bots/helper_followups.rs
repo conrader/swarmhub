@@ -144,6 +144,11 @@ pub(crate) fn register(
     }).map_err(|_| "The workspace could not save the helper follow-up.".to_owned())?
 }
 
+pub(crate) const PENDING_FOLLOWUPS: &str =
+    "SELECT f.task, CASE WHEN j.address IS NOT NULL OR j.state='unconfirmed' THEN j.launch_key END
+         FROM helper_followups f INDEXED BY pending_helper_followups JOIN journal j ON j.id=f.launch
+         WHERE f.outbox IS NULL AND f.cancelled=0";
+
 /// Snapshot pending assignments before asking Core which terminals are live. A launch which
 /// acquires an address during that call must not be mistaken for a terminal that has closed.
 pub(crate) fn pending(
@@ -151,8 +156,7 @@ pub(crate) fn pending(
 ) -> Result<Vec<(i64, Option<String>)>, crate::history::StoreError> {
     let db = history.db()?;
     let mut rows = db.prepare_cached(
-        "SELECT f.task, CASE WHEN j.address IS NOT NULL OR j.state='unconfirmed' THEN j.launch_key END
-         FROM helper_followups f JOIN journal j ON j.id=f.launch WHERE f.outbox IS NULL AND f.cancelled=0",
+        PENDING_FOLLOWUPS,
     )?;
     Ok(rows
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?

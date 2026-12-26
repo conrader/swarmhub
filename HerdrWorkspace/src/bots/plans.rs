@@ -444,6 +444,12 @@ pub(crate) fn cancel(ctx: &Ctx<'_>, bot: &str, id: i64) -> rusqlite::Result<bool
 /// A turn typed into a bot's agent this recently postpones a check-in that came due.
 const CHECKIN_TURN_WINDOW_SECONDS: u64 = 600;
 
+pub(crate) const NEWEST_TURN: &str =
+    "SELECT max(t.at_ms) FROM journal l JOIN journal t
+               ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
+             WHERE l.launch_key IS NOT NULL AND l.agent=?1 AND +t.kind='task' AND t.state!='not_sent' AND t.text!=''
+               AND t.text NOT LIKE ?2 AND t.at_ms>?3 AND t.at_ms>?4 AND t.at_ms<=?5";
+
 pub(crate) fn fire_due(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let due: Vec<Checkin> = ctx
         .db
@@ -490,10 +496,7 @@ pub(crate) fn fire_due(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             .max(checkin.last_fired_ms.unwrap_or(0))
             .max(postponed.unwrap_or(0));
         let turn: Option<i64> = ctx.db.query_row(
-            "SELECT max(t.at_ms) FROM journal l JOIN journal t
-               ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
-             WHERE l.launch_key IS NOT NULL AND l.agent=?1 AND t.kind='task' AND t.state!='not_sent' AND t.text!=''
-               AND t.text NOT LIKE ?2 AND t.at_ms>?3 AND t.at_ms>?4 AND t.at_ms<=?5",
+            NEWEST_TURN,
             params![
                 bot.agent_name,
                 format!("{}%", notes::CHECKIN_LEAD),
@@ -562,6 +565,13 @@ pub(crate) fn fire_due(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     Ok(fired)
 }
 
+pub(crate) const UNANSWERED: &str =
+    "SELECT o.id,o.bot,o.checkin,o.state,o.detail,o.text,o.quiet,o.delivery_receipt IS 'uncertain' FROM bot_outbox o INDEXED BY bot_outbox_unanswered_checkins
+             WHERE o.cause='checkin' AND o.outcome IS NULL AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
+               AND (o.state IN ('failed','dropped')
+                    OR (o.state='typed' AND coalesce(o.typed_ms,o.created_ms)<=?1))
+             ORDER BY o.id";
+
 /// A check-in that fired and got no answer, or could not be typed at all, is tried once more. When the second
 /// try ends the same way it leaves a line for the person (always for a one-off, and for a recurring one the
 /// first time in a row) and a flag for the main bot, which can look at the agent's terminal.
@@ -569,11 +579,7 @@ pub(crate) fn unanswered(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let late: Vec<(i64, String, i64, String, Option<String>, String, bool, bool)> = ctx
         .db
         .prepare_cached(
-            "SELECT o.id,o.bot,o.checkin,o.state,o.detail,o.text,o.quiet,o.delivery_receipt IS 'uncertain' FROM bot_outbox o
-             WHERE o.cause='checkin' AND o.outcome IS NULL AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
-               AND (o.state IN ('failed','dropped')
-                    OR (o.state='typed' AND coalesce(o.typed_ms,o.created_ms)<=?1))
-             ORDER BY o.id",
+            UNANSWERED,
         )?
         .query_map([ctx.now - seconds(ctx.set.checkin_answer_seconds)], |row| {
             Ok((

@@ -1495,6 +1495,22 @@ pub(crate) fn unanswered_rider(
     ))
 }
 
+pub(crate) const NUDGE_TURN: &str =
+    "SELECT t.id, t.task_origin
+                     FROM journal l
+                     JOIN journal t
+                       ON t.id = l.id
+                       OR (t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms)
+                     WHERE l.launch_key = ?1
+                       AND +t.kind = 'task'
+                       AND t.state IN ('sent', 'unconfirmed')
+                       AND t.detail IS NOT 'fast_desk_direct'
+                       AND t.detail IS NOT 'fast_desk_action'
+                       AND t.detail IS NOT 'quota_choice'
+                       AND t.detail IS NOT 'trigger_steer'
+                       AND NOT EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = t.id AND w.first_task_ms IS NULL)
+                     ORDER BY t.id DESC LIMIT 1";
+
 /// When a bot finishes a helper wakeup (`session_active_task.is_user = 0` and the wakeup reply has
 /// `reply_to_id IS NULL`) and becomes `Turn::Ready` while an older unanswered user question exists,
 /// enqueue at most ONE reminder in `bot_outbox` (deduped via `bot_state` key `unanswered_nudge:<task_id>`).
@@ -1522,20 +1538,7 @@ pub(crate) fn maybe_nudge_unanswered(
             let latest: Option<(i64, Option<String>)> = ctx
                 .db
                 .query_row(
-                    "SELECT t.id, t.task_origin
-                     FROM journal l
-                     JOIN journal t
-                       ON t.id = l.id
-                       OR (t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms)
-                     WHERE l.launch_key = ?1
-                       AND t.kind = 'task'
-                       AND t.state IN ('sent', 'unconfirmed')
-                       AND t.detail IS NOT 'fast_desk_direct'
-                       AND t.detail IS NOT 'fast_desk_action'
-                       AND t.detail IS NOT 'quota_choice'
-                       AND t.detail IS NOT 'trigger_steer'
-                       AND NOT EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = t.id AND w.first_task_ms IS NULL)
-                     ORDER BY t.id DESC LIMIT 1",
+                    NUDGE_TURN,
                     [key],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
@@ -1599,15 +1602,14 @@ pub(crate) fn maybe_nudge_unanswered(
     Ok(true)
 }
 
-pub(crate) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool {
-    db.query_row(
-        "SELECT EXISTS(
+pub(crate) const LATEST_TURN_REPLIED: &str =
+    "SELECT EXISTS(
              SELECT 1 FROM journal r
              WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft' AND r.detail IS NOT 'telegram_draft' AND r.detail IS NOT 'line_draft' AND r.detail IS NOT 'wechat_draft' AND r.detail IS NOT 'messenger_draft'
                AND r.id > coalesce((
                    SELECT max(t.id) FROM journal t
                    JOIN journal l ON l.launch_key = ?1
-                   WHERE t.kind = 'task'
+                   WHERE +t.kind = 'task'
                      AND t.state != 'not_sent' AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action' AND t.detail IS NOT 'quota_choice'
                      AND NOT EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = t.id AND w.first_task_ms IS NULL)
                      AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task = t.id
@@ -1620,7 +1622,11 @@ pub(crate) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool 
                      AND (t.launch_key = ?1
                           OR (t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms))
                ), 0)
-         )",
+         )";
+
+pub(crate) fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool {
+    db.query_row(
+        LATEST_TURN_REPLIED,
         [key],
         |row| row.get::<_, bool>(0),
     )
@@ -3683,6 +3689,11 @@ fn first_outbox_task(history: &crate::History, key: &str, prefix: String, reques
     Ok(warm::task_fits(history, key, &reference)?.then_some((reference, false)))
 }
 
+pub(crate) const NOTES_SEEN: &str =
+    "SELECT EXISTS(SELECT 1 FROM journal l JOIN journal t
+               ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
+             WHERE l.launch_key=?1 AND +t.kind='task' AND t.state='sent' AND instr(t.text,?2)>0)";
+
 /// Types one waiting message into its bot's agent, starting the agent when none runs.
 async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let bot = match w.history.db().map(|db| super::one(&db, &item.bot)) {
@@ -3874,9 +3885,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     // all is not given a list of when to ask.
     } else if auto != crate::bot_agent_settings::Autonomy::Full && !w.history.db().is_ok_and(|db| {
         db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM journal l JOIN journal t
-               ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
-             WHERE l.launch_key=?1 AND t.kind='task' AND t.state='sent' AND instr(t.text,?2)>0)",
+            NOTES_SEEN,
             params![key, crate::command_reviewer::OPERATIONAL_APPROVAL.trim()],
             |row| row.get::<_, bool>(0),
         ).unwrap_or(false)
@@ -4587,6 +4596,17 @@ struct HelperWatchRow {
     answered: bool,
 }
 
+pub(crate) const WATCHED_HELPERS: &str =
+    "SELECT h.launch,h.name,h.parent_key,j.launch_key,j.text,
+                    CASE WHEN j.address IS NULL AND j.state='not_sent' THEN 'never_ran' ELSE j.state END,
+                    j.address,j.created_ms,
+                    EXISTS(SELECT 1 FROM journal r WHERE r.reply_for=j.launch_key AND r.kind='reply'
+                           AND r.id>(SELECT coalesce(max(t.id),j.id) FROM journal t
+                                     WHERE t.kind='task' AND t.core_id=j.core_id AND t.address=j.address
+                                       AND t.created_ms=j.created_ms))
+             FROM helpers h JOIN journal j ON j.id=h.launch
+             WHERE h.launch>?1 AND +j.core_id=?2 ORDER BY h.launch LIMIT 200";
+
 fn snapshot_helper_watch(db: &rusqlite::Connection, core_id: &str) -> (i64, Vec<HelperWatchRow>) {
     let cursor: i64 = db
         .query_row(
@@ -4597,15 +4617,7 @@ fn snapshot_helper_watch(db: &rusqlite::Connection, core_id: &str) -> (i64, Vec<
         .unwrap_or(i64::MAX);
     let helpers = db
         .prepare_cached(
-            "SELECT h.launch,h.name,h.parent_key,j.launch_key,j.text,
-                    CASE WHEN j.address IS NULL AND j.state='not_sent' THEN 'never_ran' ELSE j.state END,
-                    j.address,j.created_ms,
-                    EXISTS(SELECT 1 FROM journal r WHERE r.reply_for=j.launch_key AND r.kind='reply'
-                           AND r.id>(SELECT coalesce(max(t.id),j.id) FROM journal t
-                                     WHERE t.kind='task' AND t.core_id=j.core_id AND t.address=j.address
-                                       AND t.created_ms=j.created_ms))
-             FROM helpers h JOIN journal j ON j.id=h.launch
-             WHERE h.launch>?1 AND j.core_id=?2 ORDER BY h.launch LIMIT 200",
+            WATCHED_HELPERS,
         )
         .and_then(|mut rows| {
             rows.query_map(params![cursor, core_id], |row| {
