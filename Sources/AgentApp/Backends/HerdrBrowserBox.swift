@@ -739,6 +739,45 @@ extension HerdrClient {
             case unavailable
         }
 
+        /// The server setting up by itself what the box needs (`POST /api/browser-box/install`). Words this app does
+        /// not know are `unknown`: a newer server's job never hides the rest of its status.
+        struct InstallJob: Decodable, Equatable, Sendable {
+            enum State: String, Sendable { case running, failed, done, unknown }
+            enum Step: String, Sendable { case download, unpack, start, enable, unknown }
+
+            let state: State
+            let step: Step
+            /// nil when the server gave no usable number.
+            let doneBytes: Int64?
+            let totalBytes: Int64?
+            /// Why it failed, in the server's words.
+            let error: String?
+
+            private enum Keys: String, CodingKey {
+                case state, step, error
+                case doneBytes = "done_bytes"
+                case totalBytes = "total_bytes"
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: Keys.self)
+                state = (try? c.decodeIfPresent(String.self, forKey: .state)).flatMap(State.init(rawValue:)) ?? .unknown
+                step = (try? c.decodeIfPresent(String.self, forKey: .step)).flatMap(Step.init(rawValue:)) ?? .unknown
+                doneBytes = BrowserBoxServer.bytes(try? c.decodeIfPresent(Double.self, forKey: .doneBytes))
+                totalBytes = BrowserBoxServer.bytes(try? c.decodeIfPresent(Double.self, forKey: .totalBytes))
+                let why = (try? c.decodeIfPresent(String.self, forKey: .error))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                error = why?.isEmpty == false ? why : nil
+            }
+
+            /// How much of the step is done, 0...1; nil when it can't be told. Only a download is known to count to its
+            /// end: another step that already shows every byte is still working, so its bar has no end to show.
+            var fraction: Double? {
+                guard step != .start, step != .enable, let doneBytes, let totalBytes, totalBytes > 0 else { return nil }
+                if step != .download, doneBytes >= totalBytes { return nil }
+                return min(Double(doneBytes) / Double(totalBytes), 1)
+            }
+        }
+
         let enabled: Bool
         /// `docker`, `podman` or `apple-container`; nil when no container runtime was found.
         let runtime: String?
@@ -765,9 +804,20 @@ extension HerdrClient {
         let bot: String?
         /// Who has the browser; an older server, without `bot`, gives every bot a box.
         let holder: BrowserBoxHolder
+        /// The server can set up what the box needs by itself; false on an older server.
+        let canInstall: Bool
+        /// The server says whether it can (`can_install` is there at all); an older one does not.
+        let reportsSetup: Bool
+        /// How much that downloads, when the server knows.
+        let installBytes: Int64?
+        /// The setup that runs now, or how the last one ended.
+        let installJob: InstallJob?
 
         private enum Keys: String, CodingKey {
             case enabled, runtime, rootless, isolates, image, install, diagnosis, user, socket, bot, daemon
+            case canInstall = "can_install"
+            case installBytes = "install_bytes"
+            case installJob = "install_job"
             case prepCommand = "prep_command"
             case dockerTarget = "docker_target"
             case workspaceData = "workspace_data"
@@ -790,6 +840,10 @@ extension HerdrClient {
             prepCommand = try c.decodeIfPresent(String.self, forKey: .prepCommand)
             bot = try c.decodeIfPresent(String.self, forKey: .bot)
             holder = c.contains(.bot) ? .bot(bot) : .everyBot
+            reportsSetup = c.contains(.canInstall)
+            canInstall = (try? c.decodeIfPresent(Bool.self, forKey: .canInstall)) ?? false
+            installBytes = Self.bytes(try? c.decodeIfPresent(Double.self, forKey: .installBytes))
+            installJob = try? c.decodeIfPresent(InstallJob.self, forKey: .installJob)
             // `isolates` is `true`, or the sentence saying why the box can't be kept apart.
             if (try? c.decodeIfPresent(Bool.self, forKey: .isolates)) == true {
                 isolationProblem = nil
@@ -820,6 +874,14 @@ extension HerdrClient {
         /// Docker or Podman running as root: turning on needs the person's yes (`allow_rootful`).
         var rootful: Bool { runtime != nil && rootless == false }
         var canTurnOn: Bool { runtime != nil && isolationProblem == nil }
+        /// Turning on starts with the server setting up what is missing. What is there and works is used as it is.
+        var installsItself: Bool { canInstall && !canTurnOn }
+
+        /// A number of bytes as JSON may carry it; nil for one that can't be a size.
+        fileprivate static func bytes(_ value: Double?) -> Int64? {
+            guard let value, value.isFinite, value >= 0, value < 1e15 else { return nil }
+            return Int64(value)
+        }
 
         var runtimeLabel: String? {
             guard let runtime else { return nil }
@@ -880,6 +942,15 @@ extension HerdrClient {
         if let approvedDaemon { fields["daemon"] = approvedDaemon }
         let body = try JSONSerialization.data(withJSONObject: fields)
         let (data, status) = try await raw(request("/api/browser-box", method: "POST", body: body, timeout: BrowserBox.startSeconds))
+        if status == 404 { throw BrowserBox.Failure.notOnServer }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return try JSONDecoder().decode(BrowserBoxServer.self, from: data)
+    }
+
+    /// Has the server set up what the box needs, start it and turn the Browser Box on. It answers at once (202) and
+    /// goes on by itself; `browserBoxServer()` then says how far it is (`installJob`).
+    func installBrowserBox() async throws -> BrowserBoxServer {
+        let (data, status) = try await raw(request("/api/browser-box/install", method: "POST", body: Data("{}".utf8)))
         if status == 404 { throw BrowserBox.Failure.notOnServer }
         guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
         return try JSONDecoder().decode(BrowserBoxServer.self, from: data)

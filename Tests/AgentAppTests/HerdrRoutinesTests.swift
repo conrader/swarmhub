@@ -21,9 +21,9 @@ import Testing
         #expect(!store.infoTabs(for: other).contains(.desktop))
         store.browserBoxBots[store.herdrServer(for: other).id] = .bot(other.id.uuidString.lowercased())
         #expect(store.infoTabs(for: other).contains(.desktop) && !store.infoTabs(for: bot).contains(.desktop))
-        // No main bot: nobody. An older server gives every bot a box.
+        // Nobody has it yet: the main bot, which gets it when it is set up there. An older server gives every bot a box.
         store.browserBoxBots[store.herdrServer(for: other).id] = .bot(nil)
-        #expect(!store.infoTabs(for: other).contains(.desktop) && !store.infoTabs(for: bot).contains(.desktop))
+        #expect(!store.infoTabs(for: other).contains(.desktop) && store.infoTabs(for: bot).contains(.desktop))
         store.browserBoxBots[store.herdrServer(for: other).id] = .everyBot
         #expect(store.infoTabs(for: other).contains(.desktop) && store.infoTabs(for: bot).contains(.desktop))
         store.browserBoxBots = [:]
