@@ -878,7 +878,7 @@ pub(crate) fn carry_over(db: &Connection, bot: &Bot, limit_bytes: usize) -> Stri
     let skip = load(db, &bot.id).ok().flatten().and_then(|record| record.failed_task).unwrap_or(0);
     let rows: Vec<(String, String)> = db
         .prepare(
-            "SELECT kind,text FROM journal WHERE agent=?1 AND id!=?2 AND text!=''
+            "SELECT kind,text FROM journal WHERE agent=?1 AND id!=?2 AND kind IN ('task','reply') AND text!=''
                AND detail IS NOT 'quota_choice' AND ((kind='task' AND state='sent') OR kind='reply')
              ORDER BY id DESC LIMIT 200",
         )

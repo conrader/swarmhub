@@ -1049,6 +1049,10 @@ fn write_batch(ctx: &Ctx<'_>, row: i64, codejob_digest: bool) -> rusqlite::Resul
     Ok(())
 }
 
+pub(crate) const WAITING_BATCHES: &str =
+    "SELECT DISTINCT t.id,t.owner_bot FROM trigger_event_batches b CROSS JOIN trigger_events e ON e.id=b.event CROSS JOIN triggers t ON t.id=e.trigger_id
+             WHERE e.state='dispatched' AND b.delivered_ms IS NULL";
+
 /// Clock step: drops waiting events past the keep limits, and starts a wake for owners whose waiting events
 /// had to wait (for the daily cap, or because their wake could not be typed an hour or more ago), once a
 /// trigger of theirs is under its cap again. Returns how many new wakes it wrote.
@@ -1057,8 +1061,7 @@ pub(crate) fn release_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let waiting: Vec<(i64, String)> = ctx
         .db
         .prepare_cached(
-            "SELECT DISTINCT t.id,t.owner_bot FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id JOIN triggers t ON t.id=e.trigger_id
-             WHERE e.state='dispatched' AND b.delivered_ms IS NULL",
+            WAITING_BATCHES,
         )?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;

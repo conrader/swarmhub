@@ -36,6 +36,8 @@ use tokio::{
 pub(crate) mod cli;
 pub(crate) mod policy;
 mod record;
+#[cfg(test)]
+pub(crate) use record::{HELPER_VIEWS, LAST_ANSWER};
 pub(crate) use record::ViewCache;
 mod native_threads;
 mod salvage;

@@ -44,6 +44,8 @@ pub(crate) mod mcp;
 pub(crate) mod notes;
 pub(crate) mod playbooks;
 pub(crate) mod plans;
+#[cfg(test)]
+mod poll_query_tests;
 pub(crate) mod quota_fallback;
 pub(crate) mod retired;
 mod routes;

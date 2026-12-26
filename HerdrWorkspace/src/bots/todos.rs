@@ -4987,6 +4987,15 @@ pub(super) fn delivered(db: &Connection, outbox: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub(crate) const BOT_PROGRESS: &str =
+    "SELECT max(coalesce((SELECT max(updated_ms) FROM bot_todos WHERE bot=b.id AND source!='external'
+                    AND NOT EXISTS (SELECT 1 FROM bot_todo_cleanup_added a WHERE a.todo_id = bot_todos.id AND bot_todos.updated_ms = a.created_ms)
+                    AND NOT EXISTS (SELECT 1 FROM bot_todo_status_cleanups c WHERE c.todo_id = bot_todos.id AND bot_todos.updated_ms = c.cleaned_ms)),0),
+                    coalesce((SELECT max(j.at_ms) FROM journal p CROSS JOIN helpers h ON h.parent_key=p.launch_key
+                        CROSS JOIN journal j INDEXED BY journal_launch_times ON j.id=h.launch WHERE p.agent=b.agent_name
+                        AND p.launch_key IS NOT NULL AND j.launch_key IS NOT NULL AND j.state!='not_sent'),0))
+             FROM bots b WHERE b.id=?1";
+
 fn next_count(
     ctx: &super::Ctx<'_>,
     todo: &BotTodo,
@@ -5041,13 +5050,7 @@ fn next_count(
     let progress: i64 = ctx
         .db
         .prepare_cached(
-            "SELECT max(coalesce((SELECT max(updated_ms) FROM bot_todos WHERE bot=b.id AND source!='external'
-                    AND NOT EXISTS (SELECT 1 FROM bot_todo_cleanup_added a WHERE a.todo_id = bot_todos.id AND bot_todos.updated_ms = a.created_ms)
-                    AND NOT EXISTS (SELECT 1 FROM bot_todo_status_cleanups c WHERE c.todo_id = bot_todos.id AND bot_todos.updated_ms = c.cleaned_ms)),0),
-                    coalesce((SELECT max(j.at_ms) FROM journal p CROSS JOIN helpers h ON h.parent_key=p.launch_key
-                        CROSS JOIN journal j ON j.id=h.launch WHERE p.agent=b.agent_name
-                        AND p.launch_key IS NOT NULL AND j.state!='not_sent'),0))
-             FROM bots b WHERE b.id=?1",
+            BOT_PROGRESS,
         )?
         .query_row([&todo.bot_id], |r| r.get(0))?;
     let settle = if let Some((prev_id, prev_seen, prev_last)) = previous {
