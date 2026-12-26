@@ -610,7 +610,7 @@ impl Runtime {
                 Some(ProbeIssue::DaemonNotRunning { host }) => {
                     if cfg!(target_os = "macos") {
                         format!(
-                            "Docker is installed, but it is not running at {host}. Turning on Browser Box opens OrbStack or Docker Desktop; start any other Docker yourself, then try again."
+                            "Docker is installed, but its daemon is not running at {host}. Turning on Browser Box opens OrbStack or Docker Desktop; start any other Docker yourself, then try again."
                         )
                     } else {
                         format!(

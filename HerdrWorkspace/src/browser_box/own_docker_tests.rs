@@ -67,7 +67,7 @@ impl Mac {
         fake_cleanup_db(&data);
         let root = data.canonicalize().unwrap().join("vm");
         let running = format!(
-            "echo \"$DOCKER_CONFIG\" >> '{root}/docker-configs'\n[ -S '{root}/colima/default/docker.sock' ] || {{ echo 'Cannot connect to the Docker daemon' >&2; exit 1; }}\n{docker}",
+            "echo \"$DOCKER_CONFIG\" >> '{root}/docker-configs'\npython3 -c \"import socket; socket.socket(socket.AF_UNIX).connect('{root}/colima/default/docker.sock')\" 2>/dev/null || {{ echo 'Cannot connect to the Docker daemon' >&2; exit 1; }}\n{docker}",
             root = root.display()
         );
         let vm_cli = dir.path().join("vm-cli");
