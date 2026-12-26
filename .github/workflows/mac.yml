@@ -1,0 +1,25 @@
+# Runs all tests of the iPhone app on GitHub's Mac. Only for branches named ci/mac-*; holds no secrets.
+name: Mac checks
+on:
+  push:
+    branches: ["ci/mac-*"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-iphone-257
+  cancel-in-progress: false
+jobs:
+  iphone-tests:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: iPhone app tests
+        run: |
+          set -o pipefail
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer; xcodebuild -version
+          D=$(xcrun simctl list devices available | grep -E "iPhone 17 \(" | head -1 | grep -oE "[0-9A-F-]{36}")
+          xcodebuild -project Apps/iOS/SwarmHub.xcodeproj -scheme SwarmHub -destination "id=$D" -derivedDataPath dd -resultBundlePath r.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log | grep --line-buffered -aE "error:|✘|Test run with|Executed|TEST" | cut -c1-600
+      - name: Why tests failed
+        if: failure()
+        run: xcrun xcresulttool get test-results summary --path r.xcresult | grep -E "failureText|testName|passedTests|failedTests" | cut -c1-600
