@@ -1,0 +1,36 @@
+name: Mac checks
+on:
+  push:
+    branches: ["ci/mac-257b"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-iphone-257b
+jobs:
+  iphone-tests:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      X: -project Apps/iOS/SwarmHub.xcodeproj -scheme SwarmHub -derivedDataPath dd -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          set -o pipefail
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          echo "D=$(xcrun simctl list devices available | grep -E "iPhone 17 \(" | head -1 | grep -oE "[0-9A-F-]{36}")" >> $GITHUB_ENV
+          D=$(xcrun simctl list devices available | grep -E "iPhone 17 \(" | head -1 | grep -oE "[0-9A-F-]{36}")
+          xcodebuild $X -destination "id=$D" build-for-testing 2>&1 | grep -E "error:|BUILD" | cut -c1-500
+      - name: Unit tests
+        timeout-minutes: 12
+        run: |
+          (sleep 420; for p in $(pgrep -f 'SwarmHub.app/SwarmHub'); do echo "SAMPLE $p"; sample $p 3 2>/dev/null | head -90; done) &
+          set -o pipefail
+          xcodebuild $X -destination "id=$D" -only-testing:SwarmHubTests test-without-building 2>&1 | tee u.log | grep --line-buffered -aE "error:|✘|◇ Test|✔ Test|Test run|TEST" | cut -c1-400
+      - name: UI tests
+        if: always()
+        timeout-minutes: 30
+        run: |
+          (sleep 900; for p in $(pgrep -f 'SwarmHub.app/SwarmHub'); do echo "SAMPLE $p"; sample $p 3 2>/dev/null | head -90; done) &
+          set -o pipefail
+          xcodebuild $X -destination "id=$D" -only-testing:SwarmHubUITests test-without-building 2>&1 | tee i.log | grep --line-buffered -aE "error:|Test Case|Executed|TEST|t = .*(Wait|Tap|Launch|Checking)" | cut -c1-300
