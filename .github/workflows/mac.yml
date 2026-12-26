@@ -1,0 +1,29 @@
+# Runs the Mac app's tests on GitHub's Mac. Only for branches named ci/mac-*; holds no secrets.
+name: Mac checks
+on:
+  push:
+    branches: ["ci/mac-*"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-refs/heads/ci/mac-base-255
+  cancel-in-progress: false
+jobs:
+  mac-tests:
+    runs-on: xcode-27
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: new }
+      - uses: actions/checkout@v4
+        with: { path: old, ref: 511934c72d74a35282d9c786e0df5781b2494221 }
+      - name: Build both versions
+        run: |
+          set -o pipefail
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          for v in new old; do (cd $v && swift build --build-tests 2>&1 | grep -E "error:|Build complete"); done
+      - name: Test both versions
+        run: |
+          for v in new old; do python3 new/.github/ci/batches.py $v $v.txt; done
+          echo "RESULTS THAT DIFFER (left new, right old)"; join -a1 -a2 -t ' ' <(sed 's/ /=NEW:/' new.txt | tr ' ' '_' | sed 's/=/ /' | sort) <(sed 's/ /=OLD:/' old.txt | tr ' ' '_' | sed 's/=/ /' | sort) | awk '{n="";o="";for(i=2;i<=NF;i++){if($i~/^NEW:/)n=substr($i,5);if($i~/^OLD:/)o=substr($i,5)} if(n!=o && !(n=="ok"&&o=="")) print "DIFF",$1,"new="n,"old="o}'
+          echo "NOT OK IN BOTH"; grep -v " ok$" new.txt | sed 's/^/NEWBAD /'
