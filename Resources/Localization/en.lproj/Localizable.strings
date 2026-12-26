@@ -599,3 +599,6 @@
 "Chat %lld in the list" = "Chat %lld in the list";
 "Review updates" = "Review updates";
 "Update check queued" = "Update check queued";
+"Worked for %@, %@" = "Worked for %@, %@";
+"%@ so far" = "%@ so far";
+"Started" = "Started";

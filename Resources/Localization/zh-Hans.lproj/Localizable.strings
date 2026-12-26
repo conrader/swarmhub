@@ -599,3 +599,6 @@
 "Chat %lld in the list" = "列表中的第 %lld 个对话";
 "Review updates" = "查看更新";
 "Update check queued" = "更新检查排队中";
+"Worked for %@, %@" = "工作了 %@，%@";
+"%@ so far" = "目前 %@";
+"Started" = "已开始";

@@ -599,3 +599,6 @@
 "Chat %lld in the list" = "Чат %lld у списку";
 "Review updates" = "Переглянути оновлення";
 "Update check queued" = "Перевірка в черзі";
+"Worked for %@, %@" = "Час роботи: %@, %@";
+"%@ so far" = "Поки що %@";
+"Started" = "Розпочато";

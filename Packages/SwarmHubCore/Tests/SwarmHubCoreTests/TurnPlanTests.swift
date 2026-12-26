@@ -41,3 +41,24 @@ private func plan(_ json: String) throws -> TurnPlan {
     #expect(TurnPlan(stored: ended.stored) == ended && ended.stored == ended.stored)
     #expect(TurnPlan(stored: nil) == nil && TurnPlan(stored: "broken") == nil)
 }
+
+private func steps(_ statuses: [TodoStepStatus]) -> TurnPlan {
+    TurnPlan(steps: statuses.enumerated().map { TodoStep(title: "Step \($0.offset)", status: $0.element) })
+}
+
+@Test func aSmallWindowShowsTheCurrentStepAndItsNeighbours() {
+    #expect(steps([.done, .done, .done, .inProgress, .pending, .pending]).window(of: 3) == 2..<5)
+    #expect(steps([.inProgress, .pending, .pending, .pending]).window(of: 3) == 0..<3)
+    #expect(steps([.done, .done, .done, .inProgress]).window(of: 3) == 1..<4)
+    #expect(steps([.done, .done, .done, .done]).window(of: 3) == 1..<4, "All done: the last ones")
+    #expect(steps([.done, .inProgress]).window(of: 3) == 0..<2 && steps([.done]).window(of: 0).isEmpty)
+}
+
+@Test func countsOnlyStepsFinishedSinceTheLastReading() {
+    let before = steps([.done, .inProgress, .pending])
+    #expect(steps([.done, .done, .inProgress]).finished(since: before) == 1)
+    #expect(steps([.done, .done, .done]).finished(since: before) == 2)
+    #expect(before.finished(since: nil) == 0 && before.finished(since: before) == 0)
+    #expect(steps([.done, .failed, .skipped]).finished(since: before) == 0)
+    #expect(TurnPlan(steps: [TodoStep(title: "Another job", status: .done)]).finished(since: before) == 0)
+}

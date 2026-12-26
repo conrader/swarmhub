@@ -1,4 +1,5 @@
 import Foundation
+import SwarmHubCore
 
 /// The four places in the list. Where a chat stands says what it needs, does or has finished.
 enum ListPlace: Int, CaseIterable, Sendable {
@@ -34,6 +35,8 @@ struct ChatFacts {
     /// What the running reply does now, and since when it runs.
     var workingLine: String?
     var workingSince: Date?
+    /// The running line says more than ordinary work: it is being sent, reconnects or fails. That comes before the plan's sentence.
+    var workingLineMatters = false
     var draft = ""
     /// The newest line of the chat, or what stands there instead (a limit, a fallback).
     var lastLine = ""
@@ -100,8 +103,13 @@ struct ChatStanding: Equatable {
 }
 
 extension ChatStanding {
-    /// What stands beside the bot on the message box of its own chat.
-    func status(of name: String, sleeping: Bool) -> String {
+    /// What the bot on the message box says: the one place in its chat that tells what it does now. The sentence of its
+    /// plan comes before the single step it is at; a trouble comes before both.
+    func status(of name: String, sleeping: Bool, plan: TurnPlan? = nil, lineMatters: Bool = false) -> String {
+        if place != .needsYou, let plan, plan.isShownLive, !(place == .working && lineMatters) {
+            if plan.isWaiting { return plan.waitingLabel(locale: L10n.renderLocale) }
+            if place == .working, let intro = plan.intro { return intro }
+        }
         switch place {
         case .needsYou: L10n.tr("%@ waits for you", name)
         case .working: sentence

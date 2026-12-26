@@ -599,3 +599,6 @@
 "Chat %lld in the list" = "Chat %lld de la lista";
 "Review updates" = "Ver actualizaciones";
 "Update check queued" = "Comprobación en cola";
+"Worked for %@, %@" = "Trabajó %@, %@";
+"%@ so far" = "%@ hasta ahora";
+"Started" = "Empezado";

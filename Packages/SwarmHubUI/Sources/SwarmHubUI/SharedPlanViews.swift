@@ -16,6 +16,14 @@ public struct TurnPlanStyle {
     public var target: CGFloat
     /// The live card never takes more of the chat than this; a longer list scrolls inside it.
     public var limit: CGFloat
+    /// A small window shows at most this many steps until the person asks for all; nil shows all.
+    public var rows: Int? = nil
+    /// The app says the plan's sentence, and what it waits for, in another place.
+    public var saysOnlySteps = false
+    /// The current step's mark turns. Without it nothing in the card moves by itself.
+    public var turns = true
+    /// Draws one segment for each step over the list, in this colour when it is done.
+    public var progress: AnyShapeStyle? = nil
 
     public init(
         text: AnyShapeStyle = AnyShapeStyle(Color.primary),
@@ -44,7 +52,12 @@ public struct TurnPlanStyle {
 public struct TurnPlanCard: View {
     private let plan: TurnPlan
     private let style: TurnPlanStyle
-    @State private var folded = false
+    /// What the person chose; until then a small window folds a long list, and any other shows it.
+    @State private var choice: Bool?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isShort: Bool { style.rows.map { $0 < plan.steps.count } ?? false }
+    private var folded: Bool { choice ?? isShort }
 
     public init(plan: TurnPlan, style: TurnPlanStyle) {
         self.plan = plan
@@ -53,8 +66,14 @@ public struct TurnPlanCard: View {
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        VStack(alignment: .leading, spacing: isShort ? 8 : 12) {
+        if let progress = style.progress { TurnPlanProgress(plan: plan, style: style, done: progress) }
         HStack(alignment: .top, spacing: 8) {
-            if folded, let current = plan.currentIndex {
+            if folded, isShort {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(plan.window(of: style.rows ?? 1), id: \.self) { TurnPlanRow(plan: plan, index: $0, style: style, oneLine: true) }
+                }
+            } else if folded, let current = plan.currentIndex {
                 TurnPlanRow(plan: plan, index: current, style: style, oneLine: true)
             } else {
                 CappedHeight(limit: style.limit) {
@@ -70,7 +89,8 @@ public struct TurnPlanCard: View {
             }
             fold
         }
-        .padding(16)
+        }
+        .padding(.horizontal, 16).padding(.vertical, isShort ? 10 : 16)
         .background(style.card, in: shape)
         .overlay { shape.strokeBorder(style.line, lineWidth: 1) }
         .accessibilityElement(children: .contain)
@@ -82,9 +102,9 @@ public struct TurnPlanCard: View {
     }
 
     @ViewBuilder private var fold: some View {
-        if plan.currentIndex != nil {
+        if isShort || plan.currentIndex != nil {
             let words = SwarmHubL10n.tr(folded ? "Show the steps" : "Hide the steps")
-            Button { folded.toggle() } label: {
+            Button { withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86)) { choice = !folded } } label: {
                 Image(systemName: folded ? "chevron.up" : "chevron.down")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(style.quiet)
@@ -154,7 +174,7 @@ private struct TurnPlanList: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let intro = plan.intro {
+            if let intro = plan.intro, !(style.saysOnlySteps && !plan.isEnded) {
                 Text(verbatim: intro)
                     .font(style.font)
                     .foregroundStyle(style.text)
@@ -166,6 +186,30 @@ private struct TurnPlanList: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// One segment for each step. A finished one fills once, from its start to its end.
+private struct TurnPlanProgress: View {
+    let plan: TurnPlan
+    let style: TurnPlanStyle
+    let done: AnyShapeStyle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: plan.steps.count > 24 ? 1 : 3) {
+            ForEach(Array(plan.steps.indices), id: \.self) { index in
+                let status = plan.status(at: index)
+                Capsule().fill(style.line).overlay {
+                    Capsule().fill(status == .failed ? style.failure : done)
+                        .scaleEffect(x: status == .done || status == .failed ? 1 : 0, anchor: .leading)
+                }.clipShape(Capsule())
+                    .animation(reduceMotion ? nil : .spring(response: 0.5, dampingFraction: 0.78), value: status)
+            }
+        }
+        .frame(height: 4)
+        // Each row below says its own place and status.
+        .accessibilityHidden(true)
     }
 }
 
@@ -181,7 +225,7 @@ private struct TurnPlanRow: View {
     /// Everything but done, current and not started says so in words, not only by its mark.
     private var note: String? {
         switch status {
-        case .inProgress: plan.isWaiting ? plan.waitingLabel() : nil
+        case .inProgress: plan.isWaiting && !style.saysOnlySteps ? plan.waitingLabel() : nil
         case .failed, .skipped, .unfinished: status.label
         case .pending, .done: nil
         }
@@ -236,7 +280,9 @@ private struct TurnPlanMark: View {
     @ViewBuilder private var mark: some View {
         switch status {
         case .done: symbol("checkmark.circle.fill").foregroundStyle(style.quiet)
-        case .inProgress: TurningRing(still: reduceMotion).foregroundStyle(style.text)
+        case .inProgress:
+            if style.turns { TurningRing(still: reduceMotion).foregroundStyle(style.text) }
+            else { Circle().strokeBorder(lineWidth: 2).overlay { Circle().inset(by: size * 0.3) }.foregroundStyle(style.text) }
         case .pending: Circle().strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [2.5, 2.5])).foregroundStyle(style.quiet)
         case .unfinished: Circle().strokeBorder(lineWidth: 1.5).foregroundStyle(style.quiet)
         case .skipped: symbol("minus.circle").foregroundStyle(style.quiet)

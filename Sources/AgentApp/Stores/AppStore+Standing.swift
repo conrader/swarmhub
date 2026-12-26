@@ -51,6 +51,8 @@ extension AppStore {
             let turn = runningTurns.values.first { $0.botID == bot.id && !$0.stopping }
             facts.workingSince = turn?.assistant?.createdAt
             facts.workingLine = workingLine(for: bot, now: date) ?? (hasActiveCodingAgent(bot) ? L10n.tr("Its helpers are working") : nil)
+            facts.workingLineMatters = turn?.assistant?.metadata[TurnKey.agent].flatMap(HerdrTurnStatus.init(code:))
+                .map { $0.isSendTransport || $0 == .reconnecting || $0.needsPerson || $0.isFailing } ?? false
             facts.lastLine = restingLine(for: bot, archive: archive, now: date)
         case .group(let group):
             facts.workingSince = turn(in: group)?.assistant?.createdAt

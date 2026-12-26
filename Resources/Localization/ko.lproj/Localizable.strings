@@ -599,3 +599,6 @@
 "Chat %lld in the list" = "목록의 %lld번째 채팅";
 "Review updates" = "업데이트 확인";
 "Update check queued" = "업데이트 확인 대기 중";
+"Worked for %@, %@" = "%@ 동안 작업, %@";
+"%@ so far" = "지금까지 %@";
+"Started" = "시작함";

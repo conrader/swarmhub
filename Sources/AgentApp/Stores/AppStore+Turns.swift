@@ -292,7 +292,7 @@ extension AppStore {
                 let running = activity.steps.count(where: \.isRunning)
                 activity.apply(tool, at: now(), textOffset: owner.content.utf16.count)
                 if tool.phase != .started, activity.steps.count(where: \.isRunning) < running, activity.total > 0 {
-                    AvatarReactions.shared.stepFinished(bot.id)
+                    toolFinished(botID: bot.id)
                 }
                 if owner !== row, activity.current == nil { activity.finish(at: now()) }
                 if activity.total > 0 { owner.activity = activity; chatChanged() }
@@ -302,7 +302,7 @@ extension AppStore {
                     if steps.isEmpty {
                         if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
                     } else {
-                        liveSteps[bot.id] = steps
+                        showLiveSteps(steps, botID: bot.id)
                     }
                     chatChanged()
                 }

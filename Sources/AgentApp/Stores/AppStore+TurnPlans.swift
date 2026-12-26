@@ -14,11 +14,25 @@ extension AppStore {
         set { herdrPolling.setLivePlans(newValue) }
     }
 
+    /// One finished step of the plan is one hop. Without a plan a finished tool call is (`toolFinished`).
+    private func hop(_ botID: UUID, times: Int) { for _ in 0..<times { AvatarReactions.shared.stepFinished(botID) } }
+
+    func toolFinished(botID: UUID) { if livePlans[botID] == nil, liveSteps[botID] == nil { hop(botID, times: 1) } }
+
+    /// The steps of a workspace that does not know plans yet.
+    func showLiveSteps(_ steps: [HerdrTodoStep], botID: UUID) {
+        if livePlans[botID] == nil, let plan = TurnPlan(steps) { hop(botID, times: plan.finished(since: liveSteps[botID].flatMap { TurnPlan($0) })) }
+        liveSteps[botID] = steps
+    }
+
     /// What the stream of a turn says about the plan. `over`: the plan ended just now, so it belongs to the answer
     /// being shown; without it the workspace only has no plan, as at the start of another turn.
     func showLivePlan(_ plan: TurnPlan?, over: Bool, botID: UUID) {
         if let plan, plan.isShownLive {
-            if livePlans[botID] != plan { livePlans[botID] = plan }
+            if livePlans[botID] != plan {
+                hop(botID, times: plan.finished(since: livePlans[botID]))
+                livePlans[botID] = plan
+            }
             return
         }
         guard let last = livePlans[botID] else { return }

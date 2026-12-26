@@ -27,6 +27,9 @@ struct MessageFlightLog {
         return ids.contains(id)
     }
 
+    /// The bot looks up after it for as long.
+    func travels(now: Date) -> Bool { (0...Self.window).contains(now.timeIntervalSince(since)) }
+
     /// One flight for each message.
     mutating func landed(_ ids: [UUID]) { if let id, ids.contains(id) { self.id = nil } }
 }
@@ -175,6 +178,7 @@ struct PointerFollow {
     }
 
     private func look() -> CGPoint? {
+        if MessageFlights.log.travels(now: .now) { return CGPoint(x: 0.8, y: -1.2) }
         guard follows, let view, let window = view.window else { return nil }
         let eyes = window.convertToScreen(view.convert(view.bounds, to: nil)), pointer = NSEvent.mouseLocation
         return rule.aim(pointer: pointer, eyes: CGPoint(x: eyes.midX, y: eyes.midY), inWindow: window.frame.contains(pointer),

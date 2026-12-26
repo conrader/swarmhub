@@ -599,3 +599,6 @@
 "Chat %lld in the list" = "リストの %lld 番目のチャット";
 "Review updates" = "アップデートを確認";
 "Update check queued" = "更新の確認待ち";
+"Worked for %@, %@" = "%@作業、%@";
+"%@ so far" = "ここまで%@";
+"Started" = "開始しました";

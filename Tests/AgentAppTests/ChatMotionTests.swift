@@ -87,4 +87,78 @@ import Testing
         #expect(far.x == -1.2 && far.y == 1.2, "Never further than the eyes turn")
         #expect(rule.aim(pointer: CGPoint(x: 0, y: 0), eyes: eyes, inWindow: false, now: 9.1) == nil, "Outside the window")
     }
+
+    @Test func theBotLooksUpAfterTheMessageThatWasSent() {
+        var log = MessageFlightLog()
+        #expect(!log.travels(now: now))
+        let sent = UUID()
+        log.launch(newest: sent, before: nil, windowShown: true, now: now)
+        log.landed([sent])
+        #expect(log.travels(now: now + 0.3) && !log.travels(now: now + 1))
+    }
+}
+
+/// The work is said once: by the bot on the message box. The chat keeps count, the plan card keeps the steps.
+@MainActor @Suite struct SayItOnceTests {
+    private let start = Date(timeIntervalSinceReferenceDate: 1_000)
+
+    private func plan(_ statuses: [TodoStepStatus], intro: String? = "Checking the numbers", phase: TurnPlan.Phase = .live, helpers: Int = 0) -> TurnPlan {
+        TurnPlan(intro: intro, steps: statuses.enumerated().map { TodoStep(title: "Step \($0.offset)", status: $0.element) }, phase: phase, helpers: helpers)
+    }
+
+    private func working(_ line: String) -> ChatStanding {
+        var facts = ChatFacts()
+        facts.works = true; facts.workingLine = line
+        return ChatStanding(facts)
+    }
+
+    @Test func theBotSaysTheSentenceOfItsPlanAndTroubleComesFirst() {
+        let standing = working("Reading a file")
+        #expect(standing.status(of: "Quill", sleeping: false) == "Reading a file")
+        #expect(standing.status(of: "Quill", sleeping: false, plan: plan([.inProgress])) == "Checking the numbers")
+        #expect(standing.status(of: "Quill", sleeping: false, plan: plan([.inProgress], intro: nil)) == "Reading a file")
+        #expect(working("Connection lost").status(of: "Quill", sleeping: false, plan: plan([.inProgress]), lineMatters: true) == "Connection lost")
+        #expect(standing.status(of: "Quill", sleeping: false, plan: plan([.done], phase: .ended)) == "Reading a file", "A plan that is over says nothing")
+    }
+
+    @Test func aWaitingPlanIsSaidByTheBotUnlessThePersonIsNeeded() {
+        let waiting = plan([.done, .inProgress], phase: .waiting, helpers: 2)
+        #expect(ChatStanding(ChatFacts()).status(of: "Quill", sleeping: false, plan: waiting) == waiting.waitingLabel(locale: L10n.renderLocale))
+        var facts = ChatFacts()
+        facts.need = .sleep(names: "Quill")
+        #expect(ChatStanding(facts).status(of: "Quill", sleeping: false, plan: waiting) == L10n.tr("%@ waits for you", "Quill"))
+    }
+
+    @Test func theChatOnlyKeepsCountAndThenSaysHowLongItTook() {
+        var activity = ToolActivity()
+        #expect(ActivityCopy.runningLine(nil) == L10n.tr("Started") && ActivityCopy.runningLine(activity) == L10n.tr("Started"))
+        activity.apply(.init(phase: .started, name: "read_file", preview: "notes.md", callID: "1"), at: start + 1)
+        #expect(!ActivityCopy.runningLine(activity).contains("notes.md") && !ActivityCopy.runningLine(activity).contains(ActivityCopy.label("read_file")))
+        activity.apply(.init(phase: .completed, name: "read_file", callID: "1"), at: start + 9)
+        activity.apply(.init(phase: .started, name: "terminal", callID: "2"), at: start + 10)
+        activity.apply(.init(phase: .completed, name: "terminal", callID: "2"), at: start + 31)
+        activity.finish(at: start + 31)
+        #expect(ActivityCopy.summary(activity, since: start) == L10n.tr("Worked for %@, %@", "31 s", TurnPlan.stepsLabel(2, locale: L10n.renderLocale)))
+        #expect(ActivityCopy.summary(ToolActivity(), since: start) == nil)
+    }
+
+    @Test func theCardShowsOnlyStepsNothingTurnsAndASmallWindowKeepsThreeRows() {
+        let tall = LiveChecklistView.style(tint: .app, low: false), low = LiveChecklistView.style(tint: .app, low: true)
+        #expect(tall.saysOnlySteps && low.saysOnlySteps && !tall.turns && !low.turns)
+        #expect(tall.rows == nil && low.rows == 3 && low.limit < tall.limit)
+    }
+
+    @Test func aFinishedStepOfThePlanHopsAndAToolCallOnlyWithoutOne() {
+        let store = AppStore(storeURL: FileManager.default.temporaryDirectory.appending(path: "hops-\(UUID().uuidString)/store.json"), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults()), bot = UUID()
+        func hops(_ change: () -> Void) -> Int {
+            let before = AvatarReactions.shared.steps(of: bot).finished
+            change()
+            return AvatarReactions.shared.steps(of: bot).finished - before
+        }
+        #expect(hops { store.toolFinished(botID: bot) } == 1)
+        #expect(hops { store.showLivePlan(plan([.done, .inProgress, .pending]), over: false, botID: bot) } == 0, "Steps done before the plan was known")
+        #expect(hops { store.toolFinished(botID: bot) } == 0, "The plan's steps count now")
+        #expect(hops { store.showLivePlan(plan([.done, .done, .inProgress]), over: false, botID: bot) } == 1)
+        #expect(hops { store.showLivePlan(plan([.done, .done, .inProgress]), over: false, botID: bot) } == 0)
+    }
 }

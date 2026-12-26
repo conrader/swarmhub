@@ -94,6 +94,8 @@ struct PooledChatView: View {
 
     @State private var selection = MessageSelection()
     @State private var terminal: HerdrTerminalTarget?
+    /// Changes only when the chat crosses the height below which its cards must stay small.
+    @State private var isLow = false
     private var transcriptActions = ChatTranscriptActions()
     /// The messages between bots that are unfolded, while this chat is on screen.
     @StateObject private var folds: ChatFolds
@@ -259,7 +261,8 @@ struct PooledChatView: View {
                 .layoutPriority(1)
         }.background(AppColor.chat)
             .environment(\.chatChoiceKeys, bot.isReadOnlyArchive ? nil : actions.choiceKeys)
-            .environment(\.chatBotTint, bot.colours)
+            .environment(\.chatBotTint, bot.colours).environment(\.chatIsLow, isLow).environment(\.botSaysItsWork, !bot.isReadOnlyArchive)
+            .onGeometryChange(for: Bool.self) { $0.size.height < LiveChecklistView.lowChat } action: { isLow = $0 }
             .environment(\.appStoreRef, store.storeRef)
             .sheet(item: $terminal) { target in HerdrTerminalSheet(bot: bot, agent: target.agent, title: target.title) }
             .onChange(of: bot.id) { _, next in
@@ -389,7 +392,7 @@ private struct ChatBottomLiveCards: View {
                     }, openDetails: { helper in store.open(helper, of: bot) })
                 }
                 if let plan {
-                    LiveChecklistView(plan: plan)
+                    LiveChecklistView(plan: plan, tint: bot.colours)
                 }
             }
             .padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil ? 0 : 8)

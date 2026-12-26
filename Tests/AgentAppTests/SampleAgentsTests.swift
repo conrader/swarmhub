@@ -104,7 +104,7 @@ import Testing
     let scout = try #require(store.bots.first { $0.sampleRole == .scout })
     let opening = try #require(patch.messages.last)
     let recorded = try #require(opening.activity)
-    #expect(ActivityCopy.summary(recorded, since: opening.createdAt) == "2 steps · 6 s")
+    #expect(ActivityCopy.summary(recorded, since: opening.createdAt) == "Worked for 6 s, 2 steps")
     #expect(ActivityCopy.lastCommand(in: recorded) == "git log v0.8.15..HEAD --oneline")
     let start = try #require(patch.sampleWalkthrough)
     store.advanceSampleStory(in: patch, from: start)

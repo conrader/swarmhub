@@ -71,6 +71,24 @@ public struct TurnPlan: Codable, Sendable, Equatable, Hashable {
         return steps.firstIndex { $0.status == .inProgress } ?? steps.firstIndex { $0.status == .pending }
     }
 
+    /// The rows a small window shows: the step the bot is at with its neighbours, or the last ones when all are done.
+    public func window(of rows: Int) -> Range<Int> {
+        guard rows > 0, rows < steps.count else { return 0..<max(0, rows > 0 ? steps.count : 0) }
+        let last = steps.count - rows
+        let first = currentIndex.map { min(last, max(0, $0 - rows / 2)) } ?? last
+        return first..<first + rows
+    }
+
+    /// How many steps were finished between two readings of the same plan. A plan that is only now known has none.
+    public func finished(since old: TurnPlan?) -> Int {
+        guard let old else { return 0 }
+        func done(_ plan: TurnPlan) -> [String: Int] {
+            Dictionary(plan.steps.map { ($0.title, $0.status == .done ? 1 : 0) }, uniquingKeysWith: +)
+        }
+        let before = done(old)
+        return done(self).reduce(0) { sum, step in sum + max(0, step.value - (before[step.key] ?? step.value)) }
+    }
+
     /// The same plan once its work is over.
     public func ended() -> TurnPlan {
         let last = TurnPlan(intro: intro, steps: steps, phase: .ended)
@@ -85,7 +103,10 @@ public struct TurnPlan: Codable, Sendable, Equatable, Hashable {
 
     /// "7 steps", with the form some languages use for two to four.
     public func countLabel(locale: String? = nil) -> String {
-        let count = steps.count
+        Self.stepsLabel(steps.count, locale: locale)
+    }
+
+    public static func stepsLabel(_ count: Int, locale: String? = nil) -> String {
         if count == 1 { return SwarmHubL10n.tr("1 step", locale: locale) }
         let few = (2...4).contains(count % 10) && !(12...14).contains(count % 100)
         return SwarmHubL10n.tr(few ? "%lld steps (few)" : "%lld steps", Int64(count), locale: locale)

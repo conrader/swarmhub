@@ -599,3 +599,6 @@
 "Chat %lld in the list" = "Chat %lld in de lijst";
 "Review updates" = "Updates bekijken";
 "Update check queued" = "Updatecontrole in wachtrij";
+"Worked for %@, %@" = "%@ gewerkt, %@";
+"%@ so far" = "Tot nu toe %@";
+"Started" = "Begonnen";
