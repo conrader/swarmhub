@@ -1,0 +1,28 @@
+# Runs the Mac app's tests on GitHub's Mac. Only for branches named ci/mac-*; holds no secrets.
+name: Mac checks
+on:
+  push:
+    branches: ["ci/mac-*"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-refs/heads/ci/mac-base-255
+  cancel-in-progress: false
+jobs:
+  mac-tests:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          set -o pipefail
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer; swift --version
+          swift build --build-tests 2>&1 | tee build.log | grep -E "error:|Compiling|Build complete" | tail -20
+      - name: Mac app tests
+        run: |
+          set -o pipefail
+          swift test --skip-build --no-parallel --skip BotSwitchBenchmarkTests 2>&1 | tee test.log | grep -aE "error:|✘|failed|Test run|Executed" | cut -c1-900 | tail -150
+      - name: Slowest tests
+        if: always()
+        run: grep -aoE "Test .* (passed|failed) after [0-9.]+ seconds" test.log | awk '{print $(NF-1), $0}' | sort -rn | head -15 || true
