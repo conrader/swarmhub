@@ -113,6 +113,8 @@
 "Mark as Read" = "Mark as Read";
 "Taking longer than usual to refresh…" = "Taking longer than usual to refresh…";
 "Loading earlier messages…" = "Loading earlier messages…";
+"Loading current messages…" = "Loading current messages…";
+"Saved earlier, not current. Refreshing…" = "Saved earlier, not current. Refreshing…";
 "Earlier messages" = "Earlier messages";
 "Couldn’t load messages" = "Couldn’t load messages";
 "Vault session expired" = "Vault session expired";

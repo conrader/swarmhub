@@ -113,6 +113,8 @@
 "Mark as Read" = "既読にする";
 "Taking longer than usual to refresh…" = "更新に通常より時間がかかっています…";
 "Loading earlier messages…" = "以前のメッセージを読み込み中…";
+"Loading current messages…" = "最新のメッセージを読み込み中…";
+"Saved earlier, not current. Refreshing…" = "以前に保存された内容で、最新ではありません。更新中…";
 "Earlier messages" = "以前のメッセージ";
 "Couldn’t load messages" = "メッセージを読み込めませんでした";
 "Vault session expired" = "Vault セッションの有効期限が切れました";

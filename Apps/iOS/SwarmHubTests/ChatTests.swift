@@ -2020,3 +2020,166 @@ func defaultMidTurnSteerFallsBackToEnqueueOnceOnTurnEnded(status: Int) async thr
     #expect(chat.latestPage == page2)
     #expect(chat.lines.map(\.text) == ["Hello", "Hi there", "Delta update"])
 }
+
+// MARK: Saved messages and current ones
+
+private let newestPage = #"{"items":[{"id":11,"kind":"reply","state":"sent","text":"newest","at_ms":11}],"before":null,"more":false}"#
+
+private func botDirectory(_ extra: String = "") -> String {
+    #"{"bots":[{"id":"a","name":"Alpha","agent_name":"alpha","main":false,"template":"codex","model":"","instructions":"","# +
+        #""projects":[],"unread":0,"read_through":0"# + extra + "}]}"
+}
+
+@MainActor private func waitFor(_ condition: () -> Bool) async throws {
+    for _ in 0..<500 {
+        if condition() { return }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    Issue.record("The expected state did not come")
+}
+
+extension ChatFixture {
+    /// The app after a restart: the chat read before is on this phone.
+    fileprivate func reopened() async throws -> MobileStore {
+        await store.waitForHistoryCacheWrites()
+        let next = MobileStore(api: try #require(store.api), journalDirectory: directory)
+        next.chatPatience = .seconds(60)
+        await next.waitForHistoryCacheLoad()
+        return next
+    }
+    fileprivate func answerDirectory(of store: MobileStore, _ extra: String = "") async throws {
+        let refresh = Task { await store.refresh(in: store.connectionID, lightweight: true) }
+        try await next("/api/bots").finish(botDirectory(extra))
+        try await next("/api/workspace").finish(workspace)
+        await refresh.value
+    }
+}
+
+@Test func anOpeningChatWaitsThenShowsSavedMessagesAsSaved() {
+    var opening = ChatOpening()
+    #expect(opening.content(confirmed: false, hasSavedMessages: true) == .loading)
+    #expect(opening.content(confirmed: true, hasSavedMessages: true) == .current)
+    opening.failed()
+    #expect(opening.content(confirmed: false, hasSavedMessages: true) == .loading, "one failure is not an outage")
+    opening.failed()
+    #expect(opening.content(confirmed: false, hasSavedMessages: true) == .saved)
+    #expect(opening.content(confirmed: false, hasSavedMessages: false) == .loading, "there is nothing saved to show")
+    #expect(opening.content(confirmed: true, hasSavedMessages: true) == .current)
+
+    var back = ChatOpening(reading: true)
+    #expect(back.content(confirmed: false, hasSavedMessages: true) == .current, "a chat being read is not blanked")
+    back.waitedTooLong()
+    #expect(back.content(confirmed: false, hasSavedMessages: true) == .saved)
+}
+
+@MainActor @Test func aSavedChatLoadsFirstAndOpensAtOnceWhenItIsUpToDate() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    let store = try await f.reopened()
+    store.chatDidAppear("a")
+    #expect(store.chats["a"]?.lines.map(\.text) == ["repeat"])
+    #expect(store.chatContent(for: "a") == .loading)
+
+    let load = Task { await store.loadChat(chatBot, in: store.connectionID) }
+    try await f.next("/api/history/c/t1/1").finish(newestPage)
+    await load.value
+    #expect(store.chatContent(for: "a") == .loading, "the bot may be in another session by now")
+    try await f.answerDirectory(of: store)
+    #expect(store.chatContent(for: "a") == .current)
+    #expect(store.chats["a"]?.lines.map(\.text) == ["repeat", "newest"])
+
+    store.chatDidDisappear("a")
+    #expect(store.chatContent(for: "a") == .current, "no loading state in the first frame")
+    store.chatDidAppear("a")
+    #expect(store.chatContent(for: "a") == .current)
+
+    // The list learns of a newer line while the chat is closed.
+    store.chatDidDisappear("a")
+    try await f.answerDirectory(of: store, #","last":{"kind":"reply","state":"sent","text":"later","at_ms":999}"#)
+    #expect(store.chatContent(for: "a") == .loading)
+    store.chatDidAppear("a")
+    #expect(store.chatContent(for: "a") == .loading)
+}
+
+@MainActor @Test func aChatBeingReadStaysWhenTheAppComesBackAndIsMarkedWhenTheServerIsSlow() async throws {
+    let f = ChatFixture()
+    let store = f.store
+    store.chatPatience = .milliseconds(30)
+    try await f.open()
+    try await f.answerDirectory(of: store)
+    store.chatDidAppear("a")
+    #expect(store.chatContent(for: "a") == .current)
+
+    store.cameToFront()
+    #expect(store.chatContent(for: "a") == .current && store.chats["a"]?.lines.isEmpty == false)
+    try await waitFor { store.chatContent(for: "a") == .saved }
+    store.cameToFront()
+    #expect(store.chatContent(for: "a") == .saved, "the mark stays until the server answers")
+
+    let load = Task { await store.loadChat(chatBot, in: f.connection) }
+    try await f.next("/api/history/c/t1/1").finish(newestPage)
+    await load.value
+    try await f.answerDirectory(of: store)
+    #expect(store.chatContent(for: "a") == .current)
+    #expect(store.chats["a"]?.lines.map(\.text) == ["repeat", "newest"])
+
+    store.chatDidDisappear("a")
+    store.cameToFront()
+    #expect(store.chatContent(for: "a") == .loading, "a chat that was closed is confirmed again first")
+}
+
+@MainActor @Test func withoutAConnectionTheSavedMessagesAreMarkedAndNothingUnsentIsLost() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    let store = try await f.reopened()
+    store.chatDidAppear("a")
+    let send = try #require(store.submit("waiting", to: chatBot, in: store.connectionID))
+    defer { send.cancel() }
+    store.setDraft("still typing", for: chatBot, in: store.connectionID)
+
+    #expect(store.chatContent(for: "a") == .loading)
+    let waiting = try #require(store.chats["a"]).outgoingOnly()
+    #expect(waiting.lines.map(\.text) == ["waiting"], "what was sent stays in view, the old messages do not")
+    #expect(!waiting.hasServerMessages && waiting.draft == "still typing")
+
+    for expected in [ChatContent.loading, .saved] {
+        let load = Task { await store.loadChat(chatBot, in: store.connectionID) }
+        try await f.next("/api/history/c/t1/1").loseResponse()
+        await load.value
+        #expect(store.chatContent(for: "a") == expected)
+    }
+    #expect(store.chats["a"]?.problem != nil)
+    #expect(store.chats["a"]?.lines.map(\.text) == ["repeat", "waiting"])
+
+    let load = Task { await store.loadChat(chatBot, in: store.connectionID) }
+    try await f.next("/api/history/c/t1/1").finish(newestPage)
+    await load.value
+    let refresh = Task { await store.refresh(in: store.connectionID, lightweight: true) }
+    defer { refresh.cancel() }
+    try await f.next("/api/bots").finish(botDirectory())
+    try await waitFor { store.chatContent(for: "a") == .current }
+    #expect(store.chats["a"]?.lines.contains { $0.text == "waiting" } == true)
+    #expect(store.chats["a"]?.draft == "still typing")
+}
+
+@MainActor @Test func aReturnToTheFrontFindsTheNewSessionBeforeTheSlowReadsOfTheList() async throws {
+    let f = ChatFixture()
+    let store = f.store
+    store.chatPatience = .seconds(60)
+    try await f.open()
+    try await f.answerDirectory(of: store)
+    store.chatDidAppear("a")
+    store.cameToFront()
+
+    // Only the directory answers. Approvals, helpers and the agent list are still held.
+    let refresh = Task { await store.refresh(in: f.connection) }
+    defer { refresh.cancel() }
+    try await f.next("/api/bots").finish(botDirectory(#","latest_session":{"core":"c","address":"t2","created_ms":2}"#))
+    let page = try await f.next("/api/history/c/t2/2")
+    #expect(store.chats["a"]?.session == SessionRef(core: "c", address: "t2", createdMs: 2))
+    #expect(store.chatContent(for: "a") != .saved && store.chats["a"]?.lines.isEmpty == true)
+    page.finish(newestPage)
+    try await waitFor { store.isCurrent("a") }
+    #expect(store.chats["a"]?.lines.map(\.text) == ["newest"])
+    store.cameToFront()
+}

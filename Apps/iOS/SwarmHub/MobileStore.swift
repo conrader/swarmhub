@@ -65,6 +65,15 @@ import SwiftUI
     private(set) var chats: [String: Chat] = [:]
     private(set) var activeChatBotIDs: Set<String> = []
     var isChatOpen: Bool { !activeChatBotIDs.isEmpty }
+    /// Counts the times the app came to the front. What the server said in an earlier visit may be old.
+    private(set) var front = 0
+    /// The visit in which the bot directory was last read.
+    private(set) var directoryFront: Int?
+    @ObservationIgnored private var workspaceFront: Int?
+    private(set) var chatOpenings: [String: ChatOpening] = [:]
+    @ObservationIgnored private var chatPatienceTimers: [String: Task<Void, Never>] = [:]
+    /// How long an opening chat waits for the server before it shows the messages saved earlier.
+    @ObservationIgnored var chatPatience: Duration = .seconds(5)
     private(set) var heldBursts: [String: HeldBurst] = [:]
     private(set) var stoppingBots: Set<String> = []
     @ObservationIgnored var burstQuiet: Duration = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ? .zero : .seconds(5)
@@ -151,6 +160,11 @@ import SwiftUI
         voiceControllers.removeAll()
         chats.removeAll()
         activeChatBotIDs.removeAll()
+        directoryFront = nil
+        workspaceFront = nil
+        chatOpenings.removeAll()
+        for timer in chatPatienceTimers.values { timer.cancel() }
+        chatPatienceTimers.removeAll()
         failedSendBots.removeAll()
         localActivityByBot.removeAll()
         cachedProfiles = nil
@@ -269,10 +283,40 @@ import SwiftUI
 
     func chatDidAppear(_ botID: String) {
         activeChatBotIDs.insert(botID)
+        if isBehind(botID) { chats[botID]?.confirmedFront = nil }
+        chatOpenings[botID] = ChatOpening()
+        startChatPatience(for: botID)
     }
 
     func chatDidDisappear(_ botID: String) {
         activeChatBotIDs.remove(botID)
+        chatOpenings[botID] = nil
+        chatPatienceTimers.removeValue(forKey: botID)?.cancel()
+    }
+
+    /// The app is back from the background: nothing read before counts as current any more. A chat the person was
+    /// reading stays on screen and is refreshed in place.
+    func cameToFront() {
+        for botID in activeChatBotIDs {
+            let content = chatContent(for: botID)
+            // Messages already marked as saved earlier keep the mark until the server answers.
+            if content != .saved { chatOpenings[botID] = ChatOpening(reading: content == .current) }
+        }
+        front += 1
+        // A refresh left from before the pause waits on dead connections; the next one must not wait for it.
+        activeRefresh?.task.cancel()
+        activeRefresh = nil
+        for botID in activeChatBotIDs { startChatPatience(for: botID) }
+    }
+
+    private func startChatPatience(for botID: String) {
+        chatPatienceTimers.removeValue(forKey: botID)?.cancel()
+        guard !isCurrent(botID) else { return }
+        chatPatienceTimers[botID] = Task { [weak self, chatPatience] in
+            try? await Task.sleep(for: chatPatience)
+            guard !Task.isCancelled, let self, !self.isCurrent(botID) else { return }
+            self.chatOpenings[botID]?.waitedTooLong()
+        }
     }
 
     private func saveHistoryCache(_ chat: Chat, for id: String) {
@@ -451,6 +495,8 @@ import SwiftUI
             let savedAPI = WorkspaceAPI(base: url, token: token)
             api = savedAPI
             openJournal(for: savedAPI)
+            // UI tests hold the server's answer longer, or shorter, than a person would wait (`-ChatPatience SECONDS`).
+            if arguments.object(forKey: "ChatPatience") != nil { chatPatience = .seconds(arguments.double(forKey: "ChatPatience")) }
             openAtLaunch = arguments.string(forKey: "OpenBot")
             return
         }
@@ -495,6 +541,7 @@ import SwiftUI
         address = candidate.base.absoluteString
         api = candidate
         self.workspace = workspace
+        workspaceFront = front
         serverVersion = workspace.bridge?.version
     }
 
@@ -564,6 +611,7 @@ import SwiftUI
         }
         func current() -> Bool { connection == connectionID && !Task.isCancelled }
         let wsGeneration = workspaceGeneration
+        let asked = front
         guard let nextWorkspace = try? await api.workspace(codejobs: true) else { return }
         guard current(), wsGeneration == workspaceGeneration else { return }
         let currentBots = bots
@@ -579,6 +627,7 @@ import SwiftUI
             nextHelperLists = nil
         }
         guard current(), wsGeneration == workspaceGeneration else { return }
+        workspaceFront = asked
         if workspace != nextWorkspace {
             workspaceGeneration &+= 1
             workspace = nextWorkspace
@@ -625,6 +674,7 @@ import SwiftUI
         defer { if connection == connectionID && refreshing { refreshing = false } }
         var startedHealth = health
         startedHealth.began(at: .now)
+        let asked = front
         if health != startedHealth { health = startedHealth }
         do {
             if lightweight {
@@ -638,12 +688,14 @@ import SwiftUI
                 var okHealth = health
                 okHealth.succeeded(at: .now)
                 if health != okHealth { health = okHealth }
+                directoryAnswered(orderedBots, main: found.main, asked: asked, in: connection)
 
                 let nextWorkspace = try? await agents
                 guard current() else { return }
                 if bots != orderedBots { bots = orderedBots }
                 if mainBot != found.main { mainBot = found.main }
                 if problem != nil { problem = nil }
+                if nextWorkspace != nil, wsGeneration == workspaceGeneration { workspaceFront = asked }
                 if let nextWorkspace, wsGeneration == workspaceGeneration, workspace != nextWorkspace {
                     workspaceGeneration &+= 1
                     workspace = nextWorkspace
@@ -673,6 +725,8 @@ import SwiftUI
             var okHealth = health
             okHealth.succeeded(at: .now)
             if health != okHealth { health = okHealth }
+
+            directoryAnswered(orderedBots, main: found.main, asked: asked, in: connection)
 
             // On initial cold load, publish the bot list as soon as /bots returns so the user doesn't wait
             // for approvals, missions, or per-bot helper requests; subsequent refreshes commit in one batch.
@@ -752,6 +806,7 @@ import SwiftUI
                 if fleetTodos != nextFleetTodos { fleetTodos = nextFleetTodos }
                 if fleetTodosProblem != nil { fleetTodosProblem = nil }
             }
+            if nextWorkspace != nil, wsGeneration == workspaceGeneration { workspaceFront = asked }
             if let nextWorkspace, wsGeneration == workspaceGeneration, workspace != nextWorkspace {
                 workspaceGeneration &+= 1
                 workspace = nextWorkspace
@@ -782,6 +837,18 @@ import SwiftUI
             failedHealth.failed(at: .now)
             if health != failedHealth { health = failedHealth }
         }
+    }
+
+    /// The first directory read since the app came to the front names the session each bot is in now. It is not held
+    /// back for the slower reads beside it, or an open chat would show the messages of a session that has ended.
+    private func directoryAnswered(_ ordered: [Bot], main: String?, asked: Int, in connection: UUID) {
+        guard asked == front, !knowsSessions else { return }
+        directoryFront = front
+        if bots != ordered { bots = ordered }
+        if mainBot != main { mainBot = main }
+        if problem != nil { problem = nil }
+        invalidateStaleCachedSessions(in: connection)
+        rebuildListSnapshot(now: .now)
     }
 
     /// Lightweight approvals-only poll for the Approvals tab, avoiding duplicate full refresh storms.
@@ -984,9 +1051,12 @@ import SwiftUI
 
     /// Authoritative server-known session for `bot` (live agent first, then `bot.latestSession` from `/api/bots`).
     private func authoritativeSession(for bot: Bot) -> SessionRef? {
-        if let live = liveSession(of: bot, in: workspace) { return live }
         let currentBot = bots.first(where: { $0.id == bot.id }) ?? bot
-        return currentBot.latestSession ?? bot.latestSession
+        let latest = currentBot.latestSession ?? bot.latestSession
+        guard let live = liveSession(of: bot, in: workspace) else { return latest }
+        // An agent list from before the app came to the front can still name a session that has ended since.
+        if knowsSessions, workspaceFront != front, let latest, latest.createdMs > live.createdMs { return latest }
+        return live
     }
 
     /// Resolves the target session in strict priority order:
@@ -1262,6 +1332,7 @@ import SwiftUI
         // invalidates any older in-flight `loadChat` without cancelling this read.
         let reconciled = reconcileSessionIfNeeded(for: bot, in: connection)
         let read = UUID()
+        let asked = front
         chatReads[bot.id] = read
         let generation = chatSessionGeneration[bot.id, default: 0]
         func current() -> Bool {
@@ -1377,6 +1448,7 @@ import SwiftUI
                 }
             }
             chat.loaded = true
+            if asked == front { chat.confirmedFront = front }
             if chat.hasStopProblem {
                 if chat.clearStopProblemWhenIdle && !isBotWorking(bot, in: connection) {
                     chat.clearStopProblem()
@@ -1396,6 +1468,7 @@ import SwiftUI
             guard current() else { return }
             chats[bot.id, default: Chat()].clearStopProblem()
             chats[bot.id, default: Chat()].problem = error.localizedDescription
+            chatOpenings[bot.id, default: ChatOpening()].failed()
         }
     }
 
@@ -2750,6 +2823,7 @@ import SwiftUI
             var okHealth = health
             okHealth.succeeded(at: .now)
             if health != okHealth { health = okHealth }
+            directoryFront = front
             if bots != orderedBots { bots = orderedBots }
             if mainBot != snapshot.main { mainBot = snapshot.main }
             if problem != nil { problem = nil }
@@ -2775,6 +2849,7 @@ import SwiftUI
             var okHealth = health
             okHealth.succeeded(at: .now)
             if health != okHealth { health = okHealth }
+            directoryFront = front
             if bots != orderedBots { bots = orderedBots }
             if mainBot != directory.main { mainBot = directory.main }
             if problem != nil { problem = nil }
@@ -2975,7 +3050,9 @@ import SwiftUI
                 } else {
                     chat.apply(page)
                 }
+                chat.confirmedFront = front
             }
+            if snapshot.agent?.state == "live" { chat.liveFront = front }
             chat.loaded = true
             if chat.hasStopProblem {
                 if chat.clearStopProblemWhenIdle && !isBotWorking(bot, in: connection) {

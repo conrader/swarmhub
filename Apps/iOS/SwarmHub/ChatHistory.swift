@@ -131,6 +131,11 @@ extension MobileStore {
         var session: SessionRef?
         var botName = ""
         var loaded = false
+        /// The visit to the front (`MobileStore.front`) in which the server last confirmed these messages. `loaded` alone
+        /// also holds for the copy kept on this phone, which may be old.
+        var confirmedFront: Int?
+        /// The visit to the front in which the server last said that this session is running.
+        var liveFront: Int?
         var problem: String?
         var hasStopProblem = false
         var clearStopProblemWhenIdle = false
@@ -184,6 +189,24 @@ extension MobileStore {
         private var rawNoticeEntries: [Int: BotHistory.Entry] = [:]
         private(set) var lines: [ChatLine] = []
         private(set) var entries: [ChatTimeline.Entry] = []
+
+        var hasServerMessages: Bool { !history.isEmpty || !notices.isEmpty || before != nil }
+        var newestServerAtMs: Int64 {
+            max(rawHistoryItems.values.map(\.atMs).max() ?? 0, rawNoticeEntries.values.map(\.atMs).max() ?? 0)
+        }
+
+        /// Only what this phone still has to hand over, or could not: shown while the current messages load.
+        func outgoingOnly() -> Chat {
+            var waiting = Chat()
+            waiting.session = session
+            waiting.botName = botName
+            waiting.draft = draft
+            waiting.draftAttachments = draftAttachments
+            waiting.outbox = outbox
+            waiting.dismissedSendFailures = dismissedSendFailures
+            waiting.rebuild()
+            return waiting
+        }
 
         /// Resolves a server journal row ID to its rendered timeline entry ID, handling both
         /// normal history lines (`h<id>`) and locally-sent bubbles (`local...`).
@@ -251,6 +274,8 @@ extension MobileStore {
             guard newSession != session else { return }
             session = newSession
             loaded = false
+            confirmedFront = nil
+            liveFront = nil
             latestPage = nil
             ranges.removeAll()
             history.removeAll()

@@ -113,6 +113,8 @@
 "Mark as Read" = "Marcar como lido";
 "Taking longer than usual to refresh…" = "A atualização está demorando mais que o normal…";
 "Loading earlier messages…" = "Carregando mensagens anteriores…";
+"Loading current messages…" = "Carregando as mensagens atuais…";
+"Saved earlier, not current. Refreshing…" = "Salvas anteriormente, não atuais. Atualizando…";
 "Earlier messages" = "Mensagens anteriores";
 "Couldn’t load messages" = "Não foi possível carregar as mensagens";
 "Vault session expired" = "Sessão do Vault expirada";

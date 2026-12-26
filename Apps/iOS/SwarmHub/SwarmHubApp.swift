@@ -23,6 +23,7 @@ struct RootView: View {
     @Environment(\.scenePhase) private var phase
     @State private var selectedTab: RootTab = .bots
     @State private var needsForegroundRefresh = true
+    @State private var wasInBackground = false
 
     var body: some View {
         let connection = store.connectionID
@@ -68,7 +69,12 @@ struct RootView: View {
         .onChange(of: phase, initial: true) { _, next in
             PhoneAvatarActivity.shared.update(sceneActive: next == .active)
             if next == .background {
+                wasInBackground = true
                 store.handleAppDidBackgroundVoice()
+            }
+            if next == .active, wasInBackground {
+                wasInBackground = false
+                store.cameToFront()
             }
             if next != .active {
                 needsForegroundRefresh = true

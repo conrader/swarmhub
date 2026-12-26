@@ -11,6 +11,8 @@ private final class ChatServer: @unchecked Sendable {
     private var failedPageReads = 0
     private var pageAvailable: Bool
     private var sentTexts: [String] = []
+    private var holdsHistory = false
+    private var heldAnswers: [() -> Void] = []
     let firstPageFailure = XCTestExpectation(description: "Automatic backfill requested the earlier page")
 
     init(exchangeFixture: Bool = false, simulatePagingOutage: Bool = false, takesMessages: Bool = false) throws {
@@ -39,6 +41,16 @@ private final class ChatServer: @unchecked Sendable {
 
     func update(to value: Int) { queue.sync { revision = value } }
     func stop() { listener.cancel() }
+    /// Keeps every answer about a chat's messages back until `releaseHistory`.
+    func holdHistory() { queue.sync { holdsHistory = true } }
+    func releaseHistory() {
+        queue.sync {
+            holdsHistory = false
+            heldAnswers.forEach { $0() }
+            heldAnswers = []
+        }
+    }
+    var heldReads: Int { queue.sync { heldAnswers.count } }
     /// The text of every message the app has posted to a bot.
     var messages: [String] { queue.sync { sentTexts } }
 
@@ -83,7 +95,8 @@ private final class ChatServer: @unchecked Sendable {
             let status = unavailable || noVoice ? "503 Service Unavailable" : "200 OK"
             let answer = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
             let headers = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(answer.count)\r\nConnection: close\r\n\r\n"
-            connection.send(content: Data(headers.utf8) + answer, completion: .contentProcessed { _ in connection.cancel() })
+            let send = { connection.send(content: Data(headers.utf8) + answer, completion: .contentProcessed { _ in connection.cancel() }) }
+            if self.holdsHistory, isGet, parts[1].hasPrefix("/api/history/") { self.heldAnswers.append(send) } else { send() }
         }
     }
 
@@ -244,6 +257,63 @@ final class ChatNavigationTests: XCTestCase {
         open("Beta")
         visible(app.staticTexts["Beta row 51"])
         XCTAssertFalse(jump.isHittable)
+    }
+
+    /// After a restart the phone has an old copy of the chat, and the server takes its time to send the current messages.
+    @MainActor func testASlowServerNeverMakesSavedMessagesLookCurrent() throws {
+        continueAfterFailure = false
+        let server = try ChatServer()
+        defer { server.stop() }
+        let port = try server.start()
+        let app = XCUIApplication()
+        func launch(patience: Int) {
+            app.launchArguments = ["-ServerAddress", "http://127.0.0.1:\(port)", "-ServerToken", "fixture", "-OpenBot", "Alpha",
+                                   "-ChatPatience", "\(patience)"]
+            app.launch()
+        }
+        defer { app.terminate() }
+        let old = app.staticTexts["Alpha row 50"]
+        let current = app.staticTexts["Alpha row 51"]
+        let loading = app.descendants(matching: .any).matching(identifier: "chat.loading").firstMatch
+        let notice = app.descendants(matching: .any).matching(identifier: "chat.savedNotice").firstMatch
+
+        launch(patience: 60)
+        XCTAssertTrue(old.wait(for: \.isHittable, toEqual: true, timeout: 12))
+        XCUIDevice.shared.press(.home)
+        Thread.sleep(forTimeInterval: 1)
+        app.terminate()
+
+        // The server now has row 51 and other words in every older row. It holds them back.
+        server.update(to: 1)
+        server.holdHistory()
+        launch(patience: 1)
+        XCTAssertTrue(notice.waitForExistence(timeout: 12), "Past the wait, the saved messages show with their mark")
+        XCTAssertTrue(old.exists, "The phone does have the old copy")
+        let saved = XCTAttachment(screenshot: app.screenshot())
+        saved.name = "Saved messages, marked"
+        saved.lifetime = .keepAlways
+        add(saved)
+        app.terminate()
+
+        launch(patience: 60)
+        XCTAssertTrue(loading.waitForExistence(timeout: 12))
+        let end = Date().addingTimeInterval(4)
+        while Date() < end {
+            XCTAssertFalse(old.exists, "An old message shows while the current ones load")
+        }
+        XCTAssertTrue(loading.exists)
+        XCTAssertGreaterThan(server.heldReads, 0, "The app is waiting for the server")
+        let waiting = XCTAttachment(screenshot: app.screenshot())
+        waiting.name = "Current messages loading"
+        waiting.lifetime = .keepAlways
+        add(waiting)
+
+        server.releaseHistory()
+        XCTAssertTrue(current.wait(for: \.isHittable, toEqual: true, timeout: 12), "The chat opens at its newest message")
+        XCTAssertFalse(old.exists)
+        XCTAssertFalse(loading.exists)
+        XCTAssertFalse(notice.exists)
+        XCTAssertFalse(app.buttons["chat.jumpToNewest"].exists)
     }
 
     /// Dictation and input methods leave marked text in the box. `-ComposerMarkedText` opens some when the box gets the
