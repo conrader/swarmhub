@@ -883,6 +883,8 @@ struct HistoryPage: Codable, Sendable, Equatable {
         var answerId: Int? = nil
         var files: [HistoryTaskFile]? = nil
         var emailDraft: String? = nil
+        /// The finished plan that belongs to this answer, or to this task when no answer came.
+        var plan: TurnPlan? = nil
     }
     let items: [Item]
     let before: Int?

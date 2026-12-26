@@ -86,9 +86,9 @@ func sleepMember(_ id: String, sleeping: Bool? = nil) -> [String: Any] {
     window.orderFrontRegardless()
     defer { window.contentView = nil; window.close() }
 
-    // Isolate the trailing icon of the mounted row from the avatar, name and selection edge.
+    // The moon stands beside the name, so only the line with the name counts, without the bot.
     func rowGlyphInk() throws -> Int {
-        let region = CGRect(x: 178, y: size.height / 2 - 12, width: 25, height: 24)
+        let region = CGRect(x: 48, y: size.height / 2 - 19, width: 155, height: 17)
         let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: region))
         host.cacheDisplay(in: region, to: bitmap)
         var ink = 0

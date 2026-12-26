@@ -311,9 +311,14 @@ impl Desk {
         answer(&self.w, Ok("core".into()), &self.chief_key, Ask::SessionRenew { bot: "Worker".into() }).await
     }
 
-    /// The next try is due now.
+    /// Time has passed: the next try is due, and so is the next look at a screen that told nothing.
     fn due(&self) {
-        self.history.db().unwrap().execute("UPDATE bot_outbox SET retry_after_ms=0", []).unwrap();
+        let db = self.history.db().unwrap();
+        db.execute("UPDATE bot_outbox SET retry_after_ms=0", []).unwrap();
+        db.execute(
+            "UPDATE bot_state SET value=json_set(value,'$.next_look_ms',0) WHERE key GLOB ?1",
+            [format!("{BLOCKED_WINDOW_STATE_PREFIX}*")],
+        ).unwrap();
     }
 
     fn set_old(&self, field: &str, value: Value) {

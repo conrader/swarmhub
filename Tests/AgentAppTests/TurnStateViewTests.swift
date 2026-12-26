@@ -49,9 +49,9 @@ import Testing
     failed.turnState = .finished
     #expect(!store.hasConfirmedSendFailure(bot) && store.clearableMarks(in: .bot(bot), inboxes: [:]).isEmpty)
 
-    #expect(SidebarBotBadge.accessibilityValue(sleeping: false, unread: true, attention: true, failed: true)
-            == "Unread, Needs attention, Message wasn’t sent")
-    #expect(SidebarBotBadge.accessibilityValue(sleeping: false, unread: false, attention: true, failed: false) == "Needs attention")
+    #expect(SidebarRowState.accessibilityValue(place: .needsYou, sleeping: false, unread: true, failed: true)
+            == "Needs you, Unread, Message wasn’t sent")
+    #expect(SidebarRowState.accessibilityValue(place: .resting, sleeping: true, unread: false) == "Resting, Sleeping")
 }
 
 @MainActor @Test func groupFailureMarksOnlyItsRecipient() throws {

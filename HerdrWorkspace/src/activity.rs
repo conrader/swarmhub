@@ -182,6 +182,7 @@ async fn list(
                 LEFT JOIN groups g ON g.id=m.group_id
                 WHERE a.id<?1 AND (?2=0 OR a.unread=1)
                   AND (g.id IS NOT NULL OR (j.address IS NOT NULL AND j.created_ms IS NOT NULL))
+                  AND (a.journal_id IS NULL OR a.journal_id NOT IN (SELECT id FROM quiet_turns))
                 ORDER BY a.id DESC LIMIT 31";
     let mut q = db.prepare_cached(sql).map_err(StoreError::from)?;
     let mut items = q

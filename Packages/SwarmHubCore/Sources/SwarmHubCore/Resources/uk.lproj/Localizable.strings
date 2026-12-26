@@ -58,6 +58,16 @@
 "Skipped" = "Пропущено";
 "Failed" = "Помилка";
 "All done" = "Усе готово";
+"Not finished" = "Не завершено";
+"1 step" = "1 крок";
+"%lld steps" = "%lld кроків";
+"%lld steps (few)" = "%lld кроки";
+"%lld of %lld done" = "виконано: %lld з %lld";
+"Step %lld of %lld" = "Крок %lld з %lld";
+"Waiting for a helper" = "Очікує на помічника";
+"Waiting for helpers" = "Очікує на помічників";
+"Show the steps" = "Показати кроки";
+"Hide the steps" = "Сховати кроки";
 "In review" = "На перевірці";
 "Queued" = "У черзі";
 "Dismissed" = "Відхилено";

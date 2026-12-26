@@ -30,7 +30,7 @@ pub fn models() -> Result<(), Box<dyn std::error::Error>> {
     if env::args_os().nth(2).is_some() {
         return Err("Model discovery does not take arguments.".into());
     }
-    let catalog = models::discover(executable())?;
+    let catalog = models::discover(executable(), assignments::home().as_deref())?;
     println!("{}", serde_json::to_string(&catalog)?);
     Ok(())
 }

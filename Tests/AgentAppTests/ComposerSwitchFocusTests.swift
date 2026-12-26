@@ -165,15 +165,24 @@ struct ComposerSwitchFocusTests {
                   pressure: 0
               ) else { return }
 
-        if NSApp.window(withWindowNumber: window.windowNumber) != nil {
-            NSApp.postEvent(down, atStart: false)
-            NSApp.postEvent(up, atStart: false)
+        if NSApp.isActive, NSApp.window(withWindowNumber: window.windowNumber) != nil {
+            // `postEvent` stops the innermost run of the main run loop. In a test process that is the one Swift runs its
+            // main actor on, and the process then ends with exit code 0 in the middle of the tests. So it is posted
+            // from a run of its own.
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) {
+                MainActor.assumeIsolated {
+                    NSApp.postEvent(down, atStart: false)
+                    NSApp.postEvent(up, atStart: false)
+                }
+            }
+            CFRunLoopRunInMode(.defaultMode, 0.05, false)
             while let ev = NSApp.nextEvent(matching: [.leftMouseDown, .leftMouseUp], until: Date(timeIntervalSinceNow: 0.05), inMode: .default, dequeue: true) {
                 NSApp.sendEvent(ev)
             }
         } else {
-            // Headless test runners without a WindowServer connection have windowNumber == 0,
-            // so NSApp.sendEvent drops events; verify hitTest + acceptsFirstResponder and focus directly.
+            // Headless test runners without a WindowServer connection have windowNumber == 0, so NSApp.sendEvent drops
+            // events, and a run over SSH is never the active app, so its first click would only activate it: verify
+            // hitTest + acceptsFirstResponder and focus directly.
             if hit.acceptsFirstResponder {
                 window.makeFirstResponder(hit)
             }

@@ -89,7 +89,8 @@ extension AppStore {
             throw BackendError.unavailable("Passwordless sudo is not enabled on \(server.name). Copy and run the command below on \(server.name), then click Check again.")
         }
         if lines.contains("SWARMHUB_DOCKER_UNSUPPORTED_OS") {
-            throw BackendError.unavailable("Automatic Docker setup is only available on Linux hosts. Install OrbStack or Docker Desktop on \(server.name), then click Check again.")
+            // A current workspace on a Mac sets this up itself (`installsItself`), so only an older one gets here.
+            throw BackendError.unavailable(HerdrRemoteSetup.macNeedsNoPrep(server.name))
         }
         if lines.contains("SWARMHUB_DOCKER_USER_MISSING") || lines.contains("SWARMHUB_DOCKER_USER_MISMATCH") {
             throw BackendError.unavailable("The workspace service owner could not be verified on \(server.name). Copy and run the command below on \(server.name), then click Check again.")
@@ -354,6 +355,11 @@ enum HerdrRemoteSetup {
         echo "SwarmHub did not start. Check the user service logs on the server and retry." >&2
         exit 1
         """#
+    }
+
+    /// The Linux preparation reached a Mac: its workspace is older than the one that sets the browser up by itself.
+    static func macNeedsNoPrep(_ name: String) -> String {
+        "On a Mac, SwarmHub sets up what the browser needs by itself. Update the workspace on \(name), click Check again, then turn on Browser Box."
     }
 
     static func standardDockerSocketPath(_ path: String?) -> String? {

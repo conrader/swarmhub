@@ -276,7 +276,9 @@ struct GroupChatView: View {
                 store.drafts.set("", for: group.id)
             },
             dispatch: { text, attachments in
-                store.send(text: text, attachments: attachments, to: group, recipientIDs: confirmed)
+                MessageFlights.following(newest: { group.messages.last { $0.role == .user }?.id }) {
+                    store.send(text: text, attachments: attachments, to: group, recipientIDs: confirmed)
+                }
             },
             restore: { text, attachments in
                 ComposerSendCoordinator.restoreIfEmpty(text: text, attachments: attachments, into: &draft, attachments: &intake.items)

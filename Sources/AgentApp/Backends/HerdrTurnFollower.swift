@@ -310,6 +310,7 @@ extension HerdrClient {
                         follower.take(rows: snapshot.rows); follower.take(tools: snapshot.tools); follower.take(draft: snapshot.draft); follower.take(steps: snapshot.steps)
                         if let agent = snapshot.agent { follower.take(agent: agent) }
                         live(.helpers(snapshot.helpers))
+                        live(.plan(snapshot.plan, over: false))
                     case .history(let row): follower.take(rows: [row])
                     case .draft(let draft): follower.take(draft: draft)
                     case .draftAppend(let id, let offset, let text):
@@ -324,6 +325,7 @@ extension HerdrClient {
                             follower.take(steps: seen.steps)
                         }
                     case .steps(let items): follower.take(steps: items)
+                    case .plan(let plan): live(.plan(plan, over: plan == nil))
                     case .agent(let agent): follower.take(agent: agent)
                     case .helpers(let helpers): live(.helpers(helpers))
                     case .end:

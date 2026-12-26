@@ -423,6 +423,9 @@ struct ActiveTurn {
 #[derive(Default, Debug)]
 pub(crate) struct TurnGuard {
     turns: HashMap<String, ActiveTurn>,
+    // A transient idle or missing Core snapshot is not a new dispatch. Keep
+    // at most the last warned turn per bot until it resumes or is replaced.
+    paused: HashMap<String, ActiveTurn>,
     context_ceiling_launches: HashMap<String, String>,
 }
 
@@ -501,8 +504,15 @@ impl TurnGuard {
             .filter(|obs| obs.working)
             .map(|obs| obs.bot_id.as_str())
             .collect();
-        self.turns
-            .retain(|bot_id, _| seen_bots.contains(bot_id.as_str()));
+        self.turns.retain(|bot_id, turn| {
+            if seen_bots.contains(bot_id.as_str()) {
+                return true;
+            }
+            if turn.marathon_soft_warned || turn.inline_or_waiting_nudged {
+                self.paused.insert(bot_id.clone(), turn.clone());
+            }
+            false
+        });
 
         let mut steers = Vec::new();
         for obs in observations {
@@ -533,7 +543,7 @@ impl TurnGuard {
             let entry = self
                 .turns
                 .entry(obs.bot_id.clone())
-                .or_insert_with(new_turn);
+                .or_insert_with(|| self.paused.remove(&obs.bot_id).unwrap_or_else(new_turn));
             if entry.launch_key != obs.launch_key
                 || entry.turn_id != obs.turn_id
                 || (obs.started_ms > 0 && entry.first_seen_ms != started)
@@ -1768,6 +1778,28 @@ mod tests {
     }
 
     #[test]
+    fn same_dispatch_survives_idle_and_missing_snapshots_without_repeating_warnings() {
+        let mut guard = TurnGuard::new();
+        let drafts = Drafts::default();
+        let mut obs = base_obs(1000);
+        obs.turn_tool_calls = MAIN_SOFT_TOOL_CALLS;
+        let mut tick = |obs: &Observation| guard.tick(std::slice::from_ref(obs), &drafts, 2000);
+        assert_eq!(tick(&obs)[0].reason, NudgeReason::MarathonSoftWarn);
+        obs.working = false;
+        assert!(tick(&obs).is_empty());
+        obs.working = true;
+        assert!(tick(&obs).is_empty(), "idle snapshot rearmed soft warning");
+        obs.turn_tool_calls = MAIN_CEILING_TOOL_CALLS;
+        assert_eq!(tick(&obs)[0].reason, NudgeReason::MarathonCeiling);
+        assert!(guard.tick(&[], &drafts, 2100).is_empty());
+        assert!(guard.tick(std::slice::from_ref(&obs), &drafts, 2200).is_empty(),
+            "missing snapshot rearmed ceiling");
+        obs.turn_id += 1;
+        obs.started_ms = 2300;
+        assert_eq!(guard.tick(&[obs], &drafts, 2400)[0].reason, NudgeReason::MarathonCeiling);
+    }
+
+    #[test]
     fn marathon_soft_and_ceiling_thresholds_dedupe_escalate_and_reset_on_new_turn() {
         let mut guard = TurnGuard::new();
         let drafts = Drafts::default();
@@ -2972,6 +3004,10 @@ mod tests {
         assert!(!steers[0].still_applicable(&fresh, &w.drafts));
         assert!(tick_and_steer(&w, &mut guard, "core", &agents, &HashSet::new()).await.is_empty());
         assert_eq!(guard.tracked_count(), 0);
+        // Even a delayed tick without any delivery history must respect the reply.
+        let mut delayed = TurnGuard::new();
+        assert!(tick_and_steer(&w, &mut delayed, "core", &agents, &HashSet::new()).await.is_empty());
+        assert_eq!(count(), before);
         assert_eq!(sends.lock().unwrap().len(), 1);
         server.abort();
     }

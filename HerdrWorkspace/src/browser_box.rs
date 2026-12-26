@@ -3,6 +3,8 @@
 
 mod cleanup;
 mod docker_transport;
+pub(crate) mod install;
+pub(crate) mod own_docker;
 pub(crate) mod chrome;
 pub(crate) mod keys;
 pub(crate) mod relay;
@@ -10,11 +12,12 @@ mod routes;
 pub(crate) mod runtime;
 mod secrets;
 mod setup;
+pub(crate) mod vault_capture;
 pub(crate) mod vault_fill;
 pub(crate) mod watch;
 
 pub(crate) use routes::known;
-pub(crate) use setup::{RootfulApproval, disable, enable_selected, set_lan, status as setup_status, stop_all};
+pub(crate) use setup::{RootfulApproval, disable, rest, set_lan, status as setup_status, stop_all};
 
 use crate::Workspace;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -274,7 +277,7 @@ pub(crate) fn browser_for(journal: &Path, launch_key: &str) -> bool {
 // MARK: Lifecycle
 
 const OFF: &str = "The browser box is off on this server.";
-const NO_RUNTIME: &str = "The browser box needs Docker or OrbStack on this server.";
+const NO_RUNTIME: &str = "The browser box needs Docker on this server. Turn Browser Box off and on again in Settings → Servers to set it up.";
 const BUILD_FIRST: &str =
     "Build the image first: docker build -t local/swarmhub-browser:dev HerdrWorkspace/browser-box";
 /// How often a long image pull says it is still going.
@@ -303,6 +306,10 @@ pub(crate) type Notify = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 #[cfg(test)]
 pub(crate) type PageProbeFn =
     Arc<dyn Fn(&str, keys::PageProbeQuery) -> Result<keys::PageProbeOutcome, String> + Send + Sync>;
+/// Optional answers to the server's own page expressions (tests): the tab asked for, the expression.
+#[cfg(test)]
+pub(crate) type PageEvalFn =
+    Arc<dyn Fn(Option<&str>, &str) -> Result<keys::EvalAnswers, String> + Send + Sync>;
 /// Optional CDP password preflight/fill override (tests).
 #[cfg(test)]
 pub(crate) type PasswordFillFn = Arc<
@@ -501,6 +508,9 @@ pub(crate) struct Boxes {
     cleanup_retry: tokio::sync::Mutex<CleanupRetry>,
     starts: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pulled: tokio::sync::Mutex<Option<String>>,
+    /// What this server can install for Browser Box, and the job that does it.
+    pub(crate) host: own_docker::Host,
+    pub(crate) job: Arc<install::Progress>,
     generations: AtomicU64,
     /// Where to look for the container CLI; `None` reads the agents' PATH.
     folders: Option<Vec<PathBuf>>,
@@ -539,6 +549,10 @@ pub(crate) struct Boxes {
     /// Optional read-only page probe override for tests.
     #[cfg(test)]
     pub(crate) page_probe: std::sync::OnceLock<PageProbeFn>,
+    /// Keeps other browser calls out while a key is captured into Vault.
+    pub(crate) capture: vault_capture::Gate,
+    #[cfg(test)]
+    pub(crate) page_answers: std::sync::OnceLock<PageEvalFn>,
     /// Optional password preflight/fill override for tests.
     #[cfg(test)]
     pub(crate) password_fill: std::sync::OnceLock<PasswordFillFn>,
@@ -551,6 +565,8 @@ impl Default for Boxes {
     fn default() -> Self {
         Boxes {
             daemon_check: std::sync::Mutex::new(None),
+            host: own_docker::Host::here(),
+            job: Arc::default(),
             running: Mutex::default(),
             cleanup_retry: Default::default(),
             starts: Mutex::default(),
@@ -578,6 +594,9 @@ impl Default for Boxes {
             webauthn_connect: std::sync::OnceLock::new(),
             #[cfg(test)]
             page_probe: std::sync::OnceLock::new(),
+            capture: vault_capture::Gate::default(),
+            #[cfg(test)]
+            page_answers: std::sync::OnceLock::new(),
             #[cfg(test)]
             password_fill: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -594,6 +613,7 @@ pub(crate) async fn prepare_image(
     pull: bool,
     every: Duration,
     mut say: Option<&mut (dyn FnMut(&str) + Send)>,
+    job: Option<&install::Run>,
 ) -> Result<(), String> {
     if !pull && !image.starts_with("local/") {
         return Ok(());
@@ -614,12 +634,12 @@ pub(crate) async fn prepare_image(
     if image.starts_with("local/") {
         return Err(BUILD_FIRST.into());
     }
-    let pulling = runtime.exec(runtime.pull(image));
+    let pulling = runtime.pull(image, job.map(|job| job.pull(image)));
     tokio::pin!(pulling);
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     loop {
         tokio::select! {
-            done = &mut pulling => return done.map(|_| ()).map_err(|why| {
+            done = &mut pulling => return done.map_err(|why| {
                 format!("Could not pull the browser image from the registry: {why}")
             }),
             _ = tick.tick() => if let Some(say) = say.as_deref_mut() {
@@ -1092,6 +1112,7 @@ impl Boxes {
         // A session opened before the bot was removed may still call: it gets no box back.
         self.check_present(bot)?;
         drop(self.startup.read().await);
+        self.wake(data).await?;
         let starting = self.lock_lifecycle_and_bot(data, bot).await?;
         let (this, data, bot) = (self.clone(), data.to_path_buf(), bot.to_string());
         tokio::spawn(async move {
@@ -1100,6 +1121,47 @@ impl Boxes {
         })
         .await
         .map_err(|_| could_not_start("the start was interrupted.".into()))?
+    }
+
+    /// Starts SwarmHub's own Docker when Browser Box is on, uses it, and it is not running (after a restart of the
+    /// Mac, say).
+    async fn wake(&self, data: &Path) -> Result<(), String> {
+        let own = || -> Result<_, String> {
+            let set = read_settings(data).map_err(|why| why.to_string())?;
+            Ok((set.enabled && setup::asleep(&set, data)).then_some(set.docker).flatten())
+        };
+        if own()?.is_none() {
+            return Ok(());
+        }
+        let _setup = setup::lifecycle_guard(data, true).await?;
+        match own()? {
+            Some(own) => own_docker::start(&own, data, self.host.patience).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Browser Box is off and SwarmHub's own Docker with it, so no box runs: their records go without asking it.
+    fn at_rest(&self, data: &Path) -> bool {
+        if !read_settings(data).is_ok_and(|set| !set.enabled && setup::asleep(&set, data)) {
+            return false;
+        }
+        let bots: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
+        for bot in bots {
+            self.cancel_page_watch(&bot);
+            self.stop_webauthn(&bot);
+            self.running.lock().unwrap().remove(&bot);
+        }
+        true
+    }
+
+    /// Fetches a newer image as soon as the server has one to use, so that no bot waits for it.
+    async fn fetch_image(&self, data: &Path) -> Result<(), String> {
+        let set = read_settings(data).map_err(|why| why.to_string())?;
+        if set.enabled {
+            let runtime = self.check_daemon(&set).await?;
+            self.image_ready(&runtime).await?;
+        }
+        Ok(())
     }
 
     /// The start itself; the caller holds the bot's lock.
@@ -1333,6 +1395,27 @@ impl Boxes {
             handle.request_probe_page(query)?
         };
         keys::await_probe_page(rx).await
+    }
+
+    /// Runs the server's own expression in one tab of the bot's box, or in all of them.
+    pub(crate) async fn page_eval(
+        &self,
+        bot: &str,
+        session: Option<String>,
+        expression: String,
+    ) -> Result<keys::EvalAnswers, String> {
+        #[cfg(test)]
+        if let Some(answers) = self.page_answers.get() {
+            return answers(session.as_deref(), &expression);
+        }
+        let rx = {
+            let guard = self.webauthn.lock().unwrap_or_else(|e| e.into_inner());
+            let handle = guard.get(bot).ok_or(
+                "Browser Box is not running or its Chrome is not connected. Open the page first.",
+            )?;
+            handle.request_evaluate(session, expression)?
+        };
+        keys::await_evaluate(rx).await
     }
 
     pub(crate) async fn fill_password(
@@ -1614,7 +1697,13 @@ impl Boxes {
     async fn image_ready(&self, runtime: &Runtime) -> Result<(), String> {
         let mut pulled = self.pulled.lock().await;
         let check_image = pulled.is_none() || *pulled != runtime.daemon;
-        prepare_image(runtime, &self.image, check_image, PULL_NOTE, None).await?;
+        // Shown like the first download, for the first start after an update that brought a newer image.
+        let job = check_image.then(|| self.job.begin(false)).flatten();
+        let ready = prepare_image(runtime, &self.image, check_image, PULL_NOTE, None, job.as_ref()).await;
+        if let Some(job) = job {
+            job.finish(ready.as_ref().err().map(String::as_str));
+        }
+        ready?;
         *pulled = runtime.daemon.clone();
         Ok(())
     }
@@ -1789,6 +1878,7 @@ impl Boxes {
         }
         self.check_present(bot)?;
         drop(self.startup.read().await);
+        self.wake(data).await?;
         let starting = self.lock_lifecycle_and_bot(data, bot).await?;
         // In its own task, like `ensure`: a caller that goes away mid-start drops a whole `ChromeTool`, whose
         // `Drop` removes the container, never an untracked one.
@@ -2352,8 +2442,14 @@ impl Boxes {
 
     pub(crate) async fn adopt_or_stop(&self, data: &Path) {
         self.release_expired_handoffs(data).await;
+        if let Err(why) = self.wake(data).await {
+            eprintln!("{why}");
+        }
         if let Err(e) = cleanup::recover_bridge(data) {
             eprintln!("Browser box recovery: {e}");
+        }
+        if self.at_rest(data) {
+            return;
         }
         let mut pass = CleanupPass::default();
         self.retry_pending(data, &mut pass).await;
@@ -2427,6 +2523,9 @@ impl Boxes {
     /// Stops unheld boxes nobody watches after 15 minutes without use.
     pub(crate) async fn sweep(&self, data: &Path) {
         self.release_expired_handoffs(data).await;
+        if self.at_rest(data) {
+            return;
+        }
         // Turned off elsewhere: every record goes, whatever its viewers (the containers were stopped).
         let mut pass = CleanupPass::default();
         self.retry_pending(data, &mut pass).await;
@@ -2988,6 +3087,9 @@ pub(crate) fn start_serving(w: Workspace) {
     }
     tokio::spawn(async move {
         cleanup.await;
+        if let Err(why) = w.browser_boxes.fetch_image(data(&w)).await {
+            eprintln!("Browser box image: {why}");
+        }
         loop {
             tokio::time::sleep(SWEEP_EVERY).await;
             w.browser_boxes.sweep(data(&w)).await;
@@ -3550,7 +3652,7 @@ exec python3 -S '{fixture}' "$@"
         let target = runtime::DockerTarget::Host("unix:///replacement.sock".into());
         let why = setup::enable_selected(
             &data, &folders, f.boxes.image(), setup::RootfulApproval::LocalCli,
-            Some(&target), &mut |_| {},
+            Some(&target), None, None, &mut |_| {},
         ).await.unwrap_err();
         assert!(why.contains("delayed Chrome tools"), "{why}");
         assert_eq!(settings(&data), original);
@@ -3680,7 +3782,7 @@ exec python3 -S '{fixture}' "$@"
         assert_eq!(err, setup::LEGACY_MIGRATION);
         assert_eq!(
             runtime_unavailable(&Settings::default()),
-            "The browser box needs Docker or OrbStack on this server."
+            NO_RUNTIME
         );
     }
 
@@ -4637,7 +4739,7 @@ exec python3 -S '{fixture}' "$@"
                     .execute("DELETE FROM browser_box_cleanup", []).unwrap();
             }
             setup::enable_selected(&data, &folders, f.boxes.image(), setup::RootfulApproval::LocalCli,
-                Some(&target), &mut |_| {}).await.unwrap_err();
+                Some(&target), None, None, &mut |_| {}).await.unwrap_err();
             assert_eq!(settings(&data), original);
         }
     }
@@ -4707,7 +4809,7 @@ exec python3 -S '{fixture}' "$@"
             let before = f.log().len();
             let replace = setup::enable_selected(
                 &data, &folders, image, setup::RootfulApproval::LocalCli,
-                Some(&replacement), &mut |_| {},
+                Some(&replacement), None, None, &mut |_| {},
             ).await.unwrap_err();
             let recover = setup::stop_all(&data, &folders).await.unwrap_err();
             let legacy = f.boxes.retry_legacy_chrome(&data, &mut CleanupPass::default()).await.unwrap_err();
@@ -4853,7 +4955,7 @@ exec python3 -S '{fixture}' "$@"
         "#);
         let folders = [bin.clone()];
         let socket = runtime::DockerTarget::Host("unix:///fixture.sock".into());
-        setup::enable_selected(&data, &folders, "local/swarmhub-browser:dev", setup::RootfulApproval::LocalCli, Some(&socket), &mut |_| {})
+        setup::enable_selected(&data, &folders, "local/swarmhub-browser:dev", setup::RootfulApproval::LocalCli, Some(&socket), None, None, &mut |_| {})
             .await
             .unwrap();
         let restarted = Boxes::with_folders(Vec::new());
@@ -4927,6 +5029,7 @@ exec python3 -S '{fixture}' "$@"
             true,
             Duration::from_millis(200),
             Some(&mut say),
+            None,
         )
         .await
         .unwrap();

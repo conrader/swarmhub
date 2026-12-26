@@ -1,6 +1,13 @@
 import Combine
 import SwiftUI
 
+/// A place of the main window other than a chat: it takes the chat's room, beside the chat list, and choosing a chat
+/// leaves it. What is only looked at for a moment, or must be finished or cancelled, stays a sheet.
+enum WorkspacePlace: String, CaseIterable, Identifiable {
+    case todos, messageBoard, integrations, activity
+    var id: String { rawValue }
+}
+
 /// Fine-grained observable workspace selection state so switching bots or inspector tabs
 /// updates only the views that read selection, without broadcasting `AppStore.objectWillChange`
 /// across the entire sidebar and pooled conversation hosts.
@@ -34,6 +41,14 @@ import SwiftUI
             refreshSelectionFlags()
         }
     }
+    var place: WorkspacePlace? {
+        didSet {
+            untrackedPlace = place
+            refreshSelectionFlags()
+        }
+    }
+    /// The inbox or a place has the chat's room, so the selected chat is not on screen.
+    var coversChat: Bool { showOnlyAttention || place != nil }
     var inspectorTerminal: TerminalBrowserRequest? {
         didSet {
             untrackedInspectorTerminal = inspectorTerminal
@@ -65,6 +80,7 @@ import SwiftUI
     @ObservationIgnored private(set) var untrackedSelectedGroup: GroupChat?
     @ObservationIgnored private(set) var untrackedOpenHerdrHelper: HerdrHelperSelection?
     @ObservationIgnored private(set) var untrackedShowOnlyAttention = false
+    @ObservationIgnored private(set) var untrackedPlace: WorkspacePlace?
     @ObservationIgnored private(set) var untrackedInspectorTerminal: TerminalBrowserRequest?
     @ObservationIgnored private(set) var untrackedInfoTab: AgentInfoTab = .overview
     @ObservationIgnored private(set) var untrackedIsBotInspectorActive = false
@@ -73,7 +89,7 @@ import SwiftUI
     var didChangePublisher: AnyPublisher<Void, Never> { didChangeSubject.eraseToAnyPublisher() }
 
     @ObservationIgnored private var untrackedDirectBotValue: Bot? {
-        guard !untrackedShowOnlyAttention, untrackedSelectedGroup == nil, let bot = untrackedSelectedBot else { return nil }
+        guard !untrackedShowOnlyAttention, untrackedPlace == nil, untrackedSelectedGroup == nil, let bot = untrackedSelectedBot else { return nil }
         return untrackedOpenHerdrHelper?.botID == bot.id ? nil : bot
     }
     var untrackedDirectBot: Bot? { untrackedDirectBotValue }
@@ -88,27 +104,27 @@ import SwiftUI
     }
 
     private func computeSelectedGroupID() -> UUID? {
-        untrackedShowOnlyAttention ? nil : untrackedSelectedGroup?.id
+        untrackedShowOnlyAttention || untrackedPlace != nil ? nil : untrackedSelectedGroup?.id
     }
 
     private func refreshSelectionFlags() {
         let nextHasSampleBot = selectedGroup == nil && selectedBot?.sampleProfile != nil
         if hasSampleBot != nextHasSampleBot { hasSampleBot = nextHasSampleBot }
-        let nextHasDetail = showOnlyAttention || selectedGroup != nil || selectedBot != nil
+        let nextHasDetail = coversChat || selectedGroup != nil || selectedBot != nil
         if hasDetail != nextHasDetail { hasDetail = nextHasDetail }
         let nextHasDirectBot = untrackedDirectBotValue != nil
         if hasDirectBot != nextHasDirectBot { hasDirectBot = nextHasDirectBot }
-        let nextHasGroup = !showOnlyAttention && selectedGroup != nil
+        let nextHasGroup = !coversChat && selectedGroup != nil
         if hasGroup != nextHasGroup { hasGroup = nextHasGroup }
         let nextHasSelectedBot = selectedBot != nil
         if hasSelectedBot != nextHasSelectedBot { hasSelectedBot = nextHasSelectedBot }
-        let nextHasActiveHelper: Bool = if !showOnlyAttention, selectedGroup == nil, let bot = selectedBot, let helper = openHerdrHelper {
+        let nextHasActiveHelper: Bool = if !coversChat, selectedGroup == nil, let bot = selectedBot, let helper = openHerdrHelper {
             helper.botID == bot.id
         } else {
             false
         }
         if hasActiveHelper != nextHasActiveHelper { hasActiveHelper = nextHasActiveHelper }
-        let nextHasInspector = showOnlyAttention
+        let nextHasInspector = place != nil ? false : showOnlyAttention
             ? (selectedGroup != nil || selectedBot != nil || inspectorTerminal != nil)
             : (selectedGroup != nil || selectedBot != nil)
         if hasInspector != nextHasInspector { hasInspector = nextHasInspector }

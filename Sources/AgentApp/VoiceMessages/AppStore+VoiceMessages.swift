@@ -62,8 +62,9 @@ extension AppStore {
     }
 
     /// The currently open writable chat destination for starting a voice message via shortcut.
+    /// None while a place (`WorkspacePlace`) covers the chat: nobody would see for whom the microphone runs.
     func currentVoiceMessageTarget() -> VoiceMessageTarget? {
-        guard storeRestoreOffer == nil else { return nil }
+        guard storeRestoreOffer == nil, place == nil else { return nil }
         if let group = selectedGroup {
             return .group(group.id)
         }

@@ -1,142 +1,55 @@
+import SwarmHubUI
 import SwiftUI
 
-/// Collapsible live checklist pinned above the chat composer while a bot reports active steps.
+/// The bot's plan above the chat composer while the work goes on or waits for a helper.
+/// The standing bot says the plan's sentence; the card shows only the steps.
 struct LiveChecklistView: View {
-    let steps: [HerdrTodoStep]
+    /// Below this height of the chat (a window of about 700 points) the card keeps to three rows.
+    static let lowChat: CGFloat = 650
+    static let rowsWhenLow = 3
+    let plan: TurnPlan
     let tint: BotTint
+    @Environment(\.chatIsLow) private var low
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var userExpanded: Bool?
-
-    private var isExpanded: Bool {
-        userExpanded ?? (steps.count <= 6)
-    }
-
-    private var allDone: Bool {
-        !steps.isEmpty && steps.doneCount == steps.totalCount
+    static func style(tint: BotTint, low: Bool) -> TurnPlanStyle {
+        var style = TurnPlanStyle.chat
+        style.saysOnlySteps = true; style.turns = false; style.progress = AnyShapeStyle(tint.send)
+        if low { style.rows = rowsWhenLow; style.limit = 180 }
+        return style
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: allDone ? "checkmark.circle.fill" : "checklist")
-                    .foregroundStyle(allDone ? AppColor.secondaryText : tint.ink)
-                    .font(.caption)
-                    .accessibilityHidden(true)
-                Text("Checklist · \(steps.doneCount)/\(steps.totalCount)")
-                    .font(.caption.weight(.semibold))
-                    .monospacedDigit().lineLimit(1).layoutPriority(1)
-                    .accessibilityAddTraits(.isHeader)
-                if !isExpanded, let active = steps.activeTitle {
-                    Text(active)
-                        .font(.caption)
-                        .foregroundStyle(AppColor.secondaryText)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                Button {
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
-                        userExpanded = !isExpanded
-                    }
-                } label: {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .controlSize(.small)
-                .help(isExpanded ? "Collapse checklist" : "Expand checklist")
-                .accessibilityLabel(isExpanded ? "Collapse checklist" : "Expand checklist")
-                .accessibilityIdentifier("chat.liveChecklist.toggle")
-            }
-
-            if isExpanded {
-                if steps.count > 6 {
-                    ScrollView { rows }
-                        .frame(maxHeight: 168)
-                } else {
-                    rows
-                }
-            }
-        }
-        .padding(.vertical, 4)
-        .overlay(alignment: .top) {
-            Rectangle().fill(AppColor.separator.opacity(0.65)).frame(height: 0.5)
-                .allowsHitTesting(false)
-        }
-        .modifier(ReadingInset())
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("chat.liveChecklist")
-    }
-
-    private var rows: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
-                LiveChecklistStepRow(step: step, reduceMotion: reduceMotion)
-            }
-        }
+        TurnPlanCard(plan: plan, style: Self.style(tint: tint, low: low))
+            .padding(.vertical, 4)
+            .modifier(ReadingInset())
     }
 }
 
-struct LiveChecklistStepRow: View {
-    let step: HerdrTodoStep
-    let reduceMotion: Bool
+/// The finished plan under its answer, folded to one line.
+struct MessagePlanView: View {
+    let plan: TurnPlan
 
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            icon
-                .font(.caption)
-                .frame(width: 15, alignment: .center)
-                .accessibilityHidden(true)
-            Text(verbatim: step.title)
-                .font(step.isInProgress ? .caption.weight(.medium) : .caption)
-                .foregroundStyle(titleColor)
-                .strikethrough(step.isSkipped, color: .secondary)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(step.title), \(statusLabel)")
-    }
+    var body: some View { TurnPlanSummary(plan: plan, style: .chat) }
+}
 
-    @ViewBuilder private var icon: some View {
-        switch step.parsedStatus {
-        case .done:
-            Image(systemName: "checkmark")
-                .foregroundStyle(AppColor.secondaryText)
-        case .inProgress:
-            Image(systemName: "circle.dotted")
-                .foregroundStyle(Color.accentColor)
-                .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
-        case .pending:
-            Image(systemName: "circle")
-                .foregroundStyle(.secondary)
-        case .skipped:
-            Image(systemName: "minus.circle")
-                .foregroundStyle(.secondary)
-        case .failed:
-            Image(systemName: "xmark.circle.fill")
-                .foregroundStyle(AppColor.failure)
-        }
-    }
+extension EnvironmentValues {
+    /// The chat has little height, so what stands over the message box must leave it to the messages.
+    @Entry var chatIsLow = false
+    /// The bot on the message box says what it does now, so the chat does not say it again.
+    @Entry var botSaysItsWork = false
+}
 
-    private var titleColor: Color {
-        switch step.parsedStatus {
-        case .done, .skipped: .secondary
-        case .inProgress, .pending: .primary
-        case .failed: AppColor.failure
-        }
-    }
-
-    private var statusLabel: String {
-        switch step.parsedStatus {
-        case .done: "done"
-        case .inProgress: "in progress"
-        case .pending: "pending"
-        case .skipped: "skipped"
-        case .failed: "failed"
-        }
+private extension TurnPlanStyle {
+    static var chat: TurnPlanStyle {
+        TurnPlanStyle(
+            quiet: AnyShapeStyle(AppColor.secondaryText),
+            card: AnyShapeStyle(AppColor.raised),
+            line: AnyShapeStyle(AppColor.separator),
+            failure: AnyShapeStyle(AppColor.failure),
+            font: .system(size: ReadingMetrics.typeSize),
+            noteFont: .caption,
+            target: 24,
+            limit: 320
+        )
     }
 }

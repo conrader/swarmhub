@@ -53,12 +53,12 @@ extension AppStore {
 
     /// Only one bot per server has the browser (and so the Desktop tab): the one the server names
     /// (`GET /api/browser-box/bot`); every bot on an older server, which gives each bot a box; the main bot
-    /// until the server has answered.
+    /// until the server has answered, and while nobody has it: the server gives it to the main bot.
     func hasBrowserBox(_ bot: Bot) -> Bool {
         switch browserBoxBots[herdrServer(for: bot).id] {
-        case .bot(let holder): holder == bot.id.uuidString.lowercased()
+        case .bot(let holder?): holder == bot.id.uuidString.lowercased()
         case .everyBot: true
-        case nil: createsHerdrBots(bot)
+        case .bot(nil), nil: createsHerdrBots(bot)
         }
     }
 
@@ -81,8 +81,10 @@ extension AppStore {
     /// names, the main bot until it has answered, nobody on an older server (every bot has a box there).
     func isBrowserBot(_ bot: Bot) -> Bool {
         guard bot.backend == .herdr, bot.sampleProfile == nil else { return false }
-        if case .everyBot = browserBoxBots[herdrServer(for: bot).id] { return false }
-        return hasBrowserBox(bot)
+        switch browserBoxBots[herdrServer(for: bot).id] {
+        case .everyBot, .bot(nil): return false
+        default: return hasBrowserBox(bot)
+        }
     }
 
     /// The bot on `bot`'s server that holds the Browser Box (nil: nobody, or an older server).
@@ -170,7 +172,8 @@ extension AppStore {
         for (key, session) in browserBoxSessions {
             let holder = browserBoxBots[session.serverID]
             let stillHolds = switch holder {
-            case .bot(let id): id == session.bot.uuidString.lowercased()
+            case .bot(let id?): id == session.bot.uuidString.lowercased()
+            case .bot(nil): bots.first { $0.id == session.bot }.map(createsHerdrBots) ?? false
             case .everyBot, nil: true
             }
             if !stillHolds || session.closeIfIdle(now: now) && session.hidden {

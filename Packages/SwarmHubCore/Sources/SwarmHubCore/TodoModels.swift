@@ -9,6 +9,8 @@ public enum TodoStepStatus: String, Codable, Sendable, Equatable, Hashable {
     case done
     case skipped
     case failed
+    /// The work ended before this step was done; only in lists that are over (`TurnPlan`).
+    case unfinished
 
     public init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
@@ -26,16 +28,20 @@ public enum TodoStepStatus: String, Codable, Sendable, Equatable, Hashable {
         case .done: "checkmark.circle.fill"
         case .skipped: "minus.circle"
         case .failed: "xmark.circle.fill"
+        case .unfinished: "circle"
         }
     }
 
-    public var label: String {
+    public var label: String { label(locale: nil) }
+
+    public func label(locale: String?) -> String {
         switch self {
-        case .pending: SwarmHubL10n.tr("Pending")
-        case .inProgress: SwarmHubL10n.tr("In progress")
-        case .done: SwarmHubL10n.tr("Done")
-        case .skipped: SwarmHubL10n.tr("Skipped")
-        case .failed: SwarmHubL10n.tr("Failed")
+        case .pending: SwarmHubL10n.tr("Pending", locale: locale)
+        case .inProgress: SwarmHubL10n.tr("In progress", locale: locale)
+        case .done: SwarmHubL10n.tr("Done", locale: locale)
+        case .skipped: SwarmHubL10n.tr("Skipped", locale: locale)
+        case .failed: SwarmHubL10n.tr("Failed", locale: locale)
+        case .unfinished: SwarmHubL10n.tr("Not finished", locale: locale)
         }
     }
 
@@ -125,21 +131,25 @@ public struct DraftPreview: Codable, Sendable, Equatable {
 
     public var draft: Draft?
     public var steps: [TodoStep]
+    public var plan: TurnPlan?
 
     public enum CodingKeys: String, CodingKey {
         case draft
         case steps
+        case plan
     }
 
-    public init(draft: Draft? = nil, steps: [TodoStep] = []) {
+    public init(draft: Draft? = nil, steps: [TodoStep] = [], plan: TurnPlan? = nil) {
         self.draft = draft
         self.steps = steps
+        self.plan = plan
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         draft = try container.decodeIfPresent(Draft.self, forKey: .draft)
         steps = try container.decodeIfPresent([TodoStep].self, forKey: .steps) ?? []
+        plan = try container.decodeIfPresent(TurnPlan.self, forKey: .plan)
     }
 }
 

@@ -459,7 +459,23 @@ impl Stream {
                 helpers: &self.helpers,
             },
         ))
-        .await
+        .await?;
+        match after {
+            Some(after) => self.withdraw(after, |_| true).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Sends the rows up to `through` that a quiet turn took out of the conversation and that the reader may hold
+    /// from before (`held`), without their text: a chat shows nothing for such a row.
+    async fn withdraw(&self, through: i64, held: impl Fn(i64) -> bool) -> Result<(), Over> {
+        let rows = self.w.history.read_snapshot(|db| {
+            crate::history::History::withdrawn(db, &self.core_id, &self.address, self.created, through)
+        });
+        for row in rows.unwrap_or_default().iter().filter(|row| held(row.id())) {
+            self.send(event("history", row)).await?;
+        }
+        Ok(())
     }
 
     /// Sends the rows that are new or changed since they were last sent. Says whether the journal had moved.
@@ -484,6 +500,12 @@ impl Stream {
                 self.send(Event::default().event("history").data(&row.text))
                     .await?;
             }
+        }
+        // A check-in is sent when it is typed. Its answer may then say that there is nothing to show.
+        let gone: Vec<i64> =
+            self.rows.keys().copied().filter(|id| !rows.iter().any(|row| row.id == *id)).collect();
+        if let Some(&through) = gone.last() {
+            self.withdraw(through, |id| gone.contains(&id)).await?;
         }
         // Remember the newest page only; an older row's later change is read with the history route.
         let keep = rows.len().saturating_sub(30);
@@ -620,6 +642,73 @@ mod tests {
         let snapshot = timeout(Duration::from_secs(3), resumed.next()).await.unwrap().unwrap().unwrap();
         let snapshot = String::from_utf8_lossy(&snapshot);
         assert!(snapshot.contains("event: snapshot") && snapshot.contains(reference) && snapshot.contains("reconnecting"), "{snapshot}");
+        core_task.abort();
+    }
+
+    /// Whether the stream sent the row with this id without a text.
+    fn blank(seen: &str, id: i64) -> bool {
+        seen.split("\n\n").any(|event| {
+            event.contains("event: history") && event.contains(&format!("\"id\":{id},")) && event.contains("\"text\":\"\"")
+        })
+    }
+
+    #[tokio::test]
+    async fn a_check_in_with_nothing_to_report_is_taken_back_from_an_open_chat() {
+        use crate::steer_turn_tests::{spawn_mock_core, test_workspace};
+        use futures_util::StreamExt;
+
+        let (root, history) = crate::bots::testing::journal(&["Atlas"]);
+        let key = crate::bots::testing::session(&history, "Atlas", "t1");
+        crate::history::publish_reply(history.file(), &key, "Agent", "Hello.", None).unwrap();
+        let check_in = || -> i64 {
+            let db = history.db().unwrap();
+            let task: i64 = db
+                .query_row(
+                    "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+                     VALUES('core','t1',42,'atlas-atlas','task','sent','[Planned check-in #7, from SwarmHub] Look.',1,'system')
+                     RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO bot_outbox(bot,text,cause,checkin,quiet,state,created_ms,give_up_ms,typed_ms,task)
+                 VALUES('atlas-id','Look.','checkin',7,1,'typed',1,2,1,?1)",
+                [task],
+            )
+            .unwrap();
+            task
+        };
+        let answer = || {
+            crate::history::publish_reply(history.file(), &key, "Agent", "NOTHING TO REPORT", None).unwrap();
+            history.notify_changed();
+        };
+        // One turn ended while the chat was closed: the app has its task from before.
+        let first = check_in();
+        answer();
+        let second = check_in();
+
+        let core = root.path().join("core.sock");
+        let (_, _, core_task) = spawn_mock_core(&core, json!({
+            "address":"t1","created_ms":42,"name":"Atlas","state":"live","template":"fixture",
+            "status":{"state":"working"},"labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
+        }));
+        let workspace = test_workspace(core, history.clone());
+        let mut events = follow(State(workspace), Path(("t1".into(), 42)), Query(Resume { after: Some(first) }))
+            .await.unwrap().into_body().into_data_stream();
+        let mut seen = String::new();
+        while !blank(&seen, first) {
+            let event = timeout(Duration::from_secs(5), events.next()).await.expect("the first is taken back");
+            seen.push_str(&String::from_utf8_lossy(&event.unwrap().unwrap()));
+        }
+        assert!(seen.contains("event: snapshot") && seen.contains("Planned check-in"), "{seen}");
+        assert!(!blank(&seen, second), "it waits for its answer: {seen}");
+        answer();
+        while !blank(&seen, second) {
+            let event = timeout(Duration::from_secs(5), events.next()).await.expect("the second is taken back");
+            seen.push_str(&String::from_utf8_lossy(&event.unwrap().unwrap()));
+        }
+        assert!(!seen.contains("NOTHING TO REPORT"), "{seen}");
         core_task.abort();
     }
 

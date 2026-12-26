@@ -125,7 +125,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
 
 @MainActor @Test func theWizardOpensOnTheMainBotOfTheServer() {
     let store = wizardStore()
-    #expect(store.wizardStart().step == .welcome && !store.setupAddsServer, "nothing set up: where bots run")
+    #expect(store.wizardStart().step == .herdr && store.wizardStart().place == .local && !store.setupAddsServer, "nothing set up: This Mac")
     store.saveHerdrServer(boxServer, token: "t")
     let first = store.wizardStart()
     #expect(first.step == .mainBot && first.readsSavedServer && first.herdr.sshDestination == "deploy@box.example.com" && !store.setupAddsServer, "a server that is set up skips Connect")
@@ -182,7 +182,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
 @Test func theWizardsWordsArePlain() throws {
     let lower = WizardCopy.all.map { $0.lowercased() }
     for word in ["token", "mock", "keychain", "template"] { #expect(!lower.contains { $0.contains(word) }, "the wizard says \(word)") }
-    #expect(WizardCopy.steps.count == 5 && WizardCopy.stepLabel(3) == "Step 4 of 5: Main bot" && WizardCopy.stepLabel(2) == "Step 3 of 5: Your AIs" && !WizardCopy.all.contains(""))
+    #expect(WizardCopy.steps.count == SetupFlow.Step.coreSteps.count && WizardCopy.stepLabel(1) == "Step 2 of 2: Your AI" && !WizardCopy.all.contains(""))
     for word in ["terminal", "shell", "command line"] { #expect(!lower.contains { $0.contains(word) }, "the wizard sends nobody to a \(word)") }
     #expect(WizardCopy.addBots(1) == "Add 1 bot" && WizardCopy.createBots(3) == "Create 3 bots" && WizardCopy.canRun("One", count: 1) == "Your bots can run on One.")
     // The wizard's views take their words from the copy enums, like the rest of the setup window.
@@ -211,8 +211,8 @@ private func throughAIs(_ flow: inout SetupFlow) {
 
 @Test func theWizardGoesFromWhereToConnectToTheMainBotToMoreBots() {
     var flow = SetupFlow()
-    #expect(flow.step == .welcome && flow.place == .local, "This Mac is selected to begin with")
-    flow.place = .ssh; flow.apply(.pickHerdr(flow.place))
+    #expect(flow.step == .herdr && flow.place == .local && !flow.canGoBack, "the window opens on This Mac")
+    flow.apply(.pickHerdr(.ssh))
     #expect(flow.step == .herdr && flow.herdr.kind == .ssh && flow.canGoBack && !flow.herdrReady)
     flow.herdr.sshDestination = "box.example.com"
     flow.apply(.herdrTest(.failed("no"))); #expect(flow.step == .herdr && flow.herdrFailure == "no" && !flow.herdrReady)
@@ -231,7 +231,10 @@ private func throughAIs(_ flow: inout SetupFlow) {
     flow.moreBots = ["two"]; #expect(flow.moreChosen == [programTwo])
     flow.apply(.back); #expect(flow.step == .mainBot); flow.apply(.back); #expect(flow.step == .ais && flow.aisReady)
     flow.apply(.back); #expect(flow.step == .herdr && flow.herdrReady, "back on Connect the result still stands")
-    flow.apply(.back); #expect(flow.step == .welcome && flow.herdrServer == nil && !flow.canGoBack)
+    flow.apply(.back); #expect(flow.step == .herdr && flow.place == .local && flow.herdr.kind == .local && flow.herdrServer == nil && !flow.canGoBack, "back from a server is This Mac again")
+    // Between the two ways to a server there is no further step: Back leads to This Mac from either.
+    flow.apply(.pickHerdr(.ssh)); flow.apply(.pickHerdr(.address)); #expect(flow.herdr.kind == .address)
+    flow.apply(.back); #expect(flow.place == .local && !flow.canGoBack)
 }
 
 /// Default suite: the wizard's screens render through the renderer's own environment, each differently.
@@ -240,7 +243,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
     let updater = AppUpdater(environment: ["SWARMHUB_DISABLE_UPDATES": "1"])
     let flows = HeadlessHerdrShots.wizardFlows(server: boxServer, thisMac: store.herdrServers[0])
     #expect(flows.count == HeadlessHerdrShots.wizard.count - 1, "every shot but the chat is a state of the window")
-    #expect(flows.map(\.step) == [.welcome, .welcome, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .ais, .mainBot, .mainBot, .mainBot, .mainBot, .mainBot, .moreBots, .moreBots])
+    #expect(flows.map(\.step) == [.welcome, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .ais, .mainBot, .mainBot, .mainBot, .mainBot, .mainBot, .moreBots, .moreBots])
     var sizes: [Int] = []
     for index in [0, 4, 13, 14, 19] {
         let data = try #require(await HeadlessSetup.png(SetupView(preset: flows[index]), store: store, updater: updater, size: HeadlessSetup.size))
@@ -323,7 +326,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
 @MainActor @Test func firstTaskResumesWithoutRestoringCredentialsOrSending() throws {
     let defaults = isolatedDefaults(), keys = InMemoryKeyStore(), url = temporaryStore()
     let fresh = AppStore(storeURL: url, autoStart: false, keyStore: keys, defaults: defaults)
-    #expect(FirstRun.settle(fresh) && FirstRun.resume(in: defaults).step == .welcome)
+    #expect(FirstRun.settle(fresh) && FirstRun.resume(in: defaults).place == .local && !FirstRun.resume(in: defaults).showsResumeHint)
     defaults.set(HerdrServer.Kind.ssh.rawValue, forKey: FirstRun.routeKey)
     var flow = FirstRun.resume(in: defaults)
     #expect(flow.step == .herdr && flow.herdr == HerdrServerDraft(kind: .ssh))
@@ -373,11 +376,11 @@ private func throughAIs(_ flow: inout SetupFlow) {
     var returning = FirstRun.resume(in: store.defaults)
     #expect(returning.showsResumeHint)
     returning.apply(.back)
-    #expect(returning.step == .welcome && !returning.showsResumeHint)
+    #expect(returning.step == .herdr && returning.place == .local && !returning.showsResumeHint)
     store.defaults.removeObject(forKey: FirstRun.routeKey)
     FirstRun.dismissed(store.defaults, hasBots: false)
     try await waitUntil { host.fittingSize.width == initial }
-    #expect(FirstRun.resume(in: store.defaults).step == .welcome)
+    #expect(FirstRun.resume(in: store.defaults).place == .local && !FirstRun.resume(in: store.defaults).canGoBack)
 }
 
 @MainActor @Test func resumeHintWrapsAtLargeSizesAndStaysGoneAfterFailedTestAndEdit() {
@@ -406,7 +409,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(SetupAIsStep.guidance(for: flow, reading: false) == WizardCopy.aiUnverified)
     flow.apply(.aiRows([unknown, readyWizardAIs[1]]))
     #expect(flow.assignmentAIRows.map(\.id) == ["two", "one"])
-    #expect(SetupAIsStep.guidance(for: flow, reading: false) == WizardCopy.aiDetected(programTwo.name))
+    #expect(SetupAIsStep.guidance(for: flow, reading: false) == WizardCopy.quickStart(WizardCopy.suggestedName, ai: programTwo.name))
     #expect(SetupAIsStep.guidance(for: flow, reading: true) == WizardCopy.aiChecking)
     flow.apply(.aiOfferRefreshFailed)
     #expect(SetupAIsStep.guidance(for: flow, reading: false) == WizardCopy.aiRefreshFailed)
@@ -414,15 +417,13 @@ private func throughAIs(_ flow: inout SetupFlow) {
 
 @Test func stepProgressStatesAndOptionalSkipFlow() {
     var flow = SetupFlow()
-    #expect(flow.progressState(for: .welcome) == .current)
-    #expect(flow.progressState(for: .herdr) == .upcoming)
+    #expect(SetupFlow.Step.coreSteps == [.herdr, .ais], "two steps")
+    #expect(flow.progressState(for: .herdr) == .current)
     #expect(flow.progressState(for: .ais) == .upcoming)
-    #expect(flow.progressState(for: .mainBot) == .upcoming)
     #expect(!flow.canSkipStep)
 
     flow.apply(.pickHerdr(.ssh))
-    #expect(flow.progressState(for: .welcome) == .completed)
-    #expect(flow.progressState(for: .herdr) == .current)
+    #expect(flow.progressState(for: .herdr) == .current && flow.progressState(for: .ais) == .upcoming)
     #expect(!flow.canSkipStep)
 
     var offerWithProjects = serverOffer
@@ -440,7 +441,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(flow.readyAICount == 2 && flow.signedInAICount == 1)
 
     flow.apply(.advance)
-    #expect(flow.step == .mainBot && flow.progressState(for: .ais) == .completed && flow.progressState(for: .mainBot) == .current)
+    #expect(flow.step == .mainBot && SetupFlow.Step.coreSteps.allSatisfy { flow.progressState(for: $0) == .completed }, "the bot's own screen comes after the steps everyone goes through")
     flow.mainBot.name = "Ada"
     flow.mainBot.instructions = "Keep answers crisp."
     flow.apply(.advance)
@@ -492,7 +493,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(flow.step == .herdr && flow.managedCloudSelected)
     #expect(flow.managedCloudState == ManagedHosting.defaultProvisioningState)
     #expect(flow.inlineConnectHint == nil, "managed cloud shows no manual server validation hint")
-    #expect(flow.progressState(for: .welcome) == .completed && flow.progressState(for: .herdr) == .current)
+    #expect(flow.canGoBack && flow.progressState(for: .herdr) == .current)
 
     flow.apply(.managedCloud(.provisioning("Starting workspace…")))
     #expect(flow.managedCloudState?.isWorking == true)
@@ -505,16 +506,115 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(flow.step == .herdr && !flow.managedCloudSelected && flow.managedCloudState == nil)
     #expect(flow.place == .local && flow.herdr.kind == .local)
 
-    // Going back to Welcome resets managed cloud state cleanly.
-    flow.apply(.back)
-    #expect(flow.step == .welcome)
+    // Going back to This Mac resets managed cloud state cleanly.
+    #expect(!flow.canGoBack)
     flow.apply(.pickManagedCloud)
     flow.apply(.back)
-    #expect(flow.step == .welcome && flow.managedCloudState == nil)
+    #expect(flow.step == .herdr && flow.place == .local && !flow.managedCloudSelected && flow.managedCloudState == nil)
 
     // ManagedHosting copy stays plain and jargon-free.
     let lower = ManagedHosting.all.map { $0.lowercased() }
     for word in ["token", "mock", "keychain", "template", "terminal", "shell", "command line"] {
         #expect(!lower.contains { $0.contains(word) }, "ManagedHosting says \(word)")
     }
+}
+
+/// The short way: with an AI ready, "Your AI" can end in the chat with the suggested bot; nothing has to be typed.
+@MainActor @Test func aReadyAIIsEnoughForTheFirstBot() throws {
+    var flow = SetupFlow(); flow.apply(.pickHerdr(.ssh)); flow.herdr.sshDestination = "box.example.com"
+    flow.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: serverOffer)))
+    #expect(flow.quickStart == nil)
+    flow.apply(.advance)
+    #expect(flow.quickStart == nil, "the AIs are still being read")
+    var rows = readyWizardAIs; rows[0].state = .signedOut(canSignIn: true); rows[1].state = .signedOut(canSignIn: true)
+    flow.apply(.aiRows(rows))
+    #expect(flow.quickStart == nil, "no AI is signed in: no bot is promised")
+    rows[1].state = .signedIn; flow.apply(.aiRows(rows))
+    let start = try #require(flow.quickStart)
+    #expect(start.bot == WizardCopy.suggestedName && start.ai == serverOffer.label(programTwo) && flow.step == .ais, "asking changes nothing")
+    flow.apply(.advance)
+    let store = wizardStore()
+    let bot = try store.commitSetupWizard(server: flow.herdrServer, key: nil, main: flow.mainBot, more: flow.moreChosen, offer: flow.herdrOffer, aiRows: flow.assignmentAIRows)
+    #expect(store.bots.count == 1 && bot.name == start.bot && store.herdrTemplate(for: bot) == "two")
+    #expect(!store.startsHerdrHelpers(bot) && store.herdrAsksFirst(bot), "nothing is allowed that the person did not choose")
+    // A server that already has bots asks which one is the main bot.
+    var known = SetupFlow(); known.apply(.pickHerdr(.ssh)); known.herdr.sshDestination = "box.example.com"
+    known.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: serverOffer), bots: [HerdrSetupBot(id: UUID(), name: "Research", isMain: false)]))
+    known.apply(.advance); known.apply(.aiRows(readyWizardAIs))
+    #expect(known.aisReady && known.quickStart == nil)
+}
+
+@MainActor @Test func yourAIShowsTheNearestOneAndFoldsTheRest() {
+    func row(_ id: String, _ state: HerdrAIRow.State, template: String? = nil) -> HerdrAIRow { HerdrAIRow(id: id, name: id, template: template, state: state) }
+    let manual = row("a", .notInstalled(canInstall: false, how: "By hand.")), install = row("b", .notInstalled(canInstall: true, how: "")), other = row("c", .notInstalled(canInstall: true, how: ""))
+    let out = row("d", .signedOut(canSignIn: true), template: "d"), signedIn = row("e", .signedIn, template: "e"), failed = row("f", .failed("No answer."))
+    #expect(SetupAIsStep.split([manual, install, other]).shown.map(\.id) == ["b"], "one that can be installed here, in the server's order")
+    #expect(SetupAIsStep.split([manual, install, out]).shown.map(\.id) == ["d"], "a sign-in is nearer than an installation")
+    #expect(SetupAIsStep.split([install, out, signedIn, failed]).shown.map(\.id) == ["e", "f"], "what is ready and what went wrong are never folded")
+    let all = [manual, install, other, out, signedIn, failed], parts = SetupAIsStep.split(all)
+    #expect(Set((parts.shown + parts.others).map(\.id)) == Set(all.map(\.id)), "every AI stays reachable")
+    #expect(SetupAIsStep.split([]).shown.isEmpty)
+}
+
+@Test func aStoppedServiceOnThisMacCanBeSetUpAgain() throws {
+    let local = HerdrServerDraft(kind: .local), here = try #require(local.server(id: ""))
+    let stopped = HerdrSetupOutcome.failed(HerdrSetupProblem.noCore.line(for: here))
+    #expect(SetupView.canRepair(stopped, draft: local, installed: true))
+    #expect(!SetupView.canRepair(stopped, draft: local, installed: false), "nothing of ours is on this Mac")
+    #expect(!SetupView.canRepair(.failed(HerdrSetupProblem.wrongKey.line(for: here)), draft: local, installed: true), "a refused key is never set up over")
+    #expect(!SetupView.canRepair(stopped, draft: HerdrServerDraft(kind: .ssh), installed: true))
+}
+
+@MainActor @Test func whatWasLeftOutComesAfterTheFirstAnswer() {
+    let bot = Bot(name: "Ada", backend: .herdr)
+    #expect(!AfterFirstAnswer.shows(for: bot, among: [bot]))
+    bot.messages = [ChatMessage(role: .user, content: "Hello")]
+    #expect(!AfterFirstAnswer.shows(for: bot, among: [bot]), "not while the answer is awaited")
+    bot.messages.append(ChatMessage(role: .assistant, content: "Hello."))
+    #expect(AfterFirstAnswer.shows(for: bot, among: [bot]))
+    #expect(!AfterFirstAnswer.shows(for: bot, among: [bot, Bot(name: "Second", backend: .herdr)]))
+    bot.messages.append(ChatMessage(role: .user, content: "More"))
+    #expect(!AfterFirstAnswer.shows(for: bot, among: [bot]))
+}
+
+@Test func theFirstRunSpeaksEveryLanguage() {
+    for locale in L10n.supportedLocales where locale != "en" {
+        for key in ["Use a server instead", "What will be installed on this Mac", "Set up this Mac", "Connect one AI", "Start Chatting", "I don’t have an AI account", "What next?"] {
+            #expect(L10n.tr(key, locale: locale) != key, "\(key) is not translated in \(locale)")
+        }
+        #expect(L10n.tr("Your first bot is called %@ and uses %@. You can change both later.", "Ada", "One", locale: locale).contains("Ada"))
+    }
+    #expect(!ManagedHosting.isAvailable || ManagedHosting.defaultProvisioningState == .readyToLaunch)
+}
+
+/// What "Set Up This Mac" agrees to is on the page itself: the parts, and the whole of what the switch allows.
+@Test func theMacPageHidesNothingThePersonAgreesTo() throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let page = try String(contentsOf: root.appending(path: "Sources/AgentApp/Setup/SetupLocalViews.swift"), encoding: .utf8)
+    let start = try #require(page.range(of: "case .offer(let hasCore):")), end = try #require(page.range(of: "case .working(let step):"))
+    let offer = page[start.upperBound..<end.lowerBound]
+    for part in ["serviceDetail", "coreDetail", "folderDetail", "removeLater", "detail: WizardCopy.answersDetail, isOn: $answers"] { #expect(offer.contains(part), "\(part)") }
+    #expect(!offer.contains("QuietFold"), "nothing the person agrees to is folded away")
+    for fact in ["bots’ folder", "run the commands", "answers yes to these two", "settings files it finds in a folder it trusts", "stays yours to answer"] {
+        #expect(WizardCopy.answersDetail.contains(fact), "\(fact)")
+    }
+}
+
+/// The shared rows of Settings and the first run look their words up, so a title only needs its translation.
+@Test func olderSettingsAndFirstRunWordsAreTranslated() {
+    let keys = SettingsLayout.entries.filter { ["Main bot", "New bots run on", "Time zone", "Dock icon", "Avatar motion", "Default models", "Connect your iPhone"].contains($0.title) }.map(\.title)
+        + HerdrSettingsSection.Part.allCases.map(\.rawValue).filter { !["Bots", "Browser", "iPhone", "AIs", "Helpers"].contains($0) }
+        + ["Skip for now", "More bots", "Where are your projects?", "Instructions (optional)"]
+    // Words some languages spell as English does (Bots, Browser, Helpers) are left out.
+    #expect(keys.count == 15)
+    for locale in L10n.supportedLocales where locale != "en" {
+        for key in keys where L10n.tr(key, locale: locale) == key {
+            #expect(Bool(false), "\(key) is not translated in \(locale)")
+        }
+    }
+}
+
+@Test func theNoAccountHintIsItsOwnSentence() {
+    #expect(!WizardCopy.aiNoAccountDetail.contains("%@"))
+    #expect(WizardCopy.aiNoAccountDetail != WizardCopy.quickStart("%@", ai: "%@"))
 }

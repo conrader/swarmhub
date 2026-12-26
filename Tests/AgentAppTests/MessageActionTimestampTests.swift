@@ -212,7 +212,8 @@ import Testing
     @Test func actionTimestampRemainsHiddenWhenNotRevealedOrNotOffered() async throws {
         let fixture = offline()
         let createdAt = Calendar.current.startOfDay(for: .now).addingTimeInterval(9 * 3600 + 15 * 60)
-        let quiet = ChatMessage(role: .user, content: "Quiet message", createdAt: createdAt)
+        // A person's own bubble always shows its time next to the receipt, so this is a reply.
+        let quiet = ChatMessage(role: .assistant, content: "Quiet message", createdAt: createdAt)
         let size = NSSize(width: 600, height: 220)
         _ = NSApplication.shared
         let host = NSHostingView(rootView: MessageView(message: quiet)

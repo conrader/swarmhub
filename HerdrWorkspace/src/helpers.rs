@@ -1142,13 +1142,9 @@ async fn manage(
             }
             let next = next_step(&name);
             Ok(Reply {
-                text: if held {
-                    format!(
-                        "Held for {name}, not typed: a window or prompt is open in its terminal ({}). It is typed by itself, in order, when the message box is back. Do not send it again. {next}",
-                        terminal.address
-                    )
-                } else {
-                    format!("Sent to {name}. {next}")
+                text: match held {
+                    Some(why) => format!("{} {next}", held_text(&name, &terminal.address, why)),
+                    None => format!("Sent to {name}. {next}"),
                 },
                 ..Reply::default()
             })
@@ -1180,6 +1176,22 @@ async fn manage(
                 ..Reply::default()
             })
         }
+    }
+}
+
+/// What the sender of a held follow-up reads. Only a window that was seen is called one.
+fn held_text(name: &str, address: &str, why: &str) -> String {
+    use crate::bots::desk::{BLOCKED_WINDOW_WAIT, SCREEN_WAIT};
+    match why {
+        BLOCKED_WINDOW_WAIT => format!(
+            "Held for {name}, not typed: a window or prompt is open in its terminal ({address}). It is typed by itself, in order, when the message box is back. Do not send it again."
+        ),
+        SCREEN_WAIT => format!(
+            "Held for {name}, not typed yet: the message box in its terminal ({address}) could not be seen just now, which happens while the computer is busy. No window was seen. SwarmHub looks again within seconds and types the message by itself, in order, also while {name} is working. Do not send it again."
+        ),
+        _ => format!(
+            "Held for {name}, not typed yet: an earlier message to it is still waiting. This one is typed by itself right after it. Do not send it again."
+        ),
     }
 }
 
@@ -3685,6 +3697,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_held_follow_up_names_a_window_only_when_one_was_seen() {
+        use crate::bots::desk::{BLOCKED_WINDOW_WAIT, QUEUE_WAIT, SCREEN_WAIT};
+        assert!(held_text("sub", "t9", BLOCKED_WINDOW_WAIT).contains("a window or prompt is open in its terminal (t9)"));
+        for why in [SCREEN_WAIT, QUEUE_WAIT] {
+            let text = held_text("sub", "t9", why);
+            assert!(!text.contains("is open") && text.contains("Do not send it again."), "{text}");
+        }
+    }
+
+    #[test]
     fn codex_effort_overrides_each_global_tier_only_for_the_owning_bots_coding_helpers() {
         use crate::{bot_agent_settings::for_launch, bots::testing, runtimes::{ModelAgent, ModelTarget}};
         let (_scratch, history) = testing::journal(&["Main", "Other"]);
@@ -3726,6 +3748,42 @@ mod tests {
         set.default_models.insert("codex".into(), "gpt-6.2-sol".into());
         set.save(&db).unwrap();
         assert_eq!(tier(&db).model, "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn codex_fleet_choices_preserve_helper_and_reviewer_pins() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let agy = serde_json::from_value(serde_json::json!({
+            "name":"swarmhub-antigravity", "description":"", "command":"/usr/bin/swarmhub-herdr run-antigravity"
+        })).unwrap();
+        let templates = [codex, agy];
+        let db = history.db().unwrap();
+        let set = crate::bots::Settings {
+            default_models: [("codex".into(), "gpt-6.3-astra".into())].into(),
+            fallback_models: vec![crate::bots::FallbackModel {
+                template: "swarmhub-codex".into(), model: "gpt-6.3-astra".into(),
+            }],
+            ..Default::default()
+        };
+        set.save(&db).unwrap();
+        let policy = Policy::parse(br#"{
+            "max_running": 2,
+            "review": {"template":"swarmhub-antigravity","model":"gemini-4-neon-high"},
+            "difficulties": {
+                "easy": {"template":"swarmhub-codex","model":"gpt-6.2-sol"},
+                "medium": {"template":"swarmhub-codex","model":"gpt-6.3-astra"},
+                "hard": {"template":"swarmhub-codex","model":"gpt-6.3-astra"}
+            }
+        }"#).unwrap();
+        let easy = policy.tier(Difficulty::Easy).unwrap();
+        assert_eq!(with_quota(&db, easy, &policy, &templates, &catalog).model, "gpt-6.2-sol");
+        let allowed = with_quota_fallbacks(&[], &set);
+        let reviewer = |bot_pin| review_tier_with_pins(
+            bot_pin, policy.review_tier(), Some("openai"), &allowed, &templates, &catalog, &[], false, false, None,
+        ).unwrap();
+        assert_eq!(reviewer(None).model, "gemini-4-neon-high");
+        assert_eq!(reviewer(Some(easy)), *easy);
     }
 
     #[test]

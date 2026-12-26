@@ -396,6 +396,7 @@ extension AppStore {
         case .pending: "circle"
         case .skipped: "minus.circle"
         case .failed: "xmark.circle.fill"
+        case .unfinished: "circle"
         }
     }
 
@@ -406,6 +407,7 @@ extension AppStore {
         case .pending: "Pending"
         case .skipped: "Skipped"
         case .failed: "Failed"
+        case .unfinished: "Not finished"
         }
     }
 

@@ -1283,7 +1283,7 @@ struct Asked {
 }
 
 fn asked(arguments: impl Iterator<Item = OsString>) -> Result<Asked, Stop> {
-    const USAGE: &str = "Usage: swarmhub-herdr service status|install|run|remove|prepare|add-ai PROGRAM|browser enable|disable|status|set-lan [--port N] [--label NAME] [--answer-first-time] [--undo] [--allow-rootful] [--json]";
+    const USAGE: &str = "Usage: swarmhub-herdr service status|install|run|remove|prepare|add-ai PROGRAM|browser enable|disable|status|set-lan [--port N] [--label NAME] [--answer-first-time] [--undo] [--install] [--allow-rootful] [--json]";
     let mut asked = Asked {
         json: false,
         answer: false,
@@ -1700,6 +1700,7 @@ async fn remove(places: &Places, asked: &Asked) -> Result<Value, Stop> {
 /// The line `service remove` says about browser boxes, if there were any to stop.
 async fn browser_boxes_on_remove(data: &Path, folders: &[PathBuf]) -> Result<Option<String>, String> {
     let count = crate::browser_box::stop_all(data, folders).await?;
+    crate::browser_box::rest(data, true).await?;
     Ok((count != 0).then(|| format!("Stopped {count} browser box containers; bots keep their browser profiles.")))
 }
 
@@ -2043,13 +2044,13 @@ pub(crate) async fn cli() -> Result<(), Failed> {
             Ok(json!({"first_time": said, "did": did_lines(&said)}))
         }
         _ => Err(Stop::failed(
-            "Usage: swarmhub-herdr service status|install|run|remove|prepare|add-ai PROGRAM|browser enable|disable|status|set-lan [--port N] [--label NAME] [--answer-first-time] [--undo] [--allow-rootful] [--json]",
+            "Usage: swarmhub-herdr service status|install|run|remove|prepare|add-ai PROGRAM|browser enable|disable|status|set-lan [--port N] [--label NAME] [--answer-first-time] [--undo] [--install] [--allow-rootful] [--json]",
         )),
     };
     print(json, result)
 }
 
-const BROWSER_USAGE: &str = "Usage: swarmhub-herdr service browser enable [--docker-context NAME | --docker-host unix:///PATH] [--allow-rootful] | disable | status | set-lan IP:PORT,... [--json]";
+const BROWSER_USAGE: &str = "Usage: swarmhub-herdr service browser enable [--install | --docker-context NAME | --docker-host unix:///PATH] [--allow-rootful] | disable | status | set-lan IP:PORT,... [--json]";
 
 /// `service browser ...` from the command line: progress lines of `enable` go to stdout, or to stderr under `--json`.
 async fn browser_cli(args: Vec<String>, json: bool) -> Result<(), Failed> {
@@ -2060,7 +2061,8 @@ async fn browser_cli(args: Vec<String>, json: bool) -> Result<(), Failed> {
     let folders = search_folders(&places.home);
     let mut say = |line: &str| if json { eprintln!("{line}") } else { println!("{line}") };
     let result = browser(
-        &places, &folders, crate::browser_box::IMAGE, &args, crate::browser_box::host_addresses, &mut say,
+        &places, &folders, crate::browser_box::IMAGE, &args, crate::browser_box::host_addresses,
+        &crate::browser_box::own_docker::Host::here(), &mut say,
     ).await;
     print(json, result)
 }
@@ -2072,6 +2074,7 @@ async fn browser(
     image: &str,
     args: &[String],
     host_addresses: fn() -> Vec<String>,
+    host: &crate::browser_box::own_docker::Host,
     say: &mut (dyn FnMut(&str) + Send),
 ) -> Result<Value, Stop> {
     let mut words = args.iter().filter(|a| a.as_str() != "--json");
@@ -2083,8 +2086,9 @@ async fn browser(
         }
         return crate::browser_box::set_lan(&places.data, folders, list, host_addresses).await.map_err(Stop::failed);
     }
-    use crate::browser_box::{RootfulApproval, runtime::DockerTarget};
+    use crate::browser_box::{RootfulApproval, install, runtime::DockerTarget};
     let mut allow_rootful = false;
+    let mut own = false;
     let mut requested = None;
     while let Some(flag) = words.next() {
         if verb != "enable" {
@@ -2092,7 +2096,8 @@ async fn browser(
         }
         match flag.as_str() {
             "--allow-rootful" if !allow_rootful => allow_rootful = true,
-            "--docker-context" | "--docker-host" if requested.is_none() => {
+            "--install" if !own && requested.is_none() => own = true,
+            "--docker-context" | "--docker-host" if requested.is_none() && !own => {
                 let value = words.next().filter(|arg| !arg.is_empty() && !arg.starts_with('-'))
                     .ok_or_else(|| Stop::failed(BROWSER_USAGE))?;
                 requested = Some(if flag == "--docker-context" {
@@ -2105,12 +2110,23 @@ async fn browser(
         }
     }
     let data = &places.data;
+    // The bridge shows its own job; this one is only this command's.
+    let job = std::sync::Arc::new(install::Progress::default());
     let said = match verb {
-        "status" => Ok(crate::browser_box::setup_status(data, folders, image).await),
-        "enable" => crate::browser_box::enable_selected(data, folders, image,
-            if allow_rootful { RootfulApproval::LocalCli } else { RootfulApproval::None },
-            requested.as_ref(), say).await,
-        "disable" => crate::browser_box::disable(data, folders, image).await,
+        "status" => {
+            let status = crate::browser_box::setup_status(data, folders, image).await;
+            Ok(install::with_install(host, &job, data, folders, image, status).await)
+        }
+        "enable" => {
+            let run = job.begin(true).ok_or_else(|| Stop::failed(BROWSER_USAGE))?;
+            let approval = if allow_rootful { RootfulApproval::LocalCli } else { RootfulApproval::None };
+            let order = install::Order { approval, requested: requested.as_ref(), install: own };
+            install::turn_on(host, &run, (data, folders, image), order, say).await
+        }
+        "disable" => match crate::browser_box::disable(data, folders, image).await {
+            Ok(status) => crate::browser_box::rest(data, false).await.map(|()| status),
+            failed => failed,
+        },
         _ => return Err(Stop::failed(BROWSER_USAGE)),
     };
     said.map_err(Stop::failed)
@@ -2426,7 +2442,8 @@ mod tests {
 
     async fn browser_run(root: &Path, folders: &[PathBuf], image: &str, args: &[&str]) -> Result<Value, Stop> {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        browser(&places(root), folders, image, &args, || vec!["192.168.0.42".into()], &mut |_| {}).await
+        browser(&places(root), folders, image, &args, || vec!["192.168.0.42".into()],
+            &crate::browser_box::own_docker::Host::here(), &mut |_| {}).await
     }
 
     const PUBLISHED: &str = "registry.example/swarmhub-browser@sha256:abc";
@@ -2501,6 +2518,7 @@ mod tests {
         assert!(status["runtime"].is_null() && status["rootless"].is_null());
         assert_eq!(status["image"], PUBLISHED);
         assert!(status["install"].as_str().unwrap().contains("then run this again."));
+        assert_eq!((&status["can_install"], &status["install_job"]), (&json!(false), &Value::Null));
         let enable = browser_run(root.path(), &nothing, PUBLISHED, &["enable"]).await.err().unwrap();
         assert_eq!(enable.message, status["install"].as_str().unwrap());
     }

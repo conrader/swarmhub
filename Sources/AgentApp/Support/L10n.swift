@@ -37,11 +37,14 @@ enum L10n {
         SwarmHubL10n.bundle(forLocale: locale, in: bundle)
     }
 
+    /// `--render-setup --language <code>`: the language of the pictures. Set once before anything is drawn.
+    nonisolated(unsafe) static var renderLocale: String?
+
     static func tr(_ key: String, table: String? = nil, locale: String? = nil) -> String {
-        SwarmHubL10n.localized(key, in: bundle, table: table, locale: locale)
+        SwarmHubL10n.localized(key, in: bundle, table: table, locale: locale ?? renderLocale)
     }
 
     static func tr(_ key: String, _ args: CVarArg..., table: String? = nil, locale: String? = nil) -> String {
-        SwarmHubL10n.format(key, in: bundle, table: table, locale: locale, arguments: args)
+        SwarmHubL10n.format(key, in: bundle, table: table, locale: locale ?? renderLocale, arguments: args)
     }
 }

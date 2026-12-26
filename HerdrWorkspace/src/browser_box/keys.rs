@@ -1452,6 +1452,19 @@ enum PendingRequest {
         batch_id: u64,
         session_id: String,
     },
+    EvaluateIn {
+        batch_id: u64,
+        index: usize,
+    },
+}
+
+/// Per tab, in tab order: its session and what the expression gave there.
+pub(crate) type EvalAnswers = Vec<(String, Result<Value, String>)>;
+
+struct EvalBatch {
+    reply: oneshot::Sender<Result<EvalAnswers, String>>,
+    remaining: usize,
+    answers: EvalAnswers,
 }
 
 struct FillPasswordProbeBatch {
@@ -1501,6 +1514,12 @@ pub(crate) enum CoordinatorCmd {
         req: super::vault_fill::PasswordFillRequest,
         reply: oneshot::Sender<Result<super::vault_fill::PasswordFillOutcome, String>>,
     },
+    /// The server's own expression in one tab, or in every tab. Answers can hold a key: never log them.
+    EvaluateIn {
+        session: Option<String>,
+        expression: String,
+        reply: oneshot::Sender<Result<EvalAnswers, String>>,
+    },
     StartIphoneCeremony {
         ttl_ms: u64,
         reply: oneshot::Sender<Result<IphoneCeremonyStarted, IphoneOpFailure>>,
@@ -1539,6 +1558,7 @@ pub(crate) struct WebAuthnCoordinator {
     probes: HashMap<u64, FocusProbeBatch>,
     page_probes: HashMap<u64, PageProbeBatch>,
     fill_probes: HashMap<u64, FillPasswordProbeBatch>,
+    evals: HashMap<u64, EvalBatch>,
     origin_probes: HashMap<u64, OriginProbeBatch>,
     active_request_target: Option<(String, i64, u64)>,
     known_replayed: HashMap<String, HashSet<String>>, // session_id -> set of credentialIds already added
@@ -1568,6 +1588,7 @@ impl WebAuthnCoordinator {
             probes: HashMap::new(),
             page_probes: HashMap::new(),
             fill_probes: HashMap::new(),
+            evals: HashMap::new(),
             origin_probes: HashMap::new(),
             active_request_target: None,
             known_replayed: HashMap::new(),
@@ -2308,6 +2329,24 @@ impl WebAuthnCoordinator {
                         }
                     }
                 }
+                PendingRequest::EvaluateIn { batch_id, index } => {
+                    // Chrome's own error texts can quote the page, so they are not passed on.
+                    let answer = match msg.pointer("/result/result/value") {
+                        Some(value) if msg.pointer("/result/exceptionDetails").is_none() => Ok(value.clone()),
+                        _ => Err("The page could not be read.".to_string()),
+                    };
+                    if let Some(mut batch) = self.evals.remove(&batch_id) {
+                        if let Some(slot) = batch.answers.get_mut(index) {
+                            slot.1 = answer;
+                        }
+                        batch.remaining = batch.remaining.saturating_sub(1);
+                        if batch.remaining == 0 {
+                            let _ = batch.reply.send(Ok(batch.answers));
+                        } else {
+                            self.evals.insert(batch_id, batch);
+                        }
+                    }
+                }
                 PendingRequest::FillPassword { reply, secret } => {
                     let result = if let Some(err) = msg.get("error") {
                         let raw = err["message"]
@@ -2965,6 +3004,40 @@ impl WebAuthnCoordinator {
                     );
                     out.push(msg);
                 }
+            }
+            CoordinatorCmd::EvaluateIn { session, expression, reply } => {
+                // An answer that never came (a closed tab) is not waited for once its caller gave up.
+                self.evals.retain(|_, batch| !batch.reply.is_closed());
+                let tabs: Vec<String> = self
+                    .session_order
+                    .iter()
+                    .filter(|sid| self.sessions.contains_key(*sid))
+                    .filter(|sid| session.as_ref().is_none_or(|wanted| wanted == *sid))
+                    .cloned()
+                    .collect();
+                if tabs.is_empty() {
+                    let _ = reply.send(Err(
+                        "No browser tab is currently open in the Browser Box.".into(),
+                    ));
+                    return out;
+                }
+                let batch_id = self.next_batch;
+                self.next_batch += 1;
+                for (index, sid) in tabs.iter().enumerate() {
+                    let (id, msg) = self.send_cmd(
+                        Some(sid),
+                        "Runtime.evaluate",
+                        json!({ "expression": expression, "returnByValue": true, "userGesture": true }),
+                    );
+                    self.pending.insert(id, PendingRequest::EvaluateIn { batch_id, index });
+                    out.push(msg);
+                }
+                let unread = || Err("The page did not answer.".to_string());
+                self.evals.insert(batch_id, EvalBatch {
+                    reply,
+                    remaining: tabs.len(),
+                    answers: tabs.into_iter().map(|sid| (sid, unread())).collect(),
+                });
             }
             CoordinatorCmd::StartIphoneCeremony { ttl_ms, reply } => {
                 let timed_out_msgs = self.check_phase_timeouts();
@@ -4068,6 +4141,9 @@ impl WebAuthnCoordinator {
         for (_, batch) in self.fill_probes.drain() {
             let _ = batch.reply.send(Err(reason.to_string()));
         }
+        for (_, batch) in self.evals.drain() {
+            let _ = batch.reply.send(Err(reason.to_string()));
+        }
         self.origin_probes.clear();
         self.active_request_target = None;
         let had_ceremony = self.ceremony.state.is_active()
@@ -4329,6 +4405,18 @@ impl AuthenticatorHandle {
         Ok(rx)
     }
 
+    pub(crate) fn request_evaluate(
+        &self,
+        session: Option<String>,
+        expression: String,
+    ) -> Result<oneshot::Receiver<Result<EvalAnswers, String>>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoordinatorCmd::EvaluateIn { session, expression, reply: tx })
+            .map_err(|_| "Browser Box Chrome CDP session is not connected.".to_string())?;
+        Ok(rx)
+    }
+
     pub(crate) fn request_start_iphone_ceremony(
         &self,
         ttl_ms: u64,
@@ -4490,6 +4578,15 @@ pub(crate) async fn await_probe_page(
     tokio::time::timeout(TYPE_PROBE_TIMEOUT + Duration::from_secs(2), rx)
         .await
         .map_err(|_| "Timed out inspecting Browser Box page state.".to_string())?
+        .map_err(|_| "Browser Box Chrome CDP session disconnected.".to_string())?
+}
+
+pub(crate) async fn await_evaluate(
+    rx: oneshot::Receiver<Result<EvalAnswers, String>>,
+) -> Result<EvalAnswers, String> {
+    tokio::time::timeout(TYPE_PROBE_TIMEOUT + Duration::from_secs(3), rx)
+        .await
+        .map_err(|_| "Timed out reading the page in Browser Box.".to_string())?
         .map_err(|_| "Browser Box Chrome CDP session disconnected.".to_string())?
 }
 

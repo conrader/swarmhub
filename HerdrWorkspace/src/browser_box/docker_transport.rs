@@ -1,8 +1,8 @@
 //! A Docker CLI can open several connections, including during API negotiation and
 //! attach. Authenticate each upstream stream before forwarding any CLI bytes.
-use std::{io, path::PathBuf, time::Duration};
+use std::{io, path::PathBuf, pin::Pin, task::{Context, Poll}, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
     net::{UnixListener, UnixStream},
     task::{JoinHandle, JoinSet},
 };
@@ -21,6 +21,7 @@ impl Transport {
     pub(super) fn start(
         path: PathBuf,
         verify: impl Fn(&str, &[String]) -> bool + Clone + Send + Sync + 'static,
+        seen: Option<super::runtime::Seen>,
     ) -> io::Result<Self> {
         // Keep the address short enough for sockaddr_un, even with a long TMPDIR.
         let directory = tempfile::Builder::new().prefix("sh-docker-").tempdir_in("/tmp")?;
@@ -36,12 +37,14 @@ impl Transport {
                         }
                         let path = path.clone();
                         let verify = verify.clone();
+                        let seen = seen.clone();
                         connections.spawn(async move {
                             let upstream = tokio::time::timeout(
                                 VERIFY_TIMEOUT,
                                 verified_stream(path, verify),
                             ).await;
-                            if let Ok(Ok(mut upstream)) = upstream {
+                            if let Ok(Ok(stream)) = upstream {
+                                let mut upstream = Watched { stream, seen };
                                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                             }
                         });
@@ -55,6 +58,37 @@ impl Transport {
 
     pub(super) fn host(&self) -> String {
         format!("unix://{}/api.sock", self.directory.path().display())
+    }
+}
+
+/// The daemon's connection; `seen` gets every byte it answers.
+struct Watched {
+    stream: UnixStream,
+    seen: Option<super::runtime::Seen>,
+}
+
+impl AsyncRead for Watched {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        let read = Pin::new(&mut self.stream).poll_read(cx, buffer);
+        if let Some(seen) = &self.seen && buffer.filled().len() > before {
+            seen(&buffer.filled()[before..]);
+        }
+        read
+    }
+}
+
+impl AsyncWrite for Watched {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 

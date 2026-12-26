@@ -439,7 +439,16 @@ async fn the_relay_serves_a_journal_that_previously_fit_the_socket_limit() {
 
     // A restart publishes a fresh endpoint. A file in its private directory
     // survives teardown and lets the next listener recover the stale endpoint.
-    let (listener, endpoint) = Endpoint::bind(&journal).unwrap();
+    // A program that another test is just starting holds a copy of the old lock until it runs.
+    let until = Instant::now() + WAIT;
+    let (listener, endpoint) = loop {
+        match Endpoint::bind(&journal) {
+            Err(why) if why.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            bound => break bound.unwrap(),
+        }
+    };
     let next = socket_path(&journal).unwrap();
     assert_ne!(next, socket);
     let unrelated = next.with_file_name("keep");
@@ -702,13 +711,13 @@ async fn queued_eof_keeps_the_same_deadline_after_disconnect() {
     let result = connect_with_retry(
         &resolved, "fixture-key", &mut input, &mut state, &[], RETRY_FIRST, deadline,
     ).await;
-    assert!(matches!(result, Err(why) if why == NO_WORKSPACE));
+    assert!(matches!(result, Ok(Connection::TimedOut(why)) if why == NO_WORKSPACE));
     let expired = Instant::now();
     assert!(expired >= deadline);
     let result = connect_with_retry(
         &resolved, "fixture-key", &mut input, &mut state, &[], RETRY_FIRST, deadline,
     ).await;
-    assert!(matches!(result, Err(why) if why == NO_WORKSPACE));
+    assert!(matches!(result, Ok(Connection::TimedOut(why)) if why == NO_WORKSPACE));
     assert_eq!(Instant::now(), expired);
     assert_eq!(attempts.get(), 0);
     assert_eq!(state.waiting, VecDeque::from([b"queued\n".to_vec()]));
@@ -3011,7 +3020,12 @@ async fn handoff_releases_both_locks_before_the_watch_probe() {
     let path = r.data().join("browser-box.lock");
     assert!(r.boxes.page_probe.set(Arc::new(move |_, _| {
         let file = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
-        file.try_lock().expect("lifecycle guard held during CDP probe");
+        // A program that another test is just starting holds a copy of the guard for a moment.
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while file.try_lock().is_err() {
+            assert!(std::time::Instant::now() < until, "lifecycle guard held during CDP probe");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _held = lock.try_lock().expect("bot lock held during CDP probe");
         Ok(fake_page_tab("T1", "https://example.org/", "Example", None, None))
     })).is_ok());
@@ -4780,4 +4794,198 @@ async fn browser_fill_vault_secret_enforces_grants_refuses_non_password_and_reda
     assert!(err_text.contains("not a visible enabled <input type=\"password\">"), "{err_text}");
     assert!(!err_text.contains(secret_value), "secret must be scrubbed from errors: {err_text}");
     assert!(err_text.contains("••••"), "{err_text}");
+}
+
+/// A page that shows a key after its button is pressed, as `vault-capture.js` reports it.
+fn key_page(boxes: &Boxes, scheme_ok: bool, fresh: Vec<&'static str>, showing: Arc<std::sync::atomic::AtomicBool>, presses: Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::Ordering;
+    let set = boxes.page_answers.set(Arc::new(move |_tab, expression| {
+        let call = &expression[expression.rfind("\n)({").unwrap() + 2..];
+        let here = |mut more: Value| {
+            more["ok"] = json!(true);
+            more["https"] = json!(scheme_ok);
+            more["host"] = json!("keys.example.com");
+            Ok(vec![("tab".to_string(), Ok(more))])
+        };
+        if call.contains("\"op\":\"arm\"") {
+            return here(json!({"before": ["old_1234567890abcdef"]}));
+        }
+        if call.contains("\"op\":\"press\"") {
+            presses.fetch_add(1, Ordering::SeqCst);
+            showing.store(true, Ordering::SeqCst);
+            return here(json!({}));
+        }
+        if call.contains("\"op\":\"poll\"") {
+            return here(json!({"copied": [], "fresh": fresh, "target": null}));
+        }
+        if call.contains("\"op\":\"shows\"") {
+            return here(json!({"shows": showing.load(Ordering::SeqCst)}));
+        }
+        here(json!({"visible": true, "focused": true}))
+    }));
+    assert!(set.is_ok());
+}
+
+#[tokio::test]
+async fn browser_vault_capture_never_shows_the_key_and_withholds_pictures() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    const KEY: &str = "fixture_4f9aQ7zLm2Xw8Rt1";
+    let (_journal_dir, history) = crate::bots::testing::journal(&["Operator", "Writer"]);
+    let bot = crate::bots::testing::id_of("Operator");
+    let vault = crate::vault::Vault::fixture();
+    let context = VaultContext { history: Some(history.clone()), vault: Some(vault.clone()) };
+    let (r, data) = vault_rig(bot.clone(), context).await;
+    let (showing, presses) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    key_page(&r.boxes, true, vec![KEY], showing.clone(), presses.clone());
+    let mut c = r.open().await;
+    c.start().await;
+    let mut everything = String::new();
+    let call = |id: u64, tool: &str, args: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}});
+    let ask = |for_bot: &str| json!({"name":"FIXTURE_API_KEY","for_bot":for_bot,"label":"Reports","description":"Reads reports","press":"Create key","wait_seconds":5});
+
+    c.send(call(2, "browser_vault_capture", ask("Nobody"))).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(presses.load(Ordering::SeqCst), 0, "an unknown bot is refused before the press");
+
+    c.send(call(3, "browser_vault_capture", ask("Writer"))).await;
+    let reply = c.recv().await;
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&body["captured"], &body["length"], &body["host"]), (&json!(true), &json!(KEY.len()), &json!("keys.example.com")));
+    assert_eq!(presses.load(Ordering::SeqCst), 1);
+    everything.push_str(&reply.to_string());
+
+    for (id, tool, args) in [(4, "browser_take_screenshot", json!({})), (5, "browser_snapshot", json!({"filename": "page.md"}))] {
+        c.send(call(id, tool, args)).await;
+        let reply = c.recv().await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        everything.push_str(&reply.to_string());
+    }
+    assert!(crate::browser_box::secrets::load(&data, &bot).contains(&KEY.to_string()), "text answers mask it");
+    showing.store(false, Ordering::SeqCst);
+    assert_eq!(r.boxes.capture_shield(&data, &bot, true, false).await, None, "pictures again once it is gone");
+    let journal: Vec<String> = history.db().unwrap()
+        .prepare("SELECT text FROM bot_outbox").unwrap()
+        .query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+    everything.push_str(&journal.join("\n"));
+    assert!(!everything.contains(KEY), "{everything}");
+    assert!(vault.lookup(&history, "FIXTURE_API_KEY").unwrap().is_none(), "nothing is saved before the person decides");
+}
+
+#[tokio::test]
+async fn browser_vault_capture_refuses_two_new_keys_and_plain_http() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    for (secure, fresh, pressed) in [(true, vec!["fixture_4f9aQ7zLm2Xw8Rt1", "keyid_77aB31cD90eF22"], 1), (false, vec![], 0)] {
+        let (_journal_dir, history) = crate::bots::testing::journal(&["Operator"]);
+        let bot = crate::bots::testing::id_of("Operator");
+        let vault = crate::vault::Vault::fixture();
+        let (r, data) = vault_rig(bot.clone(), VaultContext { history: Some(history), vault: Some(vault) }).await;
+        let presses = Arc::new(AtomicUsize::new(0));
+        key_page(&r.boxes, secure, fresh.clone(), Arc::new(AtomicBool::new(false)), presses.clone());
+        let mut c = r.open().await;
+        c.start().await;
+        c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_vault_capture","arguments":
+            {"name":"FIXTURE_API_KEY","label":"Reports","description":"Reads reports","press":"Create key","wait_seconds":5}}})).await;
+        let reply = c.recv().await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(presses.load(Ordering::SeqCst), pressed);
+        let hidden = crate::browser_box::secrets::load(&data, &bot);
+        for key in fresh {
+            assert!(!reply.to_string().contains(key), "{reply}");
+            assert!(hidden.iter().any(|value| value == key), "a refused key is hidden as well");
+        }
+    }
+}
+
+#[tokio::test]
+async fn helper_discovery_does_not_wait_for_an_unrelated_journal_writer() {
+    let (r, _scratch, history, _) = rig_with_history(&["Jarvis", "Operator"], "Operator").await;
+    let parent = crate::bots::testing::session(&history, "Operator", "op-term");
+    let helper = "op-helper-key";
+    insert_helper(&history, &parent, helper, "browser-task", false);
+
+    // Keep a WAL writer open until the client sees the catalog. A separate OS thread
+    // can still release it if the relay blocks the Tokio worker on the writer mutex.
+    let (ready, locked) = std::sync::mpsc::channel();
+    let (done, release) = std::sync::mpsc::channel();
+    let writer = history.clone();
+    let thread = std::thread::spawn(move || {
+        let mut db = writer.db().unwrap();
+        let _tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        ready.send(()).unwrap();
+        release.recv_timeout(Duration::from_secs(3)).is_ok()
+    });
+    locked.recv().unwrap();
+    assert!(crate::browser_box::browser_for(history.file(), helper));
+    let mut client = r.open_as(helper).await;
+    client.start().await;
+    client.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let reply = client.recv().await;
+    let _ = done.send(());
+    assert!(thread.join().unwrap(), "discovery waited for the journal writer");
+    assert_eq!(reply["id"], 2);
+    assert!(reply["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "browser_tabs"));
+    assert!(r.boxes.mcp_tools_listed(helper));
+    assert!(!r.boxes.mcp_tools_listed(&parent));
+    assert!(r.seen().is_empty());
+}
+
+#[test]
+fn browser_discovery_refuses_an_unreadable_helper_table() {
+    let (_scratch, history) = crate::bots::testing::journal(&["Operator"]);
+    let parent = crate::bots::testing::session(&history, "Operator", "op-term");
+    insert_helper(&history, &parent, "op-helper-key", "browser-task", false);
+    let lookup = lookup_for(history.clone(), history.file().parent().unwrap().to_path_buf());
+    assert!(lookup("op-helper-key").is_ok());
+    history.db().unwrap().execute_batch("DROP TABLE helpers").unwrap();
+    assert_eq!(lookup("op-helper-key"), Err(crate::browser_box::UNREADABLE.to_string()));
+}
+
+#[tokio::test]
+async fn discovered_client_fails_unsent_calls_at_deadline_then_accepts_fresh_input() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("relay/browser.sock");
+    let listener = bind_private(&socket).unwrap();
+    let (mut agent, input) = tokio::io::duplex(1024);
+    let (output, mut responses) = std::os::unix::net::UnixStream::pair().unwrap();
+    responses.set_nonblocking(true).unwrap();
+    let mut responses = BufReader::new(UnixStream::from_std(responses).unwrap()).lines();
+    let client = run_client_at(|| Ok(socket.clone()), "fixture-key", input, output, Duration::from_secs(2));
+    let bridge = async {
+        let mut first = accept_queued_client(&listener).await;
+        first.write_all(b"{\"ok\":true}\n").await.unwrap();
+        let list = line_of(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+        agent.write_all(&list).await.unwrap();
+        let mut line = Vec::new();
+        first.read_until(b'\n', &mut line).await.unwrap();
+        assert_eq!(line, list);
+        first.write_all(b"{\"id\":1,\"result\":{\"tools\":[]}}\n").await.unwrap();
+        assert!(responses.next_line().await.unwrap().is_some());
+        drop(listener);
+        fs::remove_file(&socket).unwrap();
+        first.shutdown().await.unwrap();
+        assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+
+        agent.write_all(&line_of(&call(2, "browser_click", "unsent"))).await.unwrap();
+        let ping = line_of(&json!({"jsonrpc":"2.0","id":3,"method":"ping"}));
+        agent.write_all(&ping[..8]).await.unwrap();
+        let error = responses.next_line().await.unwrap().expect("stdio must survive the outage");
+        assert_eq!(serde_json::from_str::<Value>(&error).unwrap(), tool_error(&json!(2), NO_WORKSPACE));
+
+        let listener = bind_private(&socket).unwrap();
+        agent.write_all(&ping[8..]).await.unwrap();
+        drop(agent);
+        let mut next = accept_queued_client(&listener).await;
+        next.write_all(b"{\"ok\":true}\n").await.unwrap();
+        line.clear();
+        next.read_to_end(&mut line).await.unwrap();
+        assert_eq!(line, ping);
+        next.write_all(b"{\"id\":3,\"result\":{}}\n").await.unwrap();
+        drop(next);
+        assert_eq!(responses.next_line().await.unwrap().as_deref(), Some(r#"{"id":3,"result":{}}"#));
+        assert!(responses.next_line().await.unwrap().is_none());
+    };
+    let (result, ()) = timeout(Duration::from_secs(10), async { tokio::join!(client, bridge) }).await.unwrap();
+    assert_eq!(result, Ok(()));
 }

@@ -41,10 +41,20 @@ for (const arch of ["amd64", "arm64"]) {
   if (!match) throw new Error(`Missing runnable linux/${arch} manifest`);
 }
 JS
+# The size of each layer, so that SwarmHub can show how much of the image is still to download.
+printf '%s@%s\n' "$repo" "$digest" > "$scratch/layers"
+for arch in amd64 arm64; do
+  manifest="$(node -p 'JSON.parse(fs.readFileSync(process.argv[1])).manifests.find(m => m.platform?.os === "linux" && m.platform.architecture === process.argv[2]).digest' "$scratch/index.json" "$arch")"
+  docker --config "$scratch/client" buildx imagetools inspect --builder default --raw "$repo@$manifest" > "$scratch/$arch.json"
+  node -p 'JSON.parse(fs.readFileSync(process.argv[1])).layers.map(l => `${process.argv[2]} ${l.digest} ${l.size}`).join("\n")' "$scratch/$arch.json" "$arch" >> "$scratch/layers"
+done
 # Rename within IMAGE's filesystem so a failed run leaves the previous pin intact.
 next="$(mktemp .IMAGE.XXXXXXXX)"
-trap 'rm -rf -- "$scratch"; rm -f -- "$next"' EXIT
+next_layers="$(mktemp .IMAGE.XXXXXXXX)"
+trap 'rm -rf -- "$scratch"; rm -f -- "$next" "$next_layers"' EXIT
 printf '%s@%s\n' "$repo" "$digest" > "$next"
-chmod 0644 "$next"
+cat "$scratch/layers" > "$next_layers"
+chmod 0644 "$next" "$next_layers"
+mv -f -- "$next_layers" IMAGE.layers
 mv -f -- "$next" IMAGE
 printf 'Verified %s@%s (linux/amd64, linux/arm64)\n' "$repo" "$digest"

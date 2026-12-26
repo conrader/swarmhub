@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -36,6 +37,8 @@ struct Row {
     // `model` is the CLI selection value; `id` and displayName may be aliases.
     model: String,
     hidden: bool,
+    #[serde(rename = "isDefault", default)]
+    is_default: Value,
     #[serde(rename = "supportedReasoningEfforts", default)]
     supported: Value,
     #[serde(rename = "defaultReasoningEffort", default)]
@@ -271,9 +274,45 @@ pub(super) fn account(command: Command) -> io::Result<crate::runtime_account::Ac
     Ok(crate::runtime_account::Account::codex(&result))
 }
 
-pub(super) fn discover(command: Command) -> io::Result<Catalog> {
+/// Read only model preferences in the probe's account. Never report TOML errors
+/// (they may include credentials) or add a configured ID to the public list.
+fn configured_model(home: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Config {
+        model: Option<String>,
+        profile: Option<String>,
+        #[serde(default)]
+        profiles: BTreeMap<String, Profile>,
+    }
+    #[derive(Deserialize)]
+    struct Profile {
+        model: Option<String>,
+    }
+
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(home.join("config.toml"))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_OUTPUT as u64 + 1).read_to_string(&mut text).ok()?;
+    if text.len() > MAX_OUTPUT {
+        return None;
+    }
+    let mut config: Config = toml::from_str(&text).ok()?;
+    config.profile
+        .and_then(|name| config.profiles.remove(&name)?.model)
+        .or(config.model)
+}
+
+pub(super) fn discover(command: Command, home: Option<&Path>) -> io::Result<Catalog> {
     let mut server = initialized(command)?;
     let mut ids = Vec::new();
+    let mut default_index = None;
+    let mut truncated = true;
     let mut efforts = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut cursors = BTreeSet::new();
@@ -296,16 +335,16 @@ pub(super) fn discover(command: Command) -> io::Result<Catalog> {
                 if options != EffortOptions::default() {
                     efforts.insert(row.model.clone(), options);
                 }
+                if row.is_default == true {
+                    default_index.get_or_insert(ids.len());
+                }
                 ids.push(row.model);
             }
         }
         match page.next {
             None => {
-                return Ok(Catalog {
-                    ids,
-                    efforts,
-                    truncated: false,
-                });
+                truncated = false;
+                break;
             }
             Some(next)
                 if !next.is_empty() && next.len() <= 1024 && cursors.insert(next.clone()) =>
@@ -315,16 +354,69 @@ pub(super) fn discover(command: Command) -> io::Result<Catalog> {
             Some(_) => return Err(protocol()),
         }
     }
-    Ok(Catalog {
-        ids,
-        efforts,
-        truncated: true,
-    })
+    // Clients use the first discovered ID as the default. Wait for all pages,
+    // then move just the selected visible row, retaining all other CLI ordering.
+    let configured = home
+        .and_then(configured_model)
+        .and_then(|model| ids.iter().position(|id| id == &model));
+    if let Some(index) = configured.or(default_index) {
+        ids[..=index].rotate_right(1);
+    }
+    Ok(Catalog { ids, efforts, truncated })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A local stand-in for the paginated app server. Never start an installed Codex.
+    fn list(home: &Path, marked: bool) -> Catalog {
+        let first = json!({"id":2,"result":{"nextCursor":"more","data":[
+            {"model":"hidden","hidden":true,"isDefault":true},
+            {"model":"-invalid","hidden":false,"isDefault":true},
+            {"model":"gpt-6.2-sol","hidden":false},
+            {"model":"other","hidden":false}
+        ]}});
+        let second = json!({"id":3,"result":{"data":[
+            {"model":"gpt-6.3-astra","hidden":false,"isDefault":marked,"defaultReasoningEffort":"high"},
+            {"model":"gpt-6.2-sol","hidden":false}
+        ]}});
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(format!(r#"
+            read -r init
+            echo '{{"id":1,"result":{{}}}}'
+            read -r ready
+            read -r page
+            echo '{first}'
+            read -r page
+            echo '{second}'
+        "#));
+        discover(command, Some(home)).unwrap()
+    }
+
+    #[test]
+    fn visible_account_preference_precedes_the_live_default_and_preserves_other_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.toml");
+        std::fs::write(&config, "model = 'gpt-6.3-astra'").unwrap();
+        let catalog = list(home.path(), false);
+        assert_eq!(catalog.ids, ["gpt-6.3-astra", "gpt-6.2-sol", "other"]);
+        assert_eq!(catalog.efforts["gpt-6.3-astra"].default_effort.as_ref().unwrap().as_str(), "high");
+        assert!(!catalog.truncated);
+
+        std::fs::write(config, "model='gpt-6.3-astra'\nprofile='work'\n[profiles.work]\nmodel='other'").unwrap();
+        assert_eq!(list(home.path(), true).ids, ["other", "gpt-6.2-sol", "gpt-6.3-astra"]);
+    }
+
+    #[test]
+    fn discovery_uses_only_visible_defaults_and_keeps_legacy_order_without_one() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(list(home.path(), false).ids, ["gpt-6.2-sol", "other", "gpt-6.3-astra"]);
+        for config in ["model='unlisted'", "model='hidden'", "model = ["] {
+            std::fs::write(home.path().join("config.toml"), config).unwrap();
+            assert_eq!(list(home.path(), true).ids, ["gpt-6.3-astra", "gpt-6.2-sol", "other"]);
+        }
+    }
 
     #[test]
     fn codex_effort_options_keep_model_order_and_safe_future_values() {

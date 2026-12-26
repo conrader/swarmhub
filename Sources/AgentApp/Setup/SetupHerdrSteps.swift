@@ -1,14 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// The primary action on Main bot finishes setup. Extra screens are opt-in.
-struct SetupWizardProgress: View {
-    let flow: SetupFlow
-    var body: some View {
-        Text(WizardCopy.progress(flow)).font(.caption).foregroundStyle(.secondary)
-    }
-}
-
 /// The app's own icon, the one `AppIconAppearance` picks; a plain mark where no icon file can be read.
 struct SetupAppMark: View {
     var size: CGFloat = 72
@@ -28,21 +20,16 @@ extension HerdrServer.Kind {
     }
 }
 
-/// Step 1: one sentence on what the app is, and where the bots run, as two large options. This Mac is first and is
-/// selected; a server is reached over SSH (the app opens the connection). The way few people need, an address
-/// someone already forwarded, is folded under "Advanced". A click
-/// selects, Continue (or Return, or a double click) goes on.
-struct SetupHerdrWelcomeStep: View {
-    @Binding var flow: SetupFlow
-    let advance: () -> Void
-    var saved: [HerdrServer] = []
+/// The first page of an install that already has its server: that server, and one click to go on with it. There is no
+/// path to another one here (Settings → Servers changes it).
+struct SetupSavedServerStep: View {
+    let saved: [HerdrServer]
     @Binding var savedHostID: String?
-    var exploreSamples: (() -> Void)? = nil
-    @State private var showOther = false
+    let advance: () -> Void
+
     var body: some View {
         VStack(spacing: 22) {
-            HeroHeader(title: saved.isEmpty ? WizardCopy.welcomeTitle : WizardCopy.welcomeSavedTitle,
-                       detail: saved.isEmpty ? WizardCopy.welcomeIntro : WizardCopy.welcomeSavedIntro) { SetupAppMark() }
+            HeroHeader(title: WizardCopy.welcomeSavedTitle, detail: WizardCopy.welcomeSavedIntro) { SetupAppMark() }
             VStack(alignment: .leading, spacing: 8) {
                 Text(WizardCopy.whereTitle).font(.headline).padding(.bottom, 2).accessibilityAddTraits(.isHeader)
                 ForEach(saved) { server in
@@ -50,51 +37,47 @@ struct SetupHerdrWelcomeStep: View {
                                detail: server.kind == .ssh ? server.sshHost : server.address, selected: savedHostID == server.id,
                                select: { savedHostID = server.id }, open: { savedHostID = server.id; advance() })
                 }
-                // One server: with THE server saved there is no path to another one here (Settings → Server changes it).
-                if saved.isEmpty {
-                    place(.local, SetupCopy.herdrLocalTitle, WizardCopy.localDetail)
-                    managedCloudCard
-                    Text(WizardCopy.existingServerHeader)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 10)
-                        .accessibilityAddTraits(.isHeader)
-                    place(.ssh, SetupCopy.herdrSSHTitle, WizardCopy.sshDetail)
-                    QuietFold(title: WizardCopy.otherWays, isOpen: Binding(get: { showOther || (!flow.managedCloudSelected && flow.place == .address) }, set: { showOther = $0 })) {
-                        place(.address, SetupCopy.herdrAddressTitle, WizardCopy.addressDetail)
-                    }.padding(.top, 4)
-                }
-                SetupInlineBanner(symbol: "hand.raised.fill", text: WizardCopy.privacy)
-                    .padding(.top, 8)
-                if let exploreSamples, saved.isEmpty {
-                    HStack {
-                        Spacer()
-                        Button(WizardCopy.trySamplesInstead, action: exploreSamples)
-                            .buttonStyle(.plain)
-                            .font(.callout)
-                            .foregroundStyle(.tint)
-                        Spacer()
-                    }
-                    .padding(.top, 6)
-                }
+                SetupPrivacyNote()
             }.frame(maxWidth: AppleMetrics.column + 40)
         }
     }
+}
 
-    private func place(_ kind: HerdrServer.Kind, _ title: String, _ detail: String) -> some View {
-        OptionCard(symbol: kind.mark.symbol, colour: kind.mark.colour, title: title, detail: detail,
-                   selected: savedHostID == nil && !flow.managedCloudSelected && flow.place == kind,
-                   select: { savedHostID = nil; flow.managedCloudSelected = false; flow.place = kind },
-                   open: { savedHostID = nil; flow.managedCloudSelected = false; flow.place = kind; advance() })
+/// What the AI's company may receive, wherever the bots run.
+private struct SetupPrivacyNote: View {
+    var body: some View {
+        Text(WizardCopy.privacy).font(.callout).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true).padding(.top, 6)
+    }
+}
+
+/// Every way to a server instead of This Mac: over SSH, by an address someone already forwarded, and the ready-made
+/// server once it can be had.
+private struct SetupServerWays: View {
+    let current: HerdrServer.Kind
+    let pick: (HerdrServer.Kind) -> Void
+    let pickCloud: () -> Void
+    @State private var open = false
+
+    var body: some View {
+        // Only offered once it can be had: a choice that leads nowhere is not a choice.
+        if ManagedHosting.isAvailable { managedCloudCard }
+        QuietFold(title: WizardCopy.otherWays, isOpen: Binding(get: { open || current == .address }, set: { open = $0 })) {
+            VStack(spacing: 8) {
+                way(.ssh, SetupCopy.herdrSSHTitle, WizardCopy.sshDetail)
+                way(.address, SetupCopy.herdrAddressTitle, WizardCopy.addressDetail)
+            }
+        }
+    }
+
+    private func way(_ kind: HerdrServer.Kind, _ title: String, _ detail: String) -> some View {
+        OptionCard(symbol: kind.mark.symbol, colour: kind.mark.colour, title: title, detail: detail, selected: current == kind,
+                   select: { if current != kind { pick(kind) } })
     }
 
     private var managedCloudCard: some View {
-        let selected = savedHostID == nil && flow.managedCloudSelected
         let pill = ManagedHosting.isAvailable ? ManagedHosting.availableBadge : ManagedHosting.badge
-        return Button {
-            savedHostID = nil
-            flow.managedCloudSelected = true
-        } label: {
+        return Button(action: pickCloud) {
             HStack(alignment: .center, spacing: 12) {
                 SymbolTile(symbol: "icloud.fill", colour: AppColor.sky, size: 36)
                 VStack(alignment: .leading, spacing: 2) {
@@ -114,19 +97,13 @@ struct SetupHerdrWelcomeStep: View {
                         .multilineTextAlignment(.leading)
                 }
                 Spacer(minLength: 8)
-                ChosenMark(selected: selected, multiple: false, size: 20)
+                Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
             }
-            .appleCard(padding: 12, selected: selected, choice: true)
+            .appleCard(padding: 12, selected: false, choice: true)
             .contentShape(RoundedRectangle(cornerRadius: AppleMetrics.corner, style: .continuous))
         }
         .buttonStyle(.plain)
-        .simultaneousGesture(TapGesture(count: 2).onEnded { _ in
-            savedHostID = nil
-            flow.managedCloudSelected = true
-            advance()
-        })
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+        .accessibilityElement(children: .combine).accessibilityAddTraits(.isButton)
     }
 }
 
@@ -145,20 +122,25 @@ struct ReadyMadeServerNote: View {
     }
 }
 
-/// Step 2, Connect: the place chosen, what Test said in plain words, and the fields for that place, each on its own.
-/// This Mac needs nothing typed, so all of its fields are folded away. With nothing running here it offers to set
-/// this Mac up (`SetupLocalOffer`). Its AIs are the next step's (`SetupAIsStep`).
+/// Step 1, Connect: This Mac, or the server the person uses instead. It says what Test found in plain words, and has
+/// the fields for that place. This Mac is looked at as soon as the window opens and needs nothing typed, so its fields
+/// are folded away; with nothing running here it offers to set this Mac up (`SetupLocalOffer`). A small link leads to
+/// a server. The AIs are the next step's (`SetupAIsStep`).
 struct SetupHerdrStep: View {
     @Binding var flow: SetupFlow
     let testing: Bool
     var remoteProgress: String?
     let test: () -> Void
+    /// Another kind of place is chosen; nil where the server is already set up and nothing else can be.
+    var pick: ((HerdrServer.Kind) -> Void)?
+    var pickCloud: (() -> Void)?
+    var exploreSamples: (() -> Void)?
     @State private var showDetails = false
     @State private var showDone = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var header: String {
-        switch flow.herdr.kind { case .local: WizardCopy.localHeader; case .ssh: WizardCopy.sshHeader; case .address: WizardCopy.addressHeader }
+        switch flow.herdr.kind { case .local: flow.localSetup == nil ? WizardCopy.localHeader : WizardCopy.localSetupHeader; case .ssh: WizardCopy.sshHeader; case .address: WizardCopy.addressHeader }
     }
     private var intro: String {
         switch flow.herdr.kind { case .local: flow.localSetup == nil ? WizardCopy.localIntro : WizardCopy.localSetupIntro; case .ssh: WizardCopy.sshIntro; case .address: WizardCopy.addressIntro }
@@ -187,7 +169,12 @@ struct SetupHerdrStep: View {
     /// access key that is read without typing, the port, the server's name in the app) is folded away.
     var body: some View {
         VStack(spacing: 22) {
-            HeroHeader(title: header, detail: intro) { SymbolTile(symbol: flow.herdr.kind.mark.symbol, colour: flow.herdr.kind.mark.colour, size: 60) }
+            if isFirstPage {
+                // Without the mark while something is agreed to: the switch then is in view at the smallest size too.
+                HeroHeader(title: WizardCopy.welcomeTitle, detail: WizardCopy.welcomeIntro) { if flow.localSetup == nil { SetupAppMark() } }
+            } else {
+                HeroHeader(title: header, detail: intro) { SymbolTile(symbol: flow.herdr.kind.mark.symbol, colour: flow.herdr.kind.mark.colour, size: 60) }
+            }
             VStack(alignment: .leading, spacing: 18) {
                 result.animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: resultKind)
                 if flow.herdr.kind != .local { fields(.main) }
@@ -195,8 +182,30 @@ struct SetupHerdrStep: View {
                     SetupInlineBanner(symbol: "info.circle.fill", text: hint, tone: .caution)
                 }
                 QuietFold(title: WizardCopy.details, isOpen: Binding(get: { showDetails || asksForKey }, set: { showDetails = $0 })) { fields(.details) }
+                if let pick, let pickCloud, flow.herdr.kind != .local {
+                    SetupServerWays(current: flow.herdr.kind, pick: pick, pickCloud: pickCloud)
+                }
+                if pick != nil { SetupPrivacyNote() }
+                if isFirstPage { otherStarts }
             }.frame(maxWidth: AppleMetrics.column)
         }
+    }
+
+    /// This Mac of a first run is the first thing a person sees of the app, so it also says what the app is.
+    private var isFirstPage: Bool { pick != nil && flow.herdr.kind == .local }
+
+    /// The two quiet ways past setting this Mac up.
+    private var otherStarts: some View {
+        VStack(spacing: 8) {
+            if let pick {
+                Button(WizardCopy.useServer) { pick(.ssh) }.accessibilityIdentifier("setup.useServer")
+                    .disabled(flow.localSetup?.isWorking == true)
+            }
+            if let exploreSamples {
+                Button(WizardCopy.trySamplesInstead, action: exploreSamples).disabled(flow.localSetup?.isInstalling == true)
+            }
+        }
+        .buttonStyle(.plain).font(.callout).foregroundStyle(.tint).frame(maxWidth: .infinity)
     }
 
     /// This Mac's port was moved off one that already answered for something else.
@@ -227,7 +236,7 @@ struct SetupHerdrStep: View {
         } else if flow.herdrReady, let server = flow.herdrServer, let offer = flow.herdrOffer {
             StatusCard(kind: .good, title: WizardCopy.connected(server.name),
                        detail: offer.programs.isEmpty ? WizardCopy.noAIsYet : WizardCopy.canRun(offer.names, count: Set(offer.programs.map(\.name)).count)) {
-                Text(WizardCopy.connectNextHint).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                EmptyView()
             }.transition(.opacity)
             // What setting this Mac up did, in the service's own sentences, for whoever wants to read it.
             if let did = flow.localReport?.did, !did.isEmpty {

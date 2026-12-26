@@ -317,11 +317,35 @@ enum OutgoingBubbleCoalescer {
         var lead: ChatMessage?
         var leadGroupID: String?
         var leadMembers: [ChatMessage] = []
+        // How far the members of this group were checked, so a long run of messages is read once, not once per message.
+        var checkedMembers = 0, membersUnread = true
+        var burstLeadReceipts: [String: OutgoingMessageReceipt] = [:]
 
-        func resetLead() {
-            lead = nil
-            leadGroupID = nil
-            leadMembers = []
+        func startGroup(_ message: ChatMessage?, id: String?) {
+            lead = message
+            leadGroupID = id
+            leadMembers = message.map { [$0] } ?? []
+            checkedMembers = 0
+            membersUnread = true
+            burstLeadReceipts = [:]
+        }
+
+        func resetLead() { startGroup(nil, id: nil) }
+
+        func isUnread(_ member: ChatMessage) -> Bool {
+            guard var r = OutgoingMessageReceipt.resolve(
+                for: member,
+                answerMessage: receiptAnswers[member.id],
+                hasFollowingAssistantReply: result.hasFollowingAssistantReplyByID.contains(member.id)
+            ) else { return false }
+            if let burstToken = member.metadata[QuickAckKey.held], !burstToken.isEmpty {
+                if let leadR = burstLeadReceipts[burstToken] {
+                    if r == .pending && leadR > .pending { r = leadR }
+                } else {
+                    burstLeadReceipts[burstToken] = r
+                }
+            }
+            return r != .read
         }
 
         for message in transcript {
@@ -350,22 +374,11 @@ enum OutgoingBubbleCoalescer {
                 let implicitUnreadMatch: Bool = {
                     guard message.replyToID == nil, currentLead.replyToID == nil else { return false }
                     // Reconciled or local consecutive outgoing user messages before any read/reply:
-                    var burstLeadReceipts: [String: OutgoingMessageReceipt] = [:]
-                    return leadMembers.allSatisfy { member in
-                        guard var r = OutgoingMessageReceipt.resolve(
-                            for: member,
-                            answerMessage: receiptAnswers[member.id],
-                            hasFollowingAssistantReply: result.hasFollowingAssistantReplyByID.contains(member.id)
-                        ) else { return false }
-                        if let burstToken = member.metadata[QuickAckKey.held], !burstToken.isEmpty {
-                            if let leadR = burstLeadReceipts[burstToken] {
-                                if r == .pending && leadR > .pending { r = leadR }
-                            } else {
-                                burstLeadReceipts[burstToken] = r
-                            }
-                        }
-                        return r != .read
+                    while membersUnread && checkedMembers < leadMembers.count {
+                        membersUnread = isUnread(leadMembers[checkedMembers])
+                        checkedMembers += 1
                     }
+                    return membersUnread
                 }()
 
                 if explicitMatch || sharedAnswerMatch || implicitUnreadMatch {
@@ -377,9 +390,7 @@ enum OutgoingBubbleCoalescer {
                 }
             }
 
-            lead = message
-            leadGroupID = message.metadata[OutgoingMessageReceipt.attachedToKey] ?? message.id.uuidString
-            leadMembers = [message]
+            startGroup(message, id: message.metadata[OutgoingMessageReceipt.attachedToKey] ?? message.id.uuidString)
         }
 
         return result

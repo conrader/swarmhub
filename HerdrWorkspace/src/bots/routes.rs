@@ -261,7 +261,7 @@ async fn set_turn_transport(
 }
 
 /// The directory as the app reads it: every bot with its counts, the main bot, the settings.
-fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
+pub(super) fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
     directory_inner(db, None)
 }
 
@@ -525,6 +525,8 @@ fn agents_by_bot(
 }
 
 /// Newest non-helper conversation line (`task`/`reply`) in `journal` for one candidate `agent` name of `bot`.
+/// A turn that told the person nothing is no line, and a recurring check-in is none while its answer is awaited:
+/// it would move the bot up for a minute every time it fires. One that got no answer is a line again.
 fn newest_said_for_agent(
     db: &rusqlite::Connection,
     agent: &str,
@@ -536,6 +538,9 @@ fn newest_said_for_agent(
          FROM journal j
          WHERE j.agent = ?1
            AND j.kind IN ('task', 'reply')
+           AND j.id NOT IN (SELECT id FROM quiet_turns)
+           AND NOT EXISTS (SELECT 1 FROM bot_outbox o
+                           WHERE o.task = j.id AND o.checkin IS NOT NULL AND o.quiet = 1 AND o.outcome IS NULL)
            AND (j.parent_bot_id IS NULL OR j.parent_bot_id = ?2)
            AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = j.id)
            AND (j.reply_for IS NULL OR NOT EXISTS (
@@ -916,6 +921,7 @@ struct FleetBoardQuery {
     channel: Option<String>,
     bot: Option<String>,
     limit: Option<usize>,
+    query: Option<String>,
 }
 
 async fn fleet_board_list(
@@ -930,14 +936,20 @@ async fn fleet_board_list(
         channel: query.channel,
         bot: query.bot,
         limit: query.limit,
+        query: query.query,
+        reserved: false,
     };
     let generated_ms = crate::history::now();
     crate::history_http::read(&w.history, move |db| {
         let counts = super::board::counts(db)?;
-        let entries = super::board::list_entries(db, &filter, "all")?.unwrap_or_default();
+        let entries = super::board::list_entries(db, &filter, "all", super::board::Viewer::Person)?.unwrap_or_default();
         Ok(json!({
             "generated_ms": generated_ms,
             "counts": counts,
+            // What each filter (`?state=`) shows.
+            "filters": {
+                "new": counts.open, "claimed": counts.claimed, "done": counts.closed, "no_action": counts.no_action,
+            },
             "entries": entries,
         }))
     })
@@ -951,7 +963,7 @@ async fn fleet_board_entry(State(w): State<Workspace>, Path(id): Path<i64>) -> R
         return invalid("Board entry id must be a positive integer.").into_response();
     }
     match crate::history_http::read(&w.history, move |db| {
-        super::board::get_entry_with_history(db, id)
+        super::board::get_entry_with_history(db, id, super::board::Viewer::Person)
     })
     .await
     {
@@ -2725,6 +2737,56 @@ mod tests {
         let main = crate::browser_box::holder(&history.db().unwrap(), &data).unwrap().unwrap();
         assert_eq!(main.name, "Main");
         assert_eq!(notices("Main"), vec![crate::bots::browser::given_note()]);
+    }
+
+    #[test]
+    fn codex_default_and_quota_fallback_are_independent_saved_choices() {
+        use crate::bots::{self, quota_fallback};
+        let (_scratch, history) = testing::journal(&["Main", "First", "Second"]);
+        let (codex, catalog) = testing::codex_catalog(&history);
+        let templates = [codex];
+        let agy = "swarmhub-agy-123456abcdef";
+        history.db().unwrap().execute(
+            "UPDATE bots SET template=?1, model='gemini-4-neon-medium' WHERE main=0", [agy],
+        ).unwrap();
+        let launch = |bot: &Bot| {
+            let db = history.db().unwrap();
+            let defaults = Settings::load(&db).unwrap().default_models;
+            let (template, model) = desk::launch_template_model(&db, bot, &templates, &catalog, &defaults).unwrap();
+            assert_eq!(template.name, "swarmhub-codex");
+            model
+        };
+        let switch = |bot: &Bot| {
+            let decision = bots::write(&history, |ctx| {
+                let event = quota_fallback::quota_event(agy, "RESOURCE_EXHAUSTED", ctx.now).unwrap();
+                quota_fallback::on_quota(ctx, bot, None, &event, "quota")
+            }).unwrap();
+            assert!(matches!(decision, quota_fallback::Decision::Switched(_)));
+        };
+
+        // A persisted fallback survives a change to the default model alone.
+        save_settings(&history, br#"{"fallback_models":[{"template":"swarmhub-codex","model":"gpt-6.2-sol"}]}"#).unwrap();
+        save_settings(&history, br#"{"default_models":{"codex":"gpt-6.3-astra"}}"#).unwrap();
+        let mut main = testing::bot(&history, "Main");
+        main.template = "swarmhub-codex".into();
+        assert_eq!(launch(&main).as_deref(), Some("gpt-6.3-astra"));
+        main.model = "gpt-6.2-sol".into();
+        assert_eq!(launch(&main).as_deref(), Some("gpt-6.2-sol"));
+        main.model = "@provider-default".into();
+        assert_eq!(launch(&main), None);
+
+        let first = testing::bot(&history, "First");
+        switch(&first);
+        assert_eq!(launch(&first).as_deref(), Some("gpt-6.2-sol"));
+        save_settings(&history, br#"{"fallback_models":[{"template":"swarmhub-codex","model":"gpt-6.3-astra"}]}"#).unwrap();
+        let second = testing::bot(&history, "Second");
+        switch(&second);
+        assert_eq!(launch(&second).as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(launch(&first).as_deref(), Some("gpt-6.2-sol"), "existing switches retain their target");
+        for name in ["First", "Second"] {
+            let saved = testing::bot(&history, name);
+            assert_eq!((saved.template.as_str(), saved.model.as_str()), (agy, "gemini-4-neon-medium"));
+        }
     }
 
     #[test]
@@ -5665,6 +5727,7 @@ mod tests {
             link: format!("gmail://ref-{sender}"),
             urgency: "normal".into(),
             suggested_bots: vec!["Alpha".into()],
+            private: false,
         };
 
         let open_id = testing::at(&history, t0, &set, |ctx| {
@@ -5694,7 +5757,7 @@ mod tests {
         })
         .unwrap();
         testing::at(&history, t0 + 5_000, &set, |ctx| {
-            super::super::board::close_entry(ctx, &alpha, closed_id, Some("Done"))
+            super::super::board::close_entry(ctx, &alpha, closed_id, Some("Done"), None)
         })
         .unwrap();
 

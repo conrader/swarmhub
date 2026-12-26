@@ -30,6 +30,17 @@ pub(crate) const REVIEWED_RUN: &str = "terminal.run_reviewed_v1";
 pub(crate) const REVIEWED_SEND: &str = "terminal.send_reviewed_v1";
 pub(crate) const REVIEWED_LABEL: &str = "swarmhub.reviewed-command-sha256";
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
+/// How long the first look at a screen may take.
+const FIRST_LOOK: Duration = Duration::from_millis(400);
+/// How long a look may take once the first one told nothing: a computer under load answers late.
+const LONG_LOOK: Duration = Duration::from_secs(4);
+/// The looks before a message is typed, each with the pause before it and its time limit. A screen can also be
+/// caught while it is being drawn, so an incomplete one is looked at again too.
+const LOOKS: [(Duration, Duration); 3] = [
+    (Duration::ZERO, FIRST_LOOK),
+    (Duration::from_millis(250), Duration::from_millis(1_500)),
+    (Duration::from_millis(750), LONG_LOOK),
+];
 pub const MAX_FILE: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -1298,8 +1309,8 @@ impl Core {
     ) -> Result<TerminalSend, Failure> {
         crate::person_profile::validate_prompt(task)?;
         agent.require_live()?;
-        if let PreSendCheck::Blocked(_) = self.precheck_send(agent, Some("working")).await? {
-            return Err(Failure::Rejected("blocked".into(), WINDOW_OPEN.into()));
+        if let PreSendCheck::Blocked(window) = self.precheck_send(agent, Some("working")).await? {
+            return Err(window.refusal());
         }
         let params = json!({"terminal":agent.address,"text":task,"if":"working"});
         let sent: TerminalSend = self.rpc("terminal.send", params, 15, true).await?;
@@ -1391,7 +1402,7 @@ impl Core {
         if agent.uses_opencode_api() {
             return Ok(proceed(&agent.address, if_state));
         }
-        match self.look(agent).await {
+        match self.look_patiently(agent).await {
             Ok(None) => Ok(proceed(&agent.address, if_state)),
             Ok(Some(BlockedWindow::ClaudeAutoModeSetup)) if agent.at_rest() => {
                 match self.dismiss_auto_mode_setup(agent).await {
@@ -1413,12 +1424,28 @@ impl Core {
     }
 
     /// Reads the screen once. `Ok(None)`: the message box is there. `Err`: the screen could not be read.
-    async fn look(&self, agent: &Terminal) -> Result<Option<BlockedWindow>, Failure> {
-        match timeout(Duration::from_millis(400), self.read_screen(agent)).await {
+    async fn look(&self, agent: &Terminal, limit: Duration) -> Result<Option<BlockedWindow>, Failure> {
+        match timeout(limit, self.read_screen(agent)).await {
             Ok(Ok(screen)) if screen.is_complete() => Ok(blocking_window(&screen.text)),
             Ok(Err(failure)) => Err(failure),
             _ => Err(Failure::Uncertain),
         }
+    }
+
+    /// Looks again, with more time, while the screen cannot be read. A screen that was read is the answer,
+    /// whatever it shows.
+    async fn look_patiently(&self, agent: &Terminal) -> Result<Option<BlockedWindow>, Failure> {
+        for (pause, limit) in LOOKS {
+            if !pause.is_zero() {
+                sleep(pause).await;
+            }
+            match self.look(agent, limit).await {
+                Ok(seen) => return Ok(seen),
+                Err(gone @ (Failure::Unreachable | Failure::Missing)) => return Err(gone),
+                Err(_) => {}
+            }
+        }
+        Err(Failure::Uncertain)
     }
 
     /// Whether a dialog is positively seen. For Escape and stop keys, which would answer it.
@@ -1474,7 +1501,7 @@ impl Core {
 
     /// Escape for the one window this server closes itself (`/auto-mode-setup`), after reading it again.
     async fn escape_auto_mode_setup(&self, current: &Terminal, until: Instant) -> bool {
-        if !matches!(self.look(current).await, Ok(Some(BlockedWindow::ClaudeAutoModeSetup))) {
+        if !matches!(self.look(current, FIRST_LOOK).await, Ok(Some(BlockedWindow::ClaudeAutoModeSetup))) {
             return false;
         }
         let esc = self.rpc::<serde::de::IgnoredAny>(
@@ -1935,7 +1962,8 @@ impl Core {
     }
 
     /// Whether something other than the message box is on the session's screen. `Ok(None)` only when the
-    /// box is positively seen, `Err(())` when the screen could not be read or was incomplete.
+    /// box is positively seen, `Err(())` when the screen could not be read or was incomplete: that says
+    /// nothing about a window. One look with a long limit, for callers that look again later.
     pub(crate) async fn probe_blocked_window(
         &self,
         agent: &Terminal,
@@ -1943,7 +1971,7 @@ impl Core {
         if agent.uses_opencode_api() {
             return Ok(None);
         }
-        self.look(agent).await.map_err(|_| ())
+        self.look(agent, LONG_LOOK).await.map_err(|_| ())
     }
 
     /// Sends Escape once to dismiss Claude Code's `/auto-mode-setup` settings window before typing,
@@ -2506,6 +2534,9 @@ enum PreSendCheck {
 
 pub(crate) const WINDOW_OPEN: &str =
     "A window or prompt is open in this session instead of its message box, so nothing was typed.";
+/// Nothing was typed either, but nobody has seen a window.
+pub(crate) const BOX_NOT_SEEN: &str =
+    "The message box of this session could not be seen just now, so nothing was typed. Try again in a moment.";
 
 const CLAUDE_AUTO_MODE_SETUP_TITLE: &str = "Teach auto mode about your environment?";
 
@@ -2529,6 +2560,22 @@ impl BlockedWindow {
             Self::Unrecognised => "unrecognised_screen",
             Self::Unreadable => "unreadable_screen",
         }
+    }
+
+    /// Whether a window is positively seen. The others say only that no message box was seen, which is a reason
+    /// to type nothing and to look again, never to tell anybody that a window is open.
+    pub(crate) fn is_window(&self) -> bool {
+        matches!(self, Self::ClaudeAutoModeSetup | Self::Other { .. })
+    }
+
+    /// The refusal of a caller that keeps no message.
+    pub(crate) fn refusal(&self) -> Failure {
+        Failure::Rejected("blocked".into(), if self.is_window() { WINDOW_OPEN } else { BOX_NOT_SEEN }.into())
+    }
+
+    /// What a refusal of the kind `blocked` says. Which window it was is not in it, so the signature is empty.
+    pub(crate) fn of_refusal(why: &str) -> Self {
+        if why == BOX_NOT_SEEN { Self::Unreadable } else { Self::Other { signature: String::new() } }
     }
 }
 
@@ -2681,8 +2728,26 @@ pub(crate) fn message_box_visible(screen: &str) -> bool {
 
 /// What is on the screen instead of the message box. `None` only when the box is positively seen.
 pub(crate) fn blocking_window(screen: &str) -> Option<BlockedWindow> {
-    (!message_box_visible(screen))
-        .then(|| detect_blocked_window(screen).unwrap_or(BlockedWindow::Unrecognised))
+    (!message_box_visible(screen)).then(|| {
+        detect_blocked_window(screen).or_else(|| menu_window(screen)).unwrap_or(BlockedWindow::Unrecognised)
+    })
+}
+
+/// A menu that `detect_blocked_window` does not describe: numbered options without a footer, for example.
+/// A message box that holds somebody's numbered draft takes no message, but it is no window.
+fn menu_window(screen: &str) -> Option<BlockedWindow> {
+    let lines = screen_tail(screen);
+    if !dialog_visible(screen) || boxed(&lines).is_some() {
+        return None;
+    }
+    // The options name it, without the mark that moves with the selection.
+    let options: Vec<String> = lines
+        .iter()
+        .filter(|line| is_option(line))
+        .map(|line| prompt_probe(line.trim_start_matches(['❯', '›', '▸', '▶', '→', '>', '│', ' '])))
+        .collect();
+    let last = &options[options.len().saturating_sub(4)..];
+    Some(BlockedWindow::Other { signature: format!("menu|{}", last.join("|")) })
 }
 
 fn dialog_visible(screen: &str) -> bool {
@@ -3269,10 +3334,77 @@ mod tests {
             "› Ask Codex to do anything\n\n  GPT-6.3 default · /srv/example\n".to_owned(),
             "╭──────────────────────╮\n│ >   Type your message │\n╰──────────────────────╯\n  ~/work   gemini-4-pro\n".to_owned(),
             "▀▀▀▀▀▀▀▀\n >   Type your message or @path/to/file\n▄▄▄▄▄▄▄▄\n  ~/work   gemini-4-pro\n".to_owned(),
+            // A working session: numbered output, its plan, a queued message, and the footer below the box.
+            format!("● Found:\n  1. one\n  2. two\n\n✻ Working… (2m 3s · ↓ 4.1k tokens · esc to interrupt)\n  ⎿  ◻ 1. Read the code\n     ◻ 2. Write the tests\n\n❯ also check the footer\n\n{RULE}\n❯ Press up to edit queued messages\n{RULE}\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt\n"),
+            // The plan below the box.
+            format!("{RULE}\n❯ \n{RULE}\n  3 tasks (1 done, 2 open)\n  ◼ Read the code\n  ◻ Write the tests\n"),
+            // A narrow terminal: a name in the upper border, the footer on three lines.
+            "✻ Working…\n  (esc to\n  interrupt)\n─── sub ─\n❯ \n─────────\n  ⏵⏵ auto mode on\n  (shift+tab to\n  cycle)\n".to_owned(),
         ];
         for screen in &boxes {
             assert_eq!(blocking_window(screen), None, "message box not seen:\n{screen}");
         }
+    }
+
+    #[test]
+    fn only_a_menu_that_is_seen_is_called_a_window() {
+        for screen in [
+            SETUP_OFFER.to_owned(),
+            format!("{RULE}\n Which database?\n ❯ 1. Postgres\n   2. SQLite\n{RULE}\n Enter to select · ↑/↓ to navigate · Esc to cancel\n"),
+            "╭──────────────╮\n│ Trust folder?│\n│ ❯ 1. Yes     │\n│   2. No      │\n╰──────────────╯\n".to_owned(),
+        ] {
+            assert!(blocking_window(&screen).is_some_and(|window| window.is_window()), "{screen}");
+        }
+        // Its signature stays the same while the selection moves.
+        let at = |first: &str, second: &str| {
+            let screen = format!("{RULE}\n Which one?\n {first} 1. Postgres\n {second} 2. SQLite\n");
+            blocking_window(&screen).unwrap()
+        };
+        assert_eq!(at("❯", " "), at(" ", "❯"));
+        // Nothing may be typed here either, but no window was seen: a numbered draft, a loading panel, no screen.
+        for screen in [
+            format!("{RULE}\n❯ 1. first point\n  2. second point\n{RULE}\n  ? for shortcuts\n"),
+            format!("{RULE}\n  Scanning your projects\n\n  Reading 12 files\n"),
+            String::new(),
+        ] {
+            assert_eq!(blocking_window(&screen), Some(BlockedWindow::Unrecognised), "{screen}");
+        }
+        for window in [BlockedWindow::Unrecognised, BlockedWindow::Unreadable] {
+            assert!(!window.is_window());
+            assert!(matches!(window.refusal(), Failure::Rejected(kind, why)
+                if kind == "blocked" && why == BOX_NOT_SEEN && BlockedWindow::of_refusal(&why) == BlockedWindow::Unreadable));
+        }
+        assert!(BlockedWindow::of_refusal(WINDOW_OPEN).is_window());
+    }
+
+    #[tokio::test]
+    async fn a_screen_that_cannot_be_read_at_first_is_looked_at_again_before_anything_is_typed() {
+        let torn = || ("terminal.read", json!({"text": "", "complete": false}));
+        let (result, calls) = scripted_send(
+            vec![
+                torn(),
+                torn(),
+                ("terminal.read", json!({"text": ">\n", "complete": true})),
+                ("terminal.send", json!({"status": "working", "started": true, "turn": 3})),
+            ],
+            Duration::ZERO,
+            |_| true,
+        )
+        .await;
+        let delivery = result.unwrap();
+        assert_eq!((delivery.started, delivery.blocked_before_send), (Some(true), false));
+        assert_eq!(typed(&calls), 1);
+
+        // The next look shows a dialog: that is the answer, and nothing is typed.
+        let menu = format!("{RULE}\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n  Enter to confirm · Esc to cancel\n");
+        let (result, calls) = scripted_send(
+            vec![torn(), ("terminal.read", json!({"text": menu, "complete": true}))],
+            Duration::ZERO,
+            |_| true,
+        )
+        .await;
+        assert!(result.unwrap().blocked_window.is_some_and(|window| window.is_window()));
+        assert_eq!(typed(&calls), 0);
     }
 
     #[tokio::test]
@@ -5054,7 +5186,8 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
             json!({"error": {"message": "read failed", "data": {"kind": "unavailable"}}}),
             json!({"text": AUTO_MODE_SETUP_SCREEN, "complete": false}),
         ] {
-            let (result, calls) = scripted_send(vec![("terminal.read", read_reply)], Duration::ZERO, |_| true).await;
+            let looks = vec![("terminal.read", read_reply); LOOKS.len()];
+            let (result, calls) = scripted_send(looks, Duration::ZERO, |_| true).await;
             let delivery = result.unwrap();
             assert!(delivery.blocked_before_send);
             assert_eq!(delivery.blocked_window, Some(BlockedWindow::Unreadable));

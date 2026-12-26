@@ -254,16 +254,17 @@ private struct ShowDetailsItemBody: View {
     let store: AppStore
     var body: some View {
         let visible = windowVisibility ?? store.showInfo
-        Button("Details", systemImage: "sidebar.right") {
+        Button {
             store.toggleDetails(
                 source: "show_details_button",
                 fallbackCompact: compact,
                 fallbackVisible: windowVisibility,
                 bot: store.workspaceSelection.untrackedSelectedBot
             )
-        }
-            .buttonStyle(.appleSecondary).fixedSize()
-            .help(visible ? "Hide details (⇧⌘I)" : "Show details (⇧⌘I)")
+        } label: { Image(systemName: "sidebar.right") }
+            .buttonStyle(.appleIcon(active: visible)).fixedSize()
+            .help(L10n.tr("Show or Hide Details") + " (" + AppCommand.toggleInfo.shortcutText + ")")
+            .accessibilityLabel(L10n.tr("Details"))
             .accessibilityValue(visible ? "Expanded" : "Collapsed")
             .accessibilityIdentifier("chat.showDetails")
             .chromeProbe("chat_details")

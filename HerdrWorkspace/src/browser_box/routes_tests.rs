@@ -64,6 +64,11 @@ async fn fake_door(stream: TcpStream) {
 }
 
 async fn rig(name: &str, enabled: bool) -> Rig {
+    rig_with(name, enabled, "", |_| {}).await
+}
+
+/// `docker` goes into the fake container CLI; `change` sees the server's boxes before it starts.
+async fn rig_with(name: &str, enabled: bool, docker: &str, change: impl FnOnce(&mut Boxes)) -> Rig {
     let (journal_dir, history) = journal(&[name]);
     let cli = tempfile::tempdir().unwrap();
     let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -73,13 +78,15 @@ async fn rig(name: &str, enabled: bool) -> Rig {
             tokio::spawn(fake_door(stream));
         }
     });
-    let bin = fake_cli(cli.path(), door_port, "");
+    let bin = fake_cli(cli.path(), door_port, docker);
     let data = history.file().parent().unwrap().to_path_buf();
     if enabled {
         crate::browser_box::runtime::initialize_workspace(&data).unwrap();
         save(&data, &Settings { enabled: true, rootful_ok: true, daemon: crate::browser_box::runtime::fixture_daemon(), ..Settings::default() }).unwrap();
     }
-    let boxes = Arc::new(Boxes::with_folders(vec![bin]));
+    let mut boxes = Boxes::with_folders(vec![bin]);
+    change(&mut boxes);
+    let boxes = Arc::new(boxes);
     // The first run of a freshly written script can be slow on a busy Mac; find it up front.
     assert!(boxes.runtime().await.is_some());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -387,6 +394,78 @@ async fn the_server_setting_turns_on_and_off() {
     assert_eq!((code, off["enabled"].clone()), (200, json!(false)));
     assert_eq!(off["allow_lan_endpoints"], list);
     assert_eq!(rig.get(&format!("/api/browser-boxes/{}", rig.bot)).await.1["state"], "off");
+}
+
+/// Asks for the status until `done` holds.
+async fn until(rig: &Rig, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let status = rig.get("/api/browser-box").await.1;
+        if done(&status) {
+            return status;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{status}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A Docker without the pinned image, whose pull ends once `<its folder>/go` exists.
+const NO_IMAGE: &str = r#"here="$(dirname "$0")"
+if [ "$1 $2" = "image inspect" ] && [ ! -e "$here/pulled" ]; then echo 'No such image' >&2; exit 1; fi
+if [ "$1" = pull ]; then while [ ! -e "$here/go" ]; do sleep 0.05; done; touch "$here/pulled"; exit 0; fi"#;
+
+#[tokio::test]
+async fn two_requests_make_one_job_and_a_bot_makes_none() {
+    let rig = rig_with("ab", false, NO_IMAGE, |boxes| {
+        boxes.host.mac = true;
+        boxes.image = crate::browser_box::IMAGE.into();
+    }).await;
+    let url = rig.url("/api/browser-box/install");
+    // A bot's programs never get the access token (`TOKEN_ENV` is taken from their environment).
+    let nobody = rig.http.post(&url).header("origin", rig.origin())
+        .header("content-type", "application/json").body("{}").send().await.unwrap();
+    assert_eq!(nobody.status().as_u16(), 401);
+    let before = rig.get("/api/browser-box").await.1;
+    assert_eq!((&before["install_job"], &before["enabled"]), (&Value::Null, &json!(false)));
+    assert_eq!(rig.post("/api/browser-box/install", json!({"force":true})).await.0, 422);
+
+    let (one, two) = tokio::join!(rig.post("/api/browser-box/install", json!({})), rig.post("/api/browser-box/install", json!({})));
+    for (code, status) in [one, two] {
+        assert_eq!((code, &status["install_job"]["state"]), (202, &json!("running")), "{status}");
+    }
+    let pulling = until(&rig, |status| status["install_job"]["total_bytes"].as_u64().is_some_and(|bytes| bytes > 500_000_000)).await;
+    assert_eq!((&pulling["install_job"]["step"], &pulling["enabled"]), (&json!("download"), &json!(false)));
+    // The switch waits its turn, both ways.
+    for enabled in [true, false] {
+        let (code, busy) = rig.post("/api/browser-box", json!({"enabled":enabled})).await;
+        assert_eq!((code, &busy["error"]), (409, &json!(crate::browser_box::install::BUSY)));
+    }
+    std::fs::write(rig._cli.path().join("bin/go"), "").unwrap();
+    let done = until(&rig, |status| status["install_job"]["state"] != "running").await;
+    assert_eq!((&done["install_job"]["state"], &done["enabled"]), (&json!("done"), &json!(true)), "{done}");
+    assert_eq!(done["install_job"]["done_bytes"], done["install_job"]["total_bytes"]);
+    let log = std::fs::read_to_string(rig._cli.path().join("log")).unwrap();
+    assert_eq!(log.lines().filter(|line| line.starts_with("pull ")).count(), 1);
+    // Turned off, the finished job says nothing any more.
+    assert_eq!(rig.post("/api/browser-box", json!({"enabled":false})).await.1["install_job"], Value::Null);
+}
+
+#[tokio::test]
+async fn the_plain_switch_shows_the_images_download_too() {
+    let rig = rig_with("ab", false, NO_IMAGE, |boxes| boxes.image = crate::browser_box::IMAGE.into()).await;
+    let daemon = rig.get("/api/browser-box").await.1["daemon"].clone();
+    let turned = rig.post("/api/browser-box", json!({"enabled":true,"allow_rootful":true,"daemon":daemon}));
+    let watched = async {
+        let status = until(&rig, |status| status["install_job"]["step"] == "download").await;
+        assert_eq!((&status["install_job"]["state"], &status["install_job"]["done_bytes"]), (&json!("running"), &json!(0)));
+        std::fs::write(rig._cli.path().join("bin/go"), "").unwrap();
+    };
+    let ((code, on), ()) = tokio::join!(turned, watched);
+    assert_eq!((code, &on["enabled"], &on["install_job"]["state"]), (200, &json!(true), &json!("done")));
+    // A server that is no Mac installs no Docker.
+    let (code, refused) = rig.post("/api/browser-box/install", json!({})).await;
+    assert_eq!(code, 409);
+    assert!(refused["error"].as_str().unwrap().contains("does not install Docker on this kind of server"));
 }
 
 #[tokio::test]

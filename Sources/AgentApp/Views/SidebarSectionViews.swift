@@ -11,50 +11,10 @@ enum SidebarSectionPrompt: Identifiable, Equatable {
     }
 }
 
-/// A section's header: the whole line folds and unfolds it, with no animation. Folded, it shows how many chats it holds
-/// and a dot when one is unread. The menu renames, moves and deletes the section (Unsectioned has none of these).
-struct SidebarSectionHeader: View {
-    @EnvironmentObject private var store: AppStore
-    let bucket: SidebarLayout.Bucket
-    let askRename: (UUID) -> Void
-    let askDelete: (UUID) -> Void
-
-    var body: some View {
-        let count = bucket.chats.count
-        Button { store.setSidebarSectionCollapsed(bucket.id, !bucket.isCollapsed) } label: {
-            HStack(spacing: 6) {
-                Image(systemName: bucket.isCollapsed ? "chevron.right" : "chevron.down").font(.system(size: 9, weight: .semibold))
-                    .frame(width: 10).accessibilityHidden(true)
-                Text(bucket.name).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.tail)
-                Spacer(minLength: 4)
-                if bucket.isCollapsed {
-                    Text("\(count)").font(.system(size: 10).monospacedDigit()).foregroundStyle(AppColor.secondaryText)
-                    if bucket.hasUnread { SidebarStatusDot(unread: true) }
-                }
-            }.foregroundStyle(.secondary).padding(.horizontal, SidebarMetrics.rowPadding).frame(height: SidebarMetrics.sectionHeader).contentShape(Rectangle())
-        }.buttonStyle(.plain)
-            .help(bucket.isCollapsed ? L10n.tr("Show %@", bucket.name) : L10n.tr("Hide %@", bucket.name))
-            .accessibilityLabel(count == 1 ? L10n.tr("%@, 1 chat", bucket.name) : L10n.tr("%@, %lld chats", bucket.name, count))
-            .accessibilityValue(bucket.isCollapsed ? Text(verbatim: "folded") : Text(verbatim: "open"))
-            .accessibilityAddTraits(.isHeader)
-            .contextMenu {
-                if let id = bucket.id {
-                    let index: Int? = store.sidebar.sections.firstIndex { $0.id == id }
-                    Button(L10n.tr("Rename…"), systemImage: "pencil") { askRename(id) }
-                    Button(L10n.tr("Move Up"), systemImage: "arrow.up") { store.moveSidebarSection(id, by: -1) }.disabled(index == nil || index == 0)
-                    Button(L10n.tr("Move Down"), systemImage: "arrow.down") { store.moveSidebarSection(id, by: 1) }
-                        .disabled(index == nil || index == store.sidebar.sections.count - 1)
-                    Divider()
-                    Button(L10n.tr("Delete Section…"), systemImage: "trash", role: .destructive) { askDelete(id) }
-                }
-            }
-    }
-}
-
 /// The quiet line under a header whose section holds no chats yet.
 struct SidebarEmptySectionLine: View {
     var body: some View {
-        Text(L10n.tr("No chats yet")).font(.system(size: 12)).foregroundStyle(.tertiary)
+        Text(L10n.tr("No chats yet")).font(.system(size: 12)).foregroundStyle(AppColor.quietText)
             .padding(.horizontal, SidebarMetrics.rowPadding).frame(height: 24, alignment: .leading)
     }
 }

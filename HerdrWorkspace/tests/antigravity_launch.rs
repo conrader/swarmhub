@@ -47,7 +47,8 @@ fn journal_with_launch(root: &Path, helper: bool) {
             session_usage TEXT,
             codex_session_model TEXT,
             launch_runtime TEXT DEFAULT '{}',
-            launch_template TEXT DEFAULT 'swarmhub-antigravity'
+            launch_template TEXT DEFAULT 'swarmhub-antigravity',
+            parent_bot_id TEXT
         );
         CREATE UNIQUE INDEX journal_reply_event ON journal(reply_for, event_key) WHERE event_key IS NOT NULL;
         CREATE TABLE helpers(launch INTEGER);
@@ -260,8 +261,17 @@ fn review_helper_runs_in_sanitized_dir_without_auto_permissions() {
     assert!(!launched.args.iter().any(|a| a == "--dangerously-skip-permissions"));
     assert!(!review_dir.join(".agents").exists());
 
-    // When registered as a --review helper in bot_state, launch fail-closed read-only without prompts.
+    // When registered as a --review helper with its model and checkout, launch fail-closed read-only without prompts.
     let db = rusqlite::Connection::open(root.path().join("journal")).unwrap();
+    db.execute_batch(
+        r#"CREATE TABLE codex_quota(reading TEXT);
+           ALTER TABLE helpers ADD COLUMN template TEXT;
+           ALTER TABLE helpers ADD COLUMN model TEXT;
+           UPDATE helpers SET is_review=1, template='swarmhub-antigravity', model='gemini-4-neon-high';
+           UPDATE journal SET launch_runtime=
+             '{"harness":"Antigravity CLI","model":"gemini-4-neon-high","model_id":"gemini-4-neon-high"}';"#,
+    )
+    .unwrap();
     db.execute("INSERT INTO bot_state(key,value) VALUES (?1,'1')", [format!("review_helper:{KEY}")]).unwrap();
     db.execute("INSERT INTO bot_state(key,value) VALUES (?1,'fp')", [format!("review_check:{KEY}")]).unwrap();
     db.execute("INSERT INTO bot_state(key,value) VALUES (?1,?2)", [format!("review_dir:{KEY}"), review_dir.to_string_lossy().into_owned()]).unwrap();
@@ -377,7 +387,7 @@ fn global_helper_hook_command_is_noop_outside_helpers_and_captures_helper_replie
     let launched = parse_launch(run_antigravity(root.path(), &project_dir).output().unwrap());
     let hooks_path = root.path().join(".gemini/config/hooks.json");
     let hooks: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
-    let session_cmd = hooks["swarmhub-helper-reply"]["UserPromptSubmit"][0]["command"]
+    let session_cmd = hooks["swarmhub-helper-reply"]["SessionStart"][0]["command"]
         .as_str()
         .unwrap();
     let stop_cmd = hooks["swarmhub-helper-reply"]["Stop"][0]["command"]
@@ -397,7 +407,7 @@ fn global_helper_hook_command_is_noop_outside_helpers_and_captures_helper_replie
         assert_eq!(String::from_utf8(noop.stdout).unwrap().trim(), "{}");
     }
 
-    // Helper session: UserPromptSubmit invokes swarmhub-herdr antigravity-session and binds the conversation.
+    // Helper session: SessionStart invokes swarmhub-herdr antigravity-session and binds the conversation.
     let session_payload = json!({
         "conversationId": CONVERSATION,
         "workspacePaths": [&project_dir],

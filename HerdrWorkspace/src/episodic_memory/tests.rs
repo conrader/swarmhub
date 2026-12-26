@@ -16,13 +16,13 @@ use std::{
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn temp_history() -> (TempDir, History) {
+pub(super) fn temp_history() -> (TempDir, History) {
     let dir = TempDir::new().expect("tempdir");
     let history = History::open_at(&dir.path().join("data")).expect("open history");
     (dir, history)
 }
 
-fn insert_bot(db: &Connection, id: &str, name: &str, agent_name: &str) {
+pub(super) fn insert_bot(db: &Connection, id: &str, name: &str, agent_name: &str) {
     db.execute(
         "INSERT INTO bots (id, name, agent_name, template, model, instructions, created_ms, updated_ms)
          VALUES (?1, ?2, ?3, 'claude', 'sonnet', 'be helpful', 1000, 1000)",
@@ -31,7 +31,7 @@ fn insert_bot(db: &Connection, id: &str, name: &str, agent_name: &str) {
     .expect("insert bot");
 }
 
-fn insert_launch(
+pub(super) fn insert_launch(
     db: &Connection,
     launch_key: &str,
     core_id: &str,
@@ -50,7 +50,7 @@ fn insert_launch(
     db.last_insert_rowid()
 }
 
-fn insert_reply(
+pub(super) fn insert_reply(
     db: &Connection,
     launch_key: &str,
     core_id: &str,

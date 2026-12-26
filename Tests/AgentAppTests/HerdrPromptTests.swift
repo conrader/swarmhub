@@ -166,7 +166,7 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         try await first.calls.wait { $0.contains("send:First") }
         #expect(original.send(text: "Second"))
         if cause == .helper {
-            bridge.helper(answered: false)
+            bridge.move()
             await first.fail(HerdrClient.BusySession(core: "c", ref: .init(address: "t7", createdMs: 9), waitingForModelSwitch: true))
         } else if cause == .busy {
             bridge.move()
@@ -186,10 +186,11 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         }
         var restored = reopen()
         restored.resumeRestoredNextMessages()
-        let waitingFor = switch cause { case .helper: "waiting for helper"; case .busy: "working"; case .prompt: "blocked" }
+        let waitingFor = cause == .prompt ? "blocked" : "working"
         try await bridge.workspaceReads.wait { $0.contains(waitingFor) }
         #expect(next.calls.all.isEmpty && restored.turns.nextMessages.count == 2)
-        if cause == .helper { bridge.helper(answered: true) } else { bridge.ready() }
+        // A helper that still works holds nothing up: the messages go as soon as the bot itself is idle.
+        if cause == .helper { bridge.helper(answered: false) } else { bridge.ready() }
         try await next.calls.wait { $0.contains("send:First") }
         restored.resumeRestoredNextMessages()
         restored.sendQueuedNextMessage()
@@ -846,4 +847,19 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
     moved.address = "http://127.0.0.1:4567"
     store.saveHerdrServer(moved, token: "changed")
     #expect(store.approvals(for: bot, in: group, inboxes: inboxes).isEmpty)
+}
+
+/// A pasted code is typed into the AI's own program, so it must be one plain word: nothing in it may press a key.
+@Test func aSignInCodeIsOnePlainWord() {
+    #expect(AISignInSheet.code(from: "  abc#DEF-123_x\n") == "abc#DEF-123_x")
+    for text in ["", "  \n", "two words", "a\nb", "a\u{1b}[A", "a\rb", "a\tb", "ko\u{0142}o", String(repeating: "a", count: 4097)] { #expect(AISignInSheet.code(from: text) == nil) }
+    #expect(AISignInSheet.hint(code: true) != AISignInSheet.hint(code: false))
+}
+
+/// A code opens an account: the sheet and what types it write it to no log, setting or error text.
+@Test func aSignInCodeIsNeitherLoggedNorStored() throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let source = try String(contentsOf: root.appending(path: "Sources/AgentApp/Views/HerdrTerminalSheet.swift"), encoding: .utf8)
+    for word in ["print(", "NSLog", "Logger", "os_log", "UserDefaults", "AppStorage", "SceneStorage", "UIClickDiagnostics"] { #expect(!source.contains(word), "\(word)") }
+    #expect(source.contains("SecureField(L10n.tr(\"Code from the page\"), text: $entered)") && source.contains("arguments: [\"line\": line]"))
 }

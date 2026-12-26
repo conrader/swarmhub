@@ -116,7 +116,7 @@ struct WorkspaceApprovalReader: ViewModifier {
     private var targets: [Target] {
         guard store.launchWorkEnabled else { return [] }
         let servers = store.herdrServers
-        let frequent = store.showOnlyAttention || store.showingActivity || store.anyTurnRunning
+        let frequent = store.showOnlyAttention || store.place == .activity || store.anyTurnRunning
         var byServer: [String: Target] = [:]
         func add(_ bot: Bot, _ group: GroupChat? = nil) {
             guard bot.backend == .herdr, !bot.isReadOnlyArchive else { return }
@@ -139,7 +139,7 @@ struct WorkspaceApprovalReader: ViewModifier {
         }
         return servers.compactMap { server in
             guard var target = byServer[server.id] else { return nil }
-            target.deferred = server.kind == .ssh && !store.showOnlyAttention && !store.showingActivity
+            target.deferred = server.kind == .ssh && !store.showOnlyAttention && store.place != .activity
                 && !foreground.contains(server.id) && !store.herdrTunnels.isOpen(server.id)
             return target
         }

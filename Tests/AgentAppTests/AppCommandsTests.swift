@@ -48,9 +48,7 @@ import Testing
         store.presentError("Could not connect to the server.", reason: .connection)
         #expect(store.connectionNotice != nil)
         AppCommand.activity.performWorkspaceAction(in: store)
-        #expect(store.showingActivity)
-        #expect(!AppCommand.nextChat.isEnabled(in: store))
-        store.showingActivity = false
+        #expect(store.place == .activity && AppCommand.nextChat.isEnabled(in: store), "Activity is beside the chats, not over them")
         AppCommand.nextChat.performWorkspaceAction(in: store)
         #expect(store.selectedBot === second)
         AppCommand.quickSwitcher.performWorkspaceAction(in: store)
@@ -75,6 +73,22 @@ import Testing
         AppCommand.toggleInfo.performWorkspaceAction(in: store, windowWidth: 1120)
         #expect(!store.showsInfo(at: 1120))
         #expect(!store.showsInfo(at: 984))
+    }
+
+    /// The Workspace menu is gone: each of its entries is a command, so it stands in the menu bar and in the quick switcher.
+    @Test func everythingFromTheWorkspaceMenuIsReachable() {
+        let store = store()
+        store.bots = [Bot(name: "Atlas", backend: .herdr)]
+        for command in [AppCommand.settings, .activity, .usage, .recordings] {
+            #expect(command.isEnabled(in: store))
+            #expect(QuickSwitcherModel.items(in: store, query: command.title).contains { $0.target == .command(command) }, "\(command)")
+        }
+        store.sidebarHidden = true
+        AppCommand.usage.performWorkspaceAction(in: store, windowWidth: 1_280)
+        #expect(store.sidebarPanel == .usage && !store.sidebarHidden, "It opens beside the list, so the list comes back")
+        AppCommand.recordings.performWorkspaceAction(in: store, windowWidth: 1_280)
+        #expect(store.sidebarPanel == .recordings)
+        #expect(SettingsLayout.Pane.updates.rawValue == "Software Update", "Updates stand in Settings")
     }
 
     @Test func appShortcutsDoNotCollide() {

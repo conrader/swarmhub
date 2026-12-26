@@ -57,7 +57,7 @@ Full capability breakdown: [docs/FEATURES.md](docs/FEATURES.md) · [swarmhub.org
 
 3. **Connect your own agents.** Install and sign in to Claude Code, Codex, Antigravity CLI (beta), or OpenCode on your Mac or a macOS/Linux SSH server. See [Set up your own bots](#set-up-your-own-bots) or the [interactive Setup Guide](https://swarmhub.org/setup/).
 
-4. **Enable Browser Box.** Turn it on and choose your **Browser bot** in **Settings → Servers → Browser Box** (supports OrbStack, Docker Desktop, and rootless Docker). On a Linux workspace server with rootless Docker you can also enable it from the CLI:
+4. **Let your bots use a browser (optional).** Choose **Set up** when the setup window offers it, or later in the main bot’s **Details → Desktop** or **Settings → Servers → Browser Box**. On a Mac, SwarmHub sets up what the browser needs by itself: no administrator password, and other programs are not changed. OrbStack, Docker Desktop, or rootless Docker is used if it is already there. The main bot gets the browser; you can choose another **Browser bot** in Settings. On a Linux workspace server with rootless Docker you can also enable it from the CLI:
 
    ```sh
    swarmhub-herdr service browser enable

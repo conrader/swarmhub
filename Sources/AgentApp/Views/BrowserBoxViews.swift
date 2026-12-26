@@ -1824,8 +1824,8 @@ private struct BrowserBoxContentBody: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
-            if model.state == .off {
-                BrowserBoxTurnOn(model: serverSwitch)
+            if model.state == .off || (model.state == .unknownBot && BrowserBoxTurnOn.showsSetup(serverSwitch)) {
+                BrowserBoxTurnOn(model: serverSwitch, server: server, store: store)
             } else if let state = model.state, state == .unavailable || state == .unknownBot {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppColor.caution)
@@ -1844,6 +1844,7 @@ private struct BrowserBoxContentBody: View {
                         .font(.caption).foregroundStyle(.red)
                 }
             }
+            if serverSwitch.justSetUp, model.state != .off { BrowserBoxSetup(model: serverSwitch, server: server, store: store) }
             BrowserBoxSwitchNotes(model: serverSwitch)
             if let problem = model.problem, !showsDisconnectedCard {
                 Label(problem, systemImage: "exclamationmark.circle.fill")
@@ -1851,6 +1852,15 @@ private struct BrowserBoxContentBody: View {
             }
         }
         .browserBoxRootfulQuestion(serverSwitch)
+        .browserBoxInstall(serverSwitch, on: server, in: store)
+        // The same one-click setup as in Settings, and one asked for elsewhere shows here too. The server does not know
+        // a new bot before its first message (`unknownBot`); its browser can be set up all the same.
+        .task(id: model.state == .off || model.state == .unknownBot) {
+            guard model.state == .off || model.state == .unknownBot else { return }
+            serverSwitch.client = model.client
+            serverSwitch.installPlace = BrowserBoxSwitch.installPlace(for: server)
+            await serverSwitch.readOffer()
+        }
         // Read the bot's box at once when the server's box was just turned on, instead of at the next poll.
         .onChange(of: serverSwitch.status?.enabled) { _, on in if on == true { Task { await model.refresh() } } }
         .task {

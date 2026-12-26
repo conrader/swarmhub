@@ -11,6 +11,10 @@ fn claude(root: &Path) -> Command {
     fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
     let workspace = root.join("bot workspace");
     fs::create_dir_all(&workspace).unwrap();
+    // A launch that the journal does not know is refused.
+    if !root.join("journal").exists() {
+        journal_of(root, "agent-1");
+    }
     let mut command = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"));
     command
         .env_clear()
@@ -100,9 +104,9 @@ fn claude_manual_launch_uses_the_core_session_state_directory() {
 
     let (settings, args) = launch(&mut command);
     expect_read_only_attachments(&settings, &files);
-    assert_eq!(args[0], "--mcp-config");
-    assert_eq!(args[2], "--settings");
-    assert_eq!(&args[4..], ["--model", "haiku", "--permission-mode", "plan"]);
+    assert_eq!(&args[..2], ["--no-chrome", "--mcp-config"]);
+    assert_eq!(args[3], "--settings");
+    assert_eq!(&args[5..], ["--permission-mode", "plan"]);
     assert!(settings["permissions"].get("defaultMode").is_none());
     assert!(settings["sandbox"].get("enabled").is_none());
     assert!(settings["hooks"].get("PermissionRequest").is_some());
@@ -155,13 +159,24 @@ fn claude_launch_answers_settings_notices_only_with_agreement() {
 
 const KEY: &str = "0123456789abcdef0123456789abcdef";
 
-/// The least of a journal that says whose launch `KEY` is: a bot's agent, or (with `helper`) a helper.
-fn journal_with_launch(root: &Path, helper: bool) {
+/// The least of a journal in which `KEY` is a launch: of `agent`, and of no helper.
+fn journal_of(root: &Path, agent: &str) -> rusqlite::Connection {
     let db = rusqlite::Connection::open(root.join("journal")).unwrap();
     db.execute_batch(
-        "CREATE TABLE journal(id INTEGER PRIMARY KEY, launch_key TEXT, agent TEXT);
+        "CREATE TABLE journal(id INTEGER PRIMARY KEY, launch_key TEXT, agent TEXT, parent_bot_id TEXT);
          CREATE TABLE helpers(launch INTEGER, is_review INTEGER NOT NULL DEFAULT 0);
-         CREATE TABLE bots(id TEXT, name TEXT, agent_name TEXT, main INTEGER, template TEXT, model TEXT,
+         CREATE TABLE bot_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    )
+    .unwrap();
+    db.execute("INSERT INTO journal(id,launch_key,agent) VALUES(1,?1,?2)", [KEY, agent]).unwrap();
+    db
+}
+
+/// The same journal with its bots: the launch is of a bot's agent, or (with `helper`) of a helper.
+fn journal_with_launch(root: &Path, helper: bool) {
+    let db = journal_of(root, "jarvis-1a2b");
+    db.execute_batch(
+        "CREATE TABLE bots(id TEXT, name TEXT, agent_name TEXT, main INTEGER, template TEXT, model TEXT,
            instructions TEXT, projects TEXT, may_message INTEGER, takes_messages INTEGER, takes_initiative INTEGER,
            notifications INTEGER, noted_launch TEXT, read_through INTEGER, created_ms INTEGER, updated_ms INTEGER,
            removed_ms INTEGER);
@@ -173,11 +188,9 @@ fn journal_with_launch(root: &Path, helper: bool) {
     // What the bot read (`bots::BOT`) also selects from these two.
     db.execute_batch(
         "CREATE TABLE bot_fallback_off (bot TEXT PRIMARY KEY);
-         CREATE TABLE bot_revisions (bot TEXT PRIMARY KEY, revision INTEGER NOT NULL);
-         CREATE TABLE bot_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+         CREATE TABLE bot_revisions (bot TEXT PRIMARY KEY, revision INTEGER NOT NULL);",
     )
     .unwrap();
-    db.execute("INSERT INTO journal(id,launch_key,agent) VALUES(1,?1,'jarvis-1a2b')", [KEY]).unwrap();
     if helper {
         db.execute("INSERT INTO helpers(launch) VALUES(1)", []).unwrap();
     }
@@ -317,9 +330,11 @@ fn claude_launch_sets_root_pid_and_capture_claude_reply_ignores_mismatched_root_
             detail TEXT,
             at_ms INTEGER DEFAULT 1,
             reply_for TEXT,
-            event_key TEXT
+            event_key TEXT,
+            parent_bot_id TEXT
         );
-        CREATE TABLE helpers(launch INTEGER);
+        CREATE TABLE helpers(launch INTEGER, is_review INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE bot_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         INSERT INTO journal(id,launch_key,agent) VALUES(1,'0123456789abcdef0123456789abcdef','jarvis-1a2b');",
     )
     .unwrap();

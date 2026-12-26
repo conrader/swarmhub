@@ -289,7 +289,11 @@ extension AppStore {
                 } else { owner = row }
                 if owner === row, row.content.isEmpty, ToolActivity.isShown(tool.name), row.metadata["status"] != tool.name { row.metadata["status"] = tool.name }
                 var activity = owner.activity ?? ToolActivity()
+                let running = activity.steps.count(where: \.isRunning)
                 activity.apply(tool, at: now(), textOffset: owner.content.utf16.count)
+                if tool.phase != .started, activity.steps.count(where: \.isRunning) < running, activity.total > 0 {
+                    toolFinished(botID: bot.id)
+                }
                 if owner !== row, activity.current == nil { activity.finish(at: now()) }
                 if activity.total > 0 { owner.activity = activity; chatChanged() }
             case .steps(let steps):
@@ -298,7 +302,7 @@ extension AppStore {
                     if steps.isEmpty {
                         if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
                     } else {
-                        liveSteps[bot.id] = steps
+                        showLiveSteps(steps, botID: bot.id)
                     }
                     chatChanged()
                 }
@@ -367,6 +371,7 @@ extension AppStore {
                                        warn: Bool = true, alert: Bool = true) -> TurnOutcome {
         assistant.isStreaming = false
         assistant.streamingPlaceholder = nil
+        if conversation === bot { settleLivePlan(of: bot) }
         // The live "first tool" status ends with the turn.
         assistant.metadata["status"] = nil; assistant.metadata[TurnKey.reconnecting] = nil; assistant.metadata[TurnKey.agent] = nil
         herdrTurnStatus(nil, for: bot, in: conversation as? GroupChat)

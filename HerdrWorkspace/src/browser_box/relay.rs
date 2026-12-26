@@ -72,6 +72,10 @@ const WATCH_CANCEL: &str = "browser_watch_cancel";
 const GENERATE_PASSWORD: &str = "browser_generate_password";
 /// Blind Vault secret filler: fills an authorized Vault secret into visible password inputs.
 const FILL_VAULT_SECRET: &str = "browser_fill_vault_secret";
+/// Tool: make a key at a site and put it into Vault unseen.
+const VAULT_CAPTURE: &str = "browser_vault_capture";
+const NO_VAULT_CAPTURE_CHROME: &str =
+    "browser_vault_capture is only available in Browser Box. In the person's own Chrome the key would be shown to you.";
 const TOOK_BACK: &str = "You have the browser again; the person's take-over ended and they were told.";
 const WAITING_CLEARED: &str = "You have the browser again; the waiting-for-person hold ended.";
 const NOT_TAKEN: &str = "Nobody has taken over the browser; it is yours.";
@@ -390,10 +394,39 @@ fn fill_vault_secret_tool() -> Value {
     })
 }
 
+fn vault_capture_tool() -> Value {
+    json!({
+        "name": VAULT_CAPTURE,
+        "description": "Make an API key or token at a website and put it into SwarmHub Vault without anyone seeing it. Use this when the person asks for a key that a site shows once, instead of giving them steps. First fill in the form (key name, scopes) with the ordinary tools, but do NOT press the button that creates or reveals the key: give that button as 'press'. The server presses it, reads the new key itself and answers only with its length. The person then gets one card that saves the key and lets one bot use it, and that bot is woken with the result. If a key is already on the page, give only 'target'. If the site needs its Copy button, give that as 'press'. One key per call.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "New Vault name, such as SERVICE_API_KEY (letters, digits, underscores). A name that is already in Vault is refused." },
+                "for_bot": { "type": "string", "description": "The one bot that may use the key if the person agrees. Defaults to you." },
+                "label": { "type": "string", "description": "Short title for the person's card." },
+                "description": { "type": "string", "description": "What the key is for and what it may do. The person reads it. Never put a secret here." },
+                "press": { "type": "string", "description": "The button that creates, reveals or copies the key: a CSS selector, an element id, a name or the button's exact text. Snapshot refs such as e12 do not work here." },
+                "target": { "type": "string", "description": "The element that holds the key, or will hold it after the press: a CSS selector, an element id or a name. Needed only when the key is already shown or more than one new text appears." },
+                "wait_seconds": { "type": "integer", "minimum": 1, "maximum": super::vault_capture::WAIT_MOST, "description": "How long to wait for the key after the press (default 20)." },
+                "tab_index": { "type": "integer", "minimum": 0, "description": "Optional 0-based tab index (defaults to the active tab)." }
+            },
+            "required": ["name", "label", "description"],
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Capture a new key into Vault",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "openWorldHint": true
+        }
+    })
+}
+
 /// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back`,
 /// `browser_hand_to_person`, `browser_stage_file`, `browser_totp_code`, `browser_passkeys_list`,
-/// `browser_watch_page`, `browser_watch_cancel`, `browser_generate_password`, and
-/// `browser_fill_vault_secret` (once each).
+/// `browser_watch_page`, `browser_watch_cancel`, `browser_generate_password`, `browser_fill_vault_secret`, and
+/// `browser_vault_capture` (once each).
 fn with_take_back(mut result: Value) -> Value {
     if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
         tools.retain(|tool| !NOT_OFFERED.iter().any(|name| tool["name"] == *name));
@@ -423,6 +456,9 @@ fn with_take_back(mut result: Value) -> Value {
         }
         if !tools.iter().any(|tool| tool["name"] == FILL_VAULT_SECRET) {
             tools.push(fill_vault_secret_tool());
+        }
+        if !tools.iter().any(|tool| tool["name"] == VAULT_CAPTURE) {
+            tools.push(vault_capture_tool());
         }
     }
     result
@@ -674,6 +710,7 @@ struct ClientState {
     initialize: Option<Value>,
     initialized: Option<Value>,
     pending: HashMap<String, (Value, String)>,
+    discovered: bool,
     input_done: bool,
     incomplete_write: bool,
 }
@@ -688,12 +725,16 @@ impl ClientState {
         }
     }
 
+    fn request(line: &[u8]) -> Option<(Value, String)> {
+        let message: Value = serde_json::from_slice(line).ok()?;
+        let method = message.get("method")?.as_str()?;
+        let id = message.get("id").filter(|id| !id.is_null())?;
+        Some((id.clone(), method.to_string()))
+    }
+
     fn sending(&mut self, line: &[u8]) {
-        let message: Value = serde_json::from_slice(line).unwrap_or(Value::Null);
-        if let Some(method) = message.get("method").and_then(Value::as_str) {
-            if let Some(id) = message.get("id").filter(|id| !id.is_null()) {
-                self.pending.insert(id.to_string(), (id.clone(), method.to_string()));
-            }
+        if let Some((id, method)) = Self::request(line) {
+            self.pending.insert(id.to_string(), (id, method));
         }
     }
 
@@ -800,6 +841,12 @@ fn line_of(message: &Value) -> Vec<u8> {
     bytes
 }
 
+enum Connection {
+    Ready(ClientBridge),
+    End,
+    TimedOut(String),
+}
+
 /// Read stdin during both backoff and handshake. Unsent lines stay in order through a
 /// reconnect. An EOF with no queued input ends discovery immediately.
 async fn connect_with_retry(
@@ -810,18 +857,18 @@ async fn connect_with_retry(
     opening: &[u8],
     mut pause: Duration,
     deadline: Instant,
-) -> Result<Option<ClientBridge>, String> {
+) -> Result<Connection, String> {
     let retry = async {
         let mut why = NO_WORKSPACE.to_string();
         loop {
             let next = Instant::now() + pause;
             if next >= deadline {
                 sleep_until(deadline).await;
-                return Err(why);
+                return Ok(Connection::TimedOut(why));
             }
             sleep_until(next).await;
             if Instant::now() >= deadline {
-                return Err(why);
+                return Ok(Connection::TimedOut(why));
             }
             let attempt = async {
                 let socket = resolve().map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
@@ -834,11 +881,11 @@ async fn connect_with_retry(
             };
             let result = tokio::select! {
                 biased;
-                _ = sleep_until(deadline) => return Err(NO_ANSWER.into()),
+                _ = sleep_until(deadline) => return Ok(Connection::TimedOut(NO_ANSWER.into())),
                 result = attempt => result,
             };
             match result {
-                Ok(bridge) => return Ok(Some(bridge)),
+                Ok(bridge) => return Ok(Connection::Ready(bridge)),
                 Err(Opened::Refused(refused)) => return Err(refused),
                 Err(Opened::Unreachable(unreachable)) => why = unreachable,
             }
@@ -848,7 +895,7 @@ async fn connect_with_retry(
     tokio::pin!(retry);
     loop {
         if state.input_done && state.waiting.is_empty() {
-            return Ok(None);
+            return Ok(Connection::End);
         }
         tokio::select! {
             read = input.read_until(b'\n', &mut state.input_line), if !state.input_done => state.receive(read.map_err(|why| why.to_string())?),
@@ -909,7 +956,12 @@ async fn relay_client(
                         reply.clear();
                         continue;
                     }
-                    state.pending.remove(&id.to_string());
+                    if let Some((_, method)) = state.pending.remove(&id.to_string())
+                        && method == "tools/list" && message["result"]["tools"].is_array()
+                        && message.get("error").is_none()
+                    {
+                        state.discovered = true;
+                    }
                 }
                 output.write_all(&reply).and_then(|()| output.flush()).map_err(|why| why.to_string())?;
                 reply.clear();
@@ -974,8 +1026,29 @@ async fn run_client_at(
             opening.extend(line_of(initialized));
         }
         let deadline = recovery.unwrap_or_else(|| Instant::now() + budget);
-        let Some(bridge) = connect_with_retry(&resolve, key, &mut input, &mut state, &opening, pause, deadline).await? else {
-            break;
+        let bridge = match connect_with_retry(&resolve, key, &mut input, &mut state, &opening, pause, deadline).await? {
+            Connection::Ready(bridge) => bridge,
+            Connection::End => break,
+            Connection::TimedOut(why) if !state.discovered => return Err(why),
+            Connection::TimedOut(why) => {
+                // Expire the backlog, not the agent's established stdio session. Only
+                // fresh input starts another authenticated attempt. Attempted writes
+                // were already failed when the previous bridge disconnected.
+                for line in state.waiting.drain(..) {
+                    if let Some((id, method)) = ClientState::request(&line) {
+                        output.write_all(&line_of(&failed(&id, &method, &why)))
+                            .and_then(|()| output.flush()).map_err(|why| why.to_string())?;
+                    }
+                }
+                if state.input_done {
+                    break;
+                }
+                let read = input.read_until(b'\n', &mut state.input_line).await.map_err(|why| why.to_string())?;
+                state.receive(read);
+                recovery = None;
+                pause = Duration::ZERO;
+                continue;
+            }
         };
         if !state.waiting.is_empty() {
             recovery = Some(deadline);
@@ -1006,8 +1079,11 @@ async fn run_client_at(
 
 pub(super) fn lookup_for(history: crate::history::History, data: PathBuf) -> Lookup {
     Arc::new(move |key| {
-        let db = history.db().map_err(|_| super::UNREADABLE.to_string())?;
-        super::browser_bot_for_launch(&db, &data, key)
+        // Authorize each handshake against one committed snapshot without
+        // blocking the relay worker behind unrelated journal writes.
+        history
+            .read_snapshot(|db| Ok(super::browser_bot_for_launch(db, &data, key)))
+            .map_err(|_| super::UNREADABLE.to_string())?
     })
 }
 
@@ -1177,9 +1253,37 @@ pub(crate) async fn listen(w: Workspace) -> io::Result<()> {
         history: Some(w.history.clone()),
         vault: w.vault.clone(),
     };
-    serve_owned(listener, lookup, boxes, data, vault_ctx, Some(endpoint));
+    serve_owned(listener, lookup, boxes, data.clone(), vault_ctx, Some(endpoint));
+    if let Some(vault) = w.vault.clone() {
+        tokio::spawn(watch_captures(vault, w.history.clone(), data));
+    }
     Ok(())
 }
+
+/// Tells the bots about captured keys that were lost: those a restart ended, then those nobody decided on.
+async fn watch_captures(vault: crate::vault::Vault, history: crate::history::History, data: PathBuf) {
+    let mut first = true;
+    loop {
+        let (vault, history, data) = (vault.clone(), history.clone(), data.clone());
+        let ended = tokio::task::spawn_blocking(move || {
+            if first { vault.captures_lost(&history, &data) } else { vault.sweep_captures(&history, &data) }
+        })
+        .await;
+        match ended {
+            Ok(Ok(true)) => crate::bots::desk::kick(),
+            Ok(Ok(false)) => {}
+            // Tried again: the note on disk stays until its bots were told.
+            _ => {
+                tokio::time::sleep(CAPTURE_SWEEP).await;
+                continue;
+            }
+        }
+        first = false;
+        tokio::time::sleep(CAPTURE_SWEEP).await;
+    }
+}
+
+const CAPTURE_SWEEP: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 pub(super) fn serve_on(listener: UnixListener, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf) {
@@ -1501,6 +1605,8 @@ fn only_blank_tab(reply: &Value) -> bool {
 /// A request sent to the box and not yet answered.
 struct Pending {
     held_tabs: bool,
+    /// Keeps a capture from starting while this call runs.
+    _flight: Option<super::vault_capture::Flight>,
     id: Value,
     method: String,
 }
@@ -1751,6 +1857,7 @@ impl Relay {
                 };
                 let mode = self.upstream.as_ref().map_or(Mode::Box, |up| up.mode);
                 let line = masked(mode, line);
+                let line = if self.boxes.capture.quiet(&self.bot) { super::vault_capture::hide_keys(line) } else { line };
                 let reply: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
                 if reply.get("method").is_none()
                     && let Some(id) = reply.get("id")
@@ -1760,6 +1867,12 @@ impl Relay {
                     self.boxes.touch(&self.bot);
                     if let Some(up) = self.upstream.as_mut() {
                         up.last_call = Instant::now();
+                    }
+                    // The key can have come back into view while the picture was taken.
+                    if super::vault_capture::has_picture(&reply)
+                        && let Some(why) = self.boxes.capture_shield(&self.data, &self.bot, true, false).await
+                    {
+                        return self.to_client(&tool_error(id, why)).await;
                     }
                     if request.held_tabs && only_blank_tab(&reply) {
                         return self.to_client(&tool_error(id,
@@ -1777,6 +1890,9 @@ impl Relay {
                         let sent = self.to_client(&reply).await;
                         return sent && (!self.pending.is_empty() || self.let_go_while_taken().await);
                     }
+                }
+                if self.boxes.capture.busy(&self.bot) {
+                    return true; // A log line or progress note could quote the page.
                 }
                 let sent = send_line(&mut self.write, &line).await.is_ok();
                 // A connection opened during a take-over (a tool list) is let go once nothing is owed.
@@ -2512,6 +2628,69 @@ impl Relay {
         json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
     }
 
+    /// Reads a new key from the page into the person's Vault card; the answer holds its length, never the key.
+    async fn handle_vault_capture(&self, id: &Value, message: &Value) -> Value {
+        use super::vault_capture::{How, WAIT_DEFAULT, WAIT_MOST, capture};
+        let Some(args) = message.pointer("/params/arguments").and_then(Value::as_object) else {
+            return tool_error(id, "'arguments' must be an object with 'name', 'label' and 'description'.");
+        };
+        let text = |key: &str| match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.trim().to_owned())),
+            Some(_) => Err(format!("'{key}' must be a non-empty string.")),
+        };
+        let parsed = (|| {
+            let need = |key: &str| text(key)?.ok_or_else(|| format!("'{key}' is required."));
+            let wait = match args.get("wait_seconds") {
+                None | Some(Value::Null) => WAIT_DEFAULT,
+                Some(value) => value.as_u64().filter(|s| (1..=WAIT_MOST).contains(s))
+                    .ok_or_else(|| format!("'wait_seconds' must be 1 to {WAIT_MOST}."))?,
+            };
+            let how = How {
+                press: text("press")?,
+                target: text("target")?,
+                tab_index: parse_tab_index(args)?,
+                wait: Duration::from_secs(wait),
+            };
+            if how.press.is_none() && how.target.is_none() {
+                return Err("Give 'press', the button that makes the key, or 'target', the element that holds it.".to_string());
+            }
+            Ok((need("name")?, text("for_bot")?, need("label")?, need("description")?, how))
+        })();
+        let (name, for_bot, label, description, how) = match parsed {
+            Ok(parsed) => parsed,
+            Err(why) => return tool_error(id, &why),
+        };
+        let (Some(vault), Some(history)) = (self.vault_ctx.vault.clone(), &self.vault_ctx.history) else {
+            return tool_error(id, "SwarmHub Vault is not configured on this server.");
+        };
+        let order = match vault.capture_order(history, &self.bot, for_bot.as_deref(), &name) {
+            Ok(order) => order,
+            Err(why) => return tool_error(id, &why),
+        };
+        let (boxes, data, bot) = (self.boxes.clone(), self.data.clone(), self.bot.clone());
+        // Its own task: once the button is pressed this must finish even if the agent goes away.
+        let done = tokio::spawn(async move {
+            let found = capture(&boxes, &data, &bot, &how).await?;
+            vault.capture_waits(&data, &order, &found.host, &label, &description, &found.value)?;
+            Ok::<_, String>(json!({
+                "captured": true,
+                "name": name,
+                "for_bot": order.for_bot(),
+                "host": found.host,
+                "length": found.value.len(),
+                "status": "waiting for the person",
+                "next": "The person has one card in Vault that saves the key and lets that bot use it. That bot is woken with the decision. Do not poll and do not show the key. Close the site's dialog now: screenshots stay off while the key is shown.",
+            }))
+        })
+        .await;
+        match done {
+            Ok(Ok(body)) => json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":body.to_string()}]}}),
+            Ok(Err(why)) => tool_error(id, &why),
+            Err(_) => tool_error(id, "The capture stopped unexpectedly. Look for a new key at the site and delete it."),
+        }
+    }
+
     /// Konrad's Pause in Chrome, in place of the box's take-over: every tool waits (a screenshot too, since the
     /// tab is his while paused), and `browser_take_back` asks him in the app to switch Pause off.
     fn take_over_chrome(&self, tool: &str) -> Option<Answer> {
@@ -2551,6 +2730,9 @@ impl Relay {
         }
         if tool == GENERATE_PASSWORD || tool == FILL_VAULT_SECRET {
             return refuse_with(NO_VAULT_FILL_CHROME);
+        }
+        if tool == VAULT_CAPTURE {
+            return refuse_with(NO_VAULT_CAPTURE_CHROME);
         }
         if !self.boxes.chrome.status().connected {
             return refuse_with(chrome::NOT_CONNECTED);
@@ -2746,6 +2928,9 @@ impl Relay {
                 }
                 return self.to_client(&tool_error(id, &why)).await;
             }
+            if self.boxes.capture.busy(&self.bot) {
+                return self.to_client(&tool_error(id, super::vault_capture::BUSY)).await;
+            }
         }
         // Read once per tool call, and only there: the gate below and the connection (`reconnect`) use this one
         // reading, so a call never mixes the box's gating with a Chrome upstream. A mode that cannot be read
@@ -2825,6 +3010,17 @@ impl Relay {
                 let reply = self.handle_fill_vault_secret(id, &message).await;
                 return self.to_client(&reply).await;
             }
+            if mode == Mode::Box && tool == VAULT_CAPTURE {
+                let reply = self.handle_vault_capture(id, &message).await;
+                return self.to_client(&reply).await;
+            }
+            if mode == Mode::Box {
+                let to_file = message.pointer("/params/arguments/filename").is_some_and(|name| !name.is_null());
+                let picture = super::vault_capture::is_picture(&tool);
+                if let Some(why) = self.boxes.capture_shield(&self.data, &self.bot, picture, to_file).await {
+                    return self.to_client(&tool_error(id, why)).await;
+                }
+            }
             if mode == Mode::Box
                 && tool == TOTP_CODE
             {
@@ -2888,7 +3084,15 @@ impl Relay {
                     | WATCH_CANCEL
                     | GENERATE_PASSWORD
                     | FILL_VAULT_SECRET
+                    | VAULT_CAPTURE
             ) {
+                return true;
+            }
+            // Nobody hears an answer to this, so nothing is lost: no unseen picture or file around a captured key.
+            if self.boxes.capture.busy(&self.bot)
+                || super::vault_capture::is_picture(tool)
+                || message.pointer("/params/arguments/filename").is_some()
+            {
                 return true;
             }
             // Only a live connection in the current mode can accept a notification.
@@ -2961,6 +3165,14 @@ impl Relay {
         };
         let held_tabs = wait.is_some()
             && is_tabs_list_call(message["params"]["name"].as_str().unwrap_or_default(), &message);
+        let flight = if method == "tools/call" {
+            match self.boxes.capture.enter(&self.bot) {
+                Ok(flight) => Some(flight),
+                Err(why) => return self.to_client(&tool_error(&id, &why)).await,
+            }
+        } else {
+            None
+        };
         let mut why = String::new();
         // A write that fails finds a box that went away: one fresh connection is tried.
         for _ in 0..2 {
@@ -2976,7 +3188,7 @@ impl Relay {
             };
             if sent {
                 self.upstream.as_mut().unwrap().last_call = Instant::now();
-                self.pending.insert(id.to_string(), Pending { held_tabs, id: id.clone(), method: method.clone() });
+                self.pending.insert(id.to_string(), Pending { held_tabs, _flight: flight, id: id.clone(), method: method.clone() });
                 if method == "tools/call" {
                     self.boxes.touch(&self.bot);
                 }

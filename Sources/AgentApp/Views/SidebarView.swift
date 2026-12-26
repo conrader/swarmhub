@@ -3,11 +3,6 @@ import SwiftUI
 /// Primary navigation stays fixed above the conversation list.
 struct SidebarView: View {
     @Environment(\.openSettings) private var openSettings
-    private enum WorkspacePopover: Int, Identifiable {
-        case recordings, usage
-        var id: Int { rawValue }
-    }
-    @State private var popover: WorkspacePopover?
     @EnvironmentObject private var store: AppStore
     @Environment(\.openWindow) private var openWindow
     @Binding var selection: Bot?
@@ -24,9 +19,13 @@ struct SidebarView: View {
             if store.grokBotPresent {
                 Button(L10n.tr("Import from Grok Bot…"), systemImage: "tray.and.arrow.down") { store.openSetup(openWindow: openWindow, forGrok: true) }
             }
+            Divider()
+            Button(AppCommand.recordings.title, systemImage: AppCommand.recordings.icon) { store.sidebarPanel = .recordings }
+                .accessibilityIdentifier("meeting.recorder.button")
         } label: { RoundSidebarLabel(symbol: "plus") }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
             .help(L10n.tr("New bot or group (%@)", AppCommand.newAgent.shortcutText)).accessibilityLabel(L10n.tr("New")).chromeProbe("new_bot")
+            .popover(isPresented: panel(.recordings), arrowEdge: .bottom) { MeetingRecorderPopoverView(recorder: store.meetingRecorder, store: store) }
     }
 
     private var search: some View {
@@ -34,12 +33,12 @@ struct SidebarView: View {
             UIClickDiagnostics.shared.recordUIAction(action: "open_command_palette", source: "sidebar_search")
             store.showingCommandPalette = true
         } label: {
-            HStack {
-                Image(systemName: "magnifyingglass")
-                Text(L10n.tr("Search"))
+            HStack(spacing: 9) {
+                Image(systemName: "magnifyingglass").frame(width: 18)
+                Text(L10n.tr("Search")).foregroundStyle(AppColor.text)
                 Spacer()
-                Text(AppCommand.quickSwitcher.shortcutText).font(.caption.monospaced())
-            }.font(.callout).foregroundStyle(.secondary).padding(.horizontal, 9).frame(height: 28)
+                Text(AppCommand.quickSwitcher.shortcutText).font(.system(size: 11)).foregroundStyle(AppColor.quietText)
+            }.font(.system(size: 13)).foregroundStyle(AppColor.secondaryText).padding(.horizontal, SidebarMetrics.rowPadding).frame(height: 28)
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel(L10n.tr("Search")).chromeProbe("search")
     }
@@ -47,6 +46,8 @@ struct SidebarView: View {
     var body: some View {
         let _ = (ChatScrollProfiler.sidebarViewBodyCount &+= 1)
         let archives = store.bots.filter { $0.grokHistoryCount > 0 }.map(\.id) + store.groups.filter { $0.grokHistoryCount > 0 }.map(\.id)
+        GeometryReader { window in
+        let low = window.size.height < SidebarMetrics.lowWindow
         VStack(spacing: 0) {
             if !belowWorkflowBar {
                 HStack(spacing: 6) {
@@ -57,7 +58,7 @@ struct SidebarView: View {
                 }.padding(.trailing, SidebarMetrics.listInset)
                     .frame(height: SidebarMetrics.topRow).windowDragStrip(probe: "sidebar_row")
             }
-            VStack(spacing: 6) {
+            SidebarPlaces(store: store, low: low) {
                 if belowWorkflowBar {
                     HStack(spacing: 4) {
                         search
@@ -65,64 +66,21 @@ struct SidebarView: View {
                         newMenu
                     }
                 } else { search }
-                SidebarAttentionButton()
-                    .task(id: archives) {
-                        var changed = false
-                        for id in archives {
-                            guard !Task.isCancelled else { return }
-                            if await store.grokHistory.prepareNewest(for: id) { changed = true }
-                        }
-                        if changed { store.objectWillChange.send() }
-                    }
-                SidebarTodosButton(store: store)
-                SidebarMessageBoardButton(store: store)
-            }.padding(.horizontal, SidebarMetrics.listInset).padding(.vertical, 4)
+            }
+            .task(id: archives) {
+                var changed = false
+                for id in archives {
+                    guard !Task.isCancelled else { return }
+                    if await store.grokHistory.prepareNewest(for: id) { changed = true }
+                }
+                if changed { store.sidebarArranger.startAgain(); store.objectWillChange.send() }
+            }
+            SidebarChatList(low: low, actions: SidebarListActions(botToDelete: $botToDelete, groupToDelete: $groupToDelete,
+                                                                 askNewSection: { sectionPrompt = .new($0) }, askRename: { sectionPrompt = .rename($0) },
+                                                                 askDelete: askDeleteSection))
             ReviewUpdatesButton()
-            let layout = store.sidebarLayout
-            SidebarSessionScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if !layout.pinned.isEmpty {
-                        SidebarPinnedSection(
-                            store: store,
-                            pinned: layout.pinned,
-                            botToDelete: $botToDelete,
-                            askNewSection: { sectionPrompt = .new($0) },
-                            requestDelete: requestDelete
-                        )
-                    }
-                    ForEach(layout.sections) { bucket in
-                        if bucket.showsHeader {
-                            SidebarSectionHeader(bucket: bucket, askRename: { sectionPrompt = .rename($0) }, askDelete: askDeleteSection)
-                        }
-                        if !bucket.isCollapsed {
-                            if bucket.showsHeader && bucket.chats.isEmpty { SidebarEmptySectionLine() }
-                            ForEach(bucket.chats) { chat in
-                                switch chat {
-                                case .bot(let bot): row(bot)
-                                case .group(let group): GroupRow(group: group, drafts: store.drafts, botToDelete: $groupToDelete, askNewSection: { sectionPrompt = .new($0) })
-                                }
-                            }
-                        }
-                    }
-                    // Nothing hidden, nothing to unfold.
-                    if !store.hiddenChatBots.isEmpty || store.groups.contains(where: \.isHidden) {
-                        Button {
-                            store.showingHiddenBots.toggle()
-                            UIClickDiagnostics.shared.recordUIAction(action: "toggle_hidden_chats", source: "sidebar_hidden_chats")
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: store.showingHiddenBots ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                                Text(L10n.tr("Hidden chats")).font(.system(size: 12))
-                            }.foregroundStyle(.tertiary).padding(.horizontal, SidebarMetrics.rowPadding).frame(height: SidebarMetrics.sectionHeader).contentShape(Rectangle())
-                        }.buttonStyle(.plain).padding(.top, 6)
-                    }
-                    if store.showingHiddenBots {
-                        ForEach(store.hiddenChatBots) { bot in row(bot) }
-                        ForEach(store.groups.filter(\.isHidden)) { group in GroupRow(group: group, drafts: store.drafts, botToDelete: $groupToDelete, askNewSection: { sectionPrompt = .new($0) }) }
-                    }
-                }.padding(.horizontal, SidebarMetrics.listInset).padding(.top, 4)
-            }.chromeProbe("sidebar_list")
-            bottomBar.layoutPriority(1)
+            settingsRow.layoutPriority(1)
+        }
         }.background(AppColor.sidebar)
         .modifier(SidebarSectionPrompts(prompt: $sectionPrompt, sectionToDelete: $sectionToDelete))
         .alert(BotRemovalCopy.title(botToDelete?.name ?? L10n.tr("bot")), isPresented: Binding(get: { botToDelete != nil }, set: { if !$0 { botToDelete = nil } })) {
@@ -135,11 +93,6 @@ struct SidebarView: View {
         } message: { Text(L10n.tr("The group chat is removed from this Mac. Its bots and their own chats stay.")) }
     }
 
-    /// Opens the delete confirmation for a chat from a pinned tile.
-    private func requestDelete(_ chat: SidebarChat) {
-        switch chat { case .bot(let bot): botToDelete = bot; case .group(let group): groupToDelete = group }
-    }
-
     /// An empty section goes at once; one with chats asks first (its chats only move to Unsectioned).
     private func askDeleteSection(_ id: UUID) {
         if store.sidebar.section(id)?.chats.isEmpty ?? true { store.deleteSidebarSection(id) } else { sectionToDelete = id }
@@ -147,53 +100,46 @@ struct SidebarView: View {
 
     private var integrationServer: HerdrServer? { store.herdrConfigured ? store.theHerdrServer : nil }
 
-    private var bottomBar: some View {
-        Menu {
-            SettingsLink { Label(L10n.tr("Settings…"), systemImage: "gearshape") }
-            SidebarIntegrationsButton(store: store)
-            Button(L10n.tr("Activity"), systemImage: AppCommand.activity.icon) {
-                AppCommand.activity.performWorkspaceAction(in: store)
+    private func panel(_ panel: AppStore.SidebarPanel) -> Binding<Bool> {
+        Binding(get: { store.sidebarPanel == panel }, set: { if !$0, store.sidebarPanel == panel { store.sidebarPanel = nil } })
+    }
+
+    /// The end of the list: one plain row. What else the Workspace menu held has a home of its own (Navigate menu, ⌘K,
+    /// the + menu, Settings) and stands in this row's context menu too.
+    private var settingsRow: some View {
+        SettingsLink {
+            HStack(spacing: 9) {
+                Image(systemName: AppCommand.settings.icon).font(.system(size: 13)).foregroundStyle(AppColor.secondaryText).frame(width: 18)
+                Text(L10n.tr("Settings")).font(.system(size: 13)).foregroundStyle(AppColor.text).lineLimit(1)
+                Spacer(minLength: 4)
+                Text(AppCommand.settings.shortcutText).font(.system(size: 11)).foregroundStyle(AppColor.quietText)
+            }.padding(.horizontal, SidebarMetrics.rowPadding).frame(height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.tr("Settings"))
+        .accessibilityIdentifier("sidebar.settings")
+        .chromeProbe("sidebar_settings")
+        .contextMenu {
+            ForEach([AppCommand.activity, .usage, .recordings], id: \.self) { command in
+                Button(command.title, systemImage: command.icon) { command.performWorkspaceAction(in: store) }
             }
-            Button(L10n.tr("Usage"), systemImage: "chart.bar") { popover = .usage }
-            Button(L10n.tr("Meeting & Recordings…"), systemImage: "waveform") { popover = .recordings }
-                .accessibilityIdentifier("meeting.recorder.button")
             Button(L10n.tr("Updates…"), systemImage: "arrow.down.to.line") {
                 store.settingsDestination = .pane(.updates)
                 openSettings()
             }
-        } label: {
-            HStack {
-                Label(L10n.tr("Workspace"), systemImage: "square.grid.2x2")
-                Spacer()
-                Image(systemName: "chevron.down").font(.caption)
-            }
-            .padding(.horizontal, 9)
-            .frame(height: 32)
-            .contentShape(Rectangle())
         }
-        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-        .accessibilityLabel(L10n.tr("Workspace"))
-        .accessibilityIdentifier("sidebar.workspace")
-        .chromeProbe("sidebar_workspace")
         .padding(.horizontal, SidebarMetrics.listInset).frame(height: SidebarMetrics.bottomBar)
         .task(id: integrationServer) {
             guard store.launchWorkEnabled, let server = integrationServer, let client = try? store.herdrClient(for: server) else { return }
             guard let connected = await client.integrationConnectionStatus(),
-                  !Task.isCancelled, self.integrationServer == server, !store.showingIntegrations else { return }
+                  !Task.isCancelled, self.integrationServer == server, store.place != .integrations else { return }
             if connected {
                 store.integrationStatusServer = server
             } else if store.integrationStatusServer == server {
                 store.integrationStatusServer = nil
             }
         }
-        .popover(item: $popover) { item in
-            switch item {
-            case .recordings:
-                MeetingRecorderPopoverView(recorder: store.meetingRecorder, store: store)
-            case .usage:
-                usageSummary
-            }
-        }
+        .popover(isPresented: panel(.usage)) { usageSummary }
     }
 
     private var usageSummary: some View {
@@ -215,76 +161,44 @@ struct SidebarView: View {
         }
         .padding().frame(width: 300)
     }
-
-    /// The bot's row; under it, while its Herdr agent has helper agents, one row for each. With a helper open the
-    /// helper's row is the selected one.
-    @ViewBuilder private func row(_ bot: Bot) -> some View {
-        SidebarBotSessions(bot: bot) { headerInset in
-            BotRow(bot: bot, drafts: store.drafts, botToDelete: $botToDelete, askNewSection: { sectionPrompt = .new($0) }, headerInset: headerInset)
-        }
-    }
 }
 
-/// Pinned strip + pinned bots with unfolded helper sessions. Subscribes only to each pinned bot's
-/// `hasSidebarHelperSessions` flag so polling ticks on unpinned bots (or helper status ticks on pinned bots)
-/// never invalidate `SidebarView`.
-private struct SidebarPinnedSection: View {
+/// Search and the four places. Each number is read in its own view, so that polling draws only that number again.
+private struct SidebarPlaces<Search: View>: View {
     let store: AppStore
-    let pinned: [SidebarChat]
-    @Binding var botToDelete: Bot?
-    let askNewSection: (UUID?) -> Void
-    let requestDelete: (SidebarChat) -> Void
+    let low: Bool
+    @ViewBuilder let search: () -> Search
 
     var body: some View {
-        let attentionOnly = store.workspaceSelection.showOnlyAttention
-        let partition: (tiles: [SidebarChat], parents: [Bot]) = {
-            var pinnedParents: [Bot] = []
-            var tiles: [SidebarChat] = []
-            for chat in pinned {
-                if case .bot(let bot) = chat {
-                    let box = store.herdrPolling.botBox(for: bot.id)
-                    if box.hasSidebarHelperSessions {
-                        let _ = box.helpersRevision
-                        let groups = store.sidebarSessionGroups(for: bot, roots: store.sidebarRoots(for: bot))
-                        if !groups.isEmpty {
-                            pinnedParents.append(bot)
-                            continue
-                        }
-                    }
-                    _ = attentionOnly
-                }
-                tiles.append(chat)
-            }
-            return (tiles, pinnedParents)
-        }()
-        if !partition.tiles.isEmpty {
-            SidebarPinnedStrip(chats: partition.tiles, askNewSection: askNewSection, requestDelete: requestDelete)
-        }
-        ForEach(partition.parents) { bot in
-            SidebarBotSessions(bot: bot) { headerInset in
-                BotRow(bot: bot, drafts: store.drafts, botToDelete: $botToDelete, askNewSection: askNewSection, headerInset: headerInset)
-            }
-        }
+        VStack(spacing: 1) {
+            search()
+            if low { HStack(spacing: 2) { places } } else { places }
+        }.padding(.horizontal, SidebarMetrics.listInset).padding(.vertical, 4)
+    }
+
+    @ViewBuilder private var places: some View {
+        SidebarAttentionButton(low: low)
+        SidebarTodosButton(store: store, low: low)
+        SidebarMessageBoardButton(store: store, low: low)
+        SidebarIntegrationsButton(store: store, low: low)
     }
 }
 
+/// The accounts the bots may use. It also says when something is connected.
 private struct SidebarIntegrationsButton: View {
     @ObservedObject var store: AppStore
+    let low: Bool
 
     private var server: HerdrServer? { store.herdrConfigured ? store.theHerdrServer : nil }
     private var connected: Bool { server != nil && store.integrationStatusServer == server }
 
     var body: some View {
-        Button {
-            AppCommand.integrations.performWorkspaceAction(in: store)
-        } label: {
-            Label(connected ? "Integrations · Connected" : "Integrations", systemImage: AppCommand.integrations.icon)
-        }
-        .disabled(!AppCommand.integrations.isEnabled(in: store))
-        .accessibilityLabel("Integrations")
-        .accessibilityValue(connected ? "Connected" : "")
-        .accessibilityIdentifier("sidebar.integrations")
-        .help("Integrations (\(AppCommand.integrations.shortcutText))")
+        SidebarPlace(title: L10n.tr("Integrations"), symbol: AppCommand.integrations.icon, count: connected && !low ? L10n.tr("Connected") : nil,
+                     selected: store.workspaceSelection.place == .integrations, low: low,
+                     help: L10n.tr("Integrations") + " (" + AppCommand.integrations.shortcutText + ")", identifier: "sidebar.integrations") {
+            UIClickDiagnostics.shared.recordUIAction(action: "open_integrations", source: "sidebar_integrations_button")
+            store.place = .integrations
+        }.accessibilityValue(connected ? L10n.tr("Connected") : "")
     }
 }
 
@@ -292,46 +206,29 @@ private struct SidebarIntegrationsButton: View {
 /// and live checklist step updates never invalidate `SidebarView`.
 private struct SidebarTodosButton: View {
     let store: AppStore
+    let low: Bool
 
     var body: some View {
-        let todoCount = store.herdrPolling.todos.openBadgeCount
-        Button {
+        let count = store.herdrPolling.todos.openBadgeCount
+        SidebarPlace(title: L10n.tr("Todos"), symbol: "checklist", count: count > 0 ? "\(count)" : nil, selected: store.workspaceSelection.place == .todos, low: low,
+                     help: L10n.tr("Todos of all bots"), identifier: "sidebar.todos") {
             UIClickDiagnostics.shared.recordUIAction(action: "open_fleet_todos", source: "sidebar_todos_button")
-            store.showOnlyAttention = false; store.showingTodos = true
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: "checklist").foregroundStyle(.secondary)
-                Text("Todos").font(.callout.weight(.medium))
-                Spacer()
-                if todoCount > 0 { Text("\(todoCount)").font(.caption.monospacedDigit()) }
-            }
-            .padding(.horizontal, 9).frame(height: 28).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("Todos")
-            .accessibilityValue(todoCount == 0 ? "None" : "\(todoCount) open")
-            .help("Fleet todos across all bots")
-            .accessibilityIdentifier("sidebar.todos")
+            store.place = .todos
+        }.accessibilityValue(count == 0 ? "" : "\(count)")
     }
 }
 
-/// Entry point to the read-only fleet Message board sheet (no badge or background polling).
+/// Entry point to the read-only Message board (no badge or background polling).
 private struct SidebarMessageBoardButton: View {
     let store: AppStore
+    let low: Bool
 
     var body: some View {
-        Button {
+        SidebarPlace(title: L10n.tr("Message board"), symbol: "text.bubble", selected: store.workspaceSelection.place == .messageBoard, low: low,
+                     help: L10n.tr("Messages no bot has taken yet"), identifier: "sidebar.messageBoard") {
             UIClickDiagnostics.shared.recordUIAction(action: "open_message_board", source: "sidebar_message_board_button")
-            store.showOnlyAttention = false; store.showingMessageBoard = true
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: "tray.full").foregroundStyle(.secondary)
-                Text(L10n.tr("Message board")).font(.callout.weight(.medium))
-                Spacer()
-            }
-            .padding(.horizontal, 9).frame(height: 28).contentShape(Rectangle())
-        }.buttonStyle(.plain)
-            .accessibilityLabel(L10n.tr("Message board"))
-            .help(L10n.tr("Unrouted messages across your fleet (read-only)"))
-            .accessibilityIdentifier("sidebar.messageBoard")
+            store.place = .messageBoard
+        }
     }
 }
 
@@ -373,12 +270,16 @@ private struct SidebarQuotaFooter: View {
                 }
             }.font(.caption).foregroundStyle(.secondary)
                 .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
+        } else if isVisible, store.herdrConfigured {
+            // The load stands only here since it left the message box, so it must not depend on a quota being known.
+            QuotaServerLoad(server: store.theHerdrServer).id(store.theHerdrServer).font(.caption).foregroundStyle(.secondary)
+                .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
         }
     }
 }
 
 /// Scroll only on explicit navigation. Polling and opening a terminal preview preserve the reading position.
-private struct SidebarSessionScrollView<Content: View>: View {
+struct SidebarSessionScrollView<Content: View>: View {
     @EnvironmentObject private var store: AppStore
     @ViewBuilder let content: () -> Content
 
@@ -406,26 +307,17 @@ struct SidebarAttentionButton: View {
     @Environment(\.workspaceApprovals) private var inboxes
     @Environment(\.workspaceAttention) private var readings
     @Environment(\.workspaceCoverage) private var coverage
+    var low = false
 
     var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
 
     private var content: some View {
         let count = store.attentionBadgeCount(inboxes: inboxes, readings: readings)
-        return Button {
+        return SidebarPlace(title: L10n.tr("Inbox"), symbol: "tray", count: count > 0 || coverage.detail != nil ? coverage.badge(count) : nil, urgent: count > 0,
+                            selected: store.showOnlyAttention, low: low,
+                            help: coverage.detail ?? L10n.tr("Requests, interrupted replies and failed checks"), identifier: "sidebar.inbox") {
             UIClickDiagnostics.shared.recordUIAction(action: "open_needs_attention", source: "sidebar_attention_button")
             store.showOnlyAttention = true
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: "tray").foregroundStyle(.secondary)
-                Text("Inbox").font(.callout.weight(.medium))
-                Spacer(minLength: 2)
-                if count > 0 || coverage.detail != nil {
-                    Text(coverage.badge(count)).font(.caption.monospacedDigit())
-                }
-            }.padding(.horizontal, 9).frame(height: 28)
-                .background(store.showOnlyAttention ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("Inbox").accessibilityValue(coverage.accessibleCount(count))
-            .help(coverage.detail ?? "Pending requests, interrupted replies and failed checks.")
+        }.accessibilityValue(coverage.accessibleCount(count))
     }
 }
