@@ -102,6 +102,7 @@ mod project_notes;
 mod pwa;
 mod ci_push;
 mod reactions;
+mod read_only;
 mod results;
 mod roster_sections;
 mod routine_drafts;
