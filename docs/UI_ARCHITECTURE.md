@@ -473,3 +473,24 @@ Implementation is deliberately deferred until Konrad approves this specification
    * **Inspector tab adaptation:** Widening the inspector from `256pt` to `600pt` increases inline visible tabs and hides `"More"` when all tabs fit.
 2. Add a lightweight lint/unit check guarding core chrome files (`WindowChrome.swift`, `SidebarView.swift`, `ChatView.swift`, `GroupChatView.swift`, `ComposerView.swift`, `InfoPanel.swift`, `InfoPanelTabs.swift`) against re-introducing `.buttonStyle(.bordered)` / `.buttonStyle(.borderedProminent)`.
 3. Capture before/after light & dark renders via `HeadlessPolishShots` (both Liquid Glass and `SWARMHUB_NO_GLASS=1`) and verify every bar visually before release.
+
+---
+
+## 10. One Frame, Places and Sheets (round 1)
+
+`Sources/AgentApp/Views/AppFrame.swift` holds the shared header, close, back, refresh, search field and the loading, empty and failed states. Whoever presents a view sets `framePresentation` (`place`, `sheet` or `page`); the view itself is the same in all three. This section takes precedence over §3 and §7.2 where they name a sheet for Todos or a Settings pane for Integrations.
+
+**A place** (`WorkspacePlace`) stands in the chat's room beside the chat list: it is browsed, kept open and left by choosing a chat. **A sheet** is one task that is finished or cancelled. **A window** is watched beside the chat.
+
+| Surface | Decision | Why |
+|---|---|---|
+| Todos, Message board, Integrations | Place (done), each with its own row in the sidebar | Lists that are read and returned to; a sheet blocked the chats they are about |
+| Activity | Place (done) | The same rows as the Inbox; opened from the Workspace menu and the View menu |
+| New bot, Bot editor, New group, Mission | Sheet, next | One form with Save or Cancel; header from the frame, one footer: Cancel then the main button |
+| Import template, Import from Grok Bot | Sheet, next | One task with an end; same header and footer |
+| Sign-in to an AI | Sheet (done) | One task with an end; page and code as controls, its terminal behind Show details |
+| Quick switcher | Stays as it is | A momentary panel with no header |
+| Live terminals, Browser Box | Window | Watched beside the chat; take the frame's header buttons |
+| Keyboard Shortcuts | Window, next | Kept open while working; gets the frame's search |
+| Settings | Window (done) | A Mac app's own window; every pane has the frame's header; each part of Servers is one subject |
+| First run | Window (done) | Uses the frame as `page`: two steps, this Mac and one AI; a server is one link away. What is agreed to is never folded |

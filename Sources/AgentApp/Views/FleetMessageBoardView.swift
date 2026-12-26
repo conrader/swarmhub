@@ -4,7 +4,6 @@ import SwiftUI
 
 struct FleetMessageBoardView: View {
     @EnvironmentObject private var store: AppStore
-    @Environment(\.dismiss) private var dismiss
     @State private var loading = false
     @State private var loadedOnce = false
     @State private var selectedEntry: ScopedEntry?
@@ -97,9 +96,15 @@ struct FleetMessageBoardView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            Divider()
+        AppFrame(title: L10n.tr("Message board"), subtitle: L10n.tr("Unrouted messages across your fleet (read-only)"),
+                 symbol: "tray.full", back: goBack) {
+            FrameRefreshButton(busy: loading) {
+                Task {
+                    if let active = selectedEntry { await loadDetail(for: active) } else { await refresh() }
+                }
+            }
+            .accessibilityIdentifier("board.refresh")
+        } content: {
             if let active = selectedEntry ?? initialSelection {
                 SharedMessageBoardDetailView(
                     entry: detailEntry ?? active.entry,
@@ -129,8 +134,6 @@ struct FleetMessageBoardView: View {
                 )
             }
         }
-        .frame(minWidth: 560, idealWidth: 620, minHeight: 460, idealHeight: 540)
-        .background(AppColor.chat)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workspace.messageBoard")
         .task {
@@ -142,68 +145,9 @@ struct FleetMessageBoardView: View {
         }
     }
 
-    private var header: some View {
-        let activeSelection = selectedEntry ?? initialSelection
-        return HStack(spacing: 10) {
-            if activeSelection != nil {
-                Button {
-                    selectedEntry = nil
-                    detailEntry = nil
-                } label: {
-                    Label(L10n.tr("Back"), systemImage: "chevron.left")
-                }
-                .buttonStyle(.appleSecondary)
-                .controlSize(.small)
-                .disabled(initialSelection != nil && selectedEntry == nil)
-                .accessibilityIdentifier("board.back")
-            } else {
-                Image(systemName: "tray.full")
-                    .font(.title3)
-                    .foregroundStyle(.tint)
-                    .accessibilityHidden(true)
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(L10n.tr("Message board"))
-                    .font(.title2.bold())
-                    .accessibilityAddTraits(.isHeader)
-                Text(L10n.tr("Unrouted messages across your fleet (read-only)"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            if loading {
-                ProgressView()
-                    .controlSize(.small)
-                    .padding(.trailing, 2)
-            }
-
-            Button {
-                Task {
-                    if let active = selectedEntry {
-                        await loadDetail(for: active)
-                    } else {
-                        await refresh()
-                    }
-                }
-            } label: {
-                Label(L10n.tr("Refresh"), systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(.appleSecondary)
-            .controlSize(.small)
-            .disabled(loading)
-            .help(L10n.tr("Refresh message board"))
-            .accessibilityIdentifier("board.refresh")
-
-            Button(L10n.tr("Done")) { dismiss() }
-                .buttonStyle(.appleSecondary)
-                .controlSize(.small)
-                .keyboardShortcut(.cancelAction)
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+    private var goBack: (@MainActor () -> Void)? {
+        guard selectedEntry != nil || initialSelection != nil else { return nil }
+        return { selectedEntry = nil; detailEntry = nil }
     }
 
     private func refresh() async {

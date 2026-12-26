@@ -153,7 +153,7 @@ import Testing
         #expect(AppCommand.todos.title == "Todos")
         #expect(AppCommand.todos.icon == "checklist")
         #expect(AppCommand.todos.section == "View")
-        #expect(AppCommand.todos.shortcutText == "⌘4")
+        #expect(AppCommand.todos.shortcutText == "⌥⌘4")
         #expect(AppCommand.todos.infoTab == .todos)
 
         let store = makeStore()
@@ -180,7 +180,7 @@ import Testing
         #expect(AppCommand.todos.isEnabled(in: store))
 
         #expect(AppCommand.routines.infoTab == .routines)
-        #expect(AppCommand.routines.shortcutText == "⌘8")
+        #expect(AppCommand.routines.shortcutText == "⌥⌘8")
         store.selectedGroup = nil
         store.selectedBot = herdrBot
         store.infoTab = .overview

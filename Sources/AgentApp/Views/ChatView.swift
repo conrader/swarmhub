@@ -148,8 +148,11 @@ struct PooledChatView: View {
         VStack(spacing: 0) {
             HStack(spacing: 11) {
                 ShowSidebarItem()
-                BotAvatar(bot: bot, size: 28, motion: .focus, isWorking: answering, probe: "chat_header",
-                          hasActiveCodingAgent: coding, isBrowserBot: store.isBrowserBot(bot), mainBotLabel: store.herdrMainBotLabel(bot))
+                // The bot stands on the message box; an archive has no message box.
+                if bot.isReadOnlyArchive {
+                    BotAvatar(bot: bot, size: 28, motion: .focus, isWorking: answering, probe: "chat_header",
+                              hasActiveCodingAgent: coding, isBrowserBot: store.isBrowserBot(bot), mainBotLabel: store.herdrMainBotLabel(bot))
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(bot.name).font(.system(size: 15, weight: .semibold))
                     if let reading = store.herdrPolling.botBox(for: bot.id).reading, let pending = reading.pendingTarget {
@@ -256,6 +259,7 @@ struct PooledChatView: View {
                 .layoutPriority(1)
         }.background(AppColor.chat)
             .environment(\.chatChoiceKeys, bot.isReadOnlyArchive ? nil : actions.choiceKeys)
+            .environment(\.chatBotTint, bot.colours)
             .environment(\.appStoreRef, store.storeRef)
             .sheet(item: $terminal) { target in HerdrTerminalSheet(bot: bot, agent: target.agent, title: target.title) }
             .onChange(of: bot.id) { _, next in
@@ -430,8 +434,7 @@ private struct ChatTranscriptRows: View {
             if bot.messages.isEmpty && bot.grokHistoryCount == 0 { ChatWelcome(bot: bot) }
             if bot.showsReleaseNotesExample && !bot.isDemo && bot.backend == .herdr {
                 FirstTaskChoices(entry: store.drafts.entry(for: bot.id), intake: store.attachmentIntake(for: bot.id),
-                                 server: store.herdrServer(for: bot),
-                                 openIntegrations: { store.showingIntegrations = true }) { store.draftFirstTask($0, for: bot) }
+                                 server: store.herdrServer(for: bot)) { store.draftFirstTask($0, for: bot) }
             } else if bot.showsReleaseNotesExample {
                 ReleaseNotesExampleButton(entry: store.drafts.entry(for: bot.id)) {
                     store.drafts.set(ReleaseNotesExample.prompt, for: bot.id)
@@ -498,6 +501,7 @@ private struct ChatTranscriptRows: View {
                 }
             }
             if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
+            if !viewport.hasLater { AfterFirstAnswer(bot: bot) }
             if bot.backend == .herdr, !bot.isReadOnlyArchive, !viewport.hasLater, !viewport.hasMountedLater, viewport.mountedRange.upperBound >= shown.count {
                 HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), inTranscript: true)
                     .padding(.horizontal, 16)
@@ -594,6 +598,13 @@ private struct ChatComposerHost: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            if !bot.isReadOnlyArchive { ChatBotStand(store: store, bot: bot, typing: !draft.isEmpty).modifier(ReadingInset()) }
+            messageBox
+        }
+    }
+
+    private var messageBox: some View {
         AttachmentComposer(intake: intake, content: composer)
         .background(ComposerFocusListener(chatID: bot.id, signal: store.composerFocusSignal) {
             wantsFocus = true

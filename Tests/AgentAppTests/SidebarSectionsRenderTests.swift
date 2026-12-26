@@ -3,35 +3,8 @@ import SwiftUI
 import Testing
 @testable import AgentApp
 
-@MainActor @Test(arguments: [240, 280, 320])
-func pinnedRowsCenterTheirOccupiedTiles(sidebarWidth: Int) throws {
-    let inset = SidebarMetrics.listInset
-    let width = CGFloat(sidebarWidth) - 2 * inset
-    let tileWidth = (width - 8) / 3
-    for count in 0...SidebarOrganisation.maxPinned {
-        let tiles = SidebarPinnedStrip.layout.frames(in: width, count: count) { _, proposedWidth in
-            #expect(abs(proposedWidth - tileWidth) < 0.001)
-            return 100
-        }
-        #expect(tiles.count == count)
-        for start in stride(from: 0, to: tiles.count, by: 3) {
-            let row = tiles[start..<min(start + 3, count)]
-            let first = try #require(row.first), last = try #require(row.last)
-            #expect(abs(inset + (first.minX + last.maxX) / 2 - CGFloat(sidebarWidth) / 2) < 0.001)
-            for tile in row {
-                #expect(abs(tile.width - tileWidth) < 0.001 && tile.height == 100)
-                #expect(tile.minY == CGFloat(start / 3) * 104)
-                #expect(tile.minX >= -0.001 && tile.maxX <= width + 0.001)
-            }
-            for (left, right) in zip(row, row.dropFirst()) {
-                #expect(abs(right.minX - left.maxX - 4) < 0.001)
-            }
-        }
-    }
-}
-
 /// Keep both buttons mounted across the transfer. The only magenta ink in this fixture is the role star.
-@MainActor @Test func mainBotStarMovesFromPinnedAvatarToRegularBotName() async throws {
+@MainActor @Test func mainBotStarStandsBesideTheNameAndNeverOnTheFace() async throws {
     _ = NSApplication.shared
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let pinned = Bot(name: "Pinned", backend: .herdr, avatarName: .faceMint)
@@ -43,7 +16,7 @@ func pinnedRowsCenterTheirOccupiedTiles(sidebarWidth: Int) throws {
     store.selectedGroup = nil
     let size = CGSize(width: 300, height: 200)
     let view = VStack(spacing: 0) {
-        SidebarPinnedStrip(chats: [.bot(pinned), .group(group)], askNewSection: { _ in }, requestDelete: { _ in })
+        BotRow(bot: pinned, drafts: store.drafts, selected: false, pinned: true, botToDelete: .constant(nil))
         BotRow(bot: regular, drafts: store.drafts, selected: false, botToDelete: .constant(nil))
     }
     .frame(width: size.width, height: size.height, alignment: .top)
@@ -77,8 +50,8 @@ func pinnedRowsCenterTheirOccupiedTiles(sidebarWidth: Int) throws {
 
     store.setCanManageBots(pinned, true)
     let first = try await starColumns()
-    // The pinned mark starts at x=71; its group neighbour starts at x=173.
-    #expect(first.count >= 6 && first.allSatisfy { (70...92).contains($0) })
+    let face = Int(SidebarMetrics.rowPadding + SidebarMetrics.mark + SidebarMetrics.markGap)
+    #expect(first.count >= 5 && first.allSatisfy { $0 > face })
     store.setCanManageBots(regular, true)
     let next = try await starColumns()
     let nameWidth = (regular.name as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: SidebarMetrics.nameSize, weight: .medium)]).width
@@ -186,7 +159,7 @@ func pinnedRowsCenterTheirOccupiedTiles(sidebarWidth: Int) throws {
             .tint(AppTheme.accentColor(for: AppTheme.defaultAccent))
         let host = NSHostingView(rootView: view)
         let size = host.fittingSize
-        #expect(size.width == SidebarMetrics.width.min && size.height >= 44 && size.height < 90)
+        #expect(size.width == SidebarMetrics.width.min && size.height >= 24 && size.height <= 40)
         let data = try #require(await SnapshotRenderer.png(view, size: size, scheme: scheme))
         try data.write(to: folder.appending(path: "update-\(scheme == .dark ? "dark" : "light").png"))
     }

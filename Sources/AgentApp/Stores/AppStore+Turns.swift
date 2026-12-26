@@ -289,7 +289,11 @@ extension AppStore {
                 } else { owner = row }
                 if owner === row, row.content.isEmpty, ToolActivity.isShown(tool.name), row.metadata["status"] != tool.name { row.metadata["status"] = tool.name }
                 var activity = owner.activity ?? ToolActivity()
+                let running = activity.steps.count(where: \.isRunning)
                 activity.apply(tool, at: now(), textOffset: owner.content.utf16.count)
+                if tool.phase != .started, activity.steps.count(where: \.isRunning) < running, activity.total > 0 {
+                    AvatarReactions.shared.stepFinished(bot.id)
+                }
                 if owner !== row, activity.current == nil { activity.finish(at: now()) }
                 if activity.total > 0 { owner.activity = activity; chatChanged() }
             case .steps(let steps):

@@ -64,7 +64,7 @@ enum SimpleCopy {
 
     // Empty state
     static var emptyTitle: String { L10n.tr("Meet your first bot") }
-    static var herdrEmptyDetail: String { L10n.tr("Set up takes a minute. Or look around with sample bots first.") }
+    static var herdrEmptyDetail: String { L10n.tr("Set up your own bots, or look around with sample bots first.") }
     static var emptySetUp: String { L10n.tr("Set up") }
     static var chooseTitle: String { L10n.tr("Who do you want to talk to?") }
     static var chooseDetail: String { L10n.tr("Pick a bot on the left.") }

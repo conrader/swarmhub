@@ -1,0 +1,200 @@
+import Foundation
+
+/// The four places in the list. Where a chat stands says what it needs, does or has finished.
+enum ListPlace: Int, CaseIterable, Sendable {
+    case needsYou, working, finished, resting
+
+    var title: String {
+        switch self {
+        case .needsYou: L10n.tr("Needs you")
+        case .working: L10n.tr("Working")
+        case .finished: L10n.tr("Finished")
+        case .resting: L10n.tr("Resting")
+        }
+    }
+}
+
+/// Everything the list has to know about one chat, read from the store in one place (`AppStore.facts(for:)`).
+struct ChatFacts {
+    /// Why a chat needs the person. The first one that holds is the one the list names.
+    enum Need {
+        /// The bot's program has stopped at a question in its terminal.
+        case prompt(HerdrPrompt)
+        /// A question, a draft message or a page draft waits in the chat.
+        case card(OpenCard.Kind, title: String, since: Date)
+        /// The bot asks to put these bots to sleep.
+        case sleep(names: String)
+        /// A message was not sent, or a reply stopped halfway.
+        case unfinished(detail: String, since: Date?)
+    }
+
+    var need: Need?
+    var works = false
+    var unread = false
+    /// What the running reply does now, and since when it runs.
+    var workingLine: String?
+    var workingSince: Date?
+    var draft = ""
+    /// The newest line of the chat, or what stands there instead (a limit, a fallback).
+    var lastLine = ""
+    var lastDate: Date?
+}
+
+/// Where a chat stands, the one sentence under its name, and the time beside it.
+struct ChatStanding: Equatable {
+    /// What the card's button says. Both only open the chat; nothing is approved from the list.
+    enum Action: Equatable {
+        case answer, lookFirst
+        var title: String { self == .answer ? L10n.tr("Answer") : L10n.tr("Look first") }
+    }
+
+    var place: ListPlace
+    var sentence: String
+    var since: Date?
+    var action: Action?
+
+    /// "Working… · Reading a file · notes.md" is "Reading a file · notes.md": the place and the pose already say that it works.
+    static func withoutPhase(_ line: String) -> String {
+        let phase = ChatActivityPhase.working.label + " · "
+        return line.hasPrefix(phase) ? String(line.dropFirst(phase.count)) : line
+    }
+
+    /// Only the place, for sorting: it needs none of the words.
+    static func place(need: Bool, works: Bool, unread: Bool) -> ListPlace {
+        if need { return .needsYou }
+        if works { return .working }
+        return unread ? .finished : .resting
+    }
+
+    init(_ facts: ChatFacts) {
+        place = Self.place(need: facts.need != nil, works: facts.works, unread: facts.unread)
+        action = nil
+        switch place {
+        case .needsYou:
+            switch facts.need {
+            case .prompt(let prompt):
+                (sentence, since) = (PromptSentence.of(prompt), prompt.since)
+                action = prompt.needsSignIn ? .answer : .lookFirst
+            case .card(let kind, let title, let date):
+                let plain = SidebarFragment.plain(title)
+                (sentence, since) = (plain.isEmpty ? L10n.tr("Is asking you something") : plain, date)
+                action = kind.isChoice ? .answer : .lookFirst
+            case .sleep(let names):
+                (sentence, since) = (L10n.tr("Asks to put %@ to sleep", names), facts.lastDate)
+                action = .lookFirst
+            case .unfinished(let detail, let date):
+                (sentence, since) = (detail, date ?? facts.lastDate)
+                action = .lookFirst
+            case nil:
+                (sentence, since) = (facts.lastLine, facts.lastDate)
+            }
+        case .working:
+            sentence = facts.workingLine.map(Self.withoutPhase).flatMap { $0.isEmpty ? nil : $0 } ?? L10n.tr("Working")
+            since = facts.workingSince ?? facts.lastDate
+        case .finished, .resting:
+            let draft = SidebarFragment.plain(facts.draft)
+            sentence = draft.isEmpty ? facts.lastLine : L10n.tr("Draft: %@", draft)
+            since = facts.lastDate
+        }
+    }
+}
+
+extension ChatStanding {
+    /// What stands beside the bot on the message box of its own chat.
+    func status(of name: String, sleeping: Bool) -> String {
+        switch place {
+        case .needsYou: L10n.tr("%@ waits for you", name)
+        case .working: sentence
+        case .finished, .resting: sleeping ? L10n.tr("%@ is asleep and wakes when you write", name) : L10n.tr("%@ is ready", name)
+        }
+    }
+}
+
+/// One plain sentence for a question a bot's program asks in its terminal.
+enum PromptSentence {
+    /// Questions that say nothing without the lines above them; the list says what kind of question it is instead.
+    private static let bare = ["do you want to proceed", "proceed?", "continue?", "are you sure", "do you want to allow", "allow this command",
+                               "would you like to run the following command", "do you want to make this edit", "do you trust"]
+    static let limit = 160
+
+    static func of(_ prompt: HerdrPrompt) -> String {
+        if prompt.needsSignIn { return L10n.tr("Needs you to sign in") }
+        let text = prompt.question.lowercased()
+        if text.contains("trust") && text.contains("folder") || text.contains("do you trust") { return L10n.tr("Asks if it may work in this folder") }
+        if text.contains("make this edit") { return L10n.tr("Asks before it changes a file") }
+        let asked = prompt.question.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            .last { line in
+                line.hasSuffix("?") && line.count <= limit && line.contains(" ") && !bare.contains(where: line.lowercased().contains)
+            }
+        if let asked { return asked }
+        if text.contains("command") || text.contains("proceed") { return L10n.tr("Asks before it runs a command") }
+        return L10n.tr("Is asking you something")
+    }
+}
+
+/// The order of the rows in each place. A chat that arrives in a place stands first there; nothing else ever changes
+/// the order, so a row moves only when its state does.
+struct ListOrder: Equatable {
+    struct Entry: Equatable { let id: UUID, place: ListPlace }
+    private(set) var rows: [ListPlace: [UUID]] = [:]
+
+    func place(of id: UUID) -> ListPlace? { rows.first { $0.value.contains(id) }?.key }
+
+    /// `now`: every chat with its place, newest message first. That order is used only between chats that arrive together.
+    mutating func take(_ now: [Entry]) {
+        var next: [ListPlace: [UUID]] = [:]
+        for place in ListPlace.allCases {
+            let here = now.filter { $0.place == place }.map(\.id), hereSet = Set(here)
+            let stay = (rows[place] ?? []).filter(hereSet.contains), staySet = Set(stay)
+            next[place] = here.filter { !staySet.contains($0) } + stay
+        }
+        rows = next
+    }
+
+    /// While rows may not move, only chats that no longer exist leave the list.
+    mutating func drop(allBut ids: Set<UUID>) { rows = rows.mapValues { $0.filter(ids.contains) } }
+}
+
+/// What the list draws, top to bottom. Pins and folders are the person's own order inside the places: a pinned chat
+/// stands first in its place, and a folder holds its chats while they rest.
+struct SidebarPlan: Equatable {
+    struct Folder: Equatable, Identifiable {
+        let id: UUID, name: String, isFolded: Bool
+        /// The chats that rest in it now, and how many belong to it in all.
+        let chats: [UUID], members: Int
+    }
+
+    private(set) var chats: [ListPlace: [UUID]] = [:]
+    private(set) var folders: [Folder] = []
+    private(set) var restingFolded = false
+    private(set) var pinned: Set<UUID> = []
+
+    init(order: ListOrder, organisation: SidebarOrganisation) {
+        let all = Set(order.rows.values.joined())
+        var folderOf: [UUID: UUID] = [:]
+        for section in organisation.sections { for id in section.chats where folderOf[id] == nil { folderOf[id] = section.id } }
+        pinned = Set(organisation.pinned).intersection(all)
+        restingFolded = organisation.unsectionedCollapsed
+        for place in ListPlace.allCases {
+            let here = order.rows[place] ?? [], hereSet = Set(here)
+            let first = organisation.pinned.filter(hereSet.contains)
+            chats[place] = first + here.filter { !pinned.contains($0) && (place != .resting || folderOf[$0] == nil) }
+        }
+        let resting = (order.rows[.resting] ?? []).filter { !pinned.contains($0) }
+        folders = organisation.sections.map { section in
+            Folder(id: section.id, name: section.name, isFolded: section.collapsed,
+                   chats: resting.filter { folderOf[$0] == section.id }, members: section.chats.filter(all.contains).count)
+        }
+    }
+
+    subscript(place: ListPlace) -> [UUID] { chats[place] ?? [] }
+
+    /// How many chats stand in a place, folded or not.
+    func count(_ place: ListPlace) -> Int { self[place].count }
+
+    /// Every row that is drawn, top to bottom: ⌘1 to ⌘9 and the previous and next chat walk this.
+    var visible: [UUID] {
+        self[.needsYou] + self[.working] + self[.finished] + (restingFolded ? [] : self[.resting])
+            + folders.flatMap { $0.isFolded ? [] : $0.chats }
+    }
+}

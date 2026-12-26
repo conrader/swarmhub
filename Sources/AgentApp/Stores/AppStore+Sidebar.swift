@@ -67,7 +67,7 @@ extension AppStore {
         helperComposerFocus = steeringTarget(helper, of: bot)?.id
         guard helperComposerFocus != nil else { composerKeyboard.cancel(); return }
         composerKeyboard.begin(in: window, leavingEditor: leaving) { [weak self] in
-            self?.openHerdrHelper == helper && self?.showOnlyAttention == false
+            self?.openHerdrHelper == helper && self?.coversChat == false
         }
     }
 

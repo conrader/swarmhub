@@ -25,7 +25,7 @@ struct ContentView: View {
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     private var hasCompetingVaultSheet: Bool {
         (store.showingNewBot && store.herdrConfigured) || store.showingTemplateImport || store.showingGrokImport
-            || store.showingNewGroup || store.editingBot != nil || store.missionEditor != nil || store.showingCommandPalette || store.showingActivity || store.showingTodos || store.showingMessageBoard || store.showingIntegrations || store.modalErrorMessage != nil || decisionTerminal != nil
+            || store.showingNewGroup || store.editingBot != nil || store.missionEditor != nil || store.showingCommandPalette || store.place == .integrations || store.modalErrorMessage != nil || decisionTerminal != nil
     }
 
     private func openDecisionTerminal(for bot: Bot) {
@@ -194,10 +194,6 @@ struct ContentView: View {
                 command.perform(in: store, openSettings: openSettings, openWindow: openWindow)
             }
         }) { CommandPaletteView(selectCommand: { pendingCommand = $0 }, openSetup: { store.openSetup(openWindow: openWindow) }) }
-        .sheet(isPresented: $store.showingActivity) { WorkspaceActivityView() }
-        .sheet(isPresented: $store.showingTodos) { FleetTodosView() }
-        .sheet(isPresented: $store.showingMessageBoard) { FleetMessageBoardView() }
-        .sheet(isPresented: $store.showingIntegrations) { IntegrationsHubView() }
         .modifier(WorkspaceApprovalReader())
         .modifier(HerdrVaultPrompts(anotherSheet: hasCompetingVaultSheet))
         .modifier(OneServerNotice())
@@ -251,7 +247,9 @@ private struct WorkspaceDetailContent: View {
                     .allowsHitTesting(directActive)
                     .accessibilityHidden(!directActive)
             }
-            if selection.showOnlyAttention {
+            if let place = selection.place {
+                WorkspacePlaceView(place: place).id(place)
+            } else if selection.showOnlyAttention {
                 WorkspaceActivityView(attentionOnly: true)
             } else if selection.hasGroup, let group = selection.selectedGroup {
                 GroupChatView(group: group, initialDraft: store.drafts.text(for: group.id)).id(group.id)
@@ -266,6 +264,27 @@ private struct WorkspaceDetailContent: View {
                 }.id(helper)
             }
         }
+    }
+}
+
+/// A place in the chat's room. The same views, with the same frame, can stand in a sheet.
+struct WorkspacePlaceView: View {
+    @EnvironmentObject private var store: AppStore
+    let place: WorkspacePlace
+
+    var body: some View {
+        Group {
+            switch place {
+            case .todos: FleetTodosView()
+            case .messageBoard: FleetMessageBoardView()
+            case .integrations: IntegrationsHubView()
+            case .activity: WorkspaceActivityView()
+            }
+        }
+        .environment(\.framePresentation, .place)
+        .environment(\.frameClose, { store.closePlace() })
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(AppColor.chat)
     }
 }
 

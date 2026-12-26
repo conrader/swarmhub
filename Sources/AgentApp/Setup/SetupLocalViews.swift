@@ -12,18 +12,18 @@ struct SetupLocalOffer: View {
     var body: some View {
         switch setup {
         case .offer(let hasCore):
-            VStack(alignment: .leading, spacing: 12) {
-                Text(WizardCopy.setUpTitle).font(.headline).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 14) {
+                // Everything "Set Up This Mac" agrees to is in view, none of it behind a fold.
+                Text(WizardCopy.partsTitle).font(.headline).accessibilityAddTraits(.isHeader)
                 VStack(alignment: .leading, spacing: 11) {
                     item("gearshape.2.fill", AppColor.sky, WizardCopy.serviceItem, WizardCopy.serviceDetail)
                     item("terminal.fill", AppColor.sage, WizardCopy.coreItem, hasCore ? WizardCopy.coreThere : WizardCopy.coreDetail, done: hasCore)
                     item("folder.fill", AppColor.clay, WizardCopy.folderItem, WizardCopy.folderDetail)
                 }
-                Divider()
-                SettingSwitch(title: WizardCopy.answersItem, detail: WizardCopy.answersDetail, symbol: "checkmark.shield.fill", colour: AppColor.plum, isOn: $answers)
+                Text(WizardCopy.removeLater).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                SettingSwitch(title: WizardCopy.answersItem, detail: WizardCopy.answersDetail, isOn: $answers)
                 if let portNote { Text(portNote).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                Text(WizardCopy.setUpNote).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }.appleCard(padding: 14)
+            }
         case .working(let step):
             switch step {
             case .checkingRelease:
@@ -44,13 +44,15 @@ struct SetupLocalOffer: View {
             case .checkingConnection:
                 StatusCard(kind: .working, title: "Checking the connection…")
             }
-        case .failed(let line), .failedDownload(let line):
+        case .failedDownload(let line):
             StatusCard(kind: .warning, title: WizardCopy.setUpFailed, detail: line) {
                 Text(WizardCopy.localDownloadRecovery)
-                    .font(.caption)
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        case .failed(let line):
+            StatusCard(kind: .warning, title: WizardCopy.setUpFailed, detail: line)
         }
     }
 

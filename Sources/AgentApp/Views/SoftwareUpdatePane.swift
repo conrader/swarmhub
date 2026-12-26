@@ -303,7 +303,7 @@ struct ReviewUpdatesButton: View {
     var body: some View {
         if let detail = notice.sidebarDetail {
             let queued = notice.manualCheckQueued
-            let title = queued ? "Update check queued" : "Review updates"
+            let title = queued ? L10n.tr("Update check queued") : L10n.tr("Review updates")
             Button {
                 store.settingsDestination = .pane(.updates)
                 openSettings()
@@ -315,27 +315,14 @@ struct ReviewUpdatesButton: View {
                         .background(.tint.opacity(0.16), in: Capsule())
                         .fixedSize()
                 } else {
-                    HStack(spacing: 10) {
-                        Image(systemName: queued ? "clock" : "arrow.down.to.line")
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 30, height: 30)
-                            .background(.tint.opacity(0.28), in: Circle())
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(title).font(.headline)
-                            Text(detail).font(.subheadline)
-                        }
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 9) {
+                        Image(systemName: queued ? "clock" : "arrow.down.to.line").font(.system(size: 12)).frame(width: 18)
+                        Text(title).font(.system(size: 12)).lineLimit(1)
                         Spacer(minLength: 0)
-                        Image(systemName: "chevron.right").font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
                     }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.tint.opacity(0.16), in: .rect(cornerRadius: 12))
-                    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.tint.opacity(0.55)) }
-                    .contentShape(.rect(cornerRadius: 12))
+                    .foregroundStyle(AppColor.secondaryText)
+                    .padding(.horizontal, SidebarMetrics.rowPadding).frame(height: 28)
+                    .contentShape(Rectangle())
                 }
             }
             .buttonStyle(.plain)

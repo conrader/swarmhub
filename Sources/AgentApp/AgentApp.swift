@@ -30,7 +30,9 @@ import SwiftUI
         }
         AppIconAppearance.applyAtLaunch()
         snapshotAppearance = ProcessInfo.processInfo.environment["AGENTAPP_APPEARANCE"]
-        enableMenuBarExtra = !DockIconCoordinator.isAutomatedRun()
+        // The test build runs beside the installed app: sample chats only, no menu bar item, no updates, no statistics, no log.
+        let isPreviewBuild = PreviewTeam.isPreviewBuild
+        enableMenuBarExtra = !DockIconCoordinator.isAutomatedRun() && !isPreviewBuild
         let appStore: AppStore
         if CommandLine.arguments.contains("--agent-qa-window") {
             do { appStore = try AgentQA.windowStore() }
@@ -39,7 +41,7 @@ import SwiftUI
                 exit(EXIT_FAILURE)
             }
         } else {
-            appStore = SetupPreview.isRequested() ? SetupPreview.makeStore()
+            appStore = isPreviewBuild ? PreviewTeam.makeStore() : SetupPreview.isRequested() ? SetupPreview.makeStore()
                 : AppStore(demoMode: ProcessInfo.processInfo.environment["AGENTAPP_SNAPSHOT"] != nil)
         }
         SidebarWidth.migrate(in: appStore.defaults)
@@ -49,6 +51,7 @@ import SwiftUI
         if ProcessInfo.processInfo.environment["AGENTAPP_BENCHMARK"] == "1" { exit(0) }
         if let path = ProcessInfo.processInfo.environment["AGENTAPP_SNAPSHOT"] { SnapshotRenderer.capture(store: appStore, to: path); exit(0) }
         _updater = StateObject(wrappedValue: AppUpdater())
+        if isPreviewBuild { return }
         if !TestRunGuard.isTestRun {
             UIClickDiagnostics.shared.attach(store: appStore)
             UIClickDiagnostics.shared.recordSessionStart()

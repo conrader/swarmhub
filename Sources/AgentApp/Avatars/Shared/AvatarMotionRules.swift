@@ -20,7 +20,30 @@ enum AvatarMotionPreference: String, CaseIterable, Identifiable, Sendable {
 }
 
 /// Scenarios are selected from real activity; hover remains attentive without triggering a hop.
-enum AvatarMotionMode: String, CaseIterable, Sendable { case still, idle, hovered, working, waiting, celebrating }
+enum AvatarMotionMode: String, CaseIterable, Sendable { case still, idle, hovered, working, waiting, celebrating, asleep }
+
+/// A bot's pose is its state. It is held even where nothing may move (Reduce Motion, a hidden window).
+enum AvatarPose: String, CaseIterable, Sendable {
+    /// Looks around a little, breathes and blinks.
+    case resting
+    /// Looks down at its work.
+    case working
+    /// Looks straight at the person.
+    case needsYou
+    /// Eyes shut.
+    case asleep
+
+    static func of(isWaiting: Bool, isWorking: Bool, isAsleep: Bool) -> AvatarPose {
+        if isWaiting { return .needsYou }
+        if isWorking { return .working }
+        return isAsleep ? .asleep : .resting
+    }
+
+    /// Where the eyes go; a resting bot keeps the side its place asks for.
+    func facing(_ place: AvatarFacing) -> AvatarFacing {
+        switch self { case .working: .down; case .needsYou: .forward; case .resting, .asleep: place }
+    }
+}
 
 /// The avatar's relationship to its content, independent of animation and pointer position.
 enum AvatarFacing: String, CaseIterable, Sendable {
@@ -32,22 +55,23 @@ enum AvatarFacing: String, CaseIterable, Sendable {
 enum AvatarMotion {
     /// Accessibility wins, then approval, work, completion and hover. Idle never needs a pointer.
     static func resolve(context: AvatarMotionContext, isWorking: Bool, isHovered: Bool, reduceMotion: Bool, preference: AvatarMotionPreference,
-                        isWaiting: Bool = false, isCelebrating: Bool = false) -> AvatarMotionMode {
+                        isWaiting: Bool = false, isCelebrating: Bool = false, isAsleep: Bool = false) -> AvatarMotionMode {
         if context == .still || reduceMotion || preference == .off { return .still }
         if isWaiting { return .waiting }
         if isWorking { return .working }
         if isCelebrating && preference != .calm { return .celebrating }
-        if isHovered && preference != .calm { return .hovered }
+        if isHovered && (preference != .calm || isAsleep) { return .hovered }
+        if isAsleep { return .asleep }
         return .idle
     }
 
     /// What a bot's avatar does: a classic avatar never moves, and nothing moves while marks may not idle (the app is
     /// in the background or its window hidden); otherwise `resolve`. The Mac's `BotAvatar` and the phone's list share it.
     static func mode(look: AvatarLook, context: AvatarMotionContext, isWorking: Bool, isHovered: Bool, reduceMotion: Bool,
-                     preference: AvatarMotionPreference, isWaiting: Bool = false, isCelebrating: Bool = false, canIdle: Bool) -> AvatarMotionMode {
+                     preference: AvatarMotionPreference, isWaiting: Bool = false, isCelebrating: Bool = false, isAsleep: Bool = false, canIdle: Bool) -> AvatarMotionMode {
         if case .classic = look { return .still }
         let resolved = resolve(context: context, isWorking: isWorking, isHovered: isHovered, reduceMotion: reduceMotion,
-                               preference: preference, isWaiting: isWaiting, isCelebrating: isCelebrating)
+                               preference: preference, isWaiting: isWaiting, isCelebrating: isCelebrating, isAsleep: isAsleep)
         return canIdle ? resolved : .still
     }
 }

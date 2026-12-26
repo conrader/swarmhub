@@ -368,11 +368,11 @@ import Testing
         store.groups = [group]
         store.applySleepingBots([bots[0].id.uuidString.lowercased()], on: fixture.server)
         store.herdrPrompts[bots[0].id] = .init(since: .now)
-        try await withAccessibleBlock(SidebarPinnedStrip(chats: [.bot(bots[0])], askNewSection: { _ in }, requestDelete: { _ in }), fixture: fixture) { host in
+        try await withAccessibleBlock(BotRow(bot: bots[0], drafts: store.drafts, pinned: true, botToDelete: .constant(nil)), fixture: fixture) { host in
             _ = try await mountedText(host)
-            let tile = try #require(element("Member 1, pinned", in: host))
+            let tile = try #require(element("sidebar.bot.Member 1", in: host))
             let value: String? = tile.accessibilityValue?()
-            #expect(value?.contains("Needs attention") == true && value?.contains("Sleeping") == true)
+            #expect(value?.contains("Needs you") == true && value?.contains("Sleeping") == true)
         }
         for bot in bots {
             store.herdrPromptBook.groupSignIns[group.id, default: [:]][bot.id] = .init(program: "Fixture", needsSignIn: true, since: .now)

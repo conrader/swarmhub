@@ -2,23 +2,18 @@ import SwiftUI
 
 /// Workspace sidebar geometry in points.
 enum SidebarMetrics {
-    static let rowHeight: CGFloat = 54, mark: CGFloat = 28, rowPadding: CGFloat = 9, markGap: CGFloat = 9
+    static let rowHeight: CGFloat = 46, mark: CGFloat = 28, rowPadding: CGFloat = 9, markGap: CGFloat = 10
     /// The selected row's highlight sits this far in from the column edges.
-    static let listInset: CGFloat = 12
-    static let selectionRadius: CGFloat = 7, nameSize: CGFloat = 13, fragmentSize: CGFloat = 12, badge: CGFloat = 12
-    /// How strongly the open chat's row is washed with the accent.
-    static let selectionWash = 0.14
+    static let listInset: CGFloat = 10
+    static let selectionRadius: CGFloat = 9, cardRadius: CGFloat = 12, controlRadius: CGFloat = 7, nameSize: CGFloat = 13, fragmentSize: CGFloat = 12
     /// The top utility row centers 28 pt controls cleanly across macOS's 28 pt title zone.
     static let topRow: CGFloat = 36, roundButton: CGFloat = 28, bottomBar: CGFloat = 48
-    /// Pinned strip: big marks, three to a line, the name under each. The tile's top inset leaves room for the mark's
-    /// canvas, which is drawn larger than the mark and raised.
-    static let pinnedMark: CGFloat = 52, pinnedColumns = 3, pinnedNameSize: CGFloat = 12, maxPinned = 9, pinnedTopInset: CGFloat = 17
+    /// Below this height the places over the list become one row of icons, so that the bots keep their room.
+    static let lowWindow: CGFloat = 700
+    /// So many cards stand in sight above the scrolling rows; more of them scroll in the same room.
+    static func cardsInSight(low: Bool) -> Int { low ? 2 : 3 }
     static let sectionHeader: CGFloat = 27
-    static let width: (min: CGFloat, ideal: CGFloat, max: CGFloat) = (224, 236, 320)
-    static func showsTimestamp(_ date: Date, program: String?, headerInset: CGFloat) -> Bool {
-        date != .distantPast && program == nil && headerInset == 0
-    }
-
+    static let width: (min: CGFloat, ideal: CGFloat, max: CGFloat) = (224, 264, 340)
     /// Settings → Your name (simple page); its first letter is the bottom round button.
     static let accountNameKey = "accountName"
     static func initial(of name: String) -> String {
@@ -26,60 +21,101 @@ enum SidebarMetrics {
     }
 }
 
-/// Name over a one-line grey fragment, both truncated with "…"; unread makes the name semibold.
+/// The time in a row: "now", "12 min", "3h", "2d". Short, so the name keeps its room.
+enum ListTime {
+    static func text(_ date: Date, now: Date, locale: Locale = Locale(identifier: L10n.renderLocale ?? L10n.bundle.preferredLocalizations.first ?? "en")) -> String {
+        let seconds = max(0, now.timeIntervalSince(date))
+        if seconds < 60 { return L10n.tr("now") }
+        let units: Set<Duration.UnitsFormatStyle.Unit> = seconds < 3600 ? [.minutes] : seconds < 86_400 ? [.hours] : seconds < 604_800 ? [.days] : [.weeks]
+        let style = Duration.UnitsFormatStyle(allowedUnits: units, width: seconds < 3600 ? .abbreviated : .narrow, maximumUnitCount: 1,
+                                              fractionalPart: .hide(rounded: .down)).locale(locale)
+        return Duration.seconds(seconds).formatted(style)
+    }
+}
+
+/// What stands beside a chat's name. Nothing is ever drawn on a bot's face.
+struct RowMarks {
+    var mainBot: String?
+    var browser = false, sleeping = false, muted = false, pinned = false, draft = false, unread = false
+}
+
+/// Name and time over one plain sentence.
 private struct RowText: View {
-    let name: String; let fragment: String; let unread: Bool
-    var program: String? = nil
-    var date: Date = .distantPast
-    var mainBotLabel: String? = nil
+    let name: String; let standing: ChatStanding; let place: ListPlace; let marks: RowMarks; let now: Date
     var headerInset: CGFloat = 0
-    private var title: some View {
-        HStack(spacing: 5) {
-            Text(verbatim: name).font(.system(size: SidebarMetrics.nameSize, weight: unread ? .bold : .semibold))
-                .foregroundStyle(.primary).lineLimit(1).help(name)
-            if let mainBotLabel { HerdrMainBotStar(label: mainBotLabel) }
-        }
+    var selected = false
+    /// Quiet text would fall under 4.5:1 on a tinted row.
+    private var quiet: Color { selected ? AppColor.secondaryText : AppColor.quietText }
+
+    private func mark(_ symbol: String, _ label: String) -> some View {
+        Image(systemName: symbol).font(.system(size: 9, weight: .medium)).foregroundStyle(quiet).help(label).accessibilityLabel(label)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Group {
-                if let program {
-                    let runtime = Text(verbatim: program).font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(AppColor.secondaryText).lineLimit(1).truncationMode(.tail).help(program)
-                    HStack(spacing: 5) {
-                        title.layoutPriority(1)
-                        Spacer(minLength: 4)
-                        runtime
-                    }
-                } else if SidebarMetrics.showsTimestamp(date, program: program, headerInset: headerInset) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        title.layoutPriority(1)
-                        Spacer(minLength: 0)
-                        Text(date, format: .dateTime.month(.abbreviated).day())
-                            .font(.system(size: 10).monospacedDigit())
-                            .foregroundStyle(AppColor.secondaryText)
-                            .lineLimit(1)
-                            .help(date.formatted(date: .complete, time: .shortened))
-                            .accessibilityHidden(true)
-                    }
-                } else {
-                    title
+        let card = place == .needsYou
+        VStack(alignment: .leading, spacing: card ? 2 : 1) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(verbatim: name).font(.system(size: SidebarMetrics.nameSize, weight: marks.unread || card ? .semibold : .medium))
+                    .foregroundStyle(AppColor.text).lineLimit(1).help(name).layoutPriority(1)
+                if let main = marks.mainBot { HerdrMainBotStar(label: main) }
+                if marks.browser { mark("globe", BrowserBotBadge.label) }
+                if marks.sleeping { mark("moon.zzz", L10n.tr("Sleeping")) }
+                if marks.muted { mark("bell.slash", L10n.tr("Muted")) }
+                if marks.pinned { mark("pin", L10n.tr("Pinned")) }
+                Spacer(minLength: 2)
+                if marks.draft { mark("pencil", L10n.tr("Unsent draft")) }
+                if let since = standing.since {
+                    Text(verbatim: ListTime.text(since, now: now)).font(.system(size: 11).monospacedDigit()).foregroundStyle(quiet)
+                        .lineLimit(1).fixedSize().help(since.formatted(date: .complete, time: .shortened))
                 }
             }.padding(.trailing, headerInset)
-            // A blank fragment still takes its line, so every row is the same height.
-            Text(verbatim: fragment.isEmpty ? " " : fragment).font(.system(size: SidebarMetrics.fragmentSize)).foregroundStyle(AppColor.secondaryText)
-                .lineLimit(1).truncationMode(.tail).help(fragment)
+            // An empty sentence still takes its line, so every row is the same height.
+            Text(verbatim: standing.sentence.isEmpty ? " " : standing.sentence).font(.system(size: SidebarMetrics.fragmentSize))
+                .foregroundStyle(card || place == .finished ? AppColor.text : AppColor.secondaryText)
+                .lineLimit(card ? 3 : 1).truncationMode(.tail).fixedSize(horizontal: false, vertical: card)
+                .contentTransition(.opacity).help(standing.sentence)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
+/// One chat in the list: a quiet row, or a raised card while it needs the person. The card's button only opens the chat.
+private struct ListRow<Face: View>: View {
+    let name: String; let standing: ChatStanding; let place: ListPlace; let marks: RowMarks; let now: Date
+    let selected: Bool; let hovering: Bool; let tint: BotTint
+    var headerInset: CGFloat = 0
+    @ViewBuilder let face: () -> Face
+
+    var body: some View {
+        let card = place == .needsYou
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: card ? .top : .center, spacing: SidebarMetrics.markGap) {
+                face()
+                RowText(name: name, standing: standing, place: place, marks: marks, now: now, headerInset: headerInset, selected: selected)
+            }
+            if card, !selected {
+                Text((standing.action ?? .lookFirst).title).font(.system(size: 12, weight: .medium)).foregroundStyle(AppColor.onMain)
+                    .padding(.horizontal, 10).frame(height: 24)
+                    .background(AppColor.main.opacity(hovering ? 0.86 : 1), in: RoundedRectangle(cornerRadius: SidebarMetrics.controlRadius, style: .continuous))
+                    .padding(.leading, SidebarMetrics.mark + SidebarMetrics.markGap)
+            }
+        }.modifier(RowChrome(selected: selected, hovering: hovering, card: card, tint: tint))
+    }
+}
+
 struct RowChrome: ViewModifier {
-    let selected: Bool; let hovering: Bool
+    let selected: Bool; let hovering: Bool; var card = false; var tint: BotTint = .app
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: SidebarMetrics.selectionRadius)
-        content.padding(.horizontal, SidebarMetrics.rowPadding).frame(height: SidebarMetrics.rowHeight).contentShape(shape)
-            .background(selected ? AppColor.selection : hovering ? Color.primary.opacity(0.05) : Color.clear, in: shape)
+        let shape = RoundedRectangle(cornerRadius: card ? SidebarMetrics.cardRadius : SidebarMetrics.selectionRadius, style: .continuous)
+        if card {
+            content.padding(SidebarMetrics.rowPadding).contentShape(shape)
+                .background(selected ? AnyShapeStyle(tint.selectedCard) : AnyShapeStyle(AppColor.raised), in: shape)
+                .overlay { shape.strokeBorder(AppColor.hairline, lineWidth: 0.5) }
+                .compositingGroup().shadow(color: AppColor.shadow, radius: 3, y: 1)
+                .padding(.bottom, 6)
+        } else {
+            content.padding(.horizontal, SidebarMetrics.rowPadding).frame(height: SidebarMetrics.rowHeight).contentShape(shape)
+                .background(selected ? AnyShapeStyle(tint.selectedRow) : hovering ? AnyShapeStyle(AppColor.hover) : AnyShapeStyle(.clear), in: shape)
+        }
     }
 }
 
@@ -96,41 +132,27 @@ struct SidebarStatusDot: View {
     }
 }
 
-struct SidebarBotBadge: View {
-    let failed: Bool
-    let needsAttention: Bool
-
-    static func accessibilityValue(sleeping: Bool, unread: Bool, attention: Bool, failed: Bool) -> String {
-        [sleeping ? "Sleeping" : nil, unread ? "Unread" : nil, attention ? "Needs attention" : nil,
+enum SidebarRowState {
+    static func accessibilityValue(place: ListPlace, sleeping: Bool, unread: Bool, muted: Bool = false, failed: Bool = false) -> String {
+        [place.title, sleeping ? L10n.tr("Sleeping") : nil, unread ? L10n.tr("Unread") : nil, muted ? L10n.tr("Muted") : nil,
          failed ? TurnKey.notSentLabel : nil].compactMap { $0 }.joined(separator: ", ")
-    }
-
-    var body: some View {
-        if failed || needsAttention {
-            let ink = failed ? AppColor.failure : AppColor.caution
-            Image(systemName: failed ? "exclamationmark" : "bell.fill")
-                .font(.system(size: 7, weight: .semibold))
-                .foregroundStyle(ink)
-                .frame(width: SidebarMetrics.badge, height: SidebarMetrics.badge)
-                .background(ink.opacity(0.19), in: Circle())
-                .background(AppColor.sidebar, in: Circle())
-                .offset(x: 2, y: 2)
-                .accessibilityHidden(true)
-        }
     }
 }
 
-/// A bot in the sidebar: its mark (with a badge when it needs attention), name, latest-message line and context actions.
+/// A bot in the list: its face, name, one sentence, time and context actions.
 struct BotRow: View {
     @ObservedObject var bot: Bot
     let drafts: ComposerDrafts
     var selected: Bool? = nil
+    /// Where the list draws the row. It can lag behind the bot's state while the pointer moves; nil asks the store.
+    var place: ListPlace? = nil
+    var pinned = false
     @Binding var botToDelete: Bot?
     var askNewSection: (UUID?) -> Void = { _ in }
     var headerInset: CGFloat = 0
 
     var body: some View {
-        BotRowBody(bot: bot, draftEntry: drafts.entry(for: bot.id), explicitSelected: selected,
+        BotRowBody(bot: bot, draftEntry: drafts.entry(for: bot.id), explicitSelected: selected, explicitPlace: place, pinned: pinned,
                    botToDelete: $botToDelete, askNewSection: askNewSection, headerInset: headerInset)
     }
 }
@@ -139,7 +161,7 @@ private struct BotRowBody: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.activityNow) private var fixedNow
     @ObservedObject var bot: Bot; @ObservedObject var draftEntry: ComposerDrafts.Entry
-    let explicitSelected: Bool?; @Binding var botToDelete: Bot?
+    let explicitSelected: Bool?; let explicitPlace: ListPlace?; let pinned: Bool; @Binding var botToDelete: Bot?
     var askNewSection: (UUID?) -> Void = { _ in }
     var headerInset: CGFloat = 0
     @State private var hovering = false
@@ -149,74 +171,51 @@ private struct BotRowBody: View {
     @ViewBuilder private var content: some View {
         let pollingBox = store.herdrPolling.botBox(for: bot.id)
         let _ = (pollingBox.presenceRevision, pollingBox.helpersRevision, pollingBox.reading)
+        let chat = SidebarChat.bot(bot), draft = draftEntry.text
         let selected = explicitSelected ?? store.workspaceSelection.isDirectBotSelected(bot.id)
-        let answering = store.isAnswering(bot), coding = store.hasActiveCodingAgent(bot), attention = store.needsAttention(bot)
-        let failed = store.hasConfirmedSendFailure(bot)
-        let main = store.herdrMainBotLabel(bot)
-        let draftText = draftEntry.text
-        let date = SidebarChat.bot(bot).latestMessageDate(archive: store.grokHistory.newestVisible(for: bot.id))
-        // Sample bots say so instead of showing their canned last message.
-        let fragment = { (now: Date) in
-            // A bot on a quota fallback says on what, and until when.
-            if !answering, store.herdrPrompts[bot.id] == nil, !bot.isUnread, draftText.isEmpty,
-               let line = store.herdrFallbackLine(for: bot, now: now) { return line }
-            // An agent that waits at a question says so, whatever its last message was.
-            if let cap = bot.sessionCapCents, !answering, store.herdrPrompts[bot.id] == nil, !bot.isUnread, draftText.isEmpty {
-                if let amount = store.herdrPresence(for: bot)?.usage?.opencodeCostUsd, amount.isFinite, amount > 0 {
-                    let spent = amount < 0.0001 ? "<0.0001" : amount.formatted(.number.precision(.fractionLength(2...4)))
-                    let limit = (Decimal(cap) / 100).formatted(.number.precision(.fractionLength(2)))
-                    return "$" + spent + " / $" + limit
+        let place = explicitPlace ?? store.listPlace(of: chat)
+        let sleeping = store.isSleeping(bot), works = store.isWorking(bot)
+        let marks = RowMarks(mainBot: store.herdrMainBotLabel(bot), browser: store.isBrowserBot(bot), sleeping: sleeping, pinned: pinned,
+                             draft: !draft.isEmpty && (place == .needsYou || place == .working), unread: bot.isUnread)
+        let program = store.sidebarProgram(for: bot)
+        Button { store.openAndFocusComposer(chat) } label: {
+            RowTicking(fast: works) { tick in
+                let now = fixedNow ?? tick
+                let standing = ChatStanding(store.facts(for: chat, draft: draft, now: now))
+                ListRow(name: bot.name, standing: standing, place: place, marks: marks, now: now, selected: selected, hovering: hovering,
+                        tint: bot.colours, headerInset: headerInset) {
+                    BotAvatar(bot: bot, size: SidebarMetrics.mark, motion: .list, isWorking: works, isHovered: hovering, probe: "sidebar",
+                              isWaiting: place == .needsYou, isAsleep: sleeping)
                 }
-                return HerdrBotRequest.capLabel(cap)
-            }
-            if let summary = bot.sampleSidebarDetail, draftText.isEmpty { return summary }
-            if bot.isDemo { return SimpleCopy.sampleLabel }
-            if !answering, store.herdrPrompts[bot.id] != nil { return HerdrPrompt.sidebar }
-            return bot.transcriptCache.sidebarFragment(
-                messages: bot.messages, revision: bot.historyRevision, draft: draftText,
-                isWorking: answering, archiveNewest: store.grokHistory.newestVisible(for: bot.id),
-                working: store.workingLine(for: bot, now: now)
-            )
-        }
-        Button { store.openAndFocusComposer(.bot(bot)) } label: {
-            HStack(spacing: SidebarMetrics.markGap) {
-                BotAvatar(bot: bot, size: SidebarMetrics.mark, motion: .list, isWorking: answering, isHovered: hovering,
-                          probe: "sidebar", hasActiveCodingAgent: coding, isBrowserBot: store.isBrowserBot(bot))
-                    .overlay(alignment: .bottomTrailing) {
-                        SidebarBotBadge(failed: failed, needsAttention: attention)
-                    }
-                // Re-read the phase during a pause in text, even when no stream event arrives (`SidebarClock`, every 5 s).
-                if answering {
-                    SidebarTicking { now in RowText(name: bot.name, fragment: fragment(fixedNow ?? now), unread: bot.isUnread, program: store.sidebarProgram(for: bot), date: date, mainBotLabel: main, headerInset: headerInset) }
-                } else if let cap = bot.sessionCapCents, store.herdrPrompts[bot.id] == nil, !bot.isUnread, draftText.isEmpty,
-                          !(store.herdrFallbackLine(for: bot, now: fixedNow ?? .now) != nil) {
-                    SidebarCapRowText(name: bot.name, cap: cap, usageEntry: store.usageEntry(for: bot), unread: bot.isUnread,
-                                      program: store.sidebarProgram(for: bot), date: date, mainBotLabel: main, headerInset: headerInset)
-                } else {
-                    RowText(name: bot.name, fragment: fragment(fixedNow ?? .now), unread: bot.isUnread, program: store.sidebarProgram(for: bot), date: date, mainBotLabel: main, headerInset: headerInset)
-                }
-                if store.isSleeping(bot) {
-                    Image(systemName: "moon.zzz.fill").font(.system(size: 10)).foregroundStyle(.secondary).accessibilityHidden(true)
-                }
-                if bot.isUnread || answering || coding {
-                    SidebarStatusDot(unread: bot.isUnread).offset(y: headerInset > 0 ? 9 : 0)
-                }
-            }.modifier(RowChrome(selected: selected, hovering: hovering)).onHover { hovering = $0 }
+            }.onHover { hovering = $0 }
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityValue(SidebarBotBadge.accessibilityValue(sleeping: store.isSleeping(bot), unread: bot.isUnread, attention: attention, failed: failed))
-            .contextMenu { SidebarChatMenu(chat: .bot(bot), askNewSection: askNewSection) { botToDelete = bot } }
+            .accessibilityValue([SidebarRowState.accessibilityValue(place: place, sleeping: sleeping, unread: bot.isUnread, failed: store.hasConfirmedSendFailure(bot)), program]
+                .compactMap { $0 }.joined(separator: ", "))
+            .accessibilityIdentifier("sidebar.bot." + bot.name)
+            .contextMenu { SidebarChatMenu(chat: chat, askNewSection: askNewSection) { botToDelete = bot } }
     }
 }
 
-/// A group in the sidebar: its member cluster (no badge), name, "<Member>: …" line and the same context actions as a bot.
+/// A working row reads its line every five seconds; every other row only needs its time once a minute.
+private struct RowTicking<Content: View>: View {
+    let fast: Bool
+    @ViewBuilder let content: (Date) -> Content
+    var body: some View {
+        if fast { SidebarTicking(content: content) } else { TimelineView(.everyMinute) { _ in content(.now) } }
+    }
+}
+
+/// A group in the list: its members' faces, name, "<Member>: …" sentence and the same context actions as a bot.
 struct GroupRow: View {
     @ObservedObject var group: GroupChat
     let drafts: ComposerDrafts
+    var place: ListPlace? = nil
+    var pinned = false
     @Binding var botToDelete: GroupChat?
     var askNewSection: (UUID?) -> Void = { _ in }
 
     var body: some View {
-        GroupRowBody(group: group, draftEntry: drafts.entry(for: group.id),
+        GroupRowBody(group: group, draftEntry: drafts.entry(for: group.id), explicitPlace: place, pinned: pinned,
                      botToDelete: $botToDelete, askNewSection: askNewSection)
     }
 }
@@ -224,35 +223,30 @@ struct GroupRow: View {
 private struct GroupRowBody: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.activityNow) private var fixedNow
-    @ObservedObject var group: GroupChat; @ObservedObject var draftEntry: ComposerDrafts.Entry; @Binding var botToDelete: GroupChat?
+    @ObservedObject var group: GroupChat; @ObservedObject var draftEntry: ComposerDrafts.Entry
+    let explicitPlace: ListPlace?; let pinned: Bool; @Binding var botToDelete: GroupChat?
     var askNewSection: (UUID?) -> Void = { _ in }
     @State private var hovering = false
-    var body: some View {
+    var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
+
+    @ViewBuilder private var content: some View {
+        let chat = SidebarChat.group(group), draft = draftEntry.text
         let selected = store.workspaceSelection.isGroupSelected(group.id)
-        let working = store.isStreaming(in: group)
-        let draftText = draftEntry.text
-        let date = SidebarChat.group(group).latestMessageDate(archive: store.grokHistory.newestVisible(for: group.id))
-        let fragment = { (now: Date) in SidebarFragment.text(messages: group.messages, draft: draftText,
-                                            isWorking: working,
-                                            archiveNewest: store.grokHistory.newestVisible(for: group.id),
-                                            author: { id in id.flatMap { id in store.bots.first { $0.id == id }?.name } },
-                                            working: store.workingLine(for: group, now: now)) }
-        Button { store.openAndFocusComposer(.group(group)) } label: {
-            HStack(spacing: SidebarMetrics.markGap) {
-                GroupAvatarStack(group: group, members: store.members(of: group), size: SidebarMetrics.mark, isHovered: hovering,
-                                 halo: selected ? AppColor.selection : AppColor.sidebar, probe: "group:\(group.id)")
-                if working {
-                    SidebarTicking { now in RowText(name: group.name, fragment: fragment(fixedNow ?? now), unread: group.isUnread, date: date) }
-                } else {
-                    RowText(name: group.name, fragment: fragment(fixedNow ?? .now), unread: group.isUnread, date: date)
+        let works = store.isStreaming(in: group)
+        let place = explicitPlace ?? store.listPlace(of: chat)
+        let marks = RowMarks(muted: group.isMuted, pinned: pinned, draft: !draft.isEmpty && (place == .needsYou || place == .working), unread: group.isUnread)
+        Button { store.openAndFocusComposer(chat) } label: {
+            RowTicking(fast: works) { tick in
+                let now = fixedNow ?? tick
+                ListRow(name: group.name, standing: ChatStanding(store.facts(for: chat, draft: draft, now: now)), place: place, marks: marks, now: now,
+                        selected: selected, hovering: hovering, tint: .app) {
+                    GroupAvatarStack(group: group, members: store.members(of: group), size: SidebarMetrics.mark, isHovered: hovering,
+                                     halo: place == .needsYou ? AppColor.raised : AppColor.sidebar, probe: "group:\(group.id)")
                 }
-                if group.isMuted { Image(systemName: "bell.slash").font(.system(size: 10)).foregroundStyle(AppColor.secondaryText).accessibilityHidden(true) }
-                if group.isUnread || working { SidebarStatusDot(unread: group.isUnread) }
-            }.modifier(RowChrome(selected: selected, hovering: hovering)).onHover { hovering = $0 }
+            }.onHover { hovering = $0 }
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityValue([group.isUnread ? "Unread" : nil, group.isMuted ? "Muted" : nil].compactMap { $0 }.joined(separator: ", ")).contextMenu {
-            SidebarChatMenu(chat: .group(group), askNewSection: askNewSection) { botToDelete = group }
-        }
+            .accessibilityValue(SidebarRowState.accessibilityValue(place: place, sleeping: false, unread: group.isUnread, muted: group.isMuted))
+            .contextMenu { SidebarChatMenu(chat: chat, askNewSection: askNewSection) { botToDelete = group } }
     }
 }
 
@@ -270,29 +264,5 @@ struct RoundSidebarLabel: View {
             .background(Circle().fill(Color.primary.opacity(hovered ? 0.13 : 0.08)))
             .contentShape(Circle())
         }
-    }
-}
-
-/// Isolated spend/cap row text so session token/cost ticks only invalidate capped bot subtitles.
-private struct SidebarCapRowText: View {
-    let name: String
-    let cap: Int
-    @ObservedObject var usageEntry: BotUsageEntry
-    let unread: Bool
-    var program: String? = nil
-    var date: Date = .distantPast
-    var mainBotLabel: String? = nil
-    var headerInset: CGFloat = 0
-
-    var body: some View {
-        let fragment: String = {
-            if let amount = usageEntry.usage?.opencodeCostUsd, amount.isFinite, amount > 0 {
-                let spent = amount < 0.0001 ? "<0.0001" : amount.formatted(.number.precision(.fractionLength(2...4)))
-                let limit = (Decimal(cap) / 100).formatted(.number.precision(.fractionLength(2)))
-                return "$" + spent + " / $" + limit
-            }
-            return HerdrBotRequest.capLabel(cap)
-        }()
-        RowText(name: name, fragment: fragment, unread: unread, program: program, date: date, mainBotLabel: mainBotLabel, headerInset: headerInset)
     }
 }

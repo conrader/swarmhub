@@ -17,6 +17,7 @@ struct ComposerView: View {
     var dismissDeliveryNotice: (() -> Void)? = nil
     var openDeliveryTerminal: (() -> Void)? = nil
     var dock: ChatComposerDock? = nil
+    @Environment(\.chatChoiceKeys) private var choiceKeys
     var replyPreview: String? = nil
     var clearReply: () -> Void = {}
     var hasQueuedChain = false
@@ -543,7 +544,7 @@ struct ComposerView: View {
     }
 
     private func submit(explicitQueue: Bool = false) {
-        guard !actions.reading else { return }
+        guard !actions.reading, actions.hasContent else { return }
         if let choice = slashMenu.selection(for: text) { insert(choice); return }
         commandNotice = nil
         cancelNotice = nil
@@ -660,7 +661,10 @@ struct ComposerView: View {
                 return nil
             }
             if modifiers == .command && (event.keyCode == 36 || event.keyCode == 76) {
-                if !event.isARepeat && reading.isEmpty { submit(explicitQueue: true) }
+                guard !event.isARepeat && reading.isEmpty else { return nil }
+                // With nothing written, Command-Return answers the question that is open. Return alone never does.
+                if !actions.hasContent { if let window = event.window { _ = choiceKeys?.answerFromMessageBox(in: window) } }
+                else { submit(explicitQueue: true) }
                 return nil
             }
             guard modifiers == .command, event.charactersIgnoringModifiers == "v",
@@ -750,11 +754,12 @@ enum ComposerMetrics {
 struct ComposerRoundButtonStyle: ButtonStyle {
     let prominent: Bool
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.chatBotTint) private var botTint
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(prominent ? AnyShapeStyle(AppColor.onAccent) : AnyShapeStyle(.primary))
+            .foregroundStyle(prominent ? AnyShapeStyle(AppColor.onMain) : AnyShapeStyle(.primary))
             .frame(width: ComposerMetrics.control, height: ComposerMetrics.control)
-            .background(Circle().fill(prominent ? AnyShapeStyle(TintShapeStyle()) : AnyShapeStyle(.quaternary)))
+            .background(Circle().fill(prominent ? AnyShapeStyle(botTint?.send ?? AppColor.main) : AnyShapeStyle(.quaternary)))
             .contentShape(Circle())
             .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.3)
     }

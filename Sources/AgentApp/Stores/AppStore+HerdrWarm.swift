@@ -178,7 +178,7 @@ extension AppStore {
     /// The quota reading matching the currently selected bot (its live session model/template when running,
     /// else its configured template/model). Nil on Needs Attention, groups, helpers, demos, or unmetered providers.
     func selectedBotQuota(in quotas: [AIQuota.Row]) -> AIQuota.Selected? {
-        guard !showOnlyAttention,
+        guard !coversChat,
               selectedGroup == nil,
               openHerdrHelper == nil,
               let bot = selectedBot else { return nil }

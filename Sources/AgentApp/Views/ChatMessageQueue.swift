@@ -223,9 +223,9 @@ struct ChatComposerDock: View {
         if let decision {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
-                    Image(systemName: "hand.raised.fill").foregroundStyle(AppColor.caution).accessibilityHidden(true)
+                    Image(systemName: "hand.raised").foregroundStyle(AppColor.text).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Needs your decision").fontWeight(.semibold).foregroundStyle(AppColor.caution)
+                        Text("Needs your decision").fontWeight(.semibold).foregroundStyle(AppColor.text)
                         Text(decision.summary).lineLimit(1)
                         Text(decision.deliveryBlocked
                              ? "You can keep drafting. Answer the prompt to send."
@@ -242,7 +242,7 @@ struct ChatComposerDock: View {
                         .padding(.horizontal, 8).padding(.bottom, 6)
                 }
             }
-            .background(AppColor.caution.opacity(0.06))
+            .background(AppColor.raised)
             .task(id: decision.refreshPromptSince) {
                 guard let refresh = decision.refreshPrompt else { return }
                 while !Task.isCancelled {

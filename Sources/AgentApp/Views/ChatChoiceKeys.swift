@@ -31,12 +31,29 @@ enum ChatChoiceKey: Equatable {
             && (responder is NSText || responder is NSTextField || responder is NSTextInputClient
                 || (responder as? NSControl)?.currentEditor() != nil)
         guard !typing else { return false }
-        let card = cards.allObjects.filter {
-            $0.window === window && !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty
-        }.min { $0.convert($0.bounds, to: nil).midY < $1.convert($1.bounds, to: nil).midY }
-        guard let card, let key = ChatChoiceKey.route(character: event.charactersIgnoringModifiers, keyCode: event.keyCode,
+        guard let card = openCard(in: window), let key = ChatChoiceKey.route(character: event.charactersIgnoringModifiers, keyCode: event.keyCode,
                                                       optionCount: card.optionCount, typing: typing) else { return false }
         return card.handle(key)
+    }
+
+    /// The question nearest to the message box that can be seen.
+    private func openCard(in window: NSWindow) -> ChatChoiceKeyAnchor? {
+        cards.allObjects.filter {
+            $0.window === window && $0.optionCount > 0 && !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty
+        }.min { $0.convert($0.bounds, to: nil).midY < $1.convert($1.bounds, to: nil).midY }
+    }
+
+    /// Command-Return in an empty message box. It sends only a choice that is already marked on the card. With none
+    /// marked it marks the first one, so nothing is answered that the person has not seen; a card with one button presses it.
+    func answerFromMessageBox(in window: NSWindow) -> Bool {
+        guard let card = openCard(in: window) else { return false }
+        return Self.answer(optionCount: card.optionCount, handle: card.handle)
+    }
+
+    static func answer(optionCount: Int, handle: (ChatChoiceKey) -> Bool) -> Bool {
+        guard optionCount > 0 else { return false }
+        if handle(.submit) { return true }
+        return handle(optionCount == 1 ? .option(0) : .move(1))
     }
 }
 

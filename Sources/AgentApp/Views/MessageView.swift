@@ -70,7 +70,7 @@ struct MessageView: View {
 
 struct MessageRowView: View, @MainActor Equatable {
     @Environment(\.appStoreRef) private var storeRef
-    @AppStorage("accent") private var accent = AppTheme.defaultAccent
+    @Environment(\.chatBotTint) private var botTint
     @ObservedObject var message: ChatMessage
     let messageRevision: Int
     let repliedMessage: ChatMessage?
@@ -191,7 +191,8 @@ struct MessageRowView: View, @MainActor Equatable {
     }
 
     private var userBubbleFill: AnyShapeStyle {
-        accent == "Blue" ? AnyShapeStyle(AppColor.adaptive(Palette.userBubble)) : AnyShapeStyle(AppColor.selection)
+        // The person's own words carry the colour of the bot they talk to; a group has no single one.
+        AnyShapeStyle(botTint?.words ?? AppColor.adaptive(Palette.userBubble))
     }
 
     var body: some View {
