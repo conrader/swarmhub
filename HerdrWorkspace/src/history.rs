@@ -1062,6 +1062,25 @@ impl History {
         Ok(chronological_page_with_limit(items, limit))
     }
 
+    /// The rows a quiet turn took out of the conversation, with no text, oldest first: those among the session's
+    /// newest 200 rows up to `through`. A reader that holds one of them drops it on receiving it like this.
+    pub(crate) fn withdrawn(
+        db: &Connection,
+        core: &str,
+        address: &str,
+        created: u64,
+        through: i64,
+    ) -> rusqlite::Result<Vec<Item>> {
+        db.prepare_cached(
+            "SELECT j.id,j.kind,j.state,'',NULL,j.at_ms,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+             FROM (SELECT id FROM journal WHERE core_id=?1 AND address=?2 AND created_ms=?3 AND id<=?4
+                   ORDER BY id DESC LIMIT 200) recent
+             CROSS JOIN quiet_turns q ON q.id=recent.id CROSS JOIN journal j ON j.id=q.id ORDER BY j.id",
+        )?
+        .query_map(params![core, address, created, through], item)?
+        .collect()
+    }
+
     pub fn direct_thread(
         db: &Connection,
         core: &str,
@@ -2350,6 +2369,7 @@ pub(crate) fn migrate(
     metadata.execute_batch(include_str!("migrate-turn-steps.sql"))?;
     metadata.execute_batch(include_str!("migrate-dialogs.sql"))?;
     metadata.execute_batch(include_str!("migrate-trigger-refusals.sql"))?;
+    metadata.execute_batch(include_str!("migrate-quiet-turns.sql"))?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;
     // Idempotent burst membership schema and hot-path indexes.
@@ -3294,6 +3314,7 @@ fn publish_reply_with_links(
         if stale {
             return Ok((true, Some(reply_id)));
         }
+        let _ = crate::bots::quiet_turns::settle(db, launch_key, reply_id, clean_text);
         // Salvage writes directly to the journal. Record positive evidence
         // for finish_state only when a final reply wins the launch race.
         let pending_review: Option<i64> = db.query_row(

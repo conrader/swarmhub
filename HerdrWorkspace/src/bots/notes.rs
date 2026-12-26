@@ -780,18 +780,30 @@ pub(crate) fn main_note_lines(note: &str) -> Option<Vec<String>> {
         .collect()
 }
 
+/// Whether a reply is the quiet answer and not one word more. A reply that adds why there is nothing to tell is
+/// quiet too (`is_quiet`), but it says something, so the chat keeps it.
+pub(crate) fn says_only_quiet(reply: &str) -> bool {
+    // Most replies are longer than the answer with any marks around it, and are not looked at.
+    reply.len() <= 80 && is_quiet(reply) && plain(reply) == QUIET.to_lowercase()
+}
+
 /// Whether a reply to a recurring check-in says that there is nothing to tell.
 pub(crate) fn is_quiet(reply: &str) -> bool {
-    let plain: String = reply
+    let plain = plain(reply);
+    let quiet = QUIET.to_lowercase();
+    plain == quiet || (plain.starts_with(&quiet) && reply.chars().count() <= 80)
+}
+
+/// The words of a reply in lower case, without marks.
+fn plain(reply: &str) -> String {
+    reply
         .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_lowercase();
-    let quiet = QUIET.to_lowercase();
-    plain == quiet || (plain.starts_with(&quiet) && reply.chars().count() <= 80)
+        .to_lowercase()
 }
 
 #[cfg(test)]
@@ -1242,6 +1254,17 @@ mod tests {
             "Nothing to report on the build, but the deploy failed twice and somebody should look at the logs soon.",
         ] {
             assert!(!is_quiet(loud), "{loud}");
+            assert!(!says_only_quiet(loud), "{loud}");
+        }
+        for only in ["NOTHING TO REPORT", "nothing to report.", "**Nothing to report**", " `NOTHING TO REPORT` \n"] {
+            assert!(says_only_quiet(only), "{only}");
+        }
+        for more in [
+            "Nothing to report: the flag file is not there yet.",
+            "NOTHING TO REPORT\n\nThe deploy failed.",
+            "Nothing to report 2",
+        ] {
+            assert!(!says_only_quiet(more), "{more}");
         }
     }
 

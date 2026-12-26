@@ -1001,6 +1001,7 @@ async fn tick(
         let approved_wa_drafts = super::write(&w.history, |ctx| {
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
+            super::quiet_turns::backfill(ctx)?;
             let live_refs: Option<(&str, std::collections::HashSet<&str>)> = coalesce_live
                 .as_ref()
                 .map(|(core_id, keys)| (core_id.as_str(), keys.iter().map(String::as_str).collect()));
