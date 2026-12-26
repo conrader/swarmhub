@@ -90,7 +90,7 @@ impl Gate {
     pub(crate) fn enter(&self, bot: &str) -> Result<Flight, String> {
         self.with(bot, |f| {
             if f.capturing {
-                return Err(BUSY.into());
+                return Err(BUSY.to_string());
             }
             f.calls += 1;
             Ok(())

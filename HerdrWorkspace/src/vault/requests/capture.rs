@@ -329,7 +329,10 @@ impl Vault {
 
     /// Now and then: ends captured keys that ran out and keeps the note on disk current.
     pub(crate) fn sweep_captures(&self, history: &History, data: &Path) -> Result<bool, StoreError> {
-        let ended = self.requests.expire_captures(&mut history.db()?, now())?;
+        let ended = {
+            let mut db = history.db()?;
+            self.requests.expire_captures(&mut db, now())?
+        };
         self.note_captures(data);
         Ok(ended)
     }
