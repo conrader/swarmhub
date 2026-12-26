@@ -4,13 +4,24 @@
 
 Server 0.2.178.
 
+- Gives the whole Mac app its new native look, in 12 languages: one shared frame for places, sheets, Settings and the first run. The list of bots is sorted into Needs you, Working, Finished and Resting. Todos, Message board, Integrations and Activity open beside the list instead of as sheets.
+- The bot stands on the message box and says what it is doing. The chat only keeps count of the work, and a bot's plan is a card with its steps that stays with the answer. The iPhone app shows the same card from its next build.
+- Sorts Settings anew: one subject per tab under Servers, panes of their own for Appearance and Notifications, and a search over every setting. The Workspace menu is gone; its commands are in the Navigate menu, the quick switcher and the context menu of the Settings row.
+- Shortens the setup to two steps: this Mac or a server, then one AI. Most AI sign-ins no longer show a terminal.
+- Adds movement: a sent message travels into the chat, the selection slides and the bot's eyes follow the pointer. Reduce Motion turns it into a short fade or nothing.
 - Browser Box sets itself up on a Mac without Docker: SwarmHub downloads and runs what it needs, after one confirmation. It needs macOS 26 and about 12 GB of free space. The person's own Docker settings are not touched.
-- The browser can be turned on while a server is set up, in Settings and in the Browser tab, with the progress shown.
+- The browser can be turned on after a server is set up, in Settings and in the Browser tab, with the progress shown.
+- Adds `browser_vault_capture`: a browser bot creates a key on a website, the server reads it and nobody sees it. The person gets one card that saves the key in Vault and lets that bot use it. The value waits encrypted in memory for up to four hours.
+- Adds phase 2 of the message board: every inbound mail and chat message can be posted once and matched to a bot by its conversation, a registered wait or a confirmed route. `board_mode` is off by default, so delivery does not change until the main bot is told to turn it on.
+- Bot memory stores each message a person sends while the bot works and leaves launch notes out. Searches are faster, and `memory repair` corrects older entries.
+- The main bot offers a dedicated bot when you bring up a new, ongoing topic that no bot covers. It asks at most once per topic and creates the bot only when you say yes.
+- Adds voice messages to the Mac app: record one beside the empty message box. Speech recognition has to be set up on the server. The shortcut does not record for a chat that another place covers.
 - A routine check-in that ends with nothing to report no longer shows in the chat, the list of bots or the activity list.
 - An alert about a window in a bot's session is sent only when a window is seen twice. It is marked as settled when the window closes.
 - Messages held for a busy helper are typed in order while it works.
-- The main bot offers a dedicated bot when you bring up a new, ongoing topic that no bot covers. It asks at most once per topic and creates the bot only when you say yes.
-- Adds voice messages to the Mac app: record one beside the empty message box. Speech recognition has to be set up on the server.
+- A bot's browser tools start without waiting for other database writes, and stay when the server is away for more than two minutes: only the calls that waited fail.
+- The warning about a long turn is not repeated after a short idle or a missing status.
+- The list of Codex models starts with the model of the account's Codex settings, or else with Codex's own default.
 
 ## 0.8.255 (build 289)
 
