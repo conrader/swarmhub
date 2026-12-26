@@ -3,7 +3,7 @@ import Foundation
 /// The bots' plans: the one going on is shown above the message field, a finished one stays with its answer.
 /// The workspace decides which it is; the Mac only shows it.
 extension AppStore {
-    static let turnPlanKey = "turnPlan"
+    nonisolated static let turnPlanKey = "turnPlan"
     private static let planReadPause: ClosedRange<Double> = 1...10
     private static let planReadAttempts = 6
 
