@@ -1,0 +1,36 @@
+# Runs the iPhone app's unit tests on GitHub's Mac. Only for branches named ci/mac-*; holds no secrets.
+name: Mac checks
+on:
+  push:
+    branches: ["ci/mac-*"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  iphone-unit-tests:
+    runs-on: xcode-27
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          set -o pipefail
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer; xcodebuild -version
+          D=$(xcrun simctl list devices available | grep -E "iPhone 17 \(" | head -1 | grep -oE "[0-9A-F-]{36}")
+          echo "D=$D" >> "$GITHUB_ENV"
+          (xcrun simctl boot "$D" || true)
+          xcodebuild -project Apps/iOS/SwarmHub.xcodeproj -scheme SwarmHub -destination "id=$D" -derivedDataPath dd CODE_SIGNING_ALLOWED=NO build-for-testing 2>&1 | tee build.log | grep -E "error:|BUILD" | tail -40
+      - name: Unit tests, first round
+        run: |
+          set -o pipefail
+          xcodebuild -project Apps/iOS/SwarmHub.xcodeproj -scheme SwarmHub -destination "id=$D" -derivedDataPath dd -resultBundlePath r1.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:SwarmHubTests test-without-building 2>&1 | tee test1.log | grep -aE "✘|Test run with|TEST EXECUTE" | tail -60
+      - name: Unit tests, second round
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          xcodebuild -project Apps/iOS/SwarmHub.xcodeproj -scheme SwarmHub -destination "id=$D" -derivedDataPath dd -resultBundlePath r2.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:SwarmHubTests test-without-building 2>&1 | tee test2.log | grep -aE "✘|Test run with|TEST EXECUTE" | tail -60
+      - name: Why tests failed
+        if: always()
+        run: for r in r1 r2; do echo "== $r"; xcrun xcresulttool get test-results summary --path $r.xcresult | grep -E "failureText|testName|passedTests|failedTests|skippedTests" | cut -c1-900; done
