@@ -2,6 +2,7 @@
 //! per-bot `<= 32 MiB/bot` LRU storage cap, 90-day TTL pruning, and 14-day idempotent backfill.
 
 use super::{
+    steers,
     DEFAULT_MAX_BOT_STORAGE_BYTES, DEFAULT_RETENTION_DAYS, embed, is_feature_enabled, is_pilot_bot,
     search,
 };
@@ -12,9 +13,11 @@ use crate::{
     secret_mask,
 };
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
 
 /// Minimum final reply character count to avoid indexing empty / one-word acks.
 pub(crate) const MIN_REPLY_CHARS: usize = 24;
@@ -112,7 +115,10 @@ pub(crate) fn clip_chars(s: &str, max_chars: usize) -> String {
 // A backfilled request can end mid-preamble at MAX_USER_CHARS. Always recognize
 // the following reply independently, even without a closing marker or blank line.
 fn launch_block(line: &str) -> bool {
-    [
+    LAUNCH_LEADS.iter().any(|prefix| line.starts_with(prefix))
+}
+
+const LAUNCH_LEADS: &[&str] = &[
         crate::warm::NOTE_LEAD,
         bots::notes::DYNAMIC_LEAD,
         "[Effective Permissions",
@@ -128,10 +134,131 @@ fn launch_block(line: &str) -> bool {
         "Merging and releasing: before merging",
         "[Bot Memory:",
         bots::notes::TODO_LEAD,
-    ].iter().any(|prefix| line.starts_with(prefix))
+        bots::todo_autotrack::BOOT_TODOS_LEAD,
+        bots::notes::MAIN_LEAD,
+        "You cannot create bots yourself:",
+        "To message another bot on this server",
+        "Bots you can write to on this server right now:",
+        "About the person you work for (SwarmHub keeps this",
+        "SwarmHub keeps a short text about the person",
+        "- Episodic Memory (this bot only):",
+];
+
+/// Blocks with an explicit end. A stored row can be cut before the end marker.
+const DELIMITED: &[(&str, &str)] = &[
+    (bots::playbooks::STANDING_RULES_LEAD, bots::playbooks::STANDING_RULES_END),
+    ("[Matched Playbook: ", bots::playbooks::MATCHED_PLAYBOOK_END),
+    ("[SwarmHub person profile]", "[/SwarmHub person profile]"),
+];
+
+/// Header lines that only say how a delivery was put together.
+const WRAPPER_LINES: &[&str] = &[
+    "Messages from other bots (no reply needed):",
+    "Open hand-offs given back to you after your session ended (they need your report):",
+    "Background notices (for context; answer the person's message above first):",
+    "[URGENT MESSAGE FROM THE PERSON ",
+];
+
+/// Instructions SwarmHub appends to a bot's message, each on its own line in parentheses.
+const WRAPPER_TAILS: &[&str] = &[
+    " needs an answer. ",
+    " expects no answer, so do not write back to it.",
+    "'s answer to what you asked it. The person did not write it.",
+    " took this work over from you and reports its result.",
+    "(The person did not write this now.",
+];
+
+static BOT_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\[(Message|Answer|Report) from the bot (.+?), passed on by SwarmHub\] ?((?:to your |on your )?(?:ask|tell|hand-off) #\d+)?(.*)$").unwrap()
+});
+static GIVEN_BACK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\[Open hand-off, from SwarmHub\] You were working on (hand-off #\d+) from ").unwrap()
+});
+static CHECK_IN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[Planned check-in #(\d+), from SwarmHub\] ").unwrap());
+
+/// Whether stored text still carries something SwarmHub added around what was said.
+pub(crate) fn has_launch_notes(text: &str) -> bool {
+    text.contains(profiles::LAUNCH_MESSAGE_PREFIX)
+        || text.lines().map(str::trim).any(|line| {
+            launch_block(line)
+                || DELIMITED.iter().any(|(lead, end)| line.starts_with(lead) || line == *end)
+                || WRAPPER_LINES.iter().any(|lead| line.starts_with(lead))
+                || (line.starts_with('(') && WRAPPER_TAILS.iter().any(|tail| line.contains(tail)))
+                || BOT_HEADER.is_match(line)
+                || GIVEN_BACK.is_match(line)
+                || CHECK_IN.is_match(line)
+        })
+}
+
+/// Removes delimited blocks. `cut`: the text may have been clipped inside a block, so an open
+/// block runs to the end. Otherwise an open block is something a person or bot wrote; keep it.
+fn strip_delimited(raw: &str, cut: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    'scan: while !rest.is_empty() {
+        let line_end = rest.find('\n').map_or(rest.len(), |n| n + 1);
+        let line = rest[..line_end].trim_start();
+        for (lead, end) in DELIMITED {
+            if line.starts_with(lead) {
+                if let Some(at) = rest.find(end) {
+                    rest = &rest[at + end.len()..];
+                    out.push('\n');
+                    continue 'scan;
+                } else if cut {
+                    break 'scan;
+                }
+            }
+        }
+        out.push_str(&rest[..line_end]);
+        rest = &rest[line_end..];
+    }
+    out
+}
+
+/// A delivery can carry other bots' messages in front of the task. The task is what the turn is
+/// about: put it first so that clipping never loses it, and leave SwarmHub's own notices out.
+fn task_before_riders(text: &str) -> String {
+    const TASK: &str = "\n---\n\nYour task:\n\n";
+    let grouped = |t: &str| t.starts_with("Messages from other bots (no reply")
+        || t.starts_with("SwarmHub notices (no reply") || t.starts_with("Open hand-offs given back");
+    let Some((riders, task)) = text.split_once(TASK).filter(|_| grouped(text.trim_start())) else {
+        return text.to_owned();
+    };
+    let riders = riders.split("\n---\n")
+        .filter(|group| !group.trim_start().starts_with("SwarmHub notices (no reply"))
+        .collect::<Vec<_>>().join("\n");
+    format!("{}\n\n{}", task.trim(), riders.trim())
+}
+
+/// Says who a delivered message is from without the delivery wrapper.
+fn unwrap_line(line: &str) -> Option<String> {
+    let t = line.trim();
+    if WRAPPER_LINES.iter().any(|lead| t.starts_with(lead))
+        || (t.starts_with('(') && WRAPPER_TAILS.iter().any(|tail| t.contains(tail)))
+    {
+        return None;
+    }
+    if let Some(c) = BOT_HEADER.captures(t) {
+        let kind = match &c[1] { "Answer" => "answer ", "Report" => "report ", _ => "" };
+        let what = format!("{kind}{}", c.get(3).map_or("message", |m| m.as_str()));
+        return Some(format!("{} ({what}):{}", &c[2], &c[4]));
+    }
+    if GIVEN_BACK.is_match(t) {
+        return Some(GIVEN_BACK.replace(t, "Open $1 from ").into_owned());
+    }
+    if CHECK_IN.is_match(t) {
+        return Some(CHECK_IN.replace(t, "Planned check-in #$1: ").into_owned());
+    }
+    Some(line.to_owned())
 }
 
 pub(super) fn clean_launch(raw: &str) -> String {
+    clean_text(raw, true)
+}
+
+fn clean_text(raw: &str, cut: bool) -> String {
+    let raw = &strip_delimited(raw, cut);
     let mut kept = Vec::new();
     let mut block = false;
     let mut fence = false;
@@ -150,6 +277,9 @@ pub(super) fn clean_launch(raw: &str) -> String {
             block = false;
             fence = false;
             example = false;
+        }
+        if DELIMITED.iter().any(|(lead, end)| t.starts_with(lead) || t == *end) {
+            continue;
         }
         if fence {
             fence = t != "```";
@@ -191,7 +321,9 @@ pub(super) fn clean_launch(raw: &str) -> String {
         example = false;
         kept.push(line);
     }
-    kept.join("\n").trim().to_owned()
+    let mut lines: Vec<String> = kept.into_iter().filter_map(unwrap_line).collect();
+    lines.dedup_by(|next, line| next.is_empty() && line.is_empty());
+    lines.join("\n").trim().to_owned()
 }
 
 pub(super) fn clean_episode(title: &mut String, body: &mut String) {
@@ -213,13 +345,24 @@ pub(super) fn clean_episode(title: &mut String, body: &mut String) {
     };
 }
 
+/// The launch envelope is JSON, and SwarmHub can append open Todos after it.
+fn unwrap_envelope(text: &str) -> Option<String> {
+    let json = text.strip_prefix(profiles::LAUNCH_MESSAGE_PREFIX)?;
+    let value = serde_json::Deserializer::from_str(json).into_iter::<serde_json::Value>().next()?.ok()?;
+    value.get("current_task")?.as_str().map(|task| strip_delimited(task, false))
+}
+
 /// Unwraps launch envelopes (`profiles::unwrap_launch_task`) and strips boilerplate headers/footers
 /// so `13 KiB` launch payloads distill down to the actual user/peer task.
 pub(crate) fn distill_task_text(raw: &str) -> String {
+    distill_task(raw, MAX_USER_CHARS)
+}
+
+fn distill_task(raw: &str, max_chars: usize) -> String {
     let raw = raw.strip_prefix("FIRST run: ").and_then(|s| s.split_once('\n'))
         .filter(|(cmd, _)| cmd.contains(" bot accept ")).map_or(raw, |(_, task)| task);
-    let mut text = profiles::unwrap_launch_task(raw.trim_start())
-        .unwrap_or_else(|| raw.to_owned());
+    let raw = strip_delimited(raw, false);
+    let mut text = unwrap_envelope(raw.trim_start()).unwrap_or(raw);
 
     // Strip legacy plaintext launch wrapper ("Standing instructions..." + "My first message:" / "Current user message:").
     for sep in ["\nCurrent user message:\n", "\nMy first message:\n", "Current user message:", "My first message:"] {
@@ -233,6 +376,7 @@ pub(crate) fn distill_task_text(raw: &str) -> String {
     for footer in [
         "\nVolatile workspace context:",
         "\nOpen persistent Todos",
+        "\n[Open Todos from DB]",
         "\nBot Memory Snapshot",
         "\n[SwarmHub system footer]",
     ] {
@@ -241,7 +385,7 @@ pub(crate) fn distill_task_text(raw: &str) -> String {
         }
     }
 
-    let text = clean_launch(&text);
+    let text = clean_text(&task_before_riders(&text), false);
 
     // Filter out boilerplate envelope header lines and raw tool-log fence noise.
     let mut cleaned_lines: Vec<&str> = Vec::new();
@@ -265,7 +409,7 @@ pub(crate) fn distill_task_text(raw: &str) -> String {
         }
         cleaned_lines.push(line);
     }
-    clip_chars(&cleaned_lines.join("\n"), MAX_USER_CHARS)
+    clip_chars(&cleaned_lines.join("\n"), max_chars)
 }
 
 /// Distills a final assistant reply (excluding raw tool-output blocks if ever quoted inline).
@@ -290,7 +434,7 @@ pub(crate) fn distill_reply_text(raw: &str) -> String {
         }
         lines.push(line);
     }
-    clip_chars(&clean_launch(&lines.join("\n")), MAX_REPLY_CHARS)
+    clip_chars(&clean_text(&lines.join("\n"), false), MAX_REPLY_CHARS)
 }
 
 fn is_noisy_system_task(task_origin: Option<&str>, task_text: &str) -> bool {
@@ -304,7 +448,7 @@ fn is_noisy_system_task(task_origin: Option<&str>, task_text: &str) -> bool {
         || lower.starts_with("scheduled checkin")
 }
 
-fn extract_title(primary: &str, fallback: &str) -> String {
+pub(super) fn extract_title(primary: &str, fallback: &str) -> String {
     fn first_non_empty(s: &str) -> Option<&str> {
         s.lines()
             .map(str::trim)
@@ -341,6 +485,27 @@ pub(crate) fn insert_episode(
     raw_body: &str,
     max_bot_bytes: usize,
 ) -> rusqlite::Result<Option<i64>> {
+    insert_row(db, bot_id, kind, source_journal_id, source_task_id, task_origin, created_ms,
+        session_launch_key, raw_title, raw_body, max_bot_bytes, true)
+}
+
+/// `skip_same_text`: a turn that repeats a stored one adds nothing. A person who writes the same
+/// words on two days said them twice, so steers rely on their journal id alone.
+#[allow(clippy::too_many_arguments)]
+fn insert_row(
+    db: &Connection,
+    bot_id: &str,
+    kind: &str,
+    source_journal_id: Option<i64>,
+    source_task_id: Option<i64>,
+    task_origin: Option<&str>,
+    created_ms: i64,
+    session_launch_key: Option<&str>,
+    raw_title: &str,
+    raw_body: &str,
+    max_bot_bytes: usize,
+    skip_same_text: bool,
+) -> rusqlite::Result<Option<i64>> {
     // 1. Fail-closed secret scan + masking BEFORE any SQLite write.
     let title_san = sanitize_text(raw_title);
     let body_san = sanitize_text(raw_body);
@@ -371,7 +536,7 @@ pub(crate) fn insert_episode(
             return Ok(None);
         }
     }
-    let dup_hash: bool = db.query_row(
+    let dup_hash: bool = skip_same_text && db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM bot_episodes
              WHERE bot_id = ?1 AND body_hash = ?2 AND archived_ms IS NULL
@@ -667,7 +832,47 @@ pub(crate) fn ingest_journal_reply_inner(
         return Ok(None);
     }
 
-    let reply_text = distill_reply_text(&raw_reply);
+    let Some(pair) = pair_text(db, reply_id, reply_for.as_deref(), &core_id, address.as_deref(), created_ms, &raw_reply)?
+    else {
+        return Ok(None);
+    };
+    let inserted = insert_episode(
+        db,
+        &bot.id,
+        "turn_pair",
+        Some(reply_id),
+        pair.source_task_id,
+        pair.task_origin.as_deref(),
+        at_ms,
+        reply_for.as_deref(),
+        &pair.title,
+        &pair.body,
+        max_bot_bytes,
+    )?;
+    if inserted.is_some() {
+        steers::drop_covered(db, &bot.id, reply_id)?;
+    }
+    Ok(inserted)
+}
+
+pub(super) struct PairText {
+    pub(super) source_task_id: Option<i64>,
+    pub(super) task_origin: Option<String>,
+    pub(super) title: String,
+    pub(super) body: String,
+}
+
+/// What was said in the turn that ended with `reply_id`, from the journal. `None`: nothing to keep.
+pub(super) fn pair_text(
+    db: &Connection,
+    reply_id: i64,
+    reply_for: Option<&str>,
+    core_id: &str,
+    address: Option<&str>,
+    created_ms: Option<i64>,
+    raw_reply: &str,
+) -> rusqlite::Result<Option<PairText>> {
+    let reply_text = distill_reply_text(raw_reply);
     let reply_chars = reply_text.chars().count();
     if reply_chars < MIN_REPLY_CHARS {
         return Ok(None);
@@ -676,9 +881,9 @@ pub(crate) fn ingest_journal_reply_inner(
     let paired = find_paired_task(
         db,
         reply_id,
-        reply_for.as_deref(),
-        &core_id,
-        address.as_deref(),
+        reply_for,
+        core_id,
+        address,
         created_ms,
     )?;
     let (source_task_id, user_text, task_origin) = match paired {
@@ -699,20 +904,9 @@ pub(crate) fn ingest_journal_reply_inner(
         format!("Request:\n{user_text}\n\nReply:\n{reply_text}")
     };
 
-    insert_episode(
-        db,
-        &bot.id,
-        "turn_pair",
-        Some(reply_id),
-        source_task_id,
-        task_origin.as_deref(),
-        at_ms,
-        reply_for.as_deref(),
-        &title,
-        &body,
-        max_bot_bytes,
-    )
+    Ok(Some(PairText { source_task_id, task_origin, title, body }))
 }
+
 
 /// Live hook called whenever `bot_context_rotations` inserts a rotation handoff.
 pub(crate) fn ingest_rotation_by_launch_key(
@@ -959,4 +1153,19 @@ pub(crate) fn status_report(
         });
     }
     Ok(out)
+}
+
+/// Full text of a steer for its own episode: it has no reply part, so it may use the whole budget.
+pub(super) fn steer_text(raw: &str) -> String {
+    distill_task(raw, MAX_USER_CHARS + MAX_REPLY_CHARS)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn insert_steer(
+    db: &Connection, bot_id: &str, steer: i64, at_ms: i64, launch_key: Option<&str>, text: &str,
+    max_bot_bytes: usize,
+) -> rusqlite::Result<Option<i64>> {
+    let title = extract_title(text, "");
+    insert_row(db, bot_id, "turn_pair", Some(steer), Some(steer), Some("user"), at_ms, launch_key,
+        &title, &format!("Request:\n{text}"), max_bot_bytes, false)
 }

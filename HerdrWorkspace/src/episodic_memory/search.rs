@@ -8,14 +8,14 @@ use super::{
 };
 use crate::{
     history::History,
-    project_notes::embedder::{Embedder, f16_to_f32},
+    project_notes::embedder::Embedder,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
 
@@ -153,6 +153,32 @@ impl BotVectorIndex {
         })
     }
 
+    /// Replaces the rows of the given episodes. `false`: a vector of another size was added.
+    fn patch(&mut self, removed: &[i64], added: &[(i64, Vec<u8>)]) -> bool {
+        if added.iter().any(|(_, blob)| blob.len() != self.dim * 2) {
+            return false;
+        }
+        let gone: std::collections::HashSet<i64> =
+            removed.iter().copied().chain(added.iter().map(|(id, _)| *id)).collect();
+        let mut kept = 0;
+        for row in 0..self.episode_ids.len() {
+            if !gone.contains(&self.episode_ids[row]) {
+                if kept != row {
+                    self.episode_ids[kept] = self.episode_ids[row];
+                    self.f16_data.copy_within(row * self.dim..(row + 1) * self.dim, kept * self.dim);
+                }
+                kept += 1;
+            }
+        }
+        self.episode_ids.truncate(kept);
+        self.f16_data.truncate(kept * self.dim);
+        for (id, blob) in added {
+            self.episode_ids.push(*id);
+            self.f16_data.extend(blob.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+        }
+        true
+    }
+
     /// Scans cosine similarity (dot product over unit-normalized vectors), returning max score per `episode_id`.
     pub(crate) fn cosine_scores(&self, query: &[f32]) -> Vec<(i64, f32)> {
         if self.dim == 0 || query.len() != self.dim || self.episode_ids.is_empty() {
@@ -162,10 +188,7 @@ impl BotVectorIndex {
         for (idx, &ep_id) in self.episode_ids.iter().enumerate() {
             let start = idx * self.dim;
             let row = &self.f16_data[start..start + self.dim];
-            let mut dot = 0.0f32;
-            for (&q, &h) in query.iter().zip(row.iter()) {
-                dot += q * f16_to_f32(h);
-            }
+            let dot = dot_f16(query, row);
             if dot.is_finite() {
                 best.entry(ep_id)
                     .and_modify(|cur| {
@@ -186,13 +209,33 @@ impl BotVectorIndex {
     }
 }
 
+/// Finite `f16` to `f32` without branches, so that the loop below runs on vector registers.
+#[inline(always)]
+fn half(bits: u16) -> f32 {
+    let magnitude = f32::from_bits(u32::from(bits & 0x7fff) << 13) * f32::from_bits(0x7780_0000);
+    f32::from_bits(magnitude.to_bits() | (u32::from(bits & 0x8000) << 16))
+}
+
+fn dot_f16(query: &[f32], row: &[u16]) -> f32 {
+    const LANES: usize = 16;
+    let mut sums = [0.0f32; LANES];
+    let (q, h) = (query.chunks_exact(LANES), row.chunks_exact(LANES));
+    let tail: f32 = q.remainder().iter().zip(h.remainder()).map(|(&q, &h)| q * half(h)).sum();
+    for (q, h) in q.zip(h) {
+        for lane in 0..LANES {
+            sums[lane] += q[lane] * half(h[lane]);
+        }
+    }
+    tail + sums.iter().sum::<f32>()
+}
+
 /// Bounded global LRU vector cache (`<= 32 MiB` across all bots).
 pub(crate) struct BoundedVectorLru {
     max_bytes: usize,
     total_bytes: usize,
     tick: u64,
     generations: HashMap<String, u64>,
-    entries: HashMap<String, (u64, BotVectorIndex)>,
+    entries: HashMap<String, (u64, Arc<BotVectorIndex>)>,
 }
 
 impl BoundedVectorLru {
@@ -224,14 +267,14 @@ impl BoundedVectorLru {
         &mut self,
         bot_id: &str,
         expected_dim: usize,
-    ) -> Option<BotVectorIndex> {
+    ) -> Option<Arc<BotVectorIndex>> {
         self.tick = self.tick.wrapping_add(1);
         let t = self.tick;
         if let Some((last_used, idx)) = self.entries.get_mut(bot_id)
             && idx.dim == expected_dim
         {
             *last_used = t;
-            return Some(idx.clone());
+            return Some(Arc::clone(idx));
         }
         None
     }
@@ -240,7 +283,7 @@ impl BoundedVectorLru {
         &mut self,
         bot_id: String,
         expected_gen: u64,
-        index: BotVectorIndex,
+        index: impl Into<Arc<BotVectorIndex>>,
     ) -> bool {
         if self.generation(&bot_id) != expected_gen {
             return false;
@@ -249,7 +292,20 @@ impl BoundedVectorLru {
         true
     }
 
-    pub(crate) fn put(&mut self, bot_id: String, index: BotVectorIndex) {
+    /// Keeps a resident index resident when a few of its episodes change.
+    fn patch(&mut self, bot_id: &str, removed: &[i64], added: &[(i64, Vec<u8>)]) {
+        let generation = self.generations.entry(bot_id.to_owned()).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        if let Some((_, mut index)) = self.entries.remove(bot_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(index.byte_size());
+            if Arc::make_mut(&mut index).patch(removed, added) {
+                self.put(bot_id.to_owned(), index);
+            }
+        }
+    }
+
+    pub(crate) fn put(&mut self, bot_id: String, index: impl Into<Arc<BotVectorIndex>>) {
+        let index = index.into();
         let size = index.byte_size();
         if let Some((_, old)) = self.entries.remove(&bot_id) {
             self.total_bytes = self.total_bytes.saturating_sub(old.byte_size());
@@ -296,11 +352,17 @@ pub(crate) fn invalidate_bot_cache(bot_id: &str) {
     }
 }
 
+pub(crate) fn update_bot_cache(bot_id: &str, removed: &[i64], added: &[(i64, Vec<u8>)]) {
+    if let Ok(mut cache) = global_vector_cache().lock() {
+        cache.patch(bot_id, removed, added);
+    }
+}
+
 fn get_or_load_bot_vectors(
     db: &Connection,
     bot_id: &str,
     expected_dim: usize,
-) -> rusqlite::Result<(BotVectorIndex, bool)> {
+) -> rusqlite::Result<(Arc<BotVectorIndex>, bool)> {
     let observed_gen = if let Ok(mut cache) = global_vector_cache().lock() {
         if let Some(hit) = cache.get_for_dim(bot_id, expected_dim) {
             return Ok((hit, true));
@@ -309,11 +371,11 @@ fn get_or_load_bot_vectors(
     } else {
         None
     };
-    let loaded = BotVectorIndex::load_for_dim(db, bot_id, expected_dim)?;
+    let loaded = Arc::new(BotVectorIndex::load_for_dim(db, bot_id, expected_dim)?);
     if let Some(generation) = observed_gen
         && let Ok(mut cache) = global_vector_cache().lock()
     {
-        cache.put_if_generation(bot_id.to_owned(), generation, loaded.clone());
+        cache.put_if_generation(bot_id.to_owned(), generation, Arc::clone(&loaded));
     }
     Ok((loaded, false))
 }
@@ -488,13 +550,13 @@ fn load_episodes_for_bot(
 }
 
 fn vector_coverage_for_bot(db: &Connection, bot_id: &str) -> rusqlite::Result<VectorCoverage> {
+    // Both counts come from indexes alone. Reading every row for its state took over 400 ms when
+    // the pages were not in memory.
     let (total, indexed): (i64, i64) = db.query_row(
-        "SELECT COUNT(*),
-                SUM(CASE WHEN embed_state = 'embedded' THEN 1 ELSE 0 END)
-         FROM bot_episodes
-         WHERE bot_id = ?1 AND archived_ms IS NULL AND embed_state != 'skipped_secret'",
+        "SELECT (SELECT COUNT(*) FROM bot_episodes WHERE bot_id = ?1 AND archived_ms IS NULL),
+                (SELECT COUNT(DISTINCT episode_id) FROM bot_episode_chunks WHERE bot_id = ?1)",
         [bot_id],
-        |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok(VectorCoverage {
         indexed: indexed.max(0) as usize,
@@ -613,15 +675,26 @@ pub(crate) async fn search_for_bot(
     .map_err(|_| "Episodic search coverage check failed.".to_owned())?
     .map_err(|_| "Could not read episodic memory coverage.".to_owned())?;
 
+    let prefetch = {
+        let (history, bot, cmd) = (history.clone(), bot_id.to_owned(), cmd.clone());
+        let vectors = emb.is_some() && coverage.indexed > 0;
+        tokio::task::spawn_blocking(move || {
+            history.read_snapshot(|db| prefetch_on_db(db, &bot, &cmd, vectors, now_ms))
+        })
+    };
     let mut degraded = Vec::new();
     let mut embed_latency_ms = 0;
     let query_vec: Option<Vec<f32>> = if let Some(embedder) = emb.filter(|_| coverage.indexed > 0) {
+        super::embed::warm_if_cold();
         let q = vec![cmd.query.trim().to_owned()];
         let start = Instant::now();
         let result = embedder.embed_batch(&q, true).await;
         embed_latency_ms = start.elapsed().as_millis() as u64;
         match result {
-            Ok(mut vecs) if vecs.len() == 1 && !vecs[0].is_empty() => Some(vecs.remove(0)),
+            Ok(mut vecs) if vecs.len() == 1 && !vecs[0].is_empty() => {
+                super::embed::embedded_now();
+                Some(vecs.remove(0))
+            }
             Ok(_) => {
                 degraded.push("embed_unavailable");
                 None
@@ -636,6 +709,8 @@ pub(crate) async fn search_for_bot(
         None
     };
 
+    // Only a head start: if it failed, the ranking below reads for itself and reports the error.
+    let resident = matches!(prefetch.await, Ok(Ok(true)));
     let h_search = history.clone();
     let bot_owned = bot_id.to_owned();
     let cmd_clone = cmd.clone();
@@ -656,12 +731,30 @@ pub(crate) async fn search_for_bot(
             conflict_rule: CONFLICT_RULE,
             bot_id: bot_id.to_owned(),
             degraded,
-            warm,
+            warm: warm && resident,
             embed_latency_ms,
             vector_coverage: coverage,
             latency_ms: started.elapsed().as_millis() as u64,
         },
     })
+}
+
+/// Reads what ranking needs while the query is being embedded. Returns whether the vector index
+/// was already resident, which is what telemetry calls warm.
+fn prefetch_on_db(
+    db: &Connection, bot_id: &str, cmd: &SearchCommand, vectors: bool, now_ms: i64,
+) -> rusqlite::Result<bool> {
+    let mut resident = false;
+    if vectors {
+        let dim: i64 = db.query_row(
+            "SELECT dim FROM bot_episode_chunks WHERE bot_id = ?1 ORDER BY episode_id DESC LIMIT 1",
+            [bot_id], |r| r.get(0))?;
+        resident = get_or_load_bot_vectors(db, bot_id, dim.max(0) as usize)?.1;
+    }
+    let since_ms = cmd.since_days.map(|days| now_ms.saturating_sub(i64::from(days) * 86_400_000));
+    let cap = (cmd.limit * 6).max(24);
+    lexical_candidates(db, bot_id, &tokenize_query(&cmd.query), cmd.kind.as_sql_kind(), since_ms, cap)?;
+    Ok(resident)
 }
 
 #[cfg(test)]
@@ -806,8 +899,32 @@ fn rank_on_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_notes::embedder::{encode_f16_le, f16_to_f32};
     use crate::history::History;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_patched_index_and_the_fast_dot_product_match_a_fresh_one() {
+        for bits in [0u16, 0x8000, 1, 0x03ff, 0x0400, 0x3c00, 0xbc00, 0x7bff, 0xfbff, 0x35a7] {
+            assert_eq!(half(bits).to_bits(), f16_to_f32(bits).to_bits(), "{bits:#x}");
+        }
+        let vector = |seed: usize| (0..21).map(|n| ((seed * 7 + n) % 13) as f32 / 40.0 - 0.1).collect::<Vec<f32>>();
+        let row = |id: i64, seed| (id, encode_f16_le(&vector(seed)));
+        let mut lru = BoundedVectorLru::new(1 << 20);
+        lru.put("b".into(), BotVectorIndex { dim: 21, episode_ids: vec![], f16_data: vec![] });
+        lru.patch("b", &[], &[row(1, 1), row(1, 2), row(2, 3), row(3, 4)]);
+        lru.patch("b", &[2], &[row(1, 9), row(4, 5)]);
+        let index = lru.get_for_dim("b", 21).expect("still resident");
+        assert_eq!((index.episode_ids.clone(), lru.total_bytes()), (vec![3, 1, 4], index.byte_size()));
+        let query = vector(6);
+        for (id, score) in index.cosine_scores(&query) {
+            let seed = match id { 1 => 9, 3 => 4, _ => 5 };
+            let exact: f32 = query.iter().zip(vector(seed)).map(|(a, b)| a * b).sum();
+            assert!((score - exact).abs() < 1e-3, "{id}: {score} {exact}");
+        }
+        lru.patch("b", &[], &[(5, vec![0; 4])]);
+        assert!(lru.get_for_dim("b", 21).is_none(), "another vector size reloads");
+    }
 
     #[test]
     fn fts_match_expr_omits_prefix_wildcard_for_short_tokens() {

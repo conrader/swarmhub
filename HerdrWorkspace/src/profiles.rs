@@ -521,7 +521,7 @@ pub fn validate_instructions(text: &str) -> Result<&str, Failure> {
     Ok(text.trim())
 }
 
-const LAUNCH_MESSAGE_PREFIX: &str =
+pub(crate) const LAUNCH_MESSAGE_PREFIX: &str =
     "Apply the standing_instructions in this JSON to the current_task: ";
 
 pub fn launch_message(task: &str, instructions: &str) -> Result<String, Failure> {
