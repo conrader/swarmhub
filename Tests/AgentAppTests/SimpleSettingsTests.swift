@@ -6,20 +6,33 @@ import Testing
 
 @Test @MainActor func everySettingHasOneHomeInOnePane() {
     // One Settings: General is what most people open it for, and each other pane is one thing. No "Advanced" behind it.
-    #expect(SettingsLayout.Pane.allCases == [.general, .servers, .fleetNotes, .vault, .updates, .whatsNew, .about])
-    #expect(HerdrSettingsSection.Part.allCases == [.connection, .ais, .helpers, .skills, .projects])
+    #expect(SettingsLayout.Pane.allCases == [.general, .appearance, .notifications, .servers, .fleetNotes, .vault, .updates, .whatsNew, .about])
+    #expect(HerdrSettingsSection.Part.allCases == [.connection, .bots, .ais, .helpers, .skills, .projects, .browser, .phone, .data])
     #expect(SettingsLayout.home(of: "servers.ais") == .servers && SettingsLayout.home(of: "ais.localPrograms") == nil)
     #expect(SettingsLayout.path(.servers, HerdrSettingsSection.Part.ais.rawValue) == "Settings → Servers → AIs")
     #expect(SettingsLayout.path(.servers, HerdrSettingsSection.Part.helpers.rawValue) == "Settings → Servers → Helpers")
     #expect(SettingsLayout.path(.fleetNotes) == "Settings → Fleet Notes")
-    #expect(SettingsLayout.ids(in: .general) == [
-        "you.name", "you.about", "you.timeZone", "you.location", "appearance.theme", "appearance.accent", "appearance.appIcon",
-        "appearance.avatarMotion", "turnLimits.perConnection", "turnLimits.total", "notifications.master",
-    ])
-    #expect(SettingsLayout.ids(in: .servers) == [
-        "servers.herdr", "servers.ais", "servers.helpers", "servers.skills", "servers.projects", "servers.grokBot",
-        "servers.helpers.defaultModels", "servers.helpers.fallbackModels", "servers.helpers.quietPeriod",
-    ])
+    // The panes the sidebar groups are all the panes, once each.
+    #expect(SettingsLayout.groups.flatMap(\.panes) == SettingsLayout.Pane.allCases)
+    // Every setting 0.8.255 listed, and where it was. Only its pane may change; none may go.
+    let before: [(String, SettingsLayout.Pane)] = [
+        ("you.name", .general), ("you.about", .general), ("you.timeZone", .general), ("you.location", .general),
+        ("appearance.theme", .appearance), ("appearance.accent", .appearance), ("appearance.appIcon", .appearance), ("appearance.avatarMotion", .appearance),
+        ("turnLimits.perConnection", .general), ("turnLimits.total", .general), ("notifications.master", .notifications),
+        ("servers.herdr", .servers), ("servers.ais", .servers), ("servers.helpers", .servers), ("servers.skills", .servers), ("servers.projects", .servers),
+        ("servers.grokBot", .servers), ("servers.helpers.defaultModels", .servers), ("servers.helpers.fallbackModels", .servers), ("servers.helpers.quietPeriod", .servers),
+        ("fleetNotes.notes", .fleetNotes), ("vault.entries", .vault), ("releases.history", .whatsNew),
+        ("updates.app", .updates), ("updates.autoCheck", .updates), ("updates.autoInstall", .updates), ("updates.servers", .updates),
+        ("about.version", .about), ("about.checkUpdates", .about), ("about.build", .about), ("about.acknowledgements", .about),
+        // On screen in 0.8.255 but missing from its table.
+        ("you.export", .general), ("helpers.autoHide", .general), ("helpers.autoHideAfter", .general), ("helpers.restore", .general),
+        ("privacy.usageCounts", .general), ("privacy.usagePreview", .general), ("appearance.dockIcon", .appearance), ("alerts.recent", .notifications),
+        ("servers.change", .servers), ("servers.mainBot", .servers), ("servers.key", .servers), ("servers.transport", .servers), ("servers.phone", .servers),
+        ("servers.browserBox", .servers), ("servers.alertAddress", .servers), ("servers.backups", .servers), ("servers.localService", .servers),
+        ("servers.newBots", .servers), ("servers.allBots", .servers), ("about.diagnostics", .about),
+    ]
+    for (id, home) in before { #expect(SettingsLayout.home(of: id) == home, "\(id) must stay reachable") }
+    #expect(Set(before.map(\.0)) == Set(SettingsLayout.entries.map(\.id)))
     #expect(SettingsLayout.ids(in: .fleetNotes) == ["fleetNotes.notes"])
     #expect(SettingsLayout.Pane(rawValue: "Integrations") == nil)
     #expect(SettingsLayout.home(of: "integrations.gmail") == nil)
@@ -32,6 +45,23 @@ import Testing
     #expect(SettingsLayout.path(.servers, "Projects") == "Settings → Servers → Projects" && SettingsLayout.path(.updates) == "Settings → Software Update")
     // What a bot runs on has one home, its Details; the editor's Advanced part no longer repeats it.
     #expect(!SettingsLayout.editorAdvanced.contains("editor.herdrAgent") && SettingsLayout.editorAdvanced.contains("editor.herdrProjects"))
+}
+
+@Test @MainActor func settingsSearchFindsASettingByItsNameOrItsPane() {
+    #expect(SettingsLayout.search("  ").isEmpty && SettingsLayout.search("no such setting").isEmpty)
+    #expect(SettingsLayout.search("dock").map(\.id) == ["appearance.dockIcon"])
+    #expect(SettingsLayout.search("servers projects").map(\.destination) == [.serverPart(.projects)])
+    #expect(SettingsLayout.search("theme").first?.destination == .pane(.appearance))
+    #expect(Set(SettingsLayout.search("notifications").map(\.id)).isSuperset(of: ["notifications.master", "alerts.recent"]))
+    // Each part of Servers is one subject; none is empty.
+    let parts = Dictionary(grouping: SettingsLayout.entries.filter { $0.home == .servers }) { $0.part }
+    #expect(Set(parts.keys.compactMap { $0 }) == Set(HerdrSettingsSection.Part.allCases))
+    #expect(parts[.connection]?.map(\.id) == ["servers.herdr", "servers.change", "servers.key", "servers.transport", "servers.localService"])
+    #expect(parts[.bots]?.map(\.id) == ["servers.mainBot", "servers.newBots", "servers.allBots"] && parts[.ais]?.map(\.id) == ["servers.ais"])
+    #expect(parts[.phone]?.map(\.id) == ["servers.phone", "servers.alertAddress"] && parts[.browser]?.map(\.id) == ["servers.browserBox"])
+    #expect(parts[.data]?.map(\.id) == ["servers.grokBot", "servers.backups"])
+    // A result for Servers always says which of its parts to show.
+    #expect(SettingsLayout.entries.allSatisfy { ($0.home == .servers) == ($0.part != nil) })
 }
 
 /// Fails the test the moment a key is decrypted; attributes (`hasKey`) are fine.

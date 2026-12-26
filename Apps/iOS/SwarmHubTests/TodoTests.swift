@@ -526,3 +526,14 @@ private final class TodoRequests: URLProtocol, @unchecked Sendable {
         try await TodoRequests.next(path, method: method, host: host)
     }
 }
+
+@Test func planEventsAndSavedPlansReachTheChat() throws {
+    let json = #"{"intro":"You get a comparison.","steps":[{"title":"Collect the offers","status":"done"},{"title":"Compare them","status":"unfinished"}],"state":"ended"}"#
+    #expect(AgentSSEEvent.decode(name: "plan", data: "null") == .plan(nil))
+    guard case .plan(let plan?)? = AgentSSEEvent.decode(name: "plan", data: json) else { Issue.record("no plan"); return }
+    #expect(plan.intro == "You get a comparison." && !plan.isShownLive)
+
+    let saved = #"{"id":12,"kind":"reply","state":"received","text":"Here it is.","at_ms":5,"plan":\#(json)}"#
+    let item = try WorkspaceAPI.decoder.decode(HistoryPage.Item.self, from: Data(saved.utf8))
+    #expect(Transcript.lines(from: item).first?.plan == plan)
+}

@@ -96,15 +96,33 @@ struct BotTintPair: Equatable, Sendable {
     /// The surface of a card washed with `fill`.
     static func cardSurface(fill: RGB, on surface: RGB) -> RGB { fill.over(surface, opacity: wash) }
     var cardBorderOpacity: Double { Self.border }
+
+    /// The three tones a chat takes from its bot: a wash for the person's own words, one for the chosen row, and `send`,
+    /// which carries the arrow of the Send button.
+    static func words(dark: Bool) -> Double { dark ? 0.20 : 0.11 }
+    static func row(dark: Bool) -> Double { dark ? 0.24 : 0.15 }
+    /// `share`, or as much of it as leaves second text readable: a cream or white bot would wash it out on dark.
+    func wash(_ share: Double, on surface: RGB, dark: Bool) -> RGB {
+        let ink = Palette.rgb(Palette.secondaryText, dark: dark)
+        var share = share
+        while share > 0.02, ink.contrast(with: fill.over(surface, opacity: share)) < 4.55 { share -= 0.01 }
+        return fill.over(surface, opacity: share)
+    }
+    /// The Send button's fill: the bot's colour, moved until the arrow on it reads at 4.5:1.
+    func send(dark: Bool) -> RGB { fill.readable(on: Palette.rgb(Palette.onMain, dark: dark), ratio: 4.55) }
 }
 
 /// The app's surfaces and accents as numbers (`AppColor` and `AppTheme` draw exactly these), so tests can measure
 /// what a control or a card looks like on each of them.
 enum Palette {
     typealias Pair = (light: UInt32, dark: UInt32)
-    static let sidebar: Pair = (0xF6F7F9, 0x101114), chat: Pair = (0xFFFFFF, 0x141518), panel: Pair = (0xF8F9FB, 0x17181C)
-    static let card: Pair = (0xF8F9FB, 0x1C1E23), raised: Pair = (0xFFFFFF, 0x1C1E23)
-    static let separator: Pair = (0xE2E5EA, 0x30333B), selection: Pair = (0xE5EAF2, 0x292E38)
+    static let sidebar: Pair = (0xF3F3F1, 0x151514), chat: Pair = (0xFFFFFF, 0x1C1C1B), panel: Pair = (0xF9F9F7, 0x191918)
+    static let card: Pair = (0xF9F9F7, 0x242423), raised: Pair = (0xFFFFFF, 0x2A2A28)
+    /// Lines and a chosen neutral row carry no hue: colour belongs to the bots.
+    static let separator: Pair = (0xE4E4E0, 0x343432), selection: Pair = (0xE6E6E2, 0x2C2C2A)
+    static let text: Pair = (0x1B1B1A, 0xF0F0EC), secondaryText: Pair = (0x5D5D58, 0xB0B0A9), quietText: Pair = (0x6B6B65, 0x9A9A93)
+    /// The one near-black button on a surface, and what is written on it.
+    static let main: Pair = (0x1B1B1A, 0xF0F0EC), onMain: Pair = (0xFFFFFF, 0x1B1B1A)
     /// The line around a control that is not chosen (a tile, a switch that is off), and the mark inside one that is.
     static let outline: Pair = (0x757986, 0x898E9B)
     /// Small marks drawn straight on a surface (the actions under a message): 4.5:1 on every surface.
@@ -115,10 +133,10 @@ enum Palette {
     static let blue: Pair = (0x2563EB, 0x5B93FF)
     /// High-contrast WhatsApp-style blue for read receipts (✓✓): >= 4.5:1 on both userBubble & chat in light & dark mode.
     static let receiptReadBlue: Pair = (0x0060CC, 0x38BDF8)
-    static let userBubble: Pair = (0xEEF3FC, 0x202B3E)
+    static let userBubble: Pair = (0xF0F0ED, 0x2E2E2C)
     static let clay: Pair = (0xB84A1E, 0xD97A3E), sage: Pair = (0x55784F, 0x7FA079)
     /// Graphite follows the text colour.
-    static let graphite: Pair = (0x111318, 0xF4F4F6)
+    static let graphite: Pair = text
     /// The same pairs drive button fills and bot tints. Light fills carry white labels.
     static let accents: [String: Pair] = [
         "Blue": blue, "Clay": clay, "Sage": sage, "Purple": (0x843DB3, 0xBF85EE),

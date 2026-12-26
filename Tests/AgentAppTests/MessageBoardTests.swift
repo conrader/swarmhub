@@ -7,9 +7,9 @@ import Testing
 @testable import AgentApp
 
 @MainActor @Suite(.serialized) struct MessageBoardTests {
-    private nonisolated static let nowMs: Int64 = 1_798_010_000_000
+    nonisolated static let nowMs: Int64 = 1_798_010_000_000
 
-    private static var sampleSnapshot: FleetBoardSnapshot {
+    static var sampleSnapshot: FleetBoardSnapshot {
         FleetBoardSnapshot(
             generatedMs: nowMs,
             counts: FleetBoardCounts(open: 2, claimed: 1, closed: 1),

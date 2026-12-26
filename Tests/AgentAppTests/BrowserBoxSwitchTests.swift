@@ -551,7 +551,7 @@ private final class SetupServer: @unchecked Sendable {
 /// The browser comes after the bots are saved: no way back, optional, and the steps before it are unchanged.
 @Test func theBrowserIsOfferedAfterTheWizard() {
     var flow = SetupFlow()
-    flow.apply(.pickHerdr(.local))
+    flow.apply(.pickHerdr(.ssh))
     #expect(flow.canGoBack && !flow.step.isOptional)
     let steps = flow.stepCount
     flow.offerBrowser()

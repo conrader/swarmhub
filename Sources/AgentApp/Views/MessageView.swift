@@ -70,7 +70,7 @@ struct MessageView: View {
 
 struct MessageRowView: View, @MainActor Equatable {
     @Environment(\.appStoreRef) private var storeRef
-    @AppStorage("accent") private var accent = AppTheme.defaultAccent
+    @Environment(\.chatBotTint) private var botTint
     @ObservedObject var message: ChatMessage
     let messageRevision: Int
     let repliedMessage: ChatMessage?
@@ -191,7 +191,8 @@ struct MessageRowView: View, @MainActor Equatable {
     }
 
     private var userBubbleFill: AnyShapeStyle {
-        accent == "Blue" ? AnyShapeStyle(AppColor.adaptive(Palette.userBubble)) : AnyShapeStyle(AppColor.selection)
+        // The person's own words carry the colour of the bot they talk to; a group has no single one.
+        AnyShapeStyle(botTint?.words ?? AppColor.adaptive(Palette.userBubble))
     }
 
     var body: some View {
@@ -654,9 +655,14 @@ struct MessageRowView: View, @MainActor Equatable {
                             bubble.strokeBorder(AppColor.caution, lineWidth: 1)
                         }
                     }
+                    .modifier(MessageFlight(ids: [message.id] + textSegments.map(\.id)))
             }
+            // Work that ended without an answer.
+            if let plan = message.turnPlan { MessagePlanView(plan: plan) }
         } else if showsAssistantBody {
             OrderedReply(message: message, actionTarget: actionTarget, stepsExpanded: stepsExpanded)
+            // Below the answer: it arrives a moment later and must not move what is being read.
+            if !message.isStreaming, let plan = message.turnPlan { MessagePlanView(plan: plan) }
         }
     }
     private var literalBody: some View {

@@ -983,6 +983,9 @@ extension AppStore {
             let shown = list.hasSidebarSessions ? list : nil
             if herdrHelpers[parent] != shown { herdrHelpers[parent] = shown }
             if herdrHelperReads[parent] != .streamed { herdrHelperReads[parent] = .streamed }
+        case .plan(let plan, let over):
+            // A group shows no list, as before.
+            if groupRuntime == nil { showLivePlan(plan, over: over, botID: botID) }
         }
     }
 

@@ -6,11 +6,11 @@ import Testing
 @Suite struct AvatarAnimationTests {
     @Test func scenariosSelectTheLibraryStatesAndTapGesture() {
         let cases: [(AvatarMotionMode, BotAvatarState, Int)] = [
-            (.idle, .default, 0), (.hovered, .default, 0), (.working, .working, 0),
-            (.waiting, .sleeping, 0), (.celebrating, .default, 1)
+            (.idle, .default, 0), (.hovered, .default, 0), (.working, .default, 1),
+            (.waiting, .default, 2), (.celebrating, .default, 1), (.asleep, .sleeping, 0)
         ]
         for (mode, state, reaction) in cases {
-            let playback = AvatarMotion.playback(mode: mode, context: .list, calm: false, isSelected: true)
+            let playback = AvatarMotion.playback(mode: mode, context: .list, calm: false, isSelected: true, hops: reaction)
             #expect(playback.state == state && playback.reaction == reaction)
             #expect(playback.jump.every == 0 && playback.speed > 0 && playback.speed <= 1)
         }
@@ -24,10 +24,10 @@ import Testing
         let focused = AvatarMotion.playback(mode: .idle, context: .focus, calm: false)
         #expect(focused.jump.every == 0 && focused.speed == 0.6 && focused.reaction == 0)
         let working = AvatarMotion.playback(mode: .working, context: .list, calm: false)
-        #expect(working.state == .working && working.speed == 0.5)
+        #expect(working.state == .default && working.speed == 0.6)
         let hovered = AvatarMotion.playback(mode: .hovered, context: .list, calm: false)
         #expect(hovered.reaction == 0 && hovered.jump.every == 0)
-        #expect(AvatarMotion.playback(mode: .celebrating, context: .list, calm: false).reaction == 1)
+        #expect(AvatarMotion.playback(mode: .celebrating, context: .list, calm: false, hops: 1).reaction == 1)
     }
 
     @Test func noContextSelectionOrHoverEnablesRandomJumps() {
@@ -80,7 +80,7 @@ import Testing
             #expect(calm.state == normal.state)
             #expect(calm.speed > 0 && calm.speed < normal.speed)
             #expect(calm.jump.every == 0 && calm.reaction == 0)
-            #expect(calm.jump.height == BotAvatarJumpConfig.defaults.height)
+            #expect(calm.jump == normal.jump)
         }
     }
 

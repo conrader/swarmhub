@@ -53,10 +53,12 @@ struct HerdrMainBotDraft: Equatable {
 /// already work: it is the server's own setup, and nobody waits for it. A server that was set up before starts at the main bot.
 struct SetupFlow: Equatable {
     enum Step: String, CaseIterable, Equatable {
+        /// `welcome` is only for an install that already has its server; a first run opens on `herdr` with This Mac.
         case welcome, herdr, ais, mainBot, moreBots, projects, browser
 
-        /// The four core steps shown in the top step indicator.
-        static let coreSteps: [Step] = [.welcome, .herdr, .ais, .mainBot]
+        /// The two steps everyone goes through, shown at the top of the window. The bot's own screen, more bots and
+        /// projects are only shown to a person who asks for them (or whose server already has bots).
+        static let coreSteps: [Step] = [.herdr, .ais]
 
         /// Whether this step can be skipped without blocking setup completion.
         var isOptional: Bool { self == .moreBots || self == .projects || self == .browser }
@@ -67,7 +69,7 @@ struct SetupFlow: Equatable {
     }
 
     enum Action: Equatable {
-        /// Where it runs was chosen on Welcome; Connect's Test finished (`bots`: the bots already on that server);
+        /// Where it runs was chosen (This Mac, or a server instead of it); Connect's Test finished (`bots`: the bots already on that server);
         /// Continue was pressed on Connect or on the main bot.
         case pickHerdr(HerdrServer.Kind), pickManagedCloud, switchManagedCloudToLocal, herdrTest(HerdrSetupOutcome, bots: [HerdrSetupBot] = []), advance
         case back
@@ -79,11 +81,12 @@ struct SetupFlow: Equatable {
         case aiRows([HerdrAIRow]?), aiRow(HerdrAIRow), aiOfferRefreshFailed
     }
 
-    private(set) var step: Step = .welcome
+    /// A first run opens on This Mac. "Use a server instead" is one step further, so Back leads to This Mac again.
+    private(set) var step: Step = .herdr
     private(set) var history: [Step] = []
-    /// Where bots run, as selected on Welcome (This Mac unless the person picks another).
+    /// Where bots run (This Mac unless the person picks a server).
     var place = HerdrServer.Kind.local
-    /// True when the person selected the 1-click Managed Cloud workspace path on Welcome.
+    /// True when the person selected the 1-click Managed Cloud workspace path instead of This Mac.
     var managedCloudSelected = false
     /// Current provisioning state for the 1-click Managed Cloud path on Step 2.
     private(set) var managedCloudState: ManagedHosting.ProvisioningState?
@@ -140,12 +143,16 @@ struct SetupFlow: Equatable {
 
     init() {}
 
+    /// The server is already set up: the window opens on it, and one click connects.
+    static var savedServer: SetupFlow { var flow = SetupFlow(); flow.step = .welcome; return flow }
+
     /// Consume the hint at test start, even if a draft edit makes the result stale.
     var showsResumeHint = false
 
     init(resuming route: HerdrServer.Kind) {
         apply(.pickHerdr(route))
-        showsResumeHint = true
+        // This Mac needs nothing chosen or typed, so there is nothing to resume by hand.
+        showsResumeHint = route != .local
     }
 
     mutating func connectToSaved(_ server: HerdrServer) {
@@ -249,25 +256,24 @@ struct SetupFlow: Equatable {
         return step == .moreBots || (step == .mainBot && moreChoices.isEmpty)
     }
     /// How many steps the wizard has on this server, for the dots under its content.
-    var stepCount: Int { 4 + (herdrOffer != nil && moreChoices.isEmpty ? 0 : 1) + (offersProjects ? 1 : 0) }
+    var stepCount: Int { 3 + (herdrOffer != nil && moreChoices.isEmpty ? 0 : 1) + (offersProjects ? 1 : 0) }
     /// Which of them is showing.
     var stepIndex: Int {
         switch step {
-        case .welcome: 0
-        case .herdr: 1
-        case .ais: 2
-        case .mainBot: 3
-        case .moreBots: 4
+        case .welcome, .herdr: 0
+        case .ais: 1
+        case .mainBot: 2
+        case .moreBots: 3
         case .projects, .browser: stepCount - 1
         }
     }
 
-    /// Progress state for each of the four core steps in the wizard's top step bar.
+    /// Progress state for each of the core steps in the wizard's top step bar.
     func progressState(for candidate: Step) -> StepProgressState {
         guard let candidateIndex = Step.coreSteps.firstIndex(of: candidate) else {
             return step == candidate ? .current : .upcoming
         }
-        if step.isOptional { return .completed }
+        if step.isOptional || step == .mainBot { return .completed }
         if candidateIndex < stepIndex { return .completed }
         if candidateIndex == stepIndex { return .current }
         return .upcoming
@@ -298,6 +304,16 @@ struct SetupFlow: Equatable {
         }
     }
 
+    /// The short way from "Your AI" into the chat: the first bot with its suggested name on the AI that is ready. nil
+    /// while no AI is ready, and on a server that already has bots, where the person says which one is the main bot.
+    var quickStart: (bot: String, ai: String)? {
+        guard step == .ais, herdrBots.isEmpty else { return nil }
+        var next = self
+        next.apply(.advance)
+        guard next.step == .mainBot, next.mainBotReady, let offer = next.herdrOffer, let program = offer.program(next.mainBot.template) else { return nil }
+        return (next.mainBotName, offer.label(program))
+    }
+
     /// Skips an optional step (clearing any unsubmitted optional choices on that step) and advances if another step follows.
     mutating func skipOptionalStep() {
         switch step {
@@ -323,18 +339,18 @@ struct SetupFlow: Equatable {
             managedCloudSelected = false; managedCloudState = nil
             place = kind; herdr = HerdrServerDraft(kind: kind); herdrOutcome = nil; herdrTested = nil
             localSetup = nil; localReport = nil; resetAISession(); localMovedFrom = nil
-            go(.herdr)
+            enterConnect(thisMac: kind == .local)
         case .pickManagedCloud:
             managedCloudSelected = true
             managedCloudState = ManagedHosting.defaultProvisioningState
             herdrOutcome = nil; herdrTested = nil
             localSetup = nil; localReport = nil; resetAISession(); localMovedFrom = nil
-            go(.herdr)
+            enterConnect(thisMac: false)
         case .switchManagedCloudToLocal:
             managedCloudSelected = false; managedCloudState = nil
             place = .local; herdr = HerdrServerDraft(kind: .local); herdrOutcome = nil; herdrTested = nil
             localSetup = nil; localReport = nil; resetAISession(); localMovedFrom = nil
-            if step == .welcome { go(.herdr) }
+            enterConnect(thisMac: true)
         case .managedCloud(let phase):
             managedCloudState = phase
         case .herdrTest(let outcome, let bots):
@@ -350,7 +366,7 @@ struct SetupFlow: Equatable {
             if case .nothingHere = outcome {} else { localSetup = nil }
             guard let offer = herdrOffer, !offer.programs.isEmpty || step == .herdr || step == .ais else {
                 // A saved server that cannot be used shows its own Connect screen, with the reason.
-                if step != .welcome { history = [.welcome]; step = .herdr }
+                if step != .welcome { history = history.first == .welcome ? [.welcome] : place == .local ? [] : [.herdr]; step = .herdr }
                 return
             }
             let previousMain = mainBot
@@ -371,11 +387,13 @@ struct SetupFlow: Equatable {
             else if step == .moreBots, offersProjects { go(.projects) }
         case .back:
             guard canGoBack, let previous = history.popLast() else { return }
+            let left = step
             step = previous
-            // Back to where bots run undoes Connect's Test.
-            if previous == .welcome {
-                showsResumeHint = false; managedCloudState = nil; herdrOutcome = nil; herdrTested = nil
-                localSetup = nil; localReport = nil; resetAISession()
+            // Leaving Connect undoes its Test, and from a server it leads back to This Mac.
+            if left == .herdr || previous == .welcome {
+                showsResumeHint = false; managedCloudSelected = false; managedCloudState = nil; herdrOutcome = nil; herdrTested = nil
+                localSetup = nil; localReport = nil; localMovedFrom = nil; resetAISession()
+                if previous == .herdr { place = .local; herdr = HerdrServerDraft(kind: .local) }
             }
         case .localSetup(let phase): localSetup = phase
         case .localReport(var report):
@@ -443,6 +461,13 @@ struct SetupFlow: Equatable {
         aiOfferNeedsRefresh = false
         codexPreparation = HerdrCodexPreparation()
         explicitlySelectedMainProgram = false
+    }
+
+    /// This Mac is where the window opens; a server is behind it. An install with a server comes from `welcome`.
+    private mutating func enterConnect(thisMac: Bool) {
+        if step == .welcome { go(.herdr); return }
+        if history.first != .welcome { history = thisMac ? [] : [.herdr] }
+        step = .herdr
     }
 
     private mutating func go(_ next: Step) { history.append(step); step = next }

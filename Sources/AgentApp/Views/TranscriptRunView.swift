@@ -154,7 +154,7 @@ enum TranscriptFont: Equatable, Hashable {
         let key = RenderKey(value: value, style: self)
         if let cached = Self.attributedCache.get(key) { return cached }
         let paragraph = self == .code ? Self.codeParagraph : Self.defaultParagraph
-        let color = self == .marker ? NSColor.controlAccentColor : NSColor.labelColor
+        let color = self == .marker ? NSColor(AppColor.quietText) : NSColor.labelColor
         var result: NSMutableAttributedString?
         let built: NSAttributedString
         for run in value.runs {
@@ -239,7 +239,7 @@ private struct DeferredRunView: View {
         return Text(value)
             .font(style.swiftUIFont)
             .lineSpacing(style == .code ? 2 : TranscriptFont.proseLineSpacing)
-            .foregroundStyle(style == .marker ? Color(nsColor: .controlAccentColor) : Color(nsColor: .labelColor))
+            .foregroundStyle(style == .marker ? AppColor.quietText : Color(nsColor: .labelColor))
             .fixedSize(horizontal: false, vertical: true)
             .allowsHitTesting(false)
     }

@@ -58,6 +58,16 @@
 "Skipped" = "Overgeslagen";
 "Failed" = "Mislukt";
 "All done" = "Alles klaar";
+"Not finished" = "Niet afgemaakt";
+"1 step" = "1 stap";
+"%lld steps" = "%lld stappen";
+"%lld steps (few)" = "%lld stappen";
+"%lld of %lld done" = "%lld van %lld klaar";
+"Step %lld of %lld" = "Stap %lld van %lld";
+"Waiting for a helper" = "Wacht op een helper";
+"Waiting for helpers" = "Wacht op helpers";
+"Show the steps" = "Stappen tonen";
+"Hide the steps" = "Stappen verbergen";
 "In review" = "Ter beoordeling";
 "Queued" = "In wachtrij";
 "Dismissed" = "Gesloten";

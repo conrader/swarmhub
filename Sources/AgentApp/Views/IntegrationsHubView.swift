@@ -83,10 +83,10 @@ private struct IntegrationsHubContent: View {
     let openBrowser: @MainActor (URL) -> Bool
 
     @EnvironmentObject private var store: AppStore
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.openWindow) private var openWindow
     @State private var selected: IntegrationProvider?
     @State private var hubTab: HubTab = .byIntegration
+    @State private var query = ""
     @State private var listings: [IntegrationProvider: IntegrationListing] = [:]
     @State private var loadIssues: [IntegrationProvider: String] = [:]
     @State private var notices: [IntegrationProvider: String] = [:]
@@ -206,16 +206,20 @@ private struct IntegrationsHubContent: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header.padding(.horizontal, 24).padding(.vertical, 16)
-            Divider()
+        AppFrame(title: selected?.name ?? L10n.tr("Integrations"),
+                 subtitle: refreshing && server != nil ? L10n.tr("Checking connections…") : L10n.tr("Connect your accounts once and choose which bots can use them"),
+                 symbol: "link", back: selected == nil ? nil : { selected = nil }) {
+            headerActions
+        } bar: {
+            headerBar
+        } content: {
             ScrollView {
                 Group {
                     if let selected {
                         detail(selected)
                     } else if hubTab == .byBot {
                         IntegrationsByBotView(
-                            bots: allHubBotNames,
+                            bots: FleetTodosView.matching(query, in: allHubBotNames) { [$0] },
                             botLookup: botLookup,
                             listings: listings,
                             onManageAccount: { provider, account in
@@ -226,11 +230,13 @@ private struct IntegrationsHubContent: View {
                         grid
                     }
                 }
-                .padding(28)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .buttonStyle(.appleSecondary)
+                .padding(FrameMetrics.contentPadding)
+                .frame(maxWidth: FrameMetrics.placeWidth, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
         }
-        .frame(minWidth: 640, idealWidth: 840, maxWidth: .infinity, minHeight: 460, idealHeight: 560, maxHeight: .infinity)
+        .accessibilityIdentifier("workspace.integrations")
         .task {
             await refresh()
             if let server {
@@ -484,65 +490,68 @@ private struct IntegrationsHubContent: View {
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Integrations").font(.title2.weight(.semibold))
-                    if let starting {
-                        HStack {
-                            ProgressView("Starting \(starting.name) connection…").controlSize(.small)
-                            if starting == .gmail {
-                                Button("Cancel") { connectTask?.cancel() }
-                            }
-                        }
-                    } else if case .google(let provider, _, _) = flow, selected != provider {
-                        HStack {
-                            Text("Finish \(provider.name) authorization in your browser.").font(.callout)
-                            Button("Cancel") { flow = nil }
-                        }
-                    } else if refreshing, server != nil {
-                        ProgressView("Checking connections…").controlSize(.small)
-                    } else {
-                        Text("Connect your accounts once and choose which bots can use them")
-                            .font(.callout).foregroundStyle(.secondary)
+    @ViewBuilder private var headerActions: some View {
+        if let selected {
+            Button { connect(selected) } label: { Label(L10n.tr("Connect another account"), systemImage: "plus") }
+                .buttonStyle(.appleProminent)
+                .disabled(!canConnect(selected))
+        }
+        FrameRefreshButton(busy: refreshing && server != nil, disabled: server == nil || working) {
+            guard !working else { return }
+            pendingRefresh = Set(IntegrationProvider.allCases)
+            Task { await refresh() }
+        }
+        Menu {
+            Button("Use custom Google OAuth…") { showOAuthSetup = true }
+        } label: {
+            Image(systemName: "ellipsis")
+        }
+        .menuStyle(.button).buttonStyle(.appleIcon).menuIndicator(.hidden)
+        .disabled(server == nil || working)
+        .help(L10n.tr("Advanced integration options"))
+        .accessibilityLabel(L10n.tr("Advanced integration options"))
+    }
+
+    /// The view switch and search on the overview; under them, on every page, the sign-in that is waiting for the person.
+    @ViewBuilder private var headerBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if selected == nil {
+                HStack(spacing: 12) {
+                    SegmentedChoice(title: L10n.tr("View mode"),
+                                    options: [(HubTab.byIntegration, L10n.tr("By Integration")), (.byBot, L10n.tr("By Bot"))],
+                                    selection: $hubTab)
+                        .frame(width: 280)
+                    Spacer(minLength: 0)
+                    FrameSearchField(prompt: L10n.tr("Search integrations"), text: $query).frame(maxWidth: 240)
+                }
+            }
+            if let starting {
+                HStack {
+                    ProgressView("Starting \(starting.name) connection…").controlSize(.small)
+                    if starting == .gmail {
+                        Button(L10n.tr("Cancel")) { connectTask?.cancel() }.buttonStyle(.appleSecondary).controlSize(.small)
                     }
                 }
-                Spacer()
-                Button {
-                    guard !working else { return }
-                    pendingRefresh = Set(IntegrationProvider.allCases)
-                    Task { await refresh() }
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+            } else if case .google(let provider, _, _) = flow, selected != provider {
+                HStack {
+                    Text("Finish \(provider.name) authorization in your browser.").font(.callout)
+                    Button(L10n.tr("Cancel")) { flow = nil }.buttonStyle(.appleSecondary).controlSize(.small)
                 }
-                .disabled(server == nil || working)
-                Menu {
-                    Button("Use custom Google OAuth…") { showOAuthSetup = true }
-                } label: {
-                    Image(systemName: "ellipsis").frame(width: 18)
-                }
-                .menuIndicator(.hidden)
-                .disabled(server == nil || working)
-                .accessibilityLabel("Advanced integration options")
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            if selected == nil {
-                Picker(L10n.tr("View mode"), selection: $hubTab) {
-                    Text(L10n.tr("By Integration")).tag(HubTab.byIntegration)
-                    Text(L10n.tr("By Bot")).tag(HubTab.byBot)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 260)
             }
         }
     }
 
-    private var grid: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 18), GridItem(.flexible(), spacing: 18)], spacing: 18) {
-            ForEach(IntegrationProvider.allCases) { provider in card(provider) }
+    @ViewBuilder private var grid: some View {
+        let shown = FleetTodosView.matching(query, in: IntegrationProvider.allCases) { [$0.name, $0.summary] }
+        if shown.isEmpty {
+            FrameStateView(kind: .empty, symbol: "magnifyingglass", title: L10n.tr("No results"),
+                           detail: L10n.tr("Nothing matches “%@”.", query),
+                           actionTitle: L10n.tr("Clear search")) { query = "" }
+                .padding(.top, 60)
+        } else {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 12)], spacing: 12) {
+                ForEach(shown) { provider in card(provider) }
+            }
         }
     }
 
@@ -613,7 +622,6 @@ private struct IntegrationsHubContent: View {
                         }
                     } else {
                         Button("Connect") { connect(provider, reusing: listings[provider]?.resumableWhatsAppAccount) }
-                            .buttonStyle(.borderedProminent)
                             .disabled(!canConnect(provider))
                             .accessibilityIdentifier("integrations.connect.\(provider.rawValue)")
                     }
@@ -621,7 +629,7 @@ private struct IntegrationsHubContent: View {
                 if !accounts.isEmpty {
                     if !connected.isEmpty && !attentionAccounts.isEmpty {
                         Button("Manage") { selected = provider }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.appleProminent)
                             .tint(.orange)
                             .accessibilityLabel("Manage \(provider.name)")
                     } else {
@@ -631,8 +639,8 @@ private struct IntegrationsHubContent: View {
                 }
             }
         }
-        .padding(18)
-        .frame(maxWidth: .infinity, minHeight: 196, alignment: .leading)
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 168, alignment: .leading)
         .modifier(IntegrationPanel())
     }
 
@@ -658,25 +666,6 @@ private struct IntegrationsHubContent: View {
     private func detail(_ provider: IntegrationProvider) -> some View {
         let listing = listings[provider]
         return VStack(alignment: .leading, spacing: 18) {
-            Button {
-                selected = nil
-            } label: {
-                Label("All integrations", systemImage: "chevron.left")
-                    .font(.callout.weight(.medium))
-            }
-            .buttonStyle(.plain)
-            HStack(spacing: 12) {
-                IntegrationLogo(provider: provider)
-                Text(provider.name).font(.title2.weight(.semibold))
-                Spacer()
-                Button {
-                    connect(provider)
-                } label: {
-                    Label("Connect another account", systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!canConnect(provider))
-            }
             if let notice = notices[provider] {
                 Text(notice).font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -931,7 +920,7 @@ private struct IntegrationsHubContent: View {
                     } label: {
                         Label(L10n.tr("Reconnect"), systemImage: "arrow.triangle.2.circlepath")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.appleProminent)
                     .tint(.orange)
                     .disabled(!canConnect(provider))
                     .accessibilityIdentifier("integrations.reconnect.\(provider.rawValue).\(account.id)")
@@ -1068,7 +1057,7 @@ private struct IntegrationsHubContent: View {
                                         botName: target.botName
                                     ))
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.appleProminent)
                                 .controlSize(.small)
                             }
                             Button("Check Status") {
@@ -1433,7 +1422,7 @@ private struct IntegrationsHubContent: View {
             if draft.canApprove {
                 HStack {
                     Button("Approve & Send") { decideTelegramDraft(draft.id, action: .approve) }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.appleProminent)
                     Button("Reject", role: .destructive) { decideTelegramDraft(draft.id, action: .reject) }
                 }
                 .disabled(working || !draftDecisions.canDecide(draft.id))
@@ -1462,7 +1451,7 @@ private struct IntegrationsHubContent: View {
             if draft.canApprove {
                 HStack {
                     Button("Approve & Send") { decideLineDraft(draft.id, action: .approve) }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.appleProminent)
                     Button("Reject", role: .destructive) { decideLineDraft(draft.id, action: .reject) }
                 }
                 .disabled(working || !draftDecisions.canDecide(draft.id))
@@ -1495,7 +1484,7 @@ private struct IntegrationsHubContent: View {
             if draft.canApprove {
                 HStack {
                     Button("Approve & Send") { decideWeChatDraft(draft.id, action: .approve) }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.appleProminent)
                     Button("Reject", role: .destructive) { decideWeChatDraft(draft.id, action: .reject) }
                 }
                 .disabled(working || !draftDecisions.canDecide(draft.id))
@@ -1528,7 +1517,7 @@ private struct IntegrationsHubContent: View {
             if draft.canApprove {
                 HStack {
                     Button("Approve & Send") { decideMessengerDraft(draft.id, action: .approve) }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.appleProminent)
                     Button("Reject", role: .destructive) { decideMessengerDraft(draft.id, action: .reject) }
                 }
                 .disabled(working || !draftDecisions.canDecide(draft.id))
@@ -1561,7 +1550,7 @@ private struct IntegrationsHubContent: View {
             if draft.canApprove {
                 HStack {
                     Button("Approve & Send") { decideDraft(draft.id, action: .approve) }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.appleProminent)
                         .disabled(sender?.isEmpty != false)
                     Button("Reject", role: .destructive) { decideDraft(draft.id, action: .reject) }
                 }
@@ -2100,9 +2089,9 @@ private struct IntegrationsHubContent: View {
 private struct IntegrationPanel: ViewModifier {
     func body(content: Content) -> some View {
         content
-            .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 14))
+            .background(AppColor.raised, in: RoundedRectangle(cornerRadius: FrameMetrics.cardCorner, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 14)
+                RoundedRectangle(cornerRadius: FrameMetrics.cardCorner, style: .continuous)
                     .strokeBorder(AppColor.separator)
                     .allowsHitTesting(false)
             }
@@ -2157,7 +2146,7 @@ private struct IntegrationDefaultsEditor: View {
                         }
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.appleProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(editedDefaults == nil)
             }
@@ -2212,7 +2201,7 @@ private struct IntegrationOAuthSetupView: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") { saveCredentials() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.appleProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!vaultReady || clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                               || clientSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -2351,7 +2340,7 @@ private struct TelegramConnectSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Connect") { submit() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.appleProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSubmit)
             }
@@ -2497,7 +2486,7 @@ private struct LineConnectSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Connect") { submit() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.appleProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSubmit)
             }
@@ -2737,7 +2726,7 @@ private struct WeChatConnectSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Connect") { submit() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.appleProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSubmit)
             }
@@ -2892,7 +2881,7 @@ private struct MessengerConnectSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Connect") { submit() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.appleProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSubmit)
             }

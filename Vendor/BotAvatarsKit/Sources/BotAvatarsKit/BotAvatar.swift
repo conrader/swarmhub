@@ -60,6 +60,7 @@ public struct BotAvatar: View {
     public var jump: BotAvatarJumpConfig = .defaults
     // TORVLI: aim with the existing pointer-following rig; nil keeps pointer behaviour.
     public var gaze: BotAvatarGaze? = nil
+    public var gazeTarget: BotAvatarGazeTarget? = nil // TORVLI: a moving target, asked on every frame.
     // TORVLI: changing a nonzero signal triggers the library's existing tap hop and turn.
     public var reaction: Int = 0
 
@@ -68,16 +69,16 @@ public struct BotAvatar: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    public init(type: BotAvatarType = .clover, face: BotAvatarFace? = nil, state: BotAvatarState = .default, size: Double = 64, color: BotColor? = nil, ink: BotColor? = nil, brightness: Double = 1, saturation: Double = 1.5, speed: Double = 1, paused: Bool = false, seed: Double? = nil, shading: BotAvatarShading = .plastic, shadow: Double = 0.35, highlight: Double = 1.3, depth: Double = 0.65, light: Double = 265, rim: Double = 0.5, spread: Double = 1.55, interactive: Bool = true, theme: ColorScheme? = nil, whirl: BotAvatarWhirl = .off, jump: BotAvatarJumpConfig = .defaults, gaze: BotAvatarGaze? = nil, reaction: Int = 0) {
+    public init(type: BotAvatarType = .clover, face: BotAvatarFace? = nil, state: BotAvatarState = .default, size: Double = 64, color: BotColor? = nil, ink: BotColor? = nil, brightness: Double = 1, saturation: Double = 1.5, speed: Double = 1, paused: Bool = false, seed: Double? = nil, shading: BotAvatarShading = .plastic, shadow: Double = 0.35, highlight: Double = 1.3, depth: Double = 0.65, light: Double = 265, rim: Double = 0.5, spread: Double = 1.55, interactive: Bool = true, theme: ColorScheme? = nil, whirl: BotAvatarWhirl = .off, jump: BotAvatarJumpConfig = .defaults, gaze: BotAvatarGaze? = nil, gazeTarget: BotAvatarGazeTarget? = nil, reaction: Int = 0) {
         self.type = type; self.face = face; self.state = state; self.size = size; self.color = color; self.ink = ink
         self.brightness = brightness; self.saturation = saturation; self.speed = speed; self.paused = paused; self.seed = seed
         self.shading = shading; self.shadow = shadow; self.highlight = highlight; self.depth = depth; self.light = light; self.rim = rim; self.spread = spread
         self.interactive = interactive; self.theme = theme; self.whirl = whirl; self.jump = jump
-        self.gaze = gaze; self.reaction = reaction // TORVLI: content target and native tap signal.
+        self.gaze = gaze; self.gazeTarget = gazeTarget; self.reaction = reaction // TORVLI: content target and native tap signal.
     }
 
     private var props: BotAvatarProps {
-        BotAvatarProps(type: type, face: face, state: state, size: size, color: color, ink: ink, brightness: brightness, saturation: saturation, speed: speed, paused: paused, seed: seed, shading: shading, shadow: shadow, highlight: highlight, depth: depth, light: light, rim: rim, spread: spread, interactive: interactive, theme: theme ?? colorScheme, whirl: whirl, jump: jump, scale: min(2, displayScale), reduceMotion: reduceMotion, gaze: gaze, reaction: reaction)
+        BotAvatarProps(type: type, face: face, state: state, size: size, color: color, ink: ink, brightness: brightness, saturation: saturation, speed: speed, paused: paused, seed: seed, shading: shading, shadow: shadow, highlight: highlight, depth: depth, light: light, rim: rim, spread: spread, interactive: interactive, theme: theme ?? colorScheme, whirl: whirl, jump: jump, scale: min(2, displayScale), reduceMotion: reduceMotion, gaze: gaze, gazeTarget: gazeTarget, reaction: reaction)
     }
 
     public var body: some View {
@@ -202,6 +203,7 @@ struct BotAvatarProps: Equatable {
     var scale: Double
     var reduceMotion: Bool
     var gaze: BotAvatarGaze? // TORVLI: part of the compared props.
+    var gazeTarget: BotAvatarGazeTarget? // TORVLI: compared by identity.
     var reaction: Int // TORVLI: native tap signal.
 }
 
@@ -504,7 +506,10 @@ final class BotAvatarModel {
         }
         let t0 = CFAbsoluteTimeGetCurrent()
         // TORVLI: a content target uses the same smoothed head/eye controls as a pointer.
-        if let gaze = p.gaze {
+        // A moving target comes first; while it has nothing to look at, the content target holds.
+        if let look = p.gazeTarget?.aim() {
+            sim.setPointer(x: look.x, y: look.y, strength: 1)
+        } else if let gaze = p.gaze {
             gaze.apply(to: sim)
         } else if pointerActive, let ptr = BotAvatarPointer.shared.location {
             let box = globalFrame.width

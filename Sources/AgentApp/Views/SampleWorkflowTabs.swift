@@ -8,7 +8,7 @@ struct SampleWorkflowTabs: View {
     @Binding var previewColorScheme: ColorScheme?
 
     private var selectedStory: SampleWalkthrough? {
-        if store.showOnlyAttention || store.openHerdrHelper?.botID == bot.id { return nil }
+        if store.coversChat || store.openHerdrHelper?.botID == bot.id { return nil }
         return bot.sampleWalkthrough?.story
     }
 

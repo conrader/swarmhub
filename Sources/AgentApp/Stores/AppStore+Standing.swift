@@ -1,0 +1,81 @@
+import Foundation
+
+/// Reads one chat's state for the list. The rules themselves are in `ChatStanding`, `ListOrder` and `SidebarPlan`.
+extension AppStore {
+    /// Why a chat needs the person, in the order in which the list names it. nil when nothing waits.
+    func need(of chat: SidebarChat) -> ChatFacts.Need? {
+        if case .bot(let bot) = chat {
+            if let prompt = herdrPrompts[bot.id], !isDismissed(.prompt(prompt, of: bot, in: chat)) { return .prompt(prompt) }
+            if let sleep = pendingHerdrSleepRequests(for: bot).first(where: { !isDismissed(.sleep($0, in: chat)) }) { return .sleep(names: sleep.names) }
+        }
+        if let card = attentionCache.openCards(in: chat).last(where: { !isDismissed(.card($0, in: chat)) }) {
+            return .card(card.kind, title: card.title, since: card.date)
+        }
+        if let row = attentionCache.turnAttentionRows(in: chat).last(where: { !isDismissed(.turn($0, in: chat)) }) {
+            return .unfinished(detail: row.turnAttentionDetail, since: row.createdAt)
+        }
+        if case .bot(let bot) = chat, hasConfirmedSendFailure(bot) { return .unfinished(detail: TurnKey.notSentLabel, since: nil) }
+        return nil
+    }
+
+    func works(_ chat: SidebarChat) -> Bool {
+        switch chat { case .bot(let bot): isWorking(bot); case .group(let group): isStreaming(in: group) }
+    }
+
+    func listPlace(of chat: SidebarChat) -> ListPlace {
+        ChatStanding.place(need: need(of: chat) != nil, works: works(chat), unread: chat.isUnread)
+    }
+
+    /// The list as it is drawn now. ⌘1 to ⌘9 read the same one.
+    var sidebarPlan: SidebarPlan {
+        let _ = sidebarArranger.releases
+        for bot in bots { let box = herdrPolling.botBox(for: bot.id); _ = (box.presenceRevision, box.helpersRevision) }
+        let entries = sidebarLayout.chats.map { ListOrder.Entry(id: $0.id, place: listPlace(of: $0)) }
+        return SidebarPlan(order: sidebarArranger.arrange(entries, at: now()), organisation: sidebar)
+    }
+
+    /// The chat behind ⌘1 to ⌘9.
+    func visibleChat(number: Int) -> SidebarChat? {
+        let visible = sidebarPlan.visible
+        guard visible.indices.contains(number - 1) else { return nil }
+        return sidebarLayout.chats.first { $0.id == visible[number - 1] }
+    }
+
+    func facts(for chat: SidebarChat, draft: String, now date: Date) -> ChatFacts {
+        let archive = grokHistory.newestVisible(for: chat.id)
+        let newest = chat.latestMessageDate(archive: archive)
+        var facts = ChatFacts(need: need(of: chat), works: works(chat), unread: chat.isUnread, draft: draft,
+                              lastDate: newest == .distantPast ? nil : newest)
+        switch chat {
+        case .bot(let bot):
+            let turn = runningTurns.values.first { $0.botID == bot.id && !$0.stopping }
+            facts.workingSince = turn?.assistant?.createdAt
+            facts.workingLine = workingLine(for: bot, now: date) ?? (hasActiveCodingAgent(bot) ? L10n.tr("Its helpers are working") : nil)
+            facts.workingLineMatters = turn?.assistant?.metadata[TurnKey.agent].flatMap(HerdrTurnStatus.init(code:))
+                .map { $0.isSendTransport || $0 == .reconnecting || $0.needsPerson || $0.isFailing } ?? false
+            facts.lastLine = restingLine(for: bot, archive: archive, now: date)
+        case .group(let group):
+            facts.workingSince = turn(in: group)?.assistant?.createdAt
+            facts.workingLine = workingLine(for: group, now: date)
+            facts.lastLine = SidebarFragment.text(messages: group.messages, draft: nil, isWorking: false, archiveNewest: archive,
+                                                  author: { id in id.flatMap { id in self.bots.first { $0.id == id }?.name } })
+        }
+        return facts
+    }
+
+    /// The second line of a bot that neither works nor asks: a limit that is in force, else the newest message.
+    private func restingLine(for bot: Bot, archive: ArchivedMessage?, now date: Date) -> String {
+        if !bot.isUnread {
+            if let line = herdrFallbackLine(for: bot, now: date) { return line }
+            if let cap = bot.sessionCapCents {
+                guard let amount = herdrPresence(for: bot)?.usage?.opencodeCostUsd ?? usageEntry(for: bot).usage?.opencodeCostUsd, amount.isFinite, amount > 0 else { return HerdrBotRequest.capLabel(cap) }
+                let spent = amount < 0.0001 ? "<0.0001" : amount.formatted(.number.precision(.fractionLength(2...4)))
+                return "$" + spent + " / $" + (Decimal(cap) / 100).formatted(.number.precision(.fractionLength(2)))
+            }
+        }
+        if let line = bot.sampleSidebarDetail { return line }
+        if bot.isDemo { return SimpleCopy.sampleLabel }
+        return bot.transcriptCache.sidebarFragment(messages: bot.messages, revision: bot.historyRevision, draft: "", isWorking: false,
+                                                   archiveNewest: archive, working: nil)
+    }
+}

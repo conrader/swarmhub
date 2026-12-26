@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import BotAvatarsKit
 import SwiftUI
 
 /// A bot's avatar wherever it appears. A mark (Grok's words) has no circle, disc, ring or shadow and is never clipped
@@ -10,20 +11,24 @@ struct BotAvatar: View {
     var isWorking = false; var isHovered = false; var probe: String? = nil
     var facing: AvatarFacing = .sidebar; var isWaiting = false
     var isSelected = false
+    /// No running session: eyes shut until the pointer is on it.
+    var isAsleep = false
     /// A running helper: the avatar moves as working. No badge marks it (the terminal stays in the chat header and Details).
     var hasActiveCodingAgent = false
     /// The bot that holds its server's Browser Box (`AppStore.isBrowserBot`): a globe in the bottom-left corner.
     var isBrowserBot = false
     var mainBotLabel: String? = nil
+    /// What the eyes follow while the avatar is alive (the bot on the message box follows the pointer).
+    var gazeTarget: BotAvatarGazeTarget? = nil
     var body: some View {
         if let envRelay, envRelay.bot === bot {
             PooledObservedBotAvatar(relay: envRelay, bot: bot, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
-                                    facing: facing, isWaiting: isWaiting, isSelected: isSelected, hasActiveCodingAgent: hasActiveCodingAgent,
-                                    isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
+                                    facing: facing, isWaiting: isWaiting, isSelected: isSelected, isAsleep: isAsleep, hasActiveCodingAgent: hasActiveCodingAgent,
+                                    isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel, gazeTarget: gazeTarget)
         } else {
             StandaloneObservedBotAvatar(bot: bot, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
-                                        facing: facing, isWaiting: isWaiting, isSelected: isSelected, hasActiveCodingAgent: hasActiveCodingAgent,
-                                        isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
+                                        facing: facing, isWaiting: isWaiting, isSelected: isSelected, isAsleep: isAsleep, hasActiveCodingAgent: hasActiveCodingAgent,
+                                        isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel, gazeTarget: gazeTarget)
         }
     }
 
@@ -37,27 +42,27 @@ private struct PooledObservedBotAvatar: View {
     @ObservedObject var relay: StoreRelay
     let bot: Bot
     let size: CGFloat; let motion: AvatarMotionContext; let isWorking: Bool; let isHovered: Bool
-    let probe: String?; let facing: AvatarFacing; let isWaiting: Bool; let isSelected: Bool
-    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?
+    let probe: String?; let facing: AvatarFacing; let isWaiting: Bool; let isSelected: Bool; let isAsleep: Bool
+    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?; let gazeTarget: BotAvatarGazeTarget?
 
     var body: some View {
         let _ = relay
         BotAvatarBody(bot: bot, look: bot.avatarLook, accentColor: bot.accentColor, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
-                      facing: facing, isWaiting: isWaiting, isSelected: isSelected, hasActiveCodingAgent: hasActiveCodingAgent,
-                      isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
+                      facing: facing, isWaiting: isWaiting, isSelected: isSelected, isAsleep: isAsleep, hasActiveCodingAgent: hasActiveCodingAgent,
+                      isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel, gazeTarget: gazeTarget)
     }
 }
 
 private struct StandaloneObservedBotAvatar: View {
     @ObservedObject var bot: Bot
     let size: CGFloat; let motion: AvatarMotionContext; let isWorking: Bool; let isHovered: Bool
-    let probe: String?; let facing: AvatarFacing; let isWaiting: Bool; let isSelected: Bool
-    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?
+    let probe: String?; let facing: AvatarFacing; let isWaiting: Bool; let isSelected: Bool; let isAsleep: Bool
+    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?; let gazeTarget: BotAvatarGazeTarget?
 
     var body: some View {
         BotAvatarBody(bot: bot, look: bot.avatarLook, accentColor: bot.accentColor, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
-                      facing: facing, isWaiting: isWaiting, isSelected: isSelected, hasActiveCodingAgent: hasActiveCodingAgent,
-                      isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
+                      facing: facing, isWaiting: isWaiting, isSelected: isSelected, isAsleep: isAsleep, hasActiveCodingAgent: hasActiveCodingAgent,
+                      isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel, gazeTarget: gazeTarget)
     }
 }
 
@@ -66,27 +71,38 @@ private struct BotAvatarBody: View {
     let look: AvatarLook
     let accentColor: String?
     let size: CGFloat; let motion: AvatarMotionContext; let isWorking: Bool; let isHovered: Bool
-    let probe: String?; let facing: AvatarFacing; let isWaiting: Bool; let isSelected: Bool
-    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?
+    let probe: String?; let facing: AvatarFacing; let isWaiting: Bool; let isSelected: Bool; let isAsleep: Bool
+    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?; let gazeTarget: BotAvatarGazeTarget?
     @ObservedObject private var settings = AvatarMotionSettings.shared
     @ObservedObject private var activity = AvatarActivity.shared
     @ObservedObject private var reactions = AvatarReactions.shared
     @State private var isCelebrating = false
+    /// Steps already finished when this view began to show the bot: they never hop again.
+    @State private var seen: (bot: UUID, steps: Int)?
+    /// Hops that come from the state itself: two when the bot begins to need the person, one with a turn at the end.
+    @State private var ownHops = 0
+    @State private var waited: Bool?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var mode: AvatarMotionMode {
         AvatarMotion.mode(look: look, context: motion, isWorking: isWorking || hasActiveCodingAgent, isHovered: isHovered,
                           reduceMotion: reduceMotion, preference: settings.effective, isWaiting: isWaiting, isCelebrating: isCelebrating,
-                          canIdle: activity.canIdle)
+                          isAsleep: isAsleep, canIdle: activity.canIdle)
+    }
+
+    private var pose: AvatarPose {
+        AvatarPose.of(isWaiting: isWaiting, isWorking: isWorking || hasActiveCodingAgent, isAsleep: isAsleep && !isHovered)
     }
 
     var body: some View {
         let look = look, mode = mode
+        let finished = reactions.steps(of: bot.id).finished
+        let hops = seen.map { $0.bot == bot.id ? finished - $0.steps + ownHops : 0 } ?? 0
         Group {
             switch look {
             case .mark(let shape, let colour):
                 AvatarMarkView(shape: shape, colour: colour, size: size, mode: mode, seed: bot.avatarSeed,
-                               facing: facing, context: motion, calm: settings.effective == .calm, isSelected: isSelected, fillHex: bot.sampleAvatarHex(for: colour))
+                               facing: facing, context: motion, calm: settings.effective == .calm, isSelected: isSelected, fillHex: bot.sampleAvatarHex(for: colour), pose: pose, hops: hops, gazeTarget: gazeTarget)
             case .classic(let name):
                 AvatarImage(name: name)
                     .modifier(ClassicAvatarFrame(size: size, accent: AvatarLook.accent(accentColor), raised: AppColor.raised, separator: AppColor.separator))
@@ -99,9 +115,6 @@ private struct BotAvatarBody: View {
                     .accessibilityIdentifier("avatar.browserBot")
             }
         }
-        .overlay(alignment: .bottomTrailing) {
-            if reduceMotion && isWorking && !hasActiveCodingAgent { Circle().fill(Color(nsColor: .systemGreen)).frame(width: 7, height: 7).offset(x: 1, y: 1) }
-        }
         .overlay(alignment: .topLeading) {
             if let mainBotLabel {
                 HerdrMainBotStar(label: mainBotLabel, size: min(14, max(10, size * 0.25)))
@@ -109,7 +122,15 @@ private struct BotAvatarBody: View {
                     .accessibilityIdentifier("avatar.mainBotStar")
             }
         }
-        .onAppear { report(look, mode) }
+        .onAppear { seen = (bot.id, finished); report(look, mode) }
+        .task(id: isWaiting) {
+            // Two hops on arrival, then still. A bot that already waited when it came on screen stays still.
+            guard isWaiting, seen?.bot == bot.id, waited == false else { waited = isWaiting; return }
+            waited = true
+            ownHops += 1
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            ownHops += 1
+        }
         .onChange(of: mode) { _, next in report(look, next) }
         .onChange(of: look) { _, next in report(next, mode) }
         .onChange(of: facing) { _, _ in report(look, mode) }
@@ -120,13 +141,14 @@ private struct BotAvatarBody: View {
             guard motion != .still, let completed = reactions.completions[bot.id] else { return }
             let remaining = AvatarReactions.celebrationDuration - Date.now.timeIntervalSince(completed)
             guard remaining > 0 else { return }
-            isCelebrating = true
+            isCelebrating = true; ownHops += 1
             do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
             isCelebrating = false
         }
         .onChange(of: bot.id) { old, _ in
             // The same view now shows another bot (ChatView keeps its identity across selections): drop the old fact.
             if let probe { UISmokeProbe.avatarFacts.removeValue(forKey: "\(probe)|\(old)") }
+            seen = (bot.id, finished); ownHops = 0; waited = nil
             report(look, mode)
         }
         .onDisappear { if let probe { UISmokeProbe.avatarFacts.removeValue(forKey: "\(probe)|\(bot.id)") } }
@@ -197,14 +219,16 @@ struct ShowcaseMark: View {
     }
 }
 
-/// An empty chat's welcome: the bot's mark large, in the showcase context.
+/// An empty chat's welcome. The bot itself stands on the message box; only an archive, which has none, shows it here.
 struct ChatWelcome: View {
     let bot: Bot
     var body: some View {
         BotStoreAware(bot: bot) { relay in
             let store = relay.store
             VStack(spacing: 10) {
-                BotAvatar(bot: bot, size: 72, motion: .showcase, isWorking: store.isWorking(bot), probe: "showcase", facing: .down, isSelected: true)
+                if bot.isReadOnlyArchive {
+                    BotAvatar(bot: bot, size: 72, motion: .showcase, isWorking: store.isWorking(bot), probe: "showcase", facing: .down, isSelected: true)
+                }
                 Text("Say hello to \(bot.name)").font(.system(size: 17, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 if bot.showsReleaseNotesExample && !bot.isDemo && bot.backend == .herdr {

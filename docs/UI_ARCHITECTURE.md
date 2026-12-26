@@ -268,7 +268,7 @@ SwarmHub has **two distinct audio workflows** that must live in their natural sc
 | **Search / Quick Switcher** | Sidebar search bar + Navigate menu | **Zone 1 Sidebar search field** (`28pt`) | `⌘K`, Navigate menu | None |
 | **Needs Attention** | Sidebar top button | **Zone 1 Sidebar top destination** (`32pt` nav row) → renders in Zone 3 | Menu Bar Extra jump list | Standardize Zone 3 header to `54pt` + `ShowSidebarItem` |
 | **Fleet Todos** | Sidebar footer `Todos` | **Zone 1 Sidebar footer** (`28pt`) → opens Zone 5 sheet | `⌘K` | None (per-bot todos stay in Zone 4 `Todos` tab) |
-| **Workspace Activity** | Sidebar footer `Activity` | **Zone 1 Sidebar footer** (`28pt`) → opens Zone 5 sheet | `⇧⌘A`, Navigate menu, `⌘K` | None |
+| **Workspace Activity** | Navigate menu `Activity` | **Zone 1 Settings row**, context menu (`28pt`) → opens Zone 5 sheet | `⇧⌘A`, Navigate menu, `⌘K` | None |
 | **Toggle Details / Inspector** | Chat/Group/Helper/Attention headers + Inspector `×` | **Zone 2 Header trailing slot** (`Details`, `28pt`) + **Zone 4 Header trailing `×`** (`28×28`) | `⇧⌘I`, View menu, clicking bot name in header | Standardize both to `AppleStyle` (remove `.bordered`) |
 | **Browser Box** | Zone 4 `Desktop` tab + Settings → Servers | **Zone 4 Inspector `Desktop` tab** + `"Pop Out"` to Zone 5 `BrowserBoxWindow` | Settings → Servers for host toggle & bot assignment | Never add to Zone 1 or Zone 2 |
 
@@ -473,3 +473,24 @@ Implementation is deliberately deferred until Konrad approves this specification
    * **Inspector tab adaptation:** Widening the inspector from `256pt` to `600pt` increases inline visible tabs and hides `"More"` when all tabs fit.
 2. Add a lightweight lint/unit check guarding core chrome files (`WindowChrome.swift`, `SidebarView.swift`, `ChatView.swift`, `GroupChatView.swift`, `ComposerView.swift`, `InfoPanel.swift`, `InfoPanelTabs.swift`) against re-introducing `.buttonStyle(.bordered)` / `.buttonStyle(.borderedProminent)`.
 3. Capture before/after light & dark renders via `HeadlessPolishShots` (both Liquid Glass and `SWARMHUB_NO_GLASS=1`) and verify every bar visually before release.
+
+---
+
+## 10. One Frame, Places and Sheets (round 1)
+
+`Sources/AgentApp/Views/AppFrame.swift` holds the shared header, close, back, refresh, search field and the loading, empty and failed states. Whoever presents a view sets `framePresentation` (`place`, `sheet` or `page`); the view itself is the same in all three. This section takes precedence over §3 and §7.2 where they name a sheet for Todos or a Settings pane for Integrations.
+
+**A place** (`WorkspacePlace`) stands in the chat's room beside the chat list: it is browsed, kept open and left by choosing a chat. **A sheet** is one task that is finished or cancelled. **A window** is watched beside the chat.
+
+| Surface | Decision | Why |
+|---|---|---|
+| Todos, Message board, Integrations | Place (done), each with its own row in the sidebar | Lists that are read and returned to; a sheet blocked the chats they are about |
+| Activity | Place (done) | The same rows as the Inbox; opened from the Navigate menu, ⌘K and the context menu of the Settings row |
+| New bot, Bot editor, New group, Mission | Sheet, next | One form with Save or Cancel; header from the frame, one footer: Cancel then the main button |
+| Import template, Import from Grok Bot | Sheet, next | One task with an end; same header and footer |
+| Sign-in to an AI | Sheet (done) | One task with an end; page and code as controls, its terminal behind Show details |
+| Quick switcher | Stays as it is | A momentary panel with no header |
+| Live terminals, Browser Box | Window | Watched beside the chat; take the frame's header buttons |
+| Keyboard Shortcuts | Window, next | Kept open while working; gets the frame's search |
+| Settings | Window (done) | A Mac app's own window; every pane has the frame's header; each part of Servers is one subject |
+| First run | Window (done) | Uses the frame as `page`: two steps, this Mac and one AI; a server is one link away. What is agreed to is never folded |

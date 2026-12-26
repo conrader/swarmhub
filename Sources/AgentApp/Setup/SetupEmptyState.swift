@@ -21,38 +21,17 @@ struct SetupEmptyState: View {
                         .frame(maxWidth: 400)
                 }
 
-                VStack(alignment: .leading, spacing: 10) {
-                    featureRow(symbol: "laptopcomputer", colour: AppColor.clay, title: SetupCopy.herdrLocalTitle, detail: WizardCopy.localDetail)
-                    featureRow(symbol: "icloud.fill", colour: AppColor.sky, title: ManagedHosting.cloudTitle, detail: ManagedHosting.cloudDetail)
-                    featureRow(symbol: "sparkles", colour: AppColor.plum, title: WizardCopy.aiTitle, detail: WizardCopy.aiReadyNote)
-                    featureRow(symbol: "app.connected.to.app.below.fill", colour: AppColor.sage, title: WizardCopy.integrationsDiscoveryTitle, detail: WizardCopy.integrationsDiscoveryDetail)
-                }
-                .appleCard(padding: 14)
-                .frame(maxWidth: 420)
-
                 VStack(spacing: 10) {
                     SetupStartButton(configured: store.herdrConfigured) { store.openSetup(openWindow: openWindow) }
                         .defaultAppStorage(store.defaults)
                     HStack(spacing: 14) {
-                        Button("Bring my Grok bot") { store.openSetup(openWindow: openWindow, forGrok: true) }
+                        Button(WizardCopy.bringGrok) { store.openSetup(openWindow: openWindow, forGrok: true) }.buttonStyle(.plain).foregroundStyle(.tint)
                         Button(SetupCopy.sampleLink) { store.loadSamples() }.buttonStyle(.plain).foregroundStyle(.tint)
                     }
                 }
                 .padding(.top, 4)
             }.padding(40).frame(maxWidth: .infinity, maxHeight: .infinity).background(AppColor.chat)
         }
-    }
-
-    private func featureRow(symbol: String, colour: Color, title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            SymbolTile(symbol: symbol, colour: colour, size: 28)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.callout.weight(.semibold))
-                Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-        }
-        .accessibilityElement(children: .combine)
     }
 }
 

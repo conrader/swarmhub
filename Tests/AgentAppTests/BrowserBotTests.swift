@@ -42,7 +42,7 @@ private func id(_ bot: Bot) -> String { bot.id.uuidString.lowercased() }
     #expect(BotAvatar.cornerBadge(isBrowserBot: true, hasActiveCodingAgent: true) == .browser)
     #expect(BrowserBotBadge.symbol == "globe" && BrowserBotBadge.label == "Browser bot")
     let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    for path in ["Sources/AgentApp/Avatars/BotAvatarView.swift", "Sources/AgentApp/Views/SidebarPinnedStrip.swift",
+    for path in ["Sources/AgentApp/Avatars/BotAvatarView.swift", "Sources/AgentApp/Views/SidebarRows.swift",
                  "Apps/iOS/SwarmHub/BotListView.swift"] {
         let text = (try? String(contentsOf: sources.appendingPathComponent(path), encoding: .utf8)) ?? ""
         #expect(!text.isEmpty && !text.contains("AvatarTerminalBadge") && !text.contains("showsCodingBadge"), "\(path)")

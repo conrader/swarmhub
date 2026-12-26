@@ -159,6 +159,7 @@ enum AgentSSEEvent: Sendable, Equatable {
         var tools: [ToolCall]
         var steps: [TodoStep]
         var helpers: HelperList?
+        var plan: TurnPlan? = nil
     }
 
     case snapshot(Snapshot)
@@ -167,6 +168,8 @@ enum AgentSSEEvent: Sendable, Equatable {
     case draftAppend(id: String, offset: Int, text: String)
     case tool(ToolCall)
     case steps([TodoStep])
+    /// The same list with its sentence and state; nil when it is over and belongs to a saved row.
+    case plan(TurnPlan?)
     case agent(Agent)
     case helpers(HelperList?)
     case end(reason: String)
@@ -191,6 +194,7 @@ enum AgentSSEEvent: Sendable, Equatable {
             let tools: [ToolCall]?
             let steps: [TodoStep]?
             let helpers: HelperList?
+            let plan: TurnPlan?
         }
 
         let trimmed = data.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -211,7 +215,8 @@ enum AgentSSEEvent: Sendable, Equatable {
                     draft: $0.draft,
                     tools: $0.tools ?? [],
                     steps: $0.steps ?? [],
-                    helpers: $0.helpers
+                    helpers: $0.helpers,
+                    plan: $0.plan
                 ))
             }
         case "history":
@@ -228,6 +233,9 @@ enum AgentSSEEvent: Sendable, Equatable {
         case "steps":
             if trimmed == "null" { return .steps([]) }
             return decodeJSON([TodoStep].self).map(AgentSSEEvent.steps)
+        case "plan":
+            if trimmed == "null" { return .plan(nil) }
+            return decodeJSON(TurnPlan.self).map { .plan($0) }
         case "agent":
             return decodeJSON(Agent.self).map(AgentSSEEvent.agent)
         case "helpers":

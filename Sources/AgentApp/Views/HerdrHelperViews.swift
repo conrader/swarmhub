@@ -75,7 +75,7 @@ struct SidebarBotSessions<ParentRow: View>: View {
                         Group {
                             switch item {
                             case .workspace(let row):
-                                HerdrHelperRow(bot: bot, row: row, selected: !store.showOnlyAttention && store.openHerdrHelper == row.id) {
+                                HerdrHelperRow(bot: bot, row: row, selected: !store.coversChat && store.openHerdrHelper == row.id) {
                                     store.openAndFocusComposer(row.id, of: bot)
                                 }
                             case .native(let row, let selection, _):
@@ -273,7 +273,7 @@ private struct SidebarNativeThread: View {
     var body: some View {
         let thread = row.thread
         let current = store.openHerdrHelper?.native
-        let selected = !store.showOnlyAttention && store.openHerdrHelper?.parent == selection.parent
+        let selected = !store.coversChat && store.openHerdrHelper?.parent == selection.parent
             && current?.owner == selection.native?.owner && current?.core == selection.native?.core && current?.server == selection.native?.server
             && current?.thread.id == thread.id && current?.thread.provider == thread.provider
         let detail = thread.state == "answered" && !thread.reply.isEmpty ? thread.reply : (HelperAssignment.readable(thread.task) ?? thread.taskName ?? "")

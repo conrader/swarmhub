@@ -362,6 +362,7 @@ extension AppStore {
                 changed = true
             }
         }
+        if Self.keepPlans(from: ordered, in: bot.messages, serverID: server.id) { changed = true }
         return changed
     }
 

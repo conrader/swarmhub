@@ -288,7 +288,7 @@ private final class _NSGlassEffectLookalike: NSView {}
     }
     walkAX(host)
 
-    #expect(idCounts["sidebar.workspace"] != nil)
+    #expect(idCounts["sidebar.settings"] != nil && idCounts["sidebar.workspace"] == nil)
     #expect(idCounts["sidebar.todos"] == 1)
     #expect((idCounts["chat.terminal"] ?? 0) <= 1, "at most 1 Terminal primary trigger in main window (got \(idCounts["chat.terminal"] ?? 0))")
     #expect(idCounts["meeting.recorder.activePill"] == nil, "active-recording pill must be absent when sidebar is visible and idle")
@@ -298,11 +298,11 @@ private final class _NSGlassEffectLookalike: NSView {}
     #expect(!labels.contains(SimpleCopy.agentSettings), "bottom-right orphaned Bot Settings gear must be removed")
 
     // 2. Measure live ChromeProbes heights
-    var workspaceTriggers = 0
+    var settingsRows = 0
     var frames: [String: CGRect] = [:]
     func walkProbes(_ view: NSView) {
         if let probe = view as? ChromeProbeView, !probe.probeID.isEmpty, !probe.isHiddenOrHasHiddenAncestor {
-            if probe.probeID == "sidebar_workspace" { workspaceTriggers += 1 }
+            if probe.probeID == "sidebar_settings" { settingsRows += 1 }
             let rect = probe.convert(probe.bounds, to: host)
             if rect.width > 0 && rect.height > 0 { frames[probe.probeID] = rect }
         }
@@ -310,7 +310,7 @@ private final class _NSGlassEffectLookalike: NSView {}
     }
     walkProbes(host)
 
-    #expect(workspaceTriggers == 1)
+    #expect(settingsRows == 1)
     let parityErrors = ChromeChecks.heightParity(["layout": frames.mapValues(ChromeGeometry.dict)])
     #expect(parityErrors.isEmpty, "height parity failures: \(parityErrors) (frames: \(frames.mapValues(\.size)))")
     if let sidebarRow = frames["sidebar_row"] {

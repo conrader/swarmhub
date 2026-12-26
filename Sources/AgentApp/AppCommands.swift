@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The agent panel's tabs in bar order. Members are at the bottom of Overview; `AppCommand.members` (⌘5) opens
+/// The agent panel's tabs in bar order. Members are at the bottom of Overview; `AppCommand.members` (⌥⌘5) opens
 /// Overview so the old shortcut still lands on them.
 enum AgentInfoTab: String, CaseIterable {
     case overview = "Overview", todos = "Todos", approvals = "Approvals", model = "Model", team = "Team", skills = "Skills", media = "Media", routines = "Routines", desktop = "Desktop"
@@ -13,7 +13,7 @@ enum AgentInfoTab: String, CaseIterable {
 
 /// Menu items, the quick switcher and the shortcut reference share the same actions and bindings.
 enum AppCommand: String, CaseIterable, Identifiable {
-    case settings, integrations, newAgent, newGroup, importTemplate, quickSwitcher, activity
+    case settings, integrations, newAgent, newGroup, importTemplate, quickSwitcher, activity, usage, recordings
     case toggleSidebar, toggleInfo, hiddenChats, liveTerminals
     case overview, todos, media, members, model, team, routines, skills
     case previousChat, nextChat, agentSettings, voiceMessage, stopResponse, keyboardShortcuts
@@ -28,6 +28,8 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .importTemplate: L10n.tr("Import Template…")
         case .quickSwitcher: L10n.tr("Quick Switcher…")
         case .activity: L10n.tr("Activity")
+        case .usage: L10n.tr("Usage")
+        case .recordings: L10n.tr("Meeting & Recordings…")
         case .toggleSidebar: L10n.tr("Show or Hide Sidebar")
         case .toggleInfo: L10n.tr("Show or Hide Details")
         case .hiddenChats: L10n.tr("Show or Hide Hidden Chats")
@@ -57,6 +59,8 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .importTemplate: "square.and.arrow.down"
         case .quickSwitcher: "magnifyingglass"
         case .activity: "list.bullet.rectangle"
+        case .usage: "chart.bar"
+        case .recordings: "waveform"
         case .toggleSidebar: "sidebar.left"
         case .toggleInfo, .overview: "info.circle"
         case .todos: AgentInfoTab.todos.symbol
@@ -79,7 +83,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .settings, .integrations, .keyboardShortcuts: "App"
         case .newAgent, .newGroup, .importTemplate: "File"
         case .toggleSidebar, .toggleInfo, .hiddenChats, .liveTerminals, .overview, .todos, .media, .members, .model, .team, .routines, .skills: "View"
-        case .quickSwitcher, .activity, .previousChat, .nextChat: "Navigate"
+        case .quickSwitcher, .activity, .usage, .recordings, .previousChat, .nextChat: "Navigate"
         case .agentSettings, .voiceMessage, .stopResponse: "Chat"
         }
     }
@@ -91,6 +95,8 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .importTemplate: "o"
         case .quickSwitcher: "k"
         case .activity: "a"
+        case .usage: "u"
+        case .recordings: "r"
         case .toggleSidebar: "s"
         case .toggleInfo: "i"
         case .hiddenChats: "h"
@@ -112,9 +118,11 @@ enum AppCommand: String, CaseIterable, Identifiable {
     }
     var modifiers: EventModifiers {
         switch self {
-        case .activity, .integrations, .newGroup, .importTemplate, .toggleInfo, .hiddenChats, .voiceMessage: [.command, .shift]
+        case .activity, .usage, .recordings, .integrations, .newGroup, .importTemplate, .toggleInfo, .hiddenChats, .voiceMessage: [.command, .shift]
         case .toggleSidebar: [.command, .control]
         case .previousChat, .nextChat, .agentSettings, .liveTerminals: [.command, .option]
+        // ⌘1 to ⌘9 open the chats of the list; the tabs of Details have the same digits with Option.
+        case .overview, .todos, .media, .members, .team, .model, .routines, .skills: [.command, .option]
         default: .command
         }
     }
@@ -144,8 +152,10 @@ enum AppCommand: String, CaseIterable, Identifiable {
 
     @MainActor func isEnabled(in store: AppStore) -> Bool {
         if self == .settings || self == .keyboardShortcuts { return true }
-        guard !store.showingActivity, !store.showingTodos, !store.showingMessageBoard, !store.showingIntegrations, !store.showingNewBot, !store.showingNewGroup, !store.showingTemplateImport, !store.showingGrokImport,
+        guard !store.showingNewBot, !store.showingNewGroup, !store.showingTemplateImport, !store.showingGrokImport,
               store.editingBot == nil, store.modalErrorMessage == nil else { return false }
+        // Details belong to a chat; a place has none beside it.
+        if store.place != nil, infoTab != nil { return false }
         switch self {
         case .agentSettings: return store.selectedGroup == nil && store.selectedBot != nil
         case .todos:
@@ -159,7 +169,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
             return store.infoTabs(for: bot).contains(tab)
         // A group has members to show; a chat with one bot has only the two of you.
         case .members: return store.selectedGroup != nil
-        case .toggleInfo: return store.selectedGroup != nil || store.selectedBot != nil
+        case .toggleInfo: return store.place == nil && (store.selectedGroup != nil || store.selectedBot != nil)
         case .liveTerminals: return store.selectedBot != nil || !store.herdrServers.isEmpty
         case .voiceMessage:
             return store.voiceMessage.isRecording
@@ -204,8 +214,12 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .newGroup: store.showingNewGroup = true
         case .importTemplate: store.showingTemplateImport = true
         case .quickSwitcher: store.showingCommandPalette = true
-        case .integrations: store.showingIntegrations = true
-        case .activity: store.showOnlyAttention = false; store.showingActivity = true
+        case .integrations: store.place = .integrations
+        case .activity: store.place = .activity
+        case .usage, .recordings:
+            // Both open beside the list, so the list comes back first.
+            if compact { store.compactPane = .sidebar } else if store.sidebarHidden { store.sidebarHidden = false }
+            store.sidebarPanel = self == .usage ? .usage : .recordings
         case .toggleSidebar:
             if compact { store.compactPane = store.compactPane == .sidebar ? nil : .sidebar }
             else { store.sidebarHidden.toggle() }
@@ -269,9 +283,17 @@ struct AppCommands: Commands {
         CommandMenu(L10n.tr("Navigate")) {
             command(.quickSwitcher)
             command(.activity)
+            command(.usage)
+            command(.recordings)
             Divider()
             command(.previousChat)
             command(.nextChat)
+            Divider()
+            ForEach(1..<10, id: \.self) { number in
+                Button(L10n.tr("Chat %lld in the list", number)) {
+                    if let chat = store.visibleChat(number: number) { store.openAndFocusComposer(chat) }
+                }.keyboardShortcut(KeyEquivalent(Character("\(number)")), modifiers: .command).disabled(store.showingCommandPalette)
+            }
         }
         CommandMenu(L10n.tr("Chat")) {
             command(.agentSettings)

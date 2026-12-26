@@ -1,7 +1,7 @@
 import SwiftUI
 import UserNotifications
 
-/// Settings → General holds your profile, appearance, concurrent replies, and notifications.
+/// The three panes about this app and you: General (profile, helpers and replies, privacy), Appearance, Notifications.
 struct SettingsSimplePane: View {
     @EnvironmentObject private var store: AppStore
     @AppStorage("appearance") private var appearance = AppTheme.defaultPreference; @AppStorage("accent") private var accent = AppTheme.defaultAccent
@@ -16,19 +16,21 @@ struct SettingsSimplePane: View {
     @FocusState private var focusedField: ProfileField?
     @ObservedObject private var motion = AvatarMotionSettings.shared
 
+    var pane = SettingsLayout.Pane.general
+
     var body: some View {
-        SettingsPageContainer(
-            title: SettingsLayout.Pane.general.rawValue,
-            subtitle: "Your profile, appearance, notifications, and workspace preferences.",
-            symbol: SettingsLayout.Pane.general.icon,
-            colour: SettingsLayout.Pane.general.colour
-        ) {
-            you
-            SettingsPersonSection()
-            appearanceGroup
-            helpersAndConcurrencyCard
-            notificationsCard
-            privacyAndAlertsCard
+        SettingsPageContainer(title: pane.title) {
+            switch pane {
+            case .appearance: appearanceGroup
+            case .notifications:
+                notificationsCard
+                recentErrorsCard
+            default:
+                you
+                SettingsPersonSection()
+                helpersAndConcurrencyCard
+                privacyCard
+            }
         }
     }
 
@@ -103,13 +105,13 @@ struct SettingsSimplePane: View {
     }
 
     private var notificationsCard: some View {
-        SettingsSectionCard(title: SimpleCopy.notifications) {
+        SettingsSectionCard {
             NotificationPreference(level: notificationLevelBinding)
         }
     }
 
-    private var privacyAndAlertsCard: some View {
-        SettingsSectionCard(title: "Privacy & alerts") {
+    private var privacyCard: some View {
+        SettingsSectionCard(title: "Privacy") {
             VStack(alignment: .leading, spacing: 0) {
                 SettingsControlRow(
                     title: "Share anonymous daily usage counts",
@@ -139,8 +141,13 @@ struct SettingsSimplePane: View {
                 .foregroundStyle(.secondary)
                 .padding(.top, 10)
 
-                SettingsRowDivider()
+            }
+        }
+    }
 
+    private var recentErrorsCard: some View {
+        SettingsSectionCard {
+            VStack(alignment: .leading, spacing: 0) {
                 DisclosureGroup {
                     if store.recentErrors.isEmpty {
                         HStack(spacing: 8) {
@@ -298,7 +305,7 @@ struct SettingsSimplePane: View {
     /// much the avatars move.
     private var appearanceGroup: some View {
         let selectedDockMode = DockIconMode.from(rawValue: dockIconModeRaw)
-        return SettingsSectionCard(title: SimpleCopy.appearance) {
+        return SettingsSectionCard {
             VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(SimpleCopy.theme)
@@ -310,6 +317,13 @@ struct SettingsSimplePane: View {
                     }
                     .accessibilityElement(children: .contain)
                     .accessibilityLabel(SimpleCopy.theme)
+                }
+
+                SettingsRowDivider()
+
+                SettingsControlRow(title: SimpleCopy.appIcon, detail: SimpleCopy.appIconCaption) {
+                    SegmentedChoice(title: SimpleCopy.appIcon, options: [("Light", SimpleCopy.light), ("Dark", SimpleCopy.dark)], selection: $appIcon)
+                        .frame(width: 170)
                 }
 
                 SettingsRowDivider()
@@ -346,16 +360,9 @@ struct SettingsSimplePane: View {
 
                 SettingsRowDivider()
 
-                SettingsControlRow(title: SimpleCopy.appIcon, detail: SimpleCopy.appIconCaption) {
-                    SegmentedChoice(title: SimpleCopy.appIcon, options: [("Light", SimpleCopy.light), ("Dark", SimpleCopy.dark)], selection: $appIcon)
-                        .frame(width: 170)
-                }
-
-                SettingsRowDivider()
-
                 SettingsControlRow(title: "Avatar motion", detail: motion.preference.caption) {
                     SegmentedChoice(title: "Avatar motion", options: AvatarMotionPreference.allCases.map { ($0, $0.title) }, selection: $motion.preference)
-                        .frame(width: 240)
+                        .frame(width: 300)
                 }
 
                 SettingsRowDivider()
@@ -436,7 +443,7 @@ struct NotificationPreference: View {
                     options: NotificationLevel.allCases.map { ($0, $0.shortTitle) },
                     selection: $level
                 )
-                .frame(width: 260)
+                .frame(width: 300)
                 .disabled(requesting || !available)
                 .onChange(of: level) { oldValue, newValue in
                     guard newValue != .off, oldValue == .off, available else { return }

@@ -20,6 +20,7 @@ extension EnvironmentValues {
 /// when the turn ends.
 struct ActivityRow: View {
     @Environment(\.activityNow) private var fixedNow
+    @Environment(\.botSaysItsWork) private var botSaysItsWork
     @ObservedObject private var visibility = AppVisibility.shared
     @ObservedObject var message: ChatMessage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -37,6 +38,7 @@ struct ActivityRow: View {
     }
 
     private var streaming: Bool { message.isStreaming && live }
+    private var reconnects: Bool { message.metadata[TurnKey.reconnecting] != nil }
     /// The steps this row lists.
     private var shown: ToolActivity? {
         if headerOnly { return nil }
@@ -45,9 +47,9 @@ struct ActivityRow: View {
     }
 
     var body: some View {
-        if headerOnly ? message.isStreaming : range != nil || ActivityCopy.isRowShown(message.activity, streaming: message.isStreaming) {
+        if headerOnly ? message.isStreaming && (!botSaysItsWork || reconnects) : range != nil || ActivityCopy.isRowShown(message.activity, streaming: message.isStreaming) {
             VStack(alignment: .leading, spacing: 0) {
-                if streaming {
+                if streaming, !botSaysItsWork || reconnects {
                     if let fixedNow {
                         header(now: fixedNow)
                     } else {
@@ -101,10 +103,13 @@ struct ActivityRow: View {
 
     @ViewBuilder private func status(now: Date) -> some View {
         let activity = message.activity
-        if streaming, message.metadata[TurnKey.reconnecting] != nil {
+        if streaming, reconnects {
             // uxfix1: a dropped connection is this small state, never an alert.
             ProgressView().controlSize(.mini)
             Text(TurnErrorCopy.reconnecting).accessibilityIdentifier("reply.reconnecting")
+        } else if streaming, botSaysItsWork {
+            // Nothing turns or counts beside the text being read.
+            Text(ActivityCopy.runningLine(shown)).monospacedDigit().layoutPriority(1).accessibilityIdentifier("reply.status")
         } else if streaming {
             // What the agent's server says the turn is waiting for: starting, working, or waiting for the person.
             let reported = message.metadata[TurnKey.agent].flatMap(HerdrTurnStatus.init(code:))

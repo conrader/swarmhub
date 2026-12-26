@@ -41,6 +41,11 @@ enum AppColor {
     /// Small marks drawn straight on a surface: 4.5:1 on every one of them.
     static let mark = adaptive(Palette.mark)
 
+    /// The near-black button: the one thing on a surface that asks the person to act.
+    static let main = adaptive(Palette.main), onMain = adaptive(Palette.onMain)
+    /// The half-point line and the soft shadow of everything that is raised.
+    static let hairline = Color.primary.opacity(0.12), shadow = Color.black.opacity(0.10), hover = Color.primary.opacity(0.045)
+
     // The icon's faces, for tiles and marks.
     static let clay = adaptive(light: 0xD98F58, dark: 0xE0A070)
     static let sage = adaptive(light: 0x7FA079, dark: 0x8FAE8A)
@@ -51,7 +56,7 @@ enum AppColor {
     static let sand = adaptive(light: 0xC2A45A, dark: 0xD3B872)
 
     // States, as text and symbols on any surface above (4.5:1 or more): something is fine, or needs a look.
-    static let secondaryText = adaptive(light: 0x494D57, dark: 0xB4B7C2)
+    static let text = adaptive(Palette.text), secondaryText = adaptive(Palette.secondaryText), quietText = adaptive(Palette.quietText)
     static let failure = adaptive(FactChipTone.failure.tint)
     static let good = adaptive(FactChipTone.good.tint)
     static let caution = adaptive(FactChipTone.caution.tint)
@@ -79,10 +84,10 @@ enum FactChipTone: CaseIterable {
         switch self {
         case .neutral: Palette.graphite
         case .update: (0x6F9BC0, 0x86AED0)
-        case .good: (0x4B7045, 0x9BBB95)
+        case .good: (0x1B7044, 0x7FCF9F)
         case .caution: (0x9A5B0A, 0xE8B25C)
         case .olive: (0x5C5F4C, 0x8C8F78)
-        case .failure: (0xA12A36, 0xFF98A1)
+        case .failure: (0xB3261E, 0xFF9A92)
         }
     }
 
@@ -92,6 +97,36 @@ enum FactChipTone: CaseIterable {
         // Allow for rounding the resolved ink to an eight-bit sRGB token.
         return (background, RGB(color.readable(on: background, ratio: 4.55).hex))
     }
+}
+
+/// The four movements of the app. Motion says what arrived, what goes on, who needs the person, what is finished and
+/// where something went; anything else does not move.
+enum Motion: CaseIterable {
+    /// Presses, menus, switches.
+    case snap
+    /// Changing place: selection, a message into the chat, a panel.
+    case move
+    /// Arrival: a row in a new place, a decision into its line.
+    case settle
+    /// Text changes and first appearance.
+    case fade
+
+    var animation: Animation {
+        switch self {
+        case .snap: .spring(response: 0.24, dampingFraction: 0.86)
+        case .move: .spring(response: 0.38, dampingFraction: 0.86)
+        case .settle: .spring(response: 0.5, dampingFraction: 0.78)
+        case .fade: .easeOut(duration: 0.14)
+        }
+    }
+
+    /// With Reduce Motion places change with a fade.
+    func reduced(_ reduceMotion: Bool) -> Animation { reduceMotion ? Motion.fade.animation : animation }
+}
+
+/// `withAnimation(.settle)` for one of the four movements.
+@MainActor func withMotion(_ motion: Motion, _ change: () -> Void) {
+    withAnimation(motion.reduced(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion), change)
 }
 
 extension AvatarColour {
@@ -118,10 +153,19 @@ extension AvatarColour {
 /// A bot's own colour, for everything it says: the wash and outline of its cards and its header (`fill`), and its
 /// name and marks on them (`ink`, which reads at 4.5:1 on a card washed with `fill`). The rule is the same wherever
 /// a bot speaks: in its own chat, and in a card that carries its words into another bot's chat.
-struct BotTint {
+struct BotTint: Equatable {
     let fill: Color, ink: Color
+    /// The person's own words, the chosen row, the chosen card and the Send button in this bot's chat.
+    let words: Color, selectedRow: Color, selectedCard: Color, send: Color
 
     init(light: BotTintPair, dark: BotTintPair) {
+        func wash(_ surface: Palette.Pair, _ share: (Bool) -> Double) -> Color {
+            AppColor.adaptive(light: light.wash(share(false), on: Palette.rgb(surface, dark: false), dark: false).hex,
+                              dark: dark.wash(share(true), on: Palette.rgb(surface, dark: true), dark: true).hex)
+        }
+        words = wash(Palette.chat, BotTintPair.words); selectedRow = wash(Palette.sidebar, BotTintPair.row)
+        selectedCard = wash(Palette.raised) { _ in 0.10 }
+        send = AppColor.adaptive(light: light.send(dark: false).hex, dark: dark.send(dark: true).hex)
         fill = AppColor.adaptive(light: light.fill.hex, dark: dark.fill.hex); ink = AppColor.adaptive(light: light.ink.hex, dark: dark.ink.hex)
     }
 
@@ -129,6 +173,16 @@ struct BotTint {
     init(avatar: (light: RGB, dark: RGB)) {
         self.init(light: Self.pair(avatar.light, dark: false), dark: Self.pair(avatar.dark, dark: true))
     }
+
+    /// Made once for each colour, so that a chat drawn again with the same bot does not look changed.
+    @MainActor static func of(_ avatar: (light: RGB, dark: RGB)) -> BotTint {
+        let key = [avatar.light, avatar.dark]
+        if let known = made[key] { return known }
+        let tint = BotTint(avatar: avatar)
+        made[key] = tint
+        return tint
+    }
+    @MainActor private static var made: [[RGB]: BotTint] = [:]
 
     /// One scheme's pair: the colour is chosen against the chat, and its ink also reads on the card surface.
     static func pair(_ avatar: RGB, dark: Bool) -> BotTintPair {
@@ -155,7 +209,7 @@ extension Bot {
         }
     }
 
-    @MainActor var colours: BotTint { BotTint(avatar: avatarRGB(accent: UserDefaults.standard.string(forKey: "accent") ?? AppTheme.defaultAccent)) }
+    @MainActor var colours: BotTint { BotTint.of(avatarRGB(accent: UserDefaults.standard.string(forKey: "accent") ?? AppTheme.defaultAccent)) }
     /// The colour this bot carries through its chat, as a wash or an outline.
     @MainActor var tint: Color { colours.fill }
     /// The same colour as text.
@@ -203,10 +257,10 @@ struct NeutralPrimaryButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.system(size: 13, weight: .medium))
-            .foregroundStyle(isEnabled ? Color(nsColor: .textBackgroundColor) : Color.secondary)
+            .foregroundStyle(isEnabled ? AppColor.onMain : AppColor.secondaryText)
             .padding(.horizontal, 12).padding(.vertical, 6)
             .background(
-                Color.primary.opacity(Self.backgroundOpacity(isEnabled: isEnabled, isPressed: configuration.isPressed)),
+                AppColor.main.opacity(Self.backgroundOpacity(isEnabled: isEnabled, isPressed: configuration.isPressed)),
                 in: RoundedRectangle(cornerRadius: 7)
             )
     }
@@ -266,4 +320,6 @@ struct ReadingInset: ViewModifier {
 extension EnvironmentValues {
     /// Keep transcript controls visible for assistive navigation and deterministic renders.
     @Entry var showTranscriptActions = false
+    /// The colour of the bot whose chat this is: the person's own words and Send take it. nil in a group.
+    @Entry var chatBotTint: BotTint? = nil
 }

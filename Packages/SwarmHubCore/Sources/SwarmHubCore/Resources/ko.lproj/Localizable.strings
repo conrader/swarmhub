@@ -58,6 +58,16 @@
 "Skipped" = "건너뜀";
 "Failed" = "실패";
 "All done" = "모두 완료";
+"Not finished" = "완료되지 않음";
+"1 step" = "1단계";
+"%lld steps" = "%lld단계";
+"%lld steps (few)" = "%lld단계";
+"%lld of %lld done" = "%lld/%lld 완료";
+"Step %lld of %lld" = "%lld/%lld단계";
+"Waiting for a helper" = "도우미를 기다리는 중";
+"Waiting for helpers" = "도우미를 기다리는 중";
+"Show the steps" = "단계 보기";
+"Hide the steps" = "단계 숨기기";
 "In review" = "검토 중";
 "Queued" = "대기열";
 "Dismissed" = "닫힘";

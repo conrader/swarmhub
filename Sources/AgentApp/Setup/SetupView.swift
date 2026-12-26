@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// The setup window, its own scene so Settings, the quick switcher and the empty state can all open it. It is a
-/// wizard: where bots run, Connect, the server's AIs, the main bot and the optional bots. Back and Cancel on every step; closing the
+/// wizard of two steps, This Mac (or a server instead) and one AI; the main bot and the optional bots come after them. Cancel on every step; closing the
 /// window counts as Cancel. Return goes on when the step is complete, Escape closes, and only the last button saves the bot
 /// (`AppStore.commitSetupWizard`): it then closes the window on the main bot's chat, with the keyboard in its composer.
 /// Where the server can give the bots a browser and has none on, the window stays for that one optional offer.
@@ -21,6 +21,8 @@ struct SetupView: View {
     @State private var readingAIs = false
     @State private var unavailableAIMutations: Set<HerdrAIRow.Mutation> = []
     @State private var testing = false
+    /// The Connect test that counts; leaving Connect or starting over makes an older one's answer void.
+    @State private var connectRun = UUID()
     @State private var remoteProgress: String?
     private var installingRemote: Bool { remoteProgress != nil }
     @State private var localSetupTask: Task<Void, Never>?
@@ -44,32 +46,23 @@ struct SetupView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The size of the window, and of every render of it.
     static let size = CGSize(width: 620, height: 640)
+    /// The smallest size the window can be dragged to.
+    static let smallest = CGSize(width: 560, height: 530)
+    /// A render of the window at another size than `size`.
+    var presetSize: CGSize?
+    private var shownSize: CGSize { presetSize ?? CGSize(width: Self.size.width, height: presetHeight ?? Self.size.height) }
 
     var body: some View {
-        VStack(spacing: 0) {
-            SetupStepIndicator(flow: flow)
-            Divider()
-            ScrollView(.vertical) {
-                stepContent
-                    .id(flow.step)
-                    .transition(.opacity)
-                    .frame(maxWidth: .infinity, alignment: .top)
-                    .padding(.horizontal, 44).padding(.top, 26).padding(.bottom, 20)
-            }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: flow.step)
-            .scrollBounceBehavior(.basedOnSize).disabled(installingRemote)
-            if let failure {
-                SetupInlineBanner(symbol: "exclamationmark.triangle.fill", text: failure, tone: .caution)
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 10)
-            }
-            Divider()
-            footer.padding(.horizontal, 20).padding(.vertical, 14).disabled(installingRemote)
+        AppFrame(title: WizardCopy.frameTitle(flow), subtitle: WizardCopy.frameStep(flow)) {
+            SetupStepIndicator(flow: flow).accessibilityFocused($progressFocused)
+        } content: {
+            pages
         }
-        .frame(minWidth: preset == nil ? 560 : Self.size.width, idealWidth: Self.size.width,
-               maxWidth: preset == nil ? .infinity : Self.size.width,
-               minHeight: preset == nil ? 530 : (presetHeight ?? Self.size.height), idealHeight: presetHeight ?? Self.size.height,
-               maxHeight: preset == nil ? .infinity : (presetHeight ?? Self.size.height)).background(AppColor.panel)
+        .environment(\.framePresentation, .page)
+        .frame(minWidth: preset == nil ? Self.smallest.width : shownSize.width, idealWidth: shownSize.width,
+               maxWidth: preset == nil ? .infinity : shownSize.width,
+               minHeight: preset == nil ? Self.smallest.height : shownSize.height, idealHeight: shownSize.height,
+               maxHeight: preset == nil ? .infinity : shownSize.height)
         .onAppear { if Self.cameBackUnasked(preset: preset, generation: store.setupGeneration) { closeUnasked() } else { restart() } }
         .onChange(of: store.setupGeneration) { _, _ in unasked = false; restart() }
         .onChange(of: failure) { _, reason in
@@ -97,13 +90,44 @@ struct SetupView: View {
         .onDisappear { closed = true; cancelLocalDownload(); if !unasked, !finished { FirstRun.dismissed(store.defaults, hasBots: FirstRun.hasRealAgents(store.bots)) }; abandonHerdr() }
     }
 
+    private var pages: some View {
+        VStack(spacing: 0) {
+            ScrollView(.vertical) {
+                stepContent
+                    .id(flow.step)
+                    .transition(.opacity)
+                    .frame(maxWidth: .infinity, alignment: .top)
+                    .padding(.horizontal, 44).padding(.top, 26).padding(.bottom, 20)
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: flow.step)
+            .scrollBounceBehavior(.basedOnSize).disabled(installingRemote)
+            if let failure {
+                SetupInlineBanner(symbol: "exclamationmark.triangle.fill", text: failure, tone: .caution)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 10)
+            }
+            Divider()
+            footer.padding(.horizontal, 20).padding(.vertical, 14).disabled(installingRemote)
+        }
+    }
+
+    /// Looking around with sample bots, while nothing real is set up.
+    private var samplesAction: (() -> Void)? { !store.hasRealBots && !store.herdrConfigured ? { exploreWithSamples() } : nil }
+
+    /// Nothing to choose where the server is already set up.
+    private var choosePlace: ((HerdrServer.Kind) -> Void)? {
+        guard savedHostID == nil else { return nil }
+        return { kind in pickPlace(kind) }
+    }
+    private var chooseCloud: (() -> Void)? {
+        guard savedHostID == nil else { return nil }
+        return { pickManagedCloud() }
+    }
+
     @ViewBuilder private var stepContent: some View {
         switch flow.step {
         case .welcome:
-            let onExploreSamples: (() -> Void)? = (!store.hasRealBots && !store.herdrConfigured) ? { exploreWithSamples() } : nil
-            SetupHerdrWelcomeStep(flow: $flow, advance: pickPlace, saved: store.herdrConfigured ? store.herdrServers : [],
-                                  savedHostID: $savedHostID,
-                                  exploreSamples: onExploreSamples)
+            SetupSavedServerStep(saved: store.herdrServers, savedHostID: $savedHostID, advance: connectToSaved)
         case .herdr:
             if flow.managedCloudSelected, let cloudState = flow.managedCloudState {
                 SetupManagedCloudStep(state: cloudState)
@@ -112,11 +136,13 @@ struct SetupView: View {
                     if flow.showsResumeHint {
                         SetupResumeHint().font(.callout)
                     }
-                    SetupHerdrStep(flow: $flow, testing: testing, remoteProgress: remoteProgress, test: testHerdr)
+                    SetupHerdrStep(flow: $flow, testing: testing, remoteProgress: remoteProgress, test: testHerdr,
+                                   pick: choosePlace, pickCloud: chooseCloud,
+                                   exploreSamples: samplesAction)
                 }
             }
         case .ais:
-            SetupAIsStep(flow: $flow, reading: readingAIs, install: installAI, add: addAI, signIn: signInAI, again: { failure = nil; readAIs(refreshOffer: true, retryRoutes: true, refreshVersions: true) }, update: updateAI, checkUpdates: { failure = nil; readAIs(refreshOffer: false, retryRoutes: true, refreshVersions: true) }, unavailableMutations: unavailableAIMutations)
+            SetupAIsStep(flow: $flow, reading: readingAIs, install: installAI, add: addAI, signIn: signInAI, again: { failure = nil; readAIs(refreshOffer: true, retryRoutes: true, refreshVersions: true) }, update: updateAI, checkUpdates: { failure = nil; readAIs(refreshOffer: false, retryRoutes: true, refreshVersions: true) }, unavailableMutations: unavailableAIMutations, exploreSamples: samplesAction)
                 .disabled(readingAIs)
         case .mainBot:
             SetupMainBotStep(flow: $flow, submit: leaveMainBot)
@@ -155,14 +181,11 @@ struct SetupView: View {
 
     private var setupWindow: NSWindow? { NSApp?.windows.first { $0.isVisible && $0.title == SetupCopy.windowTitle } }
 
-    /// Back on the left, the step dots in the middle, Cancel and the default button (Return) on the right.
+    /// Back on the left, Cancel and the default button (Return) on the right. Where the person is, is said once, at the top.
     private var footer: some View {
-        VStack(spacing: 8) {
-            SetupWizardProgress(flow: flow)
-                .accessibilityFocused($progressFocused)
             HStack(spacing: 10) {
                 if flow.canGoBack {
-                    Button(flow.localSetup?.downloadFailed == true ? "Change host" : SetupCopy.back, action: back)
+                    Button(SetupCopy.back, action: back)
                         .disabled(flow.localSetup?.isInstalling == true || flow.aiMutationWorking)
                 }
                 Spacer()
@@ -172,7 +195,7 @@ struct SetupView: View {
                 }
                 switch flow.step {
                 case .welcome:
-                    Button(WizardCopy.next, action: pickPlace).buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
+                    Button(WizardCopy.next, action: connectToSaved).buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
                 case .herdr:
                     if flow.managedCloudSelected, let cloudState = flow.managedCloudState {
                         switch cloudState {
@@ -193,7 +216,7 @@ struct SetupView: View {
                         }
                     } else if let setup = flow.localSetup {
                         if setup.canStopDownload {
-                            Button("Stop", action: cancelLocalDownload)
+                            Button(L10n.tr("Stop"), action: cancelLocalDownload)
                         } else {
                             Button(localSetupButton(for: setup), action: setUpThisMac).buttonStyle(.appleProminent)
                                 .disabled(setup.isWorking || testing || flow.herdr.problem != nil).keyboardShortcut(.defaultAction)
@@ -216,19 +239,18 @@ struct SetupView: View {
                             .keyboardShortcut(.defaultAction)
                         Button(WizardCopy.next) { failure = nil; flow.apply(.advance) }
                             .disabled(readingAIs || !flow.aisReady)
+                    } else if flow.quickStart != nil {
+                        Button(WizardCopy.customizeBot) { failure = nil; flow.apply(.advance) }.disabled(readingAIs)
+                        Button(WizardCopy.startChatting, action: startChatting).buttonStyle(.appleProminent)
+                            .disabled(readingAIs).keyboardShortcut(.defaultAction)
                     } else {
-                        Button("Import from Grok Bot", action: startGrokImport)
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.secondary)
-                            .disabled(readingAIs || flow.grokDestination == nil)
-                            .padding(.trailing, 4)
                         Button(WizardCopy.next) { failure = nil; flow.apply(.advance) }.buttonStyle(.appleProminent)
                             .disabled(readingAIs || !flow.aisReady)
                             .keyboardShortcut(.defaultAction)
                     }
                 case .mainBot:
                     if !flow.isLastWizardStep && flow.herdrOffer != nil {
-                        Button("More options") { failure = nil; flow.apply(.advance) }.disabled(!flow.mainBotReady)
+                        Button(L10n.tr("More options")) { failure = nil; flow.apply(.advance) }.disabled(!flow.mainBotReady)
                     }
                     Button(failure == nil ? finishTitle : "Retry saving bot", action: leaveMainBot).buttonStyle(.appleProminent)
                         .disabled(!flow.mainBotReady).keyboardShortcut(.defaultAction)
@@ -246,7 +268,6 @@ struct SetupView: View {
                     if let browser { SetupBrowserFooter(model: browser, close: closeWindow) }
                 }
             }.controlSize(.large)
-        }
     }
 
     /// The wizard's last button says what it creates: the main bot alone, the main bot and the ticked ones, or (with
@@ -261,12 +282,18 @@ struct SetupView: View {
     private func restart() {
         cancelLocalDownload()
         abandonHerdr()
-        flow = preset ?? SetupFlow(); testing = presetTesting; failure = nil; finished = false; projects = nil; browser = nil; aiSignIn = nil
+        testing = presetTesting; failure = nil; finished = false; projects = nil; browser = nil; aiSignIn = nil; connectRun = UUID()
         savedHostID = preset == nil && store.herdrConfigured ? store.theHerdrServer.id : nil
-        if preset == nil, savedHostID == nil, !store.hasRealBots {
-            flow = FirstRun.resume(in: store.defaults)
-        }
+        flow = preset ?? (savedHostID != nil ? .savedServer : store.hasRealBots ? SetupFlow() : FirstRun.resume(in: store.defaults))
         aiGeneration = UUID(); readingAIs = false; unavailableAIMutations = []
+        lookAtThisMac()
+    }
+
+    /// This Mac needs nothing chosen or typed, so looking for its service starts with the window. It only looks:
+    /// nothing is installed before "Set Up This Mac" is pressed.
+    private func lookAtThisMac() {
+        guard preset == nil, flow.step == .herdr, flow.place == .local, !flow.managedCloudSelected, savedHostID == nil else { return }
+        testHerdr()
     }
 
     /// On "Where are your projects?" the server's project servers are read with the access key Test used (the server
@@ -304,37 +331,46 @@ struct SetupView: View {
     private func back() {
         cancelLocalDownload()
         failure = nil
-        let tested = flow.herdrServer
+        let tested = flow.herdrServer, left = flow.step
         flow.apply(.back)
-        if flow.step == .welcome {
-            if preset == nil { store.defaults.removeObject(forKey: FirstRun.routeKey) }
-            store.abandonSetupHerdr(tested)
-        }
+        guard left == .herdr || flow.step == .welcome else { return }
+        testing = false; connectRun = UUID()
+        if preset == nil { store.defaults.removeObject(forKey: FirstRun.routeKey) }
+        store.abandonSetupHerdr(tested)
+        lookAtThisMac()
     }
 
     /// Closes the forward Connect's Test opened, unless the last button saved its server.
     private func abandonHerdr() { store.abandonSetupHerdr(flow.herdrServer) }
 
-    /// Welcome's Continue. "This Mac" needs nothing typed, so it looks for Herdr at once.
-    private func pickPlace() {
+    /// Continue on the server that is already set up.
+    private func connectToSaved() {
         guard flow.step == .welcome else { return }
         failure = nil
-        if let savedHostID {
-            guard let server = store.herdrServer(id: savedHostID) else { restart(); return }
-            flow.connectToSaved(server)
-            testHerdr()
-        } else {
-            guard !store.herdrConfigured else { restart(); return }
-            if flow.managedCloudSelected {
-                flow.apply(.pickManagedCloud)
-            } else {
-                if preset == nil, !store.hasRealBots {
-                    store.defaults.set(flow.place.rawValue, forKey: FirstRun.routeKey)
-                }
-                flow.apply(.pickHerdr(flow.place))
-                if flow.place == .local { testHerdr() }
-            }
-        }
+        guard let savedHostID, let server = store.herdrServer(id: savedHostID) else { restart(); return }
+        flow.connectToSaved(server)
+        testHerdr()
+    }
+
+    /// "Use a server instead", and the ways to reach one. Only the kind of place is remembered for the next launch.
+    private func pickPlace(_ kind: HerdrServer.Kind) {
+        guard leaveThisMac() else { return }
+        if !store.hasRealBots { store.defaults.set(kind.rawValue, forKey: FirstRun.routeKey) }
+        flow.apply(.pickHerdr(kind))
+        lookAtThisMac()
+    }
+
+    private func pickManagedCloud() {
+        guard leaveThisMac() else { return }
+        flow.apply(.pickManagedCloud)
+    }
+
+    /// The check of the place that is left counts no more. Not while something is being installed.
+    private func leaveThisMac() -> Bool {
+        guard preset == nil, flow.step == .herdr, !installingRemote, flow.localSetup?.isWorking != true else { return false }
+        store.abandonSetupHerdr(flow.herdrServer)
+        testing = false; connectRun = UUID(); failure = nil
+        return true
     }
 
     private func switchManagedCloudToLocal() {
@@ -389,12 +425,19 @@ struct SetupView: View {
 
     private func checkHerdr(_ typed: HerdrServerDraft, step: SetupFlow.Step, installReceipt: HerdrLocalReport? = nil, serverID: String? = nil) async {
         var draft = typed
+        let run = connectRun
         // This Mac's usual port can lead to another server: its own port is found before anything is asked.
-        if let port = await store.thisMacPort(for: typed), !closed, !Task.isCancelled, flow.step == step, flow.herdr == typed {
+        if let port = await store.thisMacPort(for: typed), !closed, !Task.isCancelled, connectRun == run, flow.step == step, flow.herdr == typed {
             flow.localMovedFrom = Int(typed.port.trimmingCharacters(in: .whitespaces)); flow.herdr.port = String(port); draft = flow.herdr
         }
+        guard connectRun == run else { return }
         guard !Task.isCancelled else { testing = false; return }
         let outcome = await store.testSetupHerdr(draft, serverID: serverID, discoverModels: step != .herdr || draft.kind != .local)
+        guard connectRun == run else {
+            // Another place was chosen meanwhile. A forward this check opened is closed; This Mac has none.
+            if case .connected(let server, _, _) = outcome, server.kind != .local { store.abandonSetupHerdr(server) }
+            return
+        }
         let current = !closed && !Task.isCancelled && flow.step == step && flow.herdr == draft
         if step != .mainBot || !current { testing = false }
         if current, flow.localSetup == .working(.checkingConnection) { flow.apply(.localSetup(nil)) }
@@ -402,6 +445,8 @@ struct SetupView: View {
             testing = false
             guard current else { return }
             flow.apply(.herdrTest(outcome))
+            // The service on this Mac answers and what it runs the bots with does not: setting up again starts it.
+            if Self.canRepair(outcome, draft: draft, installed: store.localService.isPlaced) { flow.apply(.localSetup(.failed(WizardCopy.macStopped))) }
             if case .sshLoginRequired(let server) = outcome { loginServer = server }
             if case .nothingHere = outcome, draft.kind == .local, flow.localSetup == nil { flow.apply(.localSetup(.offer(hasCore: store.localService.hasCore))) }
             return
@@ -426,14 +471,21 @@ struct SetupView: View {
             testing = false
             flow.apply(.localReport(report))
         }
+        // Connected: there is nothing to decide here, so the window goes on. Back shows what was connected.
+        if step == .herdr { flow.apply(.advance) }
+    }
+
+    /// Whether setting this Mac up again is the way out of what Connect found.
+    static func canRepair(_ outcome: HerdrSetupOutcome, draft: HerdrServerDraft, installed: Bool) -> Bool {
+        guard installed, draft.kind == .local, let server = draft.server(id: ""), case .failed(let line) = outcome else { return false }
+        return line == HerdrSetupProblem.noCore.line(for: server)
     }
 
     private func localSetupButton(for setup: HerdrLocalSetup) -> String {
         switch setup {
         case .offer: WizardCopy.setUp
         case .working: WizardCopy.settingUp
-        case .failedDownload: "Retry download"
-        case .failed: "Retry setup"
+        case .failedDownload, .failed: SetupCopy.testAgain
         }
     }
 
@@ -455,6 +507,7 @@ struct SetupView: View {
         let draft = flow.herdr, answers = flow.localAnswers
         let retryInstall = if case .failed? = flow.localSetup { true } else { false }
         failure = nil; flow.apply(.localSetup(.working(.checkingRelease)))
+        if !store.hasRealBots { store.defaults.set(HerdrServer.Kind.local.rawValue, forKey: FirstRun.routeKey) }
         localSetupTask = Task {
             defer { localSetupTask = nil }
             do {
@@ -640,6 +693,15 @@ struct SetupView: View {
     private func leaveMainBot() {
         guard flow.step == .mainBot, flow.mainBotReady else { return }
         failure = nil
+        finishWizard()
+    }
+
+    /// "Start Chatting": the first bot as suggested, and its chat. If saving fails the window stays on the bot's own
+    /// screen with the reason and a button that tries again.
+    private func startChatting() {
+        guard flow.quickStart != nil, !readingAIs else { return }
+        failure = nil
+        flow.apply(.advance)
         finishWizard()
     }
 

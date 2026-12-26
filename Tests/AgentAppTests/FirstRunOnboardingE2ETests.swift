@@ -211,7 +211,7 @@ private func serveOnboardingWorkspace(_ state: OnboardingServerState,
 
     // 2. Onboarding Step 1 -> Step 2 (Connect workspace).
     var flow = FirstRun.resume(in: defaults)
-    #expect(flow.step == .welcome)
+    #expect(flow.step == .herdr && flow.place == .local)
     defaults.set(HerdrServer.Kind.address.rawValue, forKey: FirstRun.routeKey)
     flow.apply(.pickHerdr(.address))
     #expect(flow.step == .herdr)

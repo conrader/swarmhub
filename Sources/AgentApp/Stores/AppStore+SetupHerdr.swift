@@ -82,7 +82,7 @@ extension AppStore {
     }
 
     /// How the wizard opens: on THE server's main bot once a server is set up (Connect is skipped), otherwise on
-    /// where bots run. There is no path to a second server (one server, 0.8.154).
+    /// This Mac. There is no path to a second server (one server, 0.8.154).
     func wizardStart() -> SetupFlow {
         guard herdrConfigured else { return SetupFlow() }
         return SetupFlow(saved: theHerdrServer)

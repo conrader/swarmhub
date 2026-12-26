@@ -1,4 +1,5 @@
 import Foundation
+import SwarmHubCore
 
 /// P27 D9: one tool event from a backend stream. `preview` is already one line, redacted and truncated by the backend;
 /// `callID` pairs a finish with its start when the stream carries one.
@@ -154,12 +155,18 @@ enum ActivityCopy {
         return "\(phase.label) · \(steps(activity.total)) · \(elapsed)"
     }
 
-    /// After the turn: "12 steps · 4 m 52 s"; nil when the reply used no tools.
+    /// After the turn: "Worked for 4 m 52 s, 12 steps"; nil when the reply used no tools.
     static func summary(_ activity: ToolActivity?, since start: Date) -> String? {
         guard let activity, activity.total > 0 else { return nil }
         let end = activity.endedAt ?? activity.steps.compactMap(\.finishedAt).max() ?? start
         let began = min(start, activity.steps.first?.startedAt ?? start)
-        return "\(steps(activity.total)) · \(duration(end.timeIntervalSince(began)))"
+        return L10n.tr("Worked for %@, %@", duration(end.timeIntervalSince(began)), TurnPlan.stepsLabel(activity.total, locale: L10n.renderLocale))
+    }
+
+    /// While the standing bot says what it does, the chat only keeps count. It stays the same line when the work is done.
+    static func runningLine(_ activity: ToolActivity?) -> String {
+        guard let activity, activity.total > 0 else { return L10n.tr("Started") }
+        return L10n.tr("%@ so far", TurnPlan.stepsLabel(activity.total, locale: L10n.renderLocale))
     }
 
     static func steps(_ count: Int) -> String { count == 1 ? "1 step" : "\(count) steps" }

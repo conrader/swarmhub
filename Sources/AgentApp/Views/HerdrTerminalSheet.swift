@@ -72,8 +72,13 @@ struct HerdrTerminalSheet: View {
     }
 }
 
-/// An AI program signing in again on its server, in the terminal the server started for it: the sign-in page opens
-/// here on the Mac, the one-time code can be copied, and the sheet closes when the program's login ends.
+/// An AI program signing in on its server. The server reads the sign-in page and, where the program shows one, the
+/// one-time code from the program's own screen; here they are a button and a code to copy. A code the page shows is
+/// typed into the program through the same terminal the sheet always had. That terminal stays behind "Show details",
+/// for a sign-in the server cannot read. The sheet closes when the program's login ends.
+///
+/// A code is a key to an account: it is only held in this view, is emptied when it is sent, and goes into no log,
+/// setting or error text.
 struct AISignInSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
@@ -83,54 +88,166 @@ struct AISignInSheet: View {
     let start: HerdrClient.SignInStart
     /// The program's login ended (not when the sheet is closed before it does).
     let finished: () -> Void
+    /// A render passes a state in; nothing connects then.
+    var preview: HerdrClient.SignInStatus?
     @State private var terminal: (url: URL, token: String)?
+    @State private var input = TerminalInput()
     @State private var status: HerdrClient.SignInStatus?
+    @State private var entered = ""
+    @State private var sending = false
+    /// Seconds since the code was sent; nil while there is none on its way.
+    @State private var waited: Int?
+    @State private var unread = false
     @State private var copied = false
+    @State private var showDetails = false
     @State private var error: String?
 
+    /// How long the program may take before the sheet says that there is nothing to read, or that a code did not work.
+    private static let patience = (reading: 10, code: 20)
+    private var shown: HerdrClient.SignInStatus? { preview ?? status }
+
     var body: some View {
-        let title = "Sign in to " + start.program
-        TerminalSheetLayout(heading: title) {
-            if let page = status?.page { Button("Open sign-in page") { ExternalLink.open(page) }.keyboardShortcut(.defaultAction) }
-            if let code = status?.code {
-                Button(copied ? "Copied" : "Copy code \(code)") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                    copied = true
-                }
-            }
-            Button("Done") { dismiss() }
-        } content: {
-            Text(AISignInSheet.hint(code: status?.code != nil)).font(.callout).foregroundStyle(.secondary)
-            if let error { Text(error).foregroundStyle(AppColor.caution).textSelection(.enabled) }
-            if let terminal {
-                TerminalSurface(url: terminal.url, token: terminal.token, agent: start.agent, name: title,
-                                target: nil, confirmed: {}, failed: { error = $0 })
-            } else if error == nil { ProgressView("Connecting…") }
-        }
-        .task {
-            do {
-                let client = try store.herdrClient(for: server, token: key)
-                terminal = (try await client.connectedBaseURL().appendingPathComponent("chat-terminal"), client.token)
-                while !Task.isCancelled {
-                    let next = try await client.signInStatus(start.agent)
-                    try Task.checkCancellation()
-                    guard next.live else {
-                        finished()
-                        dismiss()
-                        return
+        AppFrame(title: L10n.tr("Sign in to %@", start.program)) { EmptyView() } content: {
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: FrameMetrics.sectionSpacing) {
+                    guide
+                    if let error { FrameNotice(tone: .caution, text: error) }
+                    Button(showDetails ? L10n.tr("Hide details") : L10n.tr("Show details")) { showDetails.toggle() }
+                        .buttonStyle(.plain).foregroundStyle(.tint).accessibilityIdentifier("signIn.details")
+                    if let terminal {
+                        // It keeps its size while it is hidden: a smaller one would wrap the page's address on the
+                        // program's screen, where the server reads it.
+                        TerminalSurface(url: terminal.url, token: terminal.token, agent: start.agent, name: start.program,
+                                        target: nil, confirmed: {}, failed: { error = $0 }, input: input)
+                            .frame(height: 340)
+                            .frame(height: showDetails ? 340 : 0, alignment: .top).clipped()
+                            .opacity(showDetails ? 1 : 0).allowsHitTesting(showDetails).accessibilityHidden(!showDetails)
                     }
-                    // Keep the link once found: the terminal may scroll it away while the person signs in.
-                    status = .init(live: true, url: next.url ?? status?.url, code: next.code ?? status?.code)
-                    try await Task.sleep(for: .seconds(1))
                 }
-            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+                .padding(FrameMetrics.contentPadding).frame(maxWidth: .infinity, alignment: .leading)
+            }.scrollBounceBehavior(.basedOnSize)
+        }
+        .environment(\.framePresentation, .sheet).environment(\.frameClose, nil)
+        .task { if preview == nil { await follow() } }
+        .onDisappear { entered = "" }
+    }
+
+    @ViewBuilder private var guide: some View {
+        if let page = shown?.page {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(AISignInSheet.hint(code: shown?.code != nil)).fixedSize(horizontal: false, vertical: true)
+                if let code = shown?.code {
+                    HStack(spacing: FrameMetrics.controlSpacing) {
+                        Text(code).font(.title2.monospaced().weight(.semibold)).textSelection(.enabled)
+                        Button(copied ? L10n.tr("Copied") : L10n.tr("Copy code")) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(code, forType: .string)
+                            copied = true
+                        }.buttonStyle(.appleSecondary)
+                    }
+                }
+                Button(L10n.tr("Open page")) { ExternalLink.open(page) }
+                    .buttonStyle(.appleProminent).keyboardShortcut(entered.isEmpty ? .defaultAction : nil)
+                    .help(page.host ?? "").accessibilityIdentifier("signIn.open")
+                if shown?.code == nil { codeField }
+            }
+        } else if unread {
+            FrameNotice(tone: .info, text: L10n.tr("%@ could not read this sign-in. Choose Show details and follow it there.", AppConstants.name))
+        } else {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(L10n.tr("Getting the sign-in page…")).foregroundStyle(.secondary)
+            }
         }
     }
 
-    static func hint(code: Bool) -> String {
-        code ? "Open the sign-in page on any device, sign in, and enter the code."
-             : "Open the sign-in page, sign in, and if it shows a code, paste it into the terminal below."
+    private var codeField: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: FrameMetrics.controlSpacing) {
+                SecureField(L10n.tr("Code from the page"), text: $entered)
+                    .textFieldStyle(.roundedBorder).onSubmit(send).accessibilityIdentifier("signIn.code")
+                Button(L10n.tr("Continue"), action: send).buttonStyle(.appleSecondary)
+                    .disabled(entered.isEmpty || sending || terminal == nil)
+            }
+            if sending || waited != nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.tr("Checking the code…")).font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    /// What may be typed into the program: one line of printable characters, so a pasted text cannot press keys in it.
+    nonisolated static func code(from text: String) -> String? {
+        let code = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...4096).contains(code.utf8.count), code.utf8.allSatisfy({ (0x21...0x7E).contains($0) }) else { return nil }
+        return code
+    }
+
+    private func send() {
+        guard !sending, !entered.isEmpty else { return }
+        guard let code = Self.code(from: entered) else {
+            error = L10n.tr("That does not look like a sign-in code. Copy it from the page again.")
+            return
+        }
+        entered = ""; error = nil; sending = true
+        Task {
+            let accepted = await input.enter(code)
+            sending = false
+            if accepted { waited = 0 } else { error = L10n.tr("The code could not be passed on. Choose Show details and paste it there.") }
+        }
+    }
+
+    private func follow() async {
+        do {
+            let client = try store.herdrClient(for: server, token: key)
+            terminal = (try await client.connectedBaseURL().appendingPathComponent("chat-terminal"), client.token)
+            var reads = 0
+            while !Task.isCancelled {
+                let next = try await client.signInStatus(start.agent)
+                try Task.checkCancellation()
+                guard next.live else {
+                    finished()
+                    dismiss()
+                    return
+                }
+                // Keep the link once found: the terminal may scroll it away while the person signs in.
+                status = .init(live: true, url: next.url ?? status?.url, code: next.code ?? status?.code)
+                reads += 1
+                unread = status?.page == nil && reads >= Self.patience.reading
+                if let seconds = waited {
+                    waited = seconds < Self.patience.code ? seconds + 1 : nil
+                    if waited == nil { error = L10n.tr("The sign-in is not finished yet. Try the code again, or choose Show details to see what the AI says.") }
+                }
+                try await Task.sleep(for: .seconds(1))
+            }
+        } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+    }
+
+    nonisolated static func hint(code: Bool) -> String {
+        code ? L10n.tr("Open the page on any device, sign in, and enter this code there.")
+             : L10n.tr("Open the page and sign in. If it shows a code, paste it here.")
+    }
+}
+
+/// Types one line into the program a `TerminalSurface` shows, as its keyboard would.
+@MainActor final class TerminalInput {
+    fileprivate weak var view: WKWebView?
+
+    /// False when the terminal is not connected. The code is passed as an argument, never as part of a script.
+    func enter(_ line: String) async -> Bool {
+        guard let view else { return false }
+        let sent = try? await view.callAsyncJavaScript("""
+            const terminal = window.chatModelTerminal;
+            for (let i = 0; i < 50 && terminal && !terminal.ready() && !terminal.closed(); i++) await new Promise(done => setTimeout(done, 100));
+            if (!terminal || !terminal.ready() || terminal.closed()) return false;
+            terminal.key(line);
+            await new Promise(done => setTimeout(done, 200));
+            terminal.key("\\r");
+            return true;
+            """, arguments: ["line": line], in: nil, contentWorld: .page)
+        return sent as? Bool == true
     }
 }
 
@@ -161,6 +278,8 @@ private struct TerminalSurface: NSViewRepresentable {
     let target: HerdrPickerTarget?
     let confirmed: () -> Void
     let failed: (String) -> Void
+    /// Set where the sheet types for the person; the sheet then also keeps its own size.
+    var input: TerminalInput?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> WKWebView {
@@ -191,6 +310,7 @@ private struct TerminalSurface: NSViewRepresentable {
 
         func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
             guard view.url == terminal.url else { return }
+            terminal.input?.view = view
             view.callAsyncJavaScript("""
                 window.openChatTerminal(address, created, name, token);
                 await document.fonts.ready;
@@ -200,7 +320,7 @@ private struct TerminalSurface: NSViewRepresentable {
                                      arguments: ["address": terminal.agent.address, "created": String(terminal.agent.createdMs),
                                                  "name": terminal.name, "token": terminal.token], in: nil, in: .page) { result in
                 guard self.attached else { return }
-                if case .success(let value) = result, let height = value as? NSNumber, !self.sized,
+                if case .success(let value) = result, let height = value as? NSNumber, !self.sized, self.terminal.input == nil,
                    let window = view.window, !window.inLiveResize {
                     self.sized = true
                     TerminalSheetSize.fit(window, webView: view, viewportHeight: height.doubleValue)

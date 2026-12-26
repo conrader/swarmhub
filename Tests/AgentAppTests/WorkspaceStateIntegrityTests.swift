@@ -171,7 +171,7 @@ import Testing
         let bot = Bot(name: "Inspector", backend: .herdr)
         store.bots = [bot]
         store.selectedBot = bot
-        #expect(AppCommand.model.shortcutText == "⌘6")
+        #expect(AppCommand.model.shortcutText == "⌥⌘6")
         for command in [AppCommand.model, .media] {
             store.inspectorTerminal = TerminalBrowserRequest(server: fixture.server)
             store.showInfo = false
