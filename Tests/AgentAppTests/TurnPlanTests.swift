@@ -18,7 +18,7 @@ private let steps: [TodoStep] = [.init(title: "Collect the offers", status: .don
 }
 
 @MainActor @Test func aPlanStaysLiveUntilItsWorkIsOverAndThenBelongsToTheAnswer() {
-    let store = AppStore(storeURL: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString), autoStart: false)
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let bot = Bot(name: "Atlas", backend: .herdr)
     let answer = ChatMessage(role: .assistant, content: "Here it is.")
     bot.messages = [ChatMessage(role: .user, content: "Compare the offers"), answer]
