@@ -311,6 +311,9 @@ impl History {
             );
         }
         db.pragma_update(None, "synchronous", "NORMAL")?;
+        // One desk round needs about 3 MB of pages, more than SQLite's default of 2 MB, so every round read all of
+        // them again. Up to 16 MB, for this connection only: readers lose their cache at each commit anyway.
+        db.pragma_update(None, "cache_size", -16_000)?;
         migrate(&db, crate::bots::configured_server_timezone().as_deref())?;
         recover_interrupted_parks(&db)?;
         let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
@@ -2392,8 +2395,22 @@ pub(crate) fn migrate(
          CREATE INDEX IF NOT EXISTS bot_history_by_message ON bot_history(message) WHERE message IS NOT NULL;
          CREATE INDEX IF NOT EXISTS bot_outbox_by_message ON bot_outbox(message, id) WHERE message IS NOT NULL;",
     )?;
+    db.execute_batch(POLL_INDEXES)?;
     Ok(())
 }
+
+/// Indexes for queries the server repeats every few seconds. Without them each round read tens of megabytes.
+/// Created at every start and not by a numbered migration, so an older server can still open the database.
+/// `INDEXED BY` names `bot_outbox_unanswered_checkins`, `journal_launch_times` and `journal_reply_launches`: keep
+/// those names.
+const POLL_INDEXES: &str =
+    "CREATE INDEX IF NOT EXISTS bot_outbox_unanswered_checkins ON bot_outbox(id) WHERE cause='checkin' AND outcome IS NULL;
+     CREATE INDEX IF NOT EXISTS bot_messages_by_sender ON bot_messages(sender, sent_ms);
+     CREATE INDEX IF NOT EXISTS bot_messages_by_receiver ON bot_messages(receiver, sent_ms);
+     CREATE INDEX IF NOT EXISTS journal_launch_times ON journal(id, state, at_ms, launch_key) WHERE launch_key IS NOT NULL;
+     CREATE INDEX IF NOT EXISTS journal_reply_launches ON journal(id, reply_for) WHERE kind='reply';
+     CREATE INDEX IF NOT EXISTS trigger_events_urgent ON trigger_events(created_ms)
+         WHERE lower(severity) IN ('urgent', 'critical', 'high', 'p0', 'p1');";
 
 /// The `user_version` a migration script ends with.
 pub(crate) fn declared_version(script: &str) -> Option<usize> {
@@ -2606,15 +2623,8 @@ pub(crate) fn clear_steer_task_status_up_to_on(
     )
 }
 
-/// Clears `session_active_task` rows that are provably stale from durable journal state:
-/// 1. A non-synthetic reply (`kind='reply'`, `state='received'`, `id > task_id`) already exists
-///    for `launch_key` (excluding delayed captured/salvaged replies whose boundary predates
-///    `task_id` and threaded replies whose `answers_task` predates `task_id`).
-/// 2. The pointed-to task was never sent (`state='not_sent'`).
-/// 3. The launch has already been superseded by a newer `bots.noted_launch` for the same bot.
-pub(crate) fn reconcile_stale_active_tasks(db: &Connection) -> rusqlite::Result<usize> {
-    db.execute(
-        "DELETE FROM session_active_task
+pub(crate) const DROP_STALE_ACTIVE_TASKS: &str =
+    "DELETE FROM session_active_task
          WHERE EXISTS (
              SELECT 1 FROM journal r
              WHERE r.reply_for = session_active_task.launch_key
@@ -2638,12 +2648,24 @@ pub(crate) fn reconcile_stale_active_tasks(db: &Connection) -> rusqlite::Result<
          )
          OR EXISTS (
              SELECT 1 FROM journal l
-             JOIN bots b ON b.removed_ms IS NULL AND b.agent_name = l.agent
-             JOIN journal nl ON nl.launch_key = b.noted_launch
+             CROSS JOIN bots b ON b.removed_ms IS NULL AND b.agent_name = l.agent
+             CROSS JOIN journal nl ON nl.launch_key = b.noted_launch
              WHERE l.launch_key = session_active_task.launch_key
                AND b.noted_launch != session_active_task.launch_key
-               AND nl.id > l.id
-         )",
+               AND +nl.id > l.id
+         )";
+
+/// Clears `session_active_task` rows that are provably stale from durable journal state:
+/// 1. A non-synthetic reply (`kind='reply'`, `state='received'`, `id > task_id`) already exists
+///    for `launch_key` (excluding delayed captured/salvaged replies whose boundary predates
+///    `task_id` and threaded replies whose `answers_task` predates `task_id`).
+/// 2. The pointed-to task was never sent (`state='not_sent'`).
+/// 3. The launch has already been superseded by a newer `bots.noted_launch` for the same bot.
+// SQLite has no statistics for `journal` and takes any index on `kind`, `core_id` or `id` for selective, although
+// one value can match every row. `CROSS JOIN` fixes the join order; `+column` keeps a term from choosing an index.
+pub(crate) fn reconcile_stale_active_tasks(db: &Connection) -> rusqlite::Result<usize> {
+    db.execute(
+        DROP_STALE_ACTIVE_TASKS,
         [],
     )
 }
