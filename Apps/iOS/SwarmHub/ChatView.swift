@@ -87,6 +87,7 @@ struct ChatView: View {
         connection == store.connectionID ? (store.bots.first(where: { $0.id == bot.id }) ?? bot) : bot
     }
     private var chat: MobileStore.Chat { connection == store.connectionID ? store.chats[bot.id] ?? .init() : .init() }
+    private var content: ChatContent { connection == store.connectionID ? store.chatContent(for: bot.id) : .loading }
     private var heldBurst: MobileStore.HeldBurst? { connection == store.connectionID ? store.heldBursts[bot.id] : nil }
     private var shouldPollLiveSteps: Bool {
         guard connection == store.connectionID else { return false }
@@ -142,6 +143,13 @@ struct ChatView: View {
     private struct ChatPollKey: Equatable {
         let lastCompletedWrite: String?
         let sseConnected: Bool
+        let front: Int
+    }
+
+    /// The current messages come in as a new view, which opens at the bottom.
+    private struct TranscriptKey: Hashable {
+        let session: SessionRef?
+        let loading: Bool
     }
 
     private struct NoticesPollKey: Equatable {
@@ -244,6 +252,8 @@ struct ChatView: View {
     }
 
     var body: some View {
+        let content = self.content
+        let shown = content == .loading ? chat.outgoingOnly() : chat
         VStack(spacing: 0) {
             Group {
                 if chat.lines.isEmpty && chat.before == nil && heldBurst == nil {
@@ -253,13 +263,17 @@ struct ChatView: View {
                         } description: { Text(problem) } actions: {
                             Button("Try again") { Task { await store.loadChat(bot, in: connection) } }
                         }
-                    } else if chat.loaded {
+                    } else if chat.loaded, content != .loading {
                         EmptyDestination(title: "No messages yet", symbol: "bubble.left", description: "Write to \(bot.name). Its agent starts on the server if it is not running.")
                     } else {
-                        ProgressView("Loading messages")
+                        ChatLoadingView()
                     }
+                } else if content == .loading, shown.lines.isEmpty, heldBurst == nil {
+                    ChatLoadingView()
                 } else {
-                    ChatTranscriptView(chat: chat,
+                    // While the messages load, what the person sent and is still waiting stays in view.
+                    if content == .loading { ChatLoadingView() }
+                    ChatTranscriptView(chat: shown,
                                        connection: connection,
                                        draftIsEmpty: draft.isEmpty && pendingPhotos.isEmpty,
                                        heldBurst: heldBurst,
@@ -304,10 +318,11 @@ struct ChatView: View {
                                            refreshPhotoProblem()
                                            store.setDraft(combined, attachments: combinedAttachments, for: bot, in: connection, immediately: false)
                                        })
-                        .id(chat.session)
+                        .id(TranscriptKey(session: chat.session, loading: content == .loading))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if content == .saved { SavedMessagesNotice() }
             if connection == store.connectionID, let steps = store.liveSteps[bot.id], !steps.isEmpty {
                 LiveChecklistView(steps: steps)
             }
@@ -559,10 +574,18 @@ struct ChatView: View {
                 await store.refreshChatIdentity(bot, in: connection, allowProfilesFallback: sessionUnknown)
             }
         }
-        .task(id: ChatPollKey(lastCompletedWrite: chat.lastCompletedWrite, sseConnected: isChatSSEConnected)) {
+        .task(id: store.front) {
+            // Without the bot directory the app cannot know that this session is still the bot's: ask until it answers.
+            while !store.knowsSessions {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, connection == store.connectionID else { return }
+                if !store.knowsSessions { await store.refresh(in: connection, lightweight: true) }
+            }
+        }
+        .task(id: ChatPollKey(lastCompletedWrite: chat.lastCompletedWrite, sseConnected: isChatSSEConnected, front: store.front)) {
             // While chat SSE is connected, demote HTTP history polling to a 30s safety-net reconciliation;
             // automatically revert to 2-4s polling whenever SSE drops.
-            if isChatSSEConnected && chat.loaded {
+            if isChatSSEConnected && chat.loaded && store.hasCurrentHistory(bot.id) {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(30))
                     guard !Task.isCancelled else { break }
@@ -572,7 +595,8 @@ struct ChatView: View {
             }
             while !Task.isCancelled {
                 await store.loadChat(bot, in: connection)
-                try? await Task.sleep(for: .seconds(chat.sending ? 2 : 4))
+                // A refused or failed read is tried again soon while the person waits for the messages.
+                try? await Task.sleep(for: .seconds(!store.hasCurrentHistory(bot.id) ? 1 : chat.sending ? 2 : 4))
             }
         }
         .task(id: LiveStepsPollKey(session: chat.session, active: shouldPollLiveSteps, sseConnected: isChatSSEConnected)) {
@@ -647,7 +671,7 @@ struct ChatView: View {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                 Button("Retry saving") { store.retryChatStorage(in: connection) }.font(.footnote)
             }
-            if let problem = chat.problem, !chat.lines.isEmpty {
+            if let problem = chat.problem, !chat.lines.isEmpty, content != .loading {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

@@ -113,6 +113,8 @@
 "Mark as Read" = "标为已读";
 "Taking longer than usual to refresh…" = "刷新耗时比平时更长…";
 "Loading earlier messages…" = "正在加载更早的消息…";
+"Loading current messages…" = "正在加载最新消息…";
+"Saved earlier, not current. Refreshing…" = "较早保存的内容，并非最新。正在刷新…";
 "Earlier messages" = "更早的消息";
 "Couldn’t load messages" = "无法加载消息";
 "Vault session expired" = "Vault 会话已过期";

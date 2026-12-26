@@ -113,6 +113,8 @@
 "Mark as Read" = "Als gelezen markeren";
 "Taking longer than usual to refresh…" = "Vernieuwen duurt langer dan gebruikelijk…";
 "Loading earlier messages…" = "Eerdere berichten laden…";
+"Loading current messages…" = "Actuele berichten laden…";
+"Saved earlier, not current. Refreshing…" = "Eerder opgeslagen, niet actueel. Vernieuwen…";
 "Earlier messages" = "Eerdere berichten";
 "Couldn’t load messages" = "Berichten konden niet worden geladen";
 "Vault session expired" = "Vault-sessie verlopen";

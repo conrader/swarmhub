@@ -113,6 +113,8 @@
 "Mark as Read" = "Позначити як прочитане";
 "Taking longer than usual to refresh…" = "Оновлення триває довше, ніж зазвичай…";
 "Loading earlier messages…" = "Завантаження попередніх повідомлень…";
+"Loading current messages…" = "Завантаження актуальних повідомлень…";
+"Saved earlier, not current. Refreshing…" = "Збережено раніше, не актуально. Оновлення…";
 "Earlier messages" = "Попередні повідомлення";
 "Couldn’t load messages" = "Не вдалося завантажити повідомлення";
 "Vault session expired" = "Сесія Vault закінчилася";
