@@ -53,6 +53,32 @@ pub(crate) fn remember<'a>(data: &Path, bot: &str, passwords: impl IntoIterator<
 
 pub(crate) fn forget(data: &Path, bot: &str) {
     let _ = fs::remove_file(file(data, bot));
+    let _ = fs::remove_file(captured_file(data, bot));
+}
+
+/// Which of the bot's hidden values were captured from a page (`vault_capture`), by digest, and when.
+fn captured_file(data: &Path, bot: &str) -> PathBuf {
+    data.join(DIR).join(format!("{bot}.captured.json"))
+}
+
+pub(crate) fn digest(value: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, value.as_bytes());
+    digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(crate) fn captured(data: &Path, bot: &str) -> Vec<(String, i64)> {
+    fs::read(captured_file(data, bot)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+/// Call it after `remember`, which makes the folder.
+pub(crate) fn note_captured<'a>(data: &Path, bot: &str, values: impl IntoIterator<Item = &'a str>, at: i64) -> io::Result<()> {
+    let mut known = captured(data, bot);
+    known.extend(values.into_iter().map(|value| (digest(value), at)));
+    let mut tmp = tempfile::NamedTempFile::new_in(data.join(DIR))?;
+    tmp.write_all(&serde_json::to_vec(&known).map_err(io::Error::other)?)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(captured_file(data, bot)).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// What a tool's answer line becomes before it reaches the agent.

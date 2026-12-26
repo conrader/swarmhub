@@ -4781,3 +4781,105 @@ async fn browser_fill_vault_secret_enforces_grants_refuses_non_password_and_reda
     assert!(!err_text.contains(secret_value), "secret must be scrubbed from errors: {err_text}");
     assert!(err_text.contains("••••"), "{err_text}");
 }
+
+/// A page that shows a key after its button is pressed, as `vault-capture.js` reports it.
+fn key_page(boxes: &Boxes, scheme_ok: bool, fresh: Vec<&'static str>, showing: Arc<std::sync::atomic::AtomicBool>, presses: Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::Ordering;
+    let set = boxes.page_answers.set(Arc::new(move |_tab, expression| {
+        let call = &expression[expression.rfind("\n)({").unwrap() + 2..];
+        let here = |mut more: Value| {
+            more["ok"] = json!(true);
+            more["https"] = json!(scheme_ok);
+            more["host"] = json!("keys.example.com");
+            Ok(vec![("tab".to_string(), Ok(more))])
+        };
+        if call.contains("\"op\":\"arm\"") {
+            return here(json!({"before": ["old_1234567890abcdef"]}));
+        }
+        if call.contains("\"op\":\"press\"") {
+            presses.fetch_add(1, Ordering::SeqCst);
+            showing.store(true, Ordering::SeqCst);
+            return here(json!({}));
+        }
+        if call.contains("\"op\":\"poll\"") {
+            return here(json!({"copied": [], "fresh": fresh, "target": null}));
+        }
+        if call.contains("\"op\":\"shows\"") {
+            return here(json!({"shows": showing.load(Ordering::SeqCst)}));
+        }
+        here(json!({"visible": true, "focused": true}))
+    }));
+    assert!(set.is_ok());
+}
+
+#[tokio::test]
+async fn browser_vault_capture_never_shows_the_key_and_withholds_pictures() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    const KEY: &str = "fixture_4f9aQ7zLm2Xw8Rt1";
+    let (_journal_dir, history) = crate::bots::testing::journal(&["Operator", "Writer"]);
+    let bot = crate::bots::testing::id_of("Operator");
+    let vault = crate::vault::Vault::fixture();
+    let context = VaultContext { history: Some(history.clone()), vault: Some(vault.clone()) };
+    let (r, data) = vault_rig(bot.clone(), context).await;
+    let (showing, presses) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    key_page(&r.boxes, true, vec![KEY], showing.clone(), presses.clone());
+    let mut c = r.open().await;
+    c.start().await;
+    let mut everything = String::new();
+    let call = |id: u64, tool: &str, args: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}});
+    let ask = |for_bot: &str| json!({"name":"FIXTURE_API_KEY","for_bot":for_bot,"label":"Reports","description":"Reads reports","press":"Create key","wait_seconds":5});
+
+    c.send(call(2, "browser_vault_capture", ask("Nobody"))).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(presses.load(Ordering::SeqCst), 0, "an unknown bot is refused before the press");
+
+    c.send(call(3, "browser_vault_capture", ask("Writer"))).await;
+    let reply = c.recv().await;
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&body["captured"], &body["length"], &body["host"]), (&json!(true), &json!(KEY.len()), &json!("keys.example.com")));
+    assert_eq!(presses.load(Ordering::SeqCst), 1);
+    everything.push_str(&reply.to_string());
+
+    for (id, tool, args) in [(4, "browser_take_screenshot", json!({})), (5, "browser_snapshot", json!({"filename": "page.md"}))] {
+        c.send(call(id, tool, args)).await;
+        let reply = c.recv().await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        everything.push_str(&reply.to_string());
+    }
+    assert!(crate::browser_box::secrets::load(&data, &bot).contains(&KEY.to_string()), "text answers mask it");
+    showing.store(false, Ordering::SeqCst);
+    assert_eq!(r.boxes.capture_shield(&data, &bot, true, false).await, None, "pictures again once it is gone");
+    let journal: Vec<String> = history.db().unwrap()
+        .prepare("SELECT text FROM bot_outbox").unwrap()
+        .query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+    everything.push_str(&journal.join("\n"));
+    assert!(!everything.contains(KEY), "{everything}");
+    assert!(vault.lookup(&history, "FIXTURE_API_KEY").unwrap().is_none(), "nothing is saved before the person decides");
+}
+
+#[tokio::test]
+async fn browser_vault_capture_refuses_two_new_keys_and_plain_http() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    for (secure, fresh, pressed) in [(true, vec!["fixture_4f9aQ7zLm2Xw8Rt1", "keyid_77aB31cD90eF22"], 1), (false, vec![], 0)] {
+        let (_journal_dir, history) = crate::bots::testing::journal(&["Operator"]);
+        let bot = crate::bots::testing::id_of("Operator");
+        let vault = crate::vault::Vault::fixture();
+        let (r, data) = vault_rig(bot.clone(), VaultContext { history: Some(history), vault: Some(vault) }).await;
+        let presses = Arc::new(AtomicUsize::new(0));
+        key_page(&r.boxes, secure, fresh.clone(), Arc::new(AtomicBool::new(false)), presses.clone());
+        let mut c = r.open().await;
+        c.start().await;
+        c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_vault_capture","arguments":
+            {"name":"FIXTURE_API_KEY","label":"Reports","description":"Reads reports","press":"Create key","wait_seconds":5}}})).await;
+        let reply = c.recv().await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(presses.load(Ordering::SeqCst), pressed);
+        let hidden = crate::browser_box::secrets::load(&data, &bot);
+        for key in fresh {
+            assert!(!reply.to_string().contains(key), "{reply}");
+            assert!(hidden.iter().any(|value| value == key), "a refused key is hidden as well");
+        }
+    }
+}

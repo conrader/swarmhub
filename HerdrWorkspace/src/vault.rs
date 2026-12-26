@@ -481,7 +481,7 @@ impl Vault {
         }
         if let Some(secret) = self
             .requests
-            .take_approved_for_launch(&db, self, launch, name, now())
+            .take_approved_for_launch(&db, self, bot, launch, name, now())
             .map_err(|_| "Could not verify Vault approval.".to_string())?
         {
             return Ok(secret);
