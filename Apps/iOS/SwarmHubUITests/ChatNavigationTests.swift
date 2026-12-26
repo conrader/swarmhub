@@ -277,6 +277,17 @@ final class ChatNavigationTests: XCTestCase {
         let loading = app.descendants(matching: .any).matching(identifier: "chat.loading").firstMatch
         let notice = app.descendants(matching: .any).matching(identifier: "chat.savedNotice").firstMatch
 
+        // The list of bots shows a bot's last message under its name, and it is still on screen while the chat slides in.
+        // One snapshot, so that nothing moves between two looks.
+        func chatShowsOld() throws -> Bool {
+            func shows(_ node: XCUIElementSnapshot) -> Bool {
+                if node.elementType == .button, node.label.hasPrefix("Alpha, ") { return false }
+                if node.elementType == .staticText, node.label == "Alpha row 50" { return true }
+                return node.children.contains(where: shows)
+            }
+            return shows(try app.snapshot())
+        }
+
         launch(patience: 60)
         XCTAssertTrue(old.wait(for: \.isHittable, toEqual: true, timeout: 12))
         XCUIDevice.shared.press(.home)
@@ -288,7 +299,7 @@ final class ChatNavigationTests: XCTestCase {
         server.holdHistory()
         launch(patience: 1)
         XCTAssertTrue(notice.waitForExistence(timeout: 12), "Past the wait, the saved messages show with their mark")
-        XCTAssertTrue(old.exists, "The phone does have the old copy")
+        XCTAssertTrue(try chatShowsOld(), "The phone does have the old copy")
         let saved = XCTAttachment(screenshot: app.screenshot())
         saved.name = "Saved messages, marked"
         saved.lifetime = .keepAlways
@@ -299,7 +310,7 @@ final class ChatNavigationTests: XCTestCase {
         XCTAssertTrue(loading.waitForExistence(timeout: 12))
         let end = Date().addingTimeInterval(4)
         while Date() < end {
-            XCTAssertFalse(old.exists, "An old message shows while the current ones load")
+            XCTAssertFalse(try chatShowsOld(), "An old message shows while the current ones load")
         }
         XCTAssertTrue(loading.exists)
         XCTAssertGreaterThan(server.heldReads, 0, "The app is waiting for the server")
@@ -310,7 +321,7 @@ final class ChatNavigationTests: XCTestCase {
 
         server.releaseHistory()
         XCTAssertTrue(current.wait(for: \.isHittable, toEqual: true, timeout: 12), "The chat opens at its newest message")
-        XCTAssertFalse(old.exists)
+        XCTAssertFalse(try chatShowsOld())
         XCTAssertFalse(loading.exists)
         XCTAssertFalse(notice.exists)
         XCTAssertFalse(app.buttons["chat.jumpToNewest"].exists)
