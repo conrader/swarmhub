@@ -1,0 +1,21 @@
+name: Mac checks
+on:
+  push:
+    branches: ["ci/mac-*"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-all-new
+jobs:
+  mac-tests:
+    runs-on: xcode-27
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          set -o pipefail
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          swift build --build-tests 2>&1 | grep -E "error:|Build complete"
+      - name: Test
+        run: python3 .github/ci/batches.py . results.txt
