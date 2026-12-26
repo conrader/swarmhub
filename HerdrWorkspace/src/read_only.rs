@@ -844,7 +844,9 @@ fn git(args: &[Word], folder: &Path, guard: &Guard) -> Option<()> {
     let brief = ["--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--no-patch", "--summary"];
     let brief = shown.iter().any(|flag| brief.contains(flag)) || set.contains('s');
     let content = match name.text.as_str() {
-        "show" | "diff" => patch || !brief,
+        // `show` prints a file of a version whole, whatever else it is told.
+        "show" => true,
+        "diff" => patch || !brief,
         "log" => patch,
         // `stash list --patch` shows files nobody named.
         _ if shown.contains(&"--patch") => return None,
@@ -854,8 +856,15 @@ fn git(args: &[Word], folder: &Path, guard: &Guard) -> Option<()> {
         return Some(());
     }
     if named.iter().any(|word| word.text.contains(':')) {
-        // One file of one version, which was checked above.
-        return named.iter().all(|word| word.text.contains(':') && !word.text.ends_with(['/', ':'])).then_some(());
+        // One file of one version. git counts it from the top of the repository, or with `./` from this folder.
+        let top = PathBuf::from(git_says(&folder, &["rev-parse", "--show-toplevel"])?.trim_end());
+        let open = |word: &&Word| {
+            let Some((_, path)) = word.text.rsplit_once(':') else { return false };
+            let from = if path == "." || path.starts_with("./") { &folder } else { &top };
+            let parts = Path::new(path).components().filter(|part| *part != Component::CurDir);
+            !path.is_empty() && !path.ends_with('/') && !guard.blocks(&from.join(parts.collect::<PathBuf>()))
+        };
+        return named.iter().all(open).then_some(());
     }
     // A file's contents by their own number: nobody can say whose they are.
     for part in named.iter().flat_map(|word| word.text.split("..")).map(|part| part.trim_start_matches('.')) {

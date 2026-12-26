@@ -224,3 +224,23 @@ fn git_reads_only_without_helpers() {
     fs::write(place.cwd.join(".git/hooks/post-index-change"), "#!/bin/sh\n").unwrap();
     place.all(false, &["git status", "git diff"]);
 }
+
+#[test]
+fn a_file_of_a_version_is_the_file_it_names() {
+    let place = place();
+    place.git(&["init", "-q"]);
+    place.git(&["add", "a.txt", "src"]);
+    place.git(&["commit", "-qm", "First"]);
+    place.settings(json!({"permissions": {"deny": ["Read(~/work/src/main.rs)"]}}));
+    if no_git_helpers(&place.cwd, true).is_some() {
+        place.all(true, &["git show HEAD:a.txt", "git show HEAD:./a.txt", "git show HEAD:src/deep/lib.rs", "git -C src show HEAD:./deep/lib.rs"]);
+    }
+    place.all(false, &[
+        "git show HEAD:src/main.rs", "git show HEAD:./src/main.rs", "git show HEAD:src/./main.rs", "git show HEAD:src//main.rs", "git show :src/main.rs",
+        "git show :0:src/main.rs", "git -C src show HEAD:src/main.rs", "git -C src show HEAD:./main.rs", "git -C src show HEAD:main.rs",
+        "git show --stat HEAD:src/main.rs", "git -C src show --stat HEAD:src/main.rs", "git -C src show --name-only HEAD:./main.rs", "git -C src show -s HEAD:src/main.rs",
+        "git diff HEAD:a.txt HEAD:./src/main.rs", "git show HEAD",
+    ]);
+    let blob = git_says(&place.cwd, &["rev-parse", "HEAD:src/main.rs"]).unwrap();
+    place.all(false, &[&format!("git show --stat {}", blob.trim()), &format!("git show -s {}", blob.trim())]);
+}
