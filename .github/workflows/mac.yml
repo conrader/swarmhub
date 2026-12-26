@@ -1,0 +1,23 @@
+name: Mac checks
+on:
+  push:
+    branches: ["ci/mac-257c"]
+permissions:
+  contents: read
+jobs:
+  iphone-tests:
+    strategy:
+      fail-fast: false
+      matrix: { copy: [1, 2] }
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: All iPhone tests in one go
+        timeout-minutes: 38
+        run: |
+          set -o pipefail
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          D=$(xcrun simctl list devices available | grep -E "iPhone 17 \(" | head -1 | grep -oE "[0-9A-F-]{36}")
+          (sleep 1920; echo "STILL RUNNING"; tail -c 1500 test.log; for p in $(pgrep -f 'SwarmHub.app/SwarmHub'); do echo "SAMPLE $p"; sample $p 3 2>/dev/null | head -90; done) &
+          xcodebuild -project Apps/iOS/SwarmHub.xcodeproj -scheme SwarmHub -destination "id=$D" -derivedDataPath dd -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log | grep --line-buffered -aE "✘|Test Case|Test run with|Executed|\*\* TEST" | cut -c1-300
