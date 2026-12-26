@@ -655,6 +655,7 @@ struct MessageRowView: View, @MainActor Equatable {
                             bubble.strokeBorder(AppColor.caution, lineWidth: 1)
                         }
                     }
+                    .modifier(MessageFlight(ids: [message.id] + textSegments.map(\.id)))
             }
             // Work that ended without an answer.
             if let plan = message.turnPlan { MessagePlanView(plan: plan) }

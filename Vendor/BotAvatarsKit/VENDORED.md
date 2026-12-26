@@ -34,7 +34,8 @@
 - (c) `BotAvatarClock.swift`: `public var isRunning: Bool { link != nil }`.
 - (d) `BotAvatar.swift` and the added `BotAvatarGaze.swift`: an optional `gaze` aims the existing pointer-following rig
   at the conversation without a mouse. A changed nonzero `reaction` signal calls the existing `sim.poke()` tap gesture.
-  Reduce Motion uses the same gaze's rest pose. The live renderer draws `sim.pose` directly; the engine, motion curves,
+  An optional `gazeTarget` is asked on each frame and comes before `gaze`, so that the eyes can follow something
+  that moves without a view update. Reduce Motion uses the same gaze's rest pose. The live renderer draws `sim.pose` directly; the engine, motion curves,
   state transitions and renderer are unchanged. Omitting the new props retains upstream behaviour.
 - (e) `BotAvatarClock.swift`: on iOS the `CADisplayLink` caps `preferredFrameRateRange` to 20–30 Hz (preferred 30), so
   120 Hz ProMotion iPhones do not promote 40pt list avatars to 60 Hz during scrolling or UI animations.

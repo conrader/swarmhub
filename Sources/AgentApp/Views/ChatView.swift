@@ -881,7 +881,9 @@ private struct ChatComposerHost: View {
                 store.drafts.set("", for: bot.id)
             },
             dispatch: { text, attachments in
-                store.send(text: text, attachments: attachments, queueFollowUp: queueFollowUp, steerSession: steerSession)
+                MessageFlights.following(newest: { bot.messages.last { $0.role == .user }?.id }) {
+                    store.send(text: text, attachments: attachments, queueFollowUp: queueFollowUp, steerSession: steerSession)
+                }
             },
             restore: { text, attachments in
                 ComposerSendCoordinator.restoreIfEmpty(text: text, attachments: attachments, into: &draft, attachments: &intake.items)

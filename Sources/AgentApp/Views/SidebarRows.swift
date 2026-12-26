@@ -80,7 +80,7 @@ private struct RowText: View {
 
 /// One chat in the list: a quiet row, or a raised card while it needs the person. The card's button only opens the chat.
 private struct ListRow<Face: View>: View {
-    let name: String; let standing: ChatStanding; let place: ListPlace; let marks: RowMarks; let now: Date
+    let id: UUID; let name: String; let standing: ChatStanding; let place: ListPlace; let marks: RowMarks; let now: Date
     let selected: Bool; let hovering: Bool; let tint: BotTint
     var headerInset: CGFloat = 0
     @ViewBuilder let face: () -> Face
@@ -98,12 +98,13 @@ private struct ListRow<Face: View>: View {
                     .background(AppColor.main.opacity(hovering ? 0.86 : 1), in: RoundedRectangle(cornerRadius: SidebarMetrics.controlRadius, style: .continuous))
                     .padding(.leading, SidebarMetrics.mark + SidebarMetrics.markGap)
             }
-        }.modifier(RowChrome(selected: selected, hovering: hovering, card: card, tint: tint))
+        }.modifier(RowChrome(id: id, selected: selected, hovering: hovering, card: card, tint: tint))
     }
 }
 
 struct RowChrome: ViewModifier {
-    let selected: Bool; let hovering: Bool; var card = false; var tint: BotTint = .app
+    let id: UUID; let selected: Bool; let hovering: Bool; var card = false; var tint: BotTint = .app
+    @Environment(\.listDrawsSelection) private var listDrawsSelection
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: card ? SidebarMetrics.cardRadius : SidebarMetrics.selectionRadius, style: .continuous)
         if card {
@@ -114,7 +115,11 @@ struct RowChrome: ViewModifier {
                 .padding(.bottom, 6)
         } else {
             content.padding(.horizontal, SidebarMetrics.rowPadding).frame(height: SidebarMetrics.rowHeight).contentShape(shape)
-                .background(selected ? AnyShapeStyle(tint.selectedRow) : hovering ? AnyShapeStyle(AppColor.hover) : AnyShapeStyle(.clear), in: shape)
+                .background(selected ? AnyShapeStyle(listDrawsSelection ? AnyShapeStyle(.clear) : AnyShapeStyle(tint.selectedRow))
+                            : hovering ? AnyShapeStyle(AppColor.hover) : AnyShapeStyle(.clear), in: shape)
+                .anchorPreference(key: SelectedRowKey.self, value: .bounds) {
+                    selected && listDrawsSelection ? SelectedRow(id: id, tint: tint, bounds: $0) : nil
+                }
         }
     }
 }
@@ -182,7 +187,7 @@ private struct BotRowBody: View {
             RowTicking(fast: works) { tick in
                 let now = fixedNow ?? tick
                 let standing = ChatStanding(store.facts(for: chat, draft: draft, now: now))
-                ListRow(name: bot.name, standing: standing, place: place, marks: marks, now: now, selected: selected, hovering: hovering,
+                ListRow(id: bot.id, name: bot.name, standing: standing, place: place, marks: marks, now: now, selected: selected, hovering: hovering,
                         tint: bot.colours, headerInset: headerInset) {
                     BotAvatar(bot: bot, size: SidebarMetrics.mark, motion: .list, isWorking: works, isHovered: hovering, probe: "sidebar",
                               isWaiting: place == .needsYou, isAsleep: sleeping)
@@ -238,7 +243,7 @@ private struct GroupRowBody: View {
         Button { store.openAndFocusComposer(chat) } label: {
             RowTicking(fast: works) { tick in
                 let now = fixedNow ?? tick
-                ListRow(name: group.name, standing: ChatStanding(store.facts(for: chat, draft: draft, now: now)), place: place, marks: marks, now: now,
+                ListRow(id: group.id, name: group.name, standing: ChatStanding(store.facts(for: chat, draft: draft, now: now)), place: place, marks: marks, now: now,
                         selected: selected, hovering: hovering, tint: .app) {
                     GroupAvatarStack(group: group, members: store.members(of: group), size: SidebarMetrics.mark, isHovered: hovering,
                                      halo: place == .needsYou ? AppColor.raised : AppColor.sidebar, probe: "group:\(group.id)")

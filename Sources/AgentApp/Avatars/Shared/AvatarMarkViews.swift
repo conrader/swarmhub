@@ -12,6 +12,8 @@ struct AvatarMarkView: View {
     var pose: AvatarPose = .resting
     /// Counts the hops asked for since the mark appeared; one more is exactly one hop.
     var hops = 0
+    /// What the eyes follow while the mark is alive; nil looks where the pose and the place say.
+    var gazeTarget: BotAvatarGazeTarget?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -24,7 +26,7 @@ struct AvatarMarkView: View {
                 AvatarStillMark(type: type, colourHex: hex, size: size, facing: facing, asleep: pose == .asleep).equatable().transition(.opacity)
             } else {
                 AvatarLiveMark(type: type, colourHex: hex, size: size, seed: AvatarKitMap.kitSeed(seed),
-                               facing: facing, playback: AvatarMotion.playback(mode: mode, context: context, calm: calm, isSelected: isSelected, hops: hops)).equatable().transition(.opacity)
+                               facing: facing, playback: AvatarMotion.playback(mode: mode, context: context, calm: calm, isSelected: isSelected, hops: hops), gazeTarget: gazeTarget).equatable().transition(.opacity)
             }
         }
         .frame(width: size, height: size)
@@ -83,19 +85,19 @@ struct AvatarLiveMark: View, Equatable {
     @MainActor static var liveViews = 0
     @Environment(\.botAvatarPauseSignal) private var pauseSignal
     let type: BotAvatarType; let colourHex: String; let size: CGFloat; let seed: Double
-    let facing: AvatarFacing; let playback: AvatarPlayback
+    let facing: AvatarFacing; let playback: AvatarPlayback; var gazeTarget: BotAvatarGazeTarget?
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.type == rhs.type && lhs.colourHex == rhs.colourHex && lhs.size == rhs.size
-            && lhs.seed == rhs.seed && lhs.facing == rhs.facing && lhs.playback == rhs.playback
+            && lhs.seed == rhs.seed && lhs.facing == rhs.facing && lhs.playback == rhs.playback && lhs.gazeTarget == rhs.gazeTarget
     }
 
     var body: some View {
         Group {
             if let pauseSignal {
-                PausedAvatarLiveMark(pauseSignal: pauseSignal, type: type, colourHex: colourHex, size: size, seed: seed, facing: facing, playback: playback)
+                PausedAvatarLiveMark(pauseSignal: pauseSignal, type: type, colourHex: colourHex, size: size, seed: seed, facing: facing, playback: playback, gazeTarget: gazeTarget)
             } else {
-                RenderAvatarLiveMark(paused: false, type: type, colourHex: colourHex, size: size, seed: seed, facing: facing, playback: playback)
+                RenderAvatarLiveMark(paused: false, type: type, colourHex: colourHex, size: size, seed: seed, facing: facing, playback: playback, gazeTarget: gazeTarget)
             }
         }
         .onAppear { Self.liveViews += 1 }
@@ -106,22 +108,22 @@ struct AvatarLiveMark: View, Equatable {
 private struct PausedAvatarLiveMark: View {
     @ObservedObject var pauseSignal: AvatarPauseSignal
     let type: BotAvatarType; let colourHex: String; let size: CGFloat; let seed: Double
-    let facing: AvatarFacing; let playback: AvatarPlayback
+    let facing: AvatarFacing; let playback: AvatarPlayback; var gazeTarget: BotAvatarGazeTarget?
 
     var body: some View {
-        RenderAvatarLiveMark(paused: pauseSignal.isPaused, type: type, colourHex: colourHex, size: size, seed: seed, facing: facing, playback: playback)
+        RenderAvatarLiveMark(paused: pauseSignal.isPaused, type: type, colourHex: colourHex, size: size, seed: seed, facing: facing, playback: playback, gazeTarget: gazeTarget)
     }
 }
 
 private struct RenderAvatarLiveMark: View {
     let paused: Bool
     let type: BotAvatarType; let colourHex: String; let size: CGFloat; let seed: Double
-    let facing: AvatarFacing; let playback: AvatarPlayback
+    let facing: AvatarFacing; let playback: AvatarPlayback; var gazeTarget: BotAvatarGazeTarget?
 
     var body: some View {
         BotAvatarsKit.BotAvatar(type: type, state: playback.state, size: Double(size), color: BotColor(colourHex),
                                 brightness: 1, saturation: 1, speed: playback.speed, paused: paused, seed: seed, shading: .flat, rim: 0,
-                                interactive: false, jump: playback.jump, gaze: facing.kitGaze, reaction: playback.reaction)
+                                interactive: false, jump: playback.jump, gaze: facing.kitGaze, gazeTarget: gazeTarget, reaction: playback.reaction)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }

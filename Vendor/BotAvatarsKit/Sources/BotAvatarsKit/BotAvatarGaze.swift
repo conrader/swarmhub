@@ -20,3 +20,11 @@ public enum BotAvatarGaze: String, CaseIterable, Sendable {
         return pose
     }
 }
+
+/// TORVLI: a target that moves. The running rig asks for it on its own frames, so following something costs no view
+/// update, and nothing is asked once the clock stops. nil looks where `BotAvatarGaze` says.
+public final class BotAvatarGazeTarget: Equatable {
+    public let aim: () -> (x: Double, y: Double)?
+    public init(_ aim: @escaping () -> (x: Double, y: Double)?) { self.aim = aim }
+    public static func == (a: BotAvatarGazeTarget, b: BotAvatarGazeTarget) -> Bool { a === b }
+}

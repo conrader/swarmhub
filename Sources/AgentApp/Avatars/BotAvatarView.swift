@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import BotAvatarsKit
 import SwiftUI
 
 /// A bot's avatar wherever it appears. A mark (Grok's words) has no circle, disc, ring or shadow and is never clipped
@@ -17,15 +18,17 @@ struct BotAvatar: View {
     /// The bot that holds its server's Browser Box (`AppStore.isBrowserBot`): a globe in the bottom-left corner.
     var isBrowserBot = false
     var mainBotLabel: String? = nil
+    /// What the eyes follow while the avatar is alive (the bot on the message box follows the pointer).
+    var gazeTarget: BotAvatarGazeTarget? = nil
     var body: some View {
         if let envRelay, envRelay.bot === bot {
             PooledObservedBotAvatar(relay: envRelay, bot: bot, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
                                     facing: facing, isWaiting: isWaiting, isSelected: isSelected, isAsleep: isAsleep, hasActiveCodingAgent: hasActiveCodingAgent,
-                                    isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
+                                    isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel, gazeTarget: gazeTarget)
         } else {
             StandaloneObservedBotAvatar(bot: bot, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
                                         facing: facing, isWaiting: isWaiting, isSelected: isSelected, isAsleep: isAsleep, hasActiveCodingAgent: hasActiveCodingAgent,
-                                        isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
+                                        isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel, gazeTarget: gazeTarget)
         }
     }
 
@@ -40,13 +43,13 @@ private struct PooledObservedBotAvatar: View {
     let bot: Bot
     let size: CGFloat; let motion: AvatarMotionContext; let isWorking: Bool; let isHovered: Bool
     let probe: String?; let facing: AvatarFacing; let isWaiting: Bool; let isSelected: Bool; let isAsleep: Bool
-    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?
+    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?; let gazeTarget: BotAvatarGazeTarget?
 
     var body: some View {
         let _ = relay
         BotAvatarBody(bot: bot, look: bot.avatarLook, accentColor: bot.accentColor, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
                       facing: facing, isWaiting: isWaiting, isSelected: isSelected, isAsleep: isAsleep, hasActiveCodingAgent: hasActiveCodingAgent,
-                      isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
+                      isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel, gazeTarget: gazeTarget)
     }
 }
 
@@ -54,12 +57,12 @@ private struct StandaloneObservedBotAvatar: View {
     @ObservedObject var bot: Bot
     let size: CGFloat; let motion: AvatarMotionContext; let isWorking: Bool; let isHovered: Bool
     let probe: String?; let facing: AvatarFacing; let isWaiting: Bool; let isSelected: Bool; let isAsleep: Bool
-    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?
+    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?; let gazeTarget: BotAvatarGazeTarget?
 
     var body: some View {
         BotAvatarBody(bot: bot, look: bot.avatarLook, accentColor: bot.accentColor, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
                       facing: facing, isWaiting: isWaiting, isSelected: isSelected, isAsleep: isAsleep, hasActiveCodingAgent: hasActiveCodingAgent,
-                      isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
+                      isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel, gazeTarget: gazeTarget)
     }
 }
 
@@ -69,7 +72,7 @@ private struct BotAvatarBody: View {
     let accentColor: String?
     let size: CGFloat; let motion: AvatarMotionContext; let isWorking: Bool; let isHovered: Bool
     let probe: String?; let facing: AvatarFacing; let isWaiting: Bool; let isSelected: Bool; let isAsleep: Bool
-    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?
+    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?; let gazeTarget: BotAvatarGazeTarget?
     @ObservedObject private var settings = AvatarMotionSettings.shared
     @ObservedObject private var activity = AvatarActivity.shared
     @ObservedObject private var reactions = AvatarReactions.shared
@@ -99,7 +102,7 @@ private struct BotAvatarBody: View {
             switch look {
             case .mark(let shape, let colour):
                 AvatarMarkView(shape: shape, colour: colour, size: size, mode: mode, seed: bot.avatarSeed,
-                               facing: facing, context: motion, calm: settings.effective == .calm, isSelected: isSelected, fillHex: bot.sampleAvatarHex(for: colour), pose: pose, hops: hops)
+                               facing: facing, context: motion, calm: settings.effective == .calm, isSelected: isSelected, fillHex: bot.sampleAvatarHex(for: colour), pose: pose, hops: hops, gazeTarget: gazeTarget)
             case .classic(let name):
                 AvatarImage(name: name)
                     .modifier(ClassicAvatarFrame(size: size, accent: AvatarLook.accent(accentColor), raised: AppColor.raised, separator: AppColor.separator))

@@ -38,6 +38,7 @@ private struct SidebarPlannedList: View, Equatable {
     let store: AppStore
     let actions: SidebarListActions
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var travel
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.plan == b.plan && a.low == b.low && a.showsHidden == b.showsHidden && a.hasHidden == b.hasHidden && a.store === b.store
@@ -46,21 +47,24 @@ private struct SidebarPlannedList: View, Equatable {
     var body: some View {
         let chats = Dictionary(store.sidebarLayout.chats.map { ($0.id, $0) }) { first, _ in first }
         VStack(spacing: 0) {
-            needsYou(chats)
+            // A card that opens passes in front of the rows it came from.
+            needsYou(chats).zIndex(1)
             SidebarSessionScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(items) { item in
                         switch item {
                         case .title(let place): SidebarPlaceTitle(place: place, count: plan.count(place), folded: place == .resting ? plan.restingFolded : nil)
-                        case .chat(let id, let place): if let chat = chats[id] { row(chat, place) }
+                        case .chat(let id, let place, _): if let chat = chats[id] { row(chat, place) }
                         case .folder(let folder): SidebarFolderHeader(folder: folder, askRename: actions.askRename, askDelete: actions.askDelete)
                         case .emptyFolder: SidebarEmptySectionLine()
                         }
                     }
                     hidden
-                }.padding(.horizontal, SidebarMetrics.listInset).padding(.bottom, 8)
+                }.environment(\.listDrawsSelection, true)
+                    .backgroundPreferenceValue(SelectedRowKey.self) { SlidingSelection(row: $0) }
+                    .padding(.horizontal, SidebarMetrics.listInset).padding(.bottom, 8)
             }.chromeProbe("sidebar_list")
-        }.animation(Motion.settle.reduced(reduceMotion), value: plan)
+        }.animation(reduceMotion ? nil : Motion.settle.animation, value: plan)
     }
 
     @ViewBuilder private func needsYou(_ chats: [UUID: SidebarChat]) -> some View {
@@ -80,16 +84,17 @@ private struct SidebarPlannedList: View, Equatable {
     }
 
     private func cards(_ waiting: [SidebarChat]) -> some View {
-        VStack(spacing: 0) { ForEach(waiting) { row($0, .needsYou).transition(.opacity) } }.padding(.horizontal, 1)
+        VStack(spacing: 0) { ForEach(waiting) { row($0, .needsYou) } }.padding(.horizontal, 1)
     }
 
     private enum Item: Identifiable {
-        case title(ListPlace), chat(UUID, ListPlace), folder(SidebarPlan.Folder), emptyFolder(UUID)
+        case title(ListPlace), chat(UUID, ListPlace, fades: Bool), folder(SidebarPlan.Folder), emptyFolder(UUID)
         var id: String {
             switch self {
             case .title(let place): "title.\(place.rawValue)"
-            // A chat keeps its identity from place to place, so its row travels there.
-            case .chat(let id, _): id.uuidString
+            // A chat keeps its identity from place to place, so its row travels there. Where it only fades, the row in
+            // the new place is another one.
+            case .chat(let id, let place, let fades): RowTravel.key(id, place: place, reduceMotion: fades)
             case .folder(let folder): "folder." + folder.id.uuidString
             case .emptyFolder(let id): "empty." + id.uuidString
             }
@@ -100,26 +105,31 @@ private struct SidebarPlannedList: View, Equatable {
         var items: [Item] = []
         for place in [ListPlace.working, .finished, .resting] where !plan[place].isEmpty {
             items.append(.title(place))
-            if place != .resting || !plan.restingFolded { items += plan[place].map { .chat($0, place) } }
+            if place != .resting || !plan.restingFolded { items += plan[place].map { .chat($0, place, fades: reduceMotion) } }
         }
         for folder in plan.folders {
             items.append(.folder(folder))
             guard !folder.isFolded else { continue }
             if folder.members == 0 { items.append(.emptyFolder(folder.id)) }
-            items += folder.chats.map { .chat($0, .resting) }
+            items += folder.chats.map { .chat($0, .resting, fades: reduceMotion) }
         }
         return items
     }
 
     /// A bot's row; under it, while it has helpers, one row for each. With a helper open the helper's row is the chosen one.
-    @ViewBuilder private func row(_ chat: SidebarChat, _ place: ListPlace?) -> some View {
+    private func row(_ chat: SidebarChat, _ place: ListPlace?) -> some View {
+        // The identity stands outermost: the list scrolls to rows it has not built yet by it.
+        line(chat, place).modifier(RowTravel(id: chat.id, place: place, namespace: travel)).id(chat.id)
+    }
+
+    @ViewBuilder private func line(_ chat: SidebarChat, _ place: ListPlace?) -> some View {
         let pinned = plan.pinned.contains(chat.id)
         switch chat {
         case .bot(let bot):
             SidebarBotSessions(bot: bot) { inset in
                 BotRow(bot: bot, drafts: store.drafts, place: place, pinned: pinned, botToDelete: actions.$botToDelete,
                        askNewSection: actions.askNewSection, headerInset: inset)
-            }.id(bot.id)
+            }
         case .group(let group):
             GroupRow(group: group, drafts: store.drafts, place: place, pinned: pinned, botToDelete: actions.$groupToDelete, askNewSection: actions.askNewSection)
         }
