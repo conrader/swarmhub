@@ -49,16 +49,17 @@ struct HerdrMainBotDraft: Equatable {
 /// The setup window's steps as a pure state machine: where bots run (`welcome`), Connect (`herdr`), the server's AIs
 /// (`ais`: install, add and sign in each), the main bot (`mainBot`) and the optional bots (`moreBots`). No step writes anything: the last button
 /// creates everything at once (`AppStore.commitSetupWizard`) and the window closes on the main bot's chat, so closing
-/// it earlier leaves nothing behind. A server that was set up before starts at the main bot.
+/// it earlier leaves nothing behind. Only the browser (`browser`) is offered after that button, when the bots exist and
+/// already work: it is the server's own setup, and nobody waits for it. A server that was set up before starts at the main bot.
 struct SetupFlow: Equatable {
     enum Step: String, CaseIterable, Equatable {
-        case welcome, herdr, ais, mainBot, moreBots, projects
+        case welcome, herdr, ais, mainBot, moreBots, projects, browser
 
         /// The four core steps shown in the top step indicator.
         static let coreSteps: [Step] = [.welcome, .herdr, .ais, .mainBot]
 
         /// Whether this step can be skipped without blocking setup completion.
-        var isOptional: Bool { self == .moreBots || self == .projects }
+        var isOptional: Bool { self == .moreBots || self == .projects || self == .browser }
     }
 
     enum StepProgressState: Equatable {
@@ -257,7 +258,7 @@ struct SetupFlow: Equatable {
         case .ais: 2
         case .mainBot: 3
         case .moreBots: 4
-        case .projects: stepCount - 1
+        case .projects, .browser: stepCount - 1
         }
     }
 
@@ -308,6 +309,12 @@ struct SetupFlow: Equatable {
         default:
             break
         }
+    }
+
+    /// The bots are saved: the browser is offered in the same window. There is no way back to what was just created.
+    mutating func offerBrowser() {
+        history = []
+        step = .browser
     }
 
     mutating func apply(_ action: Action) {

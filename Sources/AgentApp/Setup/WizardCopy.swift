@@ -36,6 +36,7 @@ enum WizardCopy {
         switch flow.step {
         case .moreBots: "Optional · More bots"
         case .projects: "Optional · Projects"
+        case .browser: "Optional · Browser"
         default: stepLabel(flow.stepIndex, of: 4)
         }
     }
@@ -213,6 +214,15 @@ enum WizardCopy {
     static func projectsMayUse(_ main: String, _ project: String) -> String { "\(main) may use \(project)" }
     static let projectsAnother = "Add another project…"
 
+    // 7 A browser for the bots (optional, once they exist)
+    static let browserTitle = BrowserBoxSwitch.setupTitle
+    static func browserIntro(_ main: String) -> String {
+        "Optional. \(main) is ready in the main window. With a browser of its own, it can open pages and do web work while you watch or take over."
+    }
+    static let browserLater = "Not now"
+    static let browserLaterNote = "You can set it up later from a bot’s Desktop tab or in Settings → Servers."
+    static let browserDone = "Done"
+
     // After the wizard: under the composer of the chat it ends in.
     static func firstReply(_ name: String) -> String { "\(name) starts with your first message, so the first reply takes a little longer." }
     static let integrationsDiscoveryTitle = "Connect your tools"
@@ -245,6 +255,7 @@ enum WizardCopy {
                  addBots(1), addBots(2), finish, firstReply("Ada"), integrationsDiscoveryTitle, integrationsDiscoveryDetail, integrationsDiscoveryAction,
                  avatarHint, notConnected, notReady, copy, copied, mainNow, defaultNote,
                  projectsStep, stepLabel(4, of: 5, name: projectsStep), projectsTitle, projectsIntro(server: "This Mac", main: "Ada"), projectsSkip, projectsReading, projectsUnavailable,
+                 browserTitle, browserIntro("Ada"), browserLater, browserLaterNote, browserDone,
                  projectsFirst, projectsFor("Ada"), projectsMayUse("Ada", "shop"), projectsAnother]
     }
 }

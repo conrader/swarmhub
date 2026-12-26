@@ -129,6 +129,10 @@ private func id(_ bot: Bot) -> String { bot.id.uuidString.lowercased() }
     #expect(store.browserBoxSection(for: apex) == .controls && store.browserBoxSection(for: jarvis) == .elsewhere(apex.id))
     store.browserBoxBots[store.herdrServer(for: apex).id] = .bot(nil)
     #expect(store.browserBoxSection(for: apex) == .nobody)
+    #expect(store.browserBoxSection(for: jarvis) == .controls, "the main bot gets it, so it is set up there")
+    let session = store.browserBoxSession(bot: jarvis.id, server: store.herdrServer(for: jarvis))
+    store.dropBrowserBoxSessions()
+    #expect(store.browserBoxSession(bot: jarvis.id, server: store.herdrServer(for: jarvis)) === session)
     // Go to: the holder's chat, its Desktop tab open.
     store.browserBoxBots[store.herdrServer(for: apex).id] = .bot(id(jarvis))
     store.selectedBot = apex
