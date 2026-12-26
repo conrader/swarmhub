@@ -556,16 +556,19 @@ struct EmailDraftCardsTests {
         try await fixture.next("/api/approvals", method: "GET").finish(approvalsJSON)
         try await fixture.next("/api/email-drafts/pending", method: "GET")
             .finish(#"{"error":"Draft store unavailable"}"#, status: 500)
+        try await fixture.next("/api/vault/requests", method: "GET").finish("[]")
         await failingPoll.value
 
         #expect(fixture.store.approvals.count == 1)
         #expect(fixture.store.approvals.first?.id == "9")
         #expect(fixture.store.approvalsProblem == "Draft store unavailable")
 
-        // A 404 from an older server without the pending drafts route clears the problem cleanly.
+        // A 404 from an older server without the pending drafts and Vault routes clears the problem cleanly.
         let legacyPoll = Task { await fixture.store.refreshApprovals(in: fixture.connection) }
         try await fixture.next("/api/approvals", method: "GET").finish(approvalsJSON)
         try await fixture.next("/api/email-drafts/pending", method: "GET")
+            .finish(#"{"error":"Not found"}"#, status: 404)
+        try await fixture.next("/api/vault/requests", method: "GET")
             .finish(#"{"error":"Not found"}"#, status: 404)
         await legacyPoll.value
 

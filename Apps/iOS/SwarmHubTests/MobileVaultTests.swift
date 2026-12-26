@@ -211,7 +211,7 @@ struct MobileVaultTests {
                 return (200, Data(#"{"items":[],"more":false}"#.utf8))
             case ("GET", "/api/workspace"):
                 return (200, Data("""
-                {"core":"core-1","agents":[{"address":"t1","name":"dmt-801d2d","state":"live","created_ms":100,"bot":"\(bID)","vault_session_stale":true,"status":{"state":"idle"}}]}
+                {"core":"core-1","agents":[{"address":"t1","name":"dmt-801d2d","state":"live","created_ms":100,"bot":"\(bID)","vault_session_stale":true,"status":{"state":"idle"}}],"templates":[]}
                 """.utf8))
             case ("POST", "/api/vault/recover-session"):
                 return (200, Data(#"{"ended":true}"#.utf8))

@@ -44,19 +44,19 @@ import Testing
 
 private final class StaticPollProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
-    nonisolated(unsafe) static var requestCountByHost: [String: Int] = [:]
+    nonisolated(unsafe) static var requestPathsByHost: [String: [String]] = [:]
     nonisolated(unsafe) static var holdBotsByHost: [String: Bool] = [:]
     nonisolated(unsafe) static var heldRequests: [StaticPollProtocol] = []
 
     static func reset(host: String, holdBots: Bool = false) {
         lock.withLock {
-            requestCountByHost[host] = 0
+            requestPathsByHost[host] = []
             holdBotsByHost[host] = holdBots
         }
     }
 
-    static func count(host: String) -> Int {
-        lock.withLock { requestCountByHost[host] ?? 0 }
+    static func paths(host: String) -> [String] {
+        lock.withLock { requestPathsByHost[host] ?? [] }
     }
 
     static func releaseHeld(host: String) {
@@ -76,7 +76,7 @@ private final class StaticPollProtocol: URLProtocol, @unchecked Sendable {
         let url = request.url!
         let host = url.host ?? ""
         let shouldHold: Bool = Self.lock.withLock {
-            Self.requestCountByHost[host, default: 0] += 1
+            Self.requestPathsByHost[host, default: []].append(url.path)
             if url.path == "/api/bots", Self.holdBotsByHost[host] == true {
                 Self.heldRequests.append(self)
                 return true
@@ -102,6 +102,8 @@ private final class StaticPollProtocol: URLProtocol, @unchecked Sendable {
             answer(200, #"{}"#)
         case "/api/email-drafts/pending":
             answer(200, #"{"drafts":[]}"#)
+        case "/api/vault/requests":
+            answer(200, "[]")
         default:
             if url.path.hasSuffix("/helpers") {
                 answer(200, #"{"core":"c","parent":{"address":"t1","created_ms":1},"helpers":[]}"#)
@@ -178,7 +180,7 @@ private final class StaticPollProtocol: URLProtocol, @unchecked Sendable {
 
     let first = Task { await store.refresh(in: connection) }
     // Wait until the first refresh has started hitting the network.
-    for _ in 0..<200 where StaticPollProtocol.count(host: host) == 0 {
+    for _ in 0..<200 where StaticPollProtocol.paths(host: host).isEmpty {
         try await Task.sleep(for: .milliseconds(5))
     }
     let second = Task { await store.refresh(in: connection) }
@@ -187,9 +189,19 @@ private final class StaticPollProtocol: URLProtocol, @unchecked Sendable {
     await first.value
     await second.value
 
-    // 8 initial endpoints (including /api/email-drafts/pending) + 1 helper endpoint = 9 total
-    // (not 18 from duplicate overlapping refreshes).
-    #expect(StaticPollProtocol.count(host: host) == 9)
+    // One full refresh reads each of these once. A second round trip would read them twice.
+    #expect(StaticPollProtocol.paths(host: host).sorted() == [
+        "/api/agents/t1/1/helpers",
+        "/api/app/layout",
+        "/api/approvals",
+        "/api/bots",
+        "/api/bots/history",
+        "/api/browser-box/bot",
+        "/api/email-drafts/pending",
+        "/api/fleet/todos",
+        "/api/vault/requests",
+        "/api/workspace",
+    ])
 }
 
 @MainActor @Test func cachedListSnapshotComputesActivityHelperTreeAndRowEqualityInLinearTime() throws {

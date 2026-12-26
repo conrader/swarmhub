@@ -487,7 +487,10 @@ struct MobileModelHelperMissionTests {
                 "objective": "Run tests",
                 "verification_mode": "auto",
                 "mutating": true,
-                "state": "running"
+                "review_provider": "",
+                "state": "running",
+                "report_summary": "",
+                "review_notes": ""
               }
             ]
           }

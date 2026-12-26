@@ -182,7 +182,8 @@ final class ComposerTextView: UITextView {
     // MARK: Layout
 
     func height(for width: CGFloat, lines: ClosedRange<Int>) -> CGFloat {
-        let line = font?.lineHeight ?? 0
+        // The text view sets its lines apart by the font's leading as well. Without it the sixth line was cut off.
+        let line = font.map { $0.lineHeight + max(0, $0.leading) } ?? 0
         let insets = textContainerInset.top + textContainerInset.bottom
         let least = line * CGFloat(lines.lowerBound) + insets
         // SwiftUI also asks with no width and with an endless one, to see how far the box can stretch.
