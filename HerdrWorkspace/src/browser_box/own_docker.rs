@@ -482,8 +482,8 @@ fn unpack(files: &Files, downloads: &Path, root: &Path, place: &Path) -> Result<
         }
     }
     let made = || -> io::Result<()> {
-        // The temporary folder is private, and removed if anything below fails.
-        let new = tempfile::Builder::new().prefix(".unpack-").tempdir_in(root)?;
+        // The temporary folder is removed if anything below fails, and private whatever this server's umask is.
+        let new = tempfile::Builder::new().prefix(".unpack-").permissions(fs::Permissions::from_mode(0o700)).tempdir_in(root)?;
         let bin = new.path().join("bin");
         private_folder(&bin)?;
         fs::copy(downloads.join(files.colima.name), bin.join("colima"))?;
