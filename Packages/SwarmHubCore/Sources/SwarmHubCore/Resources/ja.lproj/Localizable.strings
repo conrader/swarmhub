@@ -58,6 +58,16 @@
 "Skipped" = "スキップ";
 "Failed" = "失敗";
 "All done" = "すべて完了";
+"Not finished" = "未完了";
+"1 step" = "1ステップ";
+"%lld steps" = "%lldステップ";
+"%lld steps (few)" = "%lldステップ";
+"%lld of %lld done" = "%lld/%lld 完了";
+"Step %lld of %lld" = "ステップ %lld/%lld";
+"Waiting for a helper" = "ヘルパーを待っています";
+"Waiting for helpers" = "ヘルパーを待っています";
+"Show the steps" = "ステップを表示";
+"Hide the steps" = "ステップを隠す";
 "In review" = "確認待ち";
 "Queued" = "待機中";
 "Dismissed" = "却下済み";

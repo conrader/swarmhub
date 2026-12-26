@@ -58,6 +58,16 @@
 "Skipped" = "Skipped";
 "Failed" = "Failed";
 "All done" = "All done";
+"Not finished" = "Not finished";
+"1 step" = "1 step";
+"%lld steps" = "%lld steps";
+"%lld steps (few)" = "%lld steps";
+"%lld of %lld done" = "%lld of %lld done";
+"Step %lld of %lld" = "Step %lld of %lld";
+"Waiting for a helper" = "Waiting for a helper";
+"Waiting for helpers" = "Waiting for helpers";
+"Show the steps" = "Show the steps";
+"Hide the steps" = "Hide the steps";
 "In review" = "In review";
 "Queued" = "Queued";
 "Dismissed" = "Dismissed";

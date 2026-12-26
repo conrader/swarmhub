@@ -355,6 +355,7 @@ import AppKit
     var journalReconciledOnStart: Set<String> = []
     /// In-flight non-blocking journal reconciliation tasks keyed by `bot.id`.
     var journalReconcileTasks: [UUID: Task<Void, Never>] = [:]
+    var livePlanTasks: [UUID: Task<Void, Never>] = [:]
     /// Last successful journal reconciliation time per `bot.id` (throttles rapid bot switches).
     var journalReconciledAt: [UUID: Date] = [:]
     /// Servers that returned 404 for `GET /api/bots/{id}/journal`, falling back to `latest_session` + `/api/history/...`.

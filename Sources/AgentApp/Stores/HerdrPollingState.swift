@@ -49,6 +49,8 @@ import Observation
         var hasSidebarHelperSessions: Bool = false
         /// Live checklist steps for this bot's active turn.
         var liveSteps: [HerdrTodoStep] = []
+        /// The plan of this bot's current work, when its workspace knows plans.
+        var livePlan: TurnPlan?
         /// Incremented whenever `liveSteps` changes for this bot.
         var liveStepsRevision: UInt64 = 0
 
@@ -118,6 +120,7 @@ import Observation
     private(set) var helperReads: [HerdrHelperParent: HerdrHelperRead] = [:]
     private(set) var helperGroupNames: [HerdrHelperParent: String] = [:]
     private(set) var liveSteps: [UUID: [HerdrTodoStep]] = [:]
+    private(set) var livePlans: [UUID: TurnPlan] = [:]
 
     // An edited endpoint can keep its server ID. Never reuse the previous host's reading.
     var serverLoads: [HerdrServer: ServerLoadBox] = [:]
@@ -150,6 +153,7 @@ import Observation
             hasSidebarHelperSessions: computeHasSidebarHelperSessions(for: botID),
             liveSteps: liveSteps[botID] ?? []
         )
+        created.livePlan = livePlans[botID]
         botBoxes[botID] = created
         return created
     }
@@ -303,6 +307,15 @@ import Observation
         let next = todos.byServer.values.reduce(0) { $0 + $1.openBadgeCount }
         if todos.openBadgeCount != next {
             todos.openBadgeCount = next
+        }
+    }
+
+    func setLivePlans(_ newValue: [UUID: TurnPlan]) {
+        let old = livePlans
+        guard old != newValue else { return }
+        livePlans = newValue
+        for id in Set(old.keys).union(newValue.keys) where old[id] != newValue[id] {
+            botBoxes[id]?.livePlan = newValue[id]
         }
     }
 

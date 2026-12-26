@@ -21,6 +21,7 @@ enum HerdrEvent: Sendable, Equatable {
         var tools: [HerdrClient.ToolCall] = []
         var steps: [HerdrTodoStep] = []
         var helpers: HerdrClient.Helpers?
+        var plan: TurnPlan?
     }
 
     case snapshot(Snapshot)
@@ -36,6 +37,8 @@ enum HerdrEvent: Sendable, Equatable {
     case tool(HerdrClient.ToolCall)
     /// The turn's live checklist steps.
     case steps([HerdrTodoStep])
+    /// The same list with its sentence and state; nil when it is over and belongs to a saved row.
+    case plan(TurnPlan?)
     case agent(HerdrClient.Agent)
     /// The session's running helpers. A null listing means the workspace could not supply one.
     case helpers(HerdrClient.Helpers?)
@@ -51,14 +54,14 @@ enum HerdrEvent: Sendable, Equatable {
         struct Ended: Decodable { let reason: String? }
         struct Wire: Decodable {
             struct Page: Decodable { let items: [HerdrClient.Item] }
-            let core: String?; let agent: HerdrClient.Agent?; let history: Page?; let draft: Draft?; let tools: [HerdrClient.ToolCall]?; let steps: [HerdrTodoStep]?; let helpers: HerdrClient.Helpers?
+            let core: String?; let agent: HerdrClient.Agent?; let history: Page?; let draft: Draft?; let tools: [HerdrClient.ToolCall]?; let steps: [HerdrTodoStep]?; let helpers: HerdrClient.Helpers?; let plan: TurnPlan?
         }
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         let bytes = Data(data.utf8)
         func read<T: Decodable>(_ type: T.Type) -> T? { try? decoder.decode(type, from: bytes) }
         switch name {
         case "snapshot":
-            return read(Wire.self).map { .snapshot(Snapshot(core: $0.core, agent: $0.agent, rows: $0.history?.items ?? [], draft: $0.draft, tools: $0.tools ?? [], steps: $0.steps ?? [], helpers: $0.helpers)) }
+            return read(Wire.self).map { .snapshot(Snapshot(core: $0.core, agent: $0.agent, rows: $0.history?.items ?? [], draft: $0.draft, tools: $0.tools ?? [], steps: $0.steps ?? [], helpers: $0.helpers, plan: $0.plan)) }
         case "history": return read(HerdrClient.Item.self).map(HerdrEvent.history)
         case "draft": return data.trimmingCharacters(in: .whitespaces) == "null" ? .draft(nil) : read(Draft.self).map { .draft($0) }
         case "draft_append": return read(Appended.self).map { .draftAppend(id: $0.id, offset: $0.offset, text: $0.text) }
@@ -69,6 +72,7 @@ enum HerdrEvent: Sendable, Equatable {
             }
         case "tool": return read(HerdrClient.ToolCall.self).map(HerdrEvent.tool)
         case "steps": return data.trimmingCharacters(in: .whitespaces) == "null" ? .steps([]) : read([HerdrTodoStep].self).map(HerdrEvent.steps)
+        case "plan": return data.trimmingCharacters(in: .whitespaces) == "null" ? .plan(nil) : read(TurnPlan.self).map { .plan($0) }
         case "agent": return read(HerdrClient.Agent.self).map(HerdrEvent.agent)
         case "helpers": return data.trimmingCharacters(in: .whitespaces) == "null" ? .helpers(nil) : read(HerdrClient.Helpers.self).map { .helpers($0) }
         case "end": return .end(reason: read(Ended.self)?.reason ?? "ended")
@@ -275,7 +279,7 @@ extension HerdrClient.HelperLog {
                 if draftID == nil { draftID = id }
             }
         case .tool(let call): note(call)
-        case .steps, .agent, .helpers, .end, .heartbeat: break
+        case .steps, .plan, .agent, .helpers, .end, .heartbeat: break
         }
         return true
     }
