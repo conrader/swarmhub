@@ -78,14 +78,20 @@ import Testing
     @Test func theEyesFollowAMovingPointerAndThenRest() throws {
         var rule = PointerFollow()
         let eyes = CGPoint(x: 400, y: 100)
-        #expect(rule.aim(pointer: CGPoint(x: 10, y: 10), eyes: eyes, inWindow: true, now: 0) == nil, "A pointer that only stands there")
-        let right = try #require(rule.aim(pointer: CGPoint(x: 530, y: 320), eyes: eyes, inWindow: true, now: 1))
+        let aimed1 = rule.aim(pointer: CGPoint(x: 10, y: 10), eyes: eyes, inWindow: true, now: 0)
+        #expect(aimed1 == nil, "A pointer that only stands there")
+        let aimed2 = rule.aim(pointer: CGPoint(x: 530, y: 320), eyes: eyes, inWindow: true, now: 1)
+        let right = try #require(aimed2)
         #expect(right.x == 0.5 && right.y == -1, "Up on the screen is up for the eyes")
-        #expect(rule.aim(pointer: CGPoint(x: 530, y: 320), eyes: eyes, inWindow: true, now: 1 + PointerFollow.rest) != nil)
-        #expect(rule.aim(pointer: CGPoint(x: 530, y: 320), eyes: eyes, inWindow: true, now: 1.1 + PointerFollow.rest) == nil)
-        let far = try #require(rule.aim(pointer: CGPoint(x: -9_000, y: -9_000), eyes: eyes, inWindow: true, now: 9))
+        let aimed5 = rule.aim(pointer: CGPoint(x: 530, y: 320), eyes: eyes, inWindow: true, now: 1 + PointerFollow.rest)
+        #expect(aimed5 != nil)
+        let aimed6 = rule.aim(pointer: CGPoint(x: 530, y: 320), eyes: eyes, inWindow: true, now: 1.1 + PointerFollow.rest)
+        #expect(aimed6 == nil)
+        let aimed3 = rule.aim(pointer: CGPoint(x: -9_000, y: -9_000), eyes: eyes, inWindow: true, now: 9)
+        let far = try #require(aimed3)
         #expect(far.x == -1.2 && far.y == 1.2, "Never further than the eyes turn")
-        #expect(rule.aim(pointer: CGPoint(x: 0, y: 0), eyes: eyes, inWindow: false, now: 9.1) == nil, "Outside the window")
+        let aimed4 = rule.aim(pointer: CGPoint(x: 0, y: 0), eyes: eyes, inWindow: false, now: 9.1)
+        #expect(aimed4 == nil, "Outside the window")
     }
 
     @Test func theBotLooksUpAfterTheMessageThatWasSent() {
