@@ -75,6 +75,22 @@ import Testing
         #expect(!store.showsInfo(at: 984))
     }
 
+    /// The Workspace menu is gone: each of its entries is a command, so it stands in the menu bar and in the quick switcher.
+    @Test func everythingFromTheWorkspaceMenuIsReachable() {
+        let store = store()
+        store.bots = [Bot(name: "Atlas", backend: .herdr)]
+        for command in [AppCommand.settings, .activity, .usage, .recordings] {
+            #expect(command.isEnabled(in: store))
+            #expect(QuickSwitcherModel.items(in: store, query: command.title).contains { $0.target == .command(command) }, "\(command)")
+        }
+        store.sidebarHidden = true
+        AppCommand.usage.performWorkspaceAction(in: store, windowWidth: 1_280)
+        #expect(store.sidebarPanel == .usage && !store.sidebarHidden, "It opens beside the list, so the list comes back")
+        AppCommand.recordings.performWorkspaceAction(in: store, windowWidth: 1_280)
+        #expect(store.sidebarPanel == .recordings)
+        #expect(SettingsLayout.Pane.updates.rawValue == "Software Update", "Updates stand in Settings")
+    }
+
     @Test func appShortcutsDoNotCollide() {
         let bindings = AppCommand.allCases.map { "\($0.modifiers.rawValue):\($0.key.character)" }
         #expect(Set(bindings).count == bindings.count)

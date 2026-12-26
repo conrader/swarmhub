@@ -245,6 +245,9 @@ import AppKit
     }
 
     @Published var showingNewBot = false; @Published var showingTemplateImport = false; @Published var showingCommandPalette = false
+    /// What stands open beside the list: the usage at the Settings row, the recorder at the + menu.
+    enum SidebarPanel { case usage, recordings }
+    @Published var sidebarPanel: SidebarPanel?
     @Published var showingHiddenBots = false
     @Published var helperSteeringDrafts: [UUID: HelperSteeringDraft] = [:]
     var helperChatDrafts: [HelperSteeringTarget.ID: String] = [:]

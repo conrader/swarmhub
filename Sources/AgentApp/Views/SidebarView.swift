@@ -3,11 +3,6 @@ import SwiftUI
 /// Primary navigation stays fixed above the conversation list.
 struct SidebarView: View {
     @Environment(\.openSettings) private var openSettings
-    private enum WorkspacePopover: Int, Identifiable {
-        case recordings, usage
-        var id: Int { rawValue }
-    }
-    @State private var popover: WorkspacePopover?
     @EnvironmentObject private var store: AppStore
     @Environment(\.openWindow) private var openWindow
     @Binding var selection: Bot?
@@ -24,9 +19,13 @@ struct SidebarView: View {
             if store.grokBotPresent {
                 Button(L10n.tr("Import from Grok Bot…"), systemImage: "tray.and.arrow.down") { store.openSetup(openWindow: openWindow, forGrok: true) }
             }
+            Divider()
+            Button(AppCommand.recordings.title, systemImage: AppCommand.recordings.icon) { store.sidebarPanel = .recordings }
+                .accessibilityIdentifier("meeting.recorder.button")
         } label: { RoundSidebarLabel(symbol: "plus") }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
             .help(L10n.tr("New bot or group (%@)", AppCommand.newAgent.shortcutText)).accessibilityLabel(L10n.tr("New")).chromeProbe("new_bot")
+            .popover(isPresented: panel(.recordings), arrowEdge: .bottom) { MeetingRecorderPopoverView(recorder: store.meetingRecorder, store: store) }
     }
 
     private var search: some View {
@@ -80,7 +79,7 @@ struct SidebarView: View {
                                                                  askNewSection: { sectionPrompt = .new($0) }, askRename: { sectionPrompt = .rename($0) },
                                                                  askDelete: askDeleteSection))
             ReviewUpdatesButton()
-            bottomBar.layoutPriority(1).overlay(alignment: .top) { Rectangle().fill(AppColor.separator).frame(height: 0.5) }
+            settingsRow.layoutPriority(1)
         }
         }.background(AppColor.sidebar)
         .modifier(SidebarSectionPrompts(prompt: $sectionPrompt, sectionToDelete: $sectionToDelete))
@@ -101,33 +100,34 @@ struct SidebarView: View {
 
     private var integrationServer: HerdrServer? { store.herdrConfigured ? store.theHerdrServer : nil }
 
-    private var bottomBar: some View {
-        Menu {
-            SettingsLink { Label(L10n.tr("Settings…"), systemImage: "gearshape") }
-            Button(L10n.tr("Activity"), systemImage: AppCommand.activity.icon) {
-                AppCommand.activity.performWorkspaceAction(in: store)
+    private func panel(_ panel: AppStore.SidebarPanel) -> Binding<Bool> {
+        Binding(get: { store.sidebarPanel == panel }, set: { if !$0, store.sidebarPanel == panel { store.sidebarPanel = nil } })
+    }
+
+    /// The end of the list: one plain row. What else the Workspace menu held has a home of its own (Navigate menu, ⌘K,
+    /// the + menu, Settings) and stands in this row's context menu too.
+    private var settingsRow: some View {
+        SettingsLink {
+            HStack(spacing: 9) {
+                Image(systemName: AppCommand.settings.icon).font(.system(size: 13)).foregroundStyle(AppColor.secondaryText).frame(width: 18)
+                Text(L10n.tr("Settings")).font(.system(size: 13)).foregroundStyle(AppColor.text).lineLimit(1)
+                Spacer(minLength: 4)
+                Text(AppCommand.settings.shortcutText).font(.system(size: 11)).foregroundStyle(AppColor.quietText)
+            }.padding(.horizontal, SidebarMetrics.rowPadding).frame(height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.tr("Settings"))
+        .accessibilityIdentifier("sidebar.settings")
+        .chromeProbe("sidebar_settings")
+        .contextMenu {
+            ForEach([AppCommand.activity, .usage, .recordings], id: \.self) { command in
+                Button(command.title, systemImage: command.icon) { command.performWorkspaceAction(in: store) }
             }
-            Button(L10n.tr("Usage"), systemImage: "chart.bar") { popover = .usage }
-            Button(L10n.tr("Meeting & Recordings…"), systemImage: "waveform") { popover = .recordings }
-                .accessibilityIdentifier("meeting.recorder.button")
             Button(L10n.tr("Updates…"), systemImage: "arrow.down.to.line") {
                 store.settingsDestination = .pane(.updates)
                 openSettings()
             }
-        } label: {
-            HStack {
-                Label(L10n.tr("Workspace"), systemImage: "square.grid.2x2")
-                Spacer()
-                Image(systemName: "chevron.down").font(.caption)
-            }
-            .padding(.horizontal, 9)
-            .frame(height: 32)
-            .contentShape(Rectangle())
         }
-        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-        .accessibilityLabel(L10n.tr("Workspace"))
-        .accessibilityIdentifier("sidebar.workspace")
-        .chromeProbe("sidebar_workspace")
         .padding(.horizontal, SidebarMetrics.listInset).frame(height: SidebarMetrics.bottomBar)
         .task(id: integrationServer) {
             guard store.launchWorkEnabled, let server = integrationServer, let client = try? store.herdrClient(for: server) else { return }
@@ -139,14 +139,7 @@ struct SidebarView: View {
                 store.integrationStatusServer = nil
             }
         }
-        .popover(item: $popover) { item in
-            switch item {
-            case .recordings:
-                MeetingRecorderPopoverView(recorder: store.meetingRecorder, store: store)
-            case .usage:
-                usageSummary
-            }
-        }
+        .popover(isPresented: panel(.usage)) { usageSummary }
     }
 
     private var usageSummary: some View {

@@ -268,7 +268,7 @@ SwarmHub has **two distinct audio workflows** that must live in their natural sc
 | **Search / Quick Switcher** | Sidebar search bar + Navigate menu | **Zone 1 Sidebar search field** (`28pt`) | `⌘K`, Navigate menu | None |
 | **Needs Attention** | Sidebar top button | **Zone 1 Sidebar top destination** (`32pt` nav row) → renders in Zone 3 | Menu Bar Extra jump list | Standardize Zone 3 header to `54pt` + `ShowSidebarItem` |
 | **Fleet Todos** | Sidebar footer `Todos` | **Zone 1 Sidebar footer** (`28pt`) → opens Zone 5 sheet | `⌘K` | None (per-bot todos stay in Zone 4 `Todos` tab) |
-| **Workspace Activity** | Sidebar footer `Activity` | **Zone 1 Sidebar footer** (`28pt`) → opens Zone 5 sheet | `⇧⌘A`, Navigate menu, `⌘K` | None |
+| **Workspace Activity** | Navigate menu `Activity` | **Zone 1 Settings row**, context menu (`28pt`) → opens Zone 5 sheet | `⇧⌘A`, Navigate menu, `⌘K` | None |
 | **Toggle Details / Inspector** | Chat/Group/Helper/Attention headers + Inspector `×` | **Zone 2 Header trailing slot** (`Details`, `28pt`) + **Zone 4 Header trailing `×`** (`28×28`) | `⇧⌘I`, View menu, clicking bot name in header | Standardize both to `AppleStyle` (remove `.bordered`) |
 | **Browser Box** | Zone 4 `Desktop` tab + Settings → Servers | **Zone 4 Inspector `Desktop` tab** + `"Pop Out"` to Zone 5 `BrowserBoxWindow` | Settings → Servers for host toggle & bot assignment | Never add to Zone 1 or Zone 2 |
 
@@ -485,7 +485,7 @@ Implementation is deliberately deferred until Konrad approves this specification
 | Surface | Decision | Why |
 |---|---|---|
 | Todos, Message board, Integrations | Place (done), each with its own row in the sidebar | Lists that are read and returned to; a sheet blocked the chats they are about |
-| Activity | Place (done) | The same rows as the Inbox; opened from the Workspace menu and the View menu |
+| Activity | Place (done) | The same rows as the Inbox; opened from the Navigate menu, ⌘K and the context menu of the Settings row |
 | New bot, Bot editor, New group, Mission | Sheet, next | One form with Save or Cancel; header from the frame, one footer: Cancel then the main button |
 | Import template, Import from Grok Bot | Sheet, next | One task with an end; same header and footer |
 | Sign-in to an AI | Sheet (done) | One task with an end; page and code as controls, its terminal behind Show details |

@@ -13,7 +13,7 @@ enum AgentInfoTab: String, CaseIterable {
 
 /// Menu items, the quick switcher and the shortcut reference share the same actions and bindings.
 enum AppCommand: String, CaseIterable, Identifiable {
-    case settings, integrations, newAgent, newGroup, importTemplate, quickSwitcher, activity
+    case settings, integrations, newAgent, newGroup, importTemplate, quickSwitcher, activity, usage, recordings
     case toggleSidebar, toggleInfo, hiddenChats, liveTerminals
     case overview, todos, media, members, model, team, routines, skills
     case previousChat, nextChat, agentSettings, voiceMessage, stopResponse, keyboardShortcuts
@@ -28,6 +28,8 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .importTemplate: L10n.tr("Import Template…")
         case .quickSwitcher: L10n.tr("Quick Switcher…")
         case .activity: L10n.tr("Activity")
+        case .usage: L10n.tr("Usage")
+        case .recordings: L10n.tr("Meeting & Recordings…")
         case .toggleSidebar: L10n.tr("Show or Hide Sidebar")
         case .toggleInfo: L10n.tr("Show or Hide Details")
         case .hiddenChats: L10n.tr("Show or Hide Hidden Chats")
@@ -57,6 +59,8 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .importTemplate: "square.and.arrow.down"
         case .quickSwitcher: "magnifyingglass"
         case .activity: "list.bullet.rectangle"
+        case .usage: "chart.bar"
+        case .recordings: "waveform"
         case .toggleSidebar: "sidebar.left"
         case .toggleInfo, .overview: "info.circle"
         case .todos: AgentInfoTab.todos.symbol
@@ -79,7 +83,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .settings, .integrations, .keyboardShortcuts: "App"
         case .newAgent, .newGroup, .importTemplate: "File"
         case .toggleSidebar, .toggleInfo, .hiddenChats, .liveTerminals, .overview, .todos, .media, .members, .model, .team, .routines, .skills: "View"
-        case .quickSwitcher, .activity, .previousChat, .nextChat: "Navigate"
+        case .quickSwitcher, .activity, .usage, .recordings, .previousChat, .nextChat: "Navigate"
         case .agentSettings, .voiceMessage, .stopResponse: "Chat"
         }
     }
@@ -91,6 +95,8 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .importTemplate: "o"
         case .quickSwitcher: "k"
         case .activity: "a"
+        case .usage: "u"
+        case .recordings: "r"
         case .toggleSidebar: "s"
         case .toggleInfo: "i"
         case .hiddenChats: "h"
@@ -112,7 +118,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
     }
     var modifiers: EventModifiers {
         switch self {
-        case .activity, .integrations, .newGroup, .importTemplate, .toggleInfo, .hiddenChats, .voiceMessage: [.command, .shift]
+        case .activity, .usage, .recordings, .integrations, .newGroup, .importTemplate, .toggleInfo, .hiddenChats, .voiceMessage: [.command, .shift]
         case .toggleSidebar: [.command, .control]
         case .previousChat, .nextChat, .agentSettings, .liveTerminals: [.command, .option]
         // ⌘1 to ⌘9 open the chats of the list; the tabs of Details have the same digits with Option.
@@ -210,6 +216,10 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .quickSwitcher: store.showingCommandPalette = true
         case .integrations: store.place = .integrations
         case .activity: store.place = .activity
+        case .usage, .recordings:
+            // Both open beside the list, so the list comes back first.
+            if compact { store.compactPane = .sidebar } else if store.sidebarHidden { store.sidebarHidden = false }
+            store.sidebarPanel = self == .usage ? .usage : .recordings
         case .toggleSidebar:
             if compact { store.compactPane = store.compactPane == .sidebar ? nil : .sidebar }
             else { store.sidebarHidden.toggle() }
@@ -273,6 +283,8 @@ struct AppCommands: Commands {
         CommandMenu(L10n.tr("Navigate")) {
             command(.quickSwitcher)
             command(.activity)
+            command(.usage)
+            command(.recordings)
             Divider()
             command(.previousChat)
             command(.nextChat)
