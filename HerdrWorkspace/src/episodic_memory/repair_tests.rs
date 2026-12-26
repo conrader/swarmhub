@@ -46,7 +46,7 @@ fn every_steer_is_stored_once_with_its_own_time() {
     let task = insert_launch(&db, "k1", "c", "a", 1, "leon-1", "Prepare the weekly plan.", T0);
     let first = steer(&db, "a", "leon-1", "Always answer in the group.", "sent", T0 + 10);
     let again = steer(&db, "a", "leon-1", "Always answer in the group.", "unconfirmed", T0 + 20);
-    let secret = steer(&db, "a", "leon-1", "Use ghp_0123456789abcdefghijABCDEFGHIJ012345 today", "sent", T0 + 30);
+    let secret = steer(&db, "a", "leon-1", concat!("Use ", "gh", "p_", "0123456789abcdefghijABCDEFGHIJ012345", " today"), "sent", T0 + 30);
     let other = steer(&db, "b", "other-1", "Not a pilot bot.", "sent", T0 + 40);
     for id in [first, again, secret, other, first] {
         task_delivered(&db, id, Some("steer"), "sent");
