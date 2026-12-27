@@ -1308,7 +1308,7 @@ fn notify_jarvis(
                          Action items:\n{actions_block}\n\
                          [/UNTRUSTED_EXTERNAL_SOURCE]\n\n\
                          Please review this meeting note and propose routing/tasks to relevant bots if helpful. \
-                         Do NOT send external messages or execute side effects without Konrad's explicit approval.",
+                         Do NOT send external messages or execute side effects without the person's explicit approval.",
                         mode.as_str(),
                         visibility.as_str(),
                         corpus::UNTRUSTED_BANNER,

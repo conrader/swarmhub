@@ -3083,7 +3083,7 @@ pub(crate) fn start_serving(w: Workspace) {
         }
     });
     if let Err(error) = chrome::endpoint::listen(data(&w), w.browser_boxes.chrome.clone()) {
-        eprintln!("Konrad's Chrome cannot be a bot's browser: {error}");
+        eprintln!("The person's Chrome cannot be a bot's browser: {error}");
     }
     tokio::spawn(async move {
         cleanup.await;

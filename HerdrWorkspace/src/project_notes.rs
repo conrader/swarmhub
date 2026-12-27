@@ -510,7 +510,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                 "owner": filter_str("Filter by YAML frontmatter owner (exact match against scalar or list entry, case-insensitive)."),
                 "tags": tags_filter,
                 "updated_after": updated_after,
-                "access_tier": filter_str("Filter by YAML frontmatter access_tier (exact match, case-insensitive), e.g. internal-ops or konrad-only.")
+                "access_tier": filter_str("Filter by YAML frontmatter access_tier (exact match, case-insensitive), e.g. internal-ops or owner-only.")
             }),
             &["query"],
         ),
@@ -541,7 +541,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                 "owner": filter_str("Filter by YAML frontmatter owner (exact match against scalar or list entry, case-insensitive)."),
                 "tags": tags_filter,
                 "updated_after": updated_after,
-                "access_tier": filter_str("Filter by YAML frontmatter access_tier (exact match, case-insensitive), e.g. internal-ops or konrad-only.")
+                "access_tier": filter_str("Filter by YAML frontmatter access_tier (exact match, case-insensitive), e.g. internal-ops or owner-only.")
             }),
             &[],
         ),
@@ -572,7 +572,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                 "owner": filter_str("Filter by YAML frontmatter owner (exact match against scalar or list entry, case-insensitive)."),
                 "tags": tags_filter,
                 "updated_after": updated_after,
-                "access_tier": filter_str("Filter by YAML frontmatter access_tier (exact match, case-insensitive), e.g. internal-ops or konrad-only.")
+                "access_tier": filter_str("Filter by YAML frontmatter access_tier (exact match, case-insensitive), e.g. internal-ops or owner-only.")
             }),
             &["query"],
         ),

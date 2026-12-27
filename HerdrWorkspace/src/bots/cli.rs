@@ -1909,7 +1909,7 @@ mod tests {
     fn guidance_cli_round_trip() {
         assert_eq!(ask("bot", "policy show"), Ask::PolicyShow { bot: None });
         let policy = ask("bot", "policy set RunStage --internal-spend-cap 1.00 --ephemeral-tokens true --deploy ovh,mini-m4");
-        let playbook = ask("bot", "playbook --bot * verify runstage-render-clip");
+        let playbook = ask("bot", "playbook --bot * verify browser-box-sign-in");
         assert!(matches!(playbook, Ask::Playbook { scope: Some(ref scope), .. } if scope == "*"));
         let upsert_always = parse(
             "bot",

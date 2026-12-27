@@ -757,7 +757,7 @@ fn refuse(id: &Value, session: Option<&str>, method: &str, out: &mut Vec<Action>
         session,
         Err(error(
             NOT_AVAILABLE,
-            &format!("{method} is not available in Konrad's Chrome"),
+            &format!("{method} is not available in the person's Chrome"),
         )),
     ));
 }

@@ -9033,7 +9033,7 @@ Started the background server.\n\
                         let sends = calls.lock().unwrap();
                         assert_eq!(sends.len(), 1);
                         let text = sends[0]["text"].as_str().unwrap();
-                        assert!(text.contains("Matched Playbook: operator-browser-box-auth"), "{text}");
+                        assert!(text.contains("Matched Playbook: browser-box-sign-in"), "{text}");
                         assert!(text.contains("Check Browser Box sign-in."));
                         server.abort();
                     }

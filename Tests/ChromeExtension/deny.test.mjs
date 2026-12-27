@@ -78,3 +78,10 @@ test("deny list", () => {
   assert.ok(denied("Target.getTargetInfo", { targetId: "T5" }), "not another target's info");
   assert.match(denied("Browser.close"), /Browser\.close is not available/);
 });
+
+test("the refusal is the shim's and names no one", () => {
+  const text = shim.match(/"\{method\}( is not available in [^"]*)"/);
+  assert.ok(text, "the refusal in shim.rs");
+  assert.equal(denied("Browser.close"), `Browser.close${text[1]}`);
+  assert.equal(text[1], " is not available in the person's Chrome");
+});

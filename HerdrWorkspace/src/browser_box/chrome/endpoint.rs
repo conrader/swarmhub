@@ -48,7 +48,7 @@ use tokio::{
 const BROWSER_PATH: &str = "/devtools/browser/swarmhub";
 /// The address Playwright uses inside the box container, where socat listens.
 const ORIGIN: &str = "127.0.0.1:9222";
-const REPLACED: &str = "Another client took over Konrad's Chrome.";
+const REPLACED: &str = "Another client took over the person's Chrome.";
 const ENDED: &str = "This browser session ended.";
 
 /// Who may use the endpoint: the current session's secret, and a counter that moves on each `mint` or
@@ -174,7 +174,7 @@ pub(crate) fn listen(data: &Path, link: Arc<Link>) -> io::Result<()> {
     }));
     tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, app).await {
-            eprintln!("Konrad's Chrome has no CDP endpoint any more: {error}");
+            eprintln!("The person's Chrome has no CDP endpoint any more: {error}");
         }
     });
     Ok(())

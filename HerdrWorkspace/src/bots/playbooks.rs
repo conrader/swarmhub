@@ -519,7 +519,7 @@ pub(super) fn command(ctx: &Ctx<'_>, actor: Option<&Bot>, scope: &str, command: 
                 if let Err(error) = validate(&draft, false) { return Ok(Err(error)); }
                 save(ctx.db, scope, &draft, true, false)?;
             }
-            Ok("Seeded three playbooks. Verify each after a successful run.".into())
+            Ok("Seeded two playbooks. Verify each after a successful run.".into())
         }
     })
 }
@@ -557,34 +557,27 @@ pub(crate) fn prepend(prompt: &mut String, prefix: &str, overhead: usize) {
     }
 }
 
-fn seeds() -> [Draft; 3] {
+/// The guides `seed` installs. Any installation can get them, so they hold general advice only: no account, host,
+/// company or person of ours.
+fn seeds() -> [Draft; 2] {
     [
         Draft {
-            slug: "runstage-render-clip".into(),
-            title: "RunStage clip render".into(),
-            triggers: Triggers {
-                keywords: vec!["runstage".into(), "render a clip".into()],
-                error_codes: vec!["http:401:runstage.dev".into()],
-                ..Triggers::default()
-            },
-            priority: 80, stale_after_d: 14,
-            body_md: include_str!("playbook-seeds/runstage-render-clip.md").into(),
-        },
-        Draft {
-            slug: "operator-browser-box-auth".into(),
-            title: "Operator Browser Box authentication".into(),
+            slug: "browser-box-sign-in".into(),
+            title: "Browser Box sign-in".into(),
             triggers: Triggers { keywords: vec!["browser box auth".into(), "browser box sign-in".into()],
                 regex: vec!["(?i)browser box.{0,60}(login|sign.?in|auth)".into()], ..Triggers::default() },
             priority: 60, stale_after_d: 14,
-            body_md: include_str!("playbook-seeds/operator-browser-box-auth.md").into(),
+            body_md: include_str!("playbook-seeds/browser-box-sign-in.md").into(),
         },
         Draft {
-            slug: "comms-apex-credential-lookup".into(),
-            title: "Comms/Apex credential lookup".into(),
-            triggers: Triggers { regex: vec!["(?i)(apex.{0,60}(credential|password|login)|(?:credential|password|login).{0,60}apex)".into()],
-                ..Triggers::default() },
+            slug: "credential-lookup".into(),
+            title: "Credential lookup".into(),
+            triggers: Triggers { regex: vec![
+                    r"(?i)\b(find|look.?up|where)\b.{0,60}\b(credentials?|passwords?|api.?keys?)\b".into(),
+                    r"(?i)\b(credentials?|passwords?|api.?keys?)\b.{0,40}\b(look.?up|missing|not found)\b".into(),
+                ], ..Triggers::default() },
             priority: 60, stale_after_d: 14,
-            body_md: include_str!("playbook-seeds/comms-apex-credential-lookup.md").into(),
+            body_md: include_str!("playbook-seeds/credential-lookup.md").into(),
         },
     ]
 }
@@ -593,6 +586,69 @@ fn seeds() -> [Draft; 3] {
 mod tests {
     use super::*;
     use crate::bots::{testing, write};
+
+    /// A guide with keyword and error-code triggers, apart from what `seed` installs.
+    fn render_draft() -> Draft {
+        Draft {
+            slug: "render-clip".into(),
+            title: "Clip render".into(),
+            triggers: Triggers {
+                keywords: vec!["render a clip".into(), "clip render".into()],
+                error_codes: vec!["http:401:render.example.com".into()],
+                ..Triggers::default()
+            },
+            priority: 80,
+            stale_after_d: 14,
+            body_md: format!(
+                "{}\n- Render account\n{}\n1. Check the budget\n{}\n1. Render the clip\n{}\n- On a 401, check the account\n",
+                HEADINGS[0], HEADINGS[1], HEADINGS[2], HEADINGS[3]
+            ),
+        }
+    }
+
+    #[test]
+    fn seeds_are_general_guides_without_our_names_or_accounts() {
+        let drafts = seeds();
+        let named: Vec<_> = drafts.iter().map(|draft| (draft.slug.as_str(), draft.title.as_str())).collect();
+        assert_eq!(named, [("browser-box-sign-in", "Browser Box sign-in"), ("credential-lookup", "Credential lookup")]);
+        // A capital inside a sentence is a name: of a person, a company, a product or a bot.
+        let name = Regex::new("[a-z,] ([A-Z][A-Za-z]+)").unwrap();
+        for draft in &drafts {
+            validate(draft, false).unwrap();
+            for line in draft.body_md.lines().filter(|line| !line.starts_with("## ")) {
+                for found in name.captures_iter(line) {
+                    assert!(["Browser", "Box"].contains(&&found[1]), "{} names {}", draft.slug, &found[1]);
+                }
+            }
+            // No address, script, account id or price of ours either.
+            let text = serde_json::to_string(draft).unwrap().to_lowercase();
+            for private in ["http", "www.", ".mjs", ".sh", "usr_", "_prod", "@", "$"] {
+                assert!(!text.contains(private), "{} mentions {private}", draft.slug);
+            }
+        }
+    }
+
+    #[test]
+    fn seeded_guides_match_general_tasks_only() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let main = testing::bot(&history, "Jarvis");
+        write(&history, |ctx| {
+            command(ctx, Some(&main), "*", Command::Seed)?.unwrap();
+            for (task, slug) in [
+                ("Log in to the shop: Browser Box login expired", "browser-box-sign-in"),
+                ("Find the password for the shop account", "credential-lookup"),
+                ("The API key is missing", "credential-lookup"),
+            ] {
+                let matched = match_at(ctx.db, &main.id, task, &[], ctx.now)?;
+                assert_eq!(matched.matches("[Matched Playbook:").count(), 1, "{task}: {matched}");
+                assert!(matched.starts_with(&format!("[Matched Playbook: {slug} | ")), "{task}: {matched}");
+            }
+            for task in ["Render a clip", "Sort this grocery list", "Write a page about password managers"] {
+                assert!(match_at(ctx.db, &main.id, task, &[], ctx.now)?.is_empty(), "{task}");
+            }
+            Ok(())
+        }).unwrap();
+    }
 
     #[test]
     fn vault_reference_slugs_collapse_separators_and_trim_after_truncation() {
@@ -620,8 +676,8 @@ mod tests {
         let (_scratch, history) = testing::journal(&["Jarvis", "RunStage"]);
         let bot = testing::bot(&history, "RunStage");
         write(&history, |ctx| {
-            let draft = seeds().into_iter().find(|draft| draft.slug == "runstage-render-clip").unwrap();
-            let task = "RunStage director";
+            let draft = render_draft();
+            let task = "Clip render for the launch";
             save(ctx.db, "*", &draft, false, true)?;
             assert!(!match_at(ctx.db, &bot.id, task, &[], ctx.now)?.is_empty());
             save(ctx.db, &bot.id, &draft, false, true)?;
@@ -640,7 +696,7 @@ mod tests {
         let (_scratch, history) = testing::journal(&["Jarvis", "RunStage"]);
         let bot = testing::bot(&history, "RunStage");
         write(&history, |ctx| {
-            let mut draft = seeds().into_iter().next().unwrap();
+            let mut draft = render_draft();
             draft.body_md = format!("Use Chrome profile Work and Vault key RunStage Login.\r\n{}", "x".repeat(2 * 1024));
             assert!(validate(&draft, true).is_ok());
             assert!(validate(&draft, false).is_err());
@@ -667,19 +723,20 @@ mod tests {
             for _ in 0..2 {
                 command(ctx, Some(&main), "*", Command::Seed)?.unwrap();
             }
-            assert_eq!(rows(ctx.db, "*", false)?.len(), 3);
-            let slug = "runstage-render-clip";
+            assert_eq!(rows(ctx.db, "*", false)?.len(), seeds().len());
+            let slug = "browser-box-sign-in";
+            let task = "Browser Box sign-in for the shop";
             command(ctx, Some(&main), "*", Command::Verify(slug.into()))?.unwrap();
-            let matched = match_at(ctx.db, &bot.id, "RunStage director", &["http:401:runstage.dev".into()], ctx.now)?;
-            assert!(matched.starts_with("[Matched Playbook: runstage-render-clip | verified "), "{matched}");
+            let matched = match_at(ctx.db, &bot.id, task, &[], ctx.now)?;
+            assert!(matched.starts_with("[Matched Playbook: browser-box-sign-in | verified "), "{matched}");
             assert!(!matched.contains("STALE PLAYBOOK"));
-            let stale = match_at(ctx.db, &bot.id, "RunStage director", &[], ctx.now + 15 * DAY)?;
+            let stale = match_at(ctx.db, &bot.id, task, &[], ctx.now + 15 * DAY)?;
             assert!(stale.contains("[STALE PLAYBOOK — last verified"));
             assert!(stale_status(ctx.db, &bot.id, ctx.now + 15 * DAY)?.contains(slug));
             assert!(match_at(ctx.db, &bot.id, "Sort this grocery list", &[], ctx.now)?.is_empty());
             command(ctx, Some(&main), "*", Command::Disable(slug.into()))?.unwrap();
             command(ctx, Some(&main), "*", Command::Seed)?.unwrap();
-            assert!(match_at(ctx.db, &bot.id, "RunStage director", &[], ctx.now)?.is_empty());
+            assert!(match_at(ctx.db, &bot.id, task, &[], ctx.now)?.is_empty());
             Ok(())
         }).unwrap();
     }
@@ -690,15 +747,18 @@ mod tests {
         let sender = testing::bot(&history, "Jarvis");
         let receiver = testing::bot(&history, "RunStage");
         write(&history, |ctx| {
-            command(ctx, Some(&sender), "*", Command::Seed)?.unwrap();
+            command(ctx, Some(&sender), "*", Command::Upsert(render_draft()))?.unwrap();
             super::super::rules::send(ctx, &sender, None, super::super::rules::Kind::Ask, "RunStage",
                 "Please check this failed request.", "command")?.unwrap();
             let id: i64 = ctx.db.query_row("SELECT id FROM bot_outbox WHERE cause='message'", [], |row| row.get(0))?;
             assert!(for_outbox(ctx.db, &receiver.id, id)?.is_empty());
-            ctx.db.execute("UPDATE bot_outbox SET playbook_retry_error='HTTP 401 from runstage.dev' WHERE id=?1", [id])?;
+            ctx.db.execute("UPDATE bot_outbox SET playbook_retry_error='HTTP 401 from render.example.com' WHERE id=?1", [id])?;
             let text = for_outbox(ctx.db, &receiver.id, id)?;
-            assert!(text.starts_with("[Matched Playbook: runstage-render-clip | unverified]"));
+            assert!(text.starts_with("[Matched Playbook: render-clip | unverified]"));
             assert!(text.contains("[STALE PLAYBOOK — last verified never"));
+            // An exact error tag matches on its own too.
+            let tagged = match_at(ctx.db, &receiver.id, "Try it again", &["http:401:render.example.com".into()], ctx.now)?;
+            assert!(tagged.starts_with("[Matched Playbook: render-clip | "), "{tagged}");
             Ok(())
         }).unwrap();
     }
@@ -709,7 +769,7 @@ mod tests {
         let bot = testing::bot(&history, "Jarvis");
         write(&history, |ctx| {
             for i in 0..4 {
-                let mut draft = seeds().into_iter().next().unwrap();
+                let mut draft = render_draft();
                 draft.slug = format!("render-{i}");
                 if i < 2 {
                     draft.body_md.push_str(&"x".repeat(MAX_BODY - draft.body_md.len()));
@@ -726,7 +786,7 @@ mod tests {
             assert!(!matched.contains("render-1"));
             assert!(matched.contains("render-2"));
             assert!(!matched.contains("render-3"));
-            let mut bad = seeds().into_iter().next().unwrap();
+            let mut bad = render_draft();
             bad.body_md.push_str(&"x".repeat(3072));
             assert!(command(ctx, Some(&bot), &bot.id, Command::Upsert(bad))?.is_err());
             Ok(())
@@ -974,15 +1034,16 @@ mod tests {
                 triggers: Triggers { always: true, ..Triggers::default() },
                 priority: 90,
                 stale_after_d: 14,
-                body_md: "Never ask Konrad for 2FA before checking Vault.".into(),
+                body_md: "Never ask the person for 2FA before checking Vault.".into(),
             };
             command(ctx, Some(&receiver), &receiver.id, Command::Upsert(standing))?.unwrap();
             command(ctx, Some(&sender), "*", Command::Seed)?.unwrap();
+            command(ctx, Some(&sender), "*", Command::Upsert(render_draft()))?.unwrap();
 
             // Tell message (o.message IS NOT NULL, m.kind='tell')
             super::super::rules::send(
                 ctx, &sender, None, super::super::rules::Kind::Tell, "Operator",
-                "Heads up: render a clip on RunStage soon.", "command",
+                "Heads up: render a clip soon.", "command",
             )?.unwrap();
             let tell_id: i64 = ctx.db.query_row(
                 "SELECT id FROM bot_outbox WHERE bot=?1 AND cause='message' ORDER BY id DESC LIMIT 1",
@@ -990,11 +1051,11 @@ mod tests {
             )?;
             let tell_injected = for_outbox(ctx.db, &receiver.id, tell_id)?;
             assert!(tell_injected.contains("(always-2fa)"), "{tell_injected}");
-            assert!(tell_injected.contains("[Matched Playbook: runstage-render-clip"), "{tell_injected}");
+            assert!(tell_injected.contains("[Matched Playbook: render-clip"), "{tell_injected}");
 
             // Non-message causes (o.message IS NULL): checkin, notice (mission/trigger/todo/goal), outcome.
             for (cause, body) in [
-                ("checkin", "Scheduled check-in: inspect RunStage queue."),
+                ("checkin", "Scheduled check-in: inspect the clip render queue."),
                 ("notice", "Mission beat: check Browser Box sign-in."),
                 ("outcome", "Work outcome: completed background check."),
                 ("note", "Trigger event fired for routine sync."),
@@ -1009,10 +1070,10 @@ mod tests {
                 assert!(injected.starts_with(STANDING_RULES_LEAD), "cause={cause}: {injected}");
                 assert!(injected.contains("(always-2fa)"), "cause={cause}: {injected}");
                 if cause == "checkin" {
-                    assert!(injected.contains("[Matched Playbook: runstage-render-clip"), "{injected}");
+                    assert!(injected.contains("[Matched Playbook: render-clip"), "{injected}");
                 }
                 if cause == "notice" {
-                    assert!(injected.contains("[Matched Playbook: operator-browser-box-auth"), "{injected}");
+                    assert!(injected.contains("[Matched Playbook: browser-box-sign-in"), "{injected}");
                 }
             }
             Ok(())

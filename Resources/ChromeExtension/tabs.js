@@ -1,6 +1,6 @@
 // The bot's tabs: only the tabs of the "SwarmHub · <bot>" tab group are ever attached with chrome.debugger,
 // listed, or have their events forwarded. Every operation re-checks the tab's group at call time, because
-// Konrad can drag a tab out of the group (or rename the group) at any moment.
+// the person can drag a tab out of the group (or rename the group) at any moment.
 //
 // The attach and the command/event forwarding are ported from the Playwright MCP Bridge extension,
 // `extension/src/relayConnection.ts` in https://github.com/microsoft/playwright-mcp (commit
@@ -234,7 +234,7 @@ export function createTabs({ chrome, send }) {
     sendState();
   }
 
-  /// A woken worker starts in the Pause state Konrad left it in, and lets go of any debugger it left attached
+  /// A woken worker starts in the Pause state the person left it in, and lets go of any debugger it left attached
   /// before it slept (it no longer knows those tabs). Detaching only ever affects this extension's own
   /// sessions; other debuggers' tabs answer an error, which is ignored.
   async function restore() {
