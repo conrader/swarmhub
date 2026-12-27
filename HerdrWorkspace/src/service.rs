@@ -35,8 +35,9 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -70,6 +71,8 @@ const CARRIED: [&str; 14] = [
 /// Herdr's own releases, and the signature every macOS build of Herdr Core from there carries.
 const CORE_RELEASES: &str = "https://releases.herdr.dev";
 const CORE_SIGNED_BY: &str = "identifier \"dev.herdr.core\" and anchor apple generic and certificate leaf[subject.OU] = \"2W9652Q7QR\"";
+/// Where a check serves releases of its own from.
+const LOCAL_RELEASES: &str = "http://127.0.0.1:";
 const CORE_BUNDLE: &str = "Herdr Core.app";
 const MAX_CORE: usize = 256 * 1024 * 1024;
 
@@ -593,8 +596,74 @@ fn joined(folders: &[PathBuf]) -> String {
 
 // MARK: Herdr Core
 
-fn hc(folders: &[PathBuf]) -> Option<PathBuf> {
-    find("hc", folders).or_else(|| find("herdr-core", folders))
+/// Every command in the folders under one of Herdr Core's names, in the order they are tried.
+fn core_candidates(folders: &[PathBuf]) -> Vec<PathBuf> {
+    ["hc", "herdr-core"]
+        .iter()
+        .flat_map(|name| folders.iter().map(move |folder| folder.join(name)))
+        .filter(|path| executable(path))
+        .collect()
+}
+
+/// Herdr Core's command, and the commands passed over on the way to it: other programs can be called `hc` too.
+#[derive(Debug, Default, PartialEq)]
+struct CoreSearch {
+    found: Option<PathBuf>,
+    skipped: Vec<PathBuf>,
+}
+
+fn search_core(folders: &[PathBuf], trusted: impl Fn(&Path) -> bool) -> CoreSearch {
+    let mut search = CoreSearch::default();
+    for path in core_candidates(folders) {
+        if trusted(&path) {
+            search.found = Some(path);
+            break;
+        }
+        search.skipped.push(path);
+    }
+    search
+}
+
+fn skipped_core(path: &Path) -> String {
+    format!("Skipped {}: it is not signed by Herdr.", path.display())
+}
+
+pub(crate) fn hc(folders: &[PathBuf]) -> Option<PathBuf> {
+    search_core(folders, trusted_core).found
+}
+
+/// Whether a command with Herdr Core's name is Herdr Core. Only macOS builds carry a signature to tell by.
+fn trusted_core(path: &Path) -> bool {
+    // An explicitly supplied service PATH also supports development tools and smoke-test stand-ins.
+    if env::consts::OS != "macos" || setting(PATH_ENV).is_some() {
+        return true;
+    }
+    path.canonicalize()
+        .is_ok_and(|real| signed_core(&real, &core_requirement(&core_releases())))
+}
+
+/// `matches_core_signature`, remembered while the file stays the same: the running server asks often. A refusal is
+/// asked again after a minute, because a Core that is just being updated can fail once.
+fn signed_core(path: &Path, requirement: &str) -> bool {
+    type Seen = (std::time::SystemTime, u64, u64);
+    static CHECKED: Mutex<BTreeMap<PathBuf, (Seen, bool, Instant)>> = Mutex::new(BTreeMap::new());
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let seen: Seen = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), meta.ino());
+    let known = CHECKED.lock().unwrap_or_else(|lock| lock.into_inner()).get(path).copied();
+    if let Some((then, signed, at)) = known
+        && then == seen
+        && (signed || at.elapsed() < Duration::from_secs(60))
+    {
+        return signed;
+    }
+    let signed = matches_core_signature(path, requirement);
+    CHECKED
+        .lock()
+        .unwrap_or_else(|lock| lock.into_inner())
+        .insert(path.to_owned(), (seen, signed, Instant::now()));
+    signed
 }
 
 fn words(words: &[&str]) -> Vec<String> {
@@ -752,11 +821,8 @@ async fn install_core(home: &Path) -> Result<(String, PathBuf), Stop> {
             "Herdr Core is not installed. Install it with Herdr's own installer (curl -fsSL https://releases.herdr.dev/core/install.sh | sh), then try again.",
         ));
     }
-    let releases = setting("HERDR_RELEASES_URL")
-        .and_then(|value| value.into_string().ok())
-        .unwrap_or_else(|| CORE_RELEASES.into());
-    let own = releases.trim_end_matches('/') == CORE_RELEASES;
-    if !(own || releases.starts_with("http://127.0.0.1:")) {
+    let releases = core_releases();
+    if releases.trim_end_matches('/') != CORE_RELEASES && !releases.starts_with(LOCAL_RELEASES) {
         return Err(Stop::new(
             "core_download",
             "HERDR_RELEASES_URL must be Herdr's own releases, or http on 127.0.0.1 for a check.",
@@ -815,14 +881,8 @@ async fn install_core(home: &Path) -> Result<(String, PathBuf), Stop> {
     if !executable(&program) {
         return Err(broken("this release has no Herdr Core app in it"));
     }
-    // Herdr's own releases are signed by Herdr's Apple team, and nothing of them runs before that is checked.
-    // A check's local folder holds an ad-hoc build, which must still be an intact one with Herdr Core's name.
-    let requirement = if own {
-        format!("={CORE_SIGNED_BY}")
-    } else {
-        "=identifier \"dev.herdr.core\"".to_owned()
-    };
-    if !matches_core_signature(&bundle, &requirement) {
+    // Nothing of a release runs before its signature is checked.
+    if !matches_core_signature(&bundle, &core_requirement(&releases)) {
         return Err(Stop::new(
             "core_signature",
             "The Herdr Core download is not signed by Herdr, so it was not installed.",
@@ -850,6 +910,55 @@ async fn install_core(home: &Path) -> Result<(String, PathBuf), Stop> {
         let _ = std::os::unix::fs::symlink("herdr-core", &short);
     }
     Ok((version, installed))
+}
+
+fn core_releases() -> String {
+    setting("HERDR_RELEASES_URL")
+        .and_then(|value| value.into_string().ok())
+        .unwrap_or_else(|| CORE_RELEASES.into())
+}
+
+/// Herdr's own releases are signed by Herdr's Apple team. A check's local folder holds an ad-hoc build, which must
+/// still be an intact one with Herdr Core's name.
+fn core_requirement(releases: &str) -> String {
+    if releases.starts_with(LOCAL_RELEASES) {
+        "=identifier \"dev.herdr.core\"".to_owned()
+    } else {
+        format!("={CORE_SIGNED_BY}")
+    }
+}
+
+/// Finds Herdr Core in the folders, or installs SwarmHub's own copy when no command there is Herdr's. Returns its
+/// full path and what was done, one sentence each. The copy's folder is added to `folders`.
+async fn settle_core(
+    folders: &mut Vec<PathBuf>,
+    trusted: impl Fn(&Path) -> bool,
+    install: impl AsyncFnOnce() -> Result<(String, PathBuf), Stop>,
+) -> Result<(PathBuf, Vec<String>), Stop> {
+    let search = search_core(folders, &trusted);
+    let mut did: Vec<String> = search.skipped.iter().map(|path| skipped_core(path)).collect();
+    if let Some(core) = search.found {
+        return Ok((core, did));
+    }
+    let (version, installed) = install().await?;
+    // Without this the service would wait for a Core that it does not accept.
+    if !trusted(&installed) {
+        return Err(Stop::new(
+            "core_signature",
+            format!(
+                "Herdr Core was downloaded, but the command at {} is not signed by Herdr. Move that file away and try again.",
+                installed.display()
+            ),
+        ));
+    }
+    did.push(format!("Installed Herdr Core {version}."));
+    // Herdr Core's command is in a folder of its own choosing: look there too from now on, and nowhere new.
+    if let Some(folder) = installed.parent().map(Path::to_path_buf)
+        && !folders.contains(&folder)
+    {
+        folders.push(folder);
+    }
+    Ok((installed, did))
 }
 
 fn matches_core_signature(path: &Path, requirement: &str) -> bool {
@@ -1386,7 +1495,7 @@ fn look(places: &Places, asked: &Asked, folders: &[PathBuf]) -> Value {
         .port
         .or_else(|| job_port(&job))
         .unwrap_or(DEFAULT_PORT);
-    let hc = hc(folders);
+    let CoreSearch { found: hc, skipped } = search_core(folders, trusted_core);
     let socket = core_socket_here(&places.home);
     json!({
         "version": update::VERSION,
@@ -1398,7 +1507,7 @@ fn look(places: &Places, asked: &Asked, folders: &[PathBuf]) -> Value {
         "service": {"installed": installed, "loaded": state.is_some(), "pid": state.flatten(),
                     "answers": answers(port), "label": asked.label, "job": job, "log": places.log()},
         "core": {"installed": hc.is_some(), "path": hc, "version": hc.as_deref().and_then(core_version),
-                 "running": core_listens(&socket), "socket": socket},
+                 "running": core_listens(&socket), "socket": socket, "skipped": skipped},
         "programs": ai_programs(places, folders),
         "access_key": fs::read_to_string(&places.token).is_ok_and(|token| valid_token(token.trim())),
         "access_key_file": places.token,
@@ -1429,33 +1538,9 @@ async fn install(places: &Places, asked: &Asked) -> Result<Value, Stop> {
         Err(why) => return Err(Stop::failed(format!("Could not verify workspace roots in {}: {why}", job.display()))),
     }
     let port = asked.port.unwrap_or(DEFAULT_PORT);
-    let mut did: Vec<String> = Vec::new();
     let mut folders = search_folders(&places.home);
-    if let Some(core) = hc(&folders) {
-        // An explicitly supplied service PATH also supports development tools and smoke-test stand-ins.
-        if setting("SWARMHUB_SERVICE_PATH").is_none()
-            && !core
-                .canonicalize()
-                .is_ok_and(|path| matches_core_signature(&path, &format!("={CORE_SIGNED_BY}")))
-        {
-            return Err(Stop::new(
-                "core_signature",
-                format!(
-                    "The Herdr Core command at {} could not be verified. Reinstall Herdr Core and try again.",
-                    core.display()
-                ),
-            ));
-        }
-    } else {
-        let (version, installed) = install_core(&places.home).await?;
-        did.push(format!("Installed Herdr Core {version}."));
-        // Herdr Core's command is in a folder of its own choosing: look there too from now on, and nowhere new.
-        if let Some(folder) = installed.parent().map(Path::to_path_buf)
-            && !folders.contains(&folder)
-        {
-            folders.push(folder);
-        }
-    }
+    let (_, mut did) =
+        settle_core(&mut folders, trusted_core, async || install_core(&places.home).await).await?;
     // Leave any existing service alone until the Core download and verification have completed.
     unload(&asked.label);
     if !port_free(port) {
@@ -2132,6 +2217,28 @@ async fn browser(
     said.map_err(Stop::failed)
 }
 
+/// The Vault key file of a server that has no Keychain and was given no key (`SWARMHUB_VAULT_KEY_FILE`): beside the
+/// access key, made at the first start and never replaced. `None` leaves Vault as it was configured, or off.
+fn own_vault_key(places: &Places, os: &str, configured: Option<OsString>) -> Option<PathBuf> {
+    if os == "macos" || configured.is_some() {
+        return None;
+    }
+    let file = places.token.with_file_name("vault-key");
+    match crate::vault::ensure_key(&file, &places.data.join("workspace.sqlite3")) {
+        Ok(made) => {
+            if made {
+                eprintln!("Made the Vault key at {}. Keep a copy of it.", file.display());
+            }
+            Some(file)
+        }
+        // The rest of the workspace works without Vault.
+        Err(why) => {
+            eprintln!("Vault is off: {why} (key file {})", file.display());
+            None
+        }
+    }
+}
+
 /// `swarmhub-herdr service run`: gives this process everything the server reads from its environment, with Herdr
 /// Core running, and returns for the server to start. It waits while Herdr Core is not installed, so that
 /// installing it is all it takes.
@@ -2144,7 +2251,13 @@ pub(crate) fn prepare_run() -> Result<(), Failed> {
     let socket = core_socket_here(&places.home);
     let mut told = false;
     let hc = loop {
-        if let Some(hc) = hc(&folders) {
+        let search = search_core(&folders, trusted_core);
+        if !told {
+            for path in &search.skipped {
+                eprintln!("{}", skipped_core(path));
+            }
+        }
+        if let Some(hc) = search.found {
             break hc;
         }
         if core_listens(&socket) {
@@ -2161,12 +2274,16 @@ pub(crate) fn prepare_run() -> Result<(), Failed> {
     if !hc.as_os_str().is_empty() {
         start_core(&hc, &socket, &path).map_err(|stop| stop.message)?;
     }
+    let vault_key = own_vault_key(&places, env::consts::OS, setting(crate::vault::KEY_FILE));
     // SAFETY: the server has not started yet, and nothing else in this process reads the environment meanwhile.
     unsafe {
         env::set_var("PATH", &path);
         env::set_var(AGENT_PATH_ENV, &path);
         env::set_var("SWARMHUB_ACCESS_TOKEN", token);
         env::set_var("HC_SOCKET", &socket);
+        if let Some(file) = vault_key {
+            env::set_var(crate::vault::KEY_FILE, file);
+        }
         if setting("SWARMHUB_AGENT_CWD").is_none() {
             env::set_var("SWARMHUB_AGENT_CWD", &places.agents);
         }
@@ -2384,6 +2501,109 @@ mod tests {
         fs::write(&file, override_json).unwrap();
         assert!(!install_catalog(&file, &["swarmhub-opencode"]).unwrap());
         assert_eq!(fs::read_to_string(file).unwrap(), override_json);
+    }
+
+    /// A program at `<root>/<path>`, whatever it is.
+    fn program(root: &Path, path: &str) -> PathBuf {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        file
+    }
+
+    #[test]
+    fn another_program_called_hc_is_passed_over_for_herdr_core() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = [root.path().join("brew"), root.path().join("home/.local/bin")];
+        let decoy = program(root.path(), "brew/hc");
+        let trusted = |path: &Path| path.starts_with(root.path().join("home"));
+        assert_eq!(search_core(&folders, trusted), CoreSearch { found: None, skipped: vec![decoy.clone()] });
+        // Core's longer name is found behind the other program, and its short one before that.
+        let core = program(root.path(), "home/.local/bin/herdr-core");
+        assert_eq!(search_core(&folders, trusted), CoreSearch { found: Some(core), skipped: vec![decoy.clone()] });
+        let short = program(root.path(), "home/.local/bin/hc");
+        assert_eq!(search_core(&folders, trusted), CoreSearch { found: Some(short), skipped: vec![decoy.clone()] });
+        // Without anything to tell by, the first one is used, as on Linux.
+        assert_eq!(search_core(&folders, |_| true), CoreSearch { found: Some(decoy.clone()), skipped: vec![] });
+        // A file that cannot run is no candidate.
+        fs::set_permissions(&decoy, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(search_core(&folders, trusted).skipped.is_empty());
+    }
+
+    #[tokio::test]
+    async fn setup_installs_its_own_core_when_only_an_unverified_hc_is_there() {
+        let root = tempfile::tempdir().unwrap();
+        let decoy = program(root.path(), "brew/hc");
+        let own = root.path().join("home/.local/bin/herdr-core");
+        let trusted = |path: &Path| path == own;
+        let mut folders = vec![root.path().join("brew")];
+        let (core, did) = settle_core(&mut folders, trusted, async || {
+            Ok(("1.2.3".into(), program(root.path(), "home/.local/bin/herdr-core")))
+        }).await.unwrap();
+        assert_eq!(core, own);
+        assert_eq!(did, [skipped_core(&decoy), "Installed Herdr Core 1.2.3.".to_owned()]);
+        assert!(did[0].contains(&decoy.display().to_string()));
+        // The other program stays first on the PATH and untouched; Core is found by its full path from now on.
+        assert_eq!(folders, [root.path().join("brew"), root.path().join("home/.local/bin")]);
+        assert!(executable(&decoy));
+        assert_eq!(search_core(&folders, trusted).found, Some(own.clone()));
+        // Setting up again installs nothing.
+        let (core, did) = settle_core(&mut folders, trusted, async || panic!("installed again")).await.unwrap();
+        assert_eq!((core, did), (own.clone(), vec![skipped_core(&decoy)]));
+    }
+
+    #[tokio::test]
+    async fn setup_stops_when_core_cannot_be_installed_or_verified() {
+        let root = tempfile::tempdir().unwrap();
+        program(root.path(), "brew/hc");
+        let mut folders = vec![root.path().join("brew")];
+        let stop = settle_core(&mut folders, |_| false, async || Err(Stop::new("core_download", "offline"))).await.unwrap_err();
+        assert_eq!(stop.kind, "core_download");
+        let installed = program(root.path(), "bin/herdr-core");
+        let stop = settle_core(&mut folders, |_| false, async || Ok(("1.2.3".into(), installed.clone()))).await.unwrap_err();
+        assert_eq!(stop.kind, "core_signature");
+        assert!(stop.message.contains(&installed.display().to_string()));
+        assert_eq!(folders, [root.path().join("brew")]);
+    }
+
+    #[test]
+    fn only_a_checks_own_releases_may_hold_an_unsigned_core() {
+        for releases in [CORE_RELEASES, "https://releases.herdr.dev/", "https://example.com", "http://127.0.0.1.example.com:80"] {
+            assert_eq!(core_requirement(releases), format!("={CORE_SIGNED_BY}"), "{releases}");
+        }
+        assert!(!core_requirement("http://127.0.0.1:4000").contains("2W9652Q7QR"));
+    }
+
+    #[test]
+    fn a_script_called_hc_does_not_have_herdrs_signature() {
+        let root = tempfile::tempdir().unwrap();
+        let decoy = program(root.path(), "hc");
+        let requirement = core_requirement(CORE_RELEASES);
+        assert!(!signed_core(&decoy, &requirement) && !signed_core(&decoy, &requirement));
+        assert!(!signed_core(&root.path().join("missing"), &requirement));
+    }
+
+    #[test]
+    fn a_server_without_a_keychain_gets_a_vault_key_of_its_own_once() {
+        let root = tempfile::tempdir().unwrap();
+        let places = places(root.path());
+        let file = root.path().join("config/swarmhub-herdr/vault-key");
+        // A Mac has its Keychain, and a configured key is the person's own choice.
+        assert_eq!(own_vault_key(&places, "macos", None), None);
+        assert_eq!(own_vault_key(&places, "linux", Some("/keys/mine".into())), None);
+        assert!(!file.exists());
+
+        assert_eq!(own_vault_key(&places, "linux", None), Some(file.clone()));
+        let key = fs::read_to_string(&file).unwrap();
+        assert!(valid_token(key.trim()));
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(own_vault_key(&places, "linux", None), Some(file.clone()));
+        assert_eq!(fs::read_to_string(&file).unwrap(), key);
+        // A key file that cannot be used turns Vault off, not the server, and stays as it is.
+        fs::write(&file, "something else\n").unwrap();
+        assert_eq!(own_vault_key(&places, "linux", None), None);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "something else\n");
     }
 
     #[test]

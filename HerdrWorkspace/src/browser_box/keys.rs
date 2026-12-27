@@ -615,10 +615,13 @@ fn resolve_encryption_key(
             }
         }
     };
-    let subkey = derive_subkey(&master_bytes);
-    let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, &subkey)
-        .map_err(|_| "Could not initialize browser keys cipher.".to_string())?;
-    Ok(aead::LessSafeKey::new(unbound))
+    cipher(&master_bytes)
+}
+
+fn cipher(master: &[u8; 32]) -> Result<aead::LessSafeKey, String> {
+    aead::UnboundKey::new(&aead::AES_256_GCM, &derive_subkey(master))
+        .map(aead::LessSafeKey::new)
+        .map_err(|_| "Could not initialize browser keys cipher.".to_string())
 }
 
 fn store_aad(bot: &str) -> String {
@@ -675,14 +678,26 @@ fn decrypt_envelope(
         .map_err(|_| "Could not decrypt browser keys store.".to_string())?;
     let key = resolve_encryption_key(data, vault_key_override, false)?;
     let aad = store_aad(bot);
-    let plaintext = key
-        .open_in_place(
+    let mut sealed = ct.clone();
+    let open = |key: aead::LessSafeKey, ct: &mut Vec<u8>| {
+        key.open_in_place(
             aead::Nonce::assume_unique_for_key(nonce_bytes),
             aead::Aad::from(aad.as_bytes()),
-            &mut ct,
+            ct,
         )
-        .map_err(|_| "Could not decrypt browser keys store.".to_string())?;
-    serde_json::from_slice::<BotKeysStore>(plaintext)
+        .map(|plaintext| plaintext.to_vec())
+        .map_err(|_| "Could not decrypt browser keys store.".to_string())
+    };
+    let plaintext = match open(key, &mut ct) {
+        Ok(plaintext) => plaintext,
+        // A store saved before the workspace had a vault key is sealed with the browser keys' own key until its
+        // next save.
+        Err(why) => {
+            let own = read_hex_key_file(&master_key_path(data)).and_then(|raw| cipher(&raw)).map_err(|_| why)?;
+            open(own, &mut sealed)?
+        }
+    };
+    serde_json::from_slice::<BotKeysStore>(&plaintext)
         .map_err(|_| "Could not parse decrypted browser keys store.".to_string())
 }
 

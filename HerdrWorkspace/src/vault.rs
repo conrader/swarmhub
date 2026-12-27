@@ -13,12 +13,12 @@ use ring::{
     aead, digest,
     rand::{SecureRandom, SystemRandom},
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::OpenOptions,
-    io::Read,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::Path as FilePath,
     sync::Arc,
 };
@@ -53,6 +53,77 @@ const DISABLED: ApiError = ApiError::Conflict("Configure a vault key on the work
 const CHANGED: ApiError = ApiError::Conflict("This entry changed. Reopen it before trying again.");
 const MASTER_HINT: &str = "The vault key file must contain 64 hexadecimal characters.";
 const SECRET_LIMIT: usize = 4096;
+
+fn read_key(path: &FilePath) -> Result<[u8; 32], &'static str> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| "Could not read the vault key file.")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "Could not inspect the vault key file.")?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err("Use a private regular file for the vault key (mode 0600).");
+    }
+    let mut input = String::new();
+    file.take(67)
+        .read_to_string(&mut input)
+        .map_err(|_| MASTER_HINT)?;
+    if input.len() > 66 {
+        return Err(MASTER_HINT);
+    }
+    let input = input.trim_end_matches(['\r', '\n']);
+    if input.len() != 64 || !input.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(MASTER_HINT);
+    }
+    let mut raw = [0; 32];
+    for (i, byte) in raw.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&input[i * 2..i * 2 + 2], 16).map_err(|_| MASTER_HINT)?;
+    }
+    Ok(raw)
+}
+
+/// Makes the key file at `path` when there is none, and checks the one that is there; true when it was made now. A
+/// key file is never replaced, and none is made for a vault that was saved with a key that is missing here: a new
+/// key could not open it.
+pub(crate) fn ensure_key(path: &FilePath, journal: &FilePath) -> Result<bool, String> {
+    let kept = || read_key(path).map(|_| false).map_err(str::to_owned);
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return kept(),
+        Err(why) if why.kind() == ErrorKind::NotFound => {}
+        Err(why) => return Err(format!("Could not inspect the vault key file: {why}.")),
+    }
+    let unreadable = |why: &dyn std::fmt::Display| format!("Could not read the saved vault: {why}.");
+    if journal.try_exists().map_err(|why| unreadable(&why))? && saved_with_a_key(journal).map_err(|why| unreadable(&why))? {
+        return Err(format!("The saved vault needs the key it was made with. Set {KEY_FILE} to that key file."));
+    }
+    let unwritable = |why: std::io::Error| format!("Could not save the vault key file: {why}.");
+    let folder = path.parent().ok_or("The vault key file needs a folder.")?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder).map_err(unwritable)?;
+    let mut raw = [0u8; 32];
+    SystemRandom::new().fill(&mut raw).map_err(|_| "This computer gave no random numbers for the vault key.")?;
+    let hex: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+    // The file is complete and private before it has its name, and takes the name only while nothing else has it.
+    let mut draft = tempfile::NamedTempFile::new_in(folder).map_err(unwritable)?;
+    draft.as_file().set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(unwritable)?;
+    writeln!(draft, "{hex}").and_then(|()| draft.as_file().sync_all()).map_err(unwritable)?;
+    match draft.persist_noclobber(path) {
+        Ok(_) => {}
+        Err(lost) if lost.error.kind() == ErrorKind::AlreadyExists => return kept(),
+        Err(lost) => return Err(unwritable(lost.error)),
+    }
+    std::fs::File::open(folder).and_then(|folder| folder.sync_all()).map_err(unwritable)?;
+    Ok(true)
+}
+
+/// Whether the journal holds a vault that was sealed with some key.
+fn saved_with_a_key(journal: &FilePath) -> rusqlite::Result<bool> {
+    let db = Connection::open_with_flags(journal, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let has = |query| db.query_row(query, [], |row| row.get::<_, bool>(0));
+    Ok(has("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='vault_key')")?
+        && has("SELECT EXISTS(SELECT 1 FROM vault_key)")?)
+}
 
 impl Vault {
     #[cfg(test)]
@@ -93,32 +164,7 @@ impl Vault {
     }
 
     pub(crate) fn from_file(path: &FilePath, journal: &FilePath) -> Result<Self, Box<dyn std::error::Error>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|_| "Could not read the vault key file.")?;
-        let metadata = file
-            .metadata()
-            .map_err(|_| "Could not inspect the vault key file.")?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
-            return Err("Use a private regular file for the vault key (mode 0600).".into());
-        }
-        let mut input = String::new();
-        file.take(67)
-            .read_to_string(&mut input)
-            .map_err(|_| MASTER_HINT)?;
-        if input.len() > 66 {
-            return Err(MASTER_HINT.into());
-        }
-        let input = input.trim_end_matches(['\r', '\n']);
-        if input.len() != 64 || !input.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err(MASTER_HINT.into());
-        }
-        let mut raw = [0; 32];
-        for (i, byte) in raw.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&input[i * 2..i * 2 + 2], 16).map_err(|_| MASTER_HINT)?;
-        }
+        let raw = read_key(path)?;
         let fingerprint = digest::digest(&digest::SHA256, &raw);
         let key = aead::UnboundKey::new(&aead::AES_256_GCM, &raw).map_err(|_| MASTER_HINT)?;
         let backend = Backend::File(Arc::new(aead::LessSafeKey::new(key)), grant_keys::Directory::beside(path));
@@ -997,6 +1043,70 @@ mod tests {
         body.bot = "owner".into();
         db.execute("UPDATE journal SET state='pending' WHERE id=?",[id]).unwrap();
         assert!(!recovery_owner(&db,&key,&body).unwrap());
+    }
+
+    fn mode(path: &FilePath) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_missing_key_file_is_made_private_and_random() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("config/one/vault-key"), dir.path().join("config/two/vault-key"));
+        let journal = dir.path().join("workspace.sqlite3");
+        assert_eq!(ensure_key(&one, &journal), Ok(true));
+        assert_eq!(ensure_key(&two, &journal), Ok(true));
+        assert_eq!((mode(&one), mode(one.parent().unwrap())), (0o600, 0o700));
+        assert_ne!(read_key(&one).unwrap(), read_key(&two).unwrap());
+        assert_ne!(read_key(&one).unwrap(), [0; 32]);
+        // Nothing but the key is left in its folder, and no journal was made by looking for one.
+        assert_eq!(std::fs::read_dir(one.parent().unwrap()).unwrap().count(), 1);
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn a_key_file_that_is_there_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, journal) = (dir.path().join("vault-key"), dir.path().join("workspace.sqlite3"));
+        let write = |text: &str, mode: u32| {
+            std::fs::write(&key, text).unwrap();
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mine = "ab".repeat(32);
+        write(&mine, 0o600);
+        assert_eq!(ensure_key(&key, &journal), Ok(false));
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), mine);
+        // Not even one that cannot be used: open to others, cut short, or empty.
+        for (text, permissions) in [(mine.as_str(), 0o644), ("abcd", 0o600), ("", 0o600)] {
+            write(text, permissions);
+            assert!(ensure_key(&key, &journal).is_err());
+            assert_eq!((std::fs::read_to_string(&key).unwrap().as_str(), mode(&key)), (text, permissions));
+        }
+        // Nor a link, even one that leads nowhere.
+        std::fs::remove_file(&key).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), &key).unwrap();
+        assert!(ensure_key(&key, &journal).is_err());
+        assert!(std::fs::symlink_metadata(&key).unwrap().is_symlink() && !dir.path().join("gone").exists());
+    }
+
+    #[test]
+    fn a_made_key_opens_the_vault_again_and_a_lost_one_is_not_made_anew() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let history = History::open_at(dir.path()).unwrap();
+        let key = dir.path().join("config/vault-key");
+        // The journal of a workspace that never used Vault does not stand in the way.
+        assert_eq!(ensure_key(&key, history.file()), Ok(true));
+        let vault = Vault::from_file(&key, history.file()).unwrap();
+        vault.put_connector(&history, "Example", "synthetic-secret-fixture".into()).unwrap();
+        assert_eq!(ensure_key(&key, history.file()), Ok(false));
+        let again = Vault::from_file(&key, history.file()).unwrap();
+        assert_eq!(again.lookup(&history, "Example").unwrap().as_deref(), Some("synthetic-secret-fixture"));
+        std::fs::remove_file(&key).unwrap();
+        assert!(ensure_key(&key, history.file()).unwrap_err().contains(KEY_FILE));
+        assert!(!key.exists());
     }
 
     #[test]

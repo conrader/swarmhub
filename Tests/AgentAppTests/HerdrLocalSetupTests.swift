@@ -72,6 +72,28 @@ private let statusJSON = #"""
     await #expect(throws: HerdrLocalFailure.self) { _ = try await service.status() }
 }
 
+@Test func anotherProgramCalledHcIsNotTakenForHerdrCore() throws {
+    let files = FileManager.default
+    let home = files.temporaryDirectory.appendingPathComponent("core-\(UUID().uuidString)")
+    defer { try? files.removeItem(at: home) }
+    let bin = home.appendingPathComponent(".local/bin"), app = home.appendingPathComponent("Herdr Core.app/Contents/MacOS")
+    for folder in [bin, app] { try files.createDirectory(at: folder, withIntermediateDirectories: true) }
+    func program(_ url: URL) { #expect(files.createFile(atPath: url.path, contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: 0o755])) }
+    let service = HerdrLocalService(home: home.path)
+    let own = bin.appendingPathComponent("herdr-core"), short = bin.appendingPathComponent("hc")
+    #expect(!service.hasCore && service.corePath == own.path)
+    program(short)
+    #expect(!service.hasCore && service.corePath == own.path)
+    // SwarmHub's own copy next to it is the one used.
+    program(own)
+    #expect(service.hasCore && service.corePath == own.path)
+    // Herdr's installer can leave only the short name, as a link to Core's program.
+    try files.removeItem(at: own); try files.removeItem(at: short)
+    program(app.appendingPathComponent("herdr-core"))
+    try files.createSymbolicLink(at: short, withDestinationURL: app.appendingPathComponent("herdr-core"))
+    #expect(service.hasCore && service.corePath == short.path)
+}
+
 @Test func aRescanReplacesTheInventoryAndRetainsTheSetupReceipt() throws {
     var installed: HerdrLocalReport = try HerdrLocalService.answer(Data(statusJSON.utf8))
     installed.firstTime = [.init(id: "one", done: true)]

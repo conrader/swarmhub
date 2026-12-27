@@ -798,6 +798,36 @@ fn tampered_ciphertext_wrong_key_and_cross_bot_swap_fail_cleanly() {
 }
 
 #[test]
+fn stores_from_before_the_vault_key_still_open_and_move_to_it_on_the_next_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let passkey = |id: &str| StoredPasskey {
+        id: id.into(),
+        rp_id: "example.com".into(),
+        user_handle: None,
+        user_name: None,
+        private_key: "FIXTURE_KEY".into(),
+        is_resident_key: true,
+        sign_count: 1,
+        created_at_ms: 1_000,
+        last_used_at_ms: None,
+    };
+    // Saved with the browser keys' own key, before the workspace had a vault key.
+    upsert_passkey(data, "ana", passkey("before")).unwrap();
+    let vault_key = data.join("vault-key");
+    assert_eq!(crate::vault::ensure_key(&vault_key, &data.join("workspace.sqlite3")), Ok(true));
+    assert_eq!(load_checked_with_key_file(data, "ana", Some(&vault_key)).unwrap().passkeys.len(), 1);
+
+    update_store_with_key_file(data, "ana", Some(&vault_key), |store| {
+        store.passkeys.push(passkey("after"));
+        Ok((true, ()))
+    })
+    .unwrap();
+    fs::remove_file(master_key_path(data)).unwrap();
+    assert_eq!(load_checked_with_key_file(data, "ana", Some(&vault_key)).unwrap().passkeys.len(), 2);
+}
+
+#[test]
 fn cdp_coordinator_falls_back_on_filter_and_add_credential_user_name_errors() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();

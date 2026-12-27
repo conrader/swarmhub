@@ -62,10 +62,18 @@ struct HerdrLocalService: Sendable {
     private func path(_ relative: String) -> String { (home as NSString).appendingPathComponent(relative) }
     var programPath: String { path(".local/bin/swarmhub-herdr") }
     var isPlaced: Bool { FileManager.default.isExecutableFile(atPath: programPath) }
-    /// Herdr Core's command is where Herdr's own installer puts it, so setting up need not fetch it.
-    var hasCore: Bool { ["hc", "herdr-core"].contains { FileManager.default.isExecutableFile(atPath: path(".local/bin/\($0)")) } }
+    /// Herdr Core's command where Herdr's own installer puts it. Other programs can be called `hc` too, so that name
+    /// counts only when it leads to Herdr Core's program. The service checks the signature (`service.rs`).
+    private var coreCommand: String? {
+        let own = path(".local/bin/herdr-core"), short = path(".local/bin/hc"), files = FileManager.default
+        if files.isExecutableFile(atPath: own) { return own }
+        let leadsToCore = URL(fileURLWithPath: short).resolvingSymlinksInPath().lastPathComponent == "herdr-core"
+        return leadsToCore && files.isExecutableFile(atPath: short) ? short : nil
+    }
+    /// Herdr Core is already here, so setting up need not fetch it.
+    var hasCore: Bool { coreCommand != nil }
     /// Herdr Core's command, for opening one of its terminals.
-    var corePath: String { ["hc", "herdr-core"].map { path(".local/bin/\($0)") }.first { FileManager.default.isExecutableFile(atPath: $0) } ?? path(".local/bin/hc") }
+    var corePath: String { coreCommand ?? path(".local/bin/herdr-core") }
 
     private struct ReleaseProof: Codable {
         let manifest: Data
