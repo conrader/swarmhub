@@ -3,17 +3,18 @@ import CoreMedia
 import Foundation
 import Speech
 
-/// On-device `$0` local meeting transcription interface (injectable in tests).
+/// On-device `$0` local meeting transcription interface (injectable in tests). `userName` labels the left channel.
 protocol MeetingTranscribing: Sendable {
     func transcribeLocal(
         leftChannelURL: URL?,
         rightChannelURL: URL?,
         mode: MeetingCaptureMode,
-        locale: Locale
+        locale: Locale,
+        userName: String
     ) async -> MeetingClientTranscript?
 }
 
-/// On-device Apple `SpeechAnalyzer` (macOS 26+) preserving free 2-channel L=`Konrad` / R=`Other`
+/// On-device Apple `SpeechAnalyzer` (macOS 26+) preserving free 2-channel L=the user's name / R=`Other`
 /// speaker split for 1:1 calls. Falls back gracefully to `nil` on macOS < 26 or when unavailable,
 /// allowing the workspace server's `$0` local hook or archive pipeline to proceed cleanly.
 struct AppleLocalMeetingTranscriber: MeetingTranscribing, Sendable {
@@ -21,7 +22,8 @@ struct AppleLocalMeetingTranscriber: MeetingTranscribing, Sendable {
         leftChannelURL: URL?,
         rightChannelURL: URL?,
         mode: MeetingCaptureMode,
-        locale: Locale = Locale.current
+        locale: Locale = Locale.current,
+        userName: String
     ) async -> MeetingClientTranscript? {
         guard #available(macOS 26.0, *) else {
             return nil
@@ -30,7 +32,8 @@ struct AppleLocalMeetingTranscriber: MeetingTranscribing, Sendable {
             leftChannelURL: leftChannelURL,
             rightChannelURL: rightChannelURL,
             mode: mode,
-            locale: locale
+            locale: locale,
+            userName: userName
         )
     }
 
@@ -39,7 +42,8 @@ struct AppleLocalMeetingTranscriber: MeetingTranscribing, Sendable {
         leftChannelURL: URL?,
         rightChannelURL: URL?,
         mode: MeetingCaptureMode,
-        locale: Locale
+        locale: Locale,
+        userName: String
     ) async -> MeetingClientTranscript? {
         guard SpeechTranscriber.isAvailable else { return nil }
         let resolvedLocale: Locale
@@ -56,7 +60,7 @@ struct AppleLocalMeetingTranscriber: MeetingTranscribing, Sendable {
             let leftSegs = (try? await transcribeMonoFile(
                 url: leftChannelURL,
                 locale: resolvedLocale,
-                speaker: "Konrad",
+                speaker: userName,
                 channel: "L"
             )) ?? []
             merged.append(contentsOf: leftSegs)

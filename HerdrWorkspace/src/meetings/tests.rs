@@ -207,6 +207,62 @@ async fn end_to_end_work_meeting_pipeline_persists_raw_wiki_notes_and_notifies_j
 }
 
 #[tokio::test]
+async fn unlabelled_channels_and_participants_use_the_uploaded_name_or_you() {
+    for (uploaded, person, participants) in [
+        (vec!["Ada", "Marek"], "Ada", vec!["Ada", "Marek", "Other"]),
+        (vec![], "You", vec!["You", "Other"]),
+        (vec![" ", "Ada"], "Ada", vec!["Ada", "Other"]),
+    ] {
+        let (_db_dir, history, _, _) = test_env();
+        let sb_dir = tempfile::tempdir().expect("temp sb dir");
+        let config = base_config(sb_dir.path());
+        let mut segments = sample_segments();
+        for seg in &mut segments {
+            seg.speaker = None;
+        }
+        let meta = UploadMeta {
+            title: "Name Check".into(),
+            mode: CaptureMode::Call,
+            visibility: Visibility::Work,
+            engine: RequestedEngine::Apple2ch,
+            source_app: None,
+            duration_seconds: Some(65.0),
+            started_at: Some("2026-12-08T10:30:00+07:00".into()),
+            language: None,
+            diarize: false,
+            participants: uploaded.iter().map(|name| name.to_string()).collect(),
+            mic_only_fallback: false,
+            client_transcript: Some(ClientTranscript {
+                engine: Some("apple-2ch".into()),
+                segments,
+            }),
+        };
+        let receipt = ingest_meeting(
+            &history,
+            None,
+            &config,
+            meta,
+            vec![sample_chunk("name.m4a", b"name-audio")],
+        )
+        .await
+        .expect("ingest succeeds");
+
+        let raw_abs = sb_dir.path().join(&receipt.raw_dir);
+        let read = |file: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(raw_abs.join(file)).unwrap()).unwrap()
+        };
+        let speakers: Vec<_> = read("transcript.json")["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|seg| seg["speaker"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(speakers, [person, "Other", person]);
+        assert_eq!(read("meta.json")["participants"], serde_json::json!(participants));
+    }
+}
+
+#[tokio::test]
 async fn strict_work_vs_personal_path_and_project_notes_isolation() {
     let (_db_dir, history, work_project_id, personal_project_id) = test_env();
     let sb_dir = tempfile::tempdir().expect("temp sb dir");

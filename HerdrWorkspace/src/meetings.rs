@@ -8,7 +8,7 @@
 //! Pipeline stages:
 //! 1. Persist immutable raw artifacts under `<sb_root>/raw/meetings/YYYY/MM/YYYY-MM-DD-HHMM-<slug>/`
 //!    (`audio.m4a`, `transcript.json`, `meta.json`).
-//! 2. Obtain transcript (client-supplied macOS 26 SpeechAnalyzer 2-channel L=Konrad/R=Other,
+//! 2. Obtain transcript (client-supplied macOS 26 SpeechAnalyzer 2-channel L=the person/R=Other,
 //!    optional local `$0` command hook, or optional `deAPI WhisperLargeV3Ct2`).
 //! 3. Distill (`$0` incremental via `agy`/`codex` CLI — strictly `no-claude-cli` — with deterministic fallback).
 //! 4. Gate through `project_notes::secret_scan` BEFORE writing wiki file, importing, or notifying Jarvis.
@@ -16,7 +16,7 @@
 //!    `<sb_root>/wiki/personal/meetings/` (`personal`) with YAML frontmatter.
 //! 6. Auto-import into SwarmHub `project_notes` (`second-brain` vs `second-brain-personal`, strict isolation).
 //! 7. Index verbatim transcript into `sb-corpus` namespace `sb.meetings` with `[UNTRUSTED_EXTERNAL_SOURCE]` framing.
-//! 8. Notify Jarvis (main bot) via `bots::rules::post` so Jarvis can route tasks/context with Konrad's approval.
+//! 8. Notify Jarvis (main bot) via `bots::rules::post` so Jarvis can route tasks/context with the person's approval.
 
 pub(crate) mod corpus;
 pub(crate) mod deapi;
@@ -195,6 +195,19 @@ pub(crate) struct UploadMeta {
     pub(crate) mic_only_fallback: bool,
     #[serde(default)]
     pub(crate) client_transcript: Option<ClientTranscript>,
+}
+
+/// The person who made the recording, when the upload names nobody.
+pub(crate) const DEFAULT_PERSON: &str = "You";
+
+/// The display name of the person who made the recording: the microphone (left) channel and the first participant.
+/// The Mac app lists it first in `participants` (its "Your name" setting); the server stores no name of its own.
+pub(crate) fn person_label(participants: &[String]) -> &str {
+    participants
+        .iter()
+        .map(|name| name.trim())
+        .find(|name| !name.is_empty())
+        .unwrap_or(DEFAULT_PERSON)
 }
 
 fn default_engine() -> RequestedEngine {
@@ -796,6 +809,7 @@ async fn ingest_meeting_in_dir(
     }
 
     // Ensure every segment carries sanitized engine & cost metadata.
+    let person = person_label(&meta.participants);
     for seg in &mut segments {
         sanitize_segment(seg);
         if seg.engine.is_none() {
@@ -806,7 +820,7 @@ async fn ingest_meeting_in_dir(
         }
         if seg.speaker.is_none() {
             seg.speaker = match seg.channel.as_deref() {
-                Some("L") => Some("Konrad".into()),
+                Some("L") => Some(person.to_owned()),
                 Some("R") => Some("Other".into()),
                 _ => None,
             };
@@ -1003,7 +1017,7 @@ async fn obtain_transcript(
     saved_audio_paths: &[PathBuf],
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<TranscriptSegment>, String, f64), IngestError> {
-    // 1. Client-supplied local transcript (e.g. macOS 26 SpeechAnalyzer preserving L=Konrad / R=Other).
+    // 1. Client-supplied local transcript (e.g. macOS 26 SpeechAnalyzer preserving L=the person / R=Other).
     if let Some(client) = &meta.client_transcript {
         for seg in &client.segments {
             if !seg.start.is_finite() || !seg.end.is_finite() || seg.start < 0.0 || seg.end < seg.start

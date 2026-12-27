@@ -546,9 +546,9 @@ enum MeetingQuickAction: String, CaseIterable, Identifiable, Sendable {
         case .createTodos:
             "Extract concrete action items and create/queue Todos for the right owners/bots. Ask for approval before any external action."
         case .delegateTasks:
-            "Propose how to divide and delegate tasks across the relevant bots/owners with clear scope and acceptance criteria. Wait for Konrad's explicit approval before launching or sending externally."
+            "Propose how to divide and delegate tasks across the relevant bots/owners with clear scope and acceptance criteria. Wait for the person's explicit approval before launching or sending externally."
         case .followUpDrafts:
-            "Prepare follow-up reply/message drafts strictly as drafts for Konrad's explicit approval. NEVER auto-send emails, messages, or execute outbound side effects."
+            "Prepare follow-up reply/message drafts strictly as drafts for the person's explicit approval. NEVER auto-send emails, messages, or execute outbound side effects."
         }
     }
 }

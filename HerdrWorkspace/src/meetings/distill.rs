@@ -359,7 +359,7 @@ fn merge_participants(
             ordered.push(clean);
         }
     };
-    push("Konrad");
+    push(super::person_label(hints));
     for h in hints {
         push(h);
     }
@@ -575,6 +575,13 @@ mod tests {
             .find(|(k, _)| *k == std::ffi::OsStr::new(key))
             .and_then(|(_, v)| v)
             .map(|v| v.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn the_person_leads_the_participants_and_is_you_without_a_name() {
+        let named = ["Ada".to_owned(), "Marek".to_owned()];
+        assert_eq!(extractive_distill("Sync", &[], &named).participants, ["Ada", "Marek"]);
+        assert_eq!(extractive_distill("Sync", &[], &[]).participants, ["You"]);
     }
 
     #[test]

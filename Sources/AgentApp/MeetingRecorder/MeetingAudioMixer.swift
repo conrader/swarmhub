@@ -92,7 +92,7 @@ enum MeetingAudioMixer {
         let rightLevel: Float
     }
 
-    /// Interleaves Left (microphone / Konrad) and Right (system / Other) mono PCM buffers
+    /// Interleaves Left (microphone / the user) and Right (system / Other) mono PCM buffers
     /// into 2-channel stereo while preserving strict L/R speaker separation and computing RMS meters.
     static func interleaveStereo(left: [Float], right: [Float]?) -> MixResult {
         let frames = max(left.count, right?.count ?? 0)
@@ -239,7 +239,7 @@ final class MeetingDiskRecorder: @unchecked Sendable {
         }
     }
 
-    /// Extracts Left (`Konrad`) and optional Right (`Other`) mono WAV files from the raw stereo capture
+    /// Extracts Left (the user) and optional Right (`Other`) mono WAV files from the raw stereo capture
     /// so on-device Apple `SpeechAnalyzer` preserves free 2-channel 1:1 speaker separation.
     static func extractMonoChannels(from stereoURL: URL, into directory: URL) throws -> (left: URL, right: URL?) {
         let input = try AVAudioFile(forReading: stereoURL)

@@ -81,8 +81,9 @@ private final class AttributesOnlyKeyStore: KeyStore, @unchecked Sendable {
     let context = GroupRouting.context(for: .init(id: a.id, name: "A"), groupName: "G", members: [.init(id: a.id, name: "A")],
                                        messages: [ChatMessage(role: .user, content: "hi")], userName: store.userName)
     #expect(context.hasSuffix("\nOla: hi"))
-    #expect(GroupRouting.context(for: .init(id: a.id, name: "A"), groupName: "G", members: [], messages: [ChatMessage(role: .user, content: "hi")]).hasSuffix("\nKonrad: hi"))
+    #expect(GroupRouting.context(for: .init(id: a.id, name: "A"), groupName: "G", members: [], messages: [ChatMessage(role: .user, content: "hi")]).hasSuffix("\nYou: hi"))
     #expect(UserIdentity.name(defaults: isolatedDefaults(), fullName: "Grace Hopper") == "Grace")
+    #expect(UserIdentity.name(defaults: isolatedDefaults(), fullName: " ") == "You", "no saved name and no account name")
     #expect(UserIdentity.initial(of: "", fullName: "grace hopper") == "G" && UserIdentity.initial(of: " ola ") == "O")
 }
 

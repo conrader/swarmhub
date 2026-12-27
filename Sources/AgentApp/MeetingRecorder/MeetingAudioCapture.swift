@@ -60,7 +60,7 @@ extension MeetingAudioCaptureProviding {
 }
 
 /// Live macOS 2-channel audio capture:
-/// - Left channel: `AVAudioEngine` microphone (`Konrad`)
+/// - Left channel: `AVAudioEngine` microphone (the user)
 /// - Right channel (in `.call` mode): CoreAudio Process Tap (`Other`) — audio-only, no ScreenCaptureKit!
 /// Falls back cleanly to mic-only with an explicit user notice when system audio permission is denied.
 final class LiveMeetingAudioCapture: MeetingAudioCaptureProviding, @unchecked Sendable {
