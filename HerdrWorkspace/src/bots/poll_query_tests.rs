@@ -1,7 +1,7 @@
 //! The queries the server repeats every few seconds: each must keep the plan that reads little, and must answer
 //! what the same query answers when SQLite chooses the plan itself.
 
-use super::{desk, helper_followups, plans, rules, todos};
+use super::{desk, goals, helper_followups, plans, rules, todos};
 use crate::{fast_desk, helpers, history, history::History, triggers};
 use rusqlite::{Connection, params_from_iter, types::Value};
 
@@ -30,7 +30,18 @@ fn queries() -> Vec<(&'static str, Vec<Vec<Value>>, &'static [&'static str])> {
         (helpers::HELPER_VIEWS, views, &["SEARCH h USING INTEGER PRIMARY KEY (rowid=?)", "SEARCH j USING INTEGER PRIMARY KEY (rowid=?)"]),
         (helpers::LAST_ANSWER, answers, &["r USING COVERING INDEX journal_reply_launches"]),
         (plans::UNANSWERED, vec![vec![int(NOW - 50)], vec![int(0)]], &["o USING INDEX bot_outbox_unanswered_checkins"]),
-        (plans::NEWEST_TURN, each(&|b| vec![text(&format!("agent{b}")), text("zz%"), int(5), int(9), int(NOW)]), &["MULTI-INDEX OR"]),
+        (plans::NEWEST_TURN, bots.clone().flat_map(|b| [("zz%", 5, 9, NOW), ("text 1%", 9, 5, NOW), ("zz%", 0, 50, 120), ("zz%", NOW, 0, NOW)]
+            .map(|(not, since, window, now)| vec![text(&format!("agent{b}")), text(not), int(since), int(window), int(now)])).collect(),
+            &["SEARCH l USING INDEX journal_launch_sessions (agent=?)",
+              "SEARCH t USING INDEX journal_session_task_times (core_id=? AND address=? AND created_ms=? AND at_ms>? AND at_ms<?)",
+              "SEARCH t USING INDEX journal_launch_sessions (agent=? AND at_ms>? AND at_ms<?)"]),
+        (plans::LAST_FIRED, each(&|b| vec![text(&format!("b{b}"))]), &["USING COVERING INDEX bot_checkins_by_bot (bot=?)"]),
+        (plans::TRIES, vec![vec![int(1), int(50)]], &["USING COVERING INDEX bot_outbox_checkins (checkin=? AND created_ms>?)"]),
+        // By its agent's name, by the launch it is known by, and by one that belongs to another bot or to a helper.
+        (goals::NEWEST_USAGE, bots.clone().flat_map(|b| [(format!("agent{b}"), format!("p{b}-2")), ("nobody".into(), format!("p{b}-2")),
+                ("nobody".into(), format!("p{}-2", (b + 1) % 4)), ("nobody".into(), "h2".into())]
+            .map(|(agent, key)| vec![text(&agent), text(&key), text(&format!("b{b}"))])).collect(),
+            &["INDEX journal_usage_by_agent (agent=?)", "SEARCH j USING INDEX sqlite_autoindex_journal_1 (launch_key=?)"]),
         (triggers::WAITING_BATCHES, vec![vec![]], &["SCAN b", "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"]),
         (desk::WATCHED_HELPERS, vec![vec![int(0), text(CORE)], vec![int(40), text(CORE)]], &["SEARCH h USING INTEGER PRIMARY KEY (rowid>?)"]),
         (desk::NOTES_SEEN, keys().map(|key| vec![key, text("text 1")]).collect(), &["MULTI-INDEX OR"]),
@@ -68,7 +79,57 @@ fn open_exchanges_are_found_by_state_and_are_the_same_ones() {
     }
 }
 
-/// The two queries that were rewritten and not only steered.
+#[test]
+fn ended_goals_and_check_ins_are_not_read_and_the_others_are_the_same_ones() {
+    let (_folder, history) = seeded(4);
+    let db = history.db().unwrap();
+    // `b2` has a queued goal too, but it sleeps.
+    for (state, bot) in [("queued", "b0"), ("running", "b1")] {
+        let shown = goals::awake_sql(state);
+        let plan = plan(&db, &shown);
+        assert!(plan.contains("bot_goals USING INDEX bot_goals_active"), "{plan}");
+        let columns = &shown[..shown.find("INDEXED BY").unwrap()];
+        let before = format!("{columns}WHERE state='{state}' AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_goals.bot AND sleeping)
+            ORDER BY id LIMIT 64");
+        let now = rows(&db, &shown, &[]);
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0][1], Value::Text(bot.into()));
+        assert_eq!(now, rows(&db, &before, &[]));
+    }
+    for state in ["pending", "in_review"] {
+        let plan = plan(&db, &format!("SELECT objective FROM bot_goal_subtasks WHERE state='{state}' ORDER BY id"));
+        assert!(plan.contains("USING INDEX bot_goal_subtasks_by_state (state=?)"), "{plan}");
+    }
+    for bot in [None, Some("b0"), Some("b3")] {
+        for all in [false, true] {
+            let shown = plans::checkins_sql(bot.is_some(), all);
+            let plan = plan(&db, &shown);
+            match (bot, all) {
+                (_, false) => assert!(plan.contains("SEARCH c USING INDEX bot_checkins_due (state=?)"), "{plan}"),
+                (Some(_), true) => assert!(plan.contains("SEARCH c USING INDEX bot_checkins_by_bot (bot=?)"), "{plan}"),
+                (None, true) => {}
+            }
+            let columns = &shown[..shown.find("FROM bot_checkins c WHERE").unwrap()];
+            let before = format!("{columns}FROM bot_checkins c WHERE (?1 IS NULL OR c.bot=?1) AND (?2 OR c.state='planned')
+                ORDER BY c.state!='planned', CASE WHEN c.state='planned' THEN c.next_ms END, c.id DESC LIMIT 200");
+            let bot = bot.map_or(Value::Null, |bot| Value::Text(bot.into()));
+            let now = rows(&db, &shown, std::slice::from_ref(&bot));
+            assert!(!now.is_empty());
+            assert_eq!(now, rows(&db, &before, &[bot, Value::Integer(i64::from(all))]));
+        }
+    }
+}
+
+/// The queries that were rewritten and not only steered.
+const NEWEST_TURN_BEFORE: &str =
+    "SELECT max(t.at_ms) FROM journal l JOIN journal t
+       ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
+     WHERE l.launch_key IS NOT NULL AND l.agent=?1 AND t.kind='task' AND t.state!='not_sent' AND t.text!=''
+       AND t.text NOT LIKE ?2 AND t.at_ms>?3 AND t.at_ms>?4 AND t.at_ms<=?5";
+const NEWEST_USAGE_BEFORE: &str =
+    "SELECT session_usage FROM journal j WHERE (agent=?1 OR (launch_key=?2
+       AND (parent_bot_id IS NULL OR parent_bot_id=?3) AND NOT EXISTS (SELECT 1 FROM helpers WHERE launch=j.id)))
+     AND session_usage IS NOT NULL ORDER BY id DESC LIMIT 1";
 const LAST_ANSWER_BEFORE: &str =
     "WITH parent_keys(key) AS (
          SELECT ?1 UNION SELECT launch_key FROM journal
@@ -96,6 +157,8 @@ fn unsteered(sql: &str) -> String {
     match sql {
         helpers::LAST_ANSWER => return LAST_ANSWER_BEFORE.into(),
         fast_desk::RECENT_MESSAGES => return RECENT_MESSAGES_BEFORE.into(),
+        plans::NEWEST_TURN => return NEWEST_TURN_BEFORE.into(),
+        goals::NEWEST_USAGE => return NEWEST_USAGE_BEFORE.into(),
         _ => {}
     }
     let mut sql = sql.replace("CROSS JOIN", "JOIN");
@@ -136,7 +199,7 @@ fn plan(db: &Connection, sql: &str) -> String {
     lines
 }
 
-/// Bots with several sessions, helpers, replies out of order, messages, check-ins and trigger events.
+/// Bots with several sessions, helpers, replies out of order, messages, check-ins, goals and trigger events.
 fn seeded(seed: u64) -> (tempfile::TempDir, History) {
     let folder = tempfile::tempdir().unwrap();
     let history = History::open_at(&folder.path().join("data")).unwrap();
@@ -213,7 +276,22 @@ fn seeded(seed: u64) -> (tempfile::TempDir, History) {
             rusqlite::params![n, n % 5 + 1, if pick(2) == 0 { "dispatched" } else { "ignored" }]).unwrap();
         db.execute("INSERT INTO trigger_event_batches(event,delivered_ms) VALUES(?1,?2)", rusqlite::params![n, (pick(3) == 0).then_some(1)]).unwrap();
     }
-    db.execute_batch("COMMIT").unwrap();
+    for n in 0..80 {
+        db.execute("INSERT INTO bot_checkins(bot,what,schedule,next_ms,state,created_ms,last_fired_ms) VALUES('b'||?1,'what '||?2,'{}',?3,?4,1,?5)",
+            rusqlite::params![n % 4, n, pick(20), ["planned", "done", "cancelled"][pick(3) as usize], (pick(3) == 0).then_some(pick(300))]).unwrap();
+        db.execute("INSERT INTO bot_goals(bot,objective,state,step_limit,created_ms,updated_ms) VALUES('b'||?1,'goal '||?2,?3,1,1,1)",
+            rusqlite::params![n % 4, n, ["completed", "stopped"][pick(2) as usize]]).unwrap();
+    }
+    db.execute_batch(
+        "UPDATE bot_goals SET state='queued' WHERE id IN (41,43);
+         UPDATE bot_goals SET state='running' WHERE id=42;
+         UPDATE bot_goals SET state='waiting' WHERE id=44;
+         UPDATE bots SET sleeping=1 WHERE id='b2';
+         UPDATE journal SET session_usage=json_object('cost_usd',id) WHERE id%3=0;
+         -- A session that has no address yet.
+         INSERT INTO journal(launch_key,core_id,agent,kind,state,text,at_ms) VALUES('late','core','agent3','task','pending','text late',900);
+         COMMIT",
+    ).unwrap();
     drop(db);
     (folder, history)
 }
@@ -281,7 +359,9 @@ fn polled_queries_answer_as_before() {
 fn the_poll_indexes_need_no_new_version_and_return_at_the_next_start() {
     let folder = tempfile::tempdir().unwrap();
     let names = "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('bot_outbox_unanswered_checkins',
-        'bot_messages_by_sender','bot_messages_by_receiver','journal_launch_times','journal_reply_launches','trigger_events_urgent')";
+        'bot_messages_by_sender','bot_messages_by_receiver','journal_launch_times','journal_reply_launches','trigger_events_urgent',
+        'journal_launch_sessions','journal_session_task_times','journal_usage_by_agent','bot_checkins_by_bot','bot_outbox_checkins',
+        'bot_goal_subtasks_by_state')";
     let look = |history: &History| {
         let db = history.db().unwrap();
         let number = |sql: &str| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
@@ -289,7 +369,7 @@ fn the_poll_indexes_need_no_new_version_and_return_at_the_next_start() {
     };
     let history = History::open_at(&folder.path().join("data")).unwrap();
     let first = look(&history);
-    assert_eq!(first, (6, history::latest_version() as i64, -16_000, 1));
+    assert_eq!(first, (12, history::latest_version() as i64, -16_000, 1));
     history.db().unwrap().execute_batch("DROP INDEX journal_launch_times; DROP INDEX journal_reply_launches").unwrap();
     drop(history);
     assert_eq!(look(&History::open_at(&folder.path().join("data")).unwrap()), first);

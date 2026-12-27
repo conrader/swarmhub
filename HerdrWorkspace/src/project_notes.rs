@@ -612,7 +612,7 @@ pub(crate) async fn maybe_embed_query_http_with(
         return Some((embedder::QueryVector::Disabled, None));
     }
     if retrieval::is_potential_exact_id_query(trimmed) {
-        let permit = history.reader_slot()?;
+        let permit = history.queued_reader_slot().await?;
         let history_clone = history.clone();
         let q_owned = trimmed.to_owned();
         let skip = tokio::task::spawn_blocking(move || {

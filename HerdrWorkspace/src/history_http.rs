@@ -118,13 +118,14 @@ pub(super) async fn before_message<T: Send + 'static>(
     }
 }
 
-/// A short read-only snapshot on a blocking worker. Pollers may back off when all
-/// readers are occupied. They never queue behind the server's shared write mutex.
+/// A short read-only snapshot on a blocking worker. When all readers are occupied it waits
+/// its turn for a moment, then the caller is told to back off. It never queues behind the
+/// server's shared write mutex.
 pub(super) async fn read<T: Send + 'static>(
     history: &History,
     work: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
 ) -> Result<T, Error> {
-    let permit = history.reader_slot().ok_or(Error::ReadersFull)?;
+    let permit = history.queued_reader_slot().await.ok_or(Error::ReadersFull)?;
     let history = history.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -138,6 +139,71 @@ pub(super) async fn read<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::{QUEUED_READS, READ_WAIT};
+    use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle, time::{Instant, sleep}};
+
+    /// A journal whose readers are all taken.
+    fn occupied() -> (tempfile::TempDir, History, Vec<OwnedSemaphorePermit>) {
+        let folder = tempfile::tempdir().unwrap();
+        let history = History::open_at(&folder.path().join("data")).unwrap();
+        let slots: Vec<_> = std::iter::from_fn(|| history.reader_slot()).collect();
+        assert!(!slots.is_empty());
+        (folder, history, slots)
+    }
+
+    fn start_read(history: &History) -> JoinHandle<Result<i64, Error>> {
+        let history = history.clone();
+        tokio::spawn(async move { read(&history, |db| db.query_row("SELECT 7", [], |row| row.get(0))).await })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_waits_for_a_reader_and_then_answers() {
+        let (_folder, history, mut slots) = occupied();
+        let waiting = start_read(&history);
+        sleep(READ_WAIT / 2).await;
+        assert!(!waiting.is_finished());
+        slots.pop();
+        assert_eq!(waiting.await.unwrap().unwrap(), 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_no_reader_got_free_for_is_refused_after_the_wait() {
+        let (_folder, history, slots) = occupied();
+        let started = Instant::now();
+        let refused = start_read(&history).await.unwrap().unwrap_err();
+        assert!(matches!(refused, Error::ReadersFull));
+        assert!((READ_WAIT..READ_WAIT * 2).contains(&started.elapsed()), "{:?}", started.elapsed());
+        let response = refused.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        let bytes = axum::body::to_bytes(response.into_body(), 2048).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["kind"], "history_read_capacity");
+        drop(slots);
+        assert_eq!(start_read(&history).await.unwrap().unwrap(), 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_queue_refuses_at_once_and_a_caller_that_goes_away_leaves_it() {
+        let (_folder, history, slots) = occupied();
+        let moment = Duration::from_millis(10);
+        let mut waiting: Vec<_> = (0..QUEUED_READS).map(|_| start_read(&history)).collect();
+        sleep(moment).await;
+        let started = Instant::now();
+        assert!(matches!(start_read(&history).await.unwrap(), Err(Error::ReadersFull)));
+        assert!(started.elapsed() < moment, "{:?}", started.elapsed());
+
+        let gone = waiting.pop().unwrap();
+        gone.abort();
+        assert!(gone.await.unwrap_err().is_cancelled());
+        waiting.push(start_read(&history));
+        sleep(moment).await;
+        assert!(waiting.iter().all(|read| !read.is_finished()));
+        drop(slots);
+        for read in waiting {
+            assert_eq!(read.await.unwrap().unwrap(), 7);
+        }
+    }
 
     #[tokio::test]
     async fn busy_after_begin_never_authorizes_replay() {
