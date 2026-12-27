@@ -118,9 +118,18 @@ fn tool(name: &str) -> Result<PathBuf, String> {
         })
 }
 
-/// Herdr Core's own command, under either of its names.
+/// Herdr Core's own command, under either of its names. A server that `service run` started passes over other
+/// programs of that name, as it did when it started Core; one started by hand uses the `PATH` it was given.
 pub(crate) fn hc() -> Result<PathBuf, String> {
-    tool("hc").or_else(|_| tool("herdr-core"))
+    if env::var_os(crate::service::AGENT_PATH_ENV).is_none() {
+        return tool("hc").or_else(|_| tool("herdr-core"));
+    }
+    let folders: Vec<PathBuf> = env::var_os("PATH")
+        .map(|path| env::split_paths(&path).filter(|folder| folder.is_absolute()).collect())
+        .unwrap_or_default();
+    crate::service::hc(&folders).ok_or_else(|| {
+        "The workspace cannot find Herdr Core on its PATH. Install Herdr Core on the Herdr server.".to_owned()
+    })
 }
 
 /// The account's home folder as ssh finds it: from the account, not from `HOME`.
