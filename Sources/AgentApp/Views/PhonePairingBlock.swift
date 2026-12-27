@@ -3,7 +3,7 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 
-/// What the iPhone app reads from the pairing QR code: the server's phone address and its access token.
+/// What the iPhone app reads from the pairing QR code: the server's phone address and its access key.
 enum PhonePairing {
     static let scheme = "swarmhub"
     static let servePort = 8444
@@ -85,7 +85,7 @@ enum PhonePairing {
             loadProblem = nil
         } catch {
             guard !Task.isCancelled else { return }
-            loadProblem = "Couldn’t load phone pairing. \(error.localizedDescription)"
+            loadProblem = L10n.tr("Couldn’t load iPhone pairing. %@", error.localizedDescription)
         }
     }
 
@@ -104,7 +104,7 @@ enum PhonePairing {
                 self?.setupProgress = step
             }
             try Task.checkCancellation()
-            setupProgress = "Reloading phone pairing…"
+            setupProgress = "Reloading iPhone pairing…"
             let workspace = try await loadWorkspace()
             try Task.checkCancellation()
             let updatedHosts = workspace.remoteHosts
@@ -125,7 +125,7 @@ enum PhonePairing {
     }
 }
 
-/// Settings → Servers: a QR code the iPhone app scans to connect to this server. It holds the access token, so it
+/// Settings → Servers: a QR code the iPhone app scans to connect to this server. It holds the access key, so it
 /// stays hidden until asked for and hides again by itself.
 struct PhonePairingBlock: View {
     @EnvironmentObject private var store: AppStore
@@ -136,8 +136,8 @@ struct PhonePairingBlock: View {
         VStack(alignment: .leading, spacing: 0) {
             if model.hosts != nil || model.loadProblem != nil {
                 SettingsSectionCard(
-                    title: "Connect your iPhone",
-                    subtitle: "Scan this with the iPhone's Camera or in SwarmHub for iPhone. The phone reaches \(server.name) through Tailscale."
+                    title: L10n.tr("Connect your iPhone"),
+                    subtitle: L10n.tr("Scan the QR code with your iPhone’s Camera or in %@ for iPhone. The iPhone reaches %@ through Tailscale.", AppConstants.name, server.name)
                 ) {
                     if let problem = model.loadProblem {
                         VStack(alignment: .leading, spacing: 8) {
@@ -184,7 +184,7 @@ struct PhonePairingBlock: View {
                     Text("Turn on Tailscale Serve so your iPhone can reach \(server.name) over your private Tailscale network.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 10) {
-                        Button(model.settingUp ? "Enabling iPhone access…" : "Enable iPhone access") {
+                        Button(L10n.tr("Enable iPhone access")) {
                             Task { await model.enable() }
                         }
                         .buttonStyle(.appleProminent)
@@ -231,7 +231,7 @@ struct PhonePairingBlock: View {
                 if model.shown {
                     VStack(alignment: .leading, spacing: 10) {
                         qrCode(token: store.herdrToken(for: server))
-                        Button("Hide code") { model.shown = false }
+                        Button(L10n.tr("Hide QR code")) { model.shown = false }
                             .buttonStyle(.appleSecondary)
                             .controlSize(.small)
                     }
@@ -240,7 +240,7 @@ struct PhonePairingBlock: View {
                         model.shown = false
                     }
                 } else {
-                    Button("Show QR code") { model.shown = true }
+                    Button(L10n.tr("Show QR code")) { model.shown = true }
                         .buttonStyle(.appleSecondary)
                         .controlSize(.small)
                 }
@@ -289,10 +289,10 @@ struct PhonePairingBlock: View {
             HStack(alignment: .top, spacing: 16) {
                 Image(nsImage: image).interpolation(.none).resizable().frame(width: 200, height: 200)
                     .padding(8).background(.white, in: RoundedRectangle(cornerRadius: 8))
-                    .accessibilityLabel("QR code to connect the iPhone app to \(server.name)")
+                    .accessibilityLabel("QR code to connect your iPhone to \(server.name)")
                 VStack(alignment: .leading, spacing: 8) {
                     Text("https://\(model.selectedHost)").font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                    Label("The code holds this server's access token. Anyone who scans it can run your agents.", systemImage: "exclamationmark.shield")
+                    Label(L10n.tr("The QR code holds this server’s access key. Anyone who scans it can control your bots."), systemImage: "exclamationmark.shield")
                         .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
             }

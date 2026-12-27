@@ -21,7 +21,7 @@ extension AppStore {
     /// that starts it now and at every login.
     /// `answerFirstTime`: the person left "answer my AIs' first questions" on.
     func setUpThisMac(port: Int, answerFirstTime: Bool, retryInstall: Bool = false,
-                     progress: @MainActor (HerdrLocalSetup.Step) -> Void) async throws -> HerdrLocalReport {
+                     progress: @escaping @MainActor (HerdrLocalSetup.Step) -> Void) async throws -> HerdrLocalReport {
         // One server: This Mac's own program is fetched, replaced or installed only while This Mac is THE server.
         guard thisMacIsTheServer else {
             throw HerdrLocalFailure(kind: HerdrOneServer.notTheServerKind, message: "This Mac's own server isn't used: your bots run on \(theHerdrServer.name).")
@@ -51,8 +51,22 @@ extension AppStore {
             try Task.checkCancellation()
             if let status, status.service.answers, status.core.running { return status }
         }
-        progress(.installing)
+        // Fetching Herdr Core can still be stopped; from the moment its command is here, the service itself is set up.
+        progress(service.hasCore ? .installing : .fetchingCore)
+        let watch: Task<Void, any Error>? = service.hasCore ? nil : Task { @MainActor in
+            while !service.hasCore { try await Task.sleep(for: .milliseconds(250)) }
+            try Task.checkCancellation()
+            progress(.installing)
+        }
+        defer { watch?.cancel() }
+        let started = ContinuousClock.now
         do { return try await service.install(port: port, answerFirstTime: answerFirstTime) }
+        catch let failure as HerdrLocalFailure where failure.kind == "not_started" {
+            // A service program from before `startLimitSeconds` gives up earlier: the rest of the time is waited here.
+            progress(.checkingConnection)
+            guard let ready = try await service.waitUntilReady(port: port, until: started + .seconds(HerdrLocalService.startLimitSeconds)) else { throw failure }
+            return ready
+        }
         catch let failure as HerdrLocalFailure where failure.kind == "port_busy" { throw HerdrLocalFailure(kind: failure.kind, message: WizardCopy.portBusy(port)) }
     }
 

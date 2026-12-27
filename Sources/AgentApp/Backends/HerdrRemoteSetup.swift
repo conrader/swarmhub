@@ -62,15 +62,17 @@ extension AppStore {
                                           password: password, timeout: .seconds(180), standardInput: input)
         }
 
+        // Stopped before anything was sent: the server is left as it was.
+        if release == nil { try Task.checkCancellation() }
         progress(WizardCopy.startingRemote)
         if mac {
             _ = try await HerdrTunnel.run(#"""
                 "$HOME/.local/bin/swarmhub-herdr" service install --port \#(server.port)
-                """#, on: server, password: password, timeout: .seconds(180))
+                """#, on: server, password: password, timeout: .seconds(300))
             return nil
         }
         let output = try await HerdrTunnel.run(HerdrRemoteSetup.linuxMoveSetup(port: server.port), on: server,
-                                               password: password, timeout: .seconds(180))
+                                               password: password, timeout: .seconds(300))
         return HerdrRemoteSetup.lingerWarning(in: output, for: server)
     }
 
@@ -169,7 +171,7 @@ extension AppStore {
         guard let persistScript = HerdrRemoteSetup.persistRemoteHostScript(remoteHost: remoteHost, port: server.port, launchdLabel: label) else {
             throw BackendError.unavailable("Couldn’t prepare the workspace service update for \(remoteHost).")
         }
-        let persistOutput = try await runScript(persistScript, timeout: .seconds(90))
+        let persistOutput = try await runScript(persistScript, timeout: .seconds(120))
         if let problem = HerdrRemoteSetup.persistRemoteHostProblem(in: persistOutput, remoteHost: remoteHost, serverName: server.name) {
             throw BackendError.unavailable(problem)
         }
@@ -344,7 +346,8 @@ enum HerdrRemoteSetup {
             SWARMHUB_PORT=\#(port) nohup "$HOME/.local/bin/swarmhub-herdr" service run </dev/null >>"$config/ssh-setup.log" 2>&1 &
             service_pid=$!
         fi
-        for attempt in $(seq 1 30); do
+        deadline=$(( $(date +%s) + \#(HerdrLocalService.startLimitSeconds) ))
+        while [ "$(date +%s)" -lt "$deadline" ]; do
             if curl -fsS --max-time 1 "$url" >/dev/null 2>&1; then exit 0; fi
             if [ -n "$service_pid" ] && ! kill -0 "$service_pid" 2>/dev/null; then
                 echo "The workspace stopped during startup. Check $config/ssh-setup.log on the server and retry." >&2
@@ -719,7 +722,8 @@ enum HerdrRemoteSetup {
         }
 
         wait_ready() {
-            for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+            deadline=$(( $(date +%s) + \#(HerdrLocalService.startLimitSeconds) ))
+            while [ "$(date +%s)" -lt "$deadline" ]; do
                 if curl -fsS --max-time 1 "$url" >/dev/null 2>&1; then
                     printf 'SWARMHUB_REMOTE_HOST_PERSISTED\n'
                     exit 0

@@ -25,6 +25,10 @@ struct SetupView: View {
     @State private var connectRun = UUID()
     @State private var remoteProgress: String?
     private var installingRemote: Bool { remoteProgress != nil }
+    /// The server setup under way, and the run that counts: a stopped one says nothing more.
+    @State private var remoteSetupTask: Task<Void, Never>?
+    @State private var remoteRun = UUID()
+    private var remoteCanStop: Bool { WizardCopy.remoteCanStop(at: remoteProgress) }
     @State private var localSetupTask: Task<Void, Never>?
     @State private var failure: String?
     @State private var closed = false
@@ -87,7 +91,7 @@ struct SetupView: View {
             }
         }
         .onAppear { closed = false }
-        .onDisappear { closed = true; cancelLocalDownload(); if !unasked, !finished { FirstRun.dismissed(store.defaults, hasBots: FirstRun.hasRealAgents(store.bots)) }; abandonHerdr() }
+        .onDisappear { closed = true; cancelDownloads(); if !unasked, !finished, !MoveToApplicationsModel.shared.isLeaving { FirstRun.dismissed(store.defaults, hasBots: FirstRun.hasRealAgents(store.bots)) }; abandonHerdr() }
     }
 
     private var pages: some View {
@@ -101,13 +105,16 @@ struct SetupView: View {
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: flow.step)
             .scrollBounceBehavior(.basedOnSize).disabled(installingRemote)
+            if preset == nil, flow.step == .welcome || flow.step == .herdr, flow.localSetup?.isWorking != true, !installingRemote {
+                MoveToApplicationsBanner().padding(.horizontal, 24).padding(.bottom, 10)
+            }
             if let failure {
                 SetupInlineBanner(symbol: "exclamationmark.triangle.fill", text: failure, tone: .caution)
                     .padding(.horizontal, 24)
                     .padding(.bottom, 10)
             }
             Divider()
-            footer.padding(.horizontal, 20).padding(.vertical, 14).disabled(installingRemote)
+            footer.padding(.horizontal, 20).padding(.vertical, 14).disabled(installingRemote && !remoteCanStop)
         }
     }
 
@@ -221,6 +228,8 @@ struct SetupView: View {
                             Button(localSetupButton(for: setup), action: setUpThisMac).buttonStyle(.appleProminent)
                                 .disabled(setup.isWorking || testing || flow.herdr.problem != nil).keyboardShortcut(.defaultAction)
                         }
+                    } else if installingRemote {
+                        Button(L10n.tr("Stop"), action: stopRemoteSetup)
                     } else if let server = flow.sshSetupTarget, !testing {
                         Button(SetupCopy.testAgain, action: testHerdr)
                         Button(WizardCopy.setUpServer) { installRemote(server) }.buttonStyle(.appleProminent)
@@ -280,7 +289,7 @@ struct SetupView: View {
 
     /// Preselect a known host without opening a tunnel or reading a secret on launch.
     private func restart() {
-        cancelLocalDownload()
+        cancelDownloads()
         abandonHerdr()
         testing = presetTesting; failure = nil; finished = false; projects = nil; browser = nil; aiSignIn = nil; connectRun = UUID()
         savedHostID = preset == nil && store.herdrConfigured ? store.theHerdrServer.id : nil
@@ -317,10 +326,10 @@ struct SetupView: View {
         Task { await model.readOffer() }
     }
 
-    private func cancel() { cancelLocalDownload(); FirstRun.dismissed(store.defaults, hasBots: FirstRun.hasRealAgents(store.bots)); abandonHerdr(); dismiss() }
+    private func cancel() { cancelDownloads(); FirstRun.dismissed(store.defaults, hasBots: FirstRun.hasRealAgents(store.bots)); abandonHerdr(); dismiss() }
 
     private func exploreWithSamples() {
-        cancelLocalDownload()
+        cancelDownloads()
         FirstRun.dismissed(store.defaults, hasBots: FirstRun.hasRealAgents(store.bots))
         abandonHerdr()
         store.loadSamples()
@@ -329,7 +338,7 @@ struct SetupView: View {
     }
 
     private func back() {
-        cancelLocalDownload()
+        cancelDownloads()
         failure = nil
         let tested = flow.herdrServer, left = flow.step
         flow.apply(.back)
@@ -404,24 +413,35 @@ struct SetupView: View {
 
     private func installRemote(_ server: HerdrServer) {
         guard !testing, !installingRemote, flow.sshSetupTarget == server else { return }
-        let draft = flow.herdr
+        let draft = flow.herdr, run = UUID()
+        remoteRun = run
         remoteProgress = WizardCopy.checkingRemote
         failure = nil
-        Task {
-            defer { remoteProgress = nil }
+        remoteSetupTask = Task {
+            defer { if remoteRun == run { remoteProgress = nil; remoteSetupTask = nil } }
             do {
-                let warning = try await store.installHerdrWorkspace(server) { remoteProgress = $0 }
-                guard !closed, flow.sshSetupTarget == server else { return }
+                let warning = try await store.installHerdrWorkspace(server) { if remoteRun == run { remoteProgress = $0 } }
+                guard !closed, remoteRun == run, flow.sshSetupTarget == server else { return }
                 remoteProgress = WizardCopy.checkingRemoteAIs
                 failure = warning
                 testing = true
                 await checkHerdr(draft, step: .herdr, serverID: server.id)
             } catch {
-                guard !closed, flow.sshSetupTarget == server else { return }
+                guard !closed, remoteRun == run, flow.sshSetupTarget == server else { return }
                 failure = error.localizedDescription
             }
         }
     }
+
+    /// Stops a server's setup while it still only looks and downloads. Once the program is sent, it is let finish.
+    private func stopRemoteSetup() {
+        guard remoteCanStop else { return }
+        remoteRun = UUID()
+        remoteSetupTask?.cancel(); remoteSetupTask = nil
+        remoteProgress = nil
+    }
+
+    private func cancelDownloads() { cancelLocalDownload(); stopRemoteSetup() }
 
     private func checkHerdr(_ typed: HerdrServerDraft, step: SetupFlow.Step, installReceipt: HerdrLocalReport? = nil, serverID: String? = nil) async {
         var draft = typed
@@ -485,18 +505,17 @@ struct SetupView: View {
         switch setup {
         case .offer: WizardCopy.setUp
         case .working: WizardCopy.settingUp
-        case .failedDownload, .failed: SetupCopy.testAgain
+        case .stopped, .failedDownload, .failed: SetupCopy.testAgain
         }
     }
 
     private func cancelLocalDownload() {
-        // Once the verified program starts mutating LaunchAgents and templates, let that transaction finish.
+        // Once Herdr Core is here, the program changes LaunchAgents and templates: let that transaction finish.
+        if flow.localSetup == .working(.fetchingCore), store.localService.hasCore { flow.apply(.localSetup(.working(.installing))) }
         guard flow.localSetup?.isInstalling != true else { return }
         if let localSetupTask {
             localSetupTask.cancel()
-            if flow.localSetup?.canStopDownload == true {
-                flow.apply(.localSetup(.failedDownload("Download stopped. Retry to continue setup.")))
-            }
+            if flow.localSetup?.canStopDownload == true { flow.apply(.localSetup(.stopped)) }
         }
     }
 
@@ -520,9 +539,8 @@ struct SetupView: View {
                 await checkHerdr(draft, step: .herdr, installReceipt: report)
             } catch {
                 guard !closed, !Task.isCancelled, flow.step == .herdr, flow.herdr == draft else { return }
-                let line = HerdrLocalSetup.line(for: error)
-                let downloadFailed = flow.localSetup?.canStopDownload == true && (error as? HerdrLocalFailure)?.kind != "setup_busy"
-                flow.apply(.localSetup(downloadFailed ? .failedDownload(line) : .failed(line)))
+                let step: HerdrLocalSetup.Step? = if case .working(let step)? = flow.localSetup { step } else { nil }
+                flow.apply(.localSetup(HerdrLocalSetup.failure(error, during: step)))
             }
         }
     }

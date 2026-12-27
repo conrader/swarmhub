@@ -235,7 +235,7 @@
 "Save" = "Salvar";
 "This workspace server does not support this action yet. Update the workspace server." = "Este servidor ainda não oferece esta ação. Atualize-o.";
 "The workspace server could not be reached." = "Não foi possível acessar o servidor.";
-"The access token was not accepted." = "O token de acesso não foi aceito.";
+"The access key was not accepted." = "A chave de acesso não foi aceita.";
 "The workspace server refused this request." = "O servidor recusou a solicitação.";
 "Invalid account identifier." = "Identificador de conta inválido.";
 "Connection verified" = "Conexão verificada";

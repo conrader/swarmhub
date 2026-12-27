@@ -39,20 +39,26 @@ struct SetupLocalOffer: View {
                 }
             case .verifying:
                 StatusCard(kind: .working, title: "Verifying the SwarmHub service…", detail: "Checking the downloaded program against the signed release.")
+            case .fetchingCore:
+                StatusCard(kind: .working, title: WizardCopy.fetchingCore, detail: WizardCopy.coreDetail)
             case .installing:
                 StatusCard(kind: .working, title: WizardCopy.installing, detail: WizardCopy.installingDetail)
             case .checkingConnection:
                 StatusCard(kind: .working, title: "Checking the connection…")
             }
-        case .failedDownload(let line):
-            StatusCard(kind: .warning, title: WizardCopy.setUpFailed, detail: line) {
-                Text(WizardCopy.localDownloadRecovery)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        case .stopped:
+            StatusCard(kind: .info, title: WizardCopy.setUpStopped)
+        case .failedDownload(let line, let advice), .failed(let line, let advice):
+            if let advice {
+                StatusCard(kind: .warning, title: WizardCopy.setUpFailed, detail: line) {
+                    Text(advice.line)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                StatusCard(kind: .warning, title: WizardCopy.setUpFailed, detail: line)
             }
-        case .failed(let line):
-            StatusCard(kind: .warning, title: WizardCopy.setUpFailed, detail: line)
         }
     }
 

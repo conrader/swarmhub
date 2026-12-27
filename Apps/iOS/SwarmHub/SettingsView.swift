@@ -63,7 +63,7 @@ struct SettingsView: View {
                     Button(role: .destructive) { confirmsDisconnect = true } label: {
                         Label(L10n.tr("Disconnect"), systemImage: "rectangle.portrait.and.arrow.right")
                     }
-                } footer: { Text(L10n.tr("Removes the address and the access token from this iPhone. Nothing changes on the server.")) }
+                } footer: { Text(L10n.tr("Removes the address and the access key from this iPhone. Nothing changes on the server.")) }
                 Section(L10n.tr("About")) {
                     LabeledContent(L10n.tr("Version"), value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
                     LabeledContent(L10n.tr("Build"), value: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "")

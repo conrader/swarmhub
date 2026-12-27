@@ -15,7 +15,7 @@ public enum IntegrationsAPIError: Error, LocalizedError, Equatable, Sendable {
         case .offline(let detail):
             return detail.isEmpty ? SwarmHubL10n.tr("The workspace server could not be reached.") : detail
         case .unauthorized:
-            return SwarmHubL10n.tr("The access token was not accepted.")
+            return SwarmHubL10n.tr("The access key was not accepted.")
         case .forbidden:
             return SwarmHubL10n.tr("The workspace server refused this request.")
         case .serverError(let message):

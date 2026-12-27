@@ -252,6 +252,9 @@ struct AppCommands: Commands {
             // SwiftUI can keep the menu's initial state while Sparkle runs its startup check.
             Button(updater.manualCheckQueued ? L10n.tr("Update Check Queued…") : L10n.tr("Check for Updates…"), action: updater.checkForUpdates)
                 .disabled(updater.unavailableReason != nil || updater.manualCheckQueued || updater.isInstalling)
+            if MoveToApplicationsModel.shared.available {
+                Button(L10n.tr("Move to Applications")) { if !store.localServiceSetupInProgress { MoveToApplicationsModel.shared.move() } }
+            }
         }
         // Replace the default New Window binding so ⌘N creates exactly one agent.
         CommandGroup(replacing: .newItem) {

@@ -33,7 +33,7 @@ import SwiftUI
         var sshReady = typed; sshReady.apply(.herdrTest(.connected(server: server, key: nil, offer: offer)))
         return [("saved", .savedServer), ("mac-looking", SetupFlow()), ("cloud", cloudPicked),
                 ("mac-offer", setup(.offer(hasCore: false))), ("mac-release", setup(.working(.checkingRelease))), ("mac-installing", setup(.working(.installing))),
-                ("mac-download-failed", setup(.failedDownload("The internet connection appears to be offline."))),
+                ("mac-download-failed", setup(.failedDownload("The internet connection appears to be offline.", .checkInternet))),
                 ("mac-core-stopped", coreStopped(local, thisMac: thisMac)), ("mac-connected", connected), ("server-resume", SetupFlow(resuming: .ssh)),
                 ("ai-reading", reading), ("ai-fresh", ais(fresh)), ("ai-signed-out", ais(signedOut)), ("ai-ready", ais(ready)), ("ai-failed", ais(failed)), ("ai-none", ais([])),
                 ("bot", mainBot), ("server", ssh), ("server-install", noService), ("server-refused", refused), ("server-connected", sshReady)]

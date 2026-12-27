@@ -235,7 +235,7 @@
 "Save" = "保存";
 "This workspace server does not support this action yet. Update the workspace server." = "このサーバーはまだこの操作に対応していません。サーバーを更新してください。";
 "The workspace server could not be reached." = "サーバーに接続できませんでした。";
-"The access token was not accepted." = "アクセストークンが受け付けられませんでした。";
+"The access key was not accepted." = "アクセスキーが受け付けられませんでした。";
 "The workspace server refused this request." = "サーバーがリクエストを拒否しました。";
 "Invalid account identifier." = "アカウントIDが無効です。";
 "Connection verified" = "接続を確認しました";

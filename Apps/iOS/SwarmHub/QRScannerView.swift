@@ -31,7 +31,7 @@ struct QRScannerView: View {
                                      description: "Live scanning isn't available here. Open the Camera app, point it at the code on the Mac and tap the SwarmHub link.")
                 }
             }
-            .navigationTitle("Scan the Mac's code")
+            .navigationTitle(L10n.tr("Scan the QR code from your Mac"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         }

@@ -99,7 +99,7 @@ import Vision
         PhonePairingBlock(server: fixture.server)
     }, fixture: fixture) { host in
         let text = try await mountedText(host)
-        #expect(text.contains("load phone pairing") && text.contains("Retry"))
+        #expect(text.contains("load iPhone pairing") && text.contains("Retry"))
         fixture.store.setHerdrToken(UUID().uuidString, for: fixture.server)
         try clickMountedButton("Retry", in: host)
         try await waitUntil(timeout: .seconds(10)) { fixture.paths == ["/api/workspace"] && host.intrinsicContentSize.height == 10 }
