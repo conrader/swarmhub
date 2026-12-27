@@ -14,6 +14,8 @@ pub(crate) struct Frontmatter {
     pub(crate) description: Option<String>,
     pub(crate) tags: Vec<String>,
     pub(crate) aliases: Vec<String>,
+    /// `archived:` or `superseded_by:` is set to something other than a "no" value.
+    pub(crate) marked_outdated: bool,
 }
 
 /// Tag filter accepting either a single tag string or an array of tag strings.
@@ -517,6 +519,11 @@ pub(crate) fn parse(body: &str) -> Frontmatter {
                     out.status = Some(v);
                 }
             }
+            "archived" | "superseded_by" => {
+                let v = unquote_yaml_scalar(val_stripped).to_lowercase();
+                out.marked_outdated |=
+                    !matches!(v.as_str(), "" | "[]" | "null" | "~" | "none" | "no" | "false");
+            }
             "updated" => {
                 let v = unquote_yaml_scalar(val_stripped);
                 if !v.is_empty() {
@@ -548,6 +555,39 @@ pub(crate) fn parse(body: &str) -> Frontmatter {
 }
 
 impl Frontmatter {
+    /// True when the note says it was archived or replaced: by `archived:`, `superseded_by:` or the
+    /// first word of `status:` ("superseded by the 2026 plan" counts).
+    pub(crate) fn is_outdated(&self) -> bool {
+        self.marked_outdated
+            || self.status.as_deref().is_some_and(|status| {
+                let status = status.to_lowercase();
+                let first = status
+                    .split(|c: char| !c.is_alphanumeric())
+                    .find(|word| !word.is_empty());
+                matches!(
+                    first,
+                    Some(
+                        "archive"
+                            | "archived"
+                            | "superseded"
+                            | "obsolete"
+                            | "deprecated"
+                            | "outdated"
+                            | "retired"
+                    )
+                )
+            })
+    }
+
+    /// The day of `updated:` as `YYYY-MM-DD`, or `None` when it is missing or not an ISO date.
+    pub(crate) fn updated_day(&self) -> Option<&str> {
+        let day = self.updated.as_deref()?.trim().get(..10)?;
+        day.bytes()
+            .enumerate()
+            .all(|(i, b)| if matches!(i, 4 | 7) { b == b'-' } else { b.is_ascii_digit() })
+            .then_some(day)
+    }
+
     /// Builds the `meta` column text indexed into `note_fts` (parsed frontmatter values + `source_id`),
     /// with Polish `ł`/`Ł` folded to `l`.
     pub(crate) fn fts_meta_text(&self, source_id: Option<&str>) -> String {

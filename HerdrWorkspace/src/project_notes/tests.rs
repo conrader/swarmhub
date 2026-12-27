@@ -1702,6 +1702,133 @@ fn note_list_note_delta_and_note_context_pack_enclosing_section_with_floor() {
 }
 
 // ============================================================================
+// note_context_pack order: archived and superseded pages yield, a newer page wins a near tie
+// ============================================================================
+
+const BELT_QUERY: &str = "conveyor belt tension limit";
+/// Repeats the query words, so search alone ranks it above `BELT_WEAK`.
+const BELT_STRONG: &str =
+    "Conveyor belt tension limit: 40 newtons. Conveyor belt tension limit checked twice.";
+const BELT_WEAK: &str = "After the rebuild the conveyor belt tension limit is 55 newtons. Operators read the gauge at the start of every shift and write the value in the shared log.";
+
+/// Publishes the two pages among unrelated ones and returns `(first, second, search order, pack order)`.
+fn belt_orders(first: (&str, &str), second: (&str, &str)) -> (i64, i64, Vec<i64>, Vec<i64>) {
+    let p = Notes::new();
+    let publish = |key: &str, title: &str, body: &str| {
+        let note = p.draft_body(key, title, body, None);
+        p.approve(1, note).unwrap();
+        note
+    };
+    for i in 0..4 {
+        publish(
+            &format!("other-{i}"),
+            &format!("Canteen menu {i}"),
+            &format!("Day {i}: soup, bread and fruit."),
+        );
+    }
+    let first = publish("first", first.0, first.1);
+    let second = publish("second", second.0, second.1);
+    let order = |tool: &str, list: &str| -> Vec<i64> {
+        p.call(tool, json!({"project":1,"query":BELT_QUERY})).unwrap()[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["note"].as_i64().unwrap())
+            .collect()
+    };
+    let searched = order("note_search", "hits");
+    let packed = order("note_context_pack", "items");
+    (first, second, searched, packed)
+}
+
+#[test]
+fn context_pack_ranks_archived_and_superseded_pages_below_current_ones() {
+    for (title, before_text, yields) in [
+        ("Line four notes", "---\nstatus: archived\n---\n", true),
+        ("Line four notes", "---\nstatus: superseded\n---\n# Line four\n\n## Settings\n", true),
+        ("Line four notes", "---\nstatus: active\nsuperseded_by: handbook\n---\n", true),
+        ("Line four notes (archive)", "", true),
+        ("Archiwum: line four", "", true),
+        ("Superseded line four notes", "", true),
+        ("Line four notes", "# Line four\n\n## Archiwum: before the rebuild\n", true),
+        ("Line four notes", "# Line four\n\n## 2. Archive\n", true),
+        ("Line four notes", "# Line four\n\n## Settings in May (superseded)\n", true),
+        // Current pages: an archived neighbour section, and pages about archives.
+        ("Line four notes", "# Line four\n\n## Archive\nOld.\n\n## Settings\n", false),
+        ("Archive server notes", "# Line four\n\n## Copy to archive-1\n", false),
+        ("Line four notes", "---\nstatus: active\nsupersedes: old-notes\n---\n", false),
+    ] {
+        let body = format!("{before_text}{BELT_STRONG}");
+        let (marked, current, searched, packed) =
+            belt_orders((title, &body), ("Line four handbook", BELT_WEAK));
+        assert_eq!(searched, [marked, current], "search order for {title:?} {before_text:?}");
+        // A page that yields stays in the pack.
+        let expected = if yields { [current, marked] } else { [marked, current] };
+        assert_eq!(packed, expected, "pack order for {title:?} {before_text:?}");
+    }
+}
+
+#[test]
+fn context_pack_prefers_the_newer_updated_date_when_scores_are_close() {
+    for (strong_front_matter, weak_front_matter, newer_first) in [
+        ("updated: 2026-05-01", "updated: 2026-11-20", true),
+        ("updated: 2026-05-01", "updated: \"2026-11-20T08:00:00Z\"", true),
+        ("updated: 2026-11-20", "updated: 2026-05-01", false),
+        ("updated: 2026-11-20", "updated: 2026-11-20", false),
+        // Without two dates there is nothing to compare.
+        ("owner: line-four", "updated: 2026-11-20", false),
+        ("updated: 2026-05-01", "updated: last week", false),
+        // The day a page was archived does not make it current.
+        ("updated: 2026-05-01", "status: archived\nupdated: 2026-11-20", false),
+    ] {
+        let strong = format!("---\n{strong_front_matter}\n---\n{BELT_STRONG}");
+        let weak = format!("---\n{weak_front_matter}\n---\n{BELT_WEAK}");
+        let (first, second, searched, packed) =
+            belt_orders(("Line four notes", &strong), ("Line four handbook", &weak));
+        let case = format!("{strong_front_matter:?} against {weak_front_matter:?}");
+        assert_eq!(searched, [first, second], "search order for {case}");
+        let expected = if newer_first { [second, first] } else { [first, second] };
+        assert_eq!(packed, expected, "pack order for {case}");
+    }
+}
+
+#[test]
+fn context_pack_order_keeps_clearly_better_and_exactly_named_hits_first() {
+    let hit = |score: f64, exactness: u8, outdated: bool, updated: &str| Freshness {
+        score,
+        exactness,
+        outdated,
+        updated: (!updated.is_empty()).then(|| updated.to_owned()),
+    };
+    for (case, above, below, overtakes) in [
+        ("outdated, near score", hit(0.036, 0, true, ""), hit(0.030, 0, false, ""), true),
+        ("outdated, far better score", hit(0.036, 0, true, ""), hit(0.020, 0, false, ""), false),
+        ("outdated, named exactly", hit(1.0, 2, true, ""), hit(0.9, 0, false, ""), false),
+        ("both have the exact title", hit(0.5, 1, true, ""), hit(0.5, 1, false, ""), true),
+        ("newer, near score", hit(0.036, 0, false, "2026-05-01"), hit(0.035, 0, false, "2026-11-20"), true),
+        ("newer, lower score", hit(0.036, 0, false, "2026-05-01"), hit(0.032, 0, false, "2026-11-20"), false),
+        ("both outdated, newer", hit(0.036, 0, true, "2026-05-01"), hit(0.035, 0, true, "2026-11-20"), true),
+        ("current above outdated", hit(0.030, 0, false, "2026-05-01"), hit(0.030, 0, true, "2026-11-20"), false),
+    ] {
+        assert_eq!(below.overtakes(&above), overtakes, "{case}");
+    }
+
+    // One pass moves a current hit past every outdated one, and leaves the rest in search order.
+    let hits = vec![
+        ("old a", hit(0.036, 0, true, "")),
+        ("old b", hit(0.035, 0, true, "")),
+        ("current a", hit(0.034, 0, false, "")),
+        ("current b", hit(0.033, 0, false, "")),
+        ("weak", hit(0.010, 0, false, "")),
+    ];
+    let order: Vec<&str> = rank_current_first(hits, |(_, freshness)| freshness)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(order, ["current a", "current b", "old a", "old b", "weak"]);
+}
+
+// ============================================================================
 // Phase 2D: Per-Project `auto_approve_trusted_bots` Policy & Markdown Export
 // ============================================================================
 
