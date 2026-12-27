@@ -13,6 +13,8 @@ struct HerdrAIRow: Equatable, Identifiable, Sendable {
         case signedIn
         /// Added for bots; whether it is signed in cannot be told. `canSignIn`: a sign-in can still be started.
         case unknown(canSignIn: Bool)
+        /// Added for bots, but no model provider is connected in it (OpenCode): a bot cannot answer on it yet.
+        case needsProvider
         /// Installing, adding or reading again: the row's button waits.
         case working
         case failed(String)
@@ -37,6 +39,8 @@ struct HerdrAIRow: Equatable, Identifiable, Sendable {
     var updateAvailable = false
     var canUpdate = false
     var updateStatus: UpdateStatus? = nil
+    /// How far the server's download is, while it installs this AI.
+    var installProgress: HerdrClient.AIInstallProgress? = nil
 
     enum UpdateStatus: Equatable, Sendable {
         case updating
@@ -123,6 +127,7 @@ struct HerdrAIRow: Equatable, Identifiable, Sendable {
             switch account.state {
             case .signedIn: return .signedIn
             case .signedOut: return .signedOut(canSignIn: account.signIn == true)
+            case .unreported where account.needsProvider == true: return .needsProvider
             case .unreported: return .unknown(canSignIn: account.signIn == true)
             }
         }

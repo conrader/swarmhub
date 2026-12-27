@@ -796,3 +796,52 @@ func savedWizardValidatesTheExplicitProviderAndAdditionalChoices(state: HerdrAIR
         #expect(!fixture.store.serversChangingAIs.contains(fixture.server.id))
     }
 }
+
+/// OpenCode on the server is not enough: without a model provider a bot cannot answer on it.
+@Test @MainActor func anOpenCodeWithoutAProviderIsNotReady() async throws {
+    let connected = LockedTrace()
+    let fixture = ServerFixture { request in
+        switch request.url?.path {
+        case "/api/ais":
+            return (200, ["can_add_ai": true, "verified_install": true, "programs": [
+                ["id": "opencode", "name": "OpenCode", "installed": true, "template": "swarmhub-opencode", "template_written": true, "how": ""] as [String: Any],
+            ]] as [String: Any])
+        case "/api/runtime-account/swarmhub-opencode":
+            let body: [String: Any] = connected.read().isEmpty
+                ? ["state": "unreported", "needs_provider": true]
+                : ["state": "signed_in"]
+            return (200, body)
+        default: return (404, [:])
+        }
+    }
+    let missing = try #require(await fixture.store.readServerAIs(on: fixture.server, key: nil, offer: nil).first)
+    #expect(missing.state == .needsProvider && !missing.usable && !missing.canSignIn)
+    #expect(WizardCopy.aiState(missing.state).contains("OpenCode"))
+    connected.add("provider")
+    let ready = try #require(await fixture.store.readServerAIs(on: fixture.server, key: nil, offer: nil).first)
+    #expect(ready.state == .signedIn && ready.usable)
+    // An older server cannot tell, and its OpenCode stays usable as it was.
+    let older = HerdrAIRow.rows(programs: [program("opencode", "OpenCode", installed: true, template: "swarmhub-opencode", written: true)],
+                                offer: nil, accounts: ["swarmhub-opencode": .init(state: .unreported)])
+    #expect(older.first?.state == .unknown(canSignIn: false) && older.first?.usable == true)
+}
+
+/// While the server installs an AI its row says how much of the download is there.
+@Test @MainActor func anInstallingRowSaysHowFarTheDownloadIs() async throws {
+    let fixture = ServerFixture { request in
+        switch request.url?.path {
+        case "/api/ais/claude/progress": return (200, ["stage": "downloading", "downloaded_bytes": 120_400_000, "total_bytes": 412_000_000] as [String: Any])
+        case "/api/ais/codex/progress": return (200, [:])
+        default: return (404, [:])
+        }
+    }
+    let client = try fixture.store.herdrClient(for: fixture.server)
+    let progress = try await client.serverAIInstallProgress("claude")
+    #expect(WizardCopy.aiInstallProgress(progress) == "Downloading 120 of 412 MB (29%)")
+    let idle = try await client.serverAIInstallProgress("codex")
+    #expect(idle == .init() && WizardCopy.aiInstallProgress(idle) == WizardCopy.aiState(.working))
+    // The size is not known yet, the last byte is still missing, and the download is complete.
+    #expect(WizardCopy.aiInstallProgress(.init(stage: "downloading", downloadedBytes: 3_000_000)) == "Downloading… 3 MB")
+    #expect(WizardCopy.aiInstallProgress(.init(stage: "downloading", downloadedBytes: 411_999_999, totalBytes: 412_000_000)).contains("99%"))
+    #expect(WizardCopy.aiInstallProgress(.init(stage: "installing", downloadedBytes: 412_000_000, totalBytes: 412_000_000)) == "Checking and installing…")
+}

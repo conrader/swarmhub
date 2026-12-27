@@ -60,6 +60,10 @@ pub(crate) struct Account {
     state: SignIn,
     #[serde(skip_serializing_if = "Option::is_none")]
     billing: Option<Billing>,
+    /// OpenCode is installed, but no model provider is connected to it: a bot on it could not answer with the
+    /// person's own models. Left out when a provider is connected or nothing can tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    needs_provider: bool,
 }
 
 impl Account {
@@ -125,7 +129,7 @@ impl Account {
     fn signed_out() -> Self {
         Self {
             state: SignIn::SignedOut,
-            billing: None,
+            ..Self::default()
         }
     }
 
@@ -133,11 +137,12 @@ impl Account {
         Self {
             state: SignIn::SignedIn,
             billing,
+            ..Self::default()
         }
     }
 }
 
-/// `swarmhub-herdr codex-account|claude-account|gemini-account|antigravity-account`, in the template's environment.
+/// `swarmhub-herdr codex-account|claude-account|gemini-account|antigravity-account|opencode-account|opencode-readiness`, in the template's environment.
 pub(crate) async fn cli(command: &str) -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args_os().nth(2).is_some() {
         return Err("Account status takes no arguments.".into());
@@ -146,6 +151,7 @@ pub(crate) async fn cli(command: &str) -> Result<(), Box<dyn std::error::Error>>
         "codex-account" => crate::codex_agent::account().unwrap_or_default(),
         "opencode-account" => tokio::time::timeout(Duration::from_secs(6), opencode_status())
             .await.ok().flatten().unwrap_or_default(),
+        "opencode-readiness" => opencode_readiness().await,
         "gemini-account" => Account::gemini(if std::env::var_os("SWARMHUB_MANAGED_GEMINI_HOME").is_some() {
             std::env::var_os("GEMINI_CLI_HOME").map(std::path::PathBuf::from)
                 .is_some_and(|home| home.is_absolute() && crate::ai_accounts::gemini_oauth_present(&home))
@@ -185,6 +191,62 @@ async fn opencode_status() -> Option<Account> {
         std::str::from_utf8(bytes).ok()?.lines().find_map(opencode_count)
     });
     result
+}
+
+/// Whether `opencode auth list` names anything a model can be reached with: a stored credential, or a provider's
+/// key in the environment the bots start in. `None`: it said neither, so nothing can be told.
+fn opencode_connected(text: &str) -> Option<bool> {
+    let mut connected = None;
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let count = match words.as_slice() {
+            [.., count, "credential" | "credentials"] => count,
+            [.., count, "environment", "variable" | "variables"] => count,
+            _ => continue,
+        };
+        if let Ok(count) = count.parse::<usize>() {
+            connected = Some(connected.unwrap_or(false) || count > 0);
+        }
+    }
+    connected
+}
+
+/// Whether `opencode models` lists a model of a provider set up in OpenCode's own configuration (a local model
+/// server, say). The models OpenCode brings itself (`opencode/…`) are there without anyone connecting anything.
+fn opencode_lists_a_provider(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.contains(char::is_whitespace))
+        .filter_map(|line| line.split_once('/'))
+        .any(|(provider, model)| !provider.is_empty() && !model.is_empty() && provider != "opencode")
+}
+
+/// What an OpenCode command that only reads prints; `None` when it fails or takes longer than `limit`.
+async fn opencode_says(arguments: &[&str], limit: Duration) -> Option<String> {
+    let run = tokio::process::Command::from(crate::service::agent_command("opencode", "SWARMHUB_OPENCODE_BIN"))
+        .args(arguments).env("NO_COLOR", "1")
+        .stdin(Stdio::null()).kill_on_drop(true).output();
+    let output = tokio::time::timeout(limit, run).await.ok()?.ok()?;
+    output.status.success().then(|| {
+        format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
+    })
+}
+
+/// OpenCode as it is on this computer, without an account SwarmHub manages. Its providers are its own, so "signed
+/// out" would not be true of it: it is ready, it has no provider, or nothing can tell.
+async fn opencode_readiness() -> Account {
+    let connected = match opencode_says(&["auth", "list"], Duration::from_secs(6)).await {
+        Some(text) => opencode_connected(&text),
+        None => None,
+    };
+    match connected {
+        Some(true) => Account::signed_in(None),
+        Some(false) => match opencode_says(&["models"], Duration::from_secs(12)).await {
+            Some(models) => Account { needs_provider: !opencode_lists_a_provider(&models), ..Account::default() },
+            None => Account::default(),
+        },
+        None => Account::default(),
+    }
 }
 
 fn antigravity_status_command(home: Option<&std::path::Path>) -> tokio::process::Command {
@@ -363,7 +425,7 @@ fn account_command(agent: ModelAgent) -> Option<&'static str> {
         ModelAgent::Codex => Some("codex-account"),
         ModelAgent::Gemini => Some("gemini-account"),
         ModelAgent::Antigravity => Some("antigravity-account"),
-        ModelAgent::OpenCode => None,
+        ModelAgent::OpenCode => Some("opencode-readiness"),
     }
 }
 
@@ -380,8 +442,13 @@ fn cell(core: &str, template: &Template, agent: ModelAgent) -> Arc<OnceCell<Acco
         .entry((core.into(), template.name.clone(), Sha256::digest(&template.command).into()))
         .or_insert_with(|| (now + Duration::from_secs(30), Arc::default()));
     // A login outside the sheet has no completion event. Share in-flight
-    // probes, but let the next check see a newly completed agy login.
-    if matches!(agent, ModelAgent::Antigravity) && entry.1.get().is_some_and(|a| a.state != SignIn::SignedIn) {
+    // probes, but let the next check see a newly completed agy login, or a provider just connected in OpenCode.
+    let outdated = entry.1.get().is_some_and(|account| match agent {
+        ModelAgent::Antigravity => account.state != SignIn::SignedIn,
+        ModelAgent::OpenCode => account.needs_provider,
+        _ => false,
+    });
+    if outdated {
         *entry = (now + Duration::from_secs(30), Arc::default());
     }
     entry.1.clone()
@@ -402,11 +469,11 @@ mod tests {
     }
 
     #[test]
-    fn gemini_configuration_is_unverified_and_opencode_reports_nothing() {
+    fn gemini_configuration_is_unverified_and_opencode_reports_its_readiness() {
         assert_eq!(Account::gemini(true).state, SignIn::Unreported);
         assert_eq!(Account::gemini(false), Account::signed_out());
         assert_eq!(account_command(ModelAgent::Gemini), Some("gemini-account"));
-        assert_eq!(account_command(ModelAgent::OpenCode), None);
+        assert_eq!(account_command(ModelAgent::OpenCode), Some("opencode-readiness"));
         assert_eq!(account_command(ModelAgent::Antigravity), Some("antigravity-account"));
         assert_eq!(account_command(ModelAgent::Claude), Some("claude-account"));
     }
@@ -417,6 +484,40 @@ mod tests {
         assert_eq!(opencode_count("└  1 credential"), Some(Account::signed_in(None)));
         assert_eq!(opencode_count("└  2 credentials"), Some(Account::signed_in(None)));
         assert_eq!(opencode_count("unknown credentials"), None);
+    }
+
+    #[test]
+    fn opencode_is_ready_with_a_credential_an_environment_key_or_a_provider_of_its_own() {
+        assert_eq!(opencode_connected("┌  Credentials\n└  1 credentials\n"), Some(true));
+        assert_eq!(opencode_connected("└  0 credentials\n┌  Environment\n└  1 environment variable\n"), Some(true));
+        assert_eq!(opencode_connected("└  0 credentials\n"), Some(false));
+        assert_eq!(opencode_connected("something else\nunknown credentials\n"), None, "unread output is no verdict");
+
+        assert!(opencode_lists_a_provider("opencode/free-model\nollama/qwen3:8b\n"));
+        assert!(!opencode_lists_a_provider("opencode/free-model\n"), "OpenCode's own models need nobody to connect anything");
+        assert!(!opencode_lists_a_provider("\n"));
+        assert!(!opencode_lists_a_provider("see https://opencode.ai/docs for help\n"));
+    }
+
+    #[test]
+    fn an_opencode_without_a_provider_says_so_and_is_asked_again() {
+        let missing = Account { needs_provider: true, ..Account::default() };
+        assert_eq!(serde_json::to_value(&missing).unwrap(), json!({"state":"unreported","needs_provider":true}));
+        assert_eq!(serde_json::to_value(Account::default()).unwrap(), json!({"state":"unreported"}));
+        assert_eq!(serde_json::from_value::<Account>(json!({"state":"signed_in"})).unwrap(), Account::signed_in(None));
+
+        let template = Template {
+            name: "swarmhub-opencode".into(),
+            command: "helper run-opencode".into(),
+            description: String::new(),
+            error: None,
+        };
+        let check = || cell("opencode-readiness-test", &template, ModelAgent::OpenCode);
+        check().set(missing).unwrap();
+        let again = check();
+        assert!(again.get().is_none(), "a provider connected a moment ago is seen at once");
+        again.set(Account::signed_in(None)).unwrap();
+        assert!(Arc::ptr_eq(&again, &check()));
     }
 
     #[test]

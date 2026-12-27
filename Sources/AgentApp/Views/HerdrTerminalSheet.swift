@@ -82,7 +82,8 @@ struct HerdrTerminalSheet: View {
 /// An AI program signing in on its server. The server reads the sign-in page and, where the program shows one, the
 /// one-time code from the program's own screen; here they are a button and a code to copy. A code the page shows is
 /// typed into the program through the same terminal the sheet always had. That terminal stays behind "Show details",
-/// for a sign-in the server cannot read. The sheet closes when the program's login ends.
+/// for a sign-in the server cannot read. The sheet closes when the program's login ends well. A login that ends with
+/// an error, or that the server stops answering about, keeps it open with the reason and a button that tries again.
 ///
 /// A code is a key to an account: it is only held in this view, is emptied when it is sent, and goes into no log,
 /// setting or error text.
@@ -108,6 +109,15 @@ struct AISignInSheet: View {
     @State private var copied = false
     @State private var showDetails = false
     @State private var error: String?
+    /// The sign-in that "Try again" started, in place of `start`.
+    @State private var restarted: HerdrClient.SignInStart?
+    @State private var attempt = 0
+    @State private var stopped = false
+    @State private var restarting = false
+    /// Signing in through this Mac's browser failed: the next attempt shows a code instead.
+    @State private var codeOnly = false
+
+    private var running: HerdrClient.SignInStart { restarted ?? start }
 
     /// How long the program may take before the sheet says that there is nothing to read, or that a code did not work.
     private static let patience = (reading: 10, code: 20)
@@ -117,15 +127,17 @@ struct AISignInSheet: View {
         AppFrame(title: L10n.tr("Sign in to %@", start.program)) { EmptyView() } content: {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: FrameMetrics.sectionSpacing) {
-                    guide
+                    if !stopped { guide }
                     if let error { FrameNotice(tone: .caution, text: error) }
+                    if stopped { retry }
                     Button(showDetails ? L10n.tr("Hide details") : L10n.tr("Show details")) { showDetails.toggle() }
                         .buttonStyle(.plain).foregroundStyle(.tint).accessibilityIdentifier("signIn.details")
                     if let terminal {
                         // It keeps its size while it is hidden: a smaller one would wrap the page's address on the
                         // program's screen, where the server reads it.
-                        TerminalSurface(url: terminal.url, token: terminal.token, agent: start.agent, name: start.program,
-                                        target: nil, confirmed: {}, failed: { error = $0 }, input: input)
+                        TerminalSurface(url: terminal.url, token: terminal.token, agent: running.agent, name: start.program,
+                                        target: nil, confirmed: {}, failed: { if !stopped { error = $0 } }, input: input)
+                            .id(running.agent)
                             .frame(height: 340)
                             .frame(height: showDetails ? 340 : 0, alignment: .top).clipped()
                             .opacity(showDetails ? 1 : 0).allowsHitTesting(showDetails).accessibilityHidden(!showDetails)
@@ -135,14 +147,23 @@ struct AISignInSheet: View {
             }.scrollBounceBehavior(.basedOnSize)
         }
         .environment(\.framePresentation, .sheet).environment(\.frameClose, nil)
-        .task { if preview == nil { await follow() } }
+        .task(id: attempt) { if preview == nil { await follow() } }
         .onDisappear { entered = "" }
+    }
+
+    private var retry: some View {
+        HStack(spacing: FrameMetrics.controlSpacing) {
+            Button(L10n.tr("Try again"), action: again)
+                .buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
+                .disabled(restarting).accessibilityIdentifier("signIn.retry")
+            if restarting { ProgressView().controlSize(.small) }
+        }
     }
 
     @ViewBuilder private var guide: some View {
         if let page = shown?.page {
             VStack(alignment: .leading, spacing: 12) {
-                Text(AISignInSheet.hint(code: shown?.code != nil)).fixedSize(horizontal: false, vertical: true)
+                Text(AISignInSheet.hint(code: shown?.code != nil, browser: shown?.browser == true)).fixedSize(horizontal: false, vertical: true)
                 if let code = shown?.code {
                     HStack(spacing: FrameMetrics.controlSpacing) {
                         Text(code).font(.title2.monospaced().weight(.semibold)).textSelection(.enabled)
@@ -156,7 +177,7 @@ struct AISignInSheet: View {
                 Button(L10n.tr("Open page")) { ExternalLink.open(page) }
                     .buttonStyle(.appleProminent).keyboardShortcut(entered.isEmpty ? .defaultAction : nil)
                     .help(page.host ?? "").accessibilityIdentifier("signIn.open")
-                if shown?.code == nil { codeField }
+                if shown?.code == nil, shown?.browser != true { codeField }
             }
         } else if unread {
             FrameNotice(tone: .info, text: L10n.tr("%@ could not read this sign-in. Choose Show details and follow it there.", AppConstants.name))
@@ -206,21 +227,62 @@ struct AISignInSheet: View {
         }
     }
 
+    enum Ending: Equatable { case running, done, failed }
+
+    /// An older server says only that the login ended; the AI's account is read after that either way.
+    nonisolated static func ending(_ status: HerdrClient.SignInStatus) -> Ending {
+        if status.live { return .running }
+        return status.failed == true ? .failed : .done
+    }
+
+    /// Keeps the sheet open with `reason`, and offers another attempt.
+    private func stop(_ reason: String) {
+        error = reason
+        waited = nil; sending = false; stopped = true
+        AccessibilityNotification.Announcement(reason).post()
+    }
+
+    /// Starts the same sign-in again. The server answers with the running one when only the connection was lost.
+    private func again() {
+        guard stopped, !restarting else { return }
+        guard let template = running.template else {
+            // An older server does not say which AI this was: look at the same sign-in again.
+            error = nil; stopped = false; attempt += 1
+            return
+        }
+        restarting = true
+        Task {
+            defer { restarting = false }
+            do {
+                let client = try store.herdrClient(for: server, token: key)
+                restarted = try await client.startSignIn(template: template, localBrowser: server.kind == .local && !codeOnly)
+                terminal = nil; status = nil; entered = ""; copied = false; unread = false
+                error = nil; stopped = false; attempt += 1
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
     private func follow() async {
         do {
             let client = try store.herdrClient(for: server, token: key)
             terminal = (try await client.connectedBaseURL().appendingPathComponent("chat-terminal"), client.token)
             var reads = 0
             while !Task.isCancelled {
-                let next = try await client.signInStatus(start.agent)
+                let next = try await client.signInStatus(running.agent)
                 try Task.checkCancellation()
-                guard next.live else {
+                switch Self.ending(next) {
+                case .running: break
+                case .done:
                     finished()
                     dismiss()
                     return
+                case .failed:
+                    if status?.browser == true { codeOnly = true }
+                    stop(L10n.tr("The sign-in did not finish. Try again, or choose Show details to see what the AI says."))
+                    return
                 }
                 // Keep the link once found: the terminal may scroll it away while the person signs in.
-                status = .init(live: true, url: next.url ?? status?.url, code: next.code ?? status?.code)
+                status = .init(live: true, url: next.url ?? status?.url, code: next.code ?? status?.code, browser: next.browser)
                 reads += 1
                 unread = status?.page == nil && reads >= Self.patience.reading
                 if let seconds = waited {
@@ -229,11 +291,12 @@ struct AISignInSheet: View {
                 }
                 try await Task.sleep(for: .seconds(1))
             }
-        } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        } catch { if !Task.isCancelled { stop(error.localizedDescription) } }
     }
 
-    nonisolated static func hint(code: Bool) -> String {
-        code ? L10n.tr("Open the page on any device, sign in, and enter this code there.")
+    nonisolated static func hint(code: Bool, browser: Bool = false) -> String {
+        if browser { return L10n.tr("The sign-in page opens in your browser. Finish there and this window closes by itself. If no page opened, choose Open page.") }
+        return code ? L10n.tr("Open the page on any device, sign in, and enter this code there.")
              : L10n.tr("Open the page and sign in. If it shows a code, paste it here.")
     }
 }

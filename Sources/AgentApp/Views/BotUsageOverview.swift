@@ -157,7 +157,7 @@ private struct RuntimeAccountRowBody: View {
         .task(id: startRequested) {
             guard startRequested else { return }
             await signIn.begin {
-                try await store.herdrClient(for: server).startSignIn(template: template)
+                try await store.herdrClient(for: server).startSignIn(template: template, localBrowser: server.kind == .local)
             } announce: { message in
                 AccessibilityNotification.Announcement(message).post()
             }

@@ -604,3 +604,9 @@
 "Worked for %@, %@" = "%@ gewerkt, %@";
 "%@ so far" = "Tot nu toe %@";
 "Started" = "Begonnen";
+"Downloading %@ of %@ MB (%@)" = "%@ van %@ MB downloaden (%@)";
+"Downloading… %@ MB" = "Downloaden… %@ MB";
+"Checking and installing…" = "Controleren en installeren…";
+"No AI provider is connected in OpenCode. Connect one there, then check again." = "Er is geen AI-aanbieder verbonden in OpenCode. Verbind er daar een en controleer het opnieuw.";
+"The sign-in did not finish. Try again, or choose Show details to see what the AI says." = "Het inloggen is niet voltooid. Probeer het opnieuw of kies Toon details om te zien wat de AI meldt.";
+"The sign-in page opens in your browser. Finish there and this window closes by itself. If no page opened, choose Open page." = "De inlogpagina wordt in je browser geopend. Rond het daar af, dan sluit dit venster vanzelf. Kies Pagina openen als er geen pagina is geopend.";

@@ -441,6 +441,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if command == "codex-account"
             || command == "opencode-account"
+            || command == "opencode-readiness"
             || command == "claude-account"
             || command == "gemini-account"
             || command == "antigravity-account"

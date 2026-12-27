@@ -604,3 +604,9 @@
 "Worked for %@, %@" = "Час роботи: %@, %@";
 "%@ so far" = "Поки що %@";
 "Started" = "Розпочато";
+"Downloading %@ of %@ MB (%@)" = "Завантаження: %@ з %@ МБ (%@)";
+"Downloading… %@ MB" = "Завантаження… %@ МБ";
+"Checking and installing…" = "Перевірка та встановлення…";
+"No AI provider is connected in OpenCode. Connect one there, then check again." = "В OpenCode не підключено жодного постачальника ШІ. Підключіть його там і перевірте ще раз.";
+"The sign-in did not finish. Try again, or choose Show details to see what the AI says." = "Вхід не завершено. Спробуйте ще раз або виберіть «Показати подробиці», щоб побачити, що пише ШІ.";
+"The sign-in page opens in your browser. Finish there and this window closes by itself. If no page opened, choose Open page." = "Сторінка входу відкривається у вашому браузері. Завершіть вхід там, і це вікно закриється саме. Якщо сторінка не відкрилася, виберіть «Відкрити сторінку».";

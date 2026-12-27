@@ -604,3 +604,9 @@
 "Worked for %@, %@" = "%@ gearbeitet, %@";
 "%@ so far" = "Bisher %@";
 "Started" = "Begonnen";
+"Downloading %@ of %@ MB (%@)" = "%@ von %@ MB werden geladen (%@)";
+"Downloading… %@ MB" = "Wird geladen … %@ MB";
+"Checking and installing…" = "Wird geprüft und installiert …";
+"No AI provider is connected in OpenCode. Connect one there, then check again." = "In OpenCode ist kein KI-Anbieter verbunden. Verbinde dort einen und prüfe dann erneut.";
+"The sign-in did not finish. Try again, or choose Show details to see what the AI says." = "Die Anmeldung wurde nicht abgeschlossen. Versuche es erneut oder wähle „Details zeigen“, um zu sehen, was die KI meldet.";
+"The sign-in page opens in your browser. Finish there and this window closes by itself. If no page opened, choose Open page." = "Die Anmeldeseite wird in deinem Browser geöffnet. Schließe die Anmeldung dort ab, dann schließt sich dieses Fenster von selbst. Falls sich keine Seite geöffnet hat, wähle „Seite öffnen“.";

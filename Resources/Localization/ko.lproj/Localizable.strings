@@ -604,3 +604,9 @@
 "Worked for %@, %@" = "%@ 동안 작업, %@";
 "%@ so far" = "지금까지 %@";
 "Started" = "시작함";
+"Downloading %@ of %@ MB (%@)" = "다운로드 중: %@/%@ MB(%@)";
+"Downloading… %@ MB" = "다운로드 중… %@ MB";
+"Checking and installing…" = "확인 및 설치 중…";
+"No AI provider is connected in OpenCode. Connect one there, then check again." = "OpenCode에 연결된 AI 제공업체가 없습니다. OpenCode에서 연결한 다음 다시 확인하세요.";
+"The sign-in did not finish. Try again, or choose Show details to see what the AI says." = "로그인이 완료되지 않았습니다. 다시 시도하거나 세부사항 보기로 AI의 메시지를 확인하세요.";
+"The sign-in page opens in your browser. Finish there and this window closes by itself. If no page opened, choose Open page." = "로그인 페이지가 브라우저에서 열립니다. 브라우저에서 완료하면 이 창은 자동으로 닫힙니다. 페이지가 열리지 않았다면 페이지 열기를 선택하세요.";

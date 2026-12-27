@@ -162,6 +162,20 @@ enum WizardCopy {
     static var aiNeedOne: String { L10n.tr("Sign in to one AI to continue.") }
     static let noAIsTitle = "This server lists no AIs"
     static let noAIsDetail = "Update the server in Settings → Software Update, then check again."
+    /// What a row says while the server installs its AI: how much of the download is there, where the server can tell.
+    static func aiInstallProgress(_ progress: HerdrClient.AIInstallProgress?) -> String {
+        func megabytes(_ bytes: Int64) -> String { String((max(0, bytes) + 500_000) / 1_000_000) }
+        switch progress?.stage {
+        case "installing": return L10n.tr("Checking and installing…")
+        case "downloading":
+            let done = progress?.downloadedBytes ?? 0
+            guard let total = progress?.totalBytes, total > 0 else { return L10n.tr("Downloading… %@ MB", megabytes(done)) }
+            // Never 100% before the last byte is there.
+            let percent = done >= total ? 100 : Int(Double(max(0, done)) / Double(total) * 100)
+            return L10n.tr("Downloading %@ of %@ MB (%@)", megabytes(done), megabytes(total), "\(percent)%")
+        default: return aiState(.working)
+        }
+    }
     /// What a row says about its AI.
     static func aiState(_ state: HerdrAIRow.State) -> String {
         switch state {
@@ -173,6 +187,7 @@ enum WizardCopy {
         case .signedOut(false): "Signed out. Update the server to sign in from here."
         case .signedIn: L10n.tr("Signed in")
         case .unknown: "Sign-in not verified. This server cannot report sign-in."
+        case .needsProvider: L10n.tr("No AI provider is connected in OpenCode. Connect one there, then check again.")
         case .working: L10n.tr("Working…")
         case .failed(let why): why
         }
@@ -273,6 +288,8 @@ enum WizardCopy {
                  aiAgain, aiInstall, aiAdd, aiRetryPreparation, aiSignIn, aiUpdate, aiUpdating, aiCheckUpdates,
                  aiVersion("1.6.1"), aiUpdateAvailable(from: "1.5.25", to: "1.6.1"), aiUpdateAccessibility("One", to: "1.6.1"), aiUpdated("One"),
                  aiStatusReady, aiNeedOne, noAIsYet, noAIsTitle, noAIsDetail, aiState(.notInstalled(canInstall: false, how: "Install One.")),
+                 aiState(.needsProvider), aiInstallProgress(.init(stage: "downloading", downloadedBytes: 1_000_000)),
+                 aiInstallProgress(.init(stage: "downloading", downloadedBytes: 1_000_000, totalBytes: 2_000_000)), aiInstallProgress(.init(stage: "installing")),
                  aiState(.notAdded), aiState(.signedOut(canSignIn: false)), aiState(.signedIn), aiState(.unknown(canSignIn: false)), mainTitle, mainIntro, reading("This Mac"), mainChoice, mainNew, mainExisting("Ada", isMain: true),
                  mainExisting("Ada", isMain: false), name, instructions, instructionsFold, instructionsPrompt, avatar, avatarHelp, program, model, defaultModel("One"), runsOn("This Mac"),
                  keeps("Ada", server: "This Mac", isMain: true), keeps("Ada", server: "This Mac", isMain: false), nameMissing, nameTaken("Ada"), programMissing, suggestedName,

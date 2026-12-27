@@ -604,3 +604,9 @@
 "Worked for %@, %@" = "Worked for %@, %@";
 "%@ so far" = "%@ so far";
 "Started" = "Started";
+"Downloading %@ of %@ MB (%@)" = "Downloading %@ of %@ MB (%@)";
+"Downloading… %@ MB" = "Downloading… %@ MB";
+"Checking and installing…" = "Checking and installing…";
+"No AI provider is connected in OpenCode. Connect one there, then check again." = "No AI provider is connected in OpenCode. Connect one there, then check again.";
+"The sign-in did not finish. Try again, or choose Show details to see what the AI says." = "The sign-in did not finish. Try again, or choose Show details to see what the AI says.";
+"The sign-in page opens in your browser. Finish there and this window closes by itself. If no page opened, choose Open page." = "The sign-in page opens in your browser. Finish there and this window closes by itself. If no page opened, choose Open page.";

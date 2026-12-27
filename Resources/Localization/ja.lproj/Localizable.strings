@@ -604,3 +604,9 @@
 "Worked for %@, %@" = "%@作業、%@";
 "%@ so far" = "ここまで%@";
 "Started" = "開始しました";
+"Downloading %@ of %@ MB (%@)" = "ダウンロード中: %@ / %@ MB（%@）";
+"Downloading… %@ MB" = "ダウンロード中… %@ MB";
+"Checking and installing…" = "確認してインストール中…";
+"No AI provider is connected in OpenCode. Connect one there, then check again." = "OpenCode に AI プロバイダーが接続されていません。OpenCode で接続してから、もう一度確認してください。";
+"The sign-in did not finish. Try again, or choose Show details to see what the AI says." = "サインインが完了しませんでした。もう一度試すか、「詳細を表示」で AI の表示を確認してください。";
+"The sign-in page opens in your browser. Finish there and this window closes by itself. If no page opened, choose Open page." = "サインインページがブラウザで開きます。そこで完了すると、このウインドウは自動的に閉じます。ページが開かない場合は「ページを開く」を選んでください。";

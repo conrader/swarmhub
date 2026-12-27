@@ -727,6 +727,8 @@ struct HerdrClient: Sendable {
         var billing: String? = nil
         /// The server can sign this program in from the app (`startSignIn`). An older server leaves it out.
         var signIn: Bool? = nil
+        /// OpenCode is there, but no model provider is connected in it, so a bot cannot answer on it yet.
+        var needsProvider: Bool? = nil
     }
 
     func runtimeAccount(template: String?) async throws -> RuntimeAccount {
@@ -744,6 +746,8 @@ struct HerdrClient: Sendable {
         let agent: AgentRef
         /// The program's name, as "Codex" or "Claude Code".
         let program: String
+        /// The template that signs in, to start the same sign-in again. An older server leaves it out.
+        var template: String? = nil
         var id: AgentRef { agent }
     }
 
@@ -752,6 +756,11 @@ struct HerdrClient: Sendable {
         let live: Bool
         var url: String? = nil
         var code: String? = nil
+        /// The program opened the page in this Mac's browser and waits for it: there is no code.
+        var browser: Bool? = nil
+        /// The login ended with an error. An older server does not say how it ended.
+        var failed: Bool? = nil
+        var exitCode: Int? = nil
 
         /// The link to open, only when it is a web address.
         var page: URL? {
@@ -760,8 +769,9 @@ struct HerdrClient: Sendable {
         }
     }
 
-    /// Starts the program of `template` (nil: the one new bots use) signing in again on the server.
-    func startSignIn(template: String?) async throws -> SignInStart {
+    /// Starts the program of `template` (nil: the one new bots use) signing in again on the server. `localBrowser`: the
+    /// server is this Mac, so a program that can (Codex) may use its browser instead of a one-time code.
+    func startSignIn(template: String?, localBrowser: Bool = false) async throws -> SignInStart {
         var path = "/api/runtime-account"
         if let template {
             guard template != ".", template != "..", template.range(of: #"\A[a-z0-9._-]{1,32}\z"#, options: .regularExpression) != nil
@@ -769,7 +779,7 @@ struct HerdrClient: Sendable {
             path += "/" + template
         }
         do {
-            return try await post(path + "/sign-in", [:], timeout: 40)
+            return try await post(path + "/sign-in", localBrowser ? ["local_browser": true] : [:], timeout: 40)
         } catch Failure.http(404, let reason) where reason == "The Herdr workspace answered HTTP 404." {
             throw Failure.http(404, "Update the SwarmHub service to sign in here, or sign in directly on the server.")
         }
