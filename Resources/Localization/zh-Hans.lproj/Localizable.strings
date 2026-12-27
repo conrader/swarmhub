@@ -426,6 +426,11 @@
 "Open admin console" = "打开管理控制台";
 "Your iPhone needs the Tailscale app, signed in to the same account." = "iPhone 上也需要安装 Tailscale 应用，并登录同一账户。";
 "Not on Tailscale yet?" = "还没有使用 Tailscale？";
+"Install %@ for iPhone first. It isn’t on the App Store or TestFlight yet, so you build it yourself with Xcode on a Mac." = "请先安装 iPhone 版 %@。它尚未在 App Store 或 TestFlight 上提供，因此需要在 Mac 上用 Xcode 自行构建。";
+"How to install it" = "安装方法";
+"Without Xcode, your iPhone can still get alerts: enter an ntfy topic address under “%@” and subscribe to the topic in the ntfy app." = "没有 Xcode，iPhone 也能接收提醒：在“%@”中输入 ntfy 主题地址，然后在 ntfy 应用中订阅该主题。";
+"Get ntfy" = "获取 ntfy";
+"This address is for the app. It doesn’t open in Safari." = "此地址仅供应用使用，无法在 Safari 中打开。";
 "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply." = "即使在这台 Mac 上，AI 提供商也可能收到你分享的消息和文件，并可能适用其用量限制和费用。";
 "Resume setup" = "继续设置";
 "Choose Connect to go on with the setup. Only your choice of computer was remembered." = "选择“连接”继续设置。仅记住了你选择的电脑。";

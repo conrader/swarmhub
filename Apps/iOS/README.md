@@ -19,9 +19,26 @@ It is a companion to the Mac app, not a replacement: bots are created and config
 | **Approvals** | Tool actions an agent is waiting on, with their command or arguments. Allow or Deny. They expire on the server within a minute, so the tab refreshes every few seconds. |
 | **Settings** | The server address and version. Disconnect removes the address and token from this iPhone. |
 
+## Install it on your iPhone
+
+The app isn't on the App Store and has no public TestFlight link yet, so you build it from source. You need a Mac with Xcode 26 or later, an iPhone or iPad with iOS 18 or later, and an Apple Account. A free one works.
+
+1. Get the source and open the project:
+   ```sh
+   git clone https://github.com/conrader/swarmhub.git
+   open swarmhub/Apps/iOS/SwarmHub.xcodeproj
+   ```
+2. In Xcode, select the **SwarmHub** project, then the **SwarmHub** target, and open **Signing & Capabilities**. Choose your own **Team**, and change **Bundle Identifier** to one of your own, such as `com.yourname.swarmhub`: the one in the project belongs to its author's account.
+3. Connect the iPhone with a cable, choose it as the run destination, and press **Run** (`⌘R`). The first time, iOS asks for two things: turn on **Settings → Privacy & Security → Developer Mode**, and trust your certificate in **Settings → General → VPN & Device Management**.
+4. Connect the app to your server, as below.
+
+An app signed with a free Apple Account stops opening after seven days. Press **Run** again to renew it.
+
+**Without Xcode** there is no supported way to chat with your bots from the iPhone yet. The browser workspace doesn't open over Tailscale: the server refuses browsers there (see [Remote native clients](../../HerdrWorkspace/README.md#remote-native-clients)). You can still get alerts through the ntfy app; see [Alerts to an address](../../HerdrWorkspace/README.md#alerts-to-an-address), or enter the address on the Mac in **Settings → Servers → Alerts when SwarmHub is closed**.
+
 ## Connect
 
-The workspace server listens only on its own machine (`127.0.0.1:8787`). The phone reaches it through Tailscale, without making it public:
+The workspace server listens only on its own machine (`127.0.0.1:8787`). The phone reaches it through Tailscale, without making it public. For this Mac or a server connected over SSH, **Settings → Servers → Enable iPhone access** on the Mac does steps 1 and 2 for you.
 
 1. On the server, put the workspace on your tailnet only:
    ```sh

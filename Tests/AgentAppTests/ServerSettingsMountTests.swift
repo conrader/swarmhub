@@ -83,6 +83,7 @@ import Vision
         try await waitUntil(timeout: .seconds(10)) { fixture.paths == ["/api/workspace"] }
         let text = try await mountedText(host)
         #expect(text.contains("Connect your iPhone") && text.contains("Show QR code"))
+        #expect(text.contains("TestFlight") && text.contains("How to install it"))
 
         fixture.store.setHerdrToken("", for: fixture.server)
         try clickMountedButton("Show QR code", in: host)
@@ -110,11 +111,12 @@ import Vision
     let localFixture = ServerFixture(kind: .local) { _ in
         (200, ["agents": [], "templates": [], "remote_hosts": []] as [String: Any])
     }
-    try await withMountedBlock(PhonePairingBlock(server: localFixture.server), fixture: localFixture) { host in
+    try await withMountedBlock(PhonePairingBlock(server: localFixture.server), fixture: localFixture, size: CGSize(width: 600, height: 800)) { host in
         try await waitUntil(timeout: .seconds(10)) { localFixture.paths == ["/api/workspace"] }
         let collapsed = try await mountedText(host)
         #expect(collapsed.contains("Enable iPhone access"))
         #expect(collapsed.contains("Download Tailscale") && collapsed.contains("Get it for iPhone"))
+        #expect(collapsed.contains("TestFlight") && collapsed.contains("How to install it"))
         #expect(collapsed.contains("Manual instructions"))
         #expect(!collapsed.contains("tailscale serve --bg"))
         try clickMountedButton("Manual instructions", in: host)
@@ -126,7 +128,7 @@ import Vision
     let addressFixture = ServerFixture(kind: .address) { _ in
         (200, ["agents": [], "templates": [], "remote_hosts": []] as [String: Any])
     }
-    try await withMountedBlock(PhonePairingBlock(server: addressFixture.server), fixture: addressFixture) { host in
+    try await withMountedBlock(PhonePairingBlock(server: addressFixture.server), fixture: addressFixture, size: CGSize(width: 600, height: 800)) { host in
         try await waitUntil(timeout: .seconds(10)) { addressFixture.paths == ["/api/workspace"] }
         let collapsed = try await mountedText(host)
         #expect(!collapsed.contains("Enable iPhone access"))

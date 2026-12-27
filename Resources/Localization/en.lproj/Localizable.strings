@@ -426,6 +426,11 @@
 "Open admin console" = "Open admin console";
 "Your iPhone needs the Tailscale app, signed in to the same account." = "Your iPhone needs the Tailscale app, signed in to the same account.";
 "Not on Tailscale yet?" = "Not on Tailscale yet?";
+"Install %@ for iPhone first. It isn’t on the App Store or TestFlight yet, so you build it yourself with Xcode on a Mac." = "Install %@ for iPhone first. It isn’t on the App Store or TestFlight yet, so you build it yourself with Xcode on a Mac.";
+"How to install it" = "How to install it";
+"Without Xcode, your iPhone can still get alerts: enter an ntfy topic address under “%@” and subscribe to the topic in the ntfy app." = "Without Xcode, your iPhone can still get alerts: enter an ntfy topic address under “%@” and subscribe to the topic in the ntfy app.";
+"Get ntfy" = "Get ntfy";
+"This address is for the app. It doesn’t open in Safari." = "This address is for the app. It doesn’t open in Safari.";
 "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply." = "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply.";
 "Resume setup" = "Resume setup";
 "Choose Connect to go on with the setup. Only your choice of computer was remembered." = "Choose Connect to go on with the setup. Only your choice of computer was remembered.";

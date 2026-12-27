@@ -39,6 +39,26 @@ enum PhonePairing {
     }
 }
 
+/// How the app gets onto an iPhone. It has no App Store or public TestFlight link yet; when it has one, `install`
+/// and the words change here. The server refuses browsers on its Tailscale address (`remote_client` in main.rs), so
+/// Safari is no way around the app; alerts through ntfy need neither.
+enum PhoneAppGuide {
+    static let install = URL(string: "https://github.com/conrader/swarmhub/blob/main/Apps/iOS/README.md#install-it-on-your-iphone")!
+    static let ntfy = URL(string: "https://docs.ntfy.sh/subscribe/phone/")!
+
+    static var installNote: String {
+        L10n.tr("Install %@ for iPhone first. It isn’t on the App Store or TestFlight yet, so you build it yourself with Xcode on a Mac.", AppConstants.name)
+    }
+    static var installTitle: String { L10n.tr("How to install it") }
+    /// Names the card below this one by the title it shows.
+    static var alertsNote: String {
+        L10n.tr("Without Xcode, your iPhone can still get alerts: enter an ntfy topic address under “%@” and subscribe to the topic in the ntfy app.",
+                L10n.tr("Alerts when SwarmHub is closed"))
+    }
+    static var ntfyTitle: String { L10n.tr("Get ntfy") }
+    static var addressNote: String { L10n.tr("This address is for the app. It doesn’t open in Safari.") }
+}
+
 /// State and transitions for Settings → Servers → Connect your iPhone.
 @MainActor final class PhonePairingModel: ObservableObject {
     @Published private(set) var hosts: [String]?
@@ -148,7 +168,11 @@ struct PhonePairingBlock: View {
                                 .disabled(model.checking)
                         }
                     } else if let hosts = model.hosts {
-                        pairingControls(hosts)
+                        VStack(alignment: .leading, spacing: 10) {
+                            TailscaleNote(text: PhoneAppGuide.installNote, button: PhoneAppGuide.installTitle, url: PhoneAppGuide.install)
+                            TailscaleNote(text: PhoneAppGuide.alertsNote, button: PhoneAppGuide.ntfyTitle, url: PhoneAppGuide.ntfy)
+                            pairingControls(hosts)
+                        }
                     }
                 }
                 .padding(.top, SettingsMetrics.sectionSpacing)
@@ -295,6 +319,7 @@ struct PhonePairingBlock: View {
                     .accessibilityLabel("QR code to connect your iPhone to \(server.name)")
                 VStack(alignment: .leading, spacing: 8) {
                     Text("https://\(model.selectedHost)").font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                    Text(PhoneAppGuide.addressNote).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true)
                     Label(L10n.tr("The QR code holds this server’s access key. Anyone who scans it can control your bots."), systemImage: "exclamationmark.shield")
                         .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }

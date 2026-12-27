@@ -63,7 +63,8 @@ On the Mac, use Activity for pending decisions, the bot’s routines panel for s
 
 ## Other platforms
 
-- On iPhone, open the browser workspace in Safari over a trusted connection or add it to the Home Screen. The bridge listens on loopback. The native [iPhone app](../Apps/iOS/README.md) reaches the same server through Tailscale for bots, chats, missions and approvals.
+- The native [iPhone app](../Apps/iOS/README.md) reaches the server through Tailscale for bots, chats, missions and approvals. It has no App Store or public TestFlight link yet; you [build it with Xcode](../Apps/iOS/README.md#install-it-on-your-iphone).
+- The browser workspace does not open on an iPhone through Tailscale: the bridge listens on loopback and answers browsers only at its own `localhost` address.
 - There is no Windows, Linux or Android app. The bridge's browser workspace runs wherever a browser can reach it.
 
 

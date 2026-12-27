@@ -426,6 +426,11 @@
 "Open admin console" = "관리 콘솔 열기";
 "Your iPhone needs the Tailscale app, signed in to the same account." = "iPhone에도 같은 계정으로 로그인한 Tailscale 앱이 필요합니다.";
 "Not on Tailscale yet?" = "아직 Tailscale을 사용하지 않나요?";
+"Install %@ for iPhone first. It isn’t on the App Store or TestFlight yet, so you build it yourself with Xcode on a Mac." = "먼저 %@ for iPhone을 설치하세요. 아직 App Store나 TestFlight에 없으므로 Mac의 Xcode로 직접 빌드해야 합니다.";
+"How to install it" = "설치 방법";
+"Without Xcode, your iPhone can still get alerts: enter an ntfy topic address under “%@” and subscribe to the topic in the ntfy app." = "Xcode가 없어도 iPhone에서 알림을 받을 수 있습니다. ‘%@’에 ntfy 토픽 주소를 입력하고 ntfy 앱에서 그 토픽을 구독하세요.";
+"Get ntfy" = "ntfy 받기";
+"This address is for the app. It doesn’t open in Safari." = "이 주소는 앱 전용입니다. Safari에서는 열리지 않습니다.";
 "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply." = "이 Mac에서도 공유한 메시지와 파일이 AI 제공업체로 전송될 수 있습니다. 해당 업체의 사용 한도와 요금이 적용될 수 있습니다.";
 "Resume setup" = "설정 재개";
 "Choose Connect to go on with the setup. Only your choice of computer was remembered." = "계속하려면 연결을 선택하세요. 선택한 컴퓨터만 기억되었습니다.";

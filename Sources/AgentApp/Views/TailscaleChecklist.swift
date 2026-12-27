@@ -52,7 +52,8 @@ struct TailscaleChecklist: View {
     }
 }
 
-/// One line with one link, where Tailscale is only one of the ways or only one part is missing.
+/// One line with one link, where Tailscale is only one of the ways or only one part is missing. The iPhone app's
+/// notes (`PhoneAppGuide`) look the same.
 struct TailscaleNote: View {
     let text: String
     let button: String

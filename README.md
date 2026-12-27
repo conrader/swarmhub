@@ -34,7 +34,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 | **Live Bot Checklists, Fleet Todos & Second Brain** | Bots report structured **live checklists** directly in chat, aggregated in a global **Fleet Todos** view (`GET /api/fleet/todos`) on Mac and iOS. **Project Notes (Second Brain)** lets bots propose reviewed, immutable notes indexed with native SQLite **FTS5 BM25 + `snippet()`** search on read-only WAL snapshots. |
 | **Responsive Chat & Inter-Bot Comms** | Typing-aware **5-second Burst-Hold** coalescing on Mac & iOS (**Send now** / **Cancel**), harness-level **`reply_to` threading** & unanswered-question protection, priority-lane inter-bot outbox (`reply > ask > handoff > checkin > background_outcome > tell`) with instant Stop-hook wakes, collapsible `Wakes bot` / `For bot info` cards, direct `@` mentions, Quick-Ack, Tab suggestions, native multi-message selection, and **Fleet Notes**. |
 | **Zero-Token Triggers, `/goal` Loops & Missions** | Server-kept **`/goal` loops** (up to 4 parallel sub-tasks + shared Goal Scratchpad) and scheduled **Missions** with daily budgets keep running while your Mac sleeps. Zero-token triggers watch GitHub checks, service health, signed webhooks (GitHub, Sentry, Linear, PagerDuty, MS Teams), IMAP email, and web/JSON/RSS-Atom diffs — plus **ntfy** and **Slack** alerts when SwarmHub is closed. |
-| **Native Mac & iPhone Companion** | Native SwiftUI Mac app with **menu bar icon & Dock visibility modes**, branded macOS notifications with bot avatars (critical events by default), **AI Usage Limits + Server Load** popover, Sparkle + in-place server updates, one-click **iPhone access** setup, and a high-FPS **iPhone companion** over Tailscale. |
+| **Native Mac & iPhone Companion** | Native SwiftUI Mac app with **menu bar icon & Dock visibility modes**, branded macOS notifications with bot avatars (critical events by default), **AI Usage Limits + Server Load** popover, Sparkle + in-place server updates, one-click **iPhone access** setup, and a high-FPS **iPhone companion** over Tailscale ([built with Xcode](Apps/iOS/README.md#install-it-on-your-iphone) for now; no App Store or TestFlight link yet). |
 
 Full capability breakdown: [docs/FEATURES.md](docs/FEATURES.md) · [swarmhub.org/features](https://swarmhub.org/features/).
 
@@ -172,7 +172,13 @@ Rendered by the app (`AgentApp --render-setup`) with sample content — no real 
   </tr>
 </table>
 
-> **iPhone Companion:** Mirror your Mac sidebar's pins, sections, animated avatars, live checklists, global Fleet Todos, helpers, and Needs Attention approvals over Tailscale. Enable in one click from **Settings → Servers → Enable iPhone access**, preview screens at [swarmhub.org/#screens](https://swarmhub.org/#screens), or see [Apps/iOS/README.md](Apps/iOS/README.md) and the [Setup Guide](https://swarmhub.org/setup/#iphone).
+> **iPhone Companion:** Mirror your Mac sidebar's pins, sections, animated avatars, live checklists, global Fleet Todos, helpers, and Needs Attention approvals over Tailscale. Preview screens at [swarmhub.org/#screens](https://swarmhub.org/#screens).
+>
+> **Get the app:** it isn't on the App Store or TestFlight yet, so for now you build it from source with Xcode on a Mac: [install steps](Apps/iOS/README.md#install-it-on-your-iphone). Then, in SwarmHub for Mac, choose **Settings → Servers → Enable iPhone access**, and scan the QR code with the iPhone.
+>
+> **No Xcode?** Your iPhone can still get alerts today. Install the free [ntfy app](https://docs.ntfy.sh/subscribe/phone/), subscribe to a topic with a hard-to-guess name, and enter `https://ntfy.sh/your-topic` on the Mac under **Settings → Servers → Alerts when SwarmHub is closed**. Alerts go one way, so you answer on the Mac. The bot's name and the start of its message pass through the ntfy server, and anyone who knows the topic's name can read them.
+>
+> The [browser workspace](HerdrWorkspace/README.md#install-the-browser-workspace) can't stand in for the app yet: the server answers browsers only at its own `localhost` address, so the Tailscale address doesn't open in Safari.
 
 ---
 
@@ -202,14 +208,14 @@ Choose **Bring my Grok bot**, select a bot, and review available history from th
 | [Approvals](docs/approvals.md) | Autonomy levels, Auto mode, and automatic command reviewer design. |
 | [Updates](docs/updates.md) | Sparkle app updates, self-updating workspace server, trust model, and release steps. |
 | [The bridge's manual](HerdrWorkspace/README.md) | Running `swarmhub-herdr`, HTTP API, agent templates, helpers, projects, and the browser workspace. |
-| [iPhone companion](Apps/iOS/README.md) | SwarmHub for iPhone over Tailscale: chats, live checklists, Fleet Todos, missions, and approvals. |
+| [iPhone companion](Apps/iOS/README.md) | SwarmHub for iPhone over Tailscale: how to build and install it, connect it, and what it does. |
 | [Agent QA on Mac](docs/agent-qa.md) | Drive a sample workspace, explore UI behavior, and replay findings with screenshots. |
 | [Technical reference](docs/reference.md) | Build instructions, files on disk, CLI flags, and card syntax. |
 | [Changelog](docs/CHANGELOG.md) | Full version history. |
 
 ## Status
 
-- **Platforms:** Native apps for Mac and [iPhone](Apps/iOS/README.md) (companion over Tailscale). There is no Windows, Linux, or Android app yet. External alerts when SwarmHub is closed use ntfy or Slack webhooks (**Settings → Servers**). The workspace server also serves a [browser workspace](HerdrWorkspace/README.md) to the same agents.
+- **Platforms:** Native apps for Mac and [iPhone](Apps/iOS/README.md) (companion over Tailscale, built from source until there is an App Store or TestFlight link). There is no Windows, Linux, or Android app yet. External alerts when SwarmHub is closed use ntfy or Slack webhooks (**Settings → Servers**). The workspace server also serves a [browser workspace](HerdrWorkspace/README.md) to the same agents.
 - **Servers:** One workspace server per app; switch anytime via **Settings → Servers → Change server…** (or install Codex/OpenCode from **Settings → Servers**). See [Updates](docs/updates.md). "Get a ready-made server from us" in setup is marked "Coming soon".
 - **Security model:** All agents on a server run as one OS account; per-bot project/helper settings are bookkeeping, not OS-level isolation. See [Trust and security](docs/architecture.md#trust-and-security).
 - **Rich input:** Paste screenshots (`⌘V`) or attach files and documents in chat; supported agent runtimes receive them alongside your prompt.
