@@ -14,6 +14,13 @@ struct HerdrTerminalTarget: Identifiable {
     var id: HerdrClient.AgentRef { agent }
 }
 
+/// One exact terminal of a bot, for a sheet that is not opened from the bot's own chat.
+struct BotTerminalTarget: Identifiable, Equatable {
+    let bot: Bot
+    let agent: HerdrClient.AgentRef
+    var id: HerdrClient.AgentRef { agent }
+}
+
 struct HerdrTerminalSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss

@@ -386,3 +386,34 @@ async fn the_owners_note_names_the_dialog_that_is_open() {
     desk::watch_at(&fleet.w, &mut seen, start + last).await;
     assert!(notes().is_empty(), "{:?}", notes());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bots_own_window_is_in_the_directory_until_it_is_gone_and_a_helpers_is_not() {
+    let fleet = fleet(OFFER);
+    let show = |state: &str, screen: &str| {
+        let mut terminals = fleet.terminals.lock().unwrap();
+        terminals[0]["status"] = json!({"state": state});
+        terminals[0]["test_screen"] = json!(screen);
+    };
+    let window = |name: &str| {
+        let directory = crate::bots::routes::directory(&fleet.history.db().unwrap()).unwrap();
+        let bots = directory["bots"].as_array().unwrap();
+        bots.iter().find(|bot| bot["id"] == testing::id_of(name)).unwrap()["blocked_window"].clone()
+    };
+    // Only the helper's terminal shows a window.
+    assert!(fleet.see(1_000).await.is_some());
+    assert_eq!(window("Operator"), Value::Null);
+
+    // The same window keeps the time it was first seen, and names the bot's own terminal.
+    show("blocked", OFFER);
+    fleet.see(2_000).await;
+    fleet.see(2_000 + 2 * 3_600_000).await;
+    assert_eq!(window("Operator"), json!({"since_ms": 2_000, "terminal": {"address": "t1", "created_ms": 42}}));
+    assert_eq!(window("Other"), Value::Null);
+
+    // Listing it pressed nothing. Once the message box is back, nothing is listed.
+    assert!(fleet.terminals.lock().unwrap()[0]["test_keys"].is_null());
+    show("idle", BOX);
+    fleet.see(3_000 + 2 * 3_600_000).await;
+    assert_eq!(window("Operator"), Value::Null);
+}

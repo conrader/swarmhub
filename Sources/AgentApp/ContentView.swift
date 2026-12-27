@@ -16,16 +16,10 @@ struct ContentView: View {
     @StateObject private var warmPool = WarmBotPoolController()
     @State private var readingWindow = UUID()
     @State private var pendingCommand: AppCommand?
-    private struct DecisionTerminal: Identifiable {
-        let bot: Bot
-        let agent: HerdrClient.AgentRef
-        var id: UUID { bot.id }
-    }
-    @State private var decisionTerminal: DecisionTerminal?
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     private var hasCompetingVaultSheet: Bool {
         (store.showingNewBot && store.herdrConfigured) || store.showingTemplateImport || store.showingGrokImport
-            || store.showingNewGroup || store.editingBot != nil || store.missionEditor != nil || store.showingCommandPalette || store.place == .integrations || store.modalErrorMessage != nil || decisionTerminal != nil
+            || store.showingNewGroup || store.editingBot != nil || store.missionEditor != nil || store.showingCommandPalette || store.place == .integrations || store.modalErrorMessage != nil || store.decisionTerminal != nil
     }
 
     private func openDecisionTerminal(for bot: Bot) {
@@ -35,7 +29,7 @@ struct ContentView: View {
             do {
                 let ref = try await store.liveTerminalRef(for: bot)
                 guard store.bots.contains(bot), store.herdrServer(for: bot) == server else { return }
-                decisionTerminal = DecisionTerminal(bot: bot, agent: ref)
+                store.decisionTerminal = BotTerminalTarget(bot: bot, agent: ref)
             } catch { store.presentError(error.localizedDescription, reason: .terminal, bot: bot) }
         }
     }
@@ -197,7 +191,7 @@ struct ContentView: View {
         .modifier(WorkspaceApprovalReader())
         .modifier(HerdrVaultPrompts(anotherSheet: hasCompetingVaultSheet))
         .modifier(OneServerNotice())
-        .sheet(item: $decisionTerminal) { target in
+        .sheet(item: $store.decisionTerminal) { target in
             HerdrTerminalSheet(bot: target.bot, agent: target.agent)
         }
         .alert(store.blockedDecisionBot == nil ? "Something went wrong" : "Session waiting for a decision",

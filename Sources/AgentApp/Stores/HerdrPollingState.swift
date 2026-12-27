@@ -51,6 +51,8 @@ import Observation
         var liveSteps: [HerdrTodoStep] = []
         /// The plan of this bot's current work, when its workspace knows plans.
         var livePlan: TurnPlan?
+        /// The window this bot has stood at for an hour or longer; its row carries a mark (`AppStore+StuckWindows.swift`).
+        fileprivate(set) var stuckWindow: HerdrStuckWindow?
         /// Incremented whenever `liveSteps` changes for this bot.
         var liveStepsRevision: UInt64 = 0
 
@@ -121,6 +123,7 @@ import Observation
     private(set) var helperGroupNames: [HerdrHelperParent: String] = [:]
     private(set) var liveSteps: [UUID: [HerdrTodoStep]] = [:]
     private(set) var livePlans: [UUID: TurnPlan] = [:]
+    private(set) var stuckWindows: [UUID: HerdrStuckWindow] = [:]
 
     // An edited endpoint can keep its server ID. Never reuse the previous host's reading.
     var serverLoads: [HerdrServer: ServerLoadBox] = [:]
@@ -154,6 +157,7 @@ import Observation
             liveSteps: liveSteps[botID] ?? []
         )
         created.livePlan = livePlans[botID]
+        created.stuckWindow = stuckWindows[botID]
         botBoxes[botID] = created
         return created
     }
@@ -316,6 +320,15 @@ import Observation
         livePlans = newValue
         for id in Set(old.keys).union(newValue.keys) where old[id] != newValue[id] {
             botBoxes[id]?.livePlan = newValue[id]
+        }
+    }
+
+    func setStuckWindows(_ newValue: [UUID: HerdrStuckWindow]) {
+        let old = stuckWindows
+        guard old != newValue else { return }
+        stuckWindows = newValue
+        for id in Set(old.keys).union(newValue.keys) where old[id] != newValue[id] {
+            botBoxes[id]?.stuckWindow = newValue[id]
         }
     }
 

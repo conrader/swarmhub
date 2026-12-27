@@ -592,6 +592,7 @@ extension AppStore {
             if let goals = page.goals { applyServerGoals(goals, server: server) }
             if let missions = page.missions { applyServerMissions(missions, server: server) }
             if let fallbacks = page.quotaFallbacks { await applyQuotaFallbacks(fallbacks, on: server, client: client) }
+            applyBlockedWindows(page.blockedWindows, on: server)
             var changed = false, held = false, goalCheck = false
             let before = cursor
             // Lines the server no longer writes and the chats no longer show: cached ones go once per server.

@@ -590,6 +590,8 @@
 "Muted" = "Gedempt";
 "Pinned" = "Vastgezet";
 "Unsent draft" = "Niet-verzonden concept";
+"%@ has been waiting at a window in its terminal for %@." = "%@ wacht al %@ bij een venster in de eigen terminal.";
+"Opens that terminal so you can answer." = "Opent die terminal zodat je kunt antwoorden.";
 "Unread" = "Ongelezen";
 "Folded" = "Ingeklapt";
 "Inbox" = "Inbox";

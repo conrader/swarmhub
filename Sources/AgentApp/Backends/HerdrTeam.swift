@@ -57,6 +57,8 @@ extension HerdrClient {
         var missions: [ServerMission]? = nil
         /// Every bot's quota fallback setting and the fallback it is on, from a workspace that has one.
         var quotaFallbacks: [HerdrQuotaFallbackEntry]? = nil
+        /// The bots whose own session stands at a window, from a workspace that lists them.
+        var blockedWindows: [HerdrBlockedWindow]? = nil
         /// Every bot's revision, from a workspace that keeps them: the app reads the directory again only when one
         /// is newer than its synced copy (`TeamSync`).
         var botRevisions: [String: Int64]? = nil

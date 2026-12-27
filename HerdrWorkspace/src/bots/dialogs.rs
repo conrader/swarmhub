@@ -519,6 +519,21 @@ pub(crate) fn open_for(db: &Connection, launch: &str) -> Option<Open> {
     live(db, launch).ok().flatten()
 }
 
+/// The dialogs open in bots' own sessions, by bot: since when, and in which terminal. One whose countdown is over
+/// has answered itself, also before its screen is read again.
+pub(super) fn standing(db: &Connection, at: i64) -> rusqlite::Result<Vec<(String, desk::StandingWindow)>> {
+    db.prepare_cached(
+        "SELECT bot,opened_ms,address,created_ms FROM dialogs
+         WHERE state IN ('open','answering') AND bot IS NOT NULL AND helper IS NULL
+           AND (deadline_ms IS NULL OR deadline_ms>?1)",
+    )?
+    .query_map([at], |r| {
+        let terminal = desk::WindowTerminal { address: r.get(2)?, created_ms: r.get(3)? };
+        Ok((r.get(0)?, desk::StandingWindow { since_ms: r.get(1)?, terminal }))
+    })?
+    .collect()
+}
+
 /// The launches whose dialog bots are to hear of now: at once, or after a while when it answers itself. A screen
 /// without options may still be loading: the watch reports it when the session stays blocked or holds messages.
 pub(crate) fn due(db: &Connection, at: i64) -> Vec<String> {

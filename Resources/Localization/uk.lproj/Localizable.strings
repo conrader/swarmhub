@@ -590,6 +590,8 @@
 "Muted" = "Без звуку";
 "Pinned" = "Закріплено";
 "Unsent draft" = "Ненадіслана чернетка";
+"%@ has been waiting at a window in its terminal for %@." = "%@ чекає біля вікна у своєму терміналі. Час очікування: %@.";
+"Opens that terminal so you can answer." = "Відкриває цей термінал, щоб ви могли відповісти.";
 "Unread" = "Непрочитане";
 "Folded" = "Згорнуто";
 "Inbox" = "Вхідні";
