@@ -1107,15 +1107,30 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         "mission_status" => cli::Ask::MissionStatus,
         "mission_board" => cli::Ask::MissionBoard,
         "mission_note" => cli::Ask::MissionNote { text: required_str(args, "text")?.to_owned() },
-        "mission_set" => cli::Ask::MissionSet {
-            objective: args
-                .get("objective")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Missing required string argument `objective`.".to_owned())?
-                .to_owned(),
-            reason: required_str(args, "reason")?.to_owned(),
-            bot: optional_str(args, "bot"),
-        },
+        "mission_set" => {
+            let settings = super::missions::WakeSettings {
+                interval_seconds: optional_todo_arg::<Option<i64>>(args, "interval_seconds")?.flatten(),
+                wake_mode: optional_todo_arg::<Option<super::missions::WakeMode>>(args, "wake_mode")?.flatten(),
+                wake_open_todos: optional_todo_arg::<Option<i64>>(args, "wake_open_todos")?.flatten(),
+                wake_stale_todos: optional_todo_arg::<Option<i64>>(args, "wake_stale_todos")?.flatten(),
+            };
+            let objective = match args.get("objective") {
+                // Only a call that changes settings may leave the direction as it is.
+                None | Some(Value::Null) if !settings.is_empty() => None,
+                given => Some(
+                    given
+                        .and_then(Value::as_str)
+                        .ok_or("Missing required string argument `objective`.")?
+                        .to_owned(),
+                ),
+            };
+            cli::Ask::MissionSet {
+                objective,
+                reason: required_str(args, "reason")?.to_owned(),
+                bot: optional_str(args, "bot"),
+                settings,
+            }
+        }
         "mission_wake" => cli::Ask::MissionWake {
             bot: required_str(args, "bot")?.to_owned(),
             focus: optional_str(args, "focus"),
@@ -2492,15 +2507,19 @@ fn tool_definitions_for(
         },
         {
             "name": "mission_set",
-            "description": "Set this bot's standing mission, change it when the person's interest calls for a different direction (at most once a day), or pass an empty `objective` to clear it. The person is told the change and the reason. The chief of staff (main bot) may name another `bot`.",
+            "description": "Set this bot's standing mission, change it when the person's interest calls for a different direction (at most once a day), or pass an empty `objective` to clear it. The person is told the change and the reason. The chief of staff (main bot) may name another `bot`, and may also change when a mission wakes its bot, with or without a new `objective`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "objective": { "type": "string", "description": "The lasting direction, up to 2,000 characters, or empty string to clear the mission." },
+                    "objective": { "type": "string", "description": "The lasting direction, up to 2,000 characters, or empty string to clear the mission. Leave it out only when you change a setting below." },
                     "reason": { "type": "string", "description": "Why, in words the person reads." },
-                    "bot": { "type": "string", "description": "Another bot's name. Only the main bot may set it." }
+                    "bot": { "type": "string", "description": "Another bot's name. Only the main bot may set it." },
+                    "wake_mode": { "type": "string", "enum": ["main_directed", "self_timer"], "description": "Main bot only: `main_directed` runs a cycle when you wake the bot; `self_timer` runs one every `interval_seconds`." },
+                    "interval_seconds": { "type": "integer", "minimum": 900, "maximum": 604800, "description": "Main bot only: the time between two cycles on `self_timer`." },
+                    "wake_open_todos": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Main bot only, while a cleanup cycle runs: correct the number of open Todos counted at its wake. The cycle is worth something only if fewer are open at its report, fewer are stalling, or a Todo moved." },
+                    "wake_stale_todos": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Main bot only, while a cleanup cycle runs: correct the number of stalling Todos counted at its wake." }
                 },
-                "required": ["objective", "reason"],
+                "required": ["reason"],
                 "additionalProperties": false
             }
         },
@@ -4249,8 +4268,8 @@ mod tests {
         .unwrap();
         assert!(matches!(
             clear,
-            Action::Bot(cli::Ask::MissionSet { ref objective, ref reason, ref bot })
-                if objective.is_empty() && reason == "Direction complete" && bot.as_deref() == Some("Growth")
+            Action::Bot(cli::Ask::MissionSet { ref objective, ref reason, ref bot, ref settings })
+                if objective.as_deref() == Some("") && reason == "Direction complete" && bot.as_deref() == Some("Growth") && settings.is_empty()
         ));
         assert!(
             parse_tool_call("mission_set", &json!({"objective": "", "reason": "   "})).is_err()
@@ -4266,6 +4285,59 @@ mod tests {
                 if bot == "NetROAS" && value == "no_op" && reason.as_deref() == Some("Busywork check")
         ));
         assert!(parse_tool_call("mission_rate", &json!({"bot": "NetROAS", "value": "bogus"})).is_err());
+    }
+
+    #[test]
+    fn mission_set_tool_takes_the_wake_settings_and_saves_them() {
+        use crate::bots::{Settings, desk, missions, testing};
+        use crate::bots::missions::WakeMode;
+
+        let tools = tool_definitions();
+        let tool = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "mission_set").unwrap();
+        assert_eq!(tool["inputSchema"]["required"], json!(["reason"]));
+        for key in ["objective", "bot", "wake_mode", "interval_seconds", "wake_open_todos", "wake_stale_todos"] {
+            assert!(tool["inputSchema"]["properties"].get(key).is_some(), "{key}");
+        }
+
+        for wrong in [
+            json!({"reason": "Neither a direction nor a setting"}),
+            json!({"objective": null, "reason": "The same"}),
+            json!({"wake_mode": "self_timer"}),
+            json!({"objective": 5, "wake_mode": "self_timer", "reason": "Not words"}),
+            json!({"wake_mode": "sometimes", "reason": "Unknown"}),
+            json!({"interval_seconds": "soon", "reason": "Not a number"}),
+            json!({"wake_open_todos": 1.5, "reason": "Not whole"}),
+            json!({"wake_stale_todos": true, "reason": "Not a number"}),
+        ] {
+            assert!(parse_tool_call("mission_set", &wrong).is_err(), "{wrong}");
+        }
+
+        let (_scratch, history) = testing::journal(&["Jarvis", "Growth"]);
+        let (jarvis, growth) = (testing::session(&history, "Jarvis", "t7"), testing::session(&history, "Growth", "t8"));
+        let set = Settings::default();
+        let call = |key: &str, name: &str, arguments: Value| {
+            let Ok(Action::Bot(ask)) = parse_tool_call(name, &arguments) else { panic!("{name}: {arguments}") };
+            testing::at(&history, 1_794_830_400_000, &set, |ctx| desk::perform_for_test(ctx, key, ask))
+        };
+        let mission = || missions::latest(&history.db().unwrap(), &testing::id_of("Growth"), 0).unwrap().unwrap();
+        call(&jarvis, "mission_set", json!({"bot": "Growth", "objective": "Make the app known", "reason": "First direction"})).unwrap();
+
+        let rhythm = json!({"bot": "Growth", "wake_mode": "self_timer", "interval_seconds": 1800, "wake_open_todos": null, "reason": "Launch week"});
+        assert!(call(&growth, "mission_set", rhythm.clone()).unwrap_err().starts_with("Only the chief of staff"));
+        assert_eq!((mission().interval_seconds, mission().wake_mode), (missions::DEFAULT_INTERVAL, WakeMode::MainDirected));
+        call(&jarvis, "mission_set", rhythm).unwrap();
+        assert_eq!((mission().interval_seconds, mission().wake_mode), (1_800, WakeMode::SelfTimer));
+        assert!(call(&jarvis, "mission_set", json!({"bot": "Growth", "interval_seconds": 60, "reason": "Too fast"})).is_err());
+        assert_eq!(mission().interval_seconds, 1_800);
+
+        let counts = json!({"bot": "Growth", "wake_open_todos": 3, "wake_stale_todos": 2, "reason": "Closed before the wake"});
+        assert!(call(&jarvis, "mission_set", counts.clone()).unwrap_err().contains("none is running"));
+        call(&jarvis, "mission_wake", json!({"bot": "Growth", "cleanup": true})).unwrap();
+        assert!(call(&growth, "mission_set", counts.clone()).is_err());
+        assert_eq!((mission().wake_open_todos, mission().wake_stale_todos), (Some(0), Some(0)));
+        call(&jarvis, "mission_set", counts).unwrap();
+        assert_eq!((mission().wake_open_todos, mission().wake_stale_todos), (Some(3), Some(2)));
+        assert_eq!(mission().objective, "Make the app known");
     }
 
     #[test]

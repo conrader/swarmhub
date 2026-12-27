@@ -55,6 +55,8 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot completion inbox [ID]   recover your job completions by JOB:ATTEMPT
   swarmhub-herdr bot completion ack ID       acknowledge and return the durable next-step key
   swarmhub-herdr bot park file ID -         file an immutable manifest JSON as the current owner
+  swarmhub-herdr bot mission set --reason TEXT [--objective TEXT|--clear]   set, change or clear your mission; the person is told why
+      Main bot also: [--bot NAME] [--wake-mode main_directed|self_timer] [--interval SECONDS] [--wake-open-todos N] [--wake-stale-todos N]
   swarmhub-herdr bot fleet-note set KEY TEXT   main bot: a fact every bot sees on its next turn, once per change
   swarmhub-herdr bot fleet-note clear KEY      main bot: remove a fleet note
   swarmhub-herdr bot fleet-note list           the fleet notes
@@ -266,10 +268,15 @@ pub(crate) enum Ask {
         text: String,
     },
     MissionSet {
-        objective: String,
+        /// The direction, empty to clear it; left out when only settings change.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        objective: Option<String>,
         reason: String,
         /// Another bot's name: only the chief of staff sets it.
         bot: Option<String>,
+        /// When the mission wakes its bot: only the chief of staff sets it.
+        #[serde(default, skip_serializing_if = "super::missions::WakeSettings::is_empty")]
+        settings: super::missions::WakeSettings,
     },
     MissionWake {
         /// Worker bot name (or ID): only the chief of staff wakes it.
@@ -641,6 +648,62 @@ fn todo_id(word: Option<&&str>) -> Result<i64, String> {
 pub(crate) fn job_submit(key: &str, input: &str) -> Result<Ask, String> {
     let input = serde_json::from_str(input).map_err(|_| "Use a managed fixture job JSON document.")?;
     Ok(Ask::Job { command: Box::new(crate::jobs::Command::Submit { key: key.into(), input }) })
+}
+
+/// `bot mission set`: the words after an option run to the next option.
+fn mission_set(
+    words: &[&str],
+    text: &mut dyn FnMut(&[&str], &str) -> Result<String, String>,
+) -> Result<Ask, String> {
+    const USE: &str = "Use bot mission set --reason TEXT [--bot NAME] with --objective TEXT or --clear, or (main bot only) --wake-mode main_directed|self_timer, --interval SECONDS, --wake-open-todos N or --wake-stale-todos N.";
+    const OPTIONS: [&str; 8] = [
+        "--objective",
+        "--clear",
+        "--reason",
+        "--bot",
+        "--wake-mode",
+        "--interval",
+        "--wake-open-todos",
+        "--wake-stale-todos",
+    ];
+    let mut objective: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut bot: Option<String> = None;
+    let mut settings = super::missions::WakeSettings::default();
+    let mut left = words;
+    while let [option, more @ ..] = left {
+        let end = more.iter().position(|word| OPTIONS.contains(word)).unwrap_or(more.len());
+        let (value, next) = more.split_at(end);
+        let number = || match value {
+            [one] => one.parse::<i64>().map_err(|_| USE.to_owned()),
+            _ => Err(USE.to_owned()),
+        };
+        let repeated = match *option {
+            "--objective" => objective
+                .replace(text(value, "Write the mission after --objective, or use --clear.")?)
+                .is_some(),
+            "--clear" if value.is_empty() => objective.replace(String::new()).is_some(),
+            "--reason" => reason.replace(text(value, "Say why after --reason: the person reads it.")?).is_some(),
+            "--bot" => bot.replace(text(value, "Name the bot after --bot.")?).is_some(),
+            "--wake-mode" => {
+                let [mode] = value else { return Err(USE.into()) };
+                let mode = super::missions::WakeMode::parse(mode).ok_or(USE)?;
+                settings.wake_mode.replace(mode).is_some()
+            }
+            "--interval" => settings.interval_seconds.replace(number()?).is_some(),
+            "--wake-open-todos" => settings.wake_open_todos.replace(number()?).is_some(),
+            "--wake-stale-todos" => settings.wake_stale_todos.replace(number()?).is_some(),
+            _ => return Err(USE.into()),
+        };
+        if repeated {
+            return Err(USE.into());
+        }
+        left = next;
+    }
+    if objective.is_none() && settings.is_empty() {
+        return Err(USE.into());
+    }
+    Ok(Ask::MissionSet { objective, reason: reason.ok_or(USE)?, bot, settings })
 }
 
 fn parse(
@@ -1206,13 +1269,14 @@ fn parse(
             _ => return Err("Use bot fleet-note set KEY TEXT, clear KEY or list.".into()),
         },
         ("bot", "mission") => {
-            const MISSION_USAGE: &str = "Use bot mission status, board, note TEXT, report [--value productive|blocked|no_op] JSON_OR_-, wake NAME [--focus TEXT] [--cleanup], or rate NAME productive|blocked|no_op [--reason TEXT].";
+            const MISSION_USAGE: &str = "Use bot mission status, board, note TEXT, report [--value productive|blocked|no_op] JSON_OR_-, set OPTIONS, wake NAME [--focus TEXT] [--cleanup], or rate NAME productive|blocked|no_op [--reason TEXT].";
             match rest {
                 ["status"] => Ask::MissionStatus,
                 ["board"] => Ask::MissionBoard,
                 ["note", words @ ..] => Ask::MissionNote {
                     text: text(words, "Write the mission note.")?,
                 },
+                ["set", words @ ..] => mission_set(words, &mut text)?,
                 ["wake", name, flags @ ..] => {
                     let mut cleanup = false;
                     let mut focus_words: Option<Vec<&str>> = None;
@@ -2574,6 +2638,79 @@ mod tests {
         assert_eq!((bot.as_str(), value.as_str(), reason.as_deref()), ("Growth", "productive", None));
         assert!(parsed("bot", "mission rate Growth bogus").is_err());
         assert!(parsed("bot", "mission rate Growth no_op --reason").is_err());
+    }
+
+    #[test]
+    fn mission_set_cli_takes_the_direction_and_the_wake_settings_and_saves_them() {
+        use crate::bots::{Settings, desk, missions, testing};
+        use crate::bots::missions::{WakeMode, WakeSettings};
+
+        let parts = |line: &str| match ask("bot", line) {
+            Ask::MissionSet { objective, reason, bot, settings } => (objective, reason, bot, settings),
+            other => panic!("{line}: {other:?}"),
+        };
+        assert_eq!(
+            parts("mission set --objective Sell the app --reason Stars do not pay --bot Growth"),
+            (Some("Sell the app".into()), "Stars do not pay".into(), Some("Growth".into()), WakeSettings::default())
+        );
+        assert_eq!(parts("mission set --clear --reason Done"), (Some(String::new()), "Done".into(), None, WakeSettings::default()));
+        assert_eq!(
+            parts("mission set --bot Growth --wake-mode self_timer --interval 1800 --wake-open-todos 3 --wake-stale-todos 0 --reason Launch week"),
+            (
+                None,
+                "Launch week".into(),
+                Some("Growth".into()),
+                WakeSettings {
+                    interval_seconds: Some(1_800),
+                    wake_mode: Some(WakeMode::SelfTimer),
+                    wake_open_todos: Some(3),
+                    wake_stale_todos: Some(0),
+                }
+            )
+        );
+        for wrong in [
+            "mission set",
+            "mission set --reason Nothing to change",
+            "mission set --objective Sell",
+            "mission set --objective --reason Empty",
+            "mission set --objective Sell --clear --reason Both",
+            "mission set --clear now --reason Words",
+            "mission set --interval soon --reason Word",
+            "mission set --interval 900 1800 --reason Two",
+            "mission set --interval 900 --interval 1800 --reason Twice",
+            "mission set --wake-open-todos --reason Missing",
+            "mission set --wake-mode sometimes --reason Unknown",
+            "mission set --budget 5 --reason Money",
+        ] {
+            assert!(parsed("bot", wrong).is_err(), "{wrong}");
+        }
+
+        // A command of a build that did not know the settings is still read.
+        let old = serde_json::json!({"op": "mission_set", "objective": "Sell", "reason": "Why", "bot": null});
+        assert_eq!(
+            serde_json::from_value::<Ask>(old.clone()).unwrap(),
+            Ask::MissionSet { objective: Some("Sell".into()), reason: "Why".into(), bot: None, settings: WakeSettings::default() }
+        );
+        assert_eq!(serde_json::to_value(ask("bot", "mission set --objective Sell --reason Why")).unwrap(), old);
+
+        // Through the workspace: a worker is refused, the main bot's change is saved.
+        let (_scratch, history) = testing::journal(&["Jarvis", "Growth"]);
+        let (jarvis, growth) = (testing::session(&history, "Jarvis", "t7"), testing::session(&history, "Growth", "t8"));
+        let set = Settings::default();
+        let run = |key: &str, line: &str| {
+            testing::at(&history, 1_794_830_400_000, &set, |ctx| desk::perform_for_test(ctx, key, ask("bot", line)))
+        };
+        let mission = || missions::latest(&history.db().unwrap(), &testing::id_of("Growth"), 0).unwrap().unwrap();
+        run(&jarvis, "mission set --bot Growth --objective Make the app known --reason First direction").unwrap();
+        assert!(run(&growth, "mission set --interval 900 --reason Faster").unwrap_err().starts_with("Only the chief of staff"));
+        assert_eq!((mission().interval_seconds, mission().wake_mode), (missions::DEFAULT_INTERVAL, WakeMode::MainDirected));
+        run(&jarvis, "mission set --bot Growth --interval 1800 --wake-mode self_timer --reason Launch week").unwrap();
+        assert_eq!((mission().interval_seconds, mission().wake_mode), (1_800, WakeMode::SelfTimer));
+        run(&jarvis, "mission wake Growth --cleanup").unwrap();
+        assert_eq!((mission().wake_open_todos, mission().wake_stale_todos), (Some(0), Some(0)));
+        run(&jarvis, "mission set --bot Growth --wake-open-todos 3 --wake-stale-todos 2 --reason Closed before the wake").unwrap();
+        assert_eq!((mission().wake_open_todos, mission().wake_stale_todos), (Some(3), Some(2)));
+        assert_eq!(mission().objective, "Make the app known");
     }
 
     #[test]
