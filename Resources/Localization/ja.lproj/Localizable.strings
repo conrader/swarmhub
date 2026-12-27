@@ -426,6 +426,11 @@
 "Open admin console" = "管理コンソールを開く";
 "Your iPhone needs the Tailscale app, signed in to the same account." = "iPhoneにもTailscaleアプリが必要です。同じアカウントでサインインしてください。";
 "Not on Tailscale yet?" = "Tailscaleをまだお使いでない場合";
+"Install %@ for iPhone first. It isn’t on the App Store or TestFlight yet, so you build it yourself with Xcode on a Mac." = "まず %@ for iPhone をインストールしてください。App Store や TestFlight ではまだ配信していないため、Mac の Xcode で自分でビルドする必要があります。";
+"How to install it" = "インストール方法";
+"Without Xcode, your iPhone can still get alerts: enter an ntfy topic address under “%@” and subscribe to the topic in the ntfy app." = "Xcode がなくても、iPhone で通知を受け取れます。「%@」に ntfy トピックのアドレスを入力し、ntfy アプリでそのトピックを購読してください。";
+"Get ntfy" = "ntfy を入手";
+"This address is for the app. It doesn’t open in Safari." = "このアドレスはアプリ専用です。Safari では開けません。";
 "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply." = "このMacで動かす場合も、共有したメッセージやファイルはAI提供元に送られることがあります。提供元の利用制限や料金が適用される場合があります。";
 "Resume setup" = "セットアップを再開";
 "Choose Connect to go on with the setup. Only your choice of computer was remembered." = "「接続」を選ぶと続行します。記憶されているのはコンピュータの選択だけです。";

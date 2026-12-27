@@ -426,6 +426,11 @@
 "Open admin console" = "Otwórz konsolę";
 "Your iPhone needs the Tailscale app, signed in to the same account." = "Na iPhonie potrzebna jest aplikacja Tailscale zalogowana na to samo konto.";
 "Not on Tailscale yet?" = "Nie masz jeszcze Tailscale?";
+"Install %@ for iPhone first. It isn’t on the App Store or TestFlight yet, so you build it yourself with Xcode on a Mac." = "Najpierw zainstaluj %@ na iPhonie. Aplikacji nie ma jeszcze w App Store ani w TestFlight, więc trzeba ją zbudować samodzielnie w Xcode na Macu.";
+"How to install it" = "Jak ją zainstalować";
+"Without Xcode, your iPhone can still get alerts: enter an ntfy topic address under “%@” and subscribe to the topic in the ntfy app." = "Bez Xcode iPhone nadal może dostawać powiadomienia: wpisz adres tematu ntfy w sekcji „%@” i zasubskrybuj ten temat w aplikacji ntfy.";
+"Get ntfy" = "Pobierz ntfy";
+"This address is for the app. It doesn’t open in Safari." = "Ten adres jest dla aplikacji. Nie otworzy się w Safari.";
 "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply." = "Nawet na tym Macu dostawca AI może otrzymywać udostępniane wiadomości i pliki. Mogą obowiązywać jego limity i opłaty.";
 "Resume setup" = "Wznów konfigurację";
 "Choose Connect to go on with the setup. Only your choice of computer was remembered." = "Wybierz Połącz, aby kontynuować konfigurację. Zapamiętano tylko wybór komputera.";

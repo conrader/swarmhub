@@ -235,3 +235,37 @@ import Testing
     }
     #expect(L10n.tr("Install Tailscale on %@ and sign in.", "VPS", locale: "pl") == "Zainstaluj Tailscale na VPS i zaloguj się.")
 }
+
+/// No App Store or public TestFlight link exists yet, so the card sends a person to steps that must be there.
+@Test func thePhoneAppGuideLinksToInstallStepsThatExist() throws {
+    for url in [PhoneAppGuide.install, PhoneAppGuide.ntfy] {
+        #expect(url.scheme == "https" && ExternalLink.canOpenURL(url))
+    }
+    let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let path = try #require(PhoneAppGuide.install.path.components(separatedBy: "/blob/main/").last)
+    let anchor = try #require(PhoneAppGuide.install.fragment)
+    let page = try String(contentsOf: repoRoot.appending(path: path), encoding: .utf8)
+    let anchors = page.split(separator: "\n").filter { $0.hasPrefix("## ") }
+        .map { $0.dropFirst(3).lowercased().replacingOccurrences(of: " ", with: "-") }
+    #expect(anchors.contains(anchor))
+    let readme = try String(contentsOf: repoRoot.appending(path: "README.md"), encoding: .utf8)
+    #expect(readme.contains("(\(path)#\(anchor))"), "README.md does not link to the same steps")
+}
+
+@Test func thePhoneAppGuideIsTranslatedInEveryLocale() {
+    let install = "Install %@ for iPhone first. It isn’t on the App Store or TestFlight yet, so you build it yourself with Xcode on a Mac."
+    let alerts = "Without Xcode, your iPhone can still get alerts: enter an ntfy topic address under “%@” and subscribe to the topic in the ntfy app."
+    let card = "Alerts when SwarmHub is closed"
+    for key in [install, "How to install it", alerts, "Get ntfy", "This address is for the app. It doesn’t open in Safari.", card] {
+        #expect(L10n.tr(key, locale: "en") == key)
+        for locale in L10n.supportedLocales where locale != "en" {
+            #expect(L10n.tr(key, locale: locale) != key, "'\(key)' is not translated in \(locale)")
+        }
+    }
+    for locale in L10n.supportedLocales {
+        let note = L10n.tr(install, "SwarmHub", locale: locale)
+        #expect(note.contains("SwarmHub") && note.contains("App Store") && note.contains("TestFlight") && note.contains("Xcode"), "\(locale): \(note)")
+        let title = L10n.tr(card, locale: locale)
+        #expect(L10n.tr(alerts, title, locale: locale).contains(title), "\(locale) does not name the alerts card")
+    }
+}

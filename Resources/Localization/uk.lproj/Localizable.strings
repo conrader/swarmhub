@@ -426,6 +426,11 @@
 "Open admin console" = "Відкрити консоль";
 "Your iPhone needs the Tailscale app, signed in to the same account." = "На iPhone потрібен застосунок Tailscale із входом у той самий обліковий запис.";
 "Not on Tailscale yet?" = "Ще не маєте Tailscale?";
+"Install %@ for iPhone first. It isn’t on the App Store or TestFlight yet, so you build it yourself with Xcode on a Mac." = "Спочатку встановіть %@ для iPhone. Застосунку ще немає в App Store чи TestFlight, тому його потрібно зібрати самостійно в Xcode на Mac.";
+"How to install it" = "Як його встановити";
+"Without Xcode, your iPhone can still get alerts: enter an ntfy topic address under “%@” and subscribe to the topic in the ntfy app." = "Навіть без Xcode iPhone може отримувати сповіщення: введіть адресу теми ntfy у розділі «%@» і підпишіться на цю тему в застосунку ntfy.";
+"Get ntfy" = "Завантажити ntfy";
+"This address is for the app. It doesn’t open in Safari." = "Ця адреса призначена для застосунку. У Safari вона не відкриється.";
 "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply." = "Навіть на цьому Mac постачальник ШІ може отримувати ваші повідомлення й файли. Можуть діяти його ліміти та оплата.";
 "Resume setup" = "Продовжити налаштування";
 "Choose Connect to go on with the setup. Only your choice of computer was remembered." = "Виберіть «Підключити», щоб продовжити. Збережено лише вибір комп’ютера.";
