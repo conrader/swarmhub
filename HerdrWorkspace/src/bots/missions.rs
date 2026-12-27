@@ -34,7 +34,10 @@ const TEXT_CHARS: usize = 800;
 pub(crate) const DEFAULT_INTERVAL: i64 = 4 * 3_600;
 const MIN_INTERVAL: i64 = 900;
 const MAX_INTERVAL: i64 = 7 * 86_400;
+const RHYTHM_RANGE: &str = "Set a rhythm between 15 minutes and 7 days.";
 const MAX_BUDGET_USD: f64 = 10_000.0;
+/// The most Todos `mission_set` accepts as the count of a cleanup cycle.
+const MAX_WAKE_TODOS: i64 = 10_000;
 /// A cycle that was typed and has no reply after this long is missed; its late report still counts.
 const CYCLE_MS: i64 = 2 * 3_600_000;
 /// Missed cycles in a row after which the chief of staff (or person) is alerted; the mission stays active.
@@ -591,6 +594,76 @@ pub(crate) struct Options {
     /// Take the daily budget away.
     pub no_budget: bool,
     pub wake_mode: Option<WakeMode>,
+}
+
+/// What the chief of staff sets on a mission besides its direction (`mission_set`, `bot mission set`).
+/// The daily budget is not among them: money stays with the person.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct WakeSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_mode: Option<WakeMode>,
+    /// The open Todos the running cleanup cycle is measured against (`Mission::wake_open_todos`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_open_todos: Option<i64>,
+    /// The stalling Todos the running cleanup cycle is measured against (`Mission::wake_stale_todos`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_stale_todos: Option<i64>,
+}
+
+impl WakeSettings {
+    pub(crate) fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Whether `mission` (none: it is about to be set) takes these. `own` is the chief of staff's own mission.
+    fn checked(&self, mission: Option<&Mission>, own: bool) -> Result<(), String> {
+        if self.interval_seconds.is_some_and(|interval| !(MIN_INTERVAL..=MAX_INTERVAL).contains(&interval)) {
+            return Err(RHYTHM_RANGE.into());
+        }
+        if own && self.wake_mode == Some(WakeMode::MainDirected) {
+            return Err("Your own mission stays on `self_timer`: no other bot can wake it.".into());
+        }
+        let counts = [self.wake_open_todos, self.wake_stale_todos];
+        if counts.iter().flatten().any(|count| !(0..=MAX_WAKE_TODOS).contains(count)) {
+            return Err(format!("Give `wake_open_todos` and `wake_stale_todos` as whole numbers from 0 to {MAX_WAKE_TODOS}."));
+        }
+        // The next wake counts the Todos itself, so a count saved between cycles would change nothing.
+        if counts.iter().any(Option::is_some)
+            && !mission.is_some_and(|mission| mission.attempt.is_some() && mission.in_cleanup_cycle())
+        {
+            return Err("`wake_open_todos` and `wake_stale_todos` correct what a running cleanup cycle is measured against, and none is running. `mission_wake` with `cleanup` counts them itself.".into());
+        }
+        Ok(())
+    }
+
+    /// Puts the settings on the mission and says what changed.
+    fn apply(&self, mission: &mut Mission, now: i64) -> Vec<String> {
+        let mut changed = Vec::new();
+        if let Some(interval) = self.interval_seconds.filter(|interval| *interval != mission.interval_seconds) {
+            changed.push(format!("a cycle every {} (was {})", every(interval), every(mission.interval_seconds)));
+            // A shorter rhythm brings the next cycle forward.
+            mission.next_ms = mission.next_ms.min(now + interval * 1_000);
+            mission.interval_seconds = interval;
+        }
+        if let Some(wake_mode) = self.wake_mode.filter(|wake_mode| *wake_mode != mission.wake_mode) {
+            changed.push(format!("wake mode {} (was {})", wake_mode.as_str(), mission.wake_mode.as_str()));
+            mission.wake_mode = wake_mode;
+        }
+        for (what, wanted, count) in [
+            ("open", self.wake_open_todos, &mut mission.wake_open_todos),
+            ("stalling", self.wake_stale_todos, &mut mission.wake_stale_todos),
+        ] {
+            if wanted.is_some() && wanted != *count {
+                let number = |count: Option<i64>| count.map_or_else(|| "not counted".to_owned(), |count| count.to_string());
+                changed.push(format!("{what} Todos at the wake {} (was {})", number(wanted), number(*count)));
+                *count = wanted;
+            }
+        }
+        changed
+    }
 }
 
 /// Instant 0-token backoff reset: clears backoff_until_ms and consecutive_low_value
@@ -1584,6 +1657,11 @@ impl Mission {
         self.daily_budget_usd.is_some_and(|budget| spent_today >= budget)
     }
 
+    /// Whether the newest wake was for a Todo cleanup: its report is measured against the Todos counted then.
+    fn in_cleanup_cycle(&self) -> bool {
+        self.wake_at_ms.is_some() && self.wake_at_ms == self.last_cleanup_nudge_ms
+    }
+
     fn format_request(token: &str) -> String {
         format!(r#"Reply with ONLY the one-line JSON report for this cycle ({{"cycle":"{token}","outcome":"…","did":"…"}}). Report the work already done."#)
     }
@@ -1871,9 +1949,7 @@ impl Mission {
             }
             _ => {}
         }
-        let is_cleanup_cycle = self.wake_at_ms.is_some()
-            && self.wake_at_ms == self.last_cleanup_nudge_ms;
-        if is_cleanup_cycle && cycle_value == CycleValue::Productive {
+        if self.in_cleanup_cycle() && cycle_value == CycleValue::Productive {
             let wake_at = self.wake_at_ms.unwrap();
             let now_open = open_non_helper_todos_count(ctx.db, &bot.id)?;
             let now_stale =
@@ -1991,7 +2067,7 @@ fn checked(objective: &str, options: &Options) -> Result<String, String> {
     if let Some(interval) = options.interval_seconds
         && !(MIN_INTERVAL..=MAX_INTERVAL).contains(&interval)
     {
-        return Err("Set a rhythm between 15 minutes and 7 days.".into());
+        return Err(RHYTHM_RANGE.into());
     }
     if let Some(budget) = options.daily_budget_usd
         && (!budget.is_finite() || budget <= 0.0 || budget > MAX_BUDGET_USD)
@@ -2001,8 +2077,23 @@ fn checked(objective: &str, options: &Options) -> Result<String, String> {
     Ok(objective.to_owned())
 }
 
+/// Why this author may not change the bot's mission now. The person always may.
+fn barred(bot: &Bot, author: &Author<'_>) -> Option<&'static str> {
+    if matches!(author, Author::Person) {
+        return None;
+    }
+    if bot.sleeping {
+        return Some("This bot is sleeping until woken.");
+    }
+    if !bot.takes_initiative || matches!(author, Author::Chief(chief, _) if !chief.takes_initiative) {
+        return Some("Takes initiative is off. Only the person can set this mission.");
+    }
+    None
+}
+
 /// Sets the bot's mission, or changes the one it has: the journal and the metrics stay. The person sets the
-/// rhythm and the budget; a bot changes only the direction, says why, and the person is told.
+/// rhythm and the budget; a bot changes only the direction, says why, and the person is told. The chief of
+/// staff sets the rhythm with `change_by_bot`.
 pub(crate) fn set(
     ctx: &Ctx<'_>,
     bot: &Bot,
@@ -2015,13 +2106,8 @@ pub(crate) fn set(
         Err(why) => return Ok(Err(why)),
     };
     let name = notes::line(&bot.name);
-    if bot.sleeping && !matches!(author, Author::Person) {
-        return Ok(Err("This bot is sleeping until woken.".into()));
-    }
-    if !matches!(author, Author::Person) && !bot.takes_initiative
-        || matches!(author, Author::Chief(chief, _) if !chief.takes_initiative)
-    {
-        return Ok(Err("Takes initiative is off. Only the person can set this mission.".into()));
+    if let Some(why) = barred(bot, &author) {
+        return Ok(Err(why.into()));
     }
     let (by, reason) = match &author {
         Author::Person => (None, ""),
@@ -2141,13 +2227,8 @@ pub(crate) fn save_or_clear(
         return Ok(set(ctx, bot, objective, options, author)?.map(Some));
     }
     let name = notes::line(&bot.name);
-    if bot.sleeping && !matches!(author, Author::Person) {
-        return Ok(Err("This bot is sleeping until woken.".into()));
-    }
-    if !matches!(author, Author::Person) && !bot.takes_initiative
-        || matches!(author, Author::Chief(chief, _) if !chief.takes_initiative)
-    {
-        return Ok(Err("Takes initiative is off. Only the person can set this mission.".into()));
+    if let Some(why) = barred(bot, &author) {
+        return Ok(Err(why.into()));
     }
     let (by, reason) = match &author {
         Author::Person => (None, ""),
@@ -2866,6 +2947,90 @@ pub(crate) fn note(ctx: &Ctx<'_>, bot: &Bot, text: &str) -> rusqlite::Result<Res
     Ok(Ok("Kept in the mission journal. Every later cycle reads it.".into()))
 }
 
+/// The bot whose mission `bot` names in `target`; none is its own. Only the chief of staff names another one.
+fn other_named(ctx: &Ctx<'_>, bot: &Bot, target: Option<&str>) -> rusqlite::Result<Result<Option<Bot>, String>> {
+    let Some(name) = target.map(str::trim).filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(&bot.name)) else {
+        return Ok(Ok(None));
+    };
+    if !bot.main {
+        return Ok(Err("Only the chief of staff (the main bot) sets another bot's mission. Suggest it to that bot or to the main bot.".into()));
+    }
+    let found = super::all(ctx.db)?.into_iter().find(|other| other.name.eq_ignore_ascii_case(name));
+    Ok(found.map(Some).ok_or_else(|| format!("There is no bot named {}.", notes::line(name))))
+}
+
+/// `mission_set` and `bot mission set`: a mission's direction (`set_by_bot`), the chief of staff's settings of
+/// when it wakes its bot, or both. A refusal changes nothing, so everything is checked before the first write.
+pub(crate) fn change_by_bot(
+    ctx: &Ctx<'_>,
+    bot: &Bot,
+    objective: Option<&str>,
+    settings: &WakeSettings,
+    reason: &str,
+    target: Option<&str>,
+) -> rusqlite::Result<Result<String, String>> {
+    if settings.is_empty() {
+        return match objective {
+            Some(objective) => set_by_bot(ctx, bot, objective, reason, target),
+            None => Ok(Err("Give the mission in `objective` (empty clears it), or a setting to change.".into())),
+        };
+    }
+    if !bot.main {
+        return Ok(Err("Only the chief of staff (the main bot) changes when a mission wakes its bot. Ask it for the change.".into()));
+    }
+    if objective.is_some_and(|objective| objective.trim().is_empty()) {
+        return Ok(Err("Clear the mission or change its settings, not both.".into()));
+    }
+    let other = match other_named(ctx, bot, target)? {
+        Ok(other) => other,
+        Err(why) => return Ok(Err(why)),
+    };
+    let subject = other.as_ref().unwrap_or(bot);
+    if let Some(why) = barred(subject, &Author::Chief(bot, reason)) {
+        return Ok(Err(why.into()));
+    }
+    let Some(why) = clean(reason, TEXT_CHARS) else {
+        return Ok(Err("Say why in `reason`: the person reads it.".into()));
+    };
+    let name = notes::line(&subject.name);
+    let current = live(ctx.db, &subject.id)?;
+    if current.is_none() && objective.is_none() {
+        return Ok(Err(format!("{name} has no live mission. Give its `objective` too.")));
+    }
+    if let Err(refused) = settings.checked(current.as_ref(), subject.id == bot.id) {
+        return Ok(Err(refused));
+    }
+    if let Some(objective) = objective
+        && let Err(refused) = set_by_bot(ctx, bot, objective, reason, target)?
+    {
+        return Ok(Err(refused));
+    }
+    let mut mission = live(ctx.db, &subject.id)?.expect("the mission was just checked or set");
+    let direction = objective.map_or_else(String::new, |_| format!("The mission of {name} is now: {} ", mission.objective));
+    let changed = settings.apply(&mut mission, ctx.now);
+    if changed.is_empty() {
+        return Ok(Ok(format!("{direction}{name}'s mission already has these settings.")));
+    }
+    save(ctx, &mission)?;
+    let changed = changed.join("; ");
+    let who = format!("{} (chief of staff)", notes::line(&bot.name));
+    log(ctx, &mission, "changed", &format!("Settings changed by {who}: {changed}. Reason: {why}"))?;
+    // The Todo counts are the cycle's own bookkeeping: the journal keeps them, the person is not alerted.
+    let person_told = settings.interval_seconds.is_some() || settings.wake_mode.is_some();
+    if person_told {
+        told(
+            ctx,
+            &mission,
+            &format!("{who} changed {name}'s mission settings: {changed}. Reason: {why} Change them back in the mission panel if you disagree."),
+            true,
+        )?;
+    }
+    Ok(Ok(format!(
+        "{direction}{name}'s mission settings: {changed}.{}",
+        if person_told { " The person was told." } else { "" }
+    )))
+}
+
 /// A bot sets or changes a mission: its own, or as chief of staff another bot's.
 pub(crate) fn set_by_bot(
     ctx: &Ctx<'_>,
@@ -2874,18 +3039,9 @@ pub(crate) fn set_by_bot(
     reason: &str,
     target: Option<&str>,
 ) -> rusqlite::Result<Result<String, String>> {
-    let other = match target.map(str::trim).filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(&bot.name)) {
-        None => None,
-        Some(_) if !bot.main => {
-            return Ok(Err("Only the chief of staff (the main bot) sets another bot's mission. Suggest it to that bot or to the main bot.".into()));
-        }
-        Some(name) => {
-            let found = super::all(ctx.db)?.into_iter().find(|other| other.name.eq_ignore_ascii_case(name));
-            match found {
-                Some(other) => Some(other),
-                None => return Ok(Err(format!("There is no bot named {}.", notes::line(name)))),
-            }
-        }
+    let other = match other_named(ctx, bot, target)? {
+        Ok(other) => other,
+        Err(why) => return Ok(Err(why)),
     };
     let target_name = notes::line(&other.as_ref().map_or(bot.name.clone(), |other| other.name.clone()));
     let saved = match &other {
@@ -3602,6 +3758,125 @@ mod tests {
         assert_eq!((changed.id, changed.objective.as_str()), (set.id, "Sell the app"), "the same mission keeps its journal");
         let kept = journal(&f.history.db().unwrap(), set.id, 10).unwrap();
         assert!(kept.last().unwrap().text.starts_with("Mission changed by Growth. It was: Make the app known. Reason: Stars do not pay"));
+    }
+
+    #[test]
+    fn the_chief_of_staff_sets_rhythm_and_wake_mode_and_a_refusal_changes_nothing() {
+        let f = Fixture::new(&["Jarvis", "Growth"]);
+        let (jarvis, growth) = (f.bot("Jarvis"), f.bot("Growth"));
+        person(&f, "Growth", "Make the app known", Options::default());
+        let settings = WakeSettings { interval_seconds: Some(1_800), wake_mode: Some(WakeMode::SelfTimer), ..WakeSettings::default() };
+        let change = |by: &Bot, objective: Option<&str>, settings: &WakeSettings, reason: &str, target: Option<&str>| {
+            f.at(NOON + HOUR, |ctx| change_by_bot(ctx, by, objective, settings, reason, target))
+        };
+        let notices = || lines(&f.history, "Growth", "notice").len();
+        let before = notices();
+
+        // Only the chief of staff, also for the bot's own mission.
+        for target in [None, Some("Growth"), Some("Jarvis")] {
+            let refused = change(&growth, None, &settings, "Faster", target).unwrap_err();
+            assert!(refused.starts_with("Only the chief of staff (the main bot) changes when"), "{refused}");
+        }
+        let long = "x".repeat(OBJECTIVE_CHARS + 1);
+        let too_fast = WakeSettings { interval_seconds: Some(60), ..WakeSettings::default() };
+        for (objective, settings, reason, target, why) in [
+            (None, &settings, " ", "Growth", "Say why in `reason`"),
+            (None, &too_fast, "Faster", "Growth", RHYTHM_RANGE),
+            (Some(" "), &settings, "Faster", "Growth", "Clear the mission or change its settings"),
+            (Some(long.as_str()), &settings, "Faster", "Growth", "Give the mission in plain text"),
+            (None, &settings, "Faster", "Nobody", "There is no bot named Nobody."),
+            (None, &settings, "Faster", "Jarvis", "Jarvis has no live mission."),
+            (None, &WakeSettings::default(), "Faster", "Growth", "Give the mission in `objective`"),
+        ] {
+            let refused = change(&jarvis, objective, settings, reason, Some(target)).unwrap_err();
+            assert!(refused.starts_with(why), "{refused}");
+        }
+        let kept = f.mission("Growth");
+        assert_eq!((kept.objective.as_str(), kept.interval_seconds, kept.wake_mode), ("Make the app known", DEFAULT_INTERVAL, WakeMode::MainDirected));
+        assert_eq!(notices(), before);
+        assert_eq!(f.at(NOON + HOUR, advance), 0);
+
+        let said = change(&jarvis, None, &settings, "Launch week", Some("growth")).unwrap();
+        assert!(said.contains("a cycle every 30 minutes (was 4 hours)") && said.contains("wake mode self_timer (was main_directed)") && said.ends_with("The person was told."), "{said}");
+        let set = f.mission("Growth");
+        assert_eq!((set.id, set.objective.as_str(), set.interval_seconds, set.wake_mode), (kept.id, "Make the app known", 1_800, WakeMode::SelfTimer));
+        let notice = lines(&f.history, "Growth", "notice").last().unwrap().clone();
+        assert!(notice.1.starts_with("Jarvis (chief of staff) changed Growth's mission settings:") && notice.1.contains("Reason: Launch week") && notice.2, "{}", notice.1);
+        let logged = journal(&f.history.db().unwrap(), set.id, 10).unwrap();
+        assert_eq!(logged.last().unwrap().kind, "changed");
+        assert_eq!(f.at(NOON + HOUR, advance), 1, "the mission now wakes its bot by itself");
+
+        // The same settings again say so and alert nobody.
+        let told = notices();
+        assert!(change(&jarvis, None, &settings, "Launch week", Some("Growth")).unwrap().ends_with("already has these settings."));
+        assert_eq!(notices(), told);
+
+        // A direction and a setting in one call.
+        let directed = WakeSettings { wake_mode: Some(WakeMode::MainDirected), ..WakeSettings::default() };
+        let said = change(&jarvis, Some("Sell the app"), &directed, "Stars do not pay", Some("Growth")).unwrap();
+        assert!(said.starts_with("The mission of Growth is now: Sell the app"), "{said}");
+        let both = f.mission("Growth");
+        assert_eq!((both.objective.as_str(), both.interval_seconds, both.wake_mode), ("Sell the app", 1_800, WakeMode::MainDirected));
+
+        // Nobody could wake the chief of staff.
+        person(&f, "Jarvis", "Lead the fleet", Options::default());
+        let own = change(&jarvis, None, &directed, "Quieter", None).unwrap_err();
+        assert!(own.starts_with("Your own mission stays on `self_timer`"), "{own}");
+        assert_eq!(f.mission("Jarvis").wake_mode, WakeMode::SelfTimer);
+
+        // A sleeping bot's mission is the person's.
+        f.at(NOON + HOUR, |ctx| testing::set_sleeping(ctx.db, &growth, true, ctx.now));
+        let asleep = change(&jarvis, None, &settings, "Launch week", Some("Growth")).unwrap_err();
+        assert_eq!(asleep, "This bot is sleeping until woken.");
+    }
+
+    #[test]
+    fn the_chief_of_staff_corrects_the_todo_counts_of_a_running_cleanup_cycle_only() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let (jarvis, worker) = (f.bot("Jarvis"), f.bot("Worker"));
+        person(&f, "Worker", "Ship features", Options::default());
+        let counts = |open: Option<i64>, stale: Option<i64>| WakeSettings { wake_open_todos: open, wake_stale_todos: stale, ..WakeSettings::default() };
+        let change = |by: &Bot, settings: WakeSettings| {
+            f.at(NOON + HOUR, |ctx| change_by_bot(ctx, by, None, &settings, "Two were closed just before the wake", Some("Worker")))
+        };
+        let report = |token: &str, at: i64| {
+            f.at(at, |ctx| report_direct(ctx, &worker, &format!(r#"{{"cycle":"{token}","outcome":"progress","value":"productive","did":"Went through the list"}}"#))).unwrap()
+        };
+        f.history.db().unwrap().execute(
+            "INSERT INTO bot_todos (bot, title, status, source, created_ms, updated_ms) VALUES (?1, 'Stale task', 'queued', 'bot', ?2, ?2)",
+            params![worker.id, NOON - 30 * HOUR],
+        ).unwrap();
+
+        // Between cycles, and in a cycle that is not a cleanup, a count would change nothing: it is refused.
+        assert!(change(&jarvis, counts(Some(3), None)).unwrap_err().contains("none is running"));
+        f.at(NOON, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Check the PR"), false)).unwrap();
+        assert!(change(&jarvis, counts(None, Some(3))).unwrap_err().contains("none is running"));
+        let (_, token) = f.typed("Worker", NOON);
+        report(&token, NOON + MINUTE);
+
+        f.at(NOON + HOUR, |ctx| wake_by_chief(ctx, &jarvis, "Worker", None, true)).unwrap();
+        let counted = f.mission("Worker");
+        assert_eq!((counted.wake_open_todos, counted.wake_stale_todos), (Some(1), Some(1)));
+        assert!(change(&worker, counts(Some(3), Some(2))).unwrap_err().starts_with("Only the chief of staff"));
+        for wrong in [counts(Some(-1), None), counts(None, Some(MAX_WAKE_TODOS + 1))] {
+            assert!(change(&jarvis, wrong).unwrap_err().contains("whole numbers from 0 to 10000"));
+        }
+        let unchanged = f.mission("Worker");
+        assert_eq!((unchanged.wake_open_todos, unchanged.wake_stale_todos), (Some(1), Some(1)));
+
+        let notices = lines(&f.history, "Worker", "notice").len();
+        let said = change(&jarvis, counts(Some(3), Some(2))).unwrap();
+        assert!(said.contains("open Todos at the wake 3 (was 1)") && said.contains("stalling Todos at the wake 2 (was 1)"), "{said}");
+        let corrected = f.mission("Worker");
+        assert_eq!((corrected.wake_open_todos, corrected.wake_stale_todos), (Some(3), Some(2)));
+        assert_eq!(lines(&f.history, "Worker", "notice").len(), notices, "bookkeeping does not alert the person");
+        assert!(journal(&f.history.db().unwrap(), corrected.id, 10).unwrap().last().unwrap().text.starts_with("Settings changed by Jarvis (chief of staff): open Todos"));
+
+        // One Todo is open now, fewer than the three the cycle is measured against: the report counts.
+        let (_, token) = f.typed("Worker", NOON + HOUR);
+        report(&token, NOON + HOUR + 2 * MINUTE);
+        let done = f.mission("Worker");
+        assert_eq!((done.last_cycle_value, done.wake_open_todos, done.wake_stale_todos), (Some(CycleValue::Productive), None, None));
     }
 
     #[test]

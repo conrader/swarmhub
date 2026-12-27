@@ -514,8 +514,8 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
         Ask::MissionBoard => Ok(super::missions::board(ctx.db, Some(&bot.id), ctx.now, ctx.zone, 12_000)?),
         Ask::MissionReport { report_json } => super::missions::report_direct(ctx, &bot, &report_json)?,
         Ask::MissionNote { text } => super::missions::note(ctx, &bot, &text)?,
-        Ask::MissionSet { objective, reason, bot: target } => {
-            super::missions::set_by_bot(ctx, &bot, &objective, &reason, target.as_deref())?
+        Ask::MissionSet { objective, reason, bot: target, settings } => {
+            super::missions::change_by_bot(ctx, &bot, objective.as_deref(), &settings, &reason, target.as_deref())?
         }
         Ask::MissionWake { bot: target, focus, cleanup } => {
             super::missions::wake_by_chief(ctx, &bot, &target, focus.as_deref(), cleanup)?
