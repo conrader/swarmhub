@@ -193,6 +193,7 @@ struct HerdrSettingsSection: View {
                         OptionCard(symbol: kind.mark.symbol, colour: kind.mark.colour, title: title, detail: detail, selected: draft.kind == kind, select: { draft.kind = kind })
                     }
                     ReadyMadeServerNote()
+                    TailscaleNote(text: TailscaleGuide.serverNote, button: TailscaleGuide.downloadTitle, url: TailscaleGuide.download)
                 }
             }.disabled(adding)
             HerdrServerFields(draft: $draft, submit: add).disabled(adding).frame(maxWidth: AppleMetrics.column)

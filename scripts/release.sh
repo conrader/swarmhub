@@ -11,9 +11,10 @@
 #   SWARMHUB_NOTARY_KEY=<AuthKey file> SWARMHUB_NOTARY_KEY_ID=<id> SWARMHUB_NOTARY_ISSUER=<issuer id>
 #
 # Before: set CFBundleShortVersionString and raise CFBundleVersion in Resources/Info.plist, write
-# docs/releases/v<version>.md, commit, and (for a release with a new workspace server) fill dist/workspace: bring
-# the output of scripts/package-workspace.sh from the Linux build machine, and run it here, with the same signing
-# and notary settings, for the two macOS programs. docs/updates.md has every step.
+# docs/releases/v<version>.md, run python3 scripts/release_sync.py readme, commit, and (for a release with a new
+# workspace server) fill dist/workspace: bring the output of scripts/package-workspace.sh from the Linux build
+# machine, and run it here, with the same signing and notary settings, for the two macOS programs. docs/updates.md
+# has every step.
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -77,6 +78,7 @@ trap 'interrupt_release 129' HUP
 [[ $# == 1 && "$1" == v* ]] || die "usage: $0 v<version>"
 TAG="$1"
 REPO="conrader/swarmhub"
+TAP_REPO="conrader/homebrew-swarmhub"
 # Installed apps and servers read their update files from the fixed `updates` release (docs/updates.md).
 FEED="https://github.com/$REPO/releases/download/updates"
 UPDATES_TITLE="Update files"
@@ -100,6 +102,7 @@ SIGNATURE_TOOL=(/usr/bin/xcrun swift "$ROOT_DIR/scripts/release-signature.swift"
 # 1. Nothing is built until the release can be finished.
 [[ "$TAG" == "v$VERSION" ]] || die "the tag is $TAG but Resources/Info.plist says version $VERSION."
 [[ -s "$NOTES" ]] || die "write the release notes first: $NOTES (plain words; they show in the update window)."
+python3 "$ROOT_DIR/scripts/release_sync.py" readme --check || die "README.md does not show this version."
 [[ "${SWARMHUB_SIGN_IDENTITY:-}" == "Developer ID Application: "* ]] || die "set SWARMHUB_SIGN_IDENTITY to your Developer ID Application certificate's name (security find-identity -v -p codesigning)."
 [[ -n "${SWARMHUB_NOTARY_PROFILE:-}" || ( -s "${SWARMHUB_NOTARY_KEY:-}" && -n "${SWARMHUB_NOTARY_KEY_ID:-}" && -n "${SWARMHUB_NOTARY_ISSUER:-}" ) ]] \
   || die "set SWARMHUB_NOTARY_PROFILE to the Keychain profile made with xcrun notarytool store-credentials, or SWARMHUB_NOTARY_KEY, SWARMHUB_NOTARY_KEY_ID and SWARMHUB_NOTARY_ISSUER to an App Store Connect API key file, its id and its issuer."
@@ -275,6 +278,9 @@ else
   printf ' \\\n    %q' "${ASSETS[@]}"
   echo
 fi
+echo "  # 4. Homebrew, once the release above is public: brew installs the version its cask names."
+printf '  TAP="$(mktemp -d)" && gh repo clone %q "$TAP" && python3 scripts/release_sync.py cask %q --cask "$TAP/Casks/swarmhub.rb" && git -C "$TAP" commit -am %q && git -C "$TAP" push\n' \
+  "$TAP_REPO" "$DMG" "swarmhub $VERSION"
 if [[ -s "$MANIFEST" ]]; then
   echo "After publishing, verify both updates from the release checkout:"
   echo "  python3 scripts/verify-published-update.py /Applications/SwarmHub.app/Contents/Info.plist --workspace-manifest dist/workspace-manifest.json"

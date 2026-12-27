@@ -365,28 +365,63 @@ fn download(
     }
 }
 
+/// Downloads `url` to `staging/download` and checks it against its pinned checksum. What an interrupted download
+/// brought waits in `folder` for the next try. `complete` is called once every byte is here. The error is the reason
+/// in words.
+fn fetch(
+    id: &str,
+    url: &str,
+    integrity: &Integrity,
+    folder: &Path,
+    staging: &Path,
+    moved: &(dyn Fn(u64, Option<u64>) + Sync),
+    complete: impl FnOnce(),
+) -> Result<PathBuf, String> {
+    let partial = partial_file(folder, id, integrity);
+    drop_stale_partials(folder, id, &partial);
+    // An installation that was interrupted after its last byte has nothing left to download.
+    let here = length(&partial) > 0 && verified(&partial, integrity).unwrap_or(false);
+    if !here {
+        download(Path::new("/usr/bin/curl"), url, &partial, staging, &PATIENCE, moved)?;
+    }
+    complete();
+    if !here && !verified(&partial, integrity).unwrap_or(false) {
+        // Nothing can be built on wrong bytes: the next installation starts from the beginning.
+        let _ = fs::remove_file(&partial);
+        return Err("the download did not match the pinned checksum".into());
+    }
+    let download = staging.join("download");
+    fs::rename(&partial, &download).map_err(|_| "the download could not be staged")?;
+    Ok(download)
+}
+
+/// Whether this server has what `fetch_archive` and `unpack` run.
+pub(crate) fn can_fetch_archives() -> bool {
+    executable(Path::new("/usr/bin/curl")) && executable(Path::new("/usr/bin/tar"))
+}
+
+/// A pinned archive of a tool that is no AI program, for another part of the server: downloaded and checked as the
+/// AI programs are. Blocking, for as long as the download takes.
+pub(crate) fn fetch_archive(id: &str, url: &str, sha256: &'static str, folder: &Path, staging: &Path) -> Result<PathBuf, String> {
+    fetch(id, url, &Integrity::Sha256(sha256), folder, staging, &|_, _| {}, || {})
+}
+
+/// Unpacks only `members` of a checked `.tar.gz` into `to`.
+pub(crate) fn unpack(archive: &Path, members: &[&str], to: &Path) -> bool {
+    let Some(archive) = archive.to_str() else { return false };
+    let arguments = [&["-xzf", archive, "--"][..], members].concat();
+    crate::skillshare::run_in(Path::new("/usr/bin/tar"), &super::words(&arguments), &[("TAR_OPTIONS", "")],
+        Duration::from_secs(60), to, Some(MAX_ARTIFACT)).is_ok_and(|run| run.ok)
+}
+
 pub(super) fn install(plan: Plan, program: &Program, folders: &[PathBuf]) -> Result<(), Stop> {
     let fail = |what: &str| Stop::new("ai_install", format!("Could not install {}: {what}. {}", program.full, program.how));
     let report = Report::start(program.id);
     let folder = plan.destination.parent().ok_or_else(|| fail("the destination is unavailable"))?;
     fs::create_dir_all(folder).map_err(|_| fail("the user’s bin folder could not be created"))?;
     let staging = tempfile::tempdir_in(folder).map_err(|_| fail("a private staging folder could not be created"))?;
-    let integrity = &plan.artifact.integrity;
-    let partial = partial_file(folder, program.id, integrity);
-    drop_stale_partials(folder, program.id, &partial);
-    // An installation that was interrupted after its last byte has nothing left to download.
-    let complete = length(&partial) > 0 && verified(&partial, integrity).unwrap_or(false);
-    if !complete {
-        download(Path::new("/usr/bin/curl"), &plan.artifact.url, &partial, staging.path(), &PATIENCE,
-            &|bytes, total| report.downloading(bytes, total)).map_err(|why| fail(&why))?;
-    }
-    report.installing();
-    if !complete && !verified(&partial, integrity).unwrap_or(false) {
-        // Nothing can be built on wrong bytes: the next installation starts from the beginning.
-        let _ = fs::remove_file(&partial);
-        return Err(fail("the download did not match the pinned checksum"));
-    }
-    fs::rename(&partial, staging.path().join("download")).map_err(|_| fail("the download could not be staged"))?;
+    fetch(program.id, &plan.artifact.url, &plan.artifact.integrity, folder, staging.path(),
+        &|bytes, total| report.downloading(bytes, total), || report.installing()).map_err(|why| fail(&why))?;
     stage_and_publish(&plan, program, folders, staging.path())
 }
 
@@ -395,10 +430,8 @@ fn stage_and_publish(plan: &Plan, program: &Program, folders: &[PathBuf], stagin
     let download = staging.join("download");
     let binary = staging.join(plan.destination.file_name().unwrap_or_default());
     if let Some(member) = &plan.artifact.member {
-        let download_path = download.to_str().ok_or_else(|| fail("the download path is unreadable"))?;
         let target = staging.join(member);
-        if !crate::skillshare::run_in(Path::new("/usr/bin/tar"), &super::words(&["-xzf", download_path, "--", member]),
-            &[("TAR_OPTIONS", "")], Duration::from_secs(60), staging, Some(MAX_ARTIFACT)).is_ok_and(|run| run.ok)
+        if !unpack(&download, &[member.as_str()], staging)
             || !target.symlink_metadata().is_ok_and(|metadata| metadata.is_file())
         {
             return Err(fail("the official archive did not contain its executable"));
@@ -619,6 +652,20 @@ printf abc > "$out"; echo 'curl: (28) Operation too slow' >&2; printf 200; exit 
         std::os::unix::fs::symlink(&binary, &keep).unwrap();
         drop_stale_partials(root.path(), "claude", &keep);
         assert!(keep.symlink_metadata().is_err() && binary.exists());
+    }
+
+    #[test]
+    fn a_download_that_is_already_complete_is_used_without_the_network() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        let sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let partial = partial_file(root.path(), "node", &Integrity::Sha256(sha256));
+        fs::write(&partial, b"abc").unwrap();
+        // Not an address curl would take, so asking the network would fail.
+        let archive = fetch_archive("node", "file:///dev/null", sha256, root.path(), &staging).unwrap();
+        assert_eq!(fs::read(archive).unwrap(), b"abc");
+        assert!(!partial.exists());
     }
 
     #[test]

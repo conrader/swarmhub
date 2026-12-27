@@ -91,6 +91,8 @@ if wanted version; then
     fail "version: Resources/Info.plist CFBundleShortVersionString is '$VERSION', not a version like 1.2.3."
   elif [[ ! -s "docs/releases/v$VERSION.md" ]]; then
     fail "version: docs/releases/v$VERSION.md is missing or empty; release.sh needs the release notes for v$VERSION."
+  elif ! python3 scripts/release_sync.py readme --check > "$LOGS/readme.log" 2>&1; then
+    fail "version: $(tail -n 1 "$LOGS/readme.log")"
   fi
   [[ "$BUILD" =~ ^[0-9]+$ ]] || fail "version: Resources/Info.plist CFBundleVersion is '$BUILD', not a whole number."
   CONFIGURED="$LOGS/Info.plist"
@@ -110,7 +112,7 @@ if wanted version; then
   for check_only in SWARMHUB_BRIDGE_VERSION SWARMHUB_UPDATE_PUBLIC_KEY SWARMHUB_BRIDGE_TEST_FAULT; do
     [[ -z "${!check_only:-}" ]] || fail "version: $check_only is set; package-workspace.sh refuses to build a release with it. Unset it."
   done
-  (( FAILED > before )) || ok "version: $VERSION (build $BUILD), notes docs/releases/v$VERSION.md"
+  (( FAILED > before )) || ok "version: $VERSION (build $BUILD), notes docs/releases/v$VERSION.md, README.md"
 fi
 
 # The release scripts themselves parse.
@@ -127,7 +129,7 @@ if wanted scripts; then
   for script in scripts/release-preflight.sh scripts/fast-release-m4.sh; do
     bash -n "$script" 2> "$LOGS/syntax.log" || fail "scripts: $script does not parse: $(head -n 1 "$LOGS/syntax.log")"
   done
-  for script in scripts/release_feed.py scripts/workspace-manifest.py scripts/configure-updates.py scripts/verify-published-update.py; do
+  for script in scripts/release_feed.py scripts/release_sync.py scripts/workspace-manifest.py scripts/configure-updates.py scripts/verify-published-update.py; do
     python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$script" 2> "$LOGS/syntax.log" \
       || fail "scripts: $script does not parse: $(tail -n 1 "$LOGS/syntax.log")"
   done

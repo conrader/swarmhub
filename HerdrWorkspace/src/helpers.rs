@@ -2733,6 +2733,8 @@ async fn start(
             if let Some(branch) = &wanted.branch {
                 worktree::check_branch(branch)?;
             }
+            // The helper's first step is `git worktree add`. Without a working git it could only fail there.
+            crate::git_tools::for_agents()?;
             Some((repo, wanted.branch))
         }
     };

@@ -203,3 +203,35 @@ import Testing
     let hosts = try await client.addRemoteHost("box.tail123.ts.net:8444")
     #expect(hosts == ["box.tail123.ts.net:8444"])
 }
+
+@Test func tailscaleChecklistNamesTheServerAndLinksEveryStep() {
+    let local = HerdrServer(id: "local", name: "This Mac", kind: .local, address: HerdrServer.loopback(port: 8787))
+    let ssh = HerdrServer(id: "ssh", name: "VPS", kind: .ssh, address: HerdrServer.loopback(port: 8787), sshHost: "vps.example")
+    let steps = TailscaleGuide.steps(for: ssh)
+    #expect(steps.map(\.id) == [1, 2, 3])
+    #expect(steps[0].text.contains("VPS"))
+    #expect(TailscaleGuide.steps(for: local)[0].text != steps[0].text)
+    #expect(steps.map(\.url) == [TailscaleGuide.download, TailscaleGuide.iPhone, TailscaleGuide.admin])
+    for step in steps {
+        #expect(step.url.scheme == "https" && ExternalLink.canOpenURL(step.url))
+        #expect(step.url.host == "tailscale.com" || step.url.host == "login.tailscale.com")
+        #expect(!step.text.isEmpty && !step.button.isEmpty)
+    }
+}
+
+@Test func tailscaleHelpIsTranslatedInEveryLocale() {
+    let keys = [
+        "What you need first", "Install Tailscale on this Mac and sign in.", "Install Tailscale on %@ and sign in.",
+        "Install Tailscale on your iPhone and sign in to the same account.",
+        "Turn on MagicDNS and HTTPS certificates in the Tailscale admin console.",
+        "Download Tailscale", "Get it for iPhone", "Open admin console",
+        "Your iPhone needs the Tailscale app, signed in to the same account.", "Not on Tailscale yet?",
+    ]
+    for key in keys {
+        #expect(L10n.tr(key, locale: "en") == key)
+        for locale in L10n.supportedLocales where locale != "en" {
+            #expect(L10n.tr(key, locale: locale) != key, "'\(key)' is not translated in \(locale)")
+        }
+    }
+    #expect(L10n.tr("Install Tailscale on %@ and sign in.", "VPS", locale: "pl") == "Zainstaluj Tailscale na VPS i zaloguj się.")
+}

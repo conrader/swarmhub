@@ -635,6 +635,7 @@ fn stream_git(
     read: impl FnOnce(std::process::ChildStdout) -> Result<(), String>,
 ) -> Result<(), String> {
     use std::process::Stdio;
+    crate::git_tools::here()?;
     let mut child = std::process::Command::new("git")
         .current_dir(dir)
         .args(args)
@@ -695,6 +696,7 @@ pub(super) fn git_diff(dir: &Path, base: &str) -> Result<String, String> {
 }
 
 fn git_output(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    crate::git_tools::here()?;
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)

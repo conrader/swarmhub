@@ -416,6 +416,16 @@
 "Where should your bots run?" = "机器人应在哪里运行？";
 "Run here while your Mac is awake. Start here if you’re unsure." = "Mac 处于唤醒状态时在此运行。不确定时请选这个。";
 "Connect to a server you already run over SSH or Tailscale." = "通过 SSH 或 Tailscale 连接你已有的服务器。";
+"What you need first" = "首先需要准备";
+"Install Tailscale on this Mac and sign in." = "在这台 Mac 上安装 Tailscale 并登录。";
+"Install Tailscale on %@ and sign in." = "在 %@ 上安装 Tailscale 并登录。";
+"Install Tailscale on your iPhone and sign in to the same account." = "在 iPhone 上安装 Tailscale，并登录同一账户。";
+"Turn on MagicDNS and HTTPS certificates in the Tailscale admin console." = "在 Tailscale 管理控制台中开启 MagicDNS 和 HTTPS 证书。";
+"Download Tailscale" = "下载 Tailscale";
+"Get it for iPhone" = "获取 iPhone 版";
+"Open admin console" = "打开管理控制台";
+"Your iPhone needs the Tailscale app, signed in to the same account." = "iPhone 上也需要安装 Tailscale 应用，并登录同一账户。";
+"Not on Tailscale yet?" = "还没有使用 Tailscale？";
 "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply." = "即使在这台 Mac 上，AI 提供商也可能收到你分享的消息和文件，并可能适用其用量限制和费用。";
 "Resume setup" = "继续设置";
 "Choose Connect to go on with the setup. Only your choice of computer was remembered." = "选择“连接”继续设置。仅记住了你选择的电脑。";

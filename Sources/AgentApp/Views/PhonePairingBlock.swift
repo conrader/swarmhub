@@ -183,6 +183,7 @@ struct PhonePairingBlock: View {
                 if PhonePairing.canAutoSetup(server) {
                     Text("Turn on Tailscale Serve so your iPhone can reach \(server.name) over your private Tailscale network.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    TailscaleChecklist(server: server)
                     HStack(spacing: 10) {
                         Button(L10n.tr("Enable iPhone access")) {
                             Task { await model.enable() }
@@ -206,6 +207,7 @@ struct PhonePairingBlock: View {
                 } else {
                     Text("This server is connected by address, so SwarmHub can’t configure Tailscale on it automatically.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    TailscaleChecklist(server: server)
                     HStack(spacing: 10) {
                         Button(model.checking ? "Checking…" : "Check again") {
                             Task { await model.load() }
@@ -244,6 +246,7 @@ struct PhonePairingBlock: View {
                         .buttonStyle(.appleSecondary)
                         .controlSize(.small)
                 }
+                TailscaleNote(text: TailscaleGuide.iPhoneNote, button: TailscaleGuide.iPhoneTitle, url: TailscaleGuide.iPhone)
             }
         }
     }

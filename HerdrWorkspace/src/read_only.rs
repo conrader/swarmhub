@@ -924,6 +924,7 @@ fn no_git_helpers(folder: &Path, looks_at_files: bool) -> Option<()> {
 
 /// What git answers, when it answers well and briefly. It runs without optional writes and without input.
 fn git_says(folder: &Path, args: &[&str]) -> Option<String> {
+    crate::git_tools::here().ok()?;
     let mut child = std::process::Command::new("git")
         .args(["--no-pager", "--no-optional-locks"])
         .arg("-C")

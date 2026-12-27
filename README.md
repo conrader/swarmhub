@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.162`)
+## At a Glance (`v0.8.258`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -75,14 +75,19 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
-### [SwarmHub 0.8.162](docs/releases/v0.8.162.md) *(build 196, workspace server 0.2.70)*
-- **Live bot checklists & global Fleet Todos (Mac + iOS).** Structured live checklists right in chat, backed by a global Fleet Todos view (`GET /api/fleet/todos`).
-- **5-second Burst-Hold coalescing & `reply_to` threading (Mac + iOS).** Typing-aware 5s grace window merges rapid follow-ups into one turn (with **Send now** and **Cancel**), alongside harness-level `reply_to` correlation and unanswered-question protection.
-- **Priority-lane inter-bot outbox & instant Stop-hook wakes.** Priority lanes (`reply > ask > handoff > checkin > background_outcome > tell`), 25s uncertain-send quarantine, preserved busy grace across open asks/queued tasks, and instant desk wakeups over `replies.sock`.
-- **Browser Box native Chrome popups & active-tab reliability.** Openbox WM + MCP tools for Chrome native UI popups, auto-activation of the foreground tab before bot CDP ops, and active-tab saved-login + Antigravity MCP fixes.
-- **Faster Second Brain search & branded macOS polish.** Native SQLite FTS5 BM25 + `snippet()` search on read-only WAL snapshots, branded macOS notifications with bot avatars (critical events by default), always-open-at-bottom scroll hardening, multiline memory suggestion editor, and high-FPS iOS companion optimizations.
+<!-- latest-release: written by scripts/release_sync.py -->
+### [SwarmHub 0.8.258](docs/releases/v0.8.258.md) *(build 290)*
+- A new look for the whole Mac app, in 12 languages. The list of bots is sorted by who needs you: Needs you, Working, Finished and Resting. Todos, Message board, Integrations and Activity open beside the list instead of over your chats.
+- Your bot stands on the message box and says what it is doing. A bot's plan shows as a card with its steps, and stays with the answer when the work is done.
+- Settings are sorted anew: one subject per tab, a pane of their own for Appearance and Notifications, and a search over every setting.
+- Setup takes two steps: this Mac, or a server of yours, and then one AI. Most AI sign-ins no longer show a terminal.
+- Calm movement: a sent message travels into the chat and the selection slides. With Reduce Motion on, there is only a short fade.
 
-### Earlier Highlights (`v0.8.158` – `v0.8.161`)
+[Everything in 0.8.258](docs/releases/v0.8.258.md)
+<!-- /latest-release -->
+
+### Earlier Highlights (`v0.8.158` – `v0.8.162`)
+- **[v0.8.162](docs/releases/v0.8.162.md):** Live bot checklists & global Fleet Todos on Mac and iOS, 5-second Burst-Hold & `reply_to` threading, priority-lane inter-bot outbox with instant Stop-hook wakes, Browser Box native Chrome popups, and FTS5 Second Brain search.
 - **[v0.8.161](docs/releases/v0.8.161.md):** Self-healing Browser Box SSH reconnects with Retry UI, OrbStack & Docker Desktop path detection, prompt-free cross-AI `--review` helpers, 6 concurrent helpers by default, and collapsible `Wakes bot` / `For bot info` inter-bot cards.
 - **[v0.8.160](docs/releases/v0.8.160.md):** Per-bot Browser Box `/files` staging & workspace uploads, macOS menu bar icon & Dock visibility modes, one-click iPhone access setup, direct-chat `@` mentions, native multi-message text selection, and quieter 100k/90k context rotation.
 - **[v0.8.159](docs/releases/v0.8.159.md):** Visible Browser Box cursor with click ripples + `browser_narrate` pill, blind saved-password autofill (`browser_fill_saved_login`), floating pop-out window without reloading, and inline choices directly in Needs Attention.

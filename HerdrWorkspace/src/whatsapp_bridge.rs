@@ -32,6 +32,7 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod node;
 mod setup;
 
 const WORKER_MJS: &str = include_str!("whatsapp-bridge/worker.mjs");
@@ -311,7 +312,7 @@ impl BridgeManager {
             accounts: Mutex::new(HashMap::new()),
             pending_sends: Mutex::new(HashMap::new()),
             cached_availability: Mutex::new(None),
-            factory: Arc::new(SubprocessTransportFactory),
+            factory: Arc::new(SubprocessTransportFactory::default()),
         })
     }
 
@@ -2017,22 +2018,20 @@ fn bot_may_read_trigger(
     Ok(true)
 }
 
-struct SubprocessTransportFactory;
+#[derive(Default)]
+struct SubprocessTransportFactory {
+    /// The Node.js the last setup ran on. Every spawn follows a setup.
+    node: Mutex<Option<PathBuf>>,
+}
 
 impl TransportFactory for SubprocessTransportFactory {
     fn availability(&self, state_dir: &Path) -> BridgeAvailability {
         let bridge_dir = resolve_bridge_dir(state_dir);
-        let ready = node_available();
+        let found = node::find(state_dir);
         BridgeAvailability {
-            ready,
+            ready: found != node::Found::Missing,
             bridge_dir: bridge_dir.display().to_string(),
-            hint: if !ready {
-                Some(setup::NODE_HINT.into())
-            } else if setup::in_progress(&bridge_dir) {
-                Some("Preparing WhatsApp dependencies…".into())
-            } else {
-                None
-            },
+            hint: availability_hint(&found, setup::in_progress(&bridge_dir)).map(Into::into),
         }
     }
 
@@ -2041,7 +2040,10 @@ impl TransportFactory for SubprocessTransportFactory {
         state_dir: &'a Path,
     ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            setup::prepare(resolve_bridge_dir(state_dir), Path::new("node"), Path::new("npm")).await
+            let runtime = node::obtain(state_dir.to_path_buf());
+            let node = setup::prepare(resolve_bridge_dir(state_dir), runtime).await?;
+            *self.node.lock().unwrap_or_else(|e| e.into_inner()) = Some(node.node);
+            Ok(())
         })
     }
 
@@ -2058,7 +2060,8 @@ impl TransportFactory for SubprocessTransportFactory {
             retryable: false,
         })?;
 
-        let mut child = Command::new("node")
+        let node = self.node.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut child = Command::new(node.unwrap_or_else(|| "node".into()))
             .arg("worker.mjs")
             .arg("--auth-dir")
             .arg(auth_dir)
@@ -2207,14 +2210,16 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn node_available() -> bool {
-    std::process::Command::new("node")
-        .args(["-e", setup::CHECK_NODE])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+fn availability_hint(found: &node::Found, preparing: bool) -> Option<&'static str> {
+    match (found, preparing) {
+        (node::Found::Missing, _) => Some(node::HINT),
+        (node::Found::Downloadable, true) => Some("Downloading Node.js for WhatsApp…"),
+        (node::Found::Ready(_), true) => Some("Preparing WhatsApp dependencies…"),
+        (node::Found::Downloadable, false) => {
+            Some("SwarmHub downloads Node.js (about 55 MB) for itself when you connect.")
+        }
+        (node::Found::Ready(_), false) => None,
+    }
 }
 
 fn backoff_duration(attempt: usize) -> Duration {
@@ -2508,6 +2513,18 @@ fn has_linked_creds(auth_dir: &Path) -> bool {
 #[cfg(test)]
 pub(crate) mod mock {
     use super::*;
+
+    #[test]
+    fn only_a_server_that_cannot_get_node_asks_the_person_for_it() {
+        let ready = node::Found::Ready(node::Node { node: "node".into(), npm: "npm".into() });
+        assert_eq!(availability_hint(&ready, false), None);
+        assert_eq!(availability_hint(&node::Found::Missing, false), Some(node::HINT));
+        for preparing in [false, true] {
+            let hint = availability_hint(&node::Found::Downloadable, preparing).unwrap();
+            assert!(hint.contains("Node.js") && !hint.contains("Install"), "{hint}");
+        }
+        assert!(availability_hint(&ready, true).unwrap().starts_with("Preparing"));
+    }
 
     #[tokio::test]
     async fn stop_before_or_during_setup_exits_without_cancelling_install() {

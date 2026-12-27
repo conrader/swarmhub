@@ -66,6 +66,7 @@ private struct SetupServerWays: View {
             VStack(spacing: 8) {
                 way(.ssh, SetupCopy.herdrSSHTitle, WizardCopy.sshDetail)
                 way(.address, SetupCopy.herdrAddressTitle, WizardCopy.addressDetail)
+                TailscaleNote(text: TailscaleGuide.serverNote, button: TailscaleGuide.downloadTitle, url: TailscaleGuide.download)
             }
         }
     }
