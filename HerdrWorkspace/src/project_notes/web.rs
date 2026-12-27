@@ -209,7 +209,8 @@ pub(super) async fn run_http_search_with_embedder(
     };
 
     let permit = history_ref
-        .reader_slot()
+        .queued_reader_slot()
+        .await
         .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
     let history = history_ref.clone();
     let opts = retrieval::SearchOptions {
@@ -493,7 +494,8 @@ async fn context_pack(
     };
     let permit = w
         .history
-        .reader_slot()
+        .queued_reader_slot()
+        .await
         .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
     let history = w.history.clone();
     let q = input.q;
@@ -663,7 +665,8 @@ async fn library_search(
     };
     let permit = w
         .history
-        .reader_slot()
+        .queued_reader_slot()
+        .await
         .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
     let history = w.history.clone();
     let opts = retrieval::SearchOptions {
@@ -778,7 +781,8 @@ async fn library_list(
         .map_err(|msg| Failure::Rejected("invalid_params".into(), msg))?;
     let permit = w
         .history
-        .reader_slot()
+        .queued_reader_slot()
+        .await
         .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
     let history = w.history.clone();
     let projects_spec = input.projects;
@@ -870,7 +874,8 @@ async fn library_context_pack(
     };
     let permit = w
         .history
-        .reader_slot()
+        .queued_reader_slot()
+        .await
         .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
     let history = w.history.clone();
     let q = input.q;
@@ -1297,7 +1302,8 @@ async fn sync_notes(
     // Verify project existence BEFORE probing disk so unknown projects return 404 immediately.
     let permit = w
         .history
-        .reader_slot()
+        .queued_reader_slot()
+        .await
         .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
     let history = w.history.clone();
     let project_exists = tokio::task::spawn_blocking(move || {

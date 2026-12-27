@@ -30,6 +30,8 @@ struct Store {
     helper_views: crate::helpers::ViewCache,
     bots_cache: crate::bots::BotsCache,
     read_slots: Arc<tokio::sync::Semaphore>,
+    /// The places to wait for one of `read_slots`, so that callers cannot pile up.
+    read_queue: tokio::sync::Semaphore,
     admission_slots: Arc<tokio::sync::Semaphore>,
     file: PathBuf,
     _lock: File,
@@ -380,6 +382,7 @@ impl History {
             helper_views: Default::default(),
             bots_cache: Default::default(),
             read_slots: Arc::new(tokio::sync::Semaphore::new(CACHED_READERS)),
+            read_queue: tokio::sync::Semaphore::new(QUEUED_READS),
             admission_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             file,
             _lock: lock,
@@ -501,6 +504,17 @@ impl History {
 
     pub(crate) fn reader_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.0.read_slots.clone().try_acquire_owned().ok()
+    }
+
+    /// A reader slot, in turn: a short burst waits for one instead of being refused. `None` when none got free
+    /// within `READ_WAIT`, and at once when `QUEUED_READS` others already wait. A caller that goes away leaves
+    /// the queue.
+    pub(crate) async fn queued_reader_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if let Some(slot) = self.reader_slot() {
+            return Some(slot);
+        }
+        let _place = self.0.read_queue.try_acquire().ok()?;
+        tokio::time::timeout(READ_WAIT, self.0.read_slots.clone().acquire_owned()).await.ok()?.ok()
     }
 
     /// Pollers cannot consume these permits. The idle cache is not a connection limit.
@@ -1802,6 +1816,10 @@ impl History {
 }
 
 const CACHED_READERS: usize = 8;
+/// How many reads may wait for a reader at once. More would only wait to be refused.
+pub(crate) const QUEUED_READS: usize = 32;
+/// How long a read waits for a reader before it is refused.
+pub(crate) const READ_WAIT: Duration = Duration::from_secs(1);
 
 pub(crate) struct Reader<'a> {
     db: Option<Connection>,
@@ -2424,8 +2442,8 @@ pub(crate) fn migrate(
 
 /// Indexes for queries the server repeats every few seconds. Without them each round read tens of megabytes.
 /// Created at every start and not by a numbered migration, so an older server can still open the database.
-/// `INDEXED BY` names `bot_outbox_unanswered_checkins`, `journal_launch_times` and `journal_reply_launches`: keep
-/// those names.
+/// `INDEXED BY` names `bot_outbox_unanswered_checkins`, `journal_launch_times`, `journal_reply_launches`,
+/// `journal_launch_sessions`, `journal_session_task_times` and `journal_usage_by_agent`: keep those names.
 const POLL_INDEXES: &str =
     "CREATE INDEX IF NOT EXISTS bot_outbox_unanswered_checkins ON bot_outbox(id) WHERE cause='checkin' AND outcome IS NULL;
      CREATE INDEX IF NOT EXISTS bot_messages_by_sender ON bot_messages(sender, sent_ms);
@@ -2433,7 +2451,15 @@ const POLL_INDEXES: &str =
      CREATE INDEX IF NOT EXISTS journal_launch_times ON journal(id, state, at_ms, launch_key) WHERE launch_key IS NOT NULL;
      CREATE INDEX IF NOT EXISTS journal_reply_launches ON journal(id, reply_for) WHERE kind='reply';
      CREATE INDEX IF NOT EXISTS trigger_events_urgent ON trigger_events(created_ms)
-         WHERE lower(severity) IN ('urgent', 'critical', 'high', 'p0', 'p1');";
+         WHERE lower(severity) IN ('urgent', 'critical', 'high', 'p0', 'p1');
+     CREATE INDEX IF NOT EXISTS journal_launch_sessions ON journal(agent, at_ms, core_id, address, created_ms)
+         WHERE launch_key IS NOT NULL AND kind='task';
+     CREATE INDEX IF NOT EXISTS journal_session_task_times ON journal(core_id, address, created_ms, at_ms)
+         WHERE kind='task' AND state!='not_sent';
+     CREATE INDEX IF NOT EXISTS journal_usage_by_agent ON journal(agent, id) WHERE session_usage IS NOT NULL;
+     CREATE INDEX IF NOT EXISTS bot_checkins_by_bot ON bot_checkins(bot, last_fired_ms);
+     CREATE INDEX IF NOT EXISTS bot_outbox_checkins ON bot_outbox(checkin, created_ms) WHERE cause='checkin';
+     CREATE INDEX IF NOT EXISTS bot_goal_subtasks_by_state ON bot_goal_subtasks(state, id);";
 
 /// The `user_version` a migration script ends with.
 pub(crate) fn declared_version(script: &str) -> Option<usize> {

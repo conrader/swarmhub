@@ -298,18 +298,31 @@ fn read_checkin(row: &Row<'_>) -> rusqlite::Result<Checkin> {
     })
 }
 
+/// The check-ins of the bot `?1`, or of every bot. The planned ones are found by their state, so the ones that
+/// fired or were cancelled are read only when they are asked for.
+pub(crate) fn checkins_sql(of_bot: bool, all: bool) -> String {
+    let (which, order) = match (of_bot, all) {
+        // `+` keeps SQLite from reading everything the bot ever planned.
+        (true, false) => ("+c.bot=?1 AND c.state='planned'", "c.next_ms"),
+        (false, false) => ("?1 IS NULL AND c.state='planned'", "c.next_ms"),
+        (true, true) => ("c.bot=?1", "c.state!='planned',CASE WHEN c.state='planned' THEN c.next_ms END"),
+        (false, true) => ("?1 IS NULL", "c.state!='planned',CASE WHEN c.state='planned' THEN c.next_ms END"),
+    };
+    format!("SELECT {CHECKIN} FROM bot_checkins c WHERE {which} ORDER BY {order},c.id DESC LIMIT 200")
+}
+
+/// When a check-in of the bot `?1` last fired.
+pub(crate) const LAST_FIRED: &str = "SELECT max(last_fired_ms) FROM bot_checkins WHERE bot=?1";
+
 /// A bot's check-ins: the planned ones, soonest first, then (with `all`) the newest that fired or were cancelled.
 pub(crate) fn checkins(
     db: &rusqlite::Connection,
     bot: Option<&str>,
     all: bool,
 ) -> rusqlite::Result<Vec<Checkin>> {
-    db.prepare_cached(&format!(
-        "SELECT {CHECKIN} FROM bot_checkins c WHERE (?1 IS NULL OR c.bot=?1) AND (?2 OR c.state='planned')
-         ORDER BY c.state!='planned', CASE WHEN c.state='planned' THEN c.next_ms END, c.id DESC LIMIT 200"
-    ))?
-    .query_map(params![bot, all], read_checkin)?
-    .collect()
+    db.prepare_cached(&checkins_sql(bot.is_some(), all))?
+        .query_map([bot], read_checkin)?
+        .collect()
 }
 
 /// Plans a check-in for `bot`. An `Err` says which limit refused it.
@@ -373,7 +386,7 @@ pub(crate) fn plan(
         )));
     }
     let fired: Option<i64> = ctx.db.query_row(
-        "SELECT max(last_fired_ms) FROM bot_checkins WHERE bot=?1",
+        LAST_FIRED,
         [&bot.id],
         |row| row.get(0),
     )?;
@@ -445,11 +458,22 @@ pub(crate) fn cancel(ctx: &Ctx<'_>, bot: &str, id: i64) -> rusqlite::Result<bool
 /// A turn typed into a bot's agent this recently postpones a check-in that came due.
 const CHECKIN_TURN_WINDOW_SECONDS: u64 = 600;
 
+/// `at_ms` is stored behind the text, so a task's time costs its whole text to read. Both parts take the time from
+/// an index and open only the tasks inside the window: those of the agent's sessions, and the first task of a
+/// session that has no address yet.
 pub(crate) const NEWEST_TURN: &str =
-    "SELECT max(t.at_ms) FROM journal l JOIN journal t
-               ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
-             WHERE l.launch_key IS NOT NULL AND l.agent=?1 AND +t.kind='task' AND t.state!='not_sent' AND t.text!=''
-               AND t.text NOT LIKE ?2 AND t.at_ms>?3 AND t.at_ms>?4 AND t.at_ms<=?5";
+    "SELECT max(at_ms) FROM (
+         SELECT t.at_ms FROM journal l INDEXED BY journal_launch_sessions
+             CROSS JOIN journal t INDEXED BY journal_session_task_times
+               ON t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
+             WHERE l.launch_key IS NOT NULL AND l.kind='task' AND l.agent=?1
+               AND t.kind='task' AND t.state!='not_sent' AND t.text!=''
+               AND t.text NOT LIKE ?2 AND t.at_ms>max(?3,?4) AND t.at_ms<=?5
+         UNION ALL
+         SELECT t.at_ms FROM journal t INDEXED BY journal_launch_sessions
+             WHERE t.launch_key IS NOT NULL AND t.agent=?1 AND t.kind='task' AND t.state!='not_sent' AND t.text!=''
+               AND t.text NOT LIKE ?2 AND t.at_ms>max(?3,?4) AND t.at_ms<=?5
+     )";
 
 pub(crate) fn fire_due(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let due: Vec<Checkin> = ctx
@@ -469,7 +493,7 @@ pub(crate) fn fire_due(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             continue;
         }
         let last: Option<i64> = ctx.db.query_row(
-            "SELECT max(last_fired_ms) FROM bot_checkins WHERE bot=?1",
+            LAST_FIRED,
             [&bot.id],
             |row| row.get(0),
         )?;
@@ -573,6 +597,10 @@ pub(crate) const UNANSWERED: &str =
                     OR (o.state='typed' AND coalesce(o.typed_ms,o.created_ms)<=?1))
              ORDER BY o.id";
 
+/// How often the check-in `?1` was put into the outbox since `?2`.
+pub(crate) const TRIES: &str =
+    "SELECT count(*) FROM bot_outbox WHERE cause='checkin' AND checkin=?1 AND created_ms>=?2";
+
 /// A check-in that fired and got no answer, or could not be typed at all, is tried once more. When the second
 /// try ends the same way it leaves a line for the person (always for a one-off, and for a recurring one the
 /// first time in a row) and a flag for the main bot, which can look at the agent's terminal.
@@ -616,7 +644,7 @@ pub(crate) fn unanswered(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         // The first miss of a firing is tried once more before anyone is told: a session that was replaced
         // or was stuck when the first one came often answers the second.
         let tries: i64 = ctx.db.query_row(
-            "SELECT count(*) FROM bot_outbox WHERE cause='checkin' AND checkin=?1 AND created_ms>=?2",
+            TRIES,
             params![id, fired.unwrap_or(0)],
             |row| row.get(0),
         )?;

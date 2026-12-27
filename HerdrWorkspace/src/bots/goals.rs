@@ -304,6 +304,16 @@ pub(crate) fn latest_all(db: &rusqlite::Connection) -> rusqlite::Result<Vec<Goal
     Ok(goals)
 }
 
+/// The goals in `state` (`queued` or `running`) of the bots that are awake. The desk asks every few seconds, so it
+/// goes through the index of the goals that have not ended, at most one a bot.
+pub(crate) fn awake_sql(state: &str) -> String {
+    format!(
+        "SELECT {GOAL} FROM bot_goals INDEXED BY bot_goals_active WHERE state IN ('queued','running','waiting')
+             AND state='{state}' AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_goals.bot AND sleeping)
+             ORDER BY id LIMIT 64"
+    )
+}
+
 fn active(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<Option<Goal>> {
     db.query_row(
         &format!("SELECT {GOAL} FROM bot_goals WHERE bot=?1 AND state IN ('queued','running','waiting')"),
@@ -567,13 +577,21 @@ fn told(ctx: &Ctx<'_>, goal: &Goal, line: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The newest usage reported for the agent `?1`, or for the launch `?2` the bot `?3` is known by. Without the index
+/// an agent that reports none cost a walk through the whole journal.
+pub(crate) const NEWEST_USAGE: &str =
+    "SELECT session_usage FROM journal WHERE id=(SELECT max(id) FROM (
+         SELECT max(id) AS id FROM journal INDEXED BY journal_usage_by_agent WHERE agent=?1 AND session_usage IS NOT NULL
+         UNION ALL
+         SELECT id FROM journal j WHERE launch_key=?2 AND session_usage IS NOT NULL
+           AND (parent_bot_id IS NULL OR parent_bot_id=?3) AND NOT EXISTS (SELECT 1 FROM helpers WHERE launch=j.id)
+     ))";
+
 /// Reads the latest reported session spend (USD) for a bot's active/newest journal session, if any.
 pub(super) fn current_session_spend_usd(db: &rusqlite::Connection, bot: &Bot) -> Option<f64> {
     let usage: Option<String> = db
         .query_row(
-            "SELECT session_usage FROM journal j WHERE (agent=?1 OR (launch_key=?2
-               AND (parent_bot_id IS NULL OR parent_bot_id=?3) AND NOT EXISTS (SELECT 1 FROM helpers WHERE launch=j.id)))
-             AND session_usage IS NOT NULL ORDER BY id DESC LIMIT 1",
+            NEWEST_USAGE,
             params![bot.agent_name, bot.noted_launch, bot.id],
             |row| row.get(0),
         )
@@ -741,7 +759,7 @@ pub(crate) fn person_answered(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<()> 
 pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let ready: Vec<Goal> = ctx
         .db
-        .prepare_cached(&format!("SELECT {GOAL} FROM bot_goals WHERE state='queued' AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_goals.bot AND sleeping) ORDER BY id LIMIT 64"))?
+        .prepare_cached(&awake_sql("queued"))?
         .query_map([], read_goal)?
         .collect::<Result<_, _>>()?;
     let mut stepped = 0;
@@ -998,7 +1016,7 @@ pub(crate) fn settle(ctx: &Ctx<'_>, bot: &Bot, id: i64, outbox: i64, reply: &str
 pub(crate) fn overdue(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let running: Vec<Goal> = ctx
         .db
-        .prepare_cached(&format!("SELECT {GOAL} FROM bot_goals WHERE state='running' AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_goals.bot AND sleeping) ORDER BY id LIMIT 64"))?
+        .prepare_cached(&awake_sql("running"))?
         .query_map([], read_goal)?
         .collect::<Result<_, _>>()?;
     let mut paused = 0;

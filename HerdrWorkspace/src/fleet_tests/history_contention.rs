@@ -215,6 +215,19 @@ async fn multipart_stages_once_across_admission_refusal_retry_and_duplicate() {
 }
 
 #[tokio::test]
+async fn a_history_page_waits_out_a_burst_of_reads() {
+    let (_root, w, _core, api) = fixture();
+    let pollers: Vec<_> = std::iter::from_fn(|| w.history.reader_slot()).collect();
+    assert!(!pollers.is_empty());
+    let (response, ()) = tokio::join!(get(&api, DIRECT), async move {
+        sleep(Duration::from_millis(200)).await;
+        drop(pollers);
+    });
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["items"][0]["text"], "Fixture first task");
+}
+
+#[tokio::test]
 async fn quoted_send_has_headroom_even_when_pollers_fill_every_slot() {
     let (_root, w, core, api) = fixture();
     let reply: i64 = {
