@@ -36,7 +36,7 @@ const PAGE: &str = "<!doctype html><title>Hello</title><h1>Hello SwarmHub</h1>";
 const BANK: &str = "data:text/html,%3Ctitle%3EBank%3C/title%3E%3Ch1%3EBalance%3C/h1%3E";
 /// A tool call may start Playwright MCP and connect it to Chrome first.
 const CALL_WAIT: Duration = Duration::from_secs(120);
-const REFUSED: &str = " is not available in Konrad's Chrome";
+const REFUSED: &str = " is not available in the person's Chrome";
 /// `tabs.js`'s refusal for a tab outside the bot's group.
 const NOT_IN_GROUP: &str = "This tab is not in the SwarmHub group.";
 /// Reads the session's secret as the relay writes it (the first stdin line), puts it in Playwright MCP's

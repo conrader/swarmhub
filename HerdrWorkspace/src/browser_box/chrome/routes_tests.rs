@@ -737,6 +737,43 @@ async fn call_times_out_and_drop_fails_pending() {
     );
 }
 
+/// Bots on every installation read these messages, so the Chrome is "the person's", never a named one's (comments
+/// do not ship).
+#[test]
+fn shipped_browser_messages_name_no_one() {
+    let owner = regex::Regex::new(r"(\w+)'s (?:own )?Chrome").unwrap();
+    let mut messages = 0;
+    for (file, source) in [
+        ("browser_box.rs", include_str!("../../browser_box.rs")),
+        ("relay.rs", include_str!("../relay.rs")),
+        ("chrome.rs", include_str!("../chrome.rs")),
+        ("endpoint.rs", include_str!("endpoint.rs")),
+        ("pairing.rs", include_str!("pairing.rs")),
+        ("routes.rs", include_str!("routes.rs")),
+        ("shim.rs", include_str!("shim.rs")),
+        ("socket.rs", include_str!("socket.rs")),
+    ] {
+        for (index, line) in source.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for found in owner.captures_iter(line) {
+                assert_eq!(&found[1], "person", "{file}:{}: {line}", index + 1);
+                messages += 1;
+            }
+        }
+    }
+    assert!(messages >= 7, "only {messages} messages found");
+    assert_eq!(
+        super::CHROME_PAUSED,
+        "The person paused you in their Chrome. Wait, or ask them to switch Pause off."
+    );
+    assert_eq!(
+        super::UNPAUSE_ASKED,
+        "The person was asked in the SwarmHub app to switch Pause off in Chrome. Wait for them."
+    );
+}
+
 /// The session loop (`socket::run`) over in-memory halves, with paused time.
 #[tokio::test(start_paused = true)]
 async fn silence_closes_after_sixty_seconds() {

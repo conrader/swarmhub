@@ -60,18 +60,18 @@ pub(crate) fn holder_changed(db: &rusqlite::Connection) -> rusqlite::Result<()> 
     Ok(())
 }
 
-pub(crate) const NOT_CONNECTED: &str = "Konrad's Chrome isn't connected (open Chrome on the Mac).";
-pub(crate) const DISCONNECTED: &str = "Konrad's Chrome disconnected during this call; try again.";
-pub(crate) const NO_UPLOAD: &str = "browser_file_upload is not available in Konrad's Chrome yet.";
+pub(crate) const NOT_CONNECTED: &str = "The person's Chrome isn't connected (open Chrome on the Mac).";
+pub(crate) const DISCONNECTED: &str = "The person's Chrome disconnected during this call; try again.";
+pub(crate) const NO_UPLOAD: &str = "browser_file_upload is not available in the person's Chrome yet.";
 pub(crate) const CHROME_PAUSED: &str =
-    "Konrad paused you in his Chrome. Wait, or ask him to switch Pause off.";
+    "The person paused you in their Chrome. Wait, or ask them to switch Pause off.";
 pub(crate) const CHROME_RESUME_NOTICE: &str =
     "[From SwarmHub] The person resumed Chrome on this Mac (Pause off). You can continue your browser actions now.";
 /// A tool call while the bot's mode cannot be read: refused, never sent to the box instead.
 pub(crate) const MODE_UNREADABLE: &str =
     "The server could not read which browser this bot uses right now. Try again.";
 pub(crate) const UNPAUSE_ASKED: &str =
-    "Konrad was asked in the SwarmHub app to switch Pause off in Chrome. Wait for him.";
+    "The person was asked in the SwarmHub app to switch Pause off in Chrome. Wait for them.";
 pub(crate) const CODE_INVALID: &str =
     "This pairing code is not valid any more. Ask for a new one in the SwarmHub app.";
 

@@ -4,7 +4,7 @@
 //
 // - a method of a domain in SESSION_DOMAINS (the shim's), except the profile-wide Network cookie and cache
 //   calls in NETWORK_DENIED and Page.setDownloadBehavior in SESSION_DENIED (both the shim's; downloads stay
-//   where Konrad set them);
+//   where the person set them);
 // - of Target, only the tab's own session: Target.setAutoAttach, Target.getTargetInfo without a targetId,
 //   Target.detachFromTarget by sessionId (one of the tab's child sessions);
 // - of Browser, only the window calls the shim allows on a session (BROWSER_ALLOWED; the shim answers them
@@ -71,7 +71,7 @@ const BROWSER = new Set(BROWSER_ALLOWED);
 /// Why a CDP method may not be sent to a group tab, or null when it may.
 export function denied(method, params = {}) {
   if (typeof method !== "string") return "A CDP method must be a string.";
-  const refusal = `${method} is not available in Konrad's Chrome`;
+  const refusal = `${method} is not available in the person's Chrome`;
   const match = /^([A-Za-z]+)\.([A-Za-z]+)$/.exec(method);
   if (!match) return refusal;
   const domain = match[1];

@@ -396,7 +396,7 @@ fn browser_close_is_refused() {
         assert_eq!(
             to_client(&out),
             vec![
-                json!({"id":2,"error":{"code":-32601,"message":format!("{method} is not available in Konrad's Chrome")}})
+                json!({"id":2,"error":{"code":-32601,"message":format!("{method} is not available in the person's Chrome")}})
             ]
         );
     }
@@ -512,7 +512,7 @@ fn refused(out: &[Action], method: &str) {
     assert_eq!(answer["error"]["code"], -32601, "{method}");
     assert_eq!(
         answer["error"]["message"],
-        format!("{method} is not available in Konrad's Chrome")
+        format!("{method} is not available in the person's Chrome")
     );
 }
 

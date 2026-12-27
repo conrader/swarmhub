@@ -203,7 +203,7 @@ async fn end_to_end_work_meeting_pipeline_persists_raw_wiki_notes_and_notifies_j
     assert!(outbox_text.contains("Q4 Product Sync"));
     assert!(outbox_text.contains("wiki/meetings/2026-12-08-q4-product-sync.md"));
     assert!(outbox_text.contains("second-brain"));
-    assert!(outbox_text.contains("explicit approval"));
+    assert!(outbox_text.contains("without the person's explicit approval"));
 }
 
 #[tokio::test]

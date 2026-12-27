@@ -18,10 +18,10 @@ const PING_MS = 20000;
 const HANDSHAKE_MS = 15000;
 const VERSION = "1";
 /// Refusal codes after which the stored token is useless: unknown or revoked (`not_paired`), or paired for a bot
-/// that no longer has the browser (`holder_changed`; Konrad's Allow was for that bot). Any other code keeps it.
+/// that no longer has the browser (`holder_changed`; the person's Allow was for that bot). Any other code keeps it.
 export const FORGET_TOKEN = Object.freeze(["not_paired", "holder_changed"]);
 
-/// Where the popup sends Konrad while the pairing waits for his Allow.
+/// Where the popup sends the person while the pairing waits for their Allow.
 export function waitingText(bot) {
   return typeof bot === "string" && bot
     ? `Allow it in SwarmHub → ${bot} → Details → Desktop.`
