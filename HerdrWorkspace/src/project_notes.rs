@@ -37,6 +37,11 @@ const MAX_CONTEXT_PACK_CHARS: usize = 64_000;
 const DEFAULT_CONTEXT_PACK_LIMIT: usize = 8;
 const MAX_CONTEXT_PACK_LIMIT: usize = 20;
 const MAX_CROSS_PROJECT_TARGETS: usize = 32;
+/// A context-pack passage from an archived or superseded page yields to every current passage that
+/// scores at least this share of its score. It stays in the pack, for questions about the past.
+const OUTDATED_YIELD_RATIO: f64 = 0.75;
+/// Two context-pack scores are close from this share up; the page updated later then goes first.
+const CLOSE_SCORE_RATIO: f64 = 0.95;
 
 const IMPORT_AUTHOR_ID: &str = "workspace-operator";
 const IMPORT_AUTHOR_NAME: &str = "Workspace operator";
@@ -1693,6 +1698,95 @@ pub(super) fn delta_notes(
     }))
 }
 
+/// True when a title or section heading says that its own text is archived or superseded.
+///
+/// "Archive" counts only as a label ("Archive: old plan", "Old plan (archive)"), because pages about
+/// archives ("Archive server: disk check", "Copy to archive-1") are current. "Supersedes" marks the
+/// newer page, so only "superseded" counts.
+fn heading_says_outdated(heading: &str) -> bool {
+    let mut text = heading.to_lowercase();
+    if text
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == "superseded")
+    {
+        return true;
+    }
+    for separator in [" - ", " – ", " — ", " / "] {
+        text = text.replace(separator, ":");
+    }
+    text.split([':', ',', ';', '.', '(', ')', '[', ']', '|'])
+        .map(|part| part.trim_matches(|c: char| !c.is_alphanumeric()))
+        .any(|part| {
+            matches!(part, "archive" | "archived" | "archiwum")
+                || part.starts_with("archiwum ")
+                || part.starts_with("archive of ")
+        })
+}
+
+/// What decides whether one context-pack hit moves ahead of another.
+#[derive(Debug, Clone, Default)]
+struct Freshness {
+    score: f64,
+    /// 2 for an exact ID or path, 1 for an exact title, 0 for any other hit. The caller named that
+    /// page, so a hit with a lower value never moves ahead of it.
+    exactness: u8,
+    outdated: bool,
+    /// Front matter `updated` day (`YYYY-MM-DD`). Approval time is no substitute: a bulk import
+    /// gives old pages a new one.
+    updated: Option<String>,
+}
+
+impl Freshness {
+    /// `byte_start` is where the winning passage starts in `body`.
+    fn of(hit: &retrieval::Hit, body: &str, byte_start: usize) -> Self {
+        let fm = frontmatter::parse(body);
+        let section_says_outdated = chunker::parse_headings(body)
+            .iter()
+            .rev()
+            .find(|h| h.level <= 2 && h.byte_start <= byte_start)
+            .is_some_and(|h| heading_says_outdated(&h.text));
+        Self {
+            score: hit.ranking.reciprocal_rank_score,
+            exactness: match hit.ranking.evidence {
+                retrieval::Evidence::ExactLookup => 2,
+                retrieval::Evidence::ExactTitleMatch => 1,
+                _ => 0,
+            },
+            outdated: fm.is_outdated() || heading_says_outdated(&hit.title) || section_says_outdated,
+            updated: fm.updated_day().map(str::to_owned),
+        }
+    }
+
+    /// Whether this hit moves ahead of `above`, which the search ranked higher.
+    fn overtakes(&self, above: &Self) -> bool {
+        if self.exactness < above.exactness {
+            return false;
+        }
+        match (self.outdated, above.outdated) {
+            (false, true) => self.score >= above.score * OUTDATED_YIELD_RATIO,
+            (true, false) => false,
+            _ => {
+                self.score >= above.score * CLOSE_SCORE_RATIO
+                    && matches!((&self.updated, &above.updated), (Some(own), Some(other)) if own > other)
+            }
+        }
+    }
+}
+
+/// Moves current and recently updated hits ahead of outdated ones, and otherwise keeps the search
+/// order. That order is not sorted by score alone, so each hit is compared only with its neighbours.
+fn rank_current_first<T>(hits: Vec<T>, freshness: impl Fn(&T) -> &Freshness) -> Vec<T> {
+    let mut ranked: Vec<T> = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let mut at = ranked.len();
+        while at > 0 && freshness(&hit).overtakes(freshness(&ranked[at - 1])) {
+            at -= 1;
+        }
+        ranked.insert(at, hit);
+    }
+    ranked
+}
+
 /// Hybrid search + enclosing ATX `##` section packing within `max_chars` for one project.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn context_pack_with_telemetry(
@@ -1756,6 +1850,7 @@ pub(super) fn context_pack_multi_with_telemetry(
 
     struct SectionDraft {
         hit: retrieval::Hit,
+        freshness: Freshness,
         section_text: String,
         spans: Vec<(usize, usize)>,
         linked_notes: Vec<Value>,
@@ -1831,12 +1926,16 @@ pub(super) fn context_pack_multi_with_telemetry(
         }
 
         drafts.push(SectionDraft {
+            freshness: Freshness::of(&hit, &body, winning_span.0),
             hit,
             section_text,
             spans: merged_spans,
             linked_notes,
         });
     }
+
+    // Before the budgets: the first hits get the most room.
+    let drafts = rank_current_first(drafts, |d| &d.freshness);
 
     let lengths: Vec<usize> = drafts
         .iter()
