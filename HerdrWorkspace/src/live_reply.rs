@@ -14,7 +14,9 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs, io,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
     os::unix::fs::FileTypeExt,
     sync::{Arc, Mutex},
 };
@@ -94,6 +96,29 @@ struct DraftState {
     tools: crate::tool_activity::Activity,
     plans: crate::turn_steps::Plans,
     codex_health: HashMap<String, Vec<Health>>,
+    /// What each launch had shown when `Drafts::got_on` last asked.
+    shown: HashMap<String, Shown>,
+}
+
+/// Digests of what a launch has shown of its work, to tell a turn that gets on from one that hangs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    /// Its tool calls, the reply so far and its newest saved reply.
+    work: u64,
+    /// The words on its screen, once it could be read.
+    screen: Option<u64>,
+}
+
+/// A digest of the words on a screen. A spinner, a timer and a token count move on their own while an agent
+/// hangs, so whatever has a digit or no letter is left out.
+fn screen_words(screen: &str) -> u64 {
+    let mut digest = DefaultHasher::new();
+    for word in screen.split_whitespace() {
+        if word.contains(char::is_alphabetic) && !word.contains(char::is_numeric) {
+            word.hash(&mut digest);
+        }
+    }
+    digest.finish()
 }
 
 impl DraftState {
@@ -230,6 +255,7 @@ impl Drafts {
         let cleared_agy = state.antigravity.remove(key).is_some();
         let cleared_fast = state.fast_desk.remove(key).is_some();
         let count = state.tools.take_count(key);
+        state.shown.remove(key);
         drop(state);
         if cleared_steps {
             self.0.plan_changed.notify_one();
@@ -238,6 +264,32 @@ impl Drafts {
             self.announce();
         }
         Ok(count)
+    }
+
+    /// Whether the launch got on with its work since this was last asked: a tool call started or ended, its reply
+    /// so far changed, it saved a reply (`reply` is its newest), or its screen shows other words. The first time
+    /// counts as getting on. A screen that could not be read (`None`) says nothing.
+    pub(crate) fn got_on(&self, key: &str, reply: Option<i64>, screen: Option<&str>) -> Result<bool, StoreError> {
+        let mut state = self.lock().map_err(|_| StoreError)?;
+        let mut work = DefaultHasher::new();
+        reply.hash(&mut work);
+        state.tools.latest(key).hash(&mut work);
+        state.streamed.get(key).map(|(_, draft)| draft.text.as_str()).hash(&mut work);
+        state.claude.get(key).hash(&mut work);
+        state.antigravity.get(key).map(|draft| draft.text.as_str()).hash(&mut work);
+        let before = state.shown.get(key).copied();
+        let now = Shown {
+            work: work.finish(),
+            screen: screen.map(screen_words).or(before.and_then(|before| before.screen)),
+        };
+        if before.is_none()
+            && state.shown.len() >= STEPS_SESSIONS
+            && let Some(evict) = state.shown.keys().next().cloned()
+        {
+            state.shown.remove(&evict);
+        }
+        state.shown.insert(key.to_owned(), now);
+        Ok(before != Some(now))
     }
 
     /// Publishes or updates the live Antigravity intermediate/streaming draft for `key`.
@@ -736,6 +788,37 @@ mod tests {
         assert_eq!(drafts.all_steps().len(), 1);
         let _ = drafts.ended_tool_calls(KEY).unwrap();
         assert!(drafts.all_steps().is_empty());
+    }
+
+    #[test]
+    fn a_launch_gets_on_with_new_words_tool_calls_and_replies_but_not_with_a_spinner() {
+        let tool = |phase: &str| -> crate::tool_activity::Frame {
+            serde_json::from_value(serde_json::json!({
+                "key":KEY,"activity":{"phase":phase,"tool":"shell","detail":"cargo test","call":"1"}
+            }))
+            .unwrap()
+        };
+        let drafts = Drafts::default();
+        let got_on = |reply, screen| drafts.got_on(KEY, reply, screen).unwrap();
+        assert!(got_on(None, Some("⠋ Thinking (59s · 3.1k tokens)")), "the first look");
+        assert!(!got_on(None, Some("⠙ Thinking (1m 4s · 3.2k tokens)")), "a spinner, a timer and a count");
+        assert!(!got_on(None, None), "a screen that cannot be read");
+        assert!(!got_on(None, Some("⠹ Thinking (1m 6s · 3.2k tokens)")), "the same screen after it");
+        assert!(got_on(None, Some("⠹ Running the tests (1m 8s)")));
+
+        let screen = Some("⠹ Running the tests (2m 8s)");
+        drafts.apply_tool_at(tool("started"), 1_000);
+        assert!(got_on(None, screen), "a tool call started");
+        assert!(!got_on(None, screen));
+        drafts.apply_tool_at(tool("finished"), 2_000);
+        assert!(got_on(None, screen), "a tool call ended");
+        drafts.set_agent_draft(KEY, "1", "The tests");
+        assert!(got_on(None, screen), "the reply so far");
+        assert!(got_on(Some(7), screen), "a saved reply");
+        assert!(!got_on(Some(7), screen));
+        // What the Fast Front Desk says is not the agent's work.
+        drafts.set_fast_draft(KEY, "2", "On it.");
+        assert!(!got_on(Some(7), screen));
     }
 
     #[test]

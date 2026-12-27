@@ -1179,10 +1179,11 @@ fn ready_after_busy(ctx: &super::Ctx<'_>, bot: &str, before: Option<i64>) -> rus
     Ok(())
 }
 
-/// An exchange reply, ask, hand-off, check-in, or un-deferred steer trigger batch can join its
+/// An exchange reply, ask, hand-off, or un-deferred steer trigger batch can join its
 /// caller's turn in its own lane. Non-steer background outcomes (`cause='outcome' AND message IS NULL`)
 /// and steer trigger batches intentionally deferred for a different chat/channel wait for a free
-/// turn in `bot_outbox_busy` so they never head-of-line block higher-priority lanes.
+/// turn in `bot_outbox_busy` so they never head-of-line block higher-priority lanes. A check-in waits for
+/// a free turn too, for as long as the running one gets on (`extend_checkins`).
 fn defer_busy(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
     let steer_outbox = crate::triggers::steer_batch_sql("bot_outbox");
     let steer_o = crate::triggers::steer_batch_sql("o");
@@ -1372,6 +1373,16 @@ fn steer_matches_active_turn(
     Ok(incoming_scopes.is_subset(&active_scopes))
 }
 
+/// The turn that `bot`'s waiting check-ins wait for got on (`got_on`): their delivery window starts again. An
+/// agent that says it works but shows nothing new gets no more time, so its check-ins still end as not delivered.
+fn extend_checkins(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
+    ctx.db.execute(
+        "UPDATE bot_outbox SET give_up_ms=?2 WHERE bot=?1 AND state='pending' AND cause='checkin' AND give_up_ms<?2",
+        params![bot, ctx.now.saturating_add(rules::seconds(ctx.set.deliver_seconds))],
+    )?;
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Turn { Working, Ready, Prompt, Offline, Unknown }
 
@@ -1399,6 +1410,12 @@ fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Resu
                  WHERE o.bot=?1 AND o.state='pending' AND b.reason='working')",
                 params![target, Blocker::Busy.text()])?;
             ready_after_busy(ctx, target, None)?;
+            // A check-in that waited for the turn goes at once. One that could not be sent keeps its own delay.
+            ctx.db.execute(
+                "UPDATE bot_outbox SET retry_after_ms=0 WHERE bot=?1 AND state='pending' AND cause='checkin' AND retry_after_ms!=0
+                   AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key IN ('retry_count:'||bot_outbox.id,'retry_task:'||bot_outbox.id))",
+                [target],
+            )?;
             // A result held after its agent stayed busy (`rules::give_up`) goes now that the agent is free: one
             // busy window, never past its week. A row claimed as a rider of a task being typed stays put.
             ctx.db.execute(
@@ -1716,6 +1733,25 @@ pub(crate) fn busy_front_desk_turn(w: &Workspace, core_id: &str, agent: &Termina
     (active > 0 && started > 0 && now().saturating_sub(started) > 3_000).then_some((active, started))
 }
 
+/// The agent's whole screen, or `None` when it cannot be read now.
+async fn screen(w: &Workspace, agent: &Terminal) -> Option<String> {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), w.core.output(agent)).await {
+        Ok(Ok(output)) if output.is_complete() => Some(output.text),
+        _ => None,
+    }
+}
+
+/// Whether a working agent got on with its turn since the last look (`Drafts::got_on`).
+async fn got_on(w: &Workspace, agent: &Terminal) -> bool {
+    let Some(key) = agent.launch_key() else { return false };
+    let reply = w.history.reader().and_then(|db| {
+        db.query_row("SELECT max(id) FROM journal WHERE reply_for=?1", [key], |row| row.get(0))
+    });
+    let Ok(reply) = reply else { return false };
+    let screen = screen(w, agent).await;
+    w.drafts.got_on(key, reply, screen.as_deref()).unwrap_or(false)
+}
+
 /// Returns `true` when `agent` is genuinely mid-turn. Returns `false` when the agent is not
 /// `"working"`/`"running"`, OR when a hanging CLI background task is the only thing holding
 /// `"working"` on an otherwise idle composer with no active streaming draft (or an already
@@ -1744,15 +1780,7 @@ pub(crate) async fn effectively_working(w: &Workspace, agent: &Terminal) -> bool
             .reader()
             .is_ok_and(|db| latest_turn_replied(&db, k))
     });
-    let screen = match tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        w.core.output(agent),
-    )
-    .await
-    {
-        Ok(Ok(output)) if output.is_complete() => Some(output.text),
-        _ => None,
-    };
+    let screen = screen(w, agent).await;
     is_effectively_working(raw_working, screen.as_deref(), has_live_draft, turn_replied)
 }
 
@@ -1799,9 +1827,10 @@ fn on_turn_ready(
     Ok(requeued > 0 || nudged)
 }
 
-/// Follow terminals holding queued outcomes or delivered handoffs and asks. Core signals a change on subscription
-/// too, closing the gap between the status read and subscribing. The clock also polls
-/// for older Cores and lost connections. No database lock is held across a Core call.
+/// Follow terminals holding queued outcomes and check-ins, or delivered handoffs and asks. Core
+/// signals a change on subscription too, closing the gap between the status read and subscribing.
+/// The clock also polls for older Cores and lost connections. No database lock is held across a
+/// Core call.
 pub(crate) async fn observe_turns(
     w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
 ) -> Result<(), crate::StoreError> {
@@ -1818,6 +1847,15 @@ pub(crate) async fn observe_turns(
          WHERE ts.state='steer_accepted' AND NOT b.sleeping AND b.removed_ms IS NULL
            AND NOT EXISTS (SELECT 1 FROM bot_state s WHERE s.key='steer_redelivered:'||ts.task)",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let checkins: BTreeSet<String> = w.history.reader()?.prepare_cached(
+        "SELECT DISTINCT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot
+         WHERE o.state='pending' AND o.cause='checkin' AND NOT b.sleeping",
+    )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for bot in &checkins {
+        if !targets.contains(bot) {
+            targets.push(bot.clone());
+        }
+    }
     {
         let db = w.history.reader()?;
         let nudge_launches: Vec<String> = db
@@ -1871,9 +1909,16 @@ pub(crate) async fn observe_turns(
                     _ => Turn::Unknown,
                 },
             };
+            let extend = match agent {
+                Some(agent) if turn == Turn::Working && checkins.contains(&target) => got_on(w, agent).await,
+                _ => false,
+            };
             super::write(&w.history, |ctx| {
                 observe_handoff_turn(ctx, &target, turn, agent.and_then(Terminal::launch_key))?;
                 update_turn(ctx, &target, turn)?;
+                if extend {
+                    extend_checkins(ctx, &target)?;
+                }
                 if turn == Turn::Ready {
                     let _ = on_turn_ready(ctx, &target, agent.and_then(Terminal::launch_key))?;
                 }
@@ -1998,6 +2043,7 @@ fn sync_direct_followups(db: &rusqlite::Connection) -> rusqlite::Result<()> {
 
 struct Waiting {
     todo: bool,
+    checkin: bool,
     mission: Option<i64>,
     completion: bool,
     outcome: bool,
@@ -2547,7 +2593,7 @@ fn ready_outbox_sql() -> String {
         "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
                 o.cause='outcome',o.cause='outcome' AND o.message IS NULL,o.mission,({MERGES} OR ({OUTCOME_COALESCE_SQL})),
                 EXISTS (SELECT 1 FROM bot_todo_nudges n WHERE n.outbox=o.id),
-                o.cause='outcome' AND o.message IS NULL AND ({steer})
+                o.cause='outcome' AND o.message IS NULL AND ({steer}),o.cause='checkin'
          FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
          WHERE o.id IN (SELECT id FROM bot_outbox WHERE state='pending'
                         UNION ALL SELECT outbox FROM job_deliveries WHERE state!='acknowledged' AND retry_ms<=?1)
@@ -2577,6 +2623,7 @@ fn ready_outbox_at(db: &rusqlite::Connection, at: i64) -> Vec<Waiting> {
                 mission: row.get(7)?,
                 todo: row.get(9)?,
                 trigger_steer: row.get(10)?,
+                checkin: row.get(11)?,
                 merged: Vec::new(),
             }, row.get::<_, bool>(8)?))
         })?
@@ -3843,6 +3890,17 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     }
     if item.background_outcome && working {
         let _ = super::write(&w.history, |ctx| defer_busy(ctx, &item.bot));
+        return Outcome::Deferred;
+    }
+    // A check-in is a turn of its own. Typed into a running one, its time to answer could end before that turn
+    // does. The delay lets the bot's other rows go in the meantime.
+    if item.checkin && working {
+        let _ = super::write(&w.history, |ctx| {
+            ctx.db.execute(
+                "UPDATE bot_outbox SET retry_after_ms=max(retry_after_ms,?2+5000) WHERE id=?1 AND state='pending'",
+                params![item.id, ctx.now],
+            )
+        });
         return Outcome::Deferred;
     }
     if working && w.history.db().ok().and_then(|db| {
@@ -15251,6 +15309,7 @@ Done — finished background check-in.\n\
                 background_outcome: false,
                 trigger_steer: false,
                 recoverable: matches!(cause.as_str(), "message" | "outcome" | "checkin"),
+                checkin: cause == "checkin",
                 todo: false,
                 mission: r.get(4)?,
                 merged: Vec::new(),
