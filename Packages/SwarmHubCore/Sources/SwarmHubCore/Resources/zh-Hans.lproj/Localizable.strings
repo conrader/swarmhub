@@ -235,7 +235,7 @@
 "Save" = "保存";
 "This workspace server does not support this action yet. Update the workspace server." = "此服务器尚不支持此操作。请更新服务器。";
 "The workspace server could not be reached." = "无法连接服务器。";
-"The access token was not accepted." = "访问令牌未被接受。";
+"The access key was not accepted." = "访问密钥未被接受。";
 "The workspace server refused this request." = "服务器拒绝了此请求。";
 "Invalid account identifier." = "账户标识无效。";
 "Connection verified" = "连接正常";

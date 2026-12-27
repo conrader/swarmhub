@@ -220,6 +220,10 @@ struct BotNotificationPayload: Equatable, Sendable {
 struct NotificationBook {
     var notifiedApprovalKeys: Set<String> = []
     var notifiedVaultKeys: Set<String> = []
+    /// The question to macOS is under way (`askToNotifyAfterReply`).
+    var askingPermission = false
+    /// Test hook: stands in for macOS's own permission question.
+    var permission: NotificationPermission?
     /// Test hook: when set, receives every accepted notification payload instead of calling `UNUserNotificationCenter`.
     var deliver: (@MainActor (BotNotificationPayload) -> Void)?
 }

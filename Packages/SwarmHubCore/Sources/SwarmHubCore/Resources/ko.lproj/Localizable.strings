@@ -235,7 +235,7 @@
 "Save" = "저장";
 "This workspace server does not support this action yet. Update the workspace server." = "이 서버는 아직 이 작업을 지원하지 않습니다. 서버를 업데이트하세요.";
 "The workspace server could not be reached." = "서버에 연결할 수 없습니다.";
-"The access token was not accepted." = "액세스 토큰이 거부되었습니다.";
+"The access key was not accepted." = "액세스 키가 거부되었습니다.";
 "The workspace server refused this request." = "서버가 요청을 거부했습니다.";
 "Invalid account identifier." = "잘못된 계정 식별자입니다.";
 "Connection verified" = "연결 확인됨";

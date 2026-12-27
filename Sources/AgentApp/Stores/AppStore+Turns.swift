@@ -593,6 +593,7 @@ extension AppStore {
     /// Live and recovered direct replies share the same unread and notification rules.
     func directReplyArrived(_ reply: ChatMessage, from bot: Bot) {
         guard reply.countsAsUnreadReply else { return }
+        askToNotifyAfterReply(from: bot)
         if !showsDirectChat(bot) { bot.unreadCount += 1 }
         AvatarReactions.shared.completed(bot)
         // A new browser bot (the person chose it, or a new main bot holds it by default) comes with a notice the bot answers.

@@ -235,7 +235,7 @@
 "Save" = "Bewaar";
 "This workspace server does not support this action yet. Update the workspace server." = "Deze server ondersteunt deze actie nog niet. Werk de server bij.";
 "The workspace server could not be reached." = "De server is niet bereikbaar.";
-"The access token was not accepted." = "Het toegangstoken is niet geaccepteerd.";
+"The access key was not accepted." = "De toegangssleutel is niet geaccepteerd.";
 "The workspace server refused this request." = "De server heeft dit verzoek geweigerd.";
 "Invalid account identifier." = "Ongeldige account-ID.";
 "Connection verified" = "Verbinding werkt";

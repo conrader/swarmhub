@@ -103,6 +103,8 @@ struct ContentView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // The setup window offers it on a first run.
+                if store.hasRealBots { MoveToApplicationsBanner().padding(12) }
                 ChatSSHLoginBanner(store: store)
                     .layoutPriority(1)
             }

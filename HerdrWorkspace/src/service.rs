@@ -18,7 +18,7 @@
 //!
 //! Every command prints one JSON object with `--json`: `ok`, and on a refusal `error` (a sentence a person can
 //! read) and `kind` (a word an app can act on): `not_macos`, `no_session`, `port_busy`, `core_download`,
-//! `core_signature`, `core_install`, `not_started`, `failed`.
+//! `core_unavailable`, `core_signature`, `core_install`, `not_started`, `failed`.
 
 use crate::{
     history,
@@ -692,6 +692,13 @@ fn core_listens(socket: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(socket).is_ok()
 }
 
+/// How long Herdr Core's own start command may take, and how long Core may then take to listen.
+const CORE_COMMAND_SECS: u64 = 60;
+const CORE_LISTEN_SECS: u64 = 15;
+/// The service opens its port only once Core listens, so `install` waits for as long as Core may take. The app and
+/// its SSH setup wait the same (`HerdrLocalService.startLimitSeconds`).
+const START_LIMIT: Duration = Duration::from_secs(CORE_COMMAND_SECS + CORE_LISTEN_SECS);
+
 /// Starts Herdr Core unless it listens already, and waits until it does. Core keeps running by itself after that.
 fn start_core(hc: &Path, socket: &Path, path: &str) -> Result<(), Stop> {
     if core_listens(socket) {
@@ -701,9 +708,9 @@ fn start_core(hc: &Path, socket: &Path, path: &str) -> Result<(), Stop> {
         hc,
         &words(&["server", "start", "--json"]),
         &[("PATH", path), (crate::vault::KEY_FILE, "")],
-        Duration::from_secs(60),
+        Duration::from_secs(CORE_COMMAND_SECS),
     );
-    let until = Instant::now() + Duration::from_secs(15);
+    let until = Instant::now() + Duration::from_secs(CORE_LISTEN_SECS);
     while !core_listens(socket) {
         if Instant::now() >= until {
             return Err(Stop::new(
@@ -758,7 +765,7 @@ fn core_archive(
     let mut release: CoreRelease = serde_json::from_slice(manifest).map_err(|_| unreadable())?;
     let archive = release.targets.remove(target).ok_or_else(|| {
         Stop::new(
-            "core_download",
+            "core_unavailable",
             format!("Herdr Core has no build for this kind of machine ({target})."),
         )
     })?;
@@ -1636,7 +1643,7 @@ async fn install(places: &Places, asked: &Asked) -> Result<Value, Stop> {
     });
     load(&job)?;
     did.push("Started the SwarmHub service. It starts again when you log in.".into());
-    let until = Instant::now() + Duration::from_secs(45);
+    let until = Instant::now() + START_LIMIT;
     while !answers(port) {
         if Instant::now() >= until {
             let log = fs::read_to_string(places.log()).unwrap_or_default();

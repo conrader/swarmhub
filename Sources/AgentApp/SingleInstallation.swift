@@ -59,7 +59,7 @@ enum SingleInstallation {
         }
     }
 
-    private static func verifiesSignature(_ url: URL) -> Bool {
+    static func verifiesSignature(_ url: URL) -> Bool {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code else { return false }
         let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckNestedCode | kSecCSCheckAllArchitectures)

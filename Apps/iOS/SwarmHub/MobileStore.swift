@@ -521,7 +521,7 @@ import SwiftUI
     func connect(address typed: String, token typedToken: String) async -> String? {
         guard let url = WorkspaceAPI.address(typed) else { return WorkspaceAPI.Failure.badAddress.errorDescription }
         let token = typedToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard token.count == 64, token.allSatisfy(\.isHexDigit) else { return "The access token is 64 letters and digits (0–9, a–f)." }
+        guard token.count == 64, token.allSatisfy(\.isHexDigit) else { return "The access key is 64 letters and digits (0–9, a–f)." }
         let candidate = WorkspaceAPI(base: url, token: token)
         do {
             let workspace = try await candidate.workspace()

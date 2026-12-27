@@ -33,8 +33,8 @@ struct HerdrLocalReport: Decodable, Equatable, Sendable {
 struct HerdrLocalRemoval: Decodable, Equatable, Sendable { var did: [String] = []; var kept: [String] = [] }
 
 /// Why a service command ended without doing what was asked, with the service's own word for it (`kind`):
-/// `port_busy`, `no_session`, `core_download`, `core_signature`, `core_install`, `not_started`, `failed`; and the
-/// app's own `not_run` when the program could not be run at all.
+/// `port_busy`, `no_session`, `core_download`, `core_unavailable`, `core_signature`, `core_install`, `not_started`,
+/// `failed`; and the app's own `not_run` when the program could not be run at all. `HerdrLocalAdvice` says what to do.
 struct HerdrLocalFailure: LocalizedError, Equatable, Sendable {
     let kind: String; let message: String
     var errorDescription: String? { message }
@@ -49,6 +49,10 @@ struct HerdrLocalService: Sendable {
     /// Added to the child's environment on top of the app's own; checks name scratch folders and a job name here.
     var environment: [String: String] = [:]
     var label: String? = nil
+
+    /// How long a workspace service may take to answer after it was started. It opens its port only once Herdr Core
+    /// listens, and Core may take this long (`START_LIMIT` in `service.rs`). Every place that waits for a start uses it.
+    static let startLimitSeconds = 75
 
     /// The kind of machine this app runs on, as releases name it.
     static var target: String {
@@ -124,8 +128,19 @@ struct HerdrLocalService: Sendable {
     /// the service now and at every login. Returns once the service answers.
     /// `answerFirstTime`: the person agreed that the questions an AI asks the first time are answered for them, for
     /// the bots' folder and the service's own reporting commands only.
+    /// Cancelling the task ends the program only while Herdr Core is still on its way: until Core's command is here,
+    /// `install` has changed nothing of the service. After that it is let finish.
     func install(port: Int, answerFirstTime: Bool = false) async throws -> HerdrLocalReport {
-        try Self.answer(try await run("install", port: port, limit: 900, extra: answerFirstTime ? ["--answer-first-time"] : []))
+        try Self.answer(try await run("install", port: port, limit: 900, extra: answerFirstTime ? ["--answer-first-time"] : [],
+                                      stoppable: { !hasCore }))
+    }
+    /// Looks until the service and Herdr Core answer; nil when they do not before `deadline`.
+    func waitUntilReady(port: Int, until deadline: ContinuousClock.Instant, pause: Duration = .seconds(1)) async throws -> HerdrLocalReport? {
+        while ContinuousClock.now < deadline {
+            if let report = try? await status(port: port), report.service.answers, report.core.running { return report }
+            try await Task.sleep(for: pause)
+        }
+        return nil
     }
     /// Stops the service and removes what `install` put on this Mac. Conversations stay.
     func remove() async throws -> HerdrLocalRemoval {
@@ -151,23 +166,46 @@ struct HerdrLocalService: Sendable {
         return ["service", verb] + options + extra + ["--json"]
     }
 
-    /// Runs one `service` command and returns what it printed. It is ended when it takes longer than `limit` seconds.
-    private func run(_ verb: String, port: Int?, limit: TimeInterval, extra: [String] = []) async throws -> Data {
-        let process = Process(), out = Pipe()
+    /// A child process that a cancelled task may end, also when the cancel comes before the process has started.
+    private final class Child: @unchecked Sendable {
+        let process = Process()
+        private let lock = NSLock()
+        private var ended = false
+        var wasEnded: Bool { lock.withLock { ended } }
+        func start() throws {
+            try lock.withLock {
+                if ended { throw CancellationError() }
+                try process.run()
+            }
+        }
+        func end() {
+            lock.withLock {
+                ended = true
+                if process.isRunning { process.terminate() }
+            }
+        }
+    }
+
+    /// Runs one `service` command and returns what it printed. It is ended when it takes longer than `limit` seconds,
+    /// and when the task is cancelled while `stoppable` says so.
+    private func run(_ verb: String, port: Int?, limit: TimeInterval, extra: [String] = [],
+                     stoppable: @escaping @Sendable () -> Bool = { false }) async throws -> Data {
+        let child = Child(), process = child.process, out = Pipe()
         process.executableURL = URL(fileURLWithPath: programPath); process.arguments = arguments(verb, port: port, extra: extra)
         process.environment = ProcessInfo.processInfo.environment.merging(["HOME": home]) { _, new in new }.merging(environment) { _, new in new }
         process.standardInput = FileHandle.nullDevice; process.standardOutput = out; process.standardError = FileHandle.nullDevice
         let notRun = HerdrLocalFailure(kind: "not_run", message: "The \(AppConstants.name) service on this Mac could not be run.")
-        return try await withCheckedThrowingContinuation { continuation in
+        return try await withTaskCancellationHandler { try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                do { try process.run() } catch { continuation.resume(throwing: notRun); return }
+                do { try child.start() } catch { continuation.resume(throwing: error is CancellationError ? error : notRun as any Error); return }
                 let timer = DispatchWorkItem { if process.isRunning { process.terminate() } }
                 DispatchQueue.global().asyncAfter(deadline: .now() + limit, execute: timer)
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 process.waitUntilExit(); timer.cancel()
-                if data.isEmpty { continuation.resume(throwing: notRun) } else { continuation.resume(returning: data) }
+                if child.wasEnded { continuation.resume(throwing: CancellationError()) }
+                else if data.isEmpty { continuation.resume(throwing: notRun) } else { continuation.resume(returning: data) }
             }
-        }
+        } } onCancel: { if stoppable() { child.end() } }
     }
 }
 
@@ -178,33 +216,47 @@ enum HerdrLocalSetup: Equatable, Sendable {
         case checkingRelease
         case fetching(WorkspaceRelease.DownloadProgress)
         case verifying
+        /// The service program is fetching Herdr Core. Nothing of the service has changed yet, so this can be stopped.
+        case fetchingCore
         case installing
         case checkingConnection
     }
     /// `hasCore`: Herdr Core is already on this Mac, so it is not installed again.
     case offer(hasCore: Bool)
     case working(Step)
-    case failedDownload(String)
-    case failed(String)
+    /// The person stopped the download.
+    case stopped
+    case failedDownload(String, HerdrLocalAdvice? = nil)
+    case failed(String, HerdrLocalAdvice? = nil)
 
     var isWorking: Bool { if case .working = self { true } else { false } }
 
     var isInstalling: Bool { self == .working(.installing) }
     var canStopDownload: Bool {
         switch self {
-        case .working(.checkingRelease), .working(.fetching), .working(.verifying): true
+        case .working(.checkingRelease), .working(.fetching), .working(.verifying), .working(.fetchingCore): true
         default: false
         }
     }
 
     var downloadFailed: Bool { if case .failedDownload = self { true } else { false } }
 
+    /// How setup stopped, with the advice that fits what went wrong. `step`: what it was doing.
+    static func failure(_ error: Error, during step: Step?) -> HerdrLocalSetup {
+        let downloading = switch step {
+        case .checkingRelease, .fetching, .verifying: (error as? HerdrLocalFailure)?.kind != "setup_busy"
+        default: false
+        }
+        let line = Self.line(for: error), advice = HerdrLocalAdvice(for: error)
+        return downloading ? .failedDownload(line, advice) : .failed(line, advice)
+    }
+
     /// One sentence for a failure, whatever threw it: the service's own, the release check's, or the network's.
     static func line(for error: Error) -> String {
         if let failure = error as? HerdrLocalFailure { return failure.message }
         if let failure = error as? WorkspaceRelease.Failure {
             switch failure {
-            case .unreachable: return "This Mac could not finish downloading the \(AppConstants.name) service. Check the internet connection, then try again."
+            case .unreachable: return L10n.tr("This Mac could not finish downloading the %@ service.", AppConstants.name)
             case .noProgram: return "This version of the \(AppConstants.name) service is not published for this kind of Mac yet."
             default: return failure.localizedDescription
             }
@@ -213,3 +265,45 @@ enum HerdrLocalSetup: Equatable, Sendable {
     }
 }
 
+
+/// What to do about a setup that stopped, chosen by what went wrong and never by where. nil: the failure's own
+/// sentence already says what to do (a busy port, a Mac nobody is logged in at).
+enum HerdrLocalAdvice: Equatable, Sendable, CaseIterable {
+    case checkInternet, useServer, downloadAgain, freeSpace, waitForStart, restartMac
+
+    init?(for error: Error) {
+        switch error {
+        case let failure as HerdrLocalFailure:
+            switch failure.kind {
+            case "core_download": self = .checkInternet
+            case "core_unavailable": self = .useServer
+            case "core_signature": self = .downloadAgain
+            case "core_install", "not_placed": self = .freeSpace
+            case "not_started", "core_start": self = .waitForStart
+            case "not_run": self = .restartMac
+            default: return nil
+            }
+        case let failure as WorkspaceRelease.Failure:
+            switch failure {
+            case .unreachable: self = .checkInternet
+            case .timedOut: return nil
+            case .noProgram: self = .useServer
+            case .unsigned, .unreadable, .elsewhere, .mismatch: self = .downloadAgain
+            }
+        case is URLError: self = .checkInternet
+        case is CocoaError: self = .freeSpace
+        default: return nil
+        }
+    }
+
+    var line: String {
+        switch self {
+        case .checkInternet: WizardCopy.localDownloadRecovery
+        case .useServer: L10n.tr("Choose “Use a server instead” to run your bots on another computer.")
+        case .downloadAgain: L10n.tr("Try again later. If it happens again, download %@ from swarmhub.org.", AppConstants.name)
+        case .freeSpace: L10n.tr("Check that this Mac has enough free disk space, then try again.")
+        case .waitForStart: L10n.tr("It may still be starting. Wait a minute, then try again.")
+        case .restartMac: L10n.tr("Restart this Mac, then try again.")
+        }
+    }
+}

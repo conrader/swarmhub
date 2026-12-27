@@ -35,7 +35,7 @@ struct WorkspaceAPI: Sendable {
         var errorDescription: String? {
             switch self {
             case .badAddress: "Enter the server address, for example https://workstation.tail1234.ts.net:8444."
-            case .unauthorized: "The access token was not accepted. Copy it again from the server."
+            case .unauthorized: "The access key was not accepted. Copy it again from the server."
             case .forbidden: "The server refused this address. Add it to SWARMHUB_REMOTE_HOSTS on the server and restart the workspace."
             case .timedOut: "The server is taking too long to respond."
             case .connectionLost: "Connection was interrupted while waiting."

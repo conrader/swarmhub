@@ -19,6 +19,12 @@ enum WizardCopy {
         return "Downloading the workspace" + attempt + "… " + String(percent) + "%"
     }
 
+    /// Whether a server's setup can still be stopped at this status: until the program is sent, nothing on it changed.
+    static func remoteCanStop(at status: String?) -> Bool {
+        guard let status else { return false }
+        return ![sendingRemote, updatingRemote, startingRemote, checkingRemoteAIs].contains(status)
+    }
+
     static let setUpServer = "Set up on server"
     static func serverSetupTitle(_ host: String) -> String { "Set up SwarmHub on " + host }
     static func settingUpServer(_ host: String) -> String { "Setting up on " + host + "…" }
@@ -126,7 +132,9 @@ enum WizardCopy {
     static var fetching: String { "Downloading the \(AppConstants.name) service…" }
     static let fetchingDetail = "It is checked against the release’s signature before it is used."
     static let installing = "Installing the SwarmHub service…"
-    static let installingDetail = "The service sets up its files and downloads Herdr Core if needed. This step can finish if you close the window."
+    static var installingDetail: String { L10n.tr("The service sets up its files and starts. This step can finish if you close the window.") }
+    static var fetchingCore: String { L10n.tr("Downloading Herdr Core…") }
+    static var setUpStopped: String { L10n.tr("Setup stopped") }
     static var setUpFailed: String { L10n.tr("This Mac could not be set up") }
     /// The usual port already answers for something else (a forward to a server): another one was taken, unasked.
     static func portMoved(from: Int, to: Int) -> String { "Port \(from) on this Mac is already in use, so \(AppConstants.name) uses port \(to) here." }
@@ -269,7 +277,7 @@ enum WizardCopy {
                  localHeader, sshHeader, addressHeader, localIntro, localSetupIntro, sshIntro, addressIntro, details, connected("This Mac"), canRun("One", count: 1), canRun("One and Two", count: 2),
                  connectDetailsHint, localDownloadRecovery,
                  nothingHere(port: 8787), nothingElse, serviceItem, serviceDetail, coreItem, coreDetail, coreThere, folderItem, folderDetail, answersItem, answersDetail, whatWasDone, partsTitle, removeLater, macStopped, localSetupHeader,
-                 setUp, settingUp, fetching, fetchingDetail, installing, installingDetail, setUpFailed, portBusy(8787), portMoved(from: 8787, to: 8788), aiTitle, aiIntro, aiOthers, aiNoAccount, aiNoAccountDetail, quickStart("Ada", ai: "One"), startChatting, customizeBot, mainStep, nextTitle, nextTools, nextBot, nextLook, bringGrok, aiChecking,
+                 setUp, settingUp, fetching, fetchingDetail, installing, installingDetail, fetchingCore, setUpStopped, setUpFailed, portBusy(8787), portMoved(from: 8787, to: 8788), aiTitle, aiIntro, aiOthers, aiNoAccount, aiNoAccountDetail, quickStart("Ada", ai: "One"), startChatting, customizeBot, mainStep, nextTitle, nextTools, nextBot, nextLook, bringGrok, aiChecking,
                  aiAgain, aiInstall, aiAdd, aiRetryPreparation, aiSignIn, aiUpdate, aiUpdating, aiCheckUpdates,
                  aiVersion("1.6.1"), aiUpdateAvailable(from: "1.5.25", to: "1.6.1"), aiUpdateAccessibility("One", to: "1.6.1"), aiUpdated("One"),
                  aiStatusReady, aiNeedOne, noAIsYet, noAIsTitle, noAIsDetail, aiState(.notInstalled(canInstall: false, how: "Install One.")),

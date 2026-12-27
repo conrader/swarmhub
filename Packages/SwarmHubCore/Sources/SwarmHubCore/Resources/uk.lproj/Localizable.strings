@@ -235,7 +235,7 @@
 "Save" = "Зберегти";
 "This workspace server does not support this action yet. Update the workspace server." = "Цей сервер ще не підтримує цю дію. Оновіть сервер.";
 "The workspace server could not be reached." = "Не вдалося зв’язатися із сервером.";
-"The access token was not accepted." = "Токен доступу не прийнято.";
+"The access key was not accepted." = "Ключ доступу не прийнято.";
 "The workspace server refused this request." = "Сервер відхилив цей запит.";
 "Invalid account identifier." = "Недійсний ідентифікатор запису.";
 "Connection verified" = "Підключення працює";

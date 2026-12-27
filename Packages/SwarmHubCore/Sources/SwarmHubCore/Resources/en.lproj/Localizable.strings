@@ -235,7 +235,7 @@
 "Save" = "Save";
 "This workspace server does not support this action yet. Update the workspace server." = "This workspace server does not support this action yet. Update the workspace server.";
 "The workspace server could not be reached." = "The workspace server could not be reached.";
-"The access token was not accepted." = "The access token was not accepted.";
+"The access key was not accepted." = "The access key was not accepted.";
 "The workspace server refused this request." = "The workspace server refused this request.";
 "Invalid account identifier." = "Invalid account identifier.";
 "Connection verified" = "Connection verified";

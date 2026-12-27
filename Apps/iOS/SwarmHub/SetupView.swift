@@ -48,7 +48,7 @@ struct SetupView: View {
                         scanning = true
                     } label: {
                         HStack {
-                            Label(L10n.tr("Scan the code from your Mac"), systemImage: "qrcode.viewfinder")
+                            Label(L10n.tr("Scan the QR code from your Mac"), systemImage: "qrcode.viewfinder")
                                 .font(.headline)
                             Spacer()
                             if checking && !showManual { ProgressView() }
@@ -83,7 +83,7 @@ struct SetupView: View {
                         TextField("https://server.tailnet.ts.net:8444", text: $address)
                             .textContentType(.URL).keyboardType(.URL).autocorrectionDisabled().textInputAutocapitalization(.never)
                             .accessibilityIdentifier("setup.address")
-                        SecureField(L10n.tr("Access token"), text: $token)
+                        SecureField(L10n.tr("Access key"), text: $token)
                             .textContentType(.password).autocorrectionDisabled().textInputAutocapitalization(.never)
                             .accessibilityIdentifier("setup.token")
                         if let hint = addressValidationHint {
@@ -111,7 +111,7 @@ struct SetupView: View {
                             }
                             .font(.footnote)
                             if showTailscaleHelp {
-                                Text(L10n.tr("The server listens only on its own machine. Reach it through Tailscale: on the server run `tailscale serve --bg --https=8444 http://127.0.0.1:8787`, add that address to SWARMHUB_REMOTE_HOSTS, and keep Tailscale on on this iPhone. The token is SWARMHUB_ACCESS_TOKEN of the server."))
+                                Text(L10n.tr("The server listens only on its own machine. Reach it through Tailscale: on the server run `tailscale serve --bg --https=8444 http://127.0.0.1:8787`, add that address to SWARMHUB_REMOTE_HOSTS, and keep Tailscale on on this iPhone. The access key is SWARMHUB_ACCESS_TOKEN of the server."))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
