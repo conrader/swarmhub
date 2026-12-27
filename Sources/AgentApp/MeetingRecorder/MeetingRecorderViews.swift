@@ -220,7 +220,7 @@ struct MeetingRecorderPopoverView: View {
     private var liveMetersSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             MeetingLevelMeterRow(
-                label: recorder.mode == .call ? "Mic (L · Konrad)" : "Mic",
+                label: recorder.mode == .call ? "Mic (L · \(recorder.userName))" : "Mic",
                 level: recorder.micLevel,
                 tint: .green
             )
@@ -865,7 +865,7 @@ struct MeetingLevelMeterRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text(label).font(.caption2).foregroundStyle(.secondary)
+                Text(label).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
                 Text("\(Int((min(max(level, 0), 1) * 100).rounded()))%")
                     .font(.caption2.monospacedDigit())

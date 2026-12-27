@@ -100,7 +100,8 @@ import Foundation
                 leftChannelURL: speechInputURL,
                 rightChannelURL: nil,
                 mode: .offline,
-                locale: Locale.current
+                locale: Locale.current,
+                userName: GroupRouting.defaultUserName // The memo keeps only the text, never the speaker.
             )
 
             let transcript = Self.formatTranscript(from: clientTranscript)

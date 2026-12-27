@@ -564,7 +564,9 @@ import AppKit
                 return try self.herdrClient(for: server)
             }
         }
-        return MeetingRecorderController(uploader: uploader, recordingsDirectory: dir)
+        return MeetingRecorderController(uploader: uploader, recordingsDirectory: dir, userName: { [weak self] in
+            self?.userName ?? GroupRouting.defaultUserName
+        })
     }()
     lazy var voiceMessage: VoiceMessageController = makeVoiceMessageController()
     /// The clock (tests set it).

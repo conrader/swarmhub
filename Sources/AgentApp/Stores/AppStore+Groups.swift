@@ -28,7 +28,7 @@ extension AppStore {
         ([userName] + memberIDs.compactMap { id in bots.first { $0.id == id }?.name }).joined(separator: ", ")
     }
 
-    /// "New group": needs at least two distinct bots. An empty name becomes "Konrad, A, B".
+    /// "New group": needs at least two distinct bots. An empty name becomes "<user name>, A, B".
     @discardableResult func createGroup(name: String, memberIDs: [UUID]) -> GroupChat? {
         var ids: [UUID] = []
         for id in memberIDs where !ids.contains(id) && bots.contains(where: { $0.id == id && !$0.isReadOnlyArchive }) { ids.append(id) }

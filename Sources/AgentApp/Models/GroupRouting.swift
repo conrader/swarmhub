@@ -3,8 +3,9 @@ import Foundation
 /// Pure group-chat rules: who a message goes to, which session each bot uses, and the transcript
 /// a bot receives as context for its turn.
 enum GroupRouting {
-    /// The author label of the user's lines when no name is passed (tests); the app passes `AppStore.userName` (P21 D6).
-    static let defaultUserName = "Konrad"
+    /// What the user is called while no name is known: "Your name" is empty and the macOS account has no full name.
+    /// The app passes `AppStore.userName` (P21 D6).
+    static let defaultUserName = "You"
     /// Upper bound for the context sent with one bot's turn.
     static let contextLimit = 8_000
     static let contextThrough = "groupContextThrough"

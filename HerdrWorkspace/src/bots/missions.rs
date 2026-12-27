@@ -1624,7 +1624,7 @@ impl Mission {
                  Waking 0 bots when the fleet is quiet or backed off is expected and preferred over waking 3 bots out of habit. \
                  NEVER wake `skip_recommended` bots without explicit priority override. \
                  If a bot's previous wake produced low value despite self-reporting `productive`, call `mission_rate(bot, 'no_op', reason)` to back it off instead of waking it again; \
-                 2) answer mission questions that are yours to decide and batch only person-only decisions for him; \
+                 2) answer mission questions that are yours to decide and batch only person-only decisions for them; \
                  3) unblock stalled/backed-off/over-budget missions, settle overlap (`mission_set` with `bot`), and route new arrivals.\n",
             ),
             (true, true) => text.push_str(
@@ -1679,7 +1679,7 @@ impl Mission {
         }
         if self.reporting {
             text.push_str(match (bot.main, compact) {
-                (true, false) => "\nThe weekly report is due. Before the JSON line, write the person one report for the whole team: per mission what moved (its numbers now and a week ago), what is stuck, and the decisions you need from him.",
+                (true, false) => "\nThe weekly report is due. Before the JSON line, write the person one report for the whole team: per mission what moved (its numbers now and a week ago), what is stuck, and the decisions you need from them.",
                 (true, true) => "\nWeekly report due (before JSON): team report - per mission what moved (numbers now vs 1w ago), stuck items, decisions needed.",
                 (false, false) => "\nThe weekly report is due. Before the JSON line, write a short report: what moved, the numbers now and a week ago, what you will try next, and anything you need.",
                 (false, true) => "\nWeekly report due (before JSON): what moved (numbers now vs 1w ago), next try, what you need.",
@@ -3050,14 +3050,14 @@ pub(crate) fn standing(db: &rusqlite::Connection, bot: &Bot) -> rusqlite::Result
                 WakeMode::MainDirected => "The chief of staff wakes you for mission cycles when work is ready (in addition to messages, triggers and todos).".to_owned(),
             };
             format!(
-                "\n- Your standing mission: {} {cadence} Keep durable facts and decisions with MCP `mission_note`; `mission_status` shows the journal. If the person's interest calls for a different direction, change it with `mission_set` and say why: he is told.",
+                "\n- Your standing mission: {} {cadence} Keep durable facts and decisions with MCP `mission_note`; `mission_status` shows the journal. If the person's interest calls for a different direction, change it with `mission_set` and say why: they are told.",
                 plans::one_line(&mission.objective, 600),
             )
         }
         None => "\n- You have no standing mission. A mission is a lasting direction you work on in cycles around the clock; unlike a goal it does not end. When the person gives you one, record it with MCP `mission_set` (objective, reason).".into(),
     };
     if bot.main {
-        line.push_str("\n- You are the person's chief of staff: the other bots' mission questions and stalled missions come to you first. `mission_board` shows every bot's mission, `mission_wake` wakes a worker bot for one targeted cycle when it has genuine unblocked work, actionable `new:` arrivals, or `cleanup_due` stalling/orphaned `in_review` Todos (pass `cleanup: true` / `--cleanup`), and `mission_rate` downgrades a worker's previous low-value cycle into backoff without waking it. Answer what is yours to decide, bring the person only what he must decide, in one batch, and set or change a bot's mission with `mission_set` when his interest calls for it.");
+        line.push_str("\n- You are the person's chief of staff: the other bots' mission questions and stalled missions come to you first. `mission_board` shows every bot's mission, `mission_wake` wakes a worker bot for one targeted cycle when it has genuine unblocked work, actionable `new:` arrivals, or `cleanup_due` stalling/orphaned `in_review` Todos (pass `cleanup: true` / `--cleanup`), and `mission_rate` downgrades a worker's previous low-value cycle into backoff without waking it. Answer what is yours to decide, bring the person only what they must decide, in one batch, and set or change a bot's mission with `mission_set` when their interest calls for it.");
     }
     Ok(line)
 }
@@ -3771,7 +3771,7 @@ mod tests {
                  Waking 0 bots when the fleet is quiet or backed off is expected and preferred over waking 3 bots out of habit. \
                  NEVER wake `skip_recommended` bots without explicit priority override. \
                  If a bot's previous wake produced low value despite self-reporting `productive`, call `mission_rate(bot, 'no_op', reason)` to back it off instead of waking it again; \
-                 2) answer mission questions that are yours to decide and batch only person-only decisions for him; \
+                 2) answer mission questions that are yours to decide and batch only person-only decisions for them; \
                  3) unblock stalled/backed-off/over-budget missions, settle overlap (`mission_set` with `bot`), and route new arrivals.\n\
                  Your standing rules say what needs the person's yes. An approval applies only to its stated action. Never retry or substitute a denied action. Do not wait idle for an answer: work on something else for the mission meanwhile.\n\
                  End your reply with one JSON line for this cycle (or call the `mission_report` MCP tool):\n\
@@ -3779,7 +3779,7 @@ mod tests {
                  progress needs a concrete new result; requests, handoffs and status checks alone are no_progress. blocked means a decision is needed: ask once in `question` and still do other work. Tag `value` honestly for auto-backoff: `productive` for real progress, `blocked` when waiting on a decision/external dependency, or `no_op` when nothing actionable changed. Report the numbers the mission is judged by in `metrics`, under the same names every cycle.\n\
                  Keep durable facts, decisions and rulings with MCP `mission_note`: a later session of yours remembers only what the journal holds.\n{}\
                  \nThe last 2 cycles brought nothing new. Before acting, review the approach: name what has not worked, choose a different one, and put that decision in `learned`.\
-                 \nThe weekly report is due. Before the JSON line, write the person one report for the whole team: per mission what moved (its numbers now and a week ago), what is stuck, and the decisions you need from him.",
+                 \nThe weekly report is due. Before the JSON line, write the person one report for the whole team: per mission what moved (its numbers now and a week ago), what is stuck, and the decisions you need from them.",
                 super::notes::STILL_WAITING
             );
             let chief_req = chief_m.request(ctx, &chief, tok, REQUEST_BYTES)?;

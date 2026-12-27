@@ -77,21 +77,21 @@ private let members: [GroupRouting.Member] = [.init(id: UUID(), name: "DMT"), .i
     let context = GroupRouting.context(for: dmt, groupName: "Konrad, DMT, Achilles", members: members, messages: messages)
     let lines = context.components(separatedBy: "\n")
     #expect(lines.first?.contains("You (DMT)") == false && lines.first?.contains("you (DMT)") == true)
-    #expect(Array(lines.dropFirst()) == ["Achilles: Achilles chimes in", "Konrad: new question"])
-    #expect(GroupRouting.context(for: achilles, groupName: "G", members: members, messages: messages).hasSuffix("\nKonrad: new question"))
+    #expect(Array(lines.dropFirst()) == ["Achilles: Achilles chimes in", "You: new question"])
+    #expect(GroupRouting.context(for: achilles, groupName: "G", members: members, messages: messages).hasSuffix("\nYou: new question"))
 
     let long = (0..<40).map { ChatMessage(role: .user, content: "line \($0) " + String(repeating: "x", count: 400)) }
     let capped = GroupRouting.context(for: dmt, groupName: "G", members: members, messages: long)
     #expect(capped.count <= GroupRouting.contextLimit && capped.contains("[… earlier messages omitted]"))
-    #expect(capped.contains("Konrad: line 39 ") && !capped.contains("Konrad: line 0 "), "newest lines are kept")
+    #expect(capped.contains("You: line 39 ") && !capped.contains("You: line 0 "), "newest lines are kept")
     let huge = GroupRouting.context(for: dmt, groupName: "G", members: members, messages: [ChatMessage(role: .user, content: String(repeating: "y", count: 20_000))])
-    #expect(huge.count <= GroupRouting.contextLimit && huge.contains("Konrad: yyy"))
+    #expect(huge.count <= GroupRouting.contextLimit && huge.contains("You: yyy"))
 
     let file = ChatAttachment(id: UUID(), kind: .text, name: "big.txt", mimeType: "text/plain", byteCount: 30_000, text: String(repeating: "z", count: 30_000))
     let current = ChatMessage(role: .user, content: "", attachments: [file])
     let replies = [ChatMessage(role: .assistant, content: String(repeating: "r", count: 9_000), authorID: achilles.id)]
     let whole = GroupRouting.context(for: dmt, groupName: "G", members: members, messages: long + [current] + replies, current: current.id)
-    #expect(whole.contains("\nKonrad:\n\n" + AttachmentEncoder.compose(text: "", attachments: [file]) + "\n[… earlier messages omitted]\nAchilles: rrr"),
+    #expect(whole.contains("\nYou:\n\n" + AttachmentEncoder.compose(text: "", attachments: [file]) + "\n[… earlier messages omitted]\nAchilles: rrr"),
             "the current attachments stay whole and attributed even when newer lines fill the cap")
     #expect(!whole.contains("line 39"))
 }

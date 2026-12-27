@@ -190,7 +190,7 @@ private struct DummyMeetingUploader: MeetingUploading {
 }
 
 private struct DummyLocalTranscriber: MeetingTranscribing {
-    func transcribeLocal(leftChannelURL: URL?, rightChannelURL: URL?, mode: MeetingCaptureMode, locale: Locale) async -> MeetingClientTranscript? { nil }
+    func transcribeLocal(leftChannelURL: URL?, rightChannelURL: URL?, mode: MeetingCaptureMode, locale: Locale, userName: String) async -> MeetingClientTranscript? { nil }
 }
 
 @Suite(.serialized) struct VoiceMessageTests {

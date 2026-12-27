@@ -45,6 +45,7 @@ import Foundation
     private let uploader: any MeetingUploading
     private let pendingStore: PendingMeetingStore
     private let now: () -> Date
+    private let configuredUserName: @MainActor () -> String
     private var timerTask: Task<Void, Never>?
     private var recordingStartedAt: Date?
     private var activeMicOnlyFallback = false
@@ -58,13 +59,15 @@ import Foundation
         transcriber: any MeetingTranscribing = AppleLocalMeetingTranscriber(),
         uploader: any MeetingUploading,
         recordingsDirectory: URL = PendingMeetingStore.defaultDirectory(),
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        userName: @escaping @MainActor () -> String = { GroupRouting.defaultUserName }
     ) {
         self.capture = capture
         self.transcriber = transcriber
         self.uploader = uploader
         self.pendingStore = PendingMeetingStore(rootDirectory: recordingsDirectory)
         self.now = now
+        self.configuredUserName = userName
         self.voiceMemo = QuickVoiceMemoController(
             capture: capture,
             transcriber: transcriber,
@@ -87,6 +90,10 @@ import Foundation
         }
         self.refreshLocalRecordings()
     }
+
+    /// The person's "Your name", read at each use so a change in Settings applies to the next recording. It is the first
+    /// participant (the server takes that one as the person) and the speaker of the microphone channel.
+    var userName: String { configuredUserName() }
 
     var isRecording: Bool { state.isRecording }
     var isBusy: Bool { state.isBusy || isStartingCapture }
@@ -218,7 +225,8 @@ import Foundation
                     leftChannelURL: stopResult.leftChannelURL,
                     rightChannelURL: stopResult.rightChannelURL,
                     mode: currentMode,
-                    locale: Locale.current
+                    locale: Locale.current,
+                    userName: userName
                 )
             }
 
@@ -234,7 +242,7 @@ import Foundation
                 startedAt: iso.string(from: started),
                 language: nil,
                 diarize: currentDiarize,
-                participants: ["Konrad"],
+                participants: [userName],
                 micOnlyFallback: fallback,
                 clientTranscript: clientTranscript
             )
@@ -302,7 +310,8 @@ import Foundation
                 leftChannelURL: staged.leftChannelPath.map { URL(fileURLWithPath: $0) },
                 rightChannelURL: staged.rightChannelPath.map { URL(fileURLWithPath: $0) },
                 mode: staged.metadata.mode,
-                locale: Locale.current
+                locale: Locale.current,
+                userName: userName
             )
         }
         let updatedMeta = MeetingUploadMetadata(
@@ -500,7 +509,8 @@ import Foundation
                     leftChannelURL: prepared.leftChannelURL,
                     rightChannelURL: prepared.rightChannelURL,
                     mode: item.metadata.mode,
-                    locale: Locale.current
+                    locale: Locale.current,
+                    userName: userName
                 )
             }
 
@@ -670,7 +680,7 @@ import Foundation
             startedAt: iso.string(from: createdDate),
             language: nil,
             diarize: diarize,
-            participants: ["Konrad"],
+            participants: [userName],
             micOnlyFallback: false,
             clientTranscript: nil
         )
@@ -742,7 +752,8 @@ import Foundation
                     leftChannelURL: prepared.leftChannelURL,
                     rightChannelURL: prepared.rightChannelURL,
                     mode: resolvedMode,
-                    locale: Locale.current
+                    locale: Locale.current,
+                    userName: userName
                 )
             }
 
@@ -759,7 +770,7 @@ import Foundation
                 startedAt: iso.string(from: createdDate),
                 language: nil,
                 diarize: currentDiarize,
-                participants: ["Konrad"],
+                participants: [userName],
                 micOnlyFallback: false,
                 clientTranscript: clientTranscript
             )
