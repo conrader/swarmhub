@@ -182,6 +182,7 @@ struct SetupAIRowView: View {
     private var status: String {
         if row.isUpdating { return WizardCopy.aiUpdating }
         switch row.state {
+        case .working where row.installProgress != nil: return WizardCopy.aiInstallProgress(row.installProgress)
         case .working, .checking, .notInstalled: return WizardCopy.aiState(row.state)
         default:
             if row.needsPreparationRetry { return "Codex preparation is incomplete." }
@@ -199,7 +200,7 @@ struct SetupAIRowView: View {
             case _ where row.needsPreparationRetry || row.preparationUnverified: symbol("exclamationmark.triangle.fill", AppColor.caution)
             case .signedIn: symbol("checkmark.circle.fill", AppColor.good)
             case .unknown: symbol("questionmark.circle", .secondary)
-            case .signedOut: symbol("key", AppColor.caution)
+            case .signedOut, .needsProvider: symbol("key", AppColor.caution)
             case .failed: symbol("exclamationmark.triangle.fill", AppColor.caution)
             case .notInstalled, .notAdded: symbol("minus.circle", .secondary)
             }

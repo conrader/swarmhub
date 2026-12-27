@@ -54,7 +54,7 @@ extension AppStore {
         guard let client = try? herdrClient(for: herdrServer(for: bot)),
               (try? await client.workspace())?.supportsRelaunchPreservingHandoffs == true,
               (try? await client.runtimeAccount(template: template))?.signIn == true else { return nil }
-        return try? await client.startSignIn(template: template)
+        return try? await client.startSignIn(template: template, localBrowser: herdrServer(for: bot).kind == .local)
     }
 
     /// The server-run sign-in for `bot`'s agent program ended. Unless the program still says it is signed out, the

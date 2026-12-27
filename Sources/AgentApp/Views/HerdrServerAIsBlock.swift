@@ -107,8 +107,21 @@ extension HerdrClient {
         try await post(aiPath(id), [:], timeout: 90)
     }
 
+    /// The server gives a download that keeps moving up to an hour, and ends one that stalls much sooner.
     func installServerAI(_ id: String) async throws -> ServerAIs {
-        try await post(aiPath(id) + "/install", [:], timeout: 850)
+        try await post(aiPath(id) + "/install", [:], timeout: 3_700)
+    }
+
+    /// How far the installation of an AI on the server is. All nil when none runs there.
+    struct AIInstallProgress: Decodable, Sendable, Equatable {
+        /// "downloading", then "installing".
+        var stage: String? = nil
+        var downloadedBytes: Int64? = nil
+        var totalBytes: Int64? = nil
+    }
+
+    func serverAIInstallProgress(_ id: String) async throws -> AIInstallProgress {
+        try await get(aiPath(id) + "/progress")
     }
 
     func updateServerAI(_ id: String) async throws -> ServerAIs {
@@ -364,7 +377,7 @@ struct HerdrServerAIsBlock: View {
                 client.beforeMutation = {
                     guard isCurrent(request.ticket) else { throw CancellationError() }
                 }
-                let result = try await client.startSignIn(template: request.template)
+                let result = try await client.startSignIn(template: request.template, localBrowser: server.kind == .local)
                 guard isCurrent(request.ticket) else { throw CancellationError() }
                 return result
             } announce: { message in

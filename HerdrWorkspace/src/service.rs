@@ -2069,6 +2069,12 @@ async fn ai_update_route(
     ai_answer(result).into_response()
 }
 
+/// `GET /api/ais/{id}/progress`: how far the installation that runs for this AI is, `{}` when none does. It never
+/// waits for the installation, so an app can ask while its own install request is open.
+async fn ai_progress_route(axum::extract::Path(id): axum::extract::Path<String>) -> axum::Json<Value> {
+    axum::Json(ai_installer::progress(&id).map_or_else(|| json!({}), |progress| json!(progress)))
+}
+
 /// `GET /api/ais`: what `service status` says about the AI programs here. `POST /api/ais/{id}` registers one
 /// that is installed (`service add-ai`). `POST /api/ais/{id}/install` installs a verified artifact when supported and registers the program. `POST /api/ais/{id}/update` safely updates an allowlisted CLI (`antigravity`, `codex`, `claude`) without interrupting active bot sessions. Signing in is `ai_sign_in.rs`: the server runs the program's own login, and the app shows it.
 pub(crate) fn routes() -> axum::Router<crate::Workspace> {
@@ -2089,6 +2095,7 @@ pub(crate) fn routes() -> axum::Router<crate::Workspace> {
                 install_ai(&places, &id)
             }).await.unwrap_or_else(|_| Err(Stop::failed("The server could not install it."))))
         }))
+        .route("/api/ais/{id}/progress", get(ai_progress_route))
         .route("/api/ais/{id}/update", post(ai_update_route))
 }
 

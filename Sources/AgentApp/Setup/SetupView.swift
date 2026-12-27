@@ -628,7 +628,10 @@ struct SetupView: View {
         aiGeneration = generation
         var working = row; working.state = .working
         flow.apply(.aiRow(working)); failure = nil
+        let (started, reader) = (working, client)
+        let progress = mutation == .install ? Task { await followInstall(of: started, client: reader, generation: generation) } : nil
         Task {
+            defer { progress?.cancel() }
             do {
                 let answer = switch mutation {
                 case .add: try await client.addServerAI(row.id)
@@ -657,6 +660,24 @@ struct SetupView: View {
         }
     }
 
+    /// Shows how far the server's download is while its install request is open. An older server cannot say; the row
+    /// then keeps saying that it is working.
+    private func followInstall(of row: HerdrAIRow, client: HerdrClient, generation: UUID) async {
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(for: .seconds(1))
+                let progress = try await client.serverAIInstallProgress(row.id)
+                guard !Task.isCancelled, !closed, aiGeneration == generation, flow.step == .ais,
+                      flow.aiRows?.first(where: { $0.id == row.id })?.state == .working else { return }
+                var moved = row; moved.installProgress = progress
+                flow.apply(.aiRow(moved))
+            } catch {
+                // One reading that failed is not the end of the download.
+                if (error as? HerdrClient.Failure)?.isMissingAIMutationRoute == true { return }
+            }
+        }
+    }
+
     /// Starts the AI's own sign-in on the server and shows it; closing the sheet reads the AIs again.
     private func signInAI(_ row: HerdrAIRow) {
         guard flow.step == .ais, !readingAIs, !flow.aiOfferNeedsRefresh, !flow.aiMutationWorking,
@@ -671,7 +692,7 @@ struct SetupView: View {
         failure = nil
         Task {
             do {
-                let start = try await client.startSignIn(template: template)
+                let start = try await client.startSignIn(template: template, localBrowser: server.kind == .local)
                 guard !closed, aiGeneration == generation,
                       flow.herdrServer == server, flow.herdr == draft else { return }
                 flow.apply(.aiRow(row))

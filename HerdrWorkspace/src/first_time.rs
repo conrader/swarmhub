@@ -22,6 +22,11 @@
 //! writing what Claude Code writes when a person picks it. Only notices about Claude Code's own settings are listed;
 //! a question about trust, a permission, a sign-in or anything not listed is left for the person.
 //!
+//! Before all of that, a Claude Code that was never opened by hand shows its welcome screens: a colour theme, how to
+//! sign in, a note on safety. `claude auth login`, which is how the app signs it in, does not count as having seen
+//! them, so the first bot of a new account would wait there. With the same agreement they are marked as seen, and
+//! only for an account that is signed in: without one, the sign-in they lead to is the person's to do.
+//!
 //! Codex asks about the hooks `run-codex` gives it. Nothing is written for that: with the person's agreement,
 //! which is written down here, `run-codex` tells Codex at each start that exactly those hooks are trusted
 //! (`codex_agent::trust`). `undo` withdraws the agreement, and Codex asks again.
@@ -290,6 +295,19 @@ const NOTICES: &[Notice] = &[Notice {
     asked_of: "lowerAutoWindowAskedOf",
 }];
 
+/// The top-level member of `.claude.json` that says the welcome screens were seen.
+const WELCOMED: &str = "hasCompletedOnboarding";
+
+/// Whether the welcome screens are still ahead for an account that is signed in already. A value this code does not
+/// know is left to the person.
+fn welcome_ahead(tree: &mut Node) -> bool {
+    let signed_in = tree
+        .text_of("oauthAccount")
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|account| account["accountUuid"].as_str().is_some_and(|id| !id.is_empty()));
+    signed_in && matches!(tree.text_of(WELCOMED).as_deref(), None | Some("false"))
+}
+
 /// The ids Claude Code may file an answer under: the signed-in account, and this computer's id for an API key.
 fn claude_ids(tree: &mut Node) -> Vec<String> {
     let account = tree
@@ -306,7 +324,8 @@ fn claude_ids(tree: &mut Node) -> Vec<String> {
         .collect()
 }
 
-/// Marks each notice in `NOTICES` answered for this account. `Ok(n)`: how many were newly marked.
+/// Marks each notice in `NOTICES` answered for this account, and the welcome screens as seen. `Ok(n)`: how many
+/// were newly marked.
 fn answer_notices_in(file: &Path) -> Result<usize, Left> {
     let done = edit(file, false, |tree| {
         let ids = claude_ids(tree);
@@ -314,6 +333,10 @@ fn answer_notices_in(file: &Path) -> Result<usize, Left> {
             return Ok(None);
         }
         let mut marked = 0;
+        if welcome_ahead(tree) {
+            tree.set(WELCOMED, "true").ok_or(Left::Unrecognised("it is not a JSON object"))?;
+            marked += 1;
+        }
         for notice in NOTICES {
             let mut asked: Vec<String> = match tree.text_of(notice.asked_of) {
                 None => Vec::new(),
@@ -358,7 +381,7 @@ pub(crate) fn agree_claude_notices(data: &Path, agreed: bool) -> std::io::Result
 pub(crate) fn claude_notices_sentence() -> String {
     let list: Vec<_> = NOTICES.iter().map(|notice| notice.about).collect();
     format!(
-        "Claude Code's one-time notices about its own settings are answered “keep the current setting” before each start, so helpers do not wait at them: {}.",
+        "Claude Code's one-time notices about its own settings are answered “keep the current setting” before each start, so helpers do not wait at them: {}. Its welcome screens are skipped once you are signed in.",
         list.join(", ")
     )
 }
@@ -1070,6 +1093,25 @@ printf '%s\n' "$STANDARD_REPLY"
     }
 
     #[test]
+    fn welcome_screens_are_skipped_only_for_a_signed_in_account() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join(".claude.json");
+        let after = |text: &str| -> Value {
+            fs::write(&config, text).unwrap();
+            answer_notices_in(&config).unwrap();
+            serde_json::from_slice(&fs::read(&config).unwrap()).unwrap()
+        };
+        // As `claude auth login` leaves it on a computer where Claude Code was never opened.
+        let fresh = after(r#"{"userID":"dev-1","oauthAccount":{"accountUuid":"acct-1"}}"#);
+        assert_eq!(fresh["hasCompletedOnboarding"], true);
+        assert_eq!(after(r#"{"userID":"dev-1","oauthAccount":{"accountUuid":"acct-1"},"hasCompletedOnboarding":false}"#)["hasCompletedOnboarding"], true);
+        // Nobody is signed in: the welcome screens lead to the sign-in, which is the person's.
+        assert!(after(r#"{"userID":"dev-1"}"#).get("hasCompletedOnboarding").is_none());
+        // A value in a shape this code does not know stays.
+        assert_eq!(after(r#"{"oauthAccount":{"accountUuid":"acct-1"},"hasCompletedOnboarding":"2.1"}"#)["hasCompletedOnboarding"], "2.1");
+    }
+
+    #[test]
     fn settings_notices_are_answered_only_with_agreement_and_leave_the_rest() {
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
@@ -1084,8 +1126,9 @@ printf '%s\n' "$STANDARD_REPLY"
         assert_eq!(fs::read_to_string(&config).unwrap(), before);
 
         agree_claude_notices(&data, true).unwrap();
-        assert_eq!(answer_claude_notices_at(&data, &config).unwrap(), 1);
+        assert_eq!(answer_claude_notices_at(&data, &config).unwrap(), 2, "the notice and the welcome screens");
         let value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(value["hasCompletedOnboarding"], true);
         assert_eq!(value["lowerAutoWindowAskedOf"], json!(["other", "acct-1", "dev-1"]));
         assert_eq!(value["numStartups"], 3);
         assert_eq!(value["oauthAccount"]["emailAddress"], "ada@example.com");

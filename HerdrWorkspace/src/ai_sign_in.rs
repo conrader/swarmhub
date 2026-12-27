@@ -7,6 +7,8 @@
 //! back. These terminals are never a bot's agent and never in the roster.
 //!
 //! - Codex: `codex login --device-auth`. Open the link and type the code shown; nothing comes back to paste.
+//!   An app on the same Mac asks for `local_browser`: then it is `codex login`, which opens the person's own browser
+//!   and hears from it on this computer, with no code at all.
 //! - Claude Code: `claude auth login`. Open the link, approve, paste the code it shows into the terminal.
 //! - Antigravity: `agy login --no-browser` exits after sign-in. Older versions use the interactive UI.
 //! - Gemini CLI: `gemini` itself, with no browser on the server, which asks how to sign in when it has no way
@@ -19,10 +21,11 @@ use crate::{
 };
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Path, State},
     routing::{get, post},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::os::unix::process::CommandExt;
 
@@ -47,6 +50,15 @@ pub(crate) fn can_sign_in(catalog: &Catalog, template: &crate::core::Template) -
     }
 }
 
+/// The `sign-in` word for Codex signing in through the browser of the computer this server runs on.
+const CODEX_BROWSER: &str = "codex-browser";
+
+/// The `sign-in` word to run. The browser way needs the person at this very computer, which only the app can tell,
+/// and a desktop that a background service can open a browser on, which here is a Mac.
+fn login(program: &'static str, local_browser: bool, mac: bool) -> &'static str {
+    if program == "codex" && local_browser && mac { CODEX_BROWSER } else { program }
+}
+
 const PROGRAMS: &str = "sign-in takes one program: codex, claude or antigravity.";
 
 /// `swarmhub-herdr sign-in PROGRAM`: becomes the program's own login, in this terminal.
@@ -60,6 +72,11 @@ pub(crate) async fn cli() -> Result<(), Box<dyn std::error::Error>> {
         "codex" => {
             let mut command = crate::codex_agent::executable();
             command.args(["login", "--device-auth"]);
+            command
+        }
+        CODEX_BROWSER => {
+            let mut command = crate::codex_agent::executable();
+            command.arg("login");
             command
         }
         "claude" => {
@@ -99,6 +116,22 @@ pub(crate) fn routes() -> Router<Workspace> {
 struct Started {
     agent: Value,
     program: &'static str,
+    /// The template that signs in, for the app to start the same sign-in again when it fails.
+    template: String,
+}
+
+/// What an app may ask for. One that predates it sends an empty object.
+#[derive(Deserialize, Default, Debug, PartialEq)]
+struct Wanted {
+    /// The app runs on the computer this server runs on.
+    #[serde(default)]
+    local_browser: bool,
+}
+
+impl Wanted {
+    fn read(body: &[u8]) -> Self {
+        serde_json::from_slice(body).unwrap_or_default()
+    }
 }
 
 #[derive(Serialize, Default, Debug, PartialEq)]
@@ -108,20 +141,36 @@ struct Status {
     url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<String>,
+    /// The program opened the page in the browser of this computer and waits for it: there is no code to type.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    browser: bool,
+    /// The login ended with an error, so nobody was signed in, and the code it ended with.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    failed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
 }
 
-async fn start_default(State(w): State<Workspace>) -> Result<Json<Started>, ApiError> {
-    start(w, String::new()).await
+impl Status {
+    /// The login has ended. Without an exit code nothing says that it failed; the app reads the account next.
+    fn ended(exit_code: Option<i32>) -> Self {
+        let exit_code = exit_code.filter(|code| *code != 0);
+        Self { failed: exit_code.is_some(), exit_code, ..Self::default() }
+    }
 }
 
-async fn start_selected(State(w): State<Workspace>, Path(name): Path<String>) -> Result<Json<Started>, ApiError> {
+async fn start_default(State(w): State<Workspace>, body: Bytes) -> Result<Json<Started>, ApiError> {
+    start(w, String::new(), Wanted::read(&body)).await
+}
+
+async fn start_selected(State(w): State<Workspace>, Path(name): Path<String>, body: Bytes) -> Result<Json<Started>, ApiError> {
     if !valid_name(&name) {
         return Err(ApiError::Core(crate::core::Failure::Input("Choose an AI this server has.")));
     }
-    start(w, name).await
+    start(w, name, Wanted::read(&body)).await
 }
 
-async fn start(w: Workspace, name: String) -> Result<Json<Started>, ApiError> {
+async fn start(w: Workspace, name: String, wanted: Wanted) -> Result<Json<Started>, ApiError> {
     let _account_guard = crate::ai_accounts::MUTATION.lock().await;
     let catalog = Catalog::load(w.history.file());
     let templates = w.core.templates().await?;
@@ -137,11 +186,13 @@ async fn start(w: Workspace, name: String) -> Result<Json<Started>, ApiError> {
     let Some(probe) = Probe::literal(template, agent) else {
         return Err(ApiError::Core(crate::core::Failure::Input("This AI's template runs through a shell. Sign it in on the server.")));
     };
+    let program = login(program, wanted.local_browser, cfg!(target_os = "macos"));
     let terminal = w.core.start_sign_in(program, &template.name, &line(probe.helper, &probe.env, program), w.history.file()).await?;
     crate::runtime_account::forget();
     Ok(Json(Started {
         agent: json!({"address":terminal.address,"created_ms":terminal.created_ms}),
         program: agent.name(),
+        template: template.name.clone(),
     }))
 }
 
@@ -150,7 +201,7 @@ async fn status(State(w): State<Workspace>, Path((id, created)): Path<(String, u
     if terminal.require_live().is_err() {
         // The login has ended: the next account check asks the program again.
         crate::runtime_account::forget();
-        return Ok(Json(Status::default()));
+        return Ok(Json(Status::ended(terminal.exit_code)));
     }
     let screen = w.core.sign_in_screen(&terminal).await?;
     if terminal.signs_in() == Some("gemini") && gemini_done(&screen) {
@@ -159,7 +210,8 @@ async fn status(State(w): State<Workspace>, Path((id, created)): Path<(String, u
         crate::runtime_account::forget();
         return Ok(Json(Status::default()));
     }
-    Ok(Json(read(&screen, terminal.signs_in() == Some("codex"))))
+    let browser = terminal.signs_in() == Some(CODEX_BROWSER);
+    Ok(Json(Status { browser, ..read(&screen, terminal.signs_in() == Some("codex")) }))
 }
 
 /// Gemini CLI waits at its input box, with no sign-in question or sign-in error on its screen.
@@ -215,7 +267,7 @@ fn read(screen: &str, device_code: bool) -> Status {
         })
         .flatten()
         .map(str::to_owned);
-    Status { live: true, url, code }
+    Status { live: true, url, code, ..Status::default() }
 }
 
 #[cfg(test)]
@@ -236,7 +288,7 @@ mod tests {
     fn the_link_and_code_are_read_from_the_screen_and_a_wrapped_link_is_joined() {
         let codex = "Welcome to Codex\n\nFollow these steps to sign in with ChatGPT using device code authorization:\n\n1. Open this link in your browser and sign in to your account\n   https://auth.openai.com/codex/device\n\n2. Enter this one-time code (expires in 15 minutes)\n   K7QX-4NP2R\n";
         assert_eq!(read(codex, true), Status {
-            live: true, url: Some("https://auth.openai.com/codex/device".into()), code: Some("K7QX-4NP2R".into())
+            live: true, url: Some("https://auth.openai.com/codex/device".into()), code: Some("K7QX-4NP2R".into()), ..Status::default()
         });
         let link = "https://claude.ai/oauth/authorize?response_type=code&x=1";
         let screen = format!("Use the url below to sign in\n{}\n{}\nPaste code here if prompted >", &link[..40], &link[40..]);
@@ -245,6 +297,31 @@ mod tests {
         let short = format!("Open https://example.com/a.\n{}", "y".repeat(60));
         assert_eq!(read(&short, false).url.as_deref(), Some("https://example.com/a"), "a link inside a sentence is not joined");
         assert_eq!(read("Signing in…", true), Status { live: true, ..Status::default() });
+    }
+
+    #[test]
+    fn only_codex_beside_the_app_on_a_mac_signs_in_through_the_local_browser() {
+        assert_eq!(login("codex", true, true), CODEX_BROWSER);
+        assert_eq!(login("codex", false, true), "codex", "an app elsewhere types the one-time code");
+        assert_eq!(login("codex", true, false), "codex", "a server without a desktop has no browser to open");
+        assert_eq!(login("claude", true, true), "claude");
+        assert_eq!(Wanted::read(br#"{"local_browser":true}"#), Wanted { local_browser: true });
+        for older in [&b""[..], b"{}", b"not json"] {
+            assert_eq!(Wanted::read(older), Wanted::default());
+        }
+        // The page is still read, for when the browser did not open; the server on this computer is not it.
+        let screen = "Starting local login server on http://localhost:1455.\nIf your browser did not open, navigate to this URL to authenticate:\n\nhttps://auth.openai.com/oauth/authorize?response_type=code&state=AB12-CD34\n";
+        assert_eq!(read(screen, false), Status {
+            live: true, url: Some("https://auth.openai.com/oauth/authorize?response_type=code&state=AB12-CD34".into()), ..Status::default()
+        });
+    }
+
+    #[test]
+    fn a_login_that_ends_with_an_error_says_so() {
+        assert_eq!(serde_json::to_value(Status::ended(Some(1))).unwrap(), json!({"live":false,"failed":true,"exit_code":1}));
+        // An app that predates these fields reads the end of a login as it always did.
+        assert_eq!(serde_json::to_value(Status::ended(Some(0))).unwrap(), json!({"live":false}));
+        assert_eq!(serde_json::to_value(Status::ended(None)).unwrap(), json!({"live":false}));
     }
 
     #[test]

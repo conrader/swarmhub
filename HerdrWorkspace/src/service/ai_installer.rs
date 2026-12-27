@@ -3,11 +3,13 @@ use super::{Places, Program, Stop, executable, setting, valid_ai};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256, Sha512};
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Read},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{LazyLock, Mutex, MutexGuard, mpsc},
+    time::{Duration, Instant},
 };
 
 const MAX_ARTIFACT: u64 = 512 * 1024 * 1024;
@@ -16,10 +18,93 @@ const CODEX_VERSION: &str = "0.174.0";
 const OPENCODE_VERSION: &str = "2.3.2";
 const ANTIGRAVITY_BUILD: &str = "1.5.25-4542227695927296";
 
+/// How long a download may go on, and when it counts as stalled. Claude Code is over 400 MB, so a slow line needs
+/// far longer than a quick one, but a line that carries nothing must not keep anyone waiting.
+struct Patience {
+    /// The whole download, with every attempt.
+    total: Duration,
+    /// An attempt ends when it carries less than 1 KB a second for this many seconds.
+    stall_seconds: u32,
+    /// Attempts in a row that brought nothing new before the download is given up.
+    idle_attempts: u32,
+    /// The pause before the next attempt.
+    pause: Duration,
+}
+
+const PATIENCE: Patience = Patience {
+    total: Duration::from_secs(60 * 60),
+    stall_seconds: 30,
+    idle_attempts: 3,
+    pause: Duration::from_secs(2),
+};
+
+/// What an installation is doing now, for `GET /api/ais/{id}/progress`.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub(super) struct Progress {
+    stage: Stage,
+    downloaded_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_bytes: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Stage {
+    Downloading,
+    /// The download is complete: its checksum and version are checked and it is put in place.
+    Installing,
+}
+
+static PROGRESS: LazyLock<Mutex<HashMap<&'static str, Progress>>> = LazyLock::new(Mutex::default);
+
+fn all_progress() -> MutexGuard<'static, HashMap<&'static str, Progress>> {
+    PROGRESS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// The installation of `id` that runs in this server, if one does.
+pub(super) fn progress(id: &str) -> Option<Progress> {
+    all_progress().get(id).copied()
+}
+
+/// Reports one installation for as long as it runs, however it ends.
+struct Report(&'static str);
+
+impl Report {
+    fn start(id: &'static str) -> Self {
+        let report = Self(id);
+        report.downloading(0, None);
+        report
+    }
+
+    fn downloading(&self, downloaded_bytes: u64, total_bytes: Option<u64>) {
+        all_progress().insert(self.0, Progress { stage: Stage::Downloading, downloaded_bytes, total_bytes });
+    }
+
+    fn installing(&self) {
+        if let Some(progress) = all_progress().get_mut(self.0) {
+            progress.stage = Stage::Installing;
+        }
+    }
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        all_progress().remove(self.0);
+    }
+}
+
 enum Integrity {
     Sha256(&'static str),
     Sha512(&'static str),
     Sha512Hex(&'static str),
+}
+
+impl Integrity {
+    /// A few characters of the pinned checksum that may stand in a file name.
+    fn key(&self) -> String {
+        let (Self::Sha256(sum) | Self::Sha512(sum) | Self::Sha512Hex(sum)) = self;
+        sum.chars().filter(char::is_ascii_alphanumeric).take(16).collect()
+    }
 }
 
 struct Artifact {
@@ -137,25 +222,171 @@ fn verified(path: &Path, expected: &Integrity) -> io::Result<bool> {
     })
 }
 
+/// Where a download that is not complete yet waits for the next attempt: beside the destination, so that it can be
+/// moved into place, under a name that belongs to exactly this artifact.
+fn partial_file(folder: &Path, id: &str, integrity: &Integrity) -> PathBuf {
+    folder.join(format!("{}{}", partial_prefix(id), integrity.key()))
+}
+
+fn partial_prefix(id: &str) -> String {
+    format!(".swarmhub-download-{id}-")
+}
+
+/// Removes what earlier versions of this artifact left half downloaded, and anything at `keep` that is not a file.
+fn drop_stale_partials(folder: &Path, id: &str, keep: &Path) {
+    let prefix = partial_prefix(id);
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let ours = entry.file_name().to_str().is_some_and(|name| name.starts_with(&prefix));
+        if ours && (path != keep || !path.symlink_metadata().is_ok_and(|metadata| metadata.is_file())) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn length(path: &Path) -> u64 {
+    path.metadata().map_or(0, |metadata| metadata.len())
+}
+
+/// The full size of the artifact, from the headers curl has written so far. Redirects come first, so the last
+/// answer counts: `Content-Range` names the whole size for a resumed download, `Content-Length` for a new one.
+fn total_size(headers: &str) -> Option<u64> {
+    let mut status = "";
+    let mut total = None;
+    for line in headers.lines() {
+        if line.starts_with("HTTP/") {
+            status = line.split_whitespace().nth(1).unwrap_or_default();
+            total = None;
+        } else if let Some((name, value)) = line.split_once(':') {
+            let size = match (status, name.trim().to_ascii_lowercase().as_str()) {
+                ("206", "content-range") => value.rsplit('/').next(),
+                ("200", "content-length") => Some(value),
+                _ => None,
+            };
+            total = size.and_then(|size| size.trim().parse().ok()).or(total);
+        }
+    }
+    total.filter(|total| (1..=MAX_ARTIFACT).contains(total))
+}
+
+fn megabytes(bytes: u64) -> u64 {
+    bytes.div_ceil(1_000_000)
+}
+
+/// Downloads `url` into `partial` with `curl`, from where an earlier attempt stopped. An attempt that stalls or
+/// breaks off is followed by another one, for as long as they bring something. On an error `partial` is kept, so
+/// the next installation goes on from there. The error is the reason in words.
+fn download(
+    curl: &Path,
+    url: &str,
+    partial: &Path,
+    staging: &Path,
+    patience: &Patience,
+    moved: &(dyn Fn(u64, Option<u64>) + Sync),
+) -> Result<(), String> {
+    let headers = staging.join("headers");
+    let (Some(output), Some(header_file)) = (partial.to_str(), headers.to_str()) else {
+        return Err("the download path is unreadable".into());
+    };
+    let size = MAX_ARTIFACT.to_string();
+    let stall = patience.stall_seconds.to_string();
+    let arguments = super::words(&[
+        "--disable", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
+        "--proto-redir", "=https", "--max-filesize", &size, "--connect-timeout", &stall,
+        "--speed-limit", "1024", "--speed-time", &stall, "--continue-at", "-",
+        "--dump-header", header_file, "--write-out", "%{http_code}", "--output", output, url,
+    ]);
+    let deadline = Instant::now() + patience.total;
+    let mut total = None;
+    let mut idle = 0;
+    let mut restarted = false;
+    let mut opening = true;
+    loop {
+        let first = std::mem::replace(&mut opening, false);
+        let before = length(partial);
+        let _ = fs::remove_file(&headers);
+        moved(before, total);
+        let left = deadline.saturating_duration_since(Instant::now());
+        let (ended, watch) = mpsc::channel::<()>();
+        let (run, seen) = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let watch = watch;
+                let mut seen = total;
+                // Ends when `ended` is dropped, after curl has.
+                while watch.recv_timeout(Duration::from_millis(500)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    seen = fs::read_to_string(&headers).ok().and_then(|text| total_size(&text)).or(seen);
+                    moved(length(partial), seen);
+                }
+                fs::read_to_string(&headers).ok().and_then(|text| total_size(&text)).or(seen)
+            });
+            let run = crate::skillshare::run_in(curl, &arguments, &[], left, staging, Some(MAX_ARTIFACT));
+            drop(ended);
+            (run, watcher.join().ok().flatten())
+        });
+        total = seen;
+        let after = length(partial);
+        moved(after, total);
+        if let Ok(run) = &run {
+            // Newer versions of curl call it a success when the server has nothing beyond the bytes that are here.
+            // That is so once an attempt has brought the last one, but bytes from an earlier installation were
+            // checked before this began, and they are not the artifact.
+            let nothing_beyond = run.out.trim() == "416";
+            if run.ok && !(nothing_beyond && first) {
+                return Ok(());
+            }
+            if run.err.contains("curl: (23)") {
+                return Err("the download could not be written. Check the free space on the disk".into());
+            }
+            // The server cannot go on from here (no ranges, or nothing beyond this point): start again, once.
+            let unusable = nothing_beyond || run.err.contains("curl: (33)");
+            if before > 0 && unusable && !restarted {
+                restarted = true;
+                total = None;
+                fs::remove_file(partial).map_err(|_| "the unfinished download could not be removed")?;
+                continue;
+            }
+        }
+        idle = if after > before { 0 } else { idle + 1 };
+        let late = Instant::now() + patience.pause >= deadline;
+        if late || idle >= patience.idle_attempts || matches!(run, Err(crate::skillshare::Trouble::Start)) {
+            return Err(match (after, total) {
+                (0, _) => "the official download did not start. Check the internet connection and try again".into(),
+                (_, Some(total)) => format!(
+                    "the official download stopped at {} of {} MB. Check the internet connection and install it again: it goes on from there",
+                    megabytes(after), megabytes(total)
+                ),
+                (_, None) => format!(
+                    "the official download stopped after {} MB. Check the internet connection and install it again: it goes on from there",
+                    megabytes(after)
+                ),
+            });
+        }
+        std::thread::sleep(patience.pause);
+    }
+}
+
 pub(super) fn install(plan: Plan, program: &Program, folders: &[PathBuf]) -> Result<(), Stop> {
     let fail = |what: &str| Stop::new("ai_install", format!("Could not install {}: {what}. {}", program.full, program.how));
+    let report = Report::start(program.id);
     let folder = plan.destination.parent().ok_or_else(|| fail("the destination is unavailable"))?;
     fs::create_dir_all(folder).map_err(|_| fail("the user’s bin folder could not be created"))?;
     let staging = tempfile::tempdir_in(folder).map_err(|_| fail("a private staging folder could not be created"))?;
-    let download = staging.path().join("download");
-    let download_path = download.to_str().ok_or_else(|| fail("the download path is unreadable"))?;
-    let size = MAX_ARTIFACT.to_string();
-    let arguments = super::words(&[
-        "--disable", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
-        "--proto-redir", "=https", "--max-filesize", &size, "--output", download_path, &plan.artifact.url,
-    ]);
-    if !crate::skillshare::run_in(Path::new("/usr/bin/curl"), &arguments, &[], Duration::from_secs(600),
-        staging.path(), Some(MAX_ARTIFACT)).is_ok_and(|run| run.ok) {
-        return Err(fail("the official download failed"));
+    let integrity = &plan.artifact.integrity;
+    let partial = partial_file(folder, program.id, integrity);
+    drop_stale_partials(folder, program.id, &partial);
+    // An installation that was interrupted after its last byte has nothing left to download.
+    let complete = length(&partial) > 0 && verified(&partial, integrity).unwrap_or(false);
+    if !complete {
+        download(Path::new("/usr/bin/curl"), &plan.artifact.url, &partial, staging.path(), &PATIENCE,
+            &|bytes, total| report.downloading(bytes, total)).map_err(|why| fail(&why))?;
     }
-    if !verified(&download, &plan.artifact.integrity).unwrap_or(false) {
+    report.installing();
+    if !complete && !verified(&partial, integrity).unwrap_or(false) {
+        // Nothing can be built on wrong bytes: the next installation starts from the beginning.
+        let _ = fs::remove_file(&partial);
         return Err(fail("the download did not match the pinned checksum"));
     }
+    fs::rename(&partial, staging.path().join("download")).map_err(|_| fail("the download could not be staged"))?;
     stage_and_publish(&plan, program, folders, staging.path())
 }
 
@@ -285,6 +516,122 @@ mod tests {
         stage_and_publish(&plan, program, &folders, &staging).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), fixture);
         assert!(executable(&destination));
+    }
+
+    const QUICK: Patience = Patience {
+        total: Duration::from_secs(20),
+        stall_seconds: 1,
+        idle_attempts: 2,
+        pause: Duration::from_millis(5),
+    };
+
+    /// A stand-in for curl that runs `body` with `$out` and `$headers` set to the files it is told to write.
+    fn fake_curl(root: &Path, body: &str) -> PathBuf {
+        let file = root.join("curl");
+        fs::write(&file, format!(
+            "#!/bin/sh\necho run >> '{}/runs'\nwhile [ $# -gt 0 ]; do\n case \"$1\" in\n --output) out=$2 ;;\n --dump-header) headers=$2 ;;\n esac\n shift\ndone\n{body}\n",
+            root.display()
+        )).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        file
+    }
+
+    fn runs(root: &Path) -> usize {
+        fs::read_to_string(root.join("runs")).unwrap_or_default().lines().count()
+    }
+
+    #[test]
+    fn a_broken_download_goes_on_from_where_it_stopped_and_reports_its_size() {
+        let root = tempfile::tempdir().unwrap();
+        let partial = root.path().join("partial");
+        let curl = fake_curl(root.path(), r#"
+if [ -s "$out" ]; then
+  printf 'HTTP/2 206\r\ncontent-range: bytes 3-5/6\r\ncontent-length: 3\r\n\r\n' > "$headers"
+  printf def >> "$out"; printf 206; exit 0
+fi
+printf 'HTTP/2 302\r\ncontent-length: 99\r\n\r\nHTTP/2 200\r\ncontent-length: 6\r\n\r\n' > "$headers"
+printf abc > "$out"; echo 'curl: (28) Operation too slow' >&2; printf 200; exit 28"#);
+        let seen = Mutex::new(Vec::new());
+        download(&curl, "https://example.com/a", &partial, root.path(), &QUICK,
+            &|bytes, total| seen.lock().unwrap().push((bytes, total))).unwrap();
+        assert_eq!(fs::read(&partial).unwrap(), b"abcdef");
+        assert_eq!(runs(root.path()), 2);
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.first(), Some(&(0, None)));
+        assert!(seen.contains(&(3, Some(6))), "{seen:?}");
+        assert_eq!(seen.last(), Some(&(6, Some(6))));
+    }
+
+    #[test]
+    fn a_download_that_brings_nothing_is_given_up_and_kept_for_the_next_time() {
+        let root = tempfile::tempdir().unwrap();
+        let partial = root.path().join("partial");
+        let curl = fake_curl(root.path(), "echo 'curl: (28) Operation too slow' >&2; printf 000; exit 28");
+        let why = download(&curl, "https://example.com/a", &partial, root.path(), &QUICK, &|_, _| {}).unwrap_err();
+        assert!(why.contains("did not start"), "{why}");
+        assert_eq!(runs(root.path()), 2, "attempts that bring nothing are bounded");
+
+        fs::write(&partial, vec![0; 2_000_000]).unwrap();
+        let why = download(&curl, "https://example.com/a", &partial, root.path(), &QUICK, &|_, _| {}).unwrap_err();
+        assert!(why.contains("stopped after 2 MB") && why.contains("goes on from there"), "{why}");
+        assert_eq!(length(&partial), 2_000_000);
+    }
+
+    #[test]
+    fn a_server_that_cannot_resume_gets_one_fresh_start() {
+        for refusal in ["printf 416; exit 0", "printf 416; echo 'curl: (22) error: 416' >&2; exit 22", "printf 200; echo 'curl: (33) no ranges' >&2; exit 33"] {
+            let root = tempfile::tempdir().unwrap();
+            let partial = root.path().join("partial");
+            fs::write(&partial, b"wrong bytes").unwrap();
+            let curl = fake_curl(root.path(), &format!("[ -s \"$out\" ] && {{ {refusal}; }}\nprintf new > \"$out\"; printf 200"));
+            download(&curl, "https://example.com/a", &partial, root.path(), &QUICK, &|_, _| {}).unwrap();
+            assert_eq!(fs::read(&partial).unwrap(), b"new");
+            assert_eq!(runs(root.path()), 2);
+        }
+    }
+
+    #[test]
+    fn only_the_last_answer_names_the_full_size() {
+        assert_eq!(total_size("HTTP/1.1 302 Found\r\nContent-Length: 5\r\n\r\n"), None);
+        assert_eq!(total_size("HTTP/2 302\r\ncontent-length: 5\r\n\r\nHTTP/2 200\r\nContent-Length: 412000000\r\n"), Some(412_000_000));
+        assert_eq!(total_size("HTTP/2 206\r\ncontent-length: 10\r\ncontent-range: bytes 90-99/100\r\n"), Some(100));
+        assert_eq!(total_size("HTTP/2 206\r\ncontent-range: bytes 90-99/*\r\n"), None);
+        assert_eq!(total_size(&format!("HTTP/2 200\r\ncontent-length: {}\r\n", MAX_ARTIFACT + 1)), None);
+    }
+
+    #[test]
+    fn a_partial_belongs_to_one_artifact_and_older_ones_are_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let claude = artifact("claude", "macos", "aarch64", false).unwrap();
+        let opencode = artifact("opencode", "macos", "aarch64", false).unwrap();
+        let keep = partial_file(root.path(), "claude", &claude.integrity);
+        let other = partial_file(root.path(), "opencode", &opencode.integrity);
+        let old = root.path().join(".swarmhub-download-claude-0000");
+        let binary = root.path().join("claude");
+        for file in [&keep, &other, &old, &binary] {
+            assert_eq!(file.parent(), Some(root.path()));
+            fs::write(file, b"x").unwrap();
+        }
+        drop_stale_partials(root.path(), "claude", &keep);
+        assert!(keep.exists() && other.exists() && binary.exists() && !old.exists());
+        // Something else in its place is never written through.
+        fs::remove_file(&keep).unwrap();
+        std::os::unix::fs::symlink(&binary, &keep).unwrap();
+        drop_stale_partials(root.path(), "claude", &keep);
+        assert!(keep.symlink_metadata().is_err() && binary.exists());
+    }
+
+    #[test]
+    fn progress_is_reported_only_while_an_installation_runs() {
+        assert_eq!(progress("fixture"), None);
+        let report = Report::start("fixture");
+        report.downloading(103, Some(412));
+        assert_eq!(serde_json::to_value(progress("fixture")).unwrap(),
+            serde_json::json!({"stage":"downloading","downloaded_bytes":103,"total_bytes":412}));
+        report.installing();
+        assert_eq!(serde_json::to_value(progress("fixture")).unwrap()["stage"], "installing");
+        drop(report);
+        assert_eq!(progress("fixture"), None);
     }
 
     #[test]
