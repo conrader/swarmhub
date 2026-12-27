@@ -416,6 +416,16 @@
 "Where should your bots run?" = "Where should your bots run?";
 "Run here while your Mac is awake. Start here if you’re unsure." = "Run here while your Mac is awake. Start here if you’re unsure.";
 "Connect to a server you already run over SSH or Tailscale." = "Connect to a server you already run over SSH or Tailscale.";
+"What you need first" = "What you need first";
+"Install Tailscale on this Mac and sign in." = "Install Tailscale on this Mac and sign in.";
+"Install Tailscale on %@ and sign in." = "Install Tailscale on %@ and sign in.";
+"Install Tailscale on your iPhone and sign in to the same account." = "Install Tailscale on your iPhone and sign in to the same account.";
+"Turn on MagicDNS and HTTPS certificates in the Tailscale admin console." = "Turn on MagicDNS and HTTPS certificates in the Tailscale admin console.";
+"Download Tailscale" = "Download Tailscale";
+"Get it for iPhone" = "Get it for iPhone";
+"Open admin console" = "Open admin console";
+"Your iPhone needs the Tailscale app, signed in to the same account." = "Your iPhone needs the Tailscale app, signed in to the same account.";
+"Not on Tailscale yet?" = "Not on Tailscale yet?";
 "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply." = "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply.";
 "Resume setup" = "Resume setup";
 "Choose Connect to go on with the setup. Only your choice of computer was remembered." = "Choose Connect to go on with the setup. Only your choice of computer was remembered.";

@@ -416,6 +416,16 @@
 "Where should your bots run?" = "봇을 어디에서 실행할까요?";
 "Run here while your Mac is awake. Start here if you’re unsure." = "Mac이 깨어 있는 동안 여기서 실행됩니다. 잘 모르겠다면 여기서 시작하세요.";
 "Connect to a server you already run over SSH or Tailscale." = "이미 운영 중인 서버에 SSH 또는 Tailscale로 연결합니다.";
+"What you need first" = "먼저 필요한 것";
+"Install Tailscale on this Mac and sign in." = "이 Mac에 Tailscale을 설치하고 로그인하세요.";
+"Install Tailscale on %@ and sign in." = "%@에 Tailscale을 설치하고 로그인하세요.";
+"Install Tailscale on your iPhone and sign in to the same account." = "iPhone에 Tailscale을 설치하고 같은 계정으로 로그인하세요.";
+"Turn on MagicDNS and HTTPS certificates in the Tailscale admin console." = "Tailscale 관리 콘솔에서 MagicDNS와 HTTPS 인증서를 켜세요.";
+"Download Tailscale" = "Tailscale 다운로드";
+"Get it for iPhone" = "iPhone용 받기";
+"Open admin console" = "관리 콘솔 열기";
+"Your iPhone needs the Tailscale app, signed in to the same account." = "iPhone에도 같은 계정으로 로그인한 Tailscale 앱이 필요합니다.";
+"Not on Tailscale yet?" = "아직 Tailscale을 사용하지 않나요?";
 "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply." = "이 Mac에서도 공유한 메시지와 파일이 AI 제공업체로 전송될 수 있습니다. 해당 업체의 사용 한도와 요금이 적용될 수 있습니다.";
 "Resume setup" = "설정 재개";
 "Choose Connect to go on with the setup. Only your choice of computer was remembered." = "계속하려면 연결을 선택하세요. 선택한 컴퓨터만 기억되었습니다.";

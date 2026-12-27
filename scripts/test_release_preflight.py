@@ -1,6 +1,8 @@
 """scripts/release-preflight.sh on a small repository: it passes a clean one, and fails with one plain line for each
 planted problem (the 0.8.150 kinds: an unpublished Browser Box image and a private host name in a test)."""
 import base64
+import contextlib
+import io
 import os
 from pathlib import Path
 import plistlib
@@ -8,6 +10,8 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+
+import release_sync
 
 SCRIPTS = Path(__file__).resolve().parent
 DIGEST = "ghcr.io/conrader/swarmhub-browser@sha256:" + "ab" * 32
@@ -22,12 +26,16 @@ class ReleasePreflightTests(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory()
         root = self.root = Path(self.scratch.name) / "repo"
         (root / "scripts").mkdir(parents=True)
-        for name in ("release-preflight.sh", "configure-updates.py", "build-cache.sh"):
+        for name in ("release-preflight.sh", "configure-updates.py", "build-cache.sh", "release_sync.py"):
             shutil.copy(SCRIPTS / name, root / "scripts" / name)
         (root / "Resources").mkdir()
         self.plist("1.0.0", "10")
         (root / "docs/releases").mkdir(parents=True)
         (root / "docs/releases/v1.0.0.md").write_text("- First.\n")
+        (root / "README.md").write_text(
+            f"## At a Glance (`v0.0.0`)\n{release_sync.START}\n{release_sync.END}\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(release_sync.main(["readme"], root), 0)
         (root / "HerdrWorkspace/browser-box").mkdir(parents=True)
         (root / "HerdrWorkspace/browser-box/IMAGE").write_text(DIGEST + "\n")
         (root / "Tests").mkdir()
@@ -124,6 +132,16 @@ class ReleasePreflightTests(unittest.TestCase):
             "FAIL  version: docs/releases/v1.0.1.md is missing or empty",
             "FAIL  version: the version is raised to 1.0.1 but CFBundleVersion 10 is not above 10 of v1.0.0",
         ], out)
+
+    def test_a_readme_of_another_version_fails(self):
+        readme = self.root / "README.md"
+        readme.write_text(readme.read_text().replace("v1.0.0", "v0.9.0"))
+        self.commit()
+        code, failures, out = self.run_preflight()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(len(failures), 1, out)
+        self.assertTrue(failures[0].startswith("FAIL  version: README.md is not at v1.0.0"), out)
+        self.assertIn("release_sync.py readme", failures[0])
 
     def test_uncommitted_changes_fail_unless_allowed(self):
         (self.root / "Tests/New.swift").write_text("let x = 1\n")

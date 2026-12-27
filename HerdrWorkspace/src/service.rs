@@ -222,7 +222,7 @@ pub(crate) const STARTER_CATALOG: &str = r#"{
 }
 "#;
 
-fn executable(path: &Path) -> bool {
+pub(crate) fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
 }
 
@@ -544,6 +544,17 @@ fn launch_folders(home: &Path) -> Vec<PathBuf> {
     } else {
         search_folders(home)
     }
+}
+
+/// Where a bot's own commands are looked up, and after those the usual folders: a shell of the bot's may know more
+/// than the server does.
+pub(crate) fn agent_folders() -> Vec<PathBuf> {
+    let Some(home) = setting("HOME").map(PathBuf::from) else {
+        return setting("PATH").map(|path| env::split_paths(&path).collect()).unwrap_or_default();
+    };
+    let mut folders = launch_folders(&home);
+    folders.extend(usual_folders(&home));
+    folders
 }
 
 pub(crate) fn stock_ai_environment(template: &str) -> Option<(String, &'static str, String)> {
@@ -1876,7 +1887,7 @@ fn did_lines(said: &Value) -> Vec<String> {
 }
 
 #[path = "service/ai_installer.rs"]
-mod ai_installer;
+pub(crate) mod ai_installer;
 #[path = "service/ai_versions.rs"]
 mod ai_versions;
 

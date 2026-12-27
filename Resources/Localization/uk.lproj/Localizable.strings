@@ -416,6 +416,16 @@
 "Where should your bots run?" = "Де мають працювати ваші боти?";
 "Run here while your Mac is awake. Start here if you’re unsure." = "Працюють тут, поки Mac не спить. Почніть звідси, якщо не впевнені.";
 "Connect to a server you already run over SSH or Tailscale." = "Підключіться через SSH або Tailscale до сервера, який у вас уже є.";
+"What you need first" = "Що потрібно спочатку";
+"Install Tailscale on this Mac and sign in." = "Установіть Tailscale на цьому Mac і ввійдіть.";
+"Install Tailscale on %@ and sign in." = "Установіть Tailscale на %@ і ввійдіть.";
+"Install Tailscale on your iPhone and sign in to the same account." = "Установіть Tailscale на iPhone і ввійдіть у той самий обліковий запис.";
+"Turn on MagicDNS and HTTPS certificates in the Tailscale admin console." = "Увімкніть MagicDNS і сертифікати HTTPS у консолі адміністратора Tailscale.";
+"Download Tailscale" = "Завантажити Tailscale";
+"Get it for iPhone" = "Завантажити для iPhone";
+"Open admin console" = "Відкрити консоль";
+"Your iPhone needs the Tailscale app, signed in to the same account." = "На iPhone потрібен застосунок Tailscale із входом у той самий обліковий запис.";
+"Not on Tailscale yet?" = "Ще не маєте Tailscale?";
 "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply." = "Навіть на цьому Mac постачальник ШІ може отримувати ваші повідомлення й файли. Можуть діяти його ліміти та оплата.";
 "Resume setup" = "Продовжити налаштування";
 "Choose Connect to go on with the setup. Only your choice of computer was remembered." = "Виберіть «Підключити», щоб продовжити. Збережено лише вибір комп’ютера.";

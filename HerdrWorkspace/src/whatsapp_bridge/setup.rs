@@ -1,7 +1,8 @@
 //! First-connect setup. Availability polling must never run npm.
-use super::{WORKER_PACKAGE_JSON, ensure_private_dir, materialize_bridge_files};
+use super::{WORKER_PACKAGE_JSON, ensure_private_dir, materialize_bridge_files, node::{self, Node}};
 use std::{
     collections::HashMap,
+    env,
     fs::{self, File},
     io::{Read, Seek},
     path::{Path, PathBuf},
@@ -11,14 +12,10 @@ use std::{
 };
 use tokio::{process::Command, sync::OnceCell, time::timeout};
 
-pub(super) const NODE_HINT: &str =
-    "Install Node.js 18 or newer with npm on the server, then reconnect.";
-pub(super) const CHECK_NODE: &str =
-    "process.exit(Number(process.versions.node.split('.')[0]) >= 18 ? 0 : 1)";
 const CHECK_IMPORTS: &str = "import '@whiskeysockets/baileys'; import 'pino'; process.exit(0);";
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 
-type Flight = OnceCell<Result<(), String>>;
+type Flight = OnceCell<Result<Node, String>>;
 static FLIGHTS: OnceLock<Mutex<HashMap<PathBuf, Weak<Flight>>>> = OnceLock::new();
 
 pub(super) fn in_progress(dir: &Path) -> bool {
@@ -31,7 +28,12 @@ pub(super) fn in_progress(dir: &Path) -> bool {
     })
 }
 
-pub(super) async fn prepare(dir: PathBuf, node: &Path, npm: &Path) -> Result<(), String> {
+/// Sets `dir` up and says which Node.js its worker runs on. `runtime` finds that Node.js, or downloads it: it runs
+/// under the setup lock, and only for the connect that does the work.
+pub(super) async fn prepare(
+    dir: PathBuf,
+    runtime: impl Future<Output = Result<Node, String>> + Send,
+) -> Result<Node, String> {
     // Share failures too, but let a later manual Connect retry immediately.
     let flight = {
         let mut map = FLIGHTS
@@ -47,7 +49,7 @@ pub(super) async fn prepare(dir: PathBuf, node: &Path, npm: &Path) -> Result<(),
         })
     };
     flight
-        .get_or_init(|| install(&dir, node, npm, INSTALL_TIMEOUT))
+        .get_or_init(|| install(&dir, runtime, INSTALL_TIMEOUT))
         .await
         .clone()
 }
@@ -66,7 +68,11 @@ impl Drop for SetupLock {
     }
 }
 
-async fn install(dir: &Path, node: &Path, npm: &Path, limit: Duration) -> Result<(), String> {
+async fn install(
+    dir: &Path,
+    runtime: impl Future<Output = Result<Node, String>> + Send,
+    limit: Duration,
+) -> Result<Node, String> {
     ensure_private_dir(dir).map_err(disk_error)?;
     // Also protect a custom bridge directory shared by multiple server processes.
     let lock = File::options()
@@ -79,14 +85,16 @@ async fn install(dir: &Path, node: &Path, npm: &Path, limit: Duration) -> Result
     })?;
     let _guard = SetupLock(lock);
     materialize_bridge_files(dir).map_err(disk_error)?;
+    let found = runtime.await?;
+    let (node, npm) = (found.node.as_path(), found.npm.as_path());
     if !matches!(
-        run(dir, node, &["-e", CHECK_NODE], Duration::from_secs(5)).await,
+        run(dir, node, &["-e", node::CHECK], Duration::from_secs(5)).await,
         Ok(Outcome::Success)
     ) {
-        return Err(NODE_HINT.into());
+        return Err(node::HINT.into());
     }
     if usable(dir, node).await {
-        return Ok(());
+        return Ok(found);
     }
 
     // Node searches ancestors for missing dependencies. Keep the live tree out
@@ -126,9 +134,10 @@ async fn install(dir: &Path, node: &Path, npm: &Path, limit: Duration) -> Result
                 if staged_lock.is_file() {
                     fs::rename(&staged_lock, &lockfile).map_err(disk_error)?;
                 }
-                return promote(stage, &dir.join("node_modules"), |from, to| {
+                promote(stage, &dir.join("node_modules"), |from, to| {
                     fs::rename(from, to)
-                });
+                })?;
+                return Ok(found);
             }
             _ => break,
         }
@@ -227,7 +236,16 @@ async fn run(
         Some(file) => Stdio::from(file.try_clone().map_err(disk_error)?),
         None => Stdio::null(),
     };
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    // npm and the install scripts it runs start `node` by its name, and a downloaded one is on no PATH.
+    if let Some(folder) = program.parent().filter(|folder| folder.is_absolute()) {
+        let inherited = env::var_os("PATH").unwrap_or_default();
+        let folders = env::split_paths(&inherited).filter(|folder| !folder.as_os_str().is_empty());
+        if let Ok(path) = env::join_paths(std::iter::once(folder.to_path_buf()).chain(folders)) {
+            command.env("PATH", path);
+        }
+    }
+    let mut child = command
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -236,7 +254,7 @@ async fn run(
         .process_group(0)
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("Cannot start npm ({e}). {NODE_HINT}"))?;
+        .map_err(|e| format!("Cannot start npm ({e}). {}", node::HINT))?;
     match timeout(limit, child.wait()).await {
         Ok(status) => {
             if status
@@ -304,8 +322,14 @@ mod tests {
         root
     }
 
+    fn stand_in(dir: &Path) -> Node {
+        Node { node: dir.join("node"), npm: dir.join("npm") }
+    }
+
     async fn connect(dir: &Path) -> Result<(), String> {
-        prepare(dir.into(), &dir.join("node"), &dir.join("npm")).await
+        let node = prepare(dir.into(), async { Ok(stand_in(dir)) }).await?;
+        assert_eq!(node, stand_in(dir));
+        Ok(())
     }
 
     fn calls(dir: &Path) -> String {
@@ -334,6 +358,44 @@ mod tests {
         fs::remove_file(dir.join("npm")).unwrap();
         connect(dir).await.unwrap();
         assert_eq!(calls(dir), "install --omit=dev --no-audit --no-fund\n");
+    }
+
+    #[tokio::test]
+    async fn node_is_obtained_once_for_all_who_wait_and_its_failure_stops_the_setup() {
+        let root = fixture();
+        let dir = &root.path().join("bridge");
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let runtime = || async {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Err::<Node, _>("no Node.js here".to_owned())
+        };
+        let (a, b) = tokio::join!(prepare(dir.clone(), runtime()), prepare(dir.clone(), runtime()));
+        assert_eq!((a.unwrap_err(), b.unwrap_err()), ("no Node.js here".into(), "no Node.js here".into()));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!root.path().join("calls").exists() && !in_progress(dir));
+        connect(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn npm_finds_the_node_beside_it() {
+        let root = fixture();
+        let dir = &root.path().join("bridge");
+        script(&dir.join("npm"), r#"command -v node > ../calls; exit 1"#);
+        assert!(connect(dir).await.is_err());
+        assert_eq!(calls(dir).trim(), dir.join("node").to_str().unwrap());
+    }
+
+    /// npm starts git for a dependency named by a repository. On a Mac without Apple's developer tools that opens a
+    /// system dialog, so every such dependency is replaced by the archive of one commit.
+    #[test]
+    fn the_worker_installs_without_git() {
+        let package: serde_json::Value = serde_json::from_str(WORKER_PACKAGE_JSON).unwrap();
+        let source = package["overrides"]["libsignal"].as_str().unwrap();
+        let commit = source.strip_prefix("https://codeload.github.com/whiskeysockets/libsignal-node/tar.gz/").unwrap();
+        assert!(commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(!WORKER_PACKAGE_JSON.contains("git+") && !WORKER_PACKAGE_JSON.contains("github:"));
+        assert_eq!(package["engines"]["node"], ">=20.0.0");
     }
 
     #[tokio::test]
@@ -441,7 +503,7 @@ mod tests {
         );
         // Use Node's resolver where available, with a deterministic stand-in on Node-less hosts.
         let node = if std::process::Command::new("node")
-            .args(["-e", CHECK_NODE])
+            .args(["-e", node::CHECK])
             .output()
             .is_ok_and(|output| output.status.success())
         {
@@ -453,7 +515,8 @@ mod tests {
             );
             dir.join("node")
         };
-        assert!(prepare(dir.clone(), &node, &dir.join("npm")).await.is_err());
+        let runtime = Node { node, npm: dir.join("npm") };
+        assert!(prepare(dir.clone(), async { Ok(runtime) }).await.is_err());
         assert_eq!(calls(dir), "install\n");
         assert!(dependency.join("index.js").exists());
     }
@@ -475,7 +538,7 @@ mod tests {
         assert!(connect(dir).await.unwrap_err().contains("Cannot start npm"));
         assert_clean(dir);
         fs::remove_file(dir.join("node")).unwrap();
-        assert_eq!(connect(dir).await.unwrap_err(), NODE_HINT);
+        assert_eq!(connect(dir).await.unwrap_err(), node::HINT);
     }
 
     #[tokio::test]
@@ -496,8 +559,7 @@ mod tests {
         script(&dir.join("npm"), "mkdir node_modules; sleep 60");
         let result = install(
             dir,
-            &dir.join("node"),
-            &dir.join("npm"),
+            async { Ok(stand_in(dir)) },
             Duration::from_millis(150),
         )
         .await;

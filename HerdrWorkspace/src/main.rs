@@ -55,6 +55,7 @@ mod gcal_oauth;
 mod gemini_agent;
 mod antigravity_agent;
 mod antigravity_reaper;
+mod git_tools;
 mod github_project;
 mod grok_import;
 mod group_forms;

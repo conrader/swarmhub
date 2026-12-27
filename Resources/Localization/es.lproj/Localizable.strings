@@ -416,6 +416,16 @@
 "Where should your bots run?" = "¿Dónde deben ejecutarse tus bots?";
 "Run here while your Mac is awake. Start here if you’re unsure." = "Se ejecutan aquí mientras tu Mac está activo. Empieza aquí si tienes dudas.";
 "Connect to a server you already run over SSH or Tailscale." = "Conéctate por SSH o Tailscale a un servidor que ya tienes.";
+"What you need first" = "Lo que necesitas primero";
+"Install Tailscale on this Mac and sign in." = "Instala Tailscale en este Mac e inicia sesión.";
+"Install Tailscale on %@ and sign in." = "Instala Tailscale en %@ e inicia sesión.";
+"Install Tailscale on your iPhone and sign in to the same account." = "Instala Tailscale en tu iPhone e inicia sesión con la misma cuenta.";
+"Turn on MagicDNS and HTTPS certificates in the Tailscale admin console." = "Activa MagicDNS y los certificados HTTPS en la consola de administración de Tailscale.";
+"Download Tailscale" = "Descargar Tailscale";
+"Get it for iPhone" = "Obtener para iPhone";
+"Open admin console" = "Abrir la consola";
+"Your iPhone needs the Tailscale app, signed in to the same account." = "Tu iPhone necesita la app Tailscale con la sesión iniciada en la misma cuenta.";
+"Not on Tailscale yet?" = "¿Aún no tienes Tailscale?";
 "Even on this Mac, your AI provider may receive messages and files you share. Its usage limits and charges may apply." = "Incluso en este Mac, tu proveedor de IA puede recibir los mensajes y archivos que compartas. Pueden aplicarse sus límites y cargos.";
 "Resume setup" = "Reanudar configuración";
 "Choose Connect to go on with the setup. Only your choice of computer was remembered." = "Elige Conectar para seguir con la configuración. Solo se recordó el equipo elegido.";
