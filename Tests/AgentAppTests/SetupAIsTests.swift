@@ -807,7 +807,10 @@ func savedWizardValidatesTheExplicitProviderAndAdditionalChoices(state: HerdrAIR
                 ["id": "opencode", "name": "OpenCode", "installed": true, "template": "swarmhub-opencode", "template_written": true, "how": ""] as [String: Any],
             ]] as [String: Any])
         case "/api/runtime-account/swarmhub-opencode":
-            return (200, connected.read().isEmpty ? ["state": "unreported", "needs_provider": true] as [String: Any] : ["state": "signed_in"])
+            let body: [String: Any] = connected.read().isEmpty
+                ? ["state": "unreported", "needs_provider": true]
+                : ["state": "signed_in"]
+            return (200, body)
         default: return (404, [:])
         }
     }
