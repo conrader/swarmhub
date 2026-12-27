@@ -2496,10 +2496,12 @@ impl Relay {
             refs: refs.clone(),
             only_empty,
             tab_index,
+            expected_origin: None,
         };
-        if let Err(why) = self.boxes.fill_password(&self.bot, preflight).await {
-            return tool_error(id, &why);
-        }
+        let expected_origin = match self.boxes.fill_password(&self.bot, preflight).await {
+            Ok(seen) => Some(seen.origin),
+            Err(why) => return tool_error(id, &why),
+        };
 
         // Save directly into Vault BEFORE filling the form (zero bot read grant created).
         let (entry_id, revision) = match vault.create_blind(history, &vault_name, password.clone()) {
@@ -2517,6 +2519,7 @@ impl Relay {
             refs,
             only_empty,
             tab_index,
+            expected_origin,
         };
         let outcome = match self.boxes.fill_password(&self.bot, fill_req).await {
             Ok(out) => out,
@@ -2585,10 +2588,12 @@ impl Relay {
             refs: refs.clone(),
             only_empty: false,
             tab_index,
+            expected_origin: None,
         };
-        if let Err(why) = self.boxes.fill_password(&self.bot, preflight).await {
-            return tool_error(id, &why);
-        }
+        let expected_origin = match self.boxes.fill_password(&self.bot, preflight).await {
+            Ok(seen) => Some(seen.origin),
+            Err(why) => return tool_error(id, &why),
+        };
 
         let secret = match vault.lookup_authorized_for_browser(
             history,
@@ -2609,6 +2614,7 @@ impl Relay {
             refs,
             only_empty: false,
             tab_index,
+            expected_origin,
         };
         let outcome = match self.boxes.fill_password(&self.bot, fill_req).await {
             Ok(out) => out,

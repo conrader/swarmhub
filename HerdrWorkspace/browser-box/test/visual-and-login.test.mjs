@@ -195,7 +195,7 @@ test("describeToolCall and formatFillSavedLoginResult produce clean atomic messa
   });
   assert.equal(res.isError, false);
   assert.match(res.text, /No visible password field/);
-  assert.match(res.text, /konrad@example\.com/);
+  assert.match(res.text, /alex@example\.com/);
 });
 
 test("end-to-end visual proxy + mcp-proxy: blind login, narration priority, and cursor injection", async () => {
@@ -267,7 +267,7 @@ test("end-to-end visual proxy + mcp-proxy: blind login, narration priority, and 
         } else if (expr.includes("hadValue")) {
           result = {
             result: {
-              value: pageState.hasPasswordField ? { ok: true, hadValue: false, x: 400, y: 300 } : { ok: false },
+              value: pageState.hasPasswordField ? { ok: true, origin: pageState.origin, hadValue: false, x: 400, y: 300 } : { ok: false },
             },
           };
         } else if (expr.includes("document.activeElement")) {
@@ -310,6 +310,11 @@ test("end-to-end visual proxy + mcp-proxy: blind login, narration priority, and 
         const msg = JSON.parse(line);
         if (msg.method === "tools/list") {
           process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "browser_click" }] } }) + "\\n");
+        } else if (msg.params?.name === "browser_tabs") {
+          fetch("http://127.0.0.1:" + process.argv[2] + "/json/list").then((r) => r.json()).then(([page]) => {
+            const text = "- 0: (current) [Sign in](" + page.url + ")";
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text }] } }) + "\\n");
+          });
         } else {
           process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "pw-ok:" + msg.params?.name }] } }) + "\\n");
         }
@@ -343,7 +348,7 @@ test("end-to-end visual proxy + mcp-proxy: blind login, narration priority, and 
 
   const child = startMcpProxy({
     command: process.execPath,
-    args: [fakePlaywright],
+    args: [fakePlaywright, String(chromePort)],
     controlPort: visual.controlPort,
     stdin: clientIn,
     stdout: clientOut,
@@ -379,7 +384,7 @@ test("end-to-end visual proxy + mcp-proxy: blind login, narration priority, and 
     const step1 = await rpc(3, "tools/call", { name: "browser_fill_saved_login", arguments: {} });
     const step1Text = step1.result.content[0].text;
     assert.match(step1Text, /No visible password field/);
-    assert.match(step1Text, /konrad@example\.com/);
+    assert.match(step1Text, /alex@example\.com/);
     assert.ok(!step1Text.includes(secretPassword), "password must NEVER appear in MCP output");
     assert.equal(pageState.insertedTexts.length, 0);
 
@@ -387,7 +392,7 @@ test("end-to-end visual proxy + mcp-proxy: blind login, narration priority, and 
     pageState.hasPasswordField = true;
     const step2 = await rpc(4, "tools/call", { name: "browser_fill_saved_login", arguments: {} });
     const step2Text = step2.result.content[0].text;
-    assert.match(step2Text, /Filled the saved password for konrad@example\.com/);
+    assert.match(step2Text, /Filled the saved password for alex@example\.com/);
     assert.ok(!step2Text.includes(secretPassword), "password must NEVER appear in MCP output");
     assert.deepEqual(pageState.insertedTexts, [secretPassword]);
 

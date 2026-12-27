@@ -156,7 +156,7 @@ function connectClientWs(port, urlPath) {
   });
 }
 
-async function createMockChromeServer({ pages = [], onEval = null, onCommand = null } = {}) {
+async function createMockChromeServer({ pages = [], onEval = null, onCommand = null, noReply = null } = {}) {
   const chromeReceived = [];
   const chromeWaiters = [];
   const socketsByUrl = new Map();
@@ -206,6 +206,7 @@ async function createMockChromeServer({ pages = [], onEval = null, onCommand = n
       if (typeof onCommand === "function") {
         onCommand(msg, urlPath, socket);
       }
+      if (noReply?.(msg)) return; // A page whose script blocks.
       let result = {};
       if (msg.method === "Runtime.evaluate" && typeof onEval === "function") {
         result = onEval(msg, urlPath) ?? {};
@@ -567,6 +568,8 @@ test("handleFillSavedLogin activates the target tab via Target.activateTarget an
     },
   ]);
 
+  let origin = "https://accounts.example.com";
+  let originWhenTyping = origin;
   const mockChrome = await createMockChromeServer({
     pages: [
       { id: "TAB0", type: "page", url: "https://other.example.com" },
@@ -578,8 +581,8 @@ test("handleFillSavedLogin activates the target tab via Target.activateTarget an
         return {
           result: {
             value: {
-              origin: "https://accounts.example.com",
-              href: "https://accounts.example.com/login",
+              origin,
+              href: `${origin}/login`,
               hasPasswordField: true,
               pwRect: { x: 200, y: 200 },
               userInputEmpty: false,
@@ -589,7 +592,7 @@ test("handleFillSavedLogin activates the target tab via Target.activateTarget an
         };
       }
       if (expr.includes("hadValue")) {
-        return { result: { value: { ok: true, hadValue: false, x: 200, y: 200 } } };
+        return { result: { value: { ok: true, origin: originWhenTyping, hadValue: false, x: 200, y: 200 } } };
       }
       if (expr.includes("document.activeElement")) {
         return { result: { value: true } };
@@ -607,8 +610,8 @@ test("handleFillSavedLogin activates the target tab via Target.activateTarget an
   });
 
   try {
-    const resp = await new Promise((resolve, reject) => {
-      const body = JSON.stringify({ tab: 1 });
+    const post = (request) => new Promise((resolve, reject) => {
+      const body = JSON.stringify(request);
       const req = http.request(
         {
           host: "127.0.0.1",
@@ -627,6 +630,8 @@ test("handleFillSavedLogin activates the target tab via Target.activateTarget an
       req.end(body);
     });
 
+    const listedTab = { index: 1, url: "https://accounts.example.com/login" };
+    const resp = await post({ listedTab });
     assert.equal(resp.ok, true);
     assert.equal(resp.filled, true);
 
@@ -638,10 +643,69 @@ test("handleFillSavedLogin activates the target tab via Target.activateTarget an
     );
     assert.ok(activateCall, "fill-saved-login must call Target.activateTarget on the target tab");
     assert.ok(bringCall, "fill-saved-login must call Page.bringToFront on the target tab");
+
+    // Nothing is typed into a guessed tab, nor into a page that moved to another site meanwhile.
+    mockChrome.chromeReceived.length = 0;
+    for (const guess of [{}, { tab: 1 }, { listedTab: { index: 1, url: "https://gone.example.com/" } }]) {
+      assert.equal((await post(guess)).ok, false, JSON.stringify(guess));
+    }
+    originWhenTyping = "https://other.example.net";
+    assert.equal((await post({ listedTab })).reason, "page_changed");
+    origin = "https://other.example.net";
+    assert.equal((await post({ listedTab })).reason, "page_changed");
+    assert.ok(!mockChrome.chromeReceived.some((e) => e.msg.method === "Input.insertText"), "nothing was typed");
   } finally {
     await visual.close();
     await mockChrome.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a hung background tab does not hold up the title list Playwright reads after every tool call", async () => {
+  const title = (id, sid) => [
+    id,
+    "Runtime.callFunctionOn",
+    { functionDeclaration: "(s, ...a) => s.evaluate(...a)", objectId: "u", arguments: [{ value: "() => document.title" }], returnByValue: true },
+    sid,
+  ];
+  let hung = true;
+  const mockChrome = await createMockChromeServer({
+    noReply: (msg) => hung && msg.sessionId === "S1" && msg.method === "Runtime.callFunctionOn",
+  });
+  const visual = await startVisualProxy({
+    upstreamPort: mockChrome.port, listenPort: 0, controlPort: 0, glideDelayMs: 0, titleTimeoutMs: 150,
+  });
+  const client = await connectClientWs(visual.cdpPort, "/devtools/browser/B1");
+  try {
+    for (const [sessionId, targetId] of [["S0", "T0"], ["S1", "T1"]]) {
+      mockChrome.emitFromChrome({
+        method: "Target.attachedToTarget",
+        params: { sessionId, targetInfo: { targetId, type: "page", url: `https://${targetId}.example` } },
+      });
+      await client.waitForEvent((m) => m.method === "Target.attachedToTarget" && m.params?.sessionId === sessionId);
+    }
+    const asked = () => mockChrome.chromeReceived.filter((e) => e.msg.sessionId === "S1" && e.msg.method === "Runtime.callFunctionOn").length;
+    const healthy = await client.send(...title(501, "S0"));
+    assert.deepEqual(healthy.result, {}, "a page that answers is passed on as it is");
+    const first = await client.send(...title(502, "S1"));
+    assert.equal(first.result.result.value, "(not responding)");
+    const since = Date.now();
+    assert.equal((await client.send(...title(503, "S1"))).result.result.value, "(not responding)");
+    assert.ok(Date.now() - since < 100, "the next read does not wait again");
+    assert.equal(asked(), 1, "a hung page is not asked twice");
+
+    // The page goes on: its late answer is kept for the title and not given to Playwright a second time.
+    hung = false;
+    mockChrome.emitFromChrome({ id: 502, sessionId: "S1", result: { result: { type: "string", value: "Awake" } } });
+    mockChrome.emitFromChrome({ method: "Test.after", params: {} });
+    await client.waitForEvent((m) => m.method === "Test.after");
+    assert.equal(client.received.filter((m) => m.id === 502).length, 1);
+    await client.send(...title(504, "S1"));
+    assert.equal(asked(), 2, "a page that is alive is asked again");
+  } finally {
+    client.close?.();
+    await visual.close();
+    await mockChrome.close();
   }
 });
 

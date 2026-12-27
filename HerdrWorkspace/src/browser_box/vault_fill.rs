@@ -170,6 +170,8 @@ pub(crate) struct PasswordFillRequest {
     /// Password + Confirm Password); if `false`, fills visible password inputs even if pre-populated.
     pub(crate) only_empty: bool,
     pub(crate) tab_index: Option<u64>,
+    /// The site the preflight saw. On any other one nothing is filled: the page moved on, or another tab was reached.
+    pub(crate) expected_origin: Option<String>,
 }
 
 impl std::fmt::Debug for PasswordFillRequest {
@@ -179,6 +181,7 @@ impl std::fmt::Debug for PasswordFillRequest {
             .field("refs", &self.refs)
             .field("only_empty", &self.only_empty)
             .field("tab_index", &self.tab_index)
+            .field("expected_origin", &self.expected_origin)
             .finish()
     }
 }
@@ -210,6 +213,7 @@ pub(crate) fn scrub_secret(text: &str, secret: &str) -> String {
 /// The expression catches all JS errors internally and NEVER returns or logs the secret value.
 pub(crate) fn password_fill_expression(req: &PasswordFillRequest) -> String {
     let refs_json = serde_json::to_string(&req.refs).unwrap_or_else(|_| "[]".to_string());
+    let expected_json = serde_json::to_string(&req.expected_origin).unwrap_or_else(|_| "\"\"".to_string());
     let only_empty_js = if req.only_empty { "true" } else { "false" };
     let secret_json = match &req.secret {
         Some(secret) => serde_json::to_string(secret)
@@ -225,6 +229,10 @@ pub(crate) fn password_fill_expression(req: &PasswordFillRequest) -> String {
     const _origin = String(window.location && window.location.origin || '');
     if ((_proto !== 'http:' && _proto !== 'https:') || !_origin || _origin === 'null') {{
       return {{ ok: false, reason: 'unsupported_origin', origin: _origin, filledCount: 0 }};
+    }}
+    const _expected = {expected_json};
+    if (_expected !== null && _origin !== _expected) {{
+      return {{ ok: false, reason: 'origin_changed', detail: _expected, origin: _origin, filledCount: 0 }};
     }}
     function _isVisible(el) {{
       if (!el || el.nodeType !== 1 || el.disabled || el.readOnly) return false;
@@ -391,6 +399,9 @@ pub(crate) fn parse_fill_result(val: &Value) -> Result<PasswordFillOutcome, Stri
         "unsupported_origin" => {
             "Passwords can only be filled on http:// or https:// pages.".to_string()
         }
+        "origin_changed" => {
+            format!("The tab is on {origin} now, not on {detail}, so nothing was filled. Check the page, then try again.")
+        }
         "no_password_field" => {
             format!(
                 "No visible password input (<input type=\"password\">) was found on {origin}. Navigate to the password step first."
@@ -525,6 +536,7 @@ mod tests {
             refs: vec!["#pw".into()],
             only_empty: true,
             tab_index: None,
+            expected_origin: None,
         };
         let dbg = format!("{req:?}");
         assert!(!dbg.contains("SuperSecretPw!99"), "{dbg}");
@@ -538,6 +550,32 @@ mod tests {
         let cleaned = scrub_secret(&msg, secret);
         assert!(!cleaned.contains("ecret"), "{cleaned}");
         assert!(cleaned.contains(super::super::secrets::MASK), "{cleaned}");
+    }
+
+    #[test]
+    fn a_fill_is_locked_to_the_site_the_preflight_saw() {
+        let mut req = PasswordFillRequest {
+            secret: Some("SuperSecretPw!99".into()),
+            refs: vec![],
+            only_empty: false,
+            tab_index: None,
+            expected_origin: Some("https://accounts.example.com".into()),
+        };
+        let locked = password_fill_expression(&req);
+        let check = locked.find("const _expected = \"https://accounts.example.com\";").expect("the site is checked");
+        assert!(check < locked.find("SuperSecretPw!99").unwrap(), "before the secret is used");
+        req.expected_origin = None;
+        assert!(password_fill_expression(&req).contains("const _expected = null;"));
+
+        let err = parse_fill_result(&serde_json::json!({
+            "ok": false,
+            "reason": "origin_changed",
+            "detail": "https://accounts.example.com",
+            "origin": "https://other.example.net",
+            "filledCount": 0
+        }))
+        .unwrap_err();
+        assert!(err.contains("https://other.example.net") && err.contains("nothing was filled"), "{err}");
     }
 
     #[test]
