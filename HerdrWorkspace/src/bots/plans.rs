@@ -3,9 +3,10 @@
 //! - A planned check-in brings a bot back to something: once ("in 30 minutes") or again and again ("every
 //!   weekday at 9"). It fires on the server, so no app has to be connected, and the bot's agent is started if it
 //!   is not running. A bot's check-ins fire at least `checkin_gap_seconds` apart and a bot has at most
-//!   `checkins_per_bot` planned. A one-off always leaves its outcome in the bot's history: what the bot said,
-//!   or a line that it did not answer. A recurring one that answers that there is nothing to report leaves
-//!   nothing.
+//!   `checkins_per_bot` planned. One that comes due while the bot's agent is in a turn is typed when that turn
+//!   ends, however long it takes, as long as the turn gets on. A one-off always leaves its outcome in the bot's
+//!   history: what the bot said, or a line that it did not answer. A recurring one that answers that there is
+//!   nothing to report leaves nothing.
 //! - A promise is "I will do or report X by T". Done closes it. Overdue, it is raised with the bot once; if it
 //!   is still open after `promise_grace_seconds`, the person gets a notice.
 //! - A flag is something the main bot is told about, once: at most one note per `initiative_seconds`, and only

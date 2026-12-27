@@ -1175,6 +1175,129 @@ mod job_delivery {
         assert_eq!(notices, 0);
     }
 
+    /// A one-off check-in of `OWNER` that came due now, 20 minutes into its agent's turn: its outbox row.
+    fn checkin_due(w: &Workspace, db: &Connection) -> i64 {
+        db.execute("UPDATE journal SET at_ms=at_ms-1200000", []).unwrap();
+        let (set, now) = (bots::Settings::default(), history::now());
+        let bot = bots::one(db, OWNER).unwrap().unwrap();
+        bots::testing::at(&w.history, now - 120_000, &set, |ctx| {
+            bots::plans::plan(ctx, &bot, &bots::plans::When::In { seconds: 60 }, "Check the deploy.", "bot")
+        })
+        .unwrap();
+        assert_eq!(bots::testing::at(&w.history, now, &set, bots::plans::fire_due), 1);
+        db.query_row("SELECT id FROM bot_outbox WHERE cause='checkin'", [], |r| r.get(0)).unwrap()
+    }
+
+    /// Moves the check-in and its deliveries back in time, as if `minutes` went by.
+    fn minutes_pass(db: &Connection, minutes: i64) {
+        let ms = minutes * 60_000;
+        db.execute("UPDATE bot_outbox SET created_ms=created_ms-?1,give_up_ms=give_up_ms-?1", [ms]).unwrap();
+        db.execute("UPDATE bot_checkins SET last_fired_ms=last_fired_ms-?1", [ms]).unwrap();
+    }
+
+    /// Runs the clocks that end a check-in: how many deliveries were given up and how many got no answer.
+    fn checkin_clocks(w: &Workspace) -> (usize, usize) {
+        (
+            bots::write(&w.history, bots::rules::give_up).unwrap(),
+            bots::write(&w.history, bots::plans::unanswered).unwrap(),
+        )
+    }
+
+    /// What the person and the main bot were told about check-ins that got no answer.
+    fn checkin_alarms(db: &Connection) -> (i64, i64) {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM bot_history WHERE code='checkin_unanswered'),
+                    (SELECT count(*) FROM bot_flags WHERE kind='checkin')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    /// Two check-ins of a bot in the middle of a long turn were reported after 20 minutes as "got no answer, also
+    /// on a second try", while the bot worked and replied all along. They wait for the end of the turn.
+    #[tokio::test]
+    async fn a_checkin_waits_out_a_long_turn_that_gets_on_and_is_typed_when_it_ends() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let mut agent = session(&w.history, OWNER, "t1", 1, "working");
+        core.agents(vec![agent.clone()]);
+        let row = checkin_due(&w, &db);
+        for doing in ["Reading the queue", "Running the tests", "Editing the parser", "Writing the summary"] {
+            core.screen(doing);
+            observe(&w).await;
+            drain(&w).await;
+            minutes_pass(&db, 9);
+            assert_eq!(checkin_clocks(&w), (0, 0), "{doing}");
+        }
+        assert!(core.writes().is_empty(), "nothing is typed into the running turn");
+
+        core.screen(">");
+        agent["status"]["state"] = json!("idle");
+        core.agents(vec![agent]);
+        observe(&w).await;
+        drain(&w).await;
+        assert_eq!(core.writes().len(), 1);
+        let text = core.writes()[0]["text"].as_str().unwrap().to_owned();
+        assert!(text.contains("Check the deploy.") && !text.contains("Second try"), "{text}");
+        let state: String = db.query_row("SELECT state FROM bot_outbox WHERE id=?", [row], |r| r.get(0)).unwrap();
+        assert_eq!(state, "typed");
+        assert_eq!(checkin_clocks(&w), (0, 0));
+        assert_eq!(checkin_alarms(&db), (0, 0));
+    }
+
+    /// An agent that says it works while only its spinner and timer move is stuck: two delivery windows after the
+    /// check-in came due, the person and the main bot are told, as for one that cannot be reached.
+    #[tokio::test]
+    async fn a_checkin_of_an_agent_that_hangs_in_its_turn_is_still_reported_as_not_delivered() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        core.agents(vec![session(&w.history, OWNER, "t1", 1, "working")]);
+        core.screen("⠋ Thinking (1200s · 3.1k tokens)");
+        checkin_due(&w, &db);
+        for (told, screen) in [(0, "⠙ Thinking (1740s · 3.1k tokens)"), (1, "⠹ Thinking (2340s · 3.1k tokens)")] {
+            observe(&w).await;
+            drain(&w).await;
+            minutes_pass(&db, 9);
+            assert_eq!(checkin_clocks(&w), (0, 0));
+            core.screen(screen);
+            observe(&w).await;
+            minutes_pass(&db, 1);
+            assert_eq!(checkin_clocks(&w), (1, 1));
+            assert_eq!(checkin_alarms(&db), (told, told), "the first miss is tried once more");
+        }
+        assert!(core.writes().is_empty());
+        let outcome: String = db.query_row("SELECT last_outcome FROM bot_checkins", [], |r| r.get(0)).unwrap();
+        assert_eq!(outcome, "not_delivered");
+        let line: String = db
+            .query_row("SELECT text FROM bot_history WHERE code='checkin_unanswered'", [], |r| r.get(0))
+            .unwrap();
+        assert!(line.contains("did not reach") && line.contains("also on a second try"), "{line}");
+    }
+
+    /// A turn that SwarmHub started takes other bots' messages while it runs, but not a check-in: its time to answer
+    /// would run while the bot is still busy with something else.
+    #[tokio::test]
+    async fn a_checkin_is_not_typed_into_a_running_background_turn() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let mut agent = session(&w.history, OWNER, "t1", 1, "idle");
+        core.agents(vec![agent.clone()]);
+        queue_outcome(&db, OWNER, "helper result", history::now());
+        drain(&w).await;
+        assert_eq!(core.writes().len(), 1, "the helper's result starts a turn");
+        checkin_due(&w, &db);
+        observe(&w).await;
+        drain(&w).await;
+        assert_eq!(core.writes().len(), 1);
+        agent["status"]["state"] = json!("done");
+        core.agents(vec![agent]);
+        observe(&w).await;
+        drain(&w).await;
+        assert_eq!(core.writes().len(), 2);
+        assert!(core.writes()[1]["text"].as_str().unwrap().contains("Check the deploy."));
+    }
+
     /// RunStage, 4 Dec: two helper results "could not be typed into its agent" because it stayed busy for the
     /// whole 30-minute window. A result is never dropped for that: it waits as a quiet note for the bot's next turn
     /// or its next idle moment, and only a week later is it given up, with a note in the bot's chat.

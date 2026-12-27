@@ -435,6 +435,12 @@ impl Activity {
         Some(HelperActivity { label: sidebar_label(&call.tool, call.detail.as_deref()), running: !call.finished })
     }
 
+    /// The newest call of `key` and when one of its calls last ended: both change as the launch works.
+    pub(crate) fn latest(&self, key: &str) -> Option<(u64, Option<u64>)> {
+        let calls = self.sessions.get(key)?;
+        Some((calls.last()?.seq, calls.iter().filter_map(|call| call.completed_ms).max()))
+    }
+
     /// The whole commands of the shell calls of `key` that have not ended, newest last.
     pub(crate) fn open_commands(&self, key: &str) -> Vec<(u64, String)> {
         self.sessions.get(key).map_or_else(Vec::new, |calls| {
