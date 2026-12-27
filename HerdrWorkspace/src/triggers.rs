@@ -594,7 +594,30 @@ const KEEP_IGNORED_MS: i64 = 7 * DAY_MS;
 /// Events one `trigger_events` call shows.
 const EVENTS_PAGE: usize = 50;
 
-/// Fires an internal watcher event through the normal per-owner batch and daily turn cap.
+/// What became of a recorded event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recorded {
+    /// It goes to the owner: now, or once its window or the daily turn cap lets it.
+    Kept(i64),
+    /// A duplicate or a stale replay: recorded as `suppressed`, no turn.
+    Suppressed(i64),
+    /// The trigger is paused or its circuit is open: the event waits until the trigger runs again (`release_paused`).
+    Paused(i64),
+}
+
+impl Recorded {
+    /// (event ID, whether it goes to the owner without anything else happening first).
+    fn answer(self) -> (i64, bool) {
+        match self {
+            Self::Kept(id) => (id, true),
+            Self::Suppressed(id) | Self::Paused(id) => (id, false),
+        }
+    }
+}
+
+/// Fires an internal watcher event through the normal per-owner batch and daily turn cap. Returns (event ID,
+/// whether it goes to the owner now): false for a duplicate, and for an event of a paused trigger, which is kept
+/// until the trigger runs again. `None` when there is no such trigger.
 pub(crate) fn fire_event(
     ctx: &Ctx<'_>,
     trigger_id: i64,
@@ -606,11 +629,11 @@ pub(crate) fn fire_event(
     let Some(trigger) = one(ctx.db, trigger_id)? else {
         return Ok(None);
     };
-    record_event(ctx, &trigger, dedupe_key, severity, summary, payload, None)
+    Ok(Some(record_event(ctx, &trigger, dedupe_key, severity, summary, payload, None)?.answer()))
 }
 
-/// Returns (event ID, kept) for each recorded event. Verified sb-codejob webhooks supply the
-/// original body for the clock check. Only the redacted payload is written to history.
+/// Records an event of `trigger`, always: no event is dropped without a row. Verified sb-codejob webhooks supply
+/// the original body for the clock check. Only the redacted payload is written to history.
 fn record_event(
     ctx: &Ctx<'_>,
     trigger: &Trigger,
@@ -619,10 +642,7 @@ fn record_event(
     summary: &str,
     payload: &Value,
     codejob: Option<&Value>,
-) -> rusqlite::Result<Option<(i64, bool)>> {
-    if !trigger.enabled || trigger.circuit_open {
-        return Ok(None);
-    }
+) -> rusqlite::Result<Recorded> {
     let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
     let severity = match severity {
         "clean" | "normal" | "urgent" => severity,
@@ -646,7 +666,7 @@ fn record_event(
             params![trigger.id, dedupe_key, severity, summary, payload_str, ctx.now, reason],
             |row| row.get(0),
         )?;
-        return Ok(Some((id, false)));
+        return Ok(Recorded::Suppressed(id));
     }
 
     let event_id: i64 = ctx.db.query_row(
@@ -655,18 +675,23 @@ fn record_event(
         params![trigger.id, dedupe_key, severity, summary, payload_str, ctx.now],
         |row| row.get(0),
     )?;
+    if !trigger.enabled || trigger.circuit_open {
+        // Kept like the events of a sleeping owner, under the same keep limits. It costs no turn and goes nowhere
+        // yet: `release_paused` sends it on.
+        ctx.db.execute("INSERT INTO trigger_event_batches(event) VALUES (?1)", [event_id])?;
+        ctx.db.execute("UPDATE trigger_events SET outcome_summary=?2 WHERE id=?1", params![event_id, PAUSED])?;
+        prune_waiting(ctx, trigger.id)?;
+        return Ok(Recorded::Paused(event_id));
+    }
     // Every inbound message goes on the message board. A failure there leaves the delivery below as it is.
     let board = crate::bots::board::inbound::mode(ctx.db).unwrap_or_default();
     let on_board = |mode| {
         crate::bots::board::inbound::on_event(ctx, mode, trigger, event_id, dedupe_key, severity, summary, payload)
     };
     if board == crate::bots::board::inbound::Mode::Only && on_board(board) {
-        ctx.db.execute(
-            "UPDATE trigger_events SET state='remediated',outcome_summary='On the message board, which delivers it.' WHERE id=?1",
-            [event_id],
-        )?;
+        ctx.db.execute(BOARD_DELIVERS, [event_id])?;
         ctx.db.execute("UPDATE triggers SET last_fired_ms=?2,updated_ms=?2 WHERE id=?1", params![trigger.id, ctx.now])?;
-        return Ok(Some((event_id, true)));
+        return Ok(Recorded::Kept(event_id));
     }
     ctx.db.execute("INSERT INTO trigger_event_batches(event) VALUES (?1)", [event_id])?;
     ctx.db.execute(
@@ -676,11 +701,27 @@ fn record_event(
     let steer = event_steers(&trigger.config, payload);
     let _ = crate::bots::missions::reset_backoff(ctx.db, &trigger.owner_bot, ctx.now);
     if codejob.is_some() && !steer && codejob::hold_follower(ctx, trigger.id, event_id)? {
-        return Ok(Some((event_id, true)));
+        return Ok(Recorded::Kept(event_id));
     }
     prune_waiting(ctx, trigger.id)?;
     codejob::release(ctx, Some(&trigger.owner_bot))?;
     wake_owner(ctx, &trigger.owner_bot)?;
+    say_why_it_waits(ctx, trigger, event_id, severity, payload)?;
+    // Beside: last, so nothing of the present delivery waits for it or changes with it.
+    if board == crate::bots::board::inbound::Mode::Beside {
+        on_board(board);
+    }
+    Ok(Recorded::Kept(event_id))
+}
+
+/// After `wake_owner`: an event that no wake carries yet says what it waits for, the quiet period or the daily cap.
+fn say_why_it_waits(
+    ctx: &Ctx<'_>,
+    trigger: &Trigger,
+    event_id: i64,
+    severity: &str,
+    payload: &Value,
+) -> rusqlite::Result<()> {
     let waits: bool = ctx.db.query_row(
         "SELECT batch IS NULL FROM trigger_event_batches WHERE event=?1",
         [event_id],
@@ -688,7 +729,7 @@ fn record_event(
     )?;
     if waits {
         let quiet = Quiet::load(ctx.db)?;
-        let held = !steer
+        let held = !event_steers(&trigger.config, payload)
             && severity != "urgent"
             && payload.get(QUIET) == Some(&Value::Bool(true))
             && in_quiet_window(ctx, &quiet, &trigger.owner_bot, trigger.id)?;
@@ -702,11 +743,69 @@ fn record_event(
         };
         ctx.db.execute("UPDATE trigger_events SET outcome_summary=?2 WHERE id=?1", params![event_id, why])?;
     }
-    // Beside: last, so nothing of the present delivery waits for it or changes with it.
-    if board == crate::bots::board::inbound::Mode::Beside {
-        on_board(board);
+    Ok(())
+}
+
+/// The triggers that run again and still have events kept from their pause (`?1`: `PAUSED`).
+pub(crate) const RUNNING_AGAIN: &str =
+    "SELECT DISTINCT t.id FROM trigger_event_batches b CROSS JOIN trigger_events e ON e.id=b.event CROSS JOIN triggers t ON t.id=e.trigger_id
+             WHERE b.delivered_ms IS NULL AND b.batch IS NULL AND e.state='dispatched' AND e.outcome_summary=?1
+               AND t.enabled AND NOT t.circuit_open ORDER BY t.id";
+
+/// Clock step: the events kept while their trigger was paused go on once it runs again, as they would have when
+/// they came: on the message board, and to the owner under the daily turn cap, as one batch. Returns how many new
+/// wakes it wrote.
+fn release_paused(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
+    use crate::bots::board::inbound::{self, Mode};
+    let triggers: Vec<i64> = ctx
+        .db
+        .prepare_cached(RUNNING_AGAIN)?
+        .query_map([PAUSED], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    if triggers.is_empty() {
+        return Ok(0);
     }
-    Ok(Some((event_id, true)))
+    let board = inbound::mode(ctx.db).unwrap_or_default();
+    let on_board = |trigger: &Trigger, event: &TriggerEvent| {
+        inbound::on_event(
+            ctx, board, trigger, event.id, &event.dedupe_key, &event.severity, &event.summary, &event.payload,
+        )
+    };
+    let mut owners = BTreeSet::new();
+    let mut released = Vec::new();
+    for id in triggers {
+        let Some(trigger) = one(ctx.db, id)? else { continue };
+        let kept: Vec<TriggerEvent> = ctx
+            .db
+            .prepare_cached(&format!(
+                "SELECT {EVENT_COLS} FROM trigger_events WHERE trigger_id=?1 AND state='dispatched' AND outcome_summary=?2 ORDER BY id"
+            ))?
+            .query_map(params![id, PAUSED], read_event)?
+            .collect::<Result<_, _>>()?;
+        for event in kept {
+            if board == Mode::Only && on_board(&trigger, &event) {
+                ctx.db.execute(BOARD_DELIVERS, [event.id])?;
+                ctx.db.execute("DELETE FROM trigger_event_batches WHERE event=?1", [event.id])?;
+                continue;
+            }
+            ctx.db.execute("UPDATE trigger_events SET outcome_summary='' WHERE id=?1", [event.id])?;
+            released.push((trigger.clone(), event));
+        }
+        ctx.db.execute("UPDATE triggers SET last_fired_ms=?2,updated_ms=?2 WHERE id=?1", params![id, ctx.now])?;
+        let _ = crate::bots::missions::reset_backoff(ctx.db, &trigger.owner_bot, ctx.now);
+        owners.insert(trigger.owner_bot);
+    }
+    let mut written = 0;
+    for owner in owners {
+        written += wake_owner(ctx, &owner)?;
+    }
+    for (trigger, event) in &released {
+        say_why_it_waits(ctx, trigger, event.id, &event.severity, &event.payload)?;
+        if board == Mode::Beside {
+            on_board(trigger, event);
+        }
+    }
+    Ok(written)
 }
 
 /// Test helper that dispatches one webhook event through `record_event`.
@@ -719,7 +818,7 @@ pub(crate) fn fire_webhook_for_test(
     summary: &str,
 ) -> rusqlite::Result<Option<(i64, bool)>> {
     let trigger = one(ctx.db, trigger_id)?.expect("trigger exists");
-    record_event(ctx, &trigger, dedupe_key, severity, summary, &serde_json::json!({}), None)
+    Ok(Some(record_event(ctx, &trigger, dedupe_key, severity, summary, &serde_json::json!({}), None)?.answer()))
 }
 
 /// Over `trigger_event_batches b`: the event is in a wake the owner may have seen, one that is being typed, was
@@ -832,12 +931,33 @@ fn waiting_steer_wakes(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Vec<(i64,
     Ok(wakes)
 }
 
+/// The outcome text of an event that came while its trigger was paused or its circuit was open, until
+/// `release_paused` sends it on. A macro, so that the SQL below can name it.
+macro_rules! paused_text {
+    () => {
+        "The trigger is paused: this event is kept and goes to the owner once the trigger runs again."
+    };
+}
+pub(crate) const PAUSED: &str = paused_text!();
+/// Over `trigger_events e`: the event is not kept for a paused trigger. One that is counts as no new or urgent work.
+pub(crate) const NOT_PAUSED: &str = concat!("e.outcome_summary!='", paused_text!(), "'");
+
+/// The message board delivers this event, not a wake of its trigger.
+const BOARD_DELIVERS: &str =
+    "UPDATE trigger_events SET state='remediated',outcome_summary='On the message board, which delivers it.' WHERE id=?1";
+
 /// Over `trigger_events e` joined to `trigger_event_batches b`: the owner's (`?1`) waiting events that no live wake
 /// carries: new ones, ones past the cap, and ones whose wake surely was not typed. Events of a wake that may have
-/// been typed are not sent again (as with any delivery whose receipt is uncertain).
-const LOOSE: &str = "e.trigger_id IN (SELECT id FROM triggers WHERE owner_bot=?1)
+/// been typed are not sent again (as with any delivery whose receipt is uncertain), and those kept for a paused
+/// trigger are left to `release_paused`.
+const LOOSE: &str = concat!(
+    "e.trigger_id IN (SELECT id FROM triggers WHERE owner_bot=?1)
     AND b.delivered_ms IS NULL AND EXISTS (SELECT 1 FROM trigger_loose_events loose WHERE loose.event=b.event)
-    AND NOT EXISTS (SELECT 1 FROM trigger_codejob_events j WHERE j.event=b.event AND j.window_delivery)";
+    AND NOT EXISTS (SELECT 1 FROM trigger_codejob_events j WHERE j.event=b.event AND j.window_delivery)
+    AND e.outcome_summary!='",
+    paused_text!(),
+    "'"
+);
 
 /// The top-level field of a delivery body that asks for the quiet period (a JSON `true`).
 const QUIET: &str = "quiet";
@@ -1071,10 +1191,10 @@ pub(crate) const WAITING_BATCHES: &str =
              WHERE e.state='dispatched' AND b.delivered_ms IS NULL";
 
 /// Clock step: drops waiting events past the keep limits, and starts a wake for owners whose waiting events
-/// had to wait (for the daily cap, or because their wake could not be typed an hour or more ago), once a
-/// trigger of theirs is under its cap again. Returns how many new wakes it wrote.
+/// had to wait (for the daily cap, because their trigger was paused, or because their wake could not be typed an
+/// hour or more ago), once a trigger of theirs is under its cap again. Returns how many new wakes it wrote.
 pub(crate) fn release_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
-    let mut written = codejob::release(ctx, None)?;
+    let mut written = codejob::release(ctx, None)? + release_paused(ctx)?;
     let waiting: Vec<(i64, String)> = ctx
         .db
         .prepare_cached(
@@ -2079,8 +2199,10 @@ fn clamp_poll(kind: &str, secs: i64) -> i64 {
         _ => secs.clamp(10, 86_400),
     }
 }
+/// The highest cooldown, in seconds: a day. 0 turns the check for repeated events off.
+const COOLDOWN_MAX_SECS: i64 = 86_400;
 fn clamp_cooldown(secs: i64) -> i64 {
-    secs.clamp(0, 86_400)
+    secs.clamp(0, COOLDOWN_MAX_SECS)
 }
 fn clamp_max_failures(n: i64) -> i64 {
     n.clamp(1, 10)
@@ -2097,8 +2219,10 @@ pub(crate) fn limits_problem(req: &TriggerLimits) -> Option<String> {
     daily_cap_problem(req.daily_action_cap).map(str::to_owned)
 }
 
+/// The highest daily cap, in turns.
+const DAILY_CAP_MAX: i64 = 500;
 fn clamp_daily_cap(n: i64) -> i64 {
-    n.clamp(1, 500)
+    n.clamp(1, DAILY_CAP_MAX)
 }
 
 /// Optional new limits (and steer toggle) for an existing trigger; omitted fields stay as they are.
@@ -2139,6 +2263,55 @@ pub(crate) fn set_limits(db: &Connection, id: i64, req: &TriggerLimits, now_ms: 
         params![id, poll, cooldown, failures, cap, config_json, now_ms],
     )?;
     one(db, id)
+}
+
+/// `trigger_limits` and `bot trigger-limits ID …`: any bot sees a trigger's daily turn cap and cooldown; its owner and
+/// the main bot change them, as with `remote::set_by_bot`. A value out of bounds is refused and changes nothing: a
+/// bot that asks for more than it gets should know. (`create` and the app's `/limits` lower it to the highest.)
+pub(crate) fn set_limits_by_bot(
+    ctx: &Ctx<'_>,
+    bot: &bots::Bot,
+    id: i64,
+    daily_action_cap: Option<i64>,
+    cooldown_secs: Option<i64>,
+) -> rusqlite::Result<Result<String, String>> {
+    let Some(trigger) = one(ctx.db, id)? else {
+        return Ok(Err(format!("There is no trigger #{id}.")));
+    };
+    let name = notes::line(&trigger.name);
+    let limits = |t: &Trigger| format!("daily_action_cap {} (turns a day), cooldown_secs {}", t.daily_action_cap, t.cooldown_secs);
+    if daily_action_cap.is_none() && cooldown_secs.is_none() {
+        return Ok(Ok(format!("Trigger #{id} \"{name}\": {}.", limits(&trigger))));
+    }
+    if !bot.main && trigger.owner_bot != bot.id {
+        return Ok(Err(format!(
+            "Only the main bot or {}, the owner of trigger #{id}, can change this.",
+            trigger.owner_name
+        )));
+    }
+    if let Some(why) = daily_cap_problem(daily_action_cap) {
+        return Ok(Err(why.into()));
+    }
+    if daily_action_cap.is_some_and(|cap| cap > DAILY_CAP_MAX) {
+        return Ok(Err(format!("daily_action_cap must be at most {DAILY_CAP_MAX} turns a day.")));
+    }
+    if cooldown_secs.is_some_and(|secs| !(0..=COOLDOWN_MAX_SECS).contains(&secs)) {
+        return Ok(Err(format!("cooldown_secs must be from 0 to {COOLDOWN_MAX_SECS} seconds.")));
+    }
+    let wanted = TriggerLimits { daily_action_cap, cooldown_secs, ..TriggerLimits::default() };
+    let same = daily_action_cap.is_none_or(|cap| cap == trigger.daily_action_cap)
+        && cooldown_secs.is_none_or(|secs| secs == trigger.cooldown_secs);
+    if same {
+        return Ok(Ok(format!("Trigger #{id} \"{name}\" already has {}. Nothing changed.", limits(&trigger))));
+    }
+    let Some(changed) = set_limits(ctx.db, id, &wanted, ctx.now)? else {
+        return Ok(Err(format!("There is no trigger #{id}.")));
+    };
+    Ok(Ok(format!(
+        "Trigger #{id} \"{name}\" now has {}. Before: {}. Its other settings are unchanged.",
+        limits(&changed),
+        limits(&trigger)
+    )))
 }
 
 /// Toggles `"steer"` in a trigger's config JSON in place, preserving all other config fields
@@ -2250,6 +2423,10 @@ async fn api_enabled(State(w): State<Workspace>, Path(id): Path<i64>, bytes: Byt
     if changed == 0 {
         return StatusCode::NOT_FOUND.into_response();
     }
+    if req.enabled {
+        // The clock sends on what came while it was paused.
+        bots::desk::kick();
+    }
     match one(&db, id) {
         Ok(Some(t)) => Json(json!({"trigger": t})).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -2349,7 +2526,10 @@ async fn api_reset(State(w): State<Workspace>, Path(id): Path<i64>) -> Response 
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     match reset_circuit(&db, id, now()) {
-        Ok(Some(t)) => Json(json!({"trigger": t})).into_response(),
+        Ok(Some(t)) => {
+            bots::desk::kick();
+            Json(json!({"trigger": t})).into_response()
+        }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -2384,8 +2564,10 @@ pub(crate) enum Hooked {
     FilteredOut,
     /// It came from a source the trigger does not accept: recorded as `ignored`, no turn and no note.
     Ignored(i64),
-    /// It went to `fire_event`.
+    /// It was recorded: (event ID, whether it goes to the owner). `None`: the trigger was deleted meanwhile.
     Fired(Option<(i64, bool)>),
+    /// The trigger is paused or its circuit is open: the event is stored and goes to the owner once it runs again.
+    Paused(i64),
 }
 
 /// Runs a verified webhook delivery through the trigger's filters and accepted sources, then fires it.
@@ -2407,7 +2589,8 @@ pub(crate) fn receive_webhook(
     let redacted = webhooks::redacted_json(raw);
     let (dedupe_key, severity, summary) = webhooks::parse_event(headers, &redacted);
     let source = webhooks::event_source(&redacted, &summary);
-    if trigger.enabled && !trigger.circuit_open && !webhooks::source_accepted(&config, source.as_deref()) {
+    // Also while the trigger is paused: such an event is not kept for the owner.
+    if !webhooks::source_accepted(&config, source.as_deref()) {
         let why = format!(
             "Ignored: source \"{}\" is not in this trigger's accept_sources.",
             plans::one_line(source.as_deref().unwrap_or("none given"), 80)
@@ -2443,11 +2626,18 @@ pub(crate) fn receive_webhook(
         return Ok(Hooked::Ignored(id));
     }
     let codejob = source.as_deref().is_some_and(webhooks::is_codejob_source);
-    Ok(Hooked::Fired(record_event(
+    let recorded = record_event(
         ctx, &trigger, &dedupe_key, severity, &summary, &redacted, codejob.then_some(raw),
-    )?))
+    )?;
+    Ok(match recorded {
+        Recorded::Paused(id) => Hooked::Paused(id),
+        kept_or_suppressed => Hooked::Fired(Some(kept_or_suppressed.answer())),
+    })
 }
 
+/// A webhook delivery's answer. A 2xx means that nothing is lost: the event is stored, or the trigger's own settings
+/// (`filters`, `accept_sources`) leave it out. An event for a paused trigger is stored and answered 202 with
+/// `"held": true`, so its sender need not try again.
 async fn webhook_ingress(
     State(w): State<Workspace>,
     Path(id): Path<i64>,
@@ -2478,6 +2668,17 @@ async fn webhook_ingress(
     let result = match bots::write(&w.history, |ctx| receive_webhook(ctx, &trigger, &headers, &raw)) {
         Ok(Hooked::Fired(fired)) => Ok(fired),
         Err(error) => Err(error),
+        Ok(Hooked::Paused(_)) if teams => {
+            return Json(json!({"type": "message", "text": "This trigger is paused. Your message is kept until it runs again."}))
+                .into_response();
+        }
+        Ok(Hooked::Paused(event_id)) => {
+            return (
+                StatusCode::ACCEPTED,
+                Json(json!({"event_id": event_id, "dispatched": false, "held": true, "reason": "trigger_paused_or_circuit_open"})),
+            )
+                .into_response();
+        }
         // Like a successful delivery to the sender, so it does not retry; nothing runs.
         Ok(Hooked::FilteredOut | Hooked::Ignored(_)) if teams => {
             return Json(json!({"type": "message", "text": "Not something this trigger watches."}))
@@ -2503,7 +2704,7 @@ async fn webhook_ingress(
         let text = match outcome {
             Some((_, true)) => format!("{} is on it.", trigger.owner_name),
             Some((_, false)) => "Already being handled.".to_owned(),
-            None => "This trigger is paused.".to_owned(),
+            None => "This trigger no longer exists.".to_owned(),
         };
         if matches!(outcome, Some((_, true))) {
             bots::desk::kick();
@@ -2523,11 +2724,8 @@ async fn webhook_ingress(
                 .unwrap_or_else(|| json!({"event_id": event_id, "dispatched": dispatched}));
             (StatusCode::ACCEPTED, Json(answer)).into_response()
         }
-        Ok(None) => (
-            StatusCode::ACCEPTED,
-            Json(json!({"dispatched": false, "reason": "trigger_paused_or_circuit_open"})),
-        )
-            .into_response(),
+        // Deleted between the signature check and the write: nothing is stored, so it is no 202.
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -2729,11 +2927,14 @@ mod tests {
         let tripped = one(&history.db().unwrap(), trigger.id).unwrap().unwrap();
         assert!(tripped.circuit_open);
 
-        // Further events while circuit is open are ignored (0 tokens!).
-        let blocked = testing::at(&history, T0 + 900_000, &set, |ctx| {
+        // Further events while the circuit is open start no turn (0 tokens!); they are kept until the reset.
+        let (blocked, dispatched_blocked) = testing::at(&history, T0 + 900_000, &set, |ctx| {
             fire_event(ctx, trigger.id, "new-key", "urgent", "Another crash", &json!({}))
-        });
-        assert!(blocked.is_none());
+        })
+        .unwrap();
+        assert!(!dispatched_blocked);
+        let stored = events(&history.db().unwrap(), trigger.id, 1).unwrap().remove(0);
+        assert_eq!((stored.id, stored.batch, stored.outcome_summary.as_str()), (blocked, None, PAUSED));
 
         // Manual reset clears breaker; subsequent remediated event resets counter & logs cleanly.
         let restored = reset_circuit(&history.db().unwrap(), trigger.id, T0 + 950_000)
@@ -2803,6 +3004,212 @@ mod tests {
 
     fn tick(history: &crate::history::History, at: i64) {
         testing::at(history, at, &Settings::default(), release_waiting);
+    }
+
+    /// Pauses or resumes a trigger, as the app's switch does.
+    fn set_enabled(history: &crate::history::History, trigger: &Trigger, on: bool) {
+        history.db().unwrap().execute("UPDATE triggers SET enabled=?2 WHERE id=?1", params![trigger.id, on]).unwrap();
+    }
+
+    fn receive(history: &crate::history::History, at: i64, trigger: &Trigger, body: Value) -> Hooked {
+        testing::at(history, at, &Settings::default(), |ctx| receive_webhook(ctx, trigger, &HeaderMap::new(), &body))
+    }
+
+    #[test]
+    fn only_the_owner_and_the_main_bot_change_a_triggers_limits() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra", "Shop"]);
+        let [jarvis, infra, shop] = ["Jarvis", "Infra", "Shop"].map(|name| testing::bot(&history, name));
+        let before = webhook(&history, "Infra", "Jobs", Some(20));
+        let limits = |bot: &bots::Bot, id: i64, cap: Option<i64>, cooldown: Option<i64>| {
+            testing::at(&history, T0 + 5, &Settings::default(), |ctx| set_limits_by_bot(ctx, bot, id, cap, cooldown))
+        };
+        // Read back over a connection of its own: what is saved, not what the command says.
+        let saved = || one(&crate::history::connection(history.file()).unwrap(), before.id).unwrap().unwrap();
+        for (cap, cooldown) in [(Some(60), None), (None, Some(5)), (Some(60), Some(5))] {
+            assert_eq!(
+                limits(&shop, before.id, cap, cooldown).unwrap_err(),
+                "Only the main bot or Infra, the owner of trigger #1, can change this."
+            );
+        }
+        assert_eq!(saved(), before, "a refused change saves nothing");
+
+        let said = limits(&infra, before.id, Some(60), None).unwrap();
+        assert!(said.contains("now has daily_action_cap 60 (turns a day), cooldown_secs 0. Before: daily_action_cap 20 "), "{said}");
+        assert_eq!(saved(), Trigger { daily_action_cap: 60, updated_ms: T0 + 5, ..before.clone() }, "nothing else changes");
+        assert!(limits(&jarvis, before.id, None, Some(900)).is_ok(), "the main bot may too");
+        assert_eq!(saved(), Trigger { daily_action_cap: 60, cooldown_secs: 900, updated_ms: T0 + 5, ..before.clone() });
+
+        // Without a new limit it shows them, to any bot. The same values again change nothing.
+        assert_eq!(
+            limits(&shop, before.id, None, None).unwrap(),
+            "Trigger #1 \"Jobs\": daily_action_cap 60 (turns a day), cooldown_secs 900."
+        );
+        assert!(limits(&infra, before.id, Some(60), Some(900)).unwrap().contains("Nothing changed"));
+        for (cap, cooldown) in [(None, None), (Some(60), None)] {
+            assert_eq!(limits(&jarvis, 4242, cap, cooldown).unwrap_err(), "There is no trigger #4242.");
+        }
+    }
+
+    #[test]
+    fn a_bots_limits_out_of_bounds_are_refused_and_save_nothing() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let infra = testing::bot(&history, "Infra");
+        let before = webhook(&history, "Infra", "Jobs", Some(20));
+        let limits = |cap: Option<i64>, cooldown: Option<i64>| {
+            testing::at(&history, T0 + 5, &Settings::default(), |ctx| set_limits_by_bot(ctx, &infra, before.id, cap, cooldown))
+        };
+        let saved = || one(&crate::history::connection(history.file()).unwrap(), before.id).unwrap().unwrap();
+        let (cap_high, cooldown_said) =
+            ("daily_action_cap must be at most 500 turns a day.", "cooldown_secs must be from 0 to 86400 seconds.");
+        for (cap, cooldown, said) in [
+            (Some(0), None, DAILY_CAP_BELOW_ONE),
+            (Some(-3), None, DAILY_CAP_BELOW_ONE),
+            (Some(501), None, cap_high),
+            (Some(i64::MAX), None, cap_high),
+            (None, Some(-1), cooldown_said),
+            (None, Some(86_401), cooldown_said),
+            // One bad value refuses the whole call.
+            (Some(60), Some(-1), cooldown_said),
+            (Some(501), Some(60), cap_high),
+        ] {
+            assert_eq!(limits(cap, cooldown).unwrap_err(), said, "{cap:?} {cooldown:?}");
+            assert_eq!(saved(), before, "{cap:?} {cooldown:?}");
+        }
+        for (cap, cooldown) in [(500, 86_400), (1, 0)] {
+            limits(Some(cap), Some(cooldown)).unwrap();
+            assert_eq!((saved().daily_action_cap, saved().cooldown_secs), (cap, cooldown), "the bounds themselves are allowed");
+        }
+    }
+
+    #[test]
+    fn a_raised_daily_cap_sends_on_what_waited_for_it() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let infra = testing::bot(&history, "Infra");
+        let jobs = webhook(&history, "Infra", "Jobs", Some(1));
+        fire(&history, T0, &jobs, "j0", "Job 0");
+        type_row(&history, T0 + 10, wakes(&history, "infra-id")[0].0);
+        fire(&history, T0 + 20, &jobs, "j1", "Job 1");
+        tick(&history, T0 + 30);
+        assert_eq!(wakes(&history, "infra-id").len(), 1, "its one turn today is used");
+        testing::at(&history, T0 + 40, &Settings::default(), |ctx| set_limits_by_bot(ctx, &infra, jobs.id, Some(60), None)).unwrap();
+        tick(&history, T0 + 50);
+        let rows = wakes(&history, "infra-id");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].3.contains("Job 1"), "{}", rows[1].3);
+    }
+
+    #[test]
+    fn events_for_a_paused_trigger_are_kept_and_reach_the_owner_once_it_is_resumed() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let feed = webhook(&history, "Comms", "Feed", None);
+        let other = webhook(&history, "Comms", "Other", None);
+        set_enabled(&history, &feed, false);
+        let mut kept = Vec::new();
+        for n in 0..3 {
+            let hooked = receive(&history, T0 + n, &feed, json!({"id": format!("e{n}"), "summary": format!("While paused {n}")}));
+            let Hooked::Paused(id) = hooked else { panic!("{hooked:?}") };
+            kept.push(id);
+        }
+        // Every one is stored whole and says why it waits.
+        let db = crate::history::connection(history.file()).unwrap();
+        let mut stored = events(&db, feed.id, 10).unwrap();
+        stored.reverse();
+        assert_eq!(stored.iter().map(|e| e.id).collect::<Vec<_>>(), kept);
+        assert!(stored.iter().all(|e| e.state == "dispatched" && e.batch.is_none() && e.outcome_summary == PAUSED), "{stored:?}");
+        assert_eq!(stored[2].payload["summary"], "While paused 2");
+        // It costs no turn while the trigger is paused: not by the clock, and not in another trigger's wake.
+        tick(&history, T0 + 100);
+        assert!(wakes(&history, "comms-id").is_empty());
+        fire(&history, T0 + 200, &other, "o0", "Other event");
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].3.contains("Other event") && !rows[0].3.contains("While paused"), "{}", rows[0].3);
+        type_row(&history, T0 + 210, rows[0].0);
+        tick(&history, T0 + 3 * 3_600_000);
+        assert_eq!((wakes(&history, "comms-id").len(), waiting(&history, feed.id)), (1, 3));
+
+        set_enabled(&history, &feed, true);
+        tick(&history, T0 + 4 * 3_600_000);
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 2, "one wake for all of them");
+        assert!(rows[1].3.contains("3 events") && (0..3).all(|n| rows[1].3.contains(&format!("While paused {n}"))), "{}", rows[1].3);
+        assert!(events(&db, feed.id, 10).unwrap().iter().all(|e| e.batch == Some(rows[1].0) && e.outcome_summary.is_empty()));
+        // Once: neither a later tick nor a new event sends them again.
+        tick(&history, T0 + 4 * 3_600_000 + 1);
+        type_row(&history, T0 + 4 * 3_600_000 + 2, rows[1].0);
+        fire(&history, T0 + 4 * 3_600_000 + 3, &feed, "after", "After the pause");
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 3);
+        assert!(rows[2].3.contains("After the pause") && !rows[2].3.contains("While paused"), "{}", rows[2].3);
+    }
+
+    #[test]
+    fn events_kept_while_the_circuit_is_open_wait_for_the_reset_and_then_for_the_daily_cap() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let feed = webhook(&history, "Comms", "Feed", Some(1));
+        fire(&history, T0, &feed, "e0", "Before");
+        type_row(&history, T0 + 10, wakes(&history, "comms-id")[0].0);
+        history.db().unwrap().execute("UPDATE triggers SET circuit_open=1,circuit_reason='boom' WHERE id=?1", [feed.id]).unwrap();
+        let hooked = receive(&history, T0 + 20, &feed, json!({"id": "e1", "summary": "Circuit open"}));
+        assert!(matches!(hooked, Hooked::Paused(_)), "{hooked:?}");
+        let why = || events(&history.db().unwrap(), feed.id, 1).unwrap().remove(0).outcome_summary;
+        tick(&history, T0 + 30);
+        assert_eq!(why(), PAUSED);
+        reset_circuit(&history.db().unwrap(), feed.id, T0 + 40).unwrap().unwrap();
+        tick(&history, T0 + 50);
+        assert_eq!(why(), CAPPED, "it runs again, but its one turn today is used");
+        assert_eq!(wakes(&history, "comms-id").len(), 1);
+        tick(&history, T0 + DAY_MS + 100);
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].3.contains("Circuit open"), "{}", rows[1].3);
+        assert_eq!(why(), "");
+    }
+
+    #[test]
+    fn a_chat_line_kept_for_a_paused_trigger_still_waits_for_the_quiet_period_after_the_resume() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let chat = webhook(&history, "Comms", "Chat", None);
+        set_enabled(&history, &chat, false);
+        let line = fire_quiet(&history, T0, &chat, "m0", "Hi");
+        set_enabled(&history, &chat, true);
+        tick(&history, T0 + 10_000);
+        assert!(wakes(&history, "comms-id").is_empty());
+        assert!(is_held(&crate::history::connection(history.file()).unwrap(), line).unwrap());
+        tick(&history, T0 + 120_000);
+        assert_eq!(wakes(&history, "comms-id").len(), 1);
+    }
+
+    #[test]
+    fn a_paused_trigger_keeps_only_what_it_would_have_delivered_and_counts_what_it_drops() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let (jobs, _) = create(&history.db().unwrap(), &CreateTrigger {
+            name: "Jobs".into(), owner_bot: "Comms".into(), source_kind: "webhook".into(),
+            config_json: r#"{"accept_sources":["diskwatch"]}"#.into(), remediation_scope: None, poll_interval_secs: None,
+            cooldown_secs: Some(300), max_consecutive_failures: None, daily_action_cap: None, webhook_secret: None,
+        }, T0).unwrap().unwrap();
+        set_enabled(&history, &jobs, false);
+        // Its own settings still apply: a source it does not accept, and a repeat in the cooldown.
+        let other = receive(&history, T0, &jobs, json!({"source": "heartbeat", "summary": "alive", "id": "h1"}));
+        assert!(matches!(other, Hooked::Ignored(_)), "{other:?}");
+        let disk = json!({"source": "diskwatch", "summary": "Disk 91%", "id": "d1"});
+        let first = receive(&history, T0 + 1, &jobs, disk.clone());
+        assert!(matches!(first, Hooked::Paused(_)), "{first:?}");
+        let again = receive(&history, T0 + 2, &jobs, disk);
+        assert!(matches!(again, Hooked::Fired(Some((_, false)))), "{again:?}");
+        assert_eq!(waiting(&history, jobs.id), 1);
+        // The keep limits of waiting events hold, and the owner is told what they cost.
+        for n in 0..502 {
+            receive(&history, T0 + 10 + n, &jobs, json!({"source": "diskwatch", "summary": format!("Disk {n}"), "id": format!("n{n}")}));
+        }
+        assert_eq!(waiting(&history, jobs.id), 500);
+        let stored = one(&history.db().unwrap(), jobs.id).unwrap().unwrap();
+        assert_eq!((stored.waiting_dropped, stored.dropped_total), (3, 3));
+        set_enabled(&history, &jobs, true);
+        tick(&history, T0 + 1_000);
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].3.contains("500 events") && rows[0].3.contains("3 older events from trigger #1"), "{}", rows[0].3);
     }
 
     #[test]

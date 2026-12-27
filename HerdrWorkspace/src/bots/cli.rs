@@ -60,6 +60,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot fleet-note list           the fleet notes
   swarmhub-herdr bot trigger-quiet [SECONDS [MAX]]   show; main bot: set the chat quiet period (0 off)
   swarmhub-herdr bot trigger-remote ID on|off   its owner or the main bot: let a webhook trigger take signed events at the server's remote address (off by default)
+  swarmhub-herdr bot trigger-limits ID [--daily-cap TURNS] [--cooldown SECONDS]   show a trigger's limits; its owner or the main bot: change them (1-500 turns a day, 0-86400 s)
   swarmhub-herdr bot park status ID         inspect your park and its receipt
   swarmhub-herdr bot park judge -           submit a delegated execute signature as JSON
   swarmhub-herdr bot park backstop -        submit a delegated auto_execute signature as JSON
@@ -294,6 +295,15 @@ pub(crate) enum Ask {
     TriggerQuiet { seconds: Option<u64>, max_seconds: Option<u64> },
     /// `bot trigger-remote ID on|off`: whether a webhook trigger takes events at the remote address.
     TriggerRemote { id: i64, on: bool },
+    /// `bot trigger-limits ID [--daily-cap TURNS] [--cooldown SECONDS]`: show or change a trigger's daily turn cap
+    /// and cooldown.
+    TriggerLimits {
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daily_action_cap: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cooldown_secs: Option<i64>,
+    },
     /// `bot card list|withdraw ID REASON|keep ID`: the bot's own `choices` and `draft` cards (`card_life`).
     CardList,
     CardWithdraw { id: i64, reason: String },
@@ -1163,6 +1173,29 @@ fn parse(
             [trigger, word @ ("on" | "off")] => Ask::TriggerRemote { id: id(Some(trigger))?, on: *word == "on" },
             _ => return Err("Use bot trigger-remote ID on|off.".into()),
         },
+        ("bot", "trigger-limits") => {
+            const LIMITS: &str = "Use bot trigger-limits ID [--daily-cap TURNS] [--cooldown SECONDS].";
+            let [trigger, words @ ..] = rest else { return Err(LIMITS.into()) };
+            let (mut daily_action_cap, mut cooldown_secs) = (None, None);
+            let mut words = words;
+            while let [option, value, more @ ..] = words {
+                let limit = match *option {
+                    "--daily-cap" => &mut daily_action_cap,
+                    "--cooldown" => &mut cooldown_secs,
+                    _ => return Err(LIMITS.into()),
+                };
+                let value = value.parse::<i64>().map_err(|_| LIMITS.to_owned())?;
+                if limit.replace(value).is_some() {
+                    return Err(LIMITS.into());
+                }
+                words = more;
+            }
+            if !words.is_empty() {
+                return Err(LIMITS.into());
+            }
+            let id = id(Some(trigger)).map_err(|_| LIMITS.to_owned())?;
+            Ask::TriggerLimits { id, daily_action_cap, cooldown_secs }
+        }
         ("bot", "fleet-note") => match rest {
             ["list"] => Ask::FleetNoteList,
             ["clear", key] => Ask::FleetNoteClear { key: (*key).into() },
@@ -2086,6 +2119,19 @@ mod tests {
         assert_eq!(ask("bot", "trigger-remote 7 on"), Ask::TriggerRemote { id: 7, on: true });
         assert_eq!(ask("bot", "trigger-remote #7 off"), Ask::TriggerRemote { id: 7, on: false });
         for refused in ["trigger-remote", "trigger-remote 7", "trigger-remote 7 yes", "trigger-remote x on", "trigger-remote 7 on now"] {
+            assert!(parsed("bot", refused).is_err(), "{refused}");
+        }
+        let limits = |daily_action_cap, cooldown_secs| Ask::TriggerLimits { id: 38, daily_action_cap, cooldown_secs };
+        assert_eq!(ask("bot", "trigger-limits 38"), limits(None, None));
+        assert_eq!(ask("bot", "trigger-limits #38 --daily-cap 60"), limits(Some(60), None));
+        assert_eq!(ask("bot", "trigger-limits 38 --cooldown 0 --daily-cap 60"), limits(Some(60), Some(0)));
+        // Out of bounds is the workspace's to refuse, with the reason; what is no number is refused here.
+        assert_eq!(ask("bot", "trigger-limits 38 --daily-cap -1"), limits(Some(-1), None));
+        for refused in [
+            "trigger-limits", "trigger-limits x", "trigger-limits 38 60", "trigger-limits 38 --daily-cap",
+            "trigger-limits 38 --daily-cap many", "trigger-limits 38 --daily-cap 1.5", "trigger-limits 38 --poll 60",
+            "trigger-limits 38 --daily-cap 60 --daily-cap 70", "trigger-limits --daily-cap 60",
+        ] {
             assert!(parsed("bot", refused).is_err(), "{refused}");
         }
         assert_eq!(parsed("bot", "--help"), Ok(Command::Help));

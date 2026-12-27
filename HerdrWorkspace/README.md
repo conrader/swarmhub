@@ -337,6 +337,10 @@ A request on a listed address is let through only for `/api/` with the access to
 
 A webhook trigger's path, `/hooks/triggers/ID`, works only on the server itself by default. To let one trigger also take events at a listed address, its owner bot or the main bot runs `swarmhub-herdr bot trigger-remote ID on` (`off` closes it again); `"remote": true` in the trigger's config does the same. Such a request needs no access token, but it must be a `POST` to exactly that path, without an `Origin` header and with a valid signature. A wrong signature gets a 401 and every other remote request to a trigger the same empty 403; the trigger list shows how many were refused.
 
+A webhook event that comes while its trigger is paused, or stopped after failed runs, is stored and answered with HTTP 202 and `{"event_id":N,"dispatched":false,"held":true,"reason":"trigger_paused_or_circuit_open"}`. It starts no turn. Once the trigger is resumed or reset, the owner bot gets everything that was kept as one batch, under the daily cap. As with other waiting events, the newest 500 per trigger are kept for 7 days, and the batch says how many older ones were dropped. The remote address stays closed for a paused trigger: a remote event gets the 403 above and is not stored, so its sender has to send it again.
+
+To see a trigger's limits, a bot runs `swarmhub-herdr bot trigger-limits ID` or calls the MCP tool `trigger_limits`. The trigger's owner bot and the main bot can change them, for example `swarmhub-herdr bot trigger-limits 38 --daily-cap 60 --cooldown 300`. The daily cap is 1 to 500 turns, and the cooldown, in which a repeat of the same event is suppressed, is 0 to 86400 seconds. A value outside these bounds is refused, and the trigger's other settings stay as they are.
+
 ## Choose an agent and model
 
 **New agent** and **Start new session** list the templates installed in Herdr Core. Search by agent program, template, description, or configured provider or model. A template can set a fixed model or offer choices at launch. The agent program handles sign-in and provider access.

@@ -32,6 +32,7 @@ fn queries() -> Vec<(&'static str, Vec<Vec<Value>>, &'static [&'static str])> {
         (plans::UNANSWERED, vec![vec![int(NOW - 50)], vec![int(0)]], &["o USING INDEX bot_outbox_unanswered_checkins"]),
         (plans::NEWEST_TURN, each(&|b| vec![text(&format!("agent{b}")), text("zz%"), int(5), int(9), int(NOW)]), &["MULTI-INDEX OR"]),
         (triggers::WAITING_BATCHES, vec![vec![]], &["SCAN b", "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"]),
+        (triggers::RUNNING_AGAIN, vec![vec![text("")]], &["SCAN b", "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"]),
         (desk::WATCHED_HELPERS, vec![vec![int(0), text(CORE)], vec![int(40), text(CORE)]], &["SEARCH h USING INTEGER PRIMARY KEY (rowid>?)"]),
         (desk::NOTES_SEEN, keys().map(|key| vec![key, text("text 1")]).collect(), &["MULTI-INDEX OR"]),
         (desk::NUDGE_TURN, keys().map(|key| vec![key]).collect(), &["MULTI-INDEX OR"]),

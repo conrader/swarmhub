@@ -1326,6 +1326,20 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             cli::Ask::GoalContextRead { goal_id }
         }
         "trigger_list" => cli::Ask::TriggerList,
+        "trigger_limits" => {
+            // A bad number is refused, not read as "show the limits".
+            let number = |key: &str| -> Result<Option<i64>, String> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(value) => value.as_i64().map(Some).ok_or_else(|| format!("`{key}` must be a whole number.")),
+                }
+            };
+            cli::Ask::TriggerLimits {
+                id: required_id(args, "trigger_id")?,
+                daily_action_cap: number("daily_action_cap")?,
+                cooldown_secs: number("cooldown_secs")?,
+            }
+        }
         "trigger_create" => {
             let name = required_str(args, "name")?.to_owned();
             let owner_bot = required_str(args, "owner_bot")?.to_owned();
@@ -2836,7 +2850,7 @@ fn tool_definitions_for(
                         "type": "string",
                         "enum": ["github", "health_probe", "routine_escalation", "webhook", "page_watch", "email"]
                     },
-                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path}). page_watch takes {watch, url, ...}: {watch:'page_change', url} fires when the page's visible text changes; {watch:'text_appears', url, text}; {watch:'json_value', url, field:'data.price'}; {watch:'new_items', url, items:'data.issues' (or '' for a top-level array), id_field:'id'}; {watch:'feed', url} for new RSS/Atom entries. page_watch polls every 600s by default (minimum 60); to watch a private page or API add auth_entry:'watch <host> [label]' (a Vault entry the person saved, whose value is '<https URL prefix> <token>'; the token is only sent to URLs under that prefix on that exact host and port, https only, redirects not followed; the token is sent as a bearer token, or as written if it is 'Header-Name: value'). github watch may be 'ci_failure', 'ci_success' (all checks on the PR head or git_ref finished green, reported once per commit), 'pr_review_comments', 'merge_conflict' or 'labeled_issues'. webhook takes {} or {filters: [{field:'data.team.key', equals:'PAY'}]} (all must match; dotted paths into the delivery body, array indexes allowed) and optionally accept_sources: ['sb-codejob','diskwatch'] (only events whose top-level `source` field, or first summary or message line `source: X`, names one of these wake the owner; others are answered 202 and recorded as ignored, with no turn) and verifies GitHub, Sentry, Linear, PagerDuty and Microsoft Teams outgoing-webhook signatures; paste the provider's signing secret (Teams: its security token) as webhook_secret. A webhook path works only on the server itself unless remote: true is set in the config (default off; only by the trigger's owner or the main bot): then signed events are also accepted at the server's remote address. email reads an IMAP mailbox read-only over TLS and records one event per new message: {host:'imap.gmail.com', port:993, username, password_entry:'imap <host> [label]' (the person saves the app password directly in the Vault under exactly that name, e.g. 'imap imap.gmail.com work'; bots cannot request, fill or read such entries, and it is only ever sent to that host), mailbox:'INBOX', from:['*@customer.com','ana@example.com'] (empty = anyone), subject_contains?, require_authenticated:true (skips mail unless the receiving server's topmost Authentication-Results show dmarc=pass, or dkim/spf passing for the From domain; set false only for servers that add no such header)}; mail already there at setup counts as seen, polls every 120s by default, and a refused sign-in pauses the trigger. Any source may also take only_if: a plain-language condition (up to 300 characters, e.g. 'only customer complaints'); the owner checks each event against it and closes non-matching ones as not relevant, which costs a short model turn per event. Events reach the owner in batches: everything that arrives while a wake waits or the owner is in a turn joins that wake, so the owner gets one message per turn listing them (up to 30, the rest with trigger_events); daily_action_cap counts those turns, not events, and events past it wait for the next turn. Ordinary events for a sleeping owner wait (7 days or 500 per trigger) and arrive as one batch when it wakes. A webhook delivery whose body has a top-level \"quiet\": true (chat lines) waits for the fleet's quiet period (see `trigger_quiet`): the owner gets the burst as one batch once the trigger has been quiet; urgent events and steer events bypass that quiet period. Any trigger config may set \"steer\": true (or a webhook payload may carry top-level \"steer\": true) to opt into scoped mid-turn steer delivery: steer events always bypass quiet-period holds and wake an idle owner immediately; when the owner is mid-turn on the same trigger and chat/channel (`chatId`/`chat_jid`/`channel_id`), they inject immediately into the active turn; when the owner is mid-turn on a different chat or channel (including SwarmHub human chat, another chatId, check-ins, missions, helpers, or exchanges), they queue cleanly behind the active turn without blocking matching-chat steers and deliver immediately once the turn finishes. For sb-codejob* webhook sources, an ended timestamp over two hours old is recorded as suppressed. The first accepted completion opens a fixed 60-second window per trigger. Further completions wait until it closes. Up to five total use normal batching, and six or more send the followers together in a separate digest. Digest members are retained while they wait for delivery, and the full batch is available through trigger_events." },
+                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path}). page_watch takes {watch, url, ...}: {watch:'page_change', url} fires when the page's visible text changes; {watch:'text_appears', url, text}; {watch:'json_value', url, field:'data.price'}; {watch:'new_items', url, items:'data.issues' (or '' for a top-level array), id_field:'id'}; {watch:'feed', url} for new RSS/Atom entries. page_watch polls every 600s by default (minimum 60); to watch a private page or API add auth_entry:'watch <host> [label]' (a Vault entry the person saved, whose value is '<https URL prefix> <token>'; the token is only sent to URLs under that prefix on that exact host and port, https only, redirects not followed; the token is sent as a bearer token, or as written if it is 'Header-Name: value'). github watch may be 'ci_failure', 'ci_success' (all checks on the PR head or git_ref finished green, reported once per commit), 'pr_review_comments', 'merge_conflict' or 'labeled_issues'. webhook takes {} or {filters: [{field:'data.team.key', equals:'PAY'}]} (all must match; dotted paths into the delivery body, array indexes allowed) and optionally accept_sources: ['sb-codejob','diskwatch'] (only events whose top-level `source` field, or first summary or message line `source: X`, names one of these wake the owner; others are answered 202 and recorded as ignored, with no turn) and verifies GitHub, Sentry, Linear, PagerDuty and Microsoft Teams outgoing-webhook signatures; paste the provider's signing secret (Teams: its security token) as webhook_secret. A webhook path works only on the server itself unless remote: true is set in the config (default off; only by the trigger's owner or the main bot): then signed events are also accepted at the server's remote address. email reads an IMAP mailbox read-only over TLS and records one event per new message: {host:'imap.gmail.com', port:993, username, password_entry:'imap <host> [label]' (the person saves the app password directly in the Vault under exactly that name, e.g. 'imap imap.gmail.com work'; bots cannot request, fill or read such entries, and it is only ever sent to that host), mailbox:'INBOX', from:['*@customer.com','ana@example.com'] (empty = anyone), subject_contains?, require_authenticated:true (skips mail unless the receiving server's topmost Authentication-Results show dmarc=pass, or dkim/spf passing for the From domain; set false only for servers that add no such header)}; mail already there at setup counts as seen, polls every 120s by default, and a refused sign-in pauses the trigger. Any source may also take only_if: a plain-language condition (up to 300 characters, e.g. 'only customer complaints'); the owner checks each event against it and closes non-matching ones as not relevant, which costs a short model turn per event. Events reach the owner in batches: everything that arrives while a wake waits or the owner is in a turn joins that wake, so the owner gets one message per turn listing them (up to 30, the rest with trigger_events); daily_action_cap counts those turns, not events, and events past it wait for the next turn. Ordinary events for a sleeping owner wait (7 days or 500 per trigger) and arrive as one batch when it wakes. Webhook events that come while the trigger is paused or its circuit is open are kept the same way (the sender gets 202 with held: true) and arrive once it runs again. A webhook delivery whose body has a top-level \"quiet\": true (chat lines) waits for the fleet's quiet period (see `trigger_quiet`): the owner gets the burst as one batch once the trigger has been quiet; urgent events and steer events bypass that quiet period. Any trigger config may set \"steer\": true (or a webhook payload may carry top-level \"steer\": true) to opt into scoped mid-turn steer delivery: steer events always bypass quiet-period holds and wake an idle owner immediately; when the owner is mid-turn on the same trigger and chat/channel (`chatId`/`chat_jid`/`channel_id`), they inject immediately into the active turn; when the owner is mid-turn on a different chat or channel (including SwarmHub human chat, another chatId, check-ins, missions, helpers, or exchanges), they queue cleanly behind the active turn without blocking matching-chat steers and deliver immediately once the turn finishes. For sb-codejob* webhook sources, an ended timestamp over two hours old is recorded as suppressed. The first accepted completion opens a fixed 60-second window per trigger. Further completions wait until it closes. Up to five total use normal batching, and six or more send the followers together in a separate digest. Digest members are retained while they wait for delivery, and the full batch is available through trigger_events." },
                     "webhook_secret": { "type": "string", "description": "webhook only: the provider's signing secret (12+ characters). Omit to have SwarmHub generate one for senders that let you choose it." },
                     "remediation_scope": {
                         "type": "string",
@@ -2896,6 +2910,20 @@ fn tool_definitions_for(
                 "skipped": {"type": "array", "items": {"type": "integer"}},
                 "current": {"type": "integer"}
             },
+            "additionalProperties": false
+        }
+    }));
+    tools.as_array_mut().unwrap().push(json!({
+        "name": "trigger_limits",
+        "description": "Show a server trigger's daily turn cap and cooldown, or change them in place (only the trigger's owner or the main bot). Omit both limits to show them; one that is left out stays as it is. The trigger keeps its ID, secret, events and other settings. Events that wait for the daily cap go to the owner once it is raised.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "trigger_id": { "type": "integer", "description": "Trigger ID, from `trigger_list`." },
+                "daily_action_cap": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Turns a day the trigger may start." },
+                "cooldown_secs": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "For how many seconds a repeat of the same event is suppressed (0: never)." }
+            },
+            "required": ["trigger_id"],
             "additionalProperties": false
         }
     }));
@@ -3015,6 +3043,27 @@ mod tests {
             );
         }
         assert!(quiet(json!({"max_seconds": -5})).unwrap_err().contains("max_seconds"));
+    }
+
+    #[test]
+    fn trigger_limits_schema_and_arguments() {
+        let tools = tool_definitions();
+        let schema = &tools.as_array().unwrap().iter().find(|t| t["name"] == "trigger_limits").unwrap()["inputSchema"];
+        assert_eq!(schema["required"], json!(["trigger_id"]));
+        assert_eq!((&schema["properties"]["daily_action_cap"]["minimum"], &schema["properties"]["daily_action_cap"]["maximum"]), (&json!(1), &json!(500)));
+        assert_eq!((&schema["properties"]["cooldown_secs"]["minimum"], &schema["properties"]["cooldown_secs"]["maximum"]), (&json!(0), &json!(86_400)));
+        let limits = |args: Value| parse_tool_call("trigger_limits", &args);
+        let wanted = |daily_action_cap, cooldown_secs| Action::Bot(cli::Ask::TriggerLimits { id: 38, daily_action_cap, cooldown_secs });
+        assert_eq!(limits(json!({"trigger_id": 38})).unwrap(), wanted(None, None));
+        assert_eq!(limits(json!({"trigger_id": 38, "daily_action_cap": 60})).unwrap(), wanted(Some(60), None));
+        assert_eq!(limits(json!({"trigger_id": 38, "daily_action_cap": 60, "cooldown_secs": 0})).unwrap(), wanted(Some(60), Some(0)));
+        assert!(limits(json!({"daily_action_cap": 60})).is_err(), "it names its trigger");
+        for bad in [json!("60"), json!(1.5), json!(true)] {
+            assert_eq!(
+                limits(json!({"trigger_id": 38, "daily_action_cap": bad})).unwrap_err(),
+                "`daily_action_cap` must be a whole number."
+            );
+        }
     }
 
     #[test]
@@ -3282,6 +3331,7 @@ mod tests {
             "goal_fact_add",
             "goal_context_read",
             "trigger_list",
+            "trigger_limits",
             "trigger_create",
             "trigger_events",
             "trigger_outcome",

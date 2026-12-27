@@ -1120,6 +1120,27 @@ fn a_second_copy_that_shows_a_private_matter_hides_the_entry() {
 }
 
 #[test]
+fn a_message_kept_for_a_paused_trigger_is_posted_once_the_trigger_runs_again() {
+    for wanted in [Mode::Beside, Mode::Only] {
+        let fleet = fleet(wanted);
+        let run = |on: bool| fleet.history.db().unwrap().execute("UPDATE triggers SET enabled=?1", [on]).unwrap();
+        run(false);
+        let event = fleet.fire(T0, &mail("m1", "t1", "ana@shop.test", "Order 7", "Hello"));
+        at(&fleet.history, T0 + 1, triggers::release_waiting);
+        assert_eq!(fleet.count("SELECT count(*) FROM bot_board_entries"), 0, "{wanted:?}");
+        assert!(fleet.outbox("Sorter").is_empty(), "{wanted:?}");
+        run(true);
+        at(&fleet.history, T0 + 2, triggers::release_waiting);
+        assert_eq!(fleet.entry_of(event).expect("posted").subject, "Order 7", "{wanted:?}");
+        // Beside it, the owner gets the event as before; in `only` the board alone delivers it.
+        let direct = fleet.count(&format!("SELECT count(*) FROM trigger_event_batches WHERE event={event} AND batch IS NOT NULL"));
+        assert_eq!(direct, i64::from(wanted == Mode::Beside), "{wanted:?}");
+        at(&fleet.history, T0 + 3, triggers::release_waiting);
+        assert_eq!(fleet.count("SELECT count(*) FROM bot_board_entries"), 1, "{wanted:?}: posted once");
+    }
+}
+
+#[test]
 fn an_event_the_board_reads_only_in_part_keeps_its_direct_route() {
     let fleet = fleet(Mode::Only);
     let event = fleet.fire(T0, &export_of(&[

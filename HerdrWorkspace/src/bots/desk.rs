@@ -526,6 +526,9 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
         Ask::FleetNoteList => Ok(crate::fleet_notes::list_text(ctx.db)?),
         Ask::TriggerQuiet { seconds, max_seconds } => crate::triggers::set_quiet_by_bot(ctx, &bot, seconds, max_seconds)?,
         Ask::TriggerRemote { id, on } => crate::triggers::remote::set_by_bot(ctx, &bot, id, on)?,
+        Ask::TriggerLimits { id, daily_action_cap, cooldown_secs } => {
+            crate::triggers::set_limits_by_bot(ctx, &bot, id, daily_action_cap, cooldown_secs)?
+        }
         Ask::CardList => Ok(super::card_life::list_text(ctx, &bot)?),
         Ask::CardWithdraw { id, reason } => super::card_life::withdraw(ctx, &bot, id, &reason)?,
         Ask::CardKeep { id } => super::card_life::keep(ctx, &bot, id)?,
@@ -6809,7 +6812,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_a_triggers_owner_and_the_main_bot_open_it_to_the_remote_address() {
+    fn only_a_triggers_owner_and_the_main_bot_open_it_to_the_remote_address_or_change_its_limits() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra", "Shop"]);
         let [jarvis, infra, shop] =
             [("Jarvis", "t7"), ("Infra", "t8"), ("Shop", "t9")].map(|(name, at)| testing::session(&history, name, at));
@@ -6836,6 +6839,14 @@ pub(crate) mod tests {
         assert!(run(&shop, Ask::TriggerList).unwrap().contains("#1 [active] Orders · owner=Infra · source=webhook · scope=investigate_only · remote"));
         assert!(run(&jarvis, remote(false)).unwrap().contains("only on the server itself"));
         assert!(run(&jarvis, Ask::TriggerRemote { id: 9, on: true }).is_err());
+
+        let limits = |daily_action_cap| Ask::TriggerLimits { id: 1, daily_action_cap, cooldown_secs: None };
+        assert_eq!(run(&shop, limits(Some(60))).unwrap_err(), "Only the main bot or Infra, the owner of trigger #1, can change this.");
+        assert!(run(&shop, limits(None)).unwrap().contains("daily_action_cap 20 "), "any bot may see them");
+        assert!(run(&infra, limits(Some(60))).unwrap().contains("now has daily_action_cap 60 "));
+        assert!(run(&jarvis, limits(Some(40))).unwrap().contains("now has daily_action_cap 40 "));
+        assert!(run(&jarvis, limits(Some(501))).is_err());
+        assert!(run(&shop, limits(None)).unwrap().contains("daily_action_cap 40 "));
     }
 
     #[test]

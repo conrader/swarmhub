@@ -23,6 +23,7 @@ use super::{
     Bot, Ctx, notes, plans,
     rules::{About, Post, clean, entry, post},
 };
+use crate::triggers::NOT_PAUSED;
 use chrono::{Datelike, TimeZone, Timelike};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -670,13 +671,15 @@ fn has_urgent_work(db: &rusqlite::Connection) -> rusqlite::Result<bool> {
 /// `missed >= 2` urgent missions always override quiet hours).
 fn has_urgent_work_since(db: &rusqlite::Connection, since_ms: Option<i64>) -> rusqlite::Result<bool> {
     let urgent_trigger: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM trigger_events e
-           JOIN triggers t ON t.id = e.trigger_id
-           JOIN bots b ON b.id = t.owner_bot
-          WHERE lower(e.severity) IN ('urgent', 'critical', 'high', 'p0', 'p1')
-            AND e.state IN ('pending', 'dispatched')
-            AND (?1 IS NULL OR e.created_ms > ?1)
-            AND b.removed_ms IS NULL AND NOT b.sleeping)",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM trigger_events e
+               JOIN triggers t ON t.id = e.trigger_id
+               JOIN bots b ON b.id = t.owner_bot
+              WHERE lower(e.severity) IN ('urgent', 'critical', 'high', 'p0', 'p1')
+                AND e.state IN ('pending', 'dispatched') AND {NOT_PAUSED}
+                AND (?1 IS NULL OR e.created_ms > ?1)
+                AND b.removed_ms IS NULL AND NOT b.sleeping)"
+        ),
         [since_ms],
         |r| r.get(0),
     )?;
@@ -962,13 +965,13 @@ fn new_delta_for_bot(
         )?
         .query_row(params![bot_id, since_ms], |r| r.get(0))?;
     let trig: i64 = db
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT count(*) FROM trigger_events e
              JOIN triggers t ON t.id = e.trigger_id
              WHERE t.owner_bot = ?1
-               AND e.state NOT IN ('suppressed','ignored','dropped')
-               AND e.created_ms > ?2",
-        )?
+               AND e.state NOT IN ('suppressed','ignored','dropped') AND {NOT_PAUSED}
+               AND e.created_ms > ?2"
+        ))?
         .query_row(params![bot_id, since_ms], |r| r.get(0))?;
     let todos_new: i64 = db
         .prepare_cached(
@@ -1004,16 +1007,16 @@ fn has_critical_trigger_since(
     bot_id: &str,
     since_ms: i64,
 ) -> rusqlite::Result<bool> {
-    db.prepare_cached(
+    db.prepare_cached(&format!(
         "SELECT EXISTS(
              SELECT 1 FROM trigger_events e
              JOIN triggers t ON t.id = e.trigger_id
              WHERE t.owner_bot = ?1
                AND lower(e.severity) IN ('urgent','critical','high','p0','p1')
-               AND e.state IN ('pending','dispatched')
+               AND e.state IN ('pending','dispatched') AND {NOT_PAUSED}
                AND e.created_ms > ?2
-         )",
-    )?
+         )"
+    ))?
     .query_row(params![bot_id, since_ms], |r| r.get(0))
 }
 
@@ -5882,6 +5885,17 @@ mod tests {
             assert_eq!(d.trig, 0, "suppressed trigger must not count in new:trig");
             assert_eq!(d.cards_ans, 0, "withdrawn/expired cards must not count in new:cards_ans");
             assert!(!d.is_actionable());
+
+            // Neither does an urgent event kept for a paused trigger: it starts no turn until the trigger runs again.
+            db.execute(
+                "INSERT INTO trigger_events (trigger_id, dedupe_key, severity, summary, state, outcome_summary, created_ms, updated_ms)
+                 VALUES (?1, 'kept-crit', 'urgent', 'Kept while paused', 'dispatched', ?3, ?2, ?2)",
+                params![awake_trig_id, fresh_t + MINUTE, crate::triggers::PAUSED],
+            )
+            .unwrap();
+            assert_eq!(new_delta_for_bot(&db, &awake_id, fresh_t).unwrap().trig, 0);
+            assert!(!has_critical_trigger_since(&db, &awake_id, fresh_t).unwrap());
+            assert!(!has_urgent_work(&db).unwrap());
 
             // Advance watermark to fresh_t so AwakeWorker stays backed off despite suppressed trigger & withdrawn cards.
             db.execute(
