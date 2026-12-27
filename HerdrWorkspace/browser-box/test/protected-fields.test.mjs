@@ -215,3 +215,17 @@ test("the saved login goes to the current or the given tab, not to tab 0", e2e, 
   assert.match(await tool("browser_fill_saved_login", { tab: 0 }), /main\.test/, "the given tab");
   assert.match(await tool("browser_fill_saved_login", { tab: 9 }), /tab 9 does not exist/);
 });
+
+test("a hung background tab holds up neither browser_tabs select nor the saved login", e2e, async () => {
+  const { tool, base } = rig;
+  await tool("browser_tabs", { action: "select", index: 0 });
+  await tool("browser_evaluate", { function: "() => { setTimeout(() => { const end = Date.now() + 14000; while (Date.now() < end); }, 800); return 1; }" });
+  await tool("browser_tabs", { action: "select", index: 1 });
+  await new Promise((r) => setTimeout(r, 2000)); // A background tab's timer runs once a second.
+  const since = Date.now();
+  const selected = await tool("browser_tabs", { action: "select", index: 1 });
+  assert.match(selected, /- 0: \[.*\(not responding\)\]/, "the tab was hung");
+  assert.match(selected, /- 1: \(current\)/);
+  assert.match(await tool("browser_fill_saved_login"), /other\.test/, "still the current tab, not tab 0");
+  assert.ok(Date.now() - since < 9000, `took ${Date.now() - since} ms`);
+});

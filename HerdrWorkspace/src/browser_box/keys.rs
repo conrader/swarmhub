@@ -1486,7 +1486,7 @@ struct FillPasswordProbeBatch {
     req: super::vault_fill::PasswordFillRequest,
     reply: oneshot::Sender<Result<super::vault_fill::PasswordFillOutcome, String>>,
     remaining: usize,
-    candidates: Vec<(String, bool, bool)>,
+    candidates: Vec<(String, bool, bool, String)>, // (session_id, visible, focused, origin)
     fallback: String,
 }
 
@@ -2334,8 +2334,13 @@ impl WebAuthnCoordinator {
                         .and_then(|v| v.get("focused"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let origin = val
+                        .and_then(|v| v.get("origin"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown page")
+                        .to_string();
                     if let Some(mut batch) = self.fill_probes.remove(&batch_id) {
-                        batch.candidates.push((session_id, visible, focused));
+                        batch.candidates.push((session_id, visible, focused, origin));
                         batch.remaining = batch.remaining.saturating_sub(1);
                         if batch.remaining == 0 {
                             self.finalize_fill_password_probe_batch(batch, &mut out);
@@ -3006,7 +3011,7 @@ impl WebAuthnCoordinator {
                         Some(&sid),
                         "Runtime.evaluate",
                         json!({
-                            "expression": "({visible: document.visibilityState === 'visible', focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false})",
+                            "expression": "({visible: document.visibilityState === 'visible', focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false, origin: String(location.origin)})",
                             "returnByValue": true
                         }),
                     );
@@ -4095,17 +4100,40 @@ impl WebAuthnCoordinator {
         batch: FillPasswordProbeBatch,
         out: &mut Vec<Value>,
     ) {
+        // Its caller was told that it timed out: a hung tab that answers now must not get the secret.
+        if batch.reply.is_closed() {
+            return;
+        }
+        // While the browser tool is attached, every tab says that it is visible and focused. The first to answer
+        // can then be another site's page, so nothing is guessed.
+        let current = |sid: &str| {
+            batch.candidates.iter().find(|(s, vis, foc, _)| s == sid && *vis && *foc && self.sessions.contains_key(s))
+        };
+        let claims: Vec<String> = self
+            .session_order
+            .iter()
+            .filter(|sid| self.sessions.contains_key(*sid))
+            .enumerate()
+            .filter_map(|(index, sid)| current(sid).map(|(_, _, _, origin)| format!("{index}: {origin}")))
+            .collect();
+        if claims.len() > 1 {
+            let _ = batch.reply.send(Err(format!(
+                "Could not tell which open tab is the current one, so nothing was filled. Pass tab_index: {}.",
+                claims.join(", ")
+            )));
+            return;
+        }
         let chosen = batch
             .candidates
             .iter()
-            .find(|(sid, vis, foc)| *vis && *foc && self.sessions.contains_key(sid))
+            .find(|(sid, vis, foc, _)| *vis && *foc && self.sessions.contains_key(sid))
             .or_else(|| {
                 batch
                     .candidates
                     .iter()
-                    .find(|(sid, vis, _)| *vis && self.sessions.contains_key(sid))
+                    .find(|(sid, vis, _, _)| *vis && self.sessions.contains_key(sid))
             })
-            .map(|(sid, _, _)| sid.clone())
+            .map(|(sid, _, _, _)| sid.clone())
             .or_else(|| {
                 self.sessions
                     .contains_key(&batch.fallback)
@@ -4115,7 +4143,7 @@ impl WebAuthnCoordinator {
                 batch
                     .candidates
                     .iter()
-                    .map(|(sid, _, _)| sid)
+                    .map(|(sid, _, _, _)| sid)
                     .find(|sid| self.sessions.contains_key(*sid))
                     .cloned()
             })

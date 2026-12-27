@@ -285,6 +285,11 @@ export function formatFillSavedLoginResult(res) {
         isError: false,
         text: `No saved login matched that username on ${res.origin}.${list}`,
       };
+    case "page_changed":
+      return {
+        isError: true,
+        text: `The tab moved to another site (${res.origin}) while the login was looked up, so the password was not filled. Check the page with browser_snapshot, then try again.`,
+      };
     case "unsupported_origin":
       return {
         isError: true,
@@ -654,6 +659,8 @@ export function startMcpProxy(options = {}) {
   const fileUploadTimeoutMs = Number(
     options.fileUploadTimeoutMs ?? process.env.SWARMHUB_FILE_UPLOAD_TIMEOUT_MS ?? 10000,
   );
+  const tabsTimeoutMs = Number(options.tabsTimeoutMs ?? 15000);
+  const listTimeoutMs = Number(options.listTimeoutMs ?? 8000);
   const input = options.stdin || process.stdin;
   const output = options.stdout || process.stdout;
   const errOut = options.stderr || process.stderr;
@@ -673,6 +680,7 @@ export function startMcpProxy(options = {}) {
 
   const toolsListIds = new Set();
   const pendingFileUploads = new Map();
+  const tabCalls = new Map(); // `browser_tabs` calls in flight: the timer that ends their wait.
   const calls = new Map(); // Tool calls in flight: what their answer must be checked against.
   const ownCalls = new Map(); // Calls this proxy made itself.
   let ownSeq = 0;
@@ -686,17 +694,17 @@ export function startMcpProxy(options = {}) {
   using.unref();
   child.on("exit", () => clearInterval(using));
 
-  /** Asks Playwright itself, so the tabs are numbered as the bot sees them. */
-  function listTabs(timeoutMs = 4000) {
+  /** Asks Playwright itself, so the tabs are numbered as the bot sees them. Null: it did not say. */
+  function listTabs() {
     return new Promise((resolve) => {
       const id = `swarmhub-own-${++ownSeq}`;
       const done = (msg) => {
         clearTimeout(timer);
         ownCalls.delete(id);
-        const texts = msg?.result?.isError ? [] : msg?.result?.content || [];
-        resolve(texts.flatMap((item) => parseTabs(item?.text)));
+        const tabs = (msg?.result?.content || []).flatMap((item) => parseTabs(item?.text));
+        resolve(msg?.result?.isError || tabs.length === 0 ? null : tabs);
       };
-      const timer = setTimeout(done, timeoutMs, null);
+      const timer = setTimeout(done, listTimeoutMs, null);
       ownCalls.set(id, done);
       writeChild({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "browser_tabs", arguments: { action: "list" } } });
     });
@@ -721,13 +729,13 @@ export function startMcpProxy(options = {}) {
       sendToolResult(msg.id, heldBack(reason), true);
     }
   }
-  const swallowedFileUploadIds = new Set();
+  const swallowedIds = new Set();
 
   function trackSwallowedId(idKey) {
-    swallowedFileUploadIds.add(idKey);
-    if (swallowedFileUploadIds.size > 200) {
-      const oldest = swallowedFileUploadIds.values().next().value;
-      swallowedFileUploadIds.delete(oldest);
+    swallowedIds.add(idKey);
+    if (swallowedIds.size > 200) {
+      const oldest = swallowedIds.values().next().value;
+      swallowedIds.delete(oldest);
     }
   }
 
@@ -738,6 +746,26 @@ export function startMcpProxy(options = {}) {
     pendingFileUploads.clear();
   }
   child.on("exit", clearPendingFileUploads);
+  child.on("exit", () => tabCalls.forEach(clearTimeout));
+
+  /** Playwright lists every tab before it answers these; one that hangs must not keep the bot waiting. */
+  function limitTabCall(id, args) {
+    if (id === undefined || id === null || !["list", "select", "close"].includes(args.action)) return;
+    const idKey = JSON.stringify(id);
+    swallowedIds.delete(idKey);
+    const timer = setTimeout(() => {
+      tabCalls.delete(idKey);
+      trackSwallowedId(idKey);
+      const which = Number.isInteger(args.index) ? ` of tab ${args.index}` : "";
+      sendToolResult(
+        id,
+        `browser_tabs ${args.action}${which} did not finish within ${Math.round(tabsTimeoutMs / 1000)} s: an open page is not responding. It may still have taken effect. Check with browser_tabs list, and close the page that hangs.`,
+        true,
+      );
+    }, tabsTimeoutMs);
+    timer.unref?.();
+    tabCalls.set(idKey, timer);
+  }
 
   function writeClient(obj) {
     output.write(JSON.stringify(obj) + "\n");
@@ -811,9 +839,13 @@ export function startMcpProxy(options = {}) {
       return;
     }
     const idKey = msg && msg.id !== undefined && msg.id !== null ? JSON.stringify(msg.id) : null;
-    if (idKey && swallowedFileUploadIds.has(idKey)) {
-      swallowedFileUploadIds.delete(idKey);
+    if (idKey && swallowedIds.has(idKey)) {
+      swallowedIds.delete(idKey);
       return;
+    }
+    if (idKey && tabCalls.has(idKey)) {
+      clearTimeout(tabCalls.get(idKey));
+      tabCalls.delete(idKey);
     }
     if (idKey && pendingFileUploads.has(idKey)) {
       const entry = pendingFileUploads.get(idKey);
@@ -877,6 +909,7 @@ export function startMcpProxy(options = {}) {
       if (name === "browser_evaluate") {
         await postControl(controlPort, "/protect", { tool: name, since: Date.now(), texts: [] }, 10000).catch(() => {});
       }
+      if (name === "browser_tabs") limitTabCall(msg.id, toolArgs);
       if (protectOnly) {
         writeChild(msg);
         return;
@@ -896,17 +929,24 @@ export function startMcpProxy(options = {}) {
 
       if (name === "browser_fill_saved_login") {
         const username = typeof toolArgs.username === "string" ? toolArgs.username : "";
-        const payload = { username };
-        if (toolArgs.tab !== undefined && toolArgs.tab !== null) {
-          payload.tab = toolArgs.tab;
-        }
-        const tabs = await listTabs();
-        const wanted = payload.tab === undefined ? tabs.find((t) => t.current) : tabs.find((t) => t.index === payload.tab);
-        if (wanted) payload.listedTab = { index: wanted.index, url: wanted.url };
-        else if (tabs.length > 0) {
-          sendToolResult(msg.id, `Could not fill saved login: tab ${payload.tab} does not exist (${tabs.length} open).`, true);
+        const tab = toolArgs.tab ?? null;
+        if (tab !== null && (!Number.isInteger(tab) || tab < 0)) {
+          sendToolResult(msg.id, "Could not fill saved login: tab must be a non-negative whole number.", true);
           return;
         }
+        // Without a sure answer nothing is filled: another tab can have another site's login page.
+        const tabs = await listTabs();
+        const wanted = tabs?.find((t) => (tab === null ? t.current : t.index === tab));
+        if (!wanted) {
+          const why = !tabs
+            ? "the open tabs could not be listed, so it is not known which page is meant"
+            : tab === null
+              ? "no open tab is the current one; select one with browser_tabs"
+              : `tab ${tab} does not exist (${tabs.length} open)`;
+          sendToolResult(msg.id, `Could not fill saved login: ${why}. Nothing was filled.`, true);
+          return;
+        }
+        const payload = { username, listedTab: { index: wanted.index, url: wanted.url } };
         try {
           const res = await postControl(controlPort, "/fill-saved-login", payload, 12000);
           const formatted = formatFillSavedLoginResult(res);
@@ -976,7 +1016,7 @@ export function startMcpProxy(options = {}) {
         }
         if (msg.id !== undefined && msg.id !== null) {
           const idKey = JSON.stringify(msg.id);
-          swallowedFileUploadIds.delete(idKey);
+          swallowedIds.delete(idKey);
           const existing = pendingFileUploads.get(idKey);
           if (existing?.timer) {
             clearTimeout(existing.timer);

@@ -712,6 +712,18 @@ export const FOREGROUND_ACTION_METHODS = new Set([
   "DOM.setFileInputFiles",
 ]);
 
+/** How Playwright reads a tab's title: for every open tab, after every tool call, and with no time limit. */
+const TITLE_READ = "() => document.title";
+const NOT_RESPONDING = "(not responding)";
+
+export function isTitleRead(msg) {
+  return (
+    msg?.method === "Runtime.callFunctionOn" &&
+    Array.isArray(msg.params?.arguments) &&
+    msg.params.arguments.some((arg) => arg?.value === TITLE_READ)
+  );
+}
+
 function isInternalPageUrl(url) {
   if (typeof url !== "string") return false;
   const lower = url.trim().toLowerCase();
@@ -949,7 +961,7 @@ const FOCUS_USERNAME_EXPR = `(() => {
   if (!u) return false;
   u.focus();
   try { u.select(); } catch {}
-  return true;
+  return window.location.origin;
 })()`;
 
 const FOCUS_PASSWORD_EXPR = `(() => {
@@ -979,6 +991,7 @@ const FOCUS_PASSWORD_EXPR = `(() => {
   const r = pw.getBoundingClientRect();
   return {
     ok: true,
+    origin: window.location.origin,
     hadValue,
     x: Math.round(r.left + r.width / 2),
     y: Math.round(r.top + r.height / 2),
@@ -1004,6 +1017,7 @@ export function startVisualProxy(options = {}) {
   const glideDelayMs = Number(options.glideDelayMs ?? process.env.GLIDE_DELAY_MS ?? 150);
   // Chrome mode (the person's own Chrome): only the protected-field guard, nothing drawn or activated there.
   const protectOnly = Boolean(options.protectOnly);
+  const titleTimeoutMs = Number(options.titleTimeoutMs ?? 2000);
   const foregroundThrottleMs = Number(options.foregroundThrottleMs ?? process.env.FOREGROUND_THROTTLE_MS ?? 1000);
 
   const state = {
@@ -1030,7 +1044,9 @@ export function startVisualProxy(options = {}) {
     const texts = Array.isArray(body?.texts) ? body.texts.map(String) : [];
     const since = Number(body?.since) || 0;
     const data = DATA_TOOLS.has(tool);
-    const seen = await Promise.all([...activeProxies].map((proxy) => proxy.guard.collect(since)));
+    // A tab list holds titles and addresses only: a page that hangs right now must not delay it for long.
+    const waitMs = tool === "browser_tabs" ? 2000 : 8000;
+    const seen = await Promise.all([...activeProxies].map((proxy) => proxy.guard.collect(since, waitMs)));
     let reason = "";
     if (seen.some((s) => s.unmasked > 0)) reason = "a page did not take the field protection";
     else if (data && seen.some((s) => s.unchecked > 0)) reason = "a page did not answer";
@@ -1083,12 +1099,12 @@ export function startVisualProxy(options = {}) {
 
   async function handleFillSavedLogin(body) {
     const requestedUsername = typeof body?.username === "string" ? body.username.trim() : "";
-    const tabIndex = body?.tab !== undefined && body?.tab !== null ? body.tab : null;
     const listed = body?.listedTab;
-    const pick =
-      listed && Number.isInteger(listed.index) && typeof listed.url === "string"
-        ? (pages) => targetOfTab(pages, listed, [...activeProxies].reverse().map((proxy) => proxy.pageTargets()))
-        : null;
+    // A password never goes to a guessed tab: Chrome cannot say which one the bot means (see `targetOfTab`).
+    if (!listed || !Number.isInteger(listed.index) || typeof listed.url !== "string") {
+      throw new Error("it is not known which tab is meant, so nothing was filled");
+    }
+    const pick = (pages) => targetOfTab(pages, listed, [...activeProxies].reverse().map((proxy) => proxy.pageTargets()));
     return withPageCdp(
       upstreamPort,
       state.lastActiveTargetId,
@@ -1108,6 +1124,9 @@ export function startVisualProxy(options = {}) {
       if (!info || !originOf(info.origin)) {
         return { ok: true, filled: false, reason: "unsupported_origin", origin: info?.origin || "", usernames: [] };
       }
+      // The page can move on by itself between the tab list, this look and the typing.
+      const pageChanged = (origin) => ({ ok: true, filled: false, reason: "page_changed", origin, usernames: [] });
+      if (info.origin !== originOf(listed.url)) return pageChanged(info.origin);
       const matches = querySavedLoginsForOrigin(loginDataPath, info.origin);
       if (matches.length === 0) {
         return { ok: true, filled: false, reason: "no_saved_login", origin: info.origin, usernames: [] };
@@ -1162,7 +1181,7 @@ export function startVisualProxy(options = {}) {
           expression: FOCUS_USERNAME_EXPR,
           returnByValue: true,
         });
-        if (focusUser?.result?.value === true) {
+        if (focusUser?.result?.value === info.origin) {
           await client.send("Input.insertText", { text: account.username });
           filledUsername = true;
         }
@@ -1183,6 +1202,7 @@ export function startVisualProxy(options = {}) {
           usernames: picked.usernames,
         };
       }
+      if (pwState.origin !== info.origin) return pageChanged(pwState.origin);
       if (pwState.hadValue) {
         await client.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace" });
         await client.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace" });
@@ -1207,7 +1227,7 @@ export function startVisualProxy(options = {}) {
         username: account.username,
         filledUsername,
       };
-    }, { tabIndex, pick });
+    }, { pick });
   }
 
   async function handleFileUpload(body) {
@@ -1363,6 +1383,53 @@ export function startVisualProxy(options = {}) {
     }
     const guard = new WorldGuard(callInternal, protectedValues);
 
+    // One page whose script blocks would hold up every tool call, `browser_tabs` select included, for as long as
+    // it blocks. So a title Chrome does not give in time is answered here, and that page is not asked again
+    // until it is alive.
+    const titles = new Map(); // By session: the last title read.
+    const titleReads = new Map(); // By session: the reads Chrome still owes. `late`: answered here; `stuck`: and still hung.
+
+    function answerTitle(id, sid) {
+      const title = `${titles.get(sid) || ""} ${NOT_RESPONDING}`.trim();
+      const reply = { id, result: { result: { type: "string", value: title } }, ...(sid ? { sessionId: sid } : {}) };
+      if (!clientSocket.destroyed) clientSocket.write(encodeWsFrame(JSON.stringify(reply), 0x1, false));
+    }
+
+    /** True: answered here, not to be sent to Chrome. */
+    function startTitleRead(id, sid) {
+      const reads = titleReads.get(sid) || new Map();
+      titleReads.set(sid, reads);
+      if ([...reads.values()].some((read) => read.stuck)) {
+        answerTitle(id, sid);
+        return true;
+      }
+      const read = { late: false, stuck: false };
+      read.timer = setTimeout(() => {
+        read.late = read.stuck = true;
+        answerTitle(id, sid);
+      }, titleTimeoutMs);
+      read.timer.unref?.();
+      reads.set(id, read);
+      return false;
+    }
+
+    /** True: Chrome's answer comes after the one given here, and Playwright must not get a second one. */
+    function endTitleRead(msg, sid) {
+      const read = titleReads.get(sid)?.get(msg.id);
+      if (!read) return false;
+      clearTimeout(read.timer);
+      titleReads.get(sid).delete(msg.id);
+      const title = msg.result?.result?.value;
+      if (typeof title === "string") titles.set(sid, title);
+      if (!read.late) guard.used(sid); // This page did answer, so it must also answer the check.
+      return read.late;
+    }
+
+    /** A page with a new document runs scripts again, also when it never answered the earlier reads. */
+    function pageAlive(sid) {
+      for (const read of titleReads.get(sid)?.values() || []) read.stuck = false;
+    }
+
     function installOverlay(sessionId) {
       if (protectOnly) return;
       const script = `${buildOverlayBootstrapScript(currentOverlayInit())};\n${buildUploadInterceptorScript()}`;
@@ -1422,7 +1489,9 @@ export function startVisualProxy(options = {}) {
       }
 
       const sid = typeof msg.sessionId === "string" ? msg.sessionId : "";
-      guard.used(sid);
+      if (isTitleRead(msg)) {
+        if (startTitleRead(msg.id, sid)) return;
+      } else guard.used(sid);
       if (!sid && msg.method === "Target.setAutoAttach" && msg.id !== undefined && msg.id !== null) {
         pendingSetAutoAttachIds.add(msg.id);
       }
@@ -1533,6 +1602,9 @@ export function startVisualProxy(options = {}) {
           internalReplies.delete(msg.id);
           return; // Swallow responses to our own commands.
         }
+        const from = typeof msg?.sessionId === "string" ? msg.sessionId : "";
+        if (msg && msg.id !== undefined && endTitleRead(msg, from)) return;
+        if (msg?.method === "Runtime.executionContextCreated") pageAlive(from);
         // Before Playwright hears of a new world, so the field protection runs there first.
         if (msg && guard.see(msg)) return;
         if (msg && !msg.sessionId && msg.id !== undefined && msg.id !== null && pendingSetAutoAttachIds.has(msg.id)) {
@@ -1570,6 +1642,9 @@ export function startVisualProxy(options = {}) {
           if (sid) {
             pageSessions.delete(sid);
             sessionTargetIds.delete(sid);
+            titles.delete(sid);
+            for (const read of titleReads.get(sid)?.values() || []) clearTimeout(read.timer);
+            titleReads.delete(sid);
           }
         } else if (msg && msg.method === "Page.fileChooserOpened") {
           const sid = typeof msg.sessionId === "string" ? msg.sessionId : "";

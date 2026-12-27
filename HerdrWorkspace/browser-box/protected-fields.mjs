@@ -325,7 +325,7 @@ export class WorldGuard {
   }
 
   /** Learns every frame's protected values. Only pages used since `since` must answer; others may be hung. */
-  async collect(since = 0, timeoutMs = 8000) {
+  async collect(since = 0, timeoutMs = 8000, unusedTimeoutMs = 1000) {
     // `unmasked`: worlds where the script is not known to run, so not even a snapshot is safe.
     // `unchecked`: worlds that did not list their values in time; a snapshot is still masked there.
     const out = { unmasked: 0, unchecked: 0, dialog: false };
@@ -337,9 +337,11 @@ export class WorldGuard {
           if (matters) out.dialog = true;
           return;
         }
+        // A page this call did not use may be hung, and must not hold the answer up.
+        const waitMs = matters ? timeoutMs : Math.min(timeoutMs, unusedTimeoutMs);
         let timer;
         const late = new Promise((resolve) => {
-          timer = setTimeout(resolve, timeoutMs, false);
+          timer = setTimeout(resolve, waitMs, false);
         });
         let masked = false;
         const learned = (async () => {
@@ -349,7 +351,7 @@ export class WorldGuard {
             "Runtime.evaluate",
             { contextId: world.id, expression: COLLECT, returnByValue: true, silent: true },
             world.sid,
-            timeoutMs,
+            waitMs,
           );
           const records = answer?.result?.result?.value;
           if (!Array.isArray(records)) return false;

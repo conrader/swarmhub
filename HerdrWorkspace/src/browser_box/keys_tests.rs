@@ -2292,3 +2292,87 @@ async fn phase_timeout_recovery_clears_stuck_phases_and_restores_virtual_webauth
     assert_eq!(started.state, IphoneCeremonyState::WaitingForRequest);
     drop(handle);
 }
+
+/// A coordinator with two open tabs: S1 (tab 0) and S2 (tab 1).
+fn two_tabs(dir: &Path) -> WebAuthnCoordinator {
+    let mut coord = WebAuthnCoordinator::new(dir.to_path_buf(), "ana".into());
+    for (sid, tid, url) in [("S1", "T1", "https://one.example/login"), ("S2", "T2", "https://two.example/login")] {
+        coord.on_cdp_message(&json!({
+            "method": "Target.attachedToTarget",
+            "params": {"sessionId": sid, "targetInfo": {"targetId": tid, "type": "page", "url": url}}
+        }));
+    }
+    coord
+}
+
+type FillAnswer = tokio::sync::oneshot::Receiver<Result<crate::browser_box::vault_fill::PasswordFillOutcome, String>>;
+
+fn ask_fill(coord: &mut WebAuthnCoordinator, tab_index: Option<u64>) -> (Vec<Value>, FillAnswer) {
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    let req = crate::browser_box::vault_fill::PasswordFillRequest {
+        secret: Some("Invented-Secret-1".into()),
+        refs: vec![],
+        only_empty: false,
+        tab_index,
+        expected_origin: None,
+    };
+    (coord.on_command(CoordinatorCmd::FillPassword { req, reply }), rx)
+}
+
+fn answer_probe(coord: &mut WebAuthnCoordinator, probe: &Value, current: bool, origin: &str) -> Vec<Value> {
+    coord.on_cdp_message(&json!({
+        "id": probe["id"],
+        "sessionId": probe["sessionId"],
+        "result": {"result": {"value": {"visible": current, "focused": current, "origin": origin}}}
+    }))
+}
+
+#[test]
+fn fill_password_goes_to_the_active_tab_not_to_tab_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coord = two_tabs(dir.path());
+    let (probes, _rx) = ask_fill(&mut coord, None);
+    assert_eq!(probes.len(), 2);
+    assert!(probes.iter().all(|p| !p.to_string().contains("Invented-Secret-1")), "a probe holds no secret");
+    assert!(answer_probe(&mut coord, &probes[0], false, "https://one.example").is_empty());
+    let fill = answer_probe(&mut coord, &probes[1], true, "https://two.example");
+    assert_eq!(fill.len(), 1);
+    assert_eq!(fill[0]["sessionId"], "S2");
+}
+
+#[test]
+fn fill_password_with_a_given_tab_never_waits_for_another_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coord = two_tabs(dir.path());
+    // Nothing is asked of the other tab, so one that hangs cannot hold this up.
+    for (index, sid) in [(0, "S1"), (1, "S2")] {
+        let (sent, _rx) = ask_fill(&mut coord, Some(index));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["sessionId"], sid);
+    }
+    let (sent, mut rx) = ask_fill(&mut coord, Some(9));
+    assert!(sent.is_empty());
+    assert!(rx.try_recv().unwrap().unwrap_err().contains("Tab index 9 does not exist"));
+}
+
+#[test]
+fn fill_password_refuses_when_every_tab_says_it_is_the_current_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coord = two_tabs(dir.path());
+    let (probes, mut rx) = ask_fill(&mut coord, None);
+    // The answers come in another order than the tabs.
+    assert!(answer_probe(&mut coord, &probes[1], true, "https://two.example").is_empty());
+    assert!(answer_probe(&mut coord, &probes[0], true, "https://one.example").is_empty(), "nothing is filled");
+    let why = rx.try_recv().unwrap().unwrap_err();
+    assert!(why.contains("tab_index: 0: https://one.example, 1: https://two.example"), "{why}");
+}
+
+#[test]
+fn fill_password_sends_no_secret_after_its_caller_gave_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coord = two_tabs(dir.path());
+    let (probes, rx) = ask_fill(&mut coord, None);
+    assert!(answer_probe(&mut coord, &probes[0], true, "https://one.example").is_empty());
+    drop(rx); // The second tab hung until the time limit.
+    assert!(answer_probe(&mut coord, &probes[1], false, "https://two.example").is_empty());
+}
