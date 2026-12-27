@@ -28,11 +28,14 @@ struct SidebarBotSessions<ParentRow: View>: View {
         let summary = (count == 1 ? "1 session" : "\(count) sessions") + (working > 0 ? ", \(working) working" : "")
         let countWidth: CGFloat = count < 10 ? 17 : (count < 100 ? 23 : 29)
         let disclosureWidth: CGFloat = expanded ? 28 : countWidth + 11
-        // The bot's own terminal opens from its chat header; the row keeps only the sessions disclosure.
-        let controlsWidth: CGFloat = hasSessions ? disclosureWidth : 0
+        // The bot's own terminal opens from its chat header; the row keeps the sessions disclosure, and the mark of a
+        // window that has waited there for an hour.
+        let stuck = store.stuckWindow(of: bot)
+        let controlsWidth: CGFloat = (stuck == nil ? 0 : StuckWindowMark.width) + (hasSessions ? disclosureWidth : 0)
         parentRow(controlsWidth)
             .overlay(alignment: .topTrailing) {
                 HStack(spacing: 0) {
+                    if let stuck { StuckWindowMark(bot: bot, window: stuck) }
                     if hasSessions {
                         Button {
                             store.setSessionsExpanded(!expanded, for: bot)

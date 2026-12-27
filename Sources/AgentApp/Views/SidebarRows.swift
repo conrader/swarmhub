@@ -31,6 +31,13 @@ enum ListTime {
                                               fractionalPart: .hide(rounded: .down)).locale(locale)
         return Duration.seconds(seconds).formatted(style)
     }
+
+    /// The time in words, for a tooltip and VoiceOver: "1 hour", "3 hours, 20 minutes", "2 days, 1 hour".
+    static func words(_ date: Date, now: Date, locale: Locale = Locale(identifier: L10n.renderLocale ?? L10n.bundle.preferredLocalizations.first ?? "en")) -> String {
+        let style = Duration.UnitsFormatStyle(allowedUnits: [.days, .hours, .minutes], width: .wide, maximumUnitCount: 2,
+                                              fractionalPart: .hide(rounded: .down)).locale(locale)
+        return Duration.seconds(max(0, now.timeIntervalSince(date))).formatted(style)
+    }
 }
 
 /// What stands beside a chat's name. Nothing is ever drawn on a bot's face.
@@ -198,6 +205,32 @@ private struct BotRowBody: View {
                 .compactMap { $0 }.joined(separator: ", "))
             .accessibilityIdentifier("sidebar.bot." + bot.name)
             .contextMenu { SidebarChatMenu(chat: chat, askNewSection: askNewSection) { botToDelete = bot } }
+    }
+}
+
+/// On the row of a bot that has stood at a window in its terminal for an hour or longer: the hand of the chat header,
+/// which here opens that terminal. A button of its own beside the row's, so a click on it does not open the chat.
+struct StuckWindowMark: View {
+    static let width: CGFloat = 22
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.activityNow) private var fixedNow
+    @ObservedObject var bot: Bot
+    let window: HerdrStuckWindow
+
+    static func waits(_ name: String, since: Date, now: Date) -> String {
+        L10n.tr("%@ has been waiting at a window in its terminal for %@.", name, ListTime.words(since, now: now))
+    }
+
+    var body: some View {
+        TimelineView(.everyMinute) { _ in
+            let waits = Self.waits(bot.name, since: window.since, now: fixedNow ?? .now), opens = L10n.tr("Opens that terminal so you can answer.")
+            Button { store.openStuckWindow(of: bot) } label: {
+                Image(systemName: "hand.raised.fill").font(.system(size: 10)).foregroundStyle(AppColor.caution)
+                    .frame(width: Self.width, height: 24).contentShape(Rectangle())
+            }.buttonStyle(.plain).help(waits + " " + opens)
+                .accessibilityLabel(waits).accessibilityHint(opens)
+                .accessibilityIdentifier("sidebar.stuck_window." + bot.name)
+        }
     }
 }
 

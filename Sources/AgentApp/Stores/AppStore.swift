@@ -446,6 +446,8 @@ import AppKit
     /// Waiting terminal prompts, keyed by the bot or group conversation ID.
     @Published var herdrPrompts: [UUID: HerdrPrompt] = [:]
     var herdrPromptBook = HerdrPromptBook()
+    /// The terminal open over the workspace so that the person can answer what a bot's session waits for.
+    @Published var decisionTerminal: BotTerminalTarget?
     var notificationBook = NotificationBook()
     var herdrWarming: [UUID: Task<Void, Never>] = [:]
     @Published var serverAIRevision = 0

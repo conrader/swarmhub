@@ -590,6 +590,8 @@
 "Muted" = "Silenciado";
 "Pinned" = "Fijado";
 "Unsent draft" = "Borrador sin enviar";
+"%@ has been waiting at a window in its terminal for %@." = "%@ lleva %@ esperando ante una ventana en su terminal.";
+"Opens that terminal so you can answer." = "Abre ese terminal para que puedas responder.";
 "Unread" = "Sin leer";
 "Folded" = "Plegado";
 "Inbox" = "Bandeja";

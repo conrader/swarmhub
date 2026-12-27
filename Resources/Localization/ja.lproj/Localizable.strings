@@ -590,6 +590,8 @@
 "Muted" = "通知オフ";
 "Pinned" = "固定";
 "Unsent draft" = "未送信の下書き";
+"%@ has been waiting at a window in its terminal for %@." = "%@ はターミナルのウインドウで %@待っています。";
+"Opens that terminal so you can answer." = "そのターミナルを開いて回答できます。";
 "Unread" = "未読";
 "Folded" = "折りたたみ";
 "Inbox" = "受信箱";

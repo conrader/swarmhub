@@ -590,6 +590,8 @@
 "Muted" = "Muted";
 "Pinned" = "Pinned";
 "Unsent draft" = "Unsent draft";
+"%@ has been waiting at a window in its terminal for %@." = "%@ has been waiting at a window in its terminal for %@.";
+"Opens that terminal so you can answer." = "Opens that terminal so you can answer.";
 "Unread" = "Unread";
 "Folded" = "Folded";
 "Inbox" = "Inbox";

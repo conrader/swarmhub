@@ -5061,6 +5061,51 @@ fn tracked_blocked_windows(history: &crate::History) -> Vec<String> {
         .collect()
 }
 
+/// A window or prompt that a bot's own session has stood at since `since_ms`, and the terminal it is open in.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct StandingWindow {
+    pub since_ms: i64,
+    pub terminal: WindowTerminal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct WindowTerminal {
+    pub address: String,
+    pub created_ms: i64,
+}
+
+/// The windows bots stand at, by bot: the open dialogs the watch saw, and the windows messages are held for, which
+/// Core does not always report as blocked. A window in a helper's session is not its bot's. Of several, the one
+/// that has stood longest. Only reads what is already known: no screen is looked at.
+pub(super) fn standing_windows(
+    db: &rusqlite::Connection,
+    at: i64,
+) -> rusqlite::Result<BTreeMap<String, StandingWindow>> {
+    let mut found = super::dialogs::standing(db, at)?;
+    let keys: Vec<String> = db
+        .prepare_cached("SELECT key FROM bot_state WHERE key GLOB ?1")?
+        .query_map([format!("{BLOCKED_WINDOW_STATE_PREFIX}*")], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for key in keys.iter().filter_map(|key| key.strip_prefix(BLOCKED_WINDOW_STATE_PREFIX)) {
+        // A look that could not read the screen says nothing about the window, so it stays the last one seen.
+        let Some(record) = blocked_window_record(db, key).filter(|record| record.seen_ms > 0) else { continue };
+        let Who::Bot(bot) = super::of_launch(db, key)? else { continue };
+        let terminal = db
+            .prepare_cached(
+                "SELECT address,created_ms FROM journal
+                 WHERE launch_key=?1 AND address IS NOT NULL AND created_ms IS NOT NULL",
+            )?
+            .query_row([key], |row| Ok(WindowTerminal { address: row.get(0)?, created_ms: row.get(1)? }))
+            .optional()?;
+        if let Some(terminal) = terminal {
+            found.push((bot.id, StandingWindow { since_ms: record.seen_ms, terminal }));
+        }
+    }
+    // The last of a bot's windows stays in the map: the oldest.
+    found.sort_by_key(|(_, window)| std::cmp::Reverse(window.since_ms));
+    Ok(found.into_iter().collect())
+}
+
 fn hold_outbox_for_blocked_window(history: &crate::History, bot: &str, outbox_id: i64) {
     let _ = super::write(history, |ctx| {
         update_turn(ctx, bot, Turn::Prompt)?;

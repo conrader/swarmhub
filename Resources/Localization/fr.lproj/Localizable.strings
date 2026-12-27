@@ -590,6 +590,8 @@
 "Muted" = "En sourdine";
 "Pinned" = "Épinglé";
 "Unsent draft" = "Brouillon non envoyé";
+"%@ has been waiting at a window in its terminal for %@." = "%@ attend devant une fenêtre dans son terminal depuis %@.";
+"Opens that terminal so you can answer." = "Ouvre ce terminal pour que vous puissiez répondre.";
 "Unread" = "Non lu";
 "Folded" = "Replié";
 "Inbox" = "Boîte de réception";

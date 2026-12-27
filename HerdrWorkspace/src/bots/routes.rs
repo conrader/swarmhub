@@ -272,6 +272,7 @@ fn directory_inner(
     let bots = super::all(db)?;
     let settings = Settings::load(db)?;
     let warnings = super::stalls::warnings(db, crate::history::now(), &settings, None)?;
+    let windows = desk::standing_windows(db, crate::history::now())?;
     let bot_agents = match cache {
         Some((bots_cache, data_version)) => {
             agents_by_bot_cached(db, &bots, bots_cache, data_version)?
@@ -345,6 +346,7 @@ fn directory_inner(
         }
         view["warnings"] = json!(warnings.iter().filter(|w| w.bot == bot.id).collect::<Vec<_>>());
         view["quota_fallback"] = super::quota_fallback::view(db, &bot.id)?.unwrap_or(Value::Null);
+        view["blocked_window"] = json!(windows.get(&bot.id));
         if crate::bot_agent_settings::for_bot(db, &bot.id)?.document_read_only {
             view["document_read_only"] = true.into();
         }
@@ -1301,12 +1303,13 @@ fn history_payload(db: &rusqlite::Connection, query: &HistoryQuery) -> rusqlite:
         .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())?;
     let bots = super::all(db)?;
     let fallbacks = quota_fallbacks(db, &bots)?;
+    let windows = blocked_windows(db, &bots)?;
     let revisions = revisions(&bots);
     // Every card's state, so the app greys out the ones that no longer hold (`card_life`).
     let cards = super::card_life::feed(db, crate::history::now())?;
     let max_id: i64 = db.query_row("SELECT coalesce(max(id), 0) FROM bot_history", [], |row| row.get(0))?;
     Ok(json!({"items":items,"more":more,"max_id":max_id,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
-            "quota_fallbacks":fallbacks,"bot_revisions":revisions,"cards":cards}))
+            "quota_fallbacks":fallbacks,"blocked_windows":windows,"bot_revisions":revisions,"cards":cards}))
 }
 
 #[derive(Deserialize)]
@@ -1391,6 +1394,18 @@ fn quota_fallbacks(db: &rusqlite::Connection, bots: &[Bot]) -> rusqlite::Result<
             Ok(json!({"bot":bot.id,"fallback":bot.fallback,"quota_fallback":on}))
         })
         .collect()
+}
+
+/// The bots whose own session stands at a window, since when and in which terminal, for the feed the app polls.
+fn blocked_windows(db: &rusqlite::Connection, bots: &[Bot]) -> rusqlite::Result<Vec<Value>> {
+    let windows = desk::standing_windows(db, crate::history::now())?;
+    Ok(bots
+        .iter()
+        .filter_map(|bot| {
+            let window = windows.get(&bot.id)?;
+            Some(json!({"bot":bot.id,"since_ms":window.since_ms,"terminal":window.terminal}))
+        })
+        .collect())
 }
 
 #[derive(Deserialize)]
@@ -4755,6 +4770,63 @@ mod tests {
     }
 
     #[test]
+    fn the_feed_and_the_directory_list_the_window_a_bot_has_stood_at_longest() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra", "Quiet"]);
+        let (jarvis, infra) = (testing::id_of("Jarvis"), testing::id_of("Infra"));
+        let held = testing::session(&history, "Jarvis", "t1");
+        let unseen = testing::session(&history, "Infra", "t2");
+        let db = history.db().unwrap();
+        let listed = || {
+            let query = HistoryQuery {
+                bot: None, kind: None, after: None, before: None, limit: None, include_person: None, compact: None,
+            };
+            let feed = history_payload(&db, &query).unwrap()["blocked_windows"].clone();
+            // The directory says the same, bot by bot.
+            for bot in directory(&db).unwrap()["bots"].as_array().unwrap() {
+                let row = feed.as_array().unwrap().iter().find(|row| row["bot"] == bot["id"]);
+                let same = row.map(|row| json!({"since_ms": row["since_ms"], "terminal": row["terminal"]}));
+                assert_eq!(bot["blocked_window"], json!(same));
+            }
+            feed
+        };
+        assert_eq!(listed(), json!([]));
+
+        // Messages are held for a window Core does not report as blocked. Another session only cannot be read.
+        let hold = |key: &str, seen: i64| {
+            let record = json!({"signature":"menu","notice_id":0,"person_tasks":[],"bot_outbox":[],"since_ms":4_000,"seen_ms":seen});
+            db.execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('blocked_window:'||?1,?2)",
+                params![key, record.to_string()],
+            )
+            .unwrap();
+        };
+        hold(&held, 5_000);
+        hold(&unseen, 0);
+        let first = json!([{"bot": jarvis, "since_ms": 5_000, "terminal": {"address": "t1", "created_ms": 42}}]);
+        assert_eq!(listed(), first);
+
+        // A newer window of the same bot in another terminal, a helper's, and one whose countdown is over.
+        let open = |launch: &str, bot: &str, helper: Option<&str>, opened: i64, deadline: Option<i64>| {
+            db.execute(
+                "INSERT INTO dialogs(launch,address,created_ms,bot,helper,kind,signature,body,opened_ms,deadline_ms)
+                 VALUES(?1,'t9',43,?2,?3,'question','s','{}',?4,?5)",
+                params![launch, bot, helper, opened, deadline],
+            )
+            .unwrap();
+        };
+        open("newer", &jarvis, None, 6_000, None);
+        open("helper", &infra, Some("sub"), 1_000, None);
+        open("over", &infra, None, 1_000, Some(2_000));
+        assert_eq!(listed(), first);
+
+        // The older one closes: the other is what the bot stands at now. Then none is left.
+        db.execute("DELETE FROM bot_state WHERE key='blocked_window:'||?1", [&held]).unwrap();
+        assert_eq!(listed(), json!([{"bot": jarvis, "since_ms": 6_000, "terminal": {"address": "t9", "created_ms": 43}}]));
+        db.execute("UPDATE dialogs SET state='closed' WHERE launch='newer'", []).unwrap();
+        assert_eq!(listed(), json!([]));
+    }
+
+    #[test]
     fn compact_bots_history_returns_delta_notices_and_bot_scoped_cards_only() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
         let db = history.db().unwrap();
@@ -4816,6 +4888,7 @@ mod tests {
         assert!(compact.get("goals").is_none());
         assert!(compact.get("missions").is_none());
         assert!(compact.get("quota_fallbacks").is_none());
+        assert!(compact.get("blocked_windows").is_none());
         assert!(compact.get("bot_revisions").is_none());
 
         // Cards are scoped strictly to Jarvis.

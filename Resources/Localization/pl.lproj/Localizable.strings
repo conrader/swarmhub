@@ -590,6 +590,8 @@
 "Muted" = "Wyciszone";
 "Pinned" = "Przypięte";
 "Unsent draft" = "Niewysłany szkic";
+"%@ has been waiting at a window in its terminal for %@." = "%@ czeka przy oknie w swoim terminalu. Czas oczekiwania: %@.";
+"Opens that terminal so you can answer." = "Otwiera ten terminal, aby można było odpowiedzieć.";
 "Unread" = "Nieprzeczytane";
 "Folded" = "Zwinięte";
 "Inbox" = "Skrzynka";

@@ -590,6 +590,8 @@
 "Muted" = "已静音";
 "Pinned" = "已置顶";
 "Unsent draft" = "未发送的草稿";
+"%@ has been waiting at a window in its terminal for %@." = "%@ 已在其终端的窗口处等待 %@。";
+"Opens that terminal so you can answer." = "打开该终端以便你回答。";
 "Unread" = "未读";
 "Folded" = "已折叠";
 "Inbox" = "收件箱";
