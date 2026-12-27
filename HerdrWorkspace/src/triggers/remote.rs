@@ -468,9 +468,45 @@ mod tests {
         }
         let (status, answer) = server.signed("POST", &format!("/hooks/triggers/{paused}"), &local, body).await;
         assert_eq!((status, answer.contains("trigger_paused_or_circuit_open")), (202, true), "{answer}");
+        assert_eq!(server.dispatched(paused), 1, "a 202 says that the event is stored");
         assert_eq!(server.signed("POST", "/hooks/triggers/999", &local, body).await.0, 404);
         for slot in [OTHERS, id, open, paused] {
             assert_eq!(server.refused(slot), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paused_or_stopped_trigger_answers_202_only_for_what_it_stores_and_sends_it_on_when_it_runs_again() {
+        let server = Server::start().await;
+        let id = trigger(&server.history.db().unwrap(), "webhook", json!({}));
+        let (hook, local, origin) = (format!("/hooks/triggers/{id}"), server.local(), format!("http://{}", server.local()));
+        let api = async |path: &str, body: &str| {
+            let headers = [("Authorization", "Bearer test-token"), ("Origin", origin.as_str())];
+            server.send("POST", &format!("/api/triggers/{id}/{path}"), &local, &headers, body).await
+        };
+        let sent_on = |at: i64| {
+            testing::at(&server.history, at, &crate::bots::Settings::default(), super::super::release_waiting);
+            events(&server.history.db().unwrap(), id, 100).unwrap().iter().filter(|event| event.batch.is_some()).count()
+        };
+        let stopped = "UPDATE triggers SET circuit_open=1,circuit_reason='boom' WHERE id=?1";
+        for (n, (circuit, resume)) in [(false, ("enabled", r#"{"enabled":true}"#)), (true, ("reset", ""))].into_iter().enumerate() {
+            if circuit {
+                server.history.db().unwrap().execute(stopped, [id]).unwrap();
+            } else {
+                assert_eq!(api("enabled", r#"{"enabled":false}"#).await.0, 200);
+            }
+            let body = json!({"id": format!("evt-{n}"), "summary": format!("Order {n} came in")}).to_string();
+            assert_eq!(server.send("POST", &hook, &local, &[], &body).await.0, 401, "the signature still counts");
+            assert_eq!(server.events(id), n);
+            let (status, answer) = server.signed("POST", &hook, &local, &body).await;
+            assert_eq!(status, 202, "{answer}");
+            for part in [r#""dispatched":false"#, r#""held":true"#, r#""event_id":"#, "trigger_paused_or_circuit_open"] {
+                assert!(answer.contains(part), "{part} in {answer}");
+            }
+            assert_eq!(server.events(id), n + 1, "stored");
+            assert_eq!(sent_on(crate::history::now()), n, "no turn while it does not run");
+            assert_eq!(api(resume.0, resume.1).await.0, 200);
+            assert_eq!(sent_on(crate::history::now()), n + 1, "sent on once it runs again");
         }
     }
 
