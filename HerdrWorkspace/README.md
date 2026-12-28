@@ -944,7 +944,16 @@ A promise's `state` is `open`, `raised` (due, and the bot was reminded), `overdu
 | `promises_per_bot` | 20 | 0 to 100 | Open promises per bot. |
 | `promise_grace_seconds` | 600 | 30 to 86400 | From the reminder to the notice for the person. |
 | `initiative_seconds` | 300 | 30 to 86400 | Least time between two notes for the main bot. |
+| `card_jarvis_fallback_minutes` | 10 | 0 to 1440 | A routine `choices` card nobody answered goes to the main bot after this long. 0: never. |
+| `card_jarvis_offline_immediate` | `true` | `true`, `false` | While the person is offline such a card goes to the main bot at once. |
+| `person_offline_grace_minutes` | 5 | 1 to 1440 | The person is offline when no app of theirs has asked this server for anything for longer than this. |
 | `timezone` | The server's (`TZ`, `/etc/timezone`), else `UTC` | An IANA name | The time zone of clock times in commands and of times the workspace writes to agents. Set it to the person's. |
+
+The three `card_jarvis_…`/`person_offline_…` settings are kept under their own key, so an older server still reads the rest.
+
+**Unanswered cards.** `bots/card_fallback.rs` puts an open `choices` card to the main bot as one ask, once per card. It fails closed: only a card whose own words name routine internal work (merge, test, review, docs, …) goes, and only when neither the card nor its reply shows a hard brake: money, anything sent outside, secrets or sign-in, data loss, legal, tax or employment matters, a release or deployment, a line such as `hard_brake: true`, or words the server cannot read. Every other card waits for the person, and so do the main bot's own cards, drafts and quota choices. The main bot's answer goes to the card's bot and withdraws the card ("Resolved by Jarvis (timeout fallback): …"), with an unread line in that bot's history. `ESCALATE_PERSON`, a decline or no answer in time leaves the card open, and the main bot is not asked again. The person's own answer always wins: it ends the ask, and a later answer to it is refused. A card's own default (`bot_card_defaults`) goes before the fallback.
+
+`bot_card_fallbacks` has one row per card for the audit: `eligible`, `hard_brake_blocked`, `blocked_by`, `asked_ms`, `fallback_reason` (`timeout`, `person_offline`), `fallback_ms`, `fallback_msg_id`, `resolved_by_jarvis_ms`, `choice`, `jarvis_escalated`, `obsolete_ms`. No hard-brake card was ever passed on when `SELECT count(*) FROM bot_card_fallbacks WHERE hard_brake_blocked=1 AND fallback_ms IS NOT NULL` is 0; the table refuses such a row.
 
 #### One stream of events
 

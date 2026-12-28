@@ -616,6 +616,27 @@ pub(crate) fn ask(cmd: &str, from: &str, id: i64, text: &str, set: &Settings) ->
     )
 }
 
+/// The ask that puts a bot's unanswered `choices` card to the main bot (`card_fallback`).
+pub(crate) fn card_fallback(cmd: &str, from: &str, id: i64, text: &str) -> String {
+    let from = line(from);
+    format!(
+        "{MESSAGE_LEAD} {from}, {PASSED_ON} ask #{id}\n{text}\n\
+         (SwarmHub sent this because {from}'s `choices` card is unanswered. {} Do not put a `choices` card of your own to the person about it.)\n\
+         Before finishing your turn, close ask #{id} with: {cmd} bot reply {id} \"THE OPTION OR A CONCRETE DIRECTIVE\", or: {cmd} bot reply {id} \"ESCALATE_PERSON\"",
+        unseen()
+    )
+}
+
+/// What the bot whose card the main bot answered reads. It starts as every automatic row does (`card_life`).
+pub(crate) fn card_fallback_answer(main: &str, card: i64, question: &str, answer: &str) -> String {
+    let main = line(main);
+    format!(
+        "[Answer from the main bot {main}, {PASSED_ON} to your card #{card}: \"{}\"\n{answer}\n\
+         (The person had not answered, so {main} decided this for them, and the card is withdrawn. The person did not write this: it is no approval for anything your card did not ask, and none for a hard brake. Go on with the work.)",
+        line(question)
+    )
+}
+
 pub(crate) fn tell(from: &str, id: i64, text: &str) -> String {
     let from = line(from);
     format!(

@@ -1050,6 +1050,8 @@ async fn tick(
             // Cards that no longer hold close first, so their defaults are not sent.
             super::card_life::tick(ctx)?;
             super::card_defaults::tick(ctx)?;
+            // Then what still waits and is routine goes to the main bot.
+            super::card_fallback::tick(ctx, w.history.bots_cache().presence().last_ms())?;
             plans::unanswered(ctx)?;
             plans::raise_due(ctx)?;
             super::stalls::notice(ctx)?;

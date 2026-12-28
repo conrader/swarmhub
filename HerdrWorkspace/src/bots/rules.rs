@@ -1058,7 +1058,7 @@ pub(crate) fn grant_post_busy_grace_for_bot(
     Ok(granted)
 }
 
-fn close_message(ctx: &Ctx<'_>, id: i64, state: &str) -> rusqlite::Result<()> {
+pub(super) fn close_message(ctx: &Ctx<'_>, id: i64, state: &str) -> rusqlite::Result<()> {
     ctx.db.execute(
         "UPDATE bot_messages SET state=?2,ended_ms=?3,deadline_ms=NULL WHERE id=?1",
         params![id, state, ctx.now],
@@ -1099,7 +1099,7 @@ fn restore_parent_handoff_owner(ctx: &Ctx<'_>, about: &Message) -> rusqlite::Res
 }
 
 /// Records what `bot` sends back about message `about`: a row, and a line in both histories.
-fn back(
+pub(super) fn back(
     ctx: &Ctx<'_>,
     about: &Message,
     kind: &str,
@@ -1165,6 +1165,10 @@ pub(crate) fn close(
             "No ask or hand-off #{id} was sent to you. `{cmd} bot list` shows what is open."
         )));
     };
+    // A card the server put to the main bot: the person's own answer comes first (`card_fallback`).
+    if let Some(card) = super::card_fallback::card_of(ctx.db, id)? {
+        return super::card_fallback::close(ctx, bot, &about, card, closing, via);
+    }
     let asker = notes::line(&super::name_of(ctx.db, &about.sender));
     let kind = word(&about.kind).to_owned();
     let mut work = work(ctx.db, about.work)?;
@@ -1528,6 +1532,10 @@ fn end_unanswered(ctx: &Ctx<'_>, about: &Message, why: Option<&str>) -> rusqlite
         why.unwrap_or("Expired without answer"),
         ctx.now,
     )?;
+    // Its sender never asked: the server put its card to the main bot. The card just stays open for the person.
+    if super::card_fallback::card_of(ctx.db, about.id)?.is_some() {
+        return Ok(());
+    }
     let (from, to) = (
         notes::line(&super::name_of(ctx.db, &about.sender)),
         notes::line(&super::name_of(ctx.db, &about.receiver)),
@@ -2351,6 +2359,10 @@ pub(crate) fn stop(ctx: &Ctx<'_>, bot: &Bot, why: Why) -> rusqlite::Result<usize
 /// Ends one ask or hand-off because `bot` was stopped: both histories say so, and the bot that waited is told.
 fn end_stopped(ctx: &Ctx<'_>, bot: &Bot, about: &Message, name: &str, ended_why: &str, why: Why) -> rusqlite::Result<()> {
     close_message(ctx, about.id, "stopped")?;
+    // As in `end_unanswered`: the server asked for the card's bot, and the card stays open for the person.
+    if super::card_fallback::card_of(ctx.db, about.id)?.is_some() {
+        return Ok(());
+    }
     let (from, to) = (
         notes::line(&super::name_of(ctx.db, &about.sender)),
         notes::line(&super::name_of(ctx.db, &about.receiver)),

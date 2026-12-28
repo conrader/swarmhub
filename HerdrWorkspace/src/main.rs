@@ -1094,6 +1094,9 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     if !extension {
         update::seen(request.headers());
     }
+    if authorized {
+        state.history.bots_cache().presence().seen(request.headers(), history::now());
+    }
     let pdf_worker = request.uri().path() == "/vendor/pdfjs/pdf.worker.min.mjs";
     let page_viewer = request.uri().path() == "/view/page";
     let default_policy = if !page_viewer && !pdf_worker {
