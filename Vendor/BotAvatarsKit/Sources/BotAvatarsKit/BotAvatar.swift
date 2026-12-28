@@ -322,6 +322,7 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
     static func dismantleNSView(_ view: BotAvatarNSView, coordinator: ()) {
         view.model?.shouldAnimate = nil
         view.model?.onTickDisplay = nil
+        view.model?.onScreenChange = nil
         view.model = nil
         view.show(false) // TORVLI: (k)
     }
@@ -409,7 +410,6 @@ final class BotAvatarModel {
         let first = props == nil
         let old = props
         props = p
-        setOnScreen(true) // TORVLI: (k) only an avatar that is shown gets new props.
         let preset = p.type.preset
         let picked = p.color ?? preset.color
         let body = p.brightness == 1 && p.saturation == 1
@@ -450,7 +450,7 @@ final class BotAvatarModel {
         if p.shading == .plastic && !c.still {
             warmBotAvatarPlastic(p.type, devicePx: p.size * p.scale, depth: c.depth)
         }
-        if frozen || restOnly {
+        if frozen || restOnly || !isOnScreen {
             stop()
         } else {
             if first || old?.seed != p.seed {

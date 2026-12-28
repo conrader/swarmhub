@@ -53,13 +53,19 @@ import Testing
         fixture.store.launchWorkEnabled = false
         try await withMountedBlock(Faces(rows: rows), fixture: fixture, size: .init(width: 264, height: 276)) { host in
             try await waitUntil(timeout: .seconds(5)) { shown(in: host).count >= 6 }
-            let scroll = try #require(shown(in: host).first?.enclosingScrollView)
+            let initialTop = shown(in: host)
+            let scroll = try #require(initialTop.first?.enclosingScrollView)
             @MainActor func go(to y: CGFloat) {
                 scroll.contentView.scroll(to: CGPoint(x: 0, y: y))
                 scroll.reflectScrolledClipView(scroll.contentView)
             }
             go(to: 50 * SidebarMetrics.rowHeight)
-            try await waitUntil(timeout: .seconds(5)) { scroll.contentView.bounds.minY > 0 && shown(in: host).count >= 6 }
+            try await waitUntil(timeout: .seconds(5)) {
+                let live = Set(shown(in: host).map(ObjectIdentifier.init))
+                return scroll.contentView.bounds.minY > 0
+                    && live.count >= 6
+                    && initialTop.contains { !live.contains(ObjectIdentifier($0)) || $0.isHidden }
+            }
             go(to: 0)
             try await waitUntil(timeout: .seconds(5)) { scroll.contentView.bounds.minY <= 0 && shown(in: host).count >= 6 }
         }
