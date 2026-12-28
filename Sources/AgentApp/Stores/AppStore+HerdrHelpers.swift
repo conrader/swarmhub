@@ -217,10 +217,13 @@ extension AppStore {
     /// The one rule for "a helper works": Details lists exactly these under Active helpers, and the list, the bot on
     /// the message box and its Working place follow them. A helper that is only still open (blocked, failed, or done
     /// without an answer) works no more.
+    ///
+    /// While a listing cannot be read its last rows stay in the sidebar until `herdrHelperFailureLimit`, so they count
+    /// for as long: a bot that rests must not stand over a sub-agent drawn as working.
     private func workingHelpers(of parent: HerdrHelperParent) -> (helpers: [HerdrClient.Helper], threads: [HerdrClient.NativeThread]) {
         guard let listing = herdrHelpers[parent] else { return ([], []) }
-        let readsThreads = parent.archive == nil && herdrHelperReads[parent] != .unavailable
-        return (listing.helpers.filter(\.hasOpenTask), readsThreads ? listing.nativeThreads.filter(\.isWorking) : [])
+        // The threads of an ended session ended with it.
+        return (listing.helpers.filter(\.hasOpenTask), parent.archive == nil ? listing.nativeThreads.filter(\.isWorking) : [])
     }
 
     private func activeCodingBotSets() -> (helpersWorking: Set<UUID>, unansweredDirect: Set<UUID>) {

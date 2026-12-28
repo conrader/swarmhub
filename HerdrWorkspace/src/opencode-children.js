@@ -66,7 +66,7 @@ function snapshot(session, messages) {
 
 function save(executable, data) {
   return new Promise((resolve, reject) => {
-    const proc = execFile(executable, ["capture-opencode-child"], { timeout: 5000 }, error => error ? reject(error) : resolve());
+    const proc = execFile(executable, ["capture-opencode-child"], { timeout: 30000 }, error => error ? reject(error) : resolve());
     proc.stdin.on("error", () => {});
     proc.stdin.end(JSON.stringify(data));
   });

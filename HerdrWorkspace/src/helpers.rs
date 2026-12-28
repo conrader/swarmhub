@@ -3636,9 +3636,18 @@ pub(crate) async fn listing(
     let mut threads = load_threads()?;
     let native_work = threads.iter().any(|c| c["state"] == "working");
     let agents = if (any || native_work) && current_core { w.core.agents().await? } else { Vec::new() };
-    let owner_live = agents.iter().any(|agent| agent.state == "live" && agent.launch_key() == Some(key));
-    if owner_live && threads.iter().any(|c| c["runtime"] == "gemini" && c["state"] == "working") {
+    let owner = agents.iter().find(|agent| agent.state == "live" && agent.launch_key() == Some(key));
+    let owner_live = owner.is_some();
+    let owner_waits = owner.is_some_and(|agent| agent.status.as_ref().is_some_and(|status| status.state == "blocked"));
+    let works = |threads: &[serde_json::Value], runtime: &str| {
+        threads.iter().any(|c| c["runtime"] == runtime && c["state"] == "working")
+    };
+    if owner_live && works(&threads, "gemini") {
         crate::gemini_agent::children::refresh_live(w.history.file(),key).await;
+        threads = load_threads()?;
+    }
+    if owner_live && works(&threads, "claude") {
+        crate::agent::claude_children::refresh_live(w.history.file(), key, owner_waits).await;
         threads = load_threads()?;
     }
     if native_work && !owner_live {

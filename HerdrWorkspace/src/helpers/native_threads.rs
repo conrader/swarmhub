@@ -110,6 +110,11 @@ async fn activity(
                 crate::gemini_agent::children::refresh_live(w.history.file(), &child.launch_key).await;
                 child = Child::load(&w, &core, &address, created, &thread, runtime)?;
             }
+            Ok(true) if runtime == "claude" => {
+                // Whether the session waits for a person is not known here: the watch ends what is only silent.
+                crate::agent::claude_children::refresh_live(w.history.file(), &child.launch_key, true).await;
+                child = Child::load(&w, &core, &address, created, &thread, runtime)?;
+            }
             Ok(true) => {}
             Ok(false) => {
                 child.active_turn = None;

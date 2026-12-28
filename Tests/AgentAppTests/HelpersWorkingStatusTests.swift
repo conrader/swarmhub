@@ -88,6 +88,34 @@ private final class LeftOverCommand: @unchecked Sendable {
         #expect(!store.hasWorkingHelper(bot) && standing(of: bot, in: store).place == .resting)
     }
 
+    /// #todo-7091: CarSpeak rested while the row under it said that its sub-agent worked. The place and the row follow
+    /// the same listing, also while the server does not answer, and both let go when the sub-agent has ended.
+    @Test func aBotNeverRestsOverASubAgentDrawnAsWorking() {
+        let (store, bot) = fixture()
+        let root = HerdrHelperParent(botID: bot.id)
+        func listing(_ state: String, completedMs: Int64? = nil) -> HerdrClient.Helpers {
+            let thread = HerdrClient.NativeThread(id: "sub", parent: "session", runtime: .claude, name: "general-purpose", model: nil,
+                                                  createdMs: 1, completedMs: completedMs, state: state, task: "Look around", reply: "")
+            return .init(core: "c", parent: parent, helpers: [], claudeThreads: [thread])
+        }
+        func drawnAsWorking() -> Bool { store.sessionRows(under: root, for: bot).contains(where: \.isWorking) }
+
+        store.herdrLive(.helpers(listing("working")), botID: bot.id)
+        #expect(drawnAsWorking() && store.hasWorkingHelper(bot) && standing(of: bot, in: store).place == .working)
+
+        store.herdrLive(.helpers(nil), botID: bot.id)
+        #expect(store.herdrHelperReads[root] == .unavailable && drawnAsWorking(), "a failed read keeps the last rows")
+        #expect(store.hasWorkingHelper(bot) && standing(of: bot, in: store).place == .working)
+        #expect(standing(of: bot, in: store).sentence == helpersLine)
+
+        for state in ["answered", "finished", "stopped"] {
+            store.herdrLive(.helpers(listing("working")), botID: bot.id)
+            store.herdrLive(.helpers(listing(state, completedMs: 2)), botID: bot.id)
+            #expect(!drawnAsWorking() && !store.hasWorkingHelper(bot), "\(state)")
+            #expect(standing(of: bot, in: store).place == .resting, "\(state)")
+        }
+    }
+
     /// Core says `working` for as long as a command of a finished turn runs. The workspace marks that, and the bot
     /// leaves Working at the next poll, Stop and "Add to this answer" with it. A new turn brings them back.
     @Test func aLeftOverBackgroundCommandDoesNotKeepTheBotWorking() async {
