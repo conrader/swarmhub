@@ -156,7 +156,7 @@ struct HerdrAgentPresence: Equatable {
         template = agent?.template
         self.program = program
         self.nextTemplate = nextTemplate
-        isActive = agent?.isStarting == true || agent?.status?.state == "working" || agent?.status?.state == "blocked"
+        isActive = agent?.isStarting == true || agent?.isInTurn == true || agent?.status?.state == "blocked"
     }
 
     func structurallyEquals(_ other: Self) -> Bool {
@@ -206,37 +206,45 @@ extension AppStore {
 
     // MARK: Reading them
 
-    private func activeCodingBotSets() -> (nativeWorking: Set<UUID>, unansweredDirect: Set<UUID>) {
+    /// The one rule for "a helper works": Details lists exactly these under Active helpers, and the list, the bot on
+    /// the message box and its Working place follow them. A helper that is only still open (blocked, failed, or done
+    /// without an answer) works no more.
+    private func workingHelpers(of parent: HerdrHelperParent) -> (helpers: [HerdrClient.Helper], threads: [HerdrClient.NativeThread]) {
+        guard let listing = herdrHelpers[parent] else { return ([], []) }
+        let readsThreads = parent.archive == nil && herdrHelperReads[parent] != .unavailable
+        return (listing.helpers.filter(\.hasOpenTask), readsThreads ? listing.nativeThreads.filter(\.isWorking) : [])
+    }
+
+    private func activeCodingBotSets() -> (helpersWorking: Set<UUID>, unansweredDirect: Set<UUID>) {
         if let cached = lookupCaches.activeCodingBotsCache, cached.revision == herdrHelpersRevision {
-            return (cached.nativeWorking, cached.unansweredDirect)
+            return (cached.helpersWorking, cached.unansweredDirect)
         }
-        var nativeWorking: Set<UUID> = []
+        var helpersWorking: Set<UUID> = []
         var unansweredDirect: Set<UUID> = []
         for (parent, listing) in herdrHelpers {
-            if parent.archive == nil, herdrHelperReads[parent] != .unavailable,
-               listing.nativeThreads.contains(where: \.isWorking) {
-                nativeWorking.insert(parent.botID)
-            }
+            let working = workingHelpers(of: parent)
+            if !working.helpers.isEmpty || !working.threads.isEmpty { helpersWorking.insert(parent.botID) }
             if listing.helpers.contains(where: { $0.isLive && $0.answered != true }) {
                 unansweredDirect.insert(parent.botID)
             }
         }
-        lookupCaches.activeCodingBotsCache = (herdrHelpersRevision, nativeWorking, unansweredDirect)
+        lookupCaches.activeCodingBotsCache = (herdrHelpersRevision, helpersWorking, unansweredDirect)
         lookupCaches.activeCodingBotsBuilds += 1
-        return (nativeWorking, unansweredDirect)
+        return (helpersWorking, unansweredDirect)
     }
 
-    func activeCodingBotIDs() -> Set<UUID> {
-        let sets = activeCodingBotSets()
-        return sets.nativeWorking.union(sets.unansweredDirect)
+    func activeCodingBotIDs() -> Set<UUID> { activeCodingBotSets().helpersWorking }
+
+    /// A helper of the bot works now, as Details lists it. Its own agent does not count: that is the bot itself.
+    func hasWorkingHelper(_ bot: Bot) -> Bool {
+        guard bot.backend == .herdr, !bot.isReadOnlyArchive else { return false }
+        return activeCodingBotSets().helpersWorking.contains(bot.id)
     }
 
+    /// The bot's own agent or a helper of it works, with or without an answer that runs in this app.
     func hasActiveCodingAgent(_ bot: Bot) -> Bool {
         guard bot.backend == .herdr, !bot.isReadOnlyArchive else { return false }
-        let sets = activeCodingBotSets()
-        return sets.nativeWorking.contains(bot.id)
-            || sets.unansweredDirect.contains(bot.id)
-            || herdrPresence(for: bot)?.isActive == true
+        return hasWorkingHelper(bot) || herdrPresence(for: bot)?.isActive == true
     }
 
     private func helperFoldsKey(for bot: Bot) -> String {
@@ -373,7 +381,7 @@ extension AppStore {
         let watch = herdrHelperWatch(servers: servers, sshIsOpen: isHerdrServerConnected)
         var included: Set<String> = [], checking: Set<String> = [], unavailable: Set<String> = []
         var seenNative: Set<HerdrHelperOverview.NativeRow.ID> = []
-        let parents = Dictionary(grouping: herdrHelperReads.keys, by: \.botID)
+        let parents = Dictionary(grouping: Set(herdrHelperReads.keys).union(herdrHelpers.keys), by: \.botID)
         for bot in bots where bot.backend == .herdr && !bot.isReadOnlyArchive {
             result.hasBots = true
             let server = herdrServer(for: bot, in: servers)
@@ -388,12 +396,12 @@ extension AppStore {
                 if herdrHelperReads[parent] == .unavailable { unavailable.insert(server.id) }
                 guard let listing = herdrHelpers[parent] else { continue }
                 let groupName = helperGroupNames[parent] ?? parent.groupRuntime
-                for helper in listing.helpers where helper.hasOpenTask {
+                let working = workingHelpers(of: parent)
+                for helper in working.helpers {
                     let id = parent.selection(for: helper)
                     result.rows.append(.init(bot: bot, helper: helper, groupName: groupName, id: id))
                 }
-                guard parent.archive == nil, herdrHelperReads[parent] != .unavailable else { continue }
-                for thread in listing.nativeThreads where thread.isWorking {
+                for thread in working.threads {
                     let row = HerdrHelperOverview.NativeRow(bot: bot, groupName: groupName, server: server,
                                                             target: LiveTerminal(thread: thread, owner: listing.parent, core: listing.core))
                     if seenNative.insert(row.id).inserted { result.nativeRows.append(row) }
@@ -672,7 +680,7 @@ extension AppStore {
                 if workspace.currentTurnSteer == true, workspace.taskStatuses != nil, let direct, direct.isLive, direct.opencodeApi != true {
                     if let task = direct.activeHumanTask {
                         presence[bot.id]?.steerableSession = WorkspaceSteerTarget(session: direct.ref, task: task)
-                    } else if direct.status?.state == "working" || direct.status?.state == "running" {
+                    } else if direct.isInTurn {
                         presence[bot.id]?.steerableSession = WorkspaceSteerTarget(session: direct.ref, task: nil)
                     }
                 }

@@ -8361,6 +8361,10 @@ Handled #47073.\n\
             !effectively_working(&w, &jetclerk).await,
             "idle agy prompt (? for shortcuts + orphaned bg /tasks footer) after reply must not report working"
         );
+        // #todo-6682: what `/api/workspace` and the event stream report as `background_only`.
+        let busy: Terminal = serde_json::from_value(terminals.lock().unwrap()[1].clone()).unwrap();
+        assert!(crate::background_only(&w, &jetclerk).await, "only the left-over command keeps Core at working");
+        assert!(!crate::background_only(&w, &busy).await, "a turn that has not replied is still work");
 
         // 2. observe_turns sees Turn::Ready and immediately releases bot_outbox_busy to 'ready' with retry_after_ms=0.
         let mut subs = BTreeMap::new();

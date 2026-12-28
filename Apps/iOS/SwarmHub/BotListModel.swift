@@ -77,9 +77,12 @@ struct HelperList: Decodable, Sendable, Equatable {
         let state: String
         var status: Status? = nil
         var answered: Bool? = nil
+        var openTask: Bool? = nil
         var reply: Reply? = nil
 
         var isLive: Bool { state == "live" }
+        /// The Mac's `Helper.hasOpenTask`: the helper works on its task. One that is blocked, failed or done does not.
+        var hasOpenTask: Bool { isLive && answered != true && (openTask ?? !["blocked", "error", "done"].contains(status?.state ?? "")) }
         var isWorking: Bool { isLive && status?.state == "working" }
         var showingAnswer: Bool { answered == true && !(isLive && ["working", "blocked", "error"].contains(status?.state ?? "")) }
         /// The Mac's `Helper.statusLine`.
@@ -389,7 +392,7 @@ enum BotListModel {
 
     /// From the same signals the Mac reads (`isWorking`, `hasActiveCodingAgent`): the agent's status on the server
     /// (working, or starting; blocked is waiting at a question), a tool action waiting for approval, helpers that are
-    /// working or owe an answer, and the bot's code jobs that are working.
+    /// at work on their task, and the bot's code jobs that are working.
     static func activity(_ bot: Bot, workspace: Workspace?, helpers: HelperList?, approvals: [Approvals.Pending],
                          vaultRequests: [VaultRequest] = []) -> BotActivity {
         activity(bot, agentIndex: AgentIndex(workspace: workspace), helpers: helpers,
@@ -405,8 +408,8 @@ enum BotListModel {
         if vaultRequestBots.contains(bot.name.lowercased()) || vaultRequestBots.contains(bot.agentName.lowercased()) {
             return .waiting
         }
-        if agent?.status?.state == "working" || (agent?.ready == false) { return .working }
-        if let helpers, helpers.helpers.contains(where: { $0.isWorking || ($0.isLive && $0.answered != true) })
+        if agent?.isInTurn == true || agent?.ready == false { return .working }
+        if let helpers, helpers.helpers.contains(where: \.hasOpenTask)
             || helpers.threads.contains(where: { $0.state == "working" }) { return .working }
         if agentIndex.hasWorkingCodejob(for: bot.id) { return .working }
         return .idle

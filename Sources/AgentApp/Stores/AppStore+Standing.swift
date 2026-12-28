@@ -50,7 +50,8 @@ extension AppStore {
         case .bot(let bot):
             let turn = runningTurns.values.first { $0.botID == bot.id && !$0.stopping }
             facts.workingSince = turn?.assistant?.createdAt
-            facts.workingLine = workingLine(for: bot, now: date) ?? (hasActiveCodingAgent(bot) ? L10n.tr("Its helpers are working") : nil)
+            // Without a line the list says "Working": the bot's own agent is at a turn that this app did not start.
+            facts.workingLine = workingLine(for: bot, now: date) ?? (hasWorkingHelper(bot) ? L10n.tr("Its helpers are working") : nil)
             facts.workingLineMatters = turn?.assistant?.metadata[TurnKey.agent].flatMap(HerdrTurnStatus.init(code:))
                 .map { $0.isSendTransport || $0 == .reconnecting || $0.needsPerson || $0.isFailing } ?? false
             facts.lastLine = restingLine(for: bot, archive: archive, now: date)
