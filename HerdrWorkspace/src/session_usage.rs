@@ -51,6 +51,7 @@ impl Change {
         let db = Connection::open_with_flags(journal, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         // Telemetry shares the reply follower. A busy journal must not stall incoming chat text.
         db.busy_timeout(std::time::Duration::from_millis(60))?;
+        crate::history::leave_checkpoints_to_the_server(&db)?;
         self.save_to(&db, key)
     }
 

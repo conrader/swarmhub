@@ -76,6 +76,7 @@ pub(crate) fn record() -> Result<(), Box<dyn std::error::Error>> {
     let entry = serde_json::from_str(&read_input(1024)?)?;
     let mut db = Connection::open_with_flags(journal, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(Duration::from_secs(2))?;
+    crate::history::leave_checkpoints_to_the_server(&db)?;
     change(&mut db, &key, entry)
 }
 

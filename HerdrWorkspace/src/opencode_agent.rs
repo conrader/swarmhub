@@ -256,6 +256,7 @@ pub fn capture_usage() -> Result<(), Box<dyn std::error::Error>> {
         journal, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     db.busy_timeout(std::time::Duration::from_millis(600))?;
+    crate::history::leave_checkpoints_to_the_server(&db)?;
     save_usage(&mut db, &launch, &snapshot.session, snapshot.cost, snapshot.total_tokens, history::now())?;
     Ok(())
 }

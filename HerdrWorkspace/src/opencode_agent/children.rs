@@ -67,6 +67,7 @@ pub(crate) fn capture() -> Result<(), Box<dyn std::error::Error>> {
     summary["runtime"] = "opencode".into();
     let db = Connection::open_with_flags(journal, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
+    crate::history::leave_checkpoints_to_the_server(&db)?;
     db.execute(
         "INSERT INTO opencode_children(launch,thread,summary,transcript)
          SELECT id,?2,?3,?4 FROM journal WHERE launch_key=?1

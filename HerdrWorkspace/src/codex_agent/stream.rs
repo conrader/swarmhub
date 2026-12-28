@@ -865,6 +865,7 @@ pub(crate) fn launch_status(history: &crate::history::History, key: Option<&str>
 // Store only classifications derived from Codex's authenticated session, never command arguments or reasons.
 fn save_review(journal: &Path, key: &str, reviewer: Option<&str>, event: Option<&str>, sandbox: Option<&str>, policy: Option<&str>) {
     if let Ok(db) = rusqlite::Connection::open_with_flags(journal,rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE) {
+        let _ = crate::history::leave_checkpoints_to_the_server(&db);
         let _ = db.execute("UPDATE journal SET codex_reviewer=coalesce(?2,codex_reviewer),
             codex_review_event=coalesce(?3,codex_review_event),codex_sandbox=coalesce(?4,codex_sandbox),
             codex_policy=coalesce(?5,codex_policy) WHERE launch_key=?1",
