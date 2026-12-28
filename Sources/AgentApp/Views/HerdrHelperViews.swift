@@ -166,7 +166,8 @@ struct SidebarTerminalButton: View {
     }
 }
 
-/// Put the terminal and disclosure beside the title. The assignment can use the whole second line.
+/// Two tight lines: face, name, time and buttons, then the state and the model. What the helper does right now is in the
+/// tooltip (#todo-6765).
 private struct SidebarSessionRow<Clock: View>: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var hovering = false
@@ -174,7 +175,6 @@ private struct SidebarSessionRow<Clock: View>: View {
     let mark: HelperMark
     let name: String
     let detail: String
-    var model: String? = nil
     let selected: Bool
     let target: LiveTerminal?
     let folded: Bool
@@ -188,21 +188,7 @@ private struct SidebarSessionRow<Clock: View>: View {
     private var controlsWidth: CGFloat { (target == nil ? 0 : 24) + (toggleBranch == nil ? 0 : 24) }
 
     private var title: some View { Text(verbatim: name).font(.system(size: 12, weight: .semibold)) }
-    private var subtitle: some View {
-        Group {
-            if let model, !model.isEmpty {
-                ViewThatFits(in: .horizontal) {
-                    Text(verbatim: detail + " · " + model).fixedSize()
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(verbatim: detail)
-                        Text(verbatim: model).font(.system(size: 10, design: .monospaced))
-                    }
-                }
-            } else {
-                Text(verbatim: detail)
-            }
-        }.font(.system(size: 11)).foregroundStyle(AppColor.secondaryText)
-    }
+    private var subtitle: some View { Text(verbatim: detail).font(.system(size: 11)).foregroundStyle(AppColor.secondaryText) }
     private var duration: some View { clock().font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary) }
 
     var body: some View {
@@ -218,7 +204,7 @@ private struct SidebarSessionRow<Clock: View>: View {
                                 Spacer(minLength: 0)
                                 duration.fixedSize()
                             }.padding(.trailing, controlsWidth)
-                            Color.clear.frame(height: model?.isEmpty == false ? 27 : 14).overlay(alignment: .leading) { subtitle }
+                            Color.clear.frame(height: 14).overlay(alignment: .leading) { subtitle }
                         }
                         VStack(alignment: .leading, spacing: 2) {
                             title.padding(.trailing, controlsWidth)
@@ -228,8 +214,8 @@ private struct SidebarSessionRow<Clock: View>: View {
                             }
                         }
                     }.lineLimit(1)
-                }.padding(.leading, 5).padding(.trailing, 3)
-                    .frame(maxWidth: .infinity, minHeight: HerdrHelperRow.height).contentShape(Rectangle())
+                }.padding(.leading, 5).padding(.trailing, 3).padding(.top, HerdrHelperRow.titleTop)
+                    .frame(maxWidth: .infinity, minHeight: HerdrHelperRow.height, alignment: .top).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel(accessibilityName).accessibilityValue(accessibilityDetail)
                 .accessibilityAddTraits(selected ? .isSelected : []).help(helpText)
             HStack(spacing: 0) {
@@ -261,15 +247,17 @@ struct HerdrHelperRow: View {
     let selected: Bool
     let open: () -> Void
     private var helper: HerdrClient.Helper { row.helper }
-    static let height: CGFloat = 50
+    static let height: CGFloat = 40
+    /// Puts the middle of the name on the middle of the 24 pt buttons in the row's corner, with room for the face's ring.
+    static let titleTop: CGFloat = 4
 
     var body: some View {
-        SidebarSessionRow(bot: bot, mark: helper.mark, name: helper.name, detail: Self.activity(helper), model: helper.runLine, selected: selected,
+        SidebarSessionRow(bot: bot, mark: helper.mark, name: helper.name, detail: Self.fragment(helper), selected: selected,
                           target: helper.isLive ? LiveTerminal(agent: helper.ref, title: helper.name, core: row.core) : nil,
                           folded: row.folded, toggleBranch: row.hasChildren ? { store.setHelperBranchFolded(!row.folded, branch: row.branch, for: bot) } : nil,
                           accessibilityName: ["Helper " + helper.name, helper.runLine, helper.statusLine].filter { !$0.isEmpty }.joined(separator: ", "),
-                          accessibilityDetail: Self.fragment(helper),
-                          helpText: [helper.name, helper.runLine, helper.statusLine, helper.assignment ?? ""].filter { !$0.isEmpty }.joined(separator: " · "),
+                          accessibilityDetail: [Self.state(helper), Self.rowDetail(helper), helper.runLine].filter { !$0.isEmpty }.joined(separator: " · "),
+                          helpText: Self.tooltip(helper),
                           open: open, clock: { sessionTime })
     }
 
@@ -295,14 +283,33 @@ struct HerdrHelperRow: View {
         return helper.taskLine
     }
 
-    nonisolated private static func activity(_ helper: HerdrClient.Helper) -> String {
-        let state = helper.isLive && helper.status?.state == "blocked" ? "Waiting" : helper.statusLine
-        let detail = rowDetail(helper)
-        return detail.isEmpty ? state : state + " · " + detail
+    /// The state in a word or two; `statusLine` has the whole sentence.
+    nonisolated private static func state(_ helper: HerdrClient.Helper) -> String {
+        if helper.showingAnswer { return helper.statusLine }
+        return switch (helper.state, helper.status?.state) {
+        case ("live", "blocked"): "Needs input"
+        case ("live", "error"): "Reported an error"
+        case ("finished", _): "Stopped"
+        default: helper.statusLine
+        }
     }
 
+    /// The line under the name: "Working · Opus 5.6".
     nonisolated static func fragment(_ helper: HerdrClient.Helper) -> String {
-        [activity(helper), helper.runLine].filter { !$0.isEmpty }.joined(separator: " · ")
+        [state(helper), helper.runLine].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// Everything the line leaves out: the whole status, the tool or the answer, and the assignment.
+    nonisolated static func tooltip(_ helper: HerdrClient.Helper) -> String {
+        let detail = rowDetail(helper)
+        return [helper.name, helper.runLine, helper.statusLine, detail == helper.taskLine ? "" : brief(detail), helper.assignment ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// An answer can be pages long; a tooltip shows how it begins.
+    nonisolated static func brief(_ text: String) -> String {
+        let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return line.count > 200 ? line.prefix(200) + "…" : line
     }
 }
 
@@ -321,11 +328,12 @@ private struct SidebarNativeThread: View {
             && current?.thread.id == thread.id && current?.thread.provider == thread.provider
         let detail = thread.state == "answered" && !thread.reply.isEmpty ? thread.reply : (HelperAssignment.readable(thread.task) ?? thread.taskName ?? "")
         let summary = thread.sidebarSummary.flatMap(HelperAssignment.readable) ?? detail
-        let subtitle = [thread.statusLine, summary].filter { !$0.isEmpty }.joined(separator: " · ")
-        return SidebarSessionRow(bot: bot, mark: thread.mark, name: thread.name, detail: subtitle, model: thread.model, selected: selected, target: row.target,
+        let subtitle = [thread.statusLine, thread.model ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        return SidebarSessionRow(bot: bot, mark: thread.mark, name: thread.name, detail: subtitle, selected: selected, target: row.target,
                                  folded: row.folded, toggleBranch: row.hasChildren ? { store.setNativeSessionFolded(!row.folded, target: row.id, for: bot) } : nil,
                                  accessibilityName: thread.provider.label + " agent " + thread.name + ", " + thread.statusLine,
-                                 accessibilityDetail: [summary, thread.model ?? ""].filter { !$0.isEmpty }.joined(separator: " · "), helpText: "Open session for " + thread.name,
+                                 accessibilityDetail: [summary, thread.model ?? ""].filter { !$0.isEmpty }.joined(separator: " · "),
+                                 helpText: ["Open session for " + thread.name, HerdrHelperRow.brief(summary)].filter { !$0.isEmpty }.joined(separator: " · "),
                                  open: { store.openAndFocusComposer(selection, of: bot) }, clock: { NativeThreadDuration(thread: thread) })
     }
 }

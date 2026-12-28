@@ -132,6 +132,35 @@ import Testing
         #expect(try await beside(.answered) == 0)
     }
 
+    /// The unbroken bands of grey ink between two columns, top to bottom, in points: one for each line of text there.
+    private static func lines(_ image: NSBitmapImageRep, _ columns: Range<CGFloat>, scale: CGFloat) -> [ClosedRange<CGFloat>] {
+        var bands: [ClosedRange<Int>] = []
+        for y in 0..<image.pixelsHigh {
+            let inked = (Int(columns.lowerBound * scale)..<Int(columns.upperBound * scale)).contains { x in
+                guard let colour = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                return colour.brightnessComponent > 0.35 && colour.saturationComponent < 0.3
+            }
+            guard inked else { continue }
+            if let last = bands.last, last.upperBound == y { bands[bands.count - 1] = last.lowerBound...(y + 1) } else { bands.append(y...(y + 1)) }
+        }
+        return bands.map { CGFloat($0.lowerBound) / scale...CGFloat($0.upperBound) / scale }
+    }
+
+    /// #todo-6765: a running time hung a line below the name and pushed the state another line down.
+    @Test func nameTimeAndTerminalShareOneLineAndTheStateFollowsDirectly() async throws {
+        let started = UInt64((Date().timeIntervalSince1970 - 748) * 1000)
+        let working = HerdrClient.Helper(address: "t9", createdMs: started, name: "fix-ci", modelLabel: "Opus 5.6", sidebarSummary: "Read · flame.png",
+                                         state: "live", status: .init(state: "working"))
+        let parent = bot(.blue), image = try await row(working, of: parent)
+        let left = Self.lines(image, Self.column..<62, scale: 2), time = Self.lines(image, 160..<207, scale: 2), button = Self.lines(image, 213..<233, scale: 2)
+        try #require(left.count == 2 && time.count == 1 && button.count == 1, "\(left) \(time) \(button)")
+        #expect(abs(time[0].upperBound - left[0].upperBound) <= 0.5, "the name and the time stand on one baseline")
+        let middle = { (line: ClosedRange<CGFloat>) in (line.lowerBound + line.upperBound) / 2 }
+        #expect(abs(middle(button[0]) - middle(time[0])) <= 1.5, "the terminal button is on the same line")
+        #expect(left[1].lowerBound - left[0].upperBound < 10, "no empty line between the name and the state")
+        #expect(HerdrHelperRow.height - left[1].upperBound < 10, "nor under the state")
+    }
+
     /// #todo-6702: a helper has its bot's face, a script under the same bot has a dot.
     @Test func aHelperHasAFaceAndAScriptHasADot() async throws {
         let parent = bot(.orange), orange = try Self.hue(AvatarColour.orange.hex)
