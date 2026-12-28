@@ -21,8 +21,8 @@ const PASSED_ON: &str = "passed on by SwarmHub]";
 pub(crate) const QUIET: &str = "NOTHING TO REPORT";
 /// Said at every check-in and mission cycle: a question the person has not answered is raised again, briefly.
 /// The same in few words, for a mission cycle typed in its shortest form.
-pub(crate) const STILL_WAITING_SHORT: &str = "Re-raise unanswered blocking cards as \"Still waiting: …\" lines.";
-pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks work is still unanswered, start your reply with one line per card, \"Still waiting: QUESTION\", not a new card.";
+pub(crate) const STILL_WAITING_SHORT: &str = "In a check-in only, never in an answer to the person: re-raise unanswered blocking cards as \"Still waiting: …\" lines.";
+pub(crate) const STILL_WAITING: &str = "In a check-in only, never in an answer to a message from the person: if a `choices` card of yours that blocks work is still unanswered, start your reply with one line per card, \"Still waiting: QUESTION\", not a new card.";
 /// In the standing note: the check before merging into main (0.8.150 lost nine hours to a merge that broke the
 /// release build). Decide what is routine, leave a one-line record of it, ask only about the kinds of thing that
 /// need the person, and name a `recommended:` option on every `choices` card (a mark only; SwarmHub never

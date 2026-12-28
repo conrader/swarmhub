@@ -2030,6 +2030,29 @@ fn turn_input(log: &Transcript, end: i64, compact: &Path) -> Option<Input> {
     user_input(&full_step)
 }
 
+/// The input that began the turn `end` belongs to. A guardrail typed into a running turn is a `USER_INPUT`
+/// too, but it never had a dispatch: a reply after it still answers the request before it.
+fn root_input(log: &Transcript, mut end: i64, compact: &Path) -> Option<Input> {
+    loop {
+        let step = input_step(log, end)?;
+        let index = step["step_index"].as_i64()?;
+        if !is_mid_turn_guard_steer(step["content"].as_str()) {
+            return turn_input(log, index, compact);
+        }
+        end = index.checked_sub(1)?;
+    }
+}
+
+/// Whether `input` is the first request after a dispatch's pre-send step, so its turn is that dispatch's turn.
+fn first_request_after(log: &Transcript, after_step: i64, input: &Input) -> bool {
+    log.lines()
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .filter(|step| step["type"] == "USER_INPUT" && !is_mid_turn_guard_steer(step["content"].as_str()))
+        .filter_map(|step| step["step_index"].as_i64())
+        .find(|index| *index > after_step)
+        == Some(input.index)
+}
+
 pub(crate) struct Dispatch {
     launch: String,
     conversation: Option<String>,
@@ -2135,10 +2158,7 @@ impl Dispatch {
         // another USER_INPUT can hide the last reply from a late Stop.
         if let Some(id) = conversation.as_deref()
             && let Some(path) = compact_path(&home, id)
-            && let Err(err) = Transcript::read(&path, STEPS_READ_LIMIT).and_then(|log| {
-                let log = log.ok_or("Antigravity transcript is unavailable.")?;
-                recover_replies(history.file(), key, id, &path, &log)
-            })
+            && let Err(err) = drain_replies(history.file(), key, id, &path)
         {
             // Keep the dispatch boundary, but invalidate cached scans even if
             // only the full transcript changes before the next poll.
@@ -2871,9 +2891,78 @@ fn capture_stop(
         return Ok(());
     };
     let Some(found) = final_step(transcript.lines().rev()) else {
+        // An input typed right after the reply hides it from this Stop. Save it from its own turn instead.
+        if name == "transcript.jsonl" && !is_helper_launch(db, launch)? {
+            return recover_replies(db, launch, &id, &expected_real, &transcript);
+        }
         return Ok(());
     };
     save_final(db, launch, id, &expected_real, &transcript, found, None, stop.fully_idle)
+}
+
+/// Saves the finished replies of a conversation before its next request is typed. A busy journal is tried
+/// again a few times, so the wait stays bounded; the poll keeps retrying after that.
+fn drain_replies(db: &Path, launch: &str, id: &str, path: &Path) -> Result<(), Error> {
+    let mut attempt = 0;
+    loop {
+        let result = Transcript::read(path, STEPS_READ_LIMIT).and_then(|log| {
+            let log = log.ok_or("Antigravity transcript is unavailable.")?;
+            recover_replies(db, launch, id, path, &log)
+        });
+        match result {
+            Err(err) if attempt < DRAIN_RETRIES
+                && err.downcast_ref::<rusqlite::Error>().is_some_and(is_sqlite_busy) =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100 * u64::from(attempt)));
+            }
+            result => return result,
+        }
+    }
+}
+
+const DRAIN_RETRIES: u32 = 2;
+/// A reply that was not the last of its turn is saved late only while it is this fresh. Older ones, for
+/// example from before an update, would show up as new messages long after the talk moved on.
+const EARLIER_REPLY_MS: i64 = 15 * 60 * 1_000;
+
+/// What a reply found in the transcript answers.
+struct Recovered {
+    input: Input,
+    /// The turn's request when another reply of the same turn already answered it.
+    answered: Option<i64>,
+}
+
+/// The dispatch whose turn `input` began, when another reply already answered it. `None` when the match is
+/// not unique, or the same text was already saved for it.
+fn answered_dispatch(
+    conn: &rusqlite::Connection,
+    launch: &str,
+    id: &str,
+    input: &Input,
+    log: &Transcript,
+    text: &str,
+) -> rusqlite::Result<Option<i64>> {
+    let mut query = conn.prepare(
+        "SELECT task,after_step FROM antigravity_dispatches
+         WHERE launch=?1 AND prompt_hash=?2 AND conversation=?3
+           AND dispatched_ms BETWEEN ?4-135000 AND ?4+999 AND after_step<?5",
+    )?;
+    let found = query
+        .query_map(params![launch, input.hash, id, input.at_ms, input.index], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let [(task, after_step)] = found[..] else { return Ok(None) };
+    if !first_request_after(log, after_step, input) {
+        return Ok(None);
+    }
+    let saved: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 AND trim(text)=trim(?3))",
+        params![launch, task, text],
+        |r| r.get(0),
+    )?;
+    Ok((!saved).then_some(task))
 }
 
 // Stop can run while the last visible planner step still has tool calls.
@@ -2887,6 +2976,8 @@ fn recover_replies(
     log: &Transcript,
 ) -> Result<(), Error> {
     let conn = history::connection(db)?;
+    let is_helper = is_helper_launch(db, launch)?;
+    let fresh_after = history::now() - EARLIER_REPLY_MS;
     let mut existing = conn.prepare("SELECT 1 FROM journal WHERE reply_for=? AND event_key=?")?;
     let mut expanded = None;
     let mut failure: Option<Error> = None;
@@ -2894,28 +2985,50 @@ fn recover_replies(
     for turn in lines.split(|line| {
         serde_json::from_slice::<Value>(line).is_ok_and(|s| s["type"] == "USER_INPUT")
     }) {
-        let Some(found) = final_step(turn.iter().rev().copied()) else { continue };
-        if existing.exists(params![launch, format!("agy:{id}:{}", found.index)])? {
-            continue;
-        }
-        if log.partial && expanded.is_none() {
-            expanded = Transcript::read(path, USAGE_LIMIT)?;
-        }
-        let transcript = expanded.as_ref().unwrap_or(log);
-        let Some(input) = turn_input(transcript, i64::try_from(found.index)?, path) else {
-            // The compact input can precede its full, untruncated record.
-            failure.get_or_insert_with(|| format!("Missing Antigravity input for step {}.", found.index).into());
-            continue;
-        };
-        // Avoid usage scans and write transactions for unrelated history.
-        if matching_recovery_task(&conn, launch, id, &input)?.is_none() {
-            continue;
-        }
-        if let Err(err) = save_final(db, launch, id.to_owned(), path, transcript, found, Some(input), None) {
-            failure.get_or_insert(err);
+        // A helper reports once, with its last reply. A bot's turn can hold several finished replies: a system
+        // message or a guardrail can start it again after one, and each of them was written for the person.
+        let last = final_step(turn.iter().rev().copied()).map(|found| found.index);
+        for line in turn {
+            let Some(found) = final_step(std::iter::once(*line)) else { continue };
+            let newest = last == Some(found.index);
+            if !newest && (is_helper || step_ms(line).is_none_or(|at| at < fresh_after)) {
+                continue;
+            }
+            if existing.exists(params![launch, format!("agy:{id}:{}", found.index)])? {
+                continue;
+            }
+            if log.partial && expanded.is_none() {
+                expanded = Transcript::read(path, USAGE_LIMIT)?;
+            }
+            let transcript = expanded.as_ref().unwrap_or(log);
+            let Some(input) = root_input(transcript, i64::try_from(found.index)?, path) else {
+                // The compact input can precede its full, untruncated record.
+                failure.get_or_insert_with(|| format!("Missing Antigravity input for step {}.", found.index).into());
+                continue;
+            };
+            // Avoid usage scans and write transactions for unrelated history.
+            let answered = if matching_recovery_task(&conn, launch, id, &input)?.is_some() {
+                None
+            } else if !is_helper
+                && step_ms(line).is_some_and(|at| at >= fresh_after)
+                && let Some(task) = answered_dispatch(&conn, launch, id, &input, transcript, &found.text)?
+            {
+                Some(task)
+            } else {
+                continue;
+            };
+            let recovered = Recovered { input, answered };
+            if let Err(err) = save_final(db, launch, id.to_owned(), path, transcript, found, Some(recovered), None) {
+                failure.get_or_insert(err);
+            }
         }
     }
     failure.map_or(Ok(()), Err)
+}
+
+fn step_ms(line: &[u8]) -> Option<i64> {
+    let step: Value = serde_json::from_slice(line).ok()?;
+    Some(chrono::DateTime::parse_from_rfc3339(step["created_at"].as_str()?).ok()?.timestamp_millis())
 }
 
 /// Fallback for a helper's initial cold-launch turn when `antigravity_sessions` explicitly
@@ -3096,10 +3209,11 @@ fn save_final(
     expected_real: &Path,
     transcript: &Transcript,
     mut found: FinalStep,
-    recovered_input: Option<Input>,
+    recovered: Option<Recovered>,
     fully_idle: Option<bool>,
 ) -> Result<(), Error> {
-    let recovery = recovered_input.is_some();
+    let recovery = recovered.is_some();
+    let answered = recovered.as_ref().and_then(|found| found.answered);
     let compact_log = expected_real.file_name().is_some_and(|n| n == "transcript.jsonl");
     if found.truncated && compact_log {
         found = expand_truncated_final_step(expected_real, found, !recovery);
@@ -3155,8 +3269,8 @@ fn save_final(
         })?;
         return Ok(());
     }
-    let input = recovered_input.or_else(|| {
-        usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, expected_real))
+    let input = recovered.map(|found| found.input).or_else(|| {
+        usage_log.and_then(|log| root_input(log, i64::try_from(found.index).ok()?, expected_real))
     });
     let notified = run_hook_write(db, !recovery, |conn| {
         let snapshot = if is_helper {
@@ -3186,7 +3300,8 @@ fn save_final(
                 }
             })
             .transpose()?
-            .flatten();
+            .flatten()
+            .or(answered);
         let (saved, evidence) = if recovery {
             let Some(task) = task else { return Ok(false) };
             history::publish_recovered_hook_reply_on(
@@ -3843,6 +3958,23 @@ fn antigravity_conversation_for_launch(
     .ok()
     .flatten()
     .flatten()
+}
+
+/// Whether the newest model step of the agent's conversation is a finished reply. Core can still show the agent
+/// as working for a moment (or while a background command runs), but a guardrail typed now would start a new
+/// turn after the answer. False for an agent that is not Antigravity's or whose transcript cannot be read.
+pub(crate) fn reply_finished(history: &history::History, agent: &crate::core::Terminal) -> bool {
+    let Some(home) = env::var_os("HOME").map(PathBuf::from) else { return false };
+    reply_finished_in(history, agent, &home)
+}
+
+fn reply_finished_in(history: &history::History, agent: &crate::core::Terminal, home: &Path) -> bool {
+    agent
+        .launch_key()
+        .and_then(|key| antigravity_conversation_for_launch(history, key))
+        .and_then(|id| compact_path(&account_home(history.file(), agent.template.as_deref(), home), &id))
+        .and_then(|path| Transcript::read(&path, STEPS_READ_LIMIT).ok().flatten())
+        .is_some_and(|log| final_step(log.lines().rev()).is_some())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -5030,6 +5162,79 @@ mod tests {
         let reply = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
             "step_index":index + 1,"content":"Finished."});
         format!("{}{reply}\n", input_line("Audit", index, at))
+    }
+
+    fn final_line(text: &str, step: i64, at: i64) -> String {
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":step,"content":text,
+            "created_at":chrono::DateTime::from_timestamp_millis(at).unwrap().to_rfc3339()})
+        .to_string()
+            + "\n"
+    }
+
+    fn guard_line(step: i64, at: i64) -> String {
+        input_line(&format!("{} Stop now.", crate::bots::turn_guard::MARATHON_STEER_PREFIX), step, at)
+    }
+
+    /// Every saved reply with the task it is linked to, oldest first.
+    fn linked_replies(db: &history::History) -> Vec<(String, String, i64)> {
+        let conn = db.db().unwrap();
+        let mut query = conn.prepare(
+            "SELECT j.event_key,j.text,l.task_id FROM journal j JOIN journal_reply_links l ON l.reply_id=j.id
+             WHERE j.kind='reply' ORDER BY j.id",
+        ).unwrap();
+        query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    }
+
+    fn mark_user(db: &history::History, task: i64) {
+        db.db().unwrap().execute("UPDATE journal SET task_origin='user' WHERE id=?", [task]).unwrap();
+    }
+
+    #[test]
+    fn a_reply_before_a_guardrail_is_saved_with_its_choices_after_the_later_reply_won() {
+        let (tmp, db, task, probe, file) = dispatch_fixture();
+        mark_user(&db, task);
+        let workspace = tmp.path().join("bot");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+        let card = "Orange needs a choice.\n\n```choices\nBuy the eSIM?\n- Yes\n- No\n```";
+        fs::write(&file, format!("{}{}{}{}", input_line("Audit", 5, probe.at_ms), final_line(card, 6, probe.at_ms),
+            guard_line(7, probe.at_ms), final_line("Already finished.", 8, probe.at_ms))).unwrap();
+        let hook = json!({"workspacePaths":[workspace],"conversationId":CONVERSATION,"transcriptPath":file,
+            "terminationReason":"model_stop"}).to_string();
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &hook).unwrap();
+        for _ in 0..2 {
+            drain_replies(db.file(), &probe.launch, CONVERSATION, &file).unwrap();
+        }
+        assert_eq!(linked_replies(&db), [
+            (format!("agy:{CONVERSATION}:8"), "Already finished.".to_owned(), task),
+            (format!("agy:{CONVERSATION}:6"), card.to_owned(), task),
+        ]);
+    }
+
+    #[test]
+    fn the_next_dispatch_first_saves_a_reply_that_followed_a_guardrail() {
+        let (tmp, db, task, probe, file) = dispatch_fixture();
+        mark_user(&db, task);
+        fs::write(&file, format!("{}{}{}", input_line("Audit", 5, probe.at_ms), guard_line(6, probe.at_ms),
+            final_line("On it.", 7, probe.at_ms))).unwrap();
+        let next = Dispatch::begin_at(&db, &probe.launch, None, "Next", tmp.path().into()).unwrap();
+        assert_eq!(next.after_step, Some(7));
+        assert_eq!(linked_replies(&db), [(format!("agy:{CONVERSATION}:7"), "On it.".to_owned(), task)]);
+    }
+
+    #[test]
+    fn a_system_message_in_the_turn_does_not_cost_the_reply_before_it() {
+        let (_tmp, db, task, probe, file) = dispatch_fixture();
+        mark_user(&db, task);
+        let system = json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","step_index":7,"content":"Task finished."});
+        fs::write(&file, format!("{}{}{system}\n{}", input_line("Audit", 5, probe.at_ms),
+            final_line("First answer.", 6, probe.at_ms), final_line("Second answer.", 8, probe.at_ms))).unwrap();
+        drain_replies(db.file(), &probe.launch, CONVERSATION, &file).unwrap();
+        assert_eq!(linked_replies(&db), [
+            (format!("agy:{CONVERSATION}:6"), "First answer.".to_owned(), task),
+            (format!("agy:{CONVERSATION}:8"), "Second answer.".to_owned(), task),
+        ]);
     }
 
     #[test]

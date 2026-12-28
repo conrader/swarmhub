@@ -380,36 +380,50 @@ impl Core {
                 .read_until(b'\n', &mut line)
                 .await?;
             if line.last() != Some(&b'\n') {
-                return Err(io::Error::other("incomplete JSON-RPC reply"));
+                let got = line.len();
+                return Err(if got as u64 >= MAX_REPLY {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("the reply is longer than {MAX_REPLY} bytes"))
+                } else {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, format!("Core closed the connection after {got} bytes"))
+                });
             }
             Ok::<_, io::Error>(line)
         };
-        let lost = || {
-            if mutating {
-                Failure::Uncertain
-            } else {
-                Failure::Protocol
-            }
+        // After a mutating request was sent, no lost answer proves that Core did nothing: always uncertain,
+        // because callers type a message again after `Unreachable`. A read has no such doubt. There a dropped
+        // or late connection is a Core that could not be reached; only a complete wrong answer is `Protocol`.
+        let lost = |read: Failure, why: &str| {
+            eprintln!("Herdr Core {method}: {why}");
+            if mutating { Failure::Uncertain } else { read }
+        };
+        // Names the place of a JSON fault, never its text: an answer can hold a private screen.
+        let unreadable = |error: serde_json::Error| {
+            lost(Failure::Protocol, &format!(
+                "unexpected answer ({:?} error at line {}, column {})", error.classify(), error.line(), error.column(),
+            ))
         };
         let line = timeout(Duration::from_secs(seconds), exchange)
             .await
-            .map_err(|_| lost())?
-            .map_err(|_| lost())?;
-        let mut reply: Value = serde_json::from_slice(&line).map_err(|_| lost())?;
+            .map_err(|_| lost(Failure::Unreachable, &format!("no answer within {seconds} s")))?
+            .map_err(|error| {
+                let read = if error.kind() == io::ErrorKind::InvalidData { Failure::Protocol } else { Failure::Unreachable };
+                lost(read, &format!("{:?}: {error}", error.kind()))
+            })?;
+        let mut reply: Value = serde_json::from_slice(&line).map_err(unreadable)?;
         if reply["jsonrpc"] != "2.0" || reply["id"] != 1 {
-            return Err(lost());
+            return Err(lost(Failure::Protocol, "the answer is not JSON-RPC 2.0 for this request"));
         }
         match (reply.get("result").is_some(), reply.get("error").is_some()) {
-            (true, false) => serde_json::from_value(reply["result"].take()).map_err(|_| lost()),
+            (true, false) => serde_json::from_value(reply["result"].take()).map_err(unreadable),
             (false, true) => {
                 let error: RpcError =
-                    serde_json::from_value(reply["error"].take()).map_err(|_| lost())?;
+                    serde_json::from_value(reply["error"].take()).map_err(unreadable)?;
                 Err(Failure::Rejected(
                     error.data.map(|data| data.kind).unwrap_or_default(),
                     crate::person_profile::strip_prompt_context(error.message),
                 ))
             }
-            _ => Err(lost()),
+            _ => Err(lost(Failure::Protocol, "the answer needs exactly one of result and error")),
         }
     }
 
@@ -5921,6 +5935,40 @@ impl TerminalSend {
                 ..Delivery::default()
             },
             turn: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod lost_answer_tests {
+    use super::*;
+
+    async fn answered(answer: &'static [u8], mutating: bool) -> Failure {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            BufReader::new(&mut socket).read_line(&mut request).await.unwrap();
+            socket.write_all(answer).await.unwrap();
+        });
+        let result = Core(path).rpc::<Value>("terminal.get", json!({}), 5, mutating).await;
+        server.await.unwrap();
+        result.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn a_dropped_read_is_unreachable_and_only_a_wrong_answer_is_protocol() {
+        for dropped in [&b""[..], br#"{"jsonrpc":"2.0","id":1,"#] {
+            assert!(matches!(answered(dropped, false).await, Failure::Unreachable));
+        }
+        for wrong in [&b"not json\n"[..], b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n", b"{\"jsonrpc\":\"2.0\",\"id\":1}\n"] {
+            assert!(matches!(answered(wrong, false).await, Failure::Protocol));
+        }
+        // The message may have been typed: never "unreachable", which would send it a second time.
+        for lost in [&b""[..], b"not json\n"] {
+            assert!(matches!(answered(lost, true).await, Failure::Uncertain));
         }
     }
 }
