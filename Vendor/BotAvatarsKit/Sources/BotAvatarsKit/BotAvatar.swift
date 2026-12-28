@@ -148,7 +148,9 @@ private struct BotAvatarBody: View {
                 model.apply(p)
                 applyRevision &+= 1
             }
-            .onDisappear { model.stop() }
+            // TORVLI: (k) an avatar that has left takes its picture along.
+            .onAppear { model.appear() }
+            .onDisappear { model.disappear() }
             .accessibilityLabel(label)
             .accessibilityAddTraits(.isImage)
     }
@@ -264,6 +266,18 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
             model?.onTickDisplay = { [weak self] in
                 self?.requestTickRedraw()
             }
+            model?.onScreenChange = { [weak self] onScreen in
+                self?.show(onScreen)
+            }
+            show(model?.isOnScreen ?? false)
+        }
+
+        // TORVLI: (k) the layer keeps its last picture until the next draw, and an avatar that has left asks for none.
+        // While SwiftUI still holds this view (a row that left a lazy list), a whole face stood there without its row.
+        func show(_ shown: Bool) {
+            guard isHidden == shown else { return }
+            isHidden = !shown
+            if shown { needsDisplay = true }
         }
 
         func requestTickRedraw() {
@@ -295,6 +309,7 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
             if view.model !== model {
                 view.model?.shouldAnimate = nil
                 view.model?.onTickDisplay = nil
+                view.model?.onScreenChange = nil
                 view.model = model
                 view.attach(to: model)
             }
@@ -307,7 +322,9 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
     static func dismantleNSView(_ view: BotAvatarNSView, coordinator: ()) {
         view.model?.shouldAnimate = nil
         view.model?.onTickDisplay = nil
+        view.model?.onScreenChange = nil
         view.model = nil
+        view.show(false) // TORVLI: (k)
     }
 }
 #endif
@@ -358,6 +375,9 @@ final class BotAvatarModel {
     private var lastDisplayedPose = BotAvatarPose()
     var shouldAnimate: (() -> Bool)?
     var onTickDisplay: (() -> Void)?
+    // TORVLI: (k) whether SwiftUI shows this avatar; the AppKit view that draws it follows.
+    private(set) var isOnScreen = true
+    var onScreenChange: ((Bool) -> Void)?
     // TORVLI: (h) lock-protected draw snapshot so rendersAsynchronously: true never races with main-thread apply/tick.
     private let drawLock = NSLock()
     private var hasDrawState = false
@@ -430,7 +450,7 @@ final class BotAvatarModel {
         if p.shading == .plastic && !c.still {
             warmBotAvatarPlastic(p.type, devicePx: p.size * p.scale, depth: c.depth)
         }
-        if frozen || restOnly {
+        if frozen || restOnly || !isOnScreen {
             stop()
         } else {
             if first || old?.seed != p.seed {
@@ -450,6 +470,21 @@ final class BotAvatarModel {
         drawRunning = running
         hasDrawState = true
         drawLock.unlock()
+    }
+
+    // TORVLI: (k) a lazy list can bring a row back with the props it had, so its clock starts again here.
+    func appear() {
+        setOnScreen(true)
+        if props != nil && !frozen && !restOnly { start() }
+    }
+    func disappear() {
+        stop()
+        setOnScreen(false)
+    }
+    private func setOnScreen(_ onScreen: Bool) {
+        guard isOnScreen != onScreen else { return }
+        isOnScreen = onScreen
+        onScreenChange?(onScreen)
     }
 
     private func start() {

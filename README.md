@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.260`)
+## At a Glance (`v0.8.261`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,14 +76,12 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.260](docs/releases/v0.8.260.md) *(build 292)*
-- Per-bot Heartbeat controls (Mac Details → Overview & iOS Mission top section) so every bot can run on its own interval without overwriting its mission, plus Jarvis's heartbeat now sees unanswered inter-bot messages and anonymized message board totals with 24h wake cooldowns.
-- Sidebar & composer polish: lists running background scripts under bots with a dotted icon separately from helper micro-avatars, tightens helper rows with state and model only (details in tooltip), halves the composer bot stand height (56 pt → 28 pt), restores AI quota and 1-minute server load beside the model picker, and adds a compact working-agent counter (`bots / helpers / total`) beside server load and in the popover.
-- Bot identity & editing: picks unique unused avatars from a 180-combination palette when creating bots, and lets you edit a bot's name or avatar directly from the chat top bar.
-- Opt-in local-only UI interaction log (Settings → About → Diagnostics) with an actionable UI-improvement plan generator (`scripts/ui-usage-summary.py`).
-- Todo & wake reliability (server 0.2.180): keeps unanswered person requests at the top of the Todo footer and wake queue, recovers lost mid-turn steers across session changes, skips capped Todos instead of silencing the rest of the queue, limits open-card holds to 15 min and background-command holds to 30 min, and stops dead >24h helper launches from blocking Todo wakes and daily cleanup.
+### [SwarmHub 0.8.261](docs/releases/v0.8.261.md) *(build 293)*
+- Fixes a server-wide SQLite join-order regression in `0.2.180` where 2-second desk ticks scanned the full `journal` table under the write lock while checking uncovered steers (dropping query time from seconds to milliseconds).
+- Fixes `memory_search` coverage lookup picking the non-covering `bot_episodes_sizes` index (`538 ms → 6 ms`) and raises pooled SQLite reader cache size to 8 MB.
+- Fixes a macOS sidebar visual bug where a bot's animated avatar view could stay visible over the helper tree connector line after its row moved or left the list.
 
-[Everything in 0.8.260](docs/releases/v0.8.260.md)
+[Everything in 0.8.261](docs/releases/v0.8.261.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)

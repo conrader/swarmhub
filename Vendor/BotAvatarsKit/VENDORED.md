@@ -14,7 +14,7 @@
 | File | Upstream blob | Here |
 |------|---------------|------|
 | `LICENSE` | `0e9405a2ee75ce720c665c04568fedda3c07906a` | unchanged |
-| `BotAvatar.swift` | `c8f70c4fb2d8b2571dcb0736002acc200f69436a` | patched (d), (g), (h), (i), (j) |
+| `BotAvatar.swift` | `c8f70c4fb2d8b2571dcb0736002acc200f69436a` | patched (d), (g), (h), (i), (j), (k) |
 | `BotAvatarClock.swift` | `45efd1c37d2f33f78f7fd462cf6af460e2d256f8` | patched (a), (c), (e), (h), (i) |
 | `BotAvatarColor.swift` | `864d02443302953928da395c4e578c81b790e3d9` | patched (b) |
 | `BotAvatarDraw.swift` | `91feb934bf84e67cc0cc59781916b6826dce3bc6` | patched (f), (h), (j) |
@@ -65,7 +65,10 @@
   replace `BotAvatarCanvasHost`'s child `NSHostingView` with a pure AppKit `NSView` rendering directly via
   `CGContext` (`draw(_:)`), driven by `needsDisplay = true` only when visible (`window.isVisible && !visibleRect.isEmpty`)
   so 24 Hz clock ticks trigger zero `NSHostingView.layout()` / `NSWindow._layoutViewTree` passes.
+- (k) `BotAvatar.swift`: the AppKit view of (j) keeps its last picture until the next draw, and an avatar that has left
+  asks for none. The view now hides when its avatar disappears or is dismantled, and shows again, with its clock, when
+  the avatar appears again. A SwiftUI list that still holds the view of a row that left therefore shows no face there.
 
-No other patches were needed beyond (a)–(j) above (verified with `swift build` and Xcode iOS builds).
+No other patches were needed beyond (a)–(k) above ((a)–(j) verified with `swift build` and Xcode iOS builds).
 
 To re-check: `git hash-object Vendor/BotAvatarsKit/Sources/BotAvatarsKit/*.swift Vendor/BotAvatarsKit/LICENSE`.
