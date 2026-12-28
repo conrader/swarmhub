@@ -364,3 +364,8 @@
 "Link this number" = "Connecter ce numéro";
 "Link again" = "Reconnecter";
 "WhatsApp gave no code. Check the phone number and try again, or scan the QR code." = "WhatsApp n’a pas donné de code. Vérifiez le numéro de téléphone et réessayez, ou scannez le code QR.";
+"Approve purchase" = "Approuver l’achat";
+"Amount reported by %@" = "Montant indiqué par %@";
+"Page: %@" = "Page : %@";
+"Payment form: %@" = "Formulaire de paiement : %@";
+"Fills the card once within 10 minutes, for one press of Pay." = "Remplit la carte une fois dans les 10 minutes, pour un seul paiement.";

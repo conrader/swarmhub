@@ -364,3 +364,8 @@
 "Link this number" = "Link this number";
 "Link again" = "Link again";
 "WhatsApp gave no code. Check the phone number and try again, or scan the QR code." = "WhatsApp gave no code. Check the phone number and try again, or scan the QR code.";
+"Approve purchase" = "Approve purchase";
+"Amount reported by %@" = "Amount reported by %@";
+"Page: %@" = "Page: %@";
+"Payment form: %@" = "Payment form: %@";
+"Fills the card once within 10 minutes, for one press of Pay." = "Fills the card once within 10 minutes, for one press of Pay.";

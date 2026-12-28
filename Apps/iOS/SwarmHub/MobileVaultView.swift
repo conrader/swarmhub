@@ -96,7 +96,21 @@ struct VaultRequestCardView: View {
                 }
             }
 
-            if !request.isProposal {
+            if let purchase = request.purchase {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: purchase.total).font(.title3.bold())
+                    Text("Amount reported by \(request.bot)").foregroundStyle(.secondary)
+                    Text(verbatim: purchase.cardTitle)
+                    Text("Page: \(purchase.pageOrigin)")
+                    ForEach(purchase.frameOrigins, id: \.self) { origin in
+                        Text("Payment form: \(origin)")
+                    }
+                    Text("Fills the card once within 10 minutes, for one press of Pay.").foregroundStyle(.secondary)
+                }
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("vault.request.purchase")
+            } else if !request.isProposal {
                 Picker("Access duration", selection: $scope) {
                     ForEach(request.accessOptions, id: \.self) { option in
                         Text(option.title).tag(option)
@@ -160,6 +174,10 @@ struct VaultRequestCardView: View {
     }
 
     private func submitApproval() {
+        if request.purchase != nil {
+            submit(.approvePurchase)
+            return
+        }
         if request.isProposal {
             submit(.acceptProposal)
             return

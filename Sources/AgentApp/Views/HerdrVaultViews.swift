@@ -134,7 +134,9 @@ struct HerdrVaultRequestSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Vault request").font(.title2)
-            Text(verbatim: request.isProposal
+            Text(verbatim: request.purchase != nil
+                 ? "\(request.bot) asks to pay with a card on \(server.name)."
+                 : request.isProposal
                  ? "\(request.bot) proposes saving a new secret on \(server.name)."
                  : "\(request.bot) requests access on \(server.name).")
             Text(verbatim: request.label).font(.headline)
@@ -145,7 +147,17 @@ struct HerdrVaultRequestSheet: View {
                     .focused($focused)
                     .disabled(saving)
             }
-            if !request.isProposal {
+            if let purchase = request.purchase {
+                Text(verbatim: "\(purchase.amount) \(purchase.currency)").font(.title3.bold())
+                Text("Amount reported by \(request.bot)").font(.callout).foregroundStyle(.secondary)
+                Text(verbatim: "\(purchase.brand.capitalized) •••• \(purchase.last4)")
+                Text("Page: \(purchase.pageOrigin)").textSelection(.enabled)
+                ForEach(purchase.frameOrigins, id: \.self) { origin in
+                    Text("Payment form: \(origin)").textSelection(.enabled)
+                }
+                Text("Fills the card once within 10 minutes, for one press of Pay.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if !request.isProposal {
                 Picker("Access", selection: $access) {
                     ForEach(request.accessOptions, id: \.self) { option in
                         Text(verbatim: option.rawValue).tag(option)
@@ -166,7 +178,11 @@ struct HerdrVaultRequestSheet: View {
             HStack {
                 Spacer()
                 Button("Deny") { decide(.cancel) }.keyboardShortcut(.cancelAction)
-                Button(request.isProposal ? "Save to Vault" : approvalLabel) {
+                Button(request.purchase != nil ? "Approve purchase" : request.isProposal ? "Save to Vault" : approvalLabel) {
+                    if request.purchase != nil {
+                        decide(.approvePurchase)
+                        return
+                    }
                     if request.isProposal {
                         decide(.acceptProposal)
                         return
@@ -178,7 +194,7 @@ struct HerdrVaultRequestSheet: View {
                     case .permanent: decide(.allowPermanently(secret))
                     }
                 }
-                .keyboardShortcut(.defaultAction)
+                .keyboardShortcut(request.purchase == nil ? .defaultAction : nil)
                 .disabled(request.needsValue && value.isEmpty)
             }
             .disabled(saving)

@@ -99,6 +99,18 @@ enum HerdrVault {
         case permanent = "Allow permanently for this bot"
     }
 
+    /// One purchase to approve. The amount is what the bot reported; the server read the sites.
+    struct Purchase: Decodable, Sendable {
+        let merchant: String
+        let amount: String
+        let currency: String
+        let description: String
+        let brand: String
+        let last4: String
+        let pageOrigin: String
+        let frameOrigins: [String]
+    }
+
     struct Request: Decodable, Identifiable, Sendable {
         let id: String
         let bot: String
@@ -108,10 +120,11 @@ enum HerdrVault {
         let needsValue: Bool
         var canAllowPermanently: Bool?
         var proposal: Bool?
+        var purchase: Purchase?
         var isProposal: Bool { proposal == true }
 
         var accessOptions: [Access] {
-            if isProposal { return [] }
+            if isProposal || purchase != nil { return [] }
             return canAllowPermanently == true ? [.once, .repeated, .permanent] : [.once, .repeated]
         }
     }
@@ -121,6 +134,7 @@ enum HerdrVault {
         case save(String?)
         case allowRepeated(String?)
         case allowPermanently(String?)
+        case approvePurchase
         case cancel
 
         var body: [String: Any] {
@@ -132,6 +146,7 @@ enum HerdrVault {
             case .allowRepeated(nil): ["action": "allow_repeated"]
             case .allowPermanently(let value?): ["action": "allow_permanently", "value": value]
             case .allowPermanently(nil): ["action": "allow_permanently"]
+            case .approvePurchase: ["action": "approve_purchase"]
             case .cancel: ["action": "cancel"]
             }
         }

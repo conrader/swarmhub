@@ -364,3 +364,8 @@
 "Link this number" = "Зв’язати цей номер";
 "Link again" = "Зв’язати знову";
 "WhatsApp gave no code. Check the phone number and try again, or scan the QR code." = "WhatsApp не надав коду. Перевірте номер телефону й спробуйте ще раз або відскануйте QR-код.";
+"Approve purchase" = "Схвалити покупку";
+"Amount reported by %@" = "Сума, яку вказав %@";
+"Page: %@" = "Сторінка: %@";
+"Payment form: %@" = "Платіжна форма: %@";
+"Fills the card once within 10 minutes, for one press of Pay." = "Заповнює картку один раз протягом 10 хвилин, для одного платежу.";
