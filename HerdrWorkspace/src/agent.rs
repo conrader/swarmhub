@@ -606,6 +606,8 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     for event in ["SubagentStart", "SubagentStop"] {
         settings["hooks"][event] = json!([{"hooks":[child_hook]}]);
     }
+    // The end of a sub-agent is said once. Like a reply, it waits for a busy disk.
+    settings["hooks"]["SubagentStop"][0]["hooks"][0]["timeout"] = json!(REPLY_HOOK_SECONDS);
     settings["hooks"]["PostToolUse"].as_array_mut().unwrap().push(json!({"matcher":"^(Agent|Task|SendMessage|TaskStop)$","hooks":[child_hook]}));
     let shell_hook = json!({"type":"command","command":format!("{} capture-claude-shell", shell_quote(executable)),"timeout":TOOL_HOOK_SECONDS});
     for event in ["PostToolUse", "PostToolUseFailure"] {
@@ -926,6 +928,7 @@ fn capture_claude() -> Result<(), Box<dyn std::error::Error>> {
     if !claude_hook_process_allowed() {
         return Ok(());
     }
+    let began = history::now();
     let payload: ClaudeEvent = serde_json::from_str(&read_input(MAX_HOOK)?)?;
     if payload.hook_event_name == "Stop" {
         if let Some(prompt) = payload.prompt_id.as_deref()
@@ -937,11 +940,15 @@ fn capture_claude() -> Result<(), Box<dyn std::error::Error>> {
             .last_assistant_message
             .as_deref()
             .map_or(Ok(()), |text| publish("Claude Code", text));
-        // The reply is saved first; the list of running commands is an extra.
+        // The reply is saved first; what still runs in the background is an extra.
         if let Ok((journal, key)) = session()
             && let Ok(db) = history::connection(&journal)
         {
-            let _ = crate::background_commands::claude_stopped(&db, &key, payload.background_tasks.as_ref());
+            let tasks = payload.background_tasks.as_ref();
+            let _ = crate::background_commands::claude_stopped(&db, &key, tasks);
+            if let Some(session_id) = payload.session_id.as_deref() {
+                let _ = claude_children::parent_stopped(&db, &journal, &key, session_id, tasks, began);
+            }
         }
         if let Some(session_id) = payload.session_id {
             claude_preview::clear(session_id);

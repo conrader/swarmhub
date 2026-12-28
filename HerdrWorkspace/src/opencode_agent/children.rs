@@ -1,5 +1,5 @@
 use super::{first_task::valid_session, read_input, session};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -65,15 +65,17 @@ pub(crate) fn capture() -> Result<(), Box<dyn std::error::Error>> {
         summary["details"] = serde_json::to_value(details)?;
     }
     summary["runtime"] = "opencode".into();
-    let db = Connection::open_with_flags(journal, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    db.busy_timeout(std::time::Duration::from_secs(2))?;
-    db.execute(
-        "INSERT INTO opencode_children(launch,thread,summary,transcript)
-         SELECT id,?2,?3,?4 FROM journal WHERE launch_key=?1
-         ON CONFLICT(launch,thread) DO UPDATE SET summary=excluded.summary, transcript=excluded.transcript,
-         revision=opencode_children.revision+1 WHERE summary<>excluded.summary OR transcript<>excluded.transcript",
-        params![key, child.id, summary.to_string(), activity.transcript],
-    )?;
+    let summary = summary.to_string();
+    // The last of these says that the child ended, and nothing says it again: wait for a busy disk (#todo-7091).
+    crate::history::run_queued_write_with_budget(&journal, std::time::Duration::from_secs(20), |db| {
+        db.execute(
+            "INSERT INTO opencode_children(launch,thread,summary,transcript)
+             SELECT id,?2,?3,?4 FROM journal WHERE launch_key=?1
+             ON CONFLICT(launch,thread) DO UPDATE SET summary=excluded.summary, transcript=excluded.transcript,
+             revision=opencode_children.revision+1 WHERE summary<>excluded.summary OR transcript<>excluded.transcript",
+            params![key, child.id, summary, activity.transcript],
+        )
+    })?;
     Ok(())
 }
 

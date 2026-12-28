@@ -5638,14 +5638,23 @@ fn due_people(db: &rusqlite::Connection, at: i64) -> rusqlite::Result<std::colle
     )?.query_map([at], |row| row.get(0))?.collect()
 }
 
-/// Reads what the agents left running in the background. It goes on beside the watch, one reading at a time: a screen
-/// that answers late holds up nothing.
-fn refresh_background(w: &Workspace, agents: &[Terminal], reading: &mut Option<tokio::task::JoinHandle<()>>) {
+/// Reads what the agents left running in the background, and ends the sub-agents that run no more. It goes on beside
+/// the watch, one reading at a time: a screen that answers late holds up nothing. `at`: from before `agents` was read.
+fn refresh_background(
+    w: &Workspace,
+    core: &str,
+    agents: &[Terminal],
+    at: i64,
+    reading: &mut Option<tokio::task::JoinHandle<()>>,
+) {
     if reading.as_ref().is_some_and(|task| !task.is_finished()) {
         return;
     }
-    let (w, agents) = (w.clone(), agents.to_vec());
-    *reading = Some(tokio::spawn(async move { crate::background_commands::refresh_all(&w, &agents).await }));
+    let (w, core, agents) = (w.clone(), core.to_owned(), agents.to_vec());
+    *reading = Some(tokio::spawn(async move {
+        crate::agent::claude_children::reconcile(&w.history, &core, &agents, at).await;
+        crate::background_commands::refresh_all(&w, &agents).await;
+    }));
 }
 
 pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
@@ -5734,7 +5743,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         }
     }
     if seen.round.is_multiple_of(3) {
-        refresh_background(w, &agents, &mut seen.background);
+        refresh_background(w, &hello.core.id, &agents, snapshot_at, &mut seen.background);
     }
     let person_waiting_bots = w.history.db().ok()
         .and_then(|db| due_people(&db, at).ok()).unwrap_or_default();
