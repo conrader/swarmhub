@@ -1156,7 +1156,7 @@ import SwiftUI
     func isBotWorking(_ bot: Bot, in connection: UUID) -> Bool {
         guard connection == connectionID, let workspace,
               let agent = Self.liveAgent(of: bot, in: workspace) else { return false }
-        return agent.status?.state == "working" || agent.status?.state == "blocked" || agent.ready == false
+        return agent.isInTurn || agent.status?.state == "blocked" || agent.ready == false
     }
 
     /// Live-turn read cues for outgoing message receipts, derived from existing SSE and workspace state.

@@ -360,12 +360,15 @@ impl Stream {
         Ok(())
     }
 
-    fn view(&self, agent: &core::Terminal) -> Result<Value, StoreError> {
+    async fn view(&self, agent: &core::Terminal) -> Result<Value, StoreError> {
+        let background_only = crate::background_only(&self.w, agent).await;
         let parent = helpers::parents(&self.w.history, &self.core_id, std::slice::from_ref(agent))?
             .into_values()
             .next()
             .flatten();
-        serde_json::to_value(AgentView::new(&self.w, &self.hello, agent, parent)).map_err(|_| StoreError)
+        let mut view = AgentView::new(&self.w, &self.hello, agent, parent);
+        view.background_only = background_only;
+        serde_json::to_value(view).map_err(|_| StoreError)
     }
 
     async fn listing(&self) -> Option<Value> {
@@ -442,7 +445,7 @@ impl Stream {
         self.draft = preview.draft;
         self.steps = preview.steps;
         self.plan = preview.plan;
-        self.agent = self.view(agent).map_err(|_| Over)?;
+        self.agent = self.view(agent).await.map_err(|_| Over)?;
         self.helpers = self.listing().await.unwrap_or(Value::Null);
         self.send(event(
             "snapshot",
@@ -572,7 +575,8 @@ impl Stream {
             // Core is restarting or busy: the agent may be fine, so ask again later.
             Err(_) => return Ok(true),
         };
-        if let Ok(view) = self.view(&agent)
+        let view = self.view(&agent).await;
+        if let Ok(view) = view
             && view != self.agent
         {
             self.send(event("agent", &view)).await?;

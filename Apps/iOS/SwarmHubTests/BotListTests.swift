@@ -62,6 +62,28 @@ private func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000
     #expect(BotListModel.activity(jarvis, workspace: try workspace("idle"), helpers: helpers, approvals: []) == .working, "a working helper counts, like the Mac")
 }
 
+/// #todo-6682: a bot stood in Working for hours with no helper at work and its own turn answered.
+@Test func aBotDoesNotWorkForAStaleHelperOrALeftOverBackgroundCommand() throws {
+    let oskar = bot("o", "Oskar")
+    func workspace(_ status: String, extra: String = "") throws -> Workspace {
+        try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(#"{"core":"c","agents":[{"address":"t1","name":"oskar-o","state":"live","created_ms":1,"status":{"state":"\#(status)"}\#(extra)}],"templates":[]}"#.utf8))
+    }
+    func helpers(_ fields: String) throws -> HelperList {
+        try WorkspaceAPI.decoder.decode(HelperList.self, from: Data(#"{"core":"c","parent":{"address":"t1","created_ms":1},"helpers":[{"address":"t9","created_ms":2,"name":"Fix CI","state":"live","answered":false,\#(fields)}]}"#.utf8))
+    }
+    let idle = try workspace("idle")
+    for stale in [#""open_task":false,"status":{"state":"done"}"#, #""status":{"state":"blocked"}"#, #""status":{"state":"error"}"#] {
+        #expect(BotListModel.activity(oskar, workspace: idle, helpers: try helpers(stale), approvals: []) == .idle)
+    }
+    #expect(BotListModel.activity(oskar, workspace: idle, helpers: try helpers(#""open_task":true,"status":{"state":"done"}"#), approvals: []) == .working)
+
+    let leftOver = try workspace("working", extra: #","background_only":true"#)
+    #expect(BotListModel.activity(oskar, workspace: leftOver, helpers: nil, approvals: []) == .idle)
+    #expect(leftOver.agents[0].isSteerableWorking == false, "its turn is over, so a message starts the next one")
+    let busy = try workspace("working")
+    #expect(BotListModel.activity(oskar, workspace: busy, helpers: nil, approvals: []) == .working && busy.agents[0].isSteerableWorking)
+}
+
 @Test func helpersShowWhileRunningAndForFiveMinutesAfterTheyFinish() throws {
     let at = ms(now)
     let list = try WorkspaceAPI.decoder.decode(HelperList.self, from: Data(#"""

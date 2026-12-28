@@ -62,7 +62,7 @@ final class AppStoreLookupCaches: @unchecked Sendable {
     // MARK: Retired servers & active coding agent bots
 
     var retiredServersCache: (generation: Int, value: HerdrRetiredServers)?
-    var activeCodingBotsCache: (revision: Int, nativeWorking: Set<UUID>, unansweredDirect: Set<UUID>)?
+    var activeCodingBotsCache: (revision: Int, helpersWorking: Set<UUID>, unansweredDirect: Set<UUID>)?
     var retiredServersBuilds = 0
     var activeCodingBotsBuilds = 0
 

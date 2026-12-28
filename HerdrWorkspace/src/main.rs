@@ -2178,6 +2178,10 @@ struct AgentView<'a> {
     opencode_api: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     active_human_task: Option<i64>,
+    /// Core says `working` only for a command that a finished turn left behind (`background_only`). The roster
+    /// and the event stream set it, so a client does not show such an agent as busy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    background_only: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     codex_health: Vec<codex_agent::stream::health::Health>,
     /// Set for a helper: the agent that started it (`helpers`).
@@ -2236,6 +2240,7 @@ impl<'a> AgentView<'a> {
                 ).ok()?;
                 (task > 0 && kind == bots::turn_guard::ActiveTurnKind::Human).then_some(task)
             }),
+            background_only: false,
             codex_health: terminal.launch_key().map(|key| w.drafts.codex_health(key)).unwrap_or_default(),
             bot: terminal.launch_key().and_then(|key| match bots::of_launch(&*history.reader().ok()?, key) {
                 Ok(bots::Who::Bot(bot)) => Some(bot.id),
@@ -2249,6 +2254,18 @@ impl<'a> AgentView<'a> {
             start: warm::Start::of(history, terminal),
         }
     }
+}
+
+/// Whether Core says `working` only for a command that the agent's last turn left in the background. That turn has
+/// replied and the composer is idle, but Core keeps the word for as long as the command runs, which can be days.
+/// A structured session says itself when it is busy, and an unreadable screen leaves the agent working.
+async fn background_only(w: &Workspace, agent: &core::Terminal) -> bool {
+    if !antigravity_agent::working(agent)
+        || !matches!(dispatch::structured::route(&w.history, agent, None), Ok(None))
+    {
+        return false;
+    }
+    bots::desk::completed_background_only(w, agent).await
 }
 
 fn one_minute_load() -> Option<f64> {
@@ -2341,6 +2358,7 @@ struct WorkspaceQuery {
 async fn workspace_state(State(w): State<Workspace>, Query(query): Query<WorkspaceQuery>) -> Result<Json<serde_json::Value>, ApiError> {
     let hello = w.core.identify().await?;
     let (mut agents, templates) = tokio::try_join!(w.core.list(), w.core.templates())?;
+    let mut only_background = OnlyBackground::new();
     for agent in &mut agents {
         if let Some(direct) = dispatch::structured::route(&w.history, agent, None)? {
             if let Ok(updated) = direct.reconcile(agent).await { *agent = updated; }
@@ -2351,15 +2369,22 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
         {
             *agent = updated;
         }
+        if background_only(&w, agent).await {
+            only_background.insert((agent.address.clone(), agent.created_ms));
+        }
     }
-    tokio::task::spawn_blocking(move || workspace_roster(&w, hello, agents, templates, query))
+    tokio::task::spawn_blocking(move || workspace_roster(&w, hello, agents, &only_background, templates, query))
         .await.map_err(|_| StoreError)?
 }
+
+/// The agents, by address and creation time, for which `background_only` holds.
+type OnlyBackground = std::collections::HashSet<(String, u64)>;
 
 fn workspace_roster(
     w: &Workspace,
     hello: core::Hello,
     agents: Vec<core::Terminal>,
+    only_background: &OnlyBackground,
     templates: Vec<core::Template>,
     query: WorkspaceQuery,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -2385,7 +2410,11 @@ fn workspace_roster(
         })
         // A helper that has ended leaves the roster; its conversation stays in the history.
         .filter(|(terminal, helper)| helper.is_none() || terminal.state == "live")
-        .map(|(terminal, helper)| AgentView::new(w, &hello, terminal, helper.cloned().flatten()))
+        .map(|(terminal, helper)| {
+            let mut view = AgentView::new(w, &hello, terminal, helper.cloned().flatten());
+            view.background_only = only_background.contains(&(terminal.address.clone(), terminal.created_ms));
+            view
+        })
         .collect();
     let (timezone, remote_hosts, ai_quota, bot_targets, bot_efforts) = {
         let db = w.history.reader().map_err(StoreError::from)?;
@@ -5376,6 +5405,29 @@ mod steer_turn_tests {
         assert_eq!(AgentView::new(&w, &hello, &terminal, None).active_human_task, None);
     }
 
+    /// #todo-6682: the roster names an agent that only a left-over background command keeps `working`, and no other.
+    #[test]
+    fn roster_marks_only_agents_that_just_a_background_command_keeps_working() {
+        let (root, history) = bots::testing::journal(&["Oskar", "Apex"]);
+        let agents: Vec<core::Terminal> = ["Oskar", "Apex"].iter().zip(["t1", "t2"]).map(|(name, address)| {
+            serde_json::from_value(json!({
+                "address": address, "created_ms": 42, "name": bots::testing::bot(&history, name).agent_name,
+                "state": "live", "status": {"app": "antigravity", "state": "working"}, "template": "fixture",
+                "labels": {"swarmhub.workspace": "agent",
+                           "swarmhub.launch": bots::testing::session(&history, name, address)}
+            })).unwrap()
+        }).collect();
+        let hello = serde_json::from_value(json!({
+            "generation": 1, "version": "test", "core": {"id": "core"}, "methods": []
+        })).unwrap();
+        let w = test_workspace(root.path().join("core.sock"), history);
+        let only = OnlyBackground::from([("t1".to_owned(), 42)]);
+        let Json(roster) = workspace_roster(&w, hello, agents, &only, vec![], WorkspaceQuery::default()).unwrap();
+        assert_eq!(roster["agents"][0]["background_only"], true);
+        assert_eq!(roster["agents"][0]["status"]["state"], "working", "Core's own word stays as it is");
+        assert!(roster["agents"][1].get("background_only").is_none());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn workspace_health_responds_while_the_writer_is_locked() {
         let (root, history) = crate::bots::testing::journal(&[]);
@@ -5621,7 +5673,7 @@ mod steer_turn_tests {
         let hello = serde_json::from_value(json!({
             "generation":1, "version":"test", "methods":[], "core":{"id":"core"}
         })).unwrap();
-        let Json(roster) = workspace_roster(&w, hello, vec![], vec![], WorkspaceQuery::default()).unwrap();
+        let Json(roster) = workspace_roster(&w, hello, vec![], &OnlyBackground::new(), vec![], WorkspaceQuery::default()).unwrap();
         assert_eq!(roster["task_statuses"][0]["task_id"], task_id);
         assert_eq!(roster["task_statuses"][0]["client_id"], "mac-steer");
         assert_eq!(roster["task_statuses"][0]["state"], "steer_accepted");
