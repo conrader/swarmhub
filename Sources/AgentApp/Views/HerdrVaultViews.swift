@@ -1,4 +1,5 @@
 import AppKit
+import SwarmHubCore
 import SwiftUI
 
 @MainActor
@@ -358,6 +359,7 @@ struct HerdrVaultSettings: View {
     @State private var error: String?
     @State private var edit: Edit?
     @State private var revoking = false
+    @State private var changingCardGrant = false
     @State private var grantQuery = ""
     @State private var bulkRevokeTarget: BulkRevokeTarget?
 
@@ -368,11 +370,13 @@ struct HerdrVaultSettings: View {
     }
 
     private enum Edit: Identifiable {
-        case add, rename(HerdrVault.Entry), remove(HerdrVault.Entry)
+        case add, addCard, replaceCard(HerdrVault.Entry), rename(HerdrVault.Entry), remove(HerdrVault.Entry)
 
         var id: String {
             switch self {
             case .add: "add"
+            case .addCard: "add-card"
+            case .replaceCard(let entry): "replace-card/" + entry.id
             case .rename(let entry): "rename/" + entry.id
             case .remove(let entry): "remove/" + entry.id
             }
@@ -393,6 +397,10 @@ struct HerdrVaultSettings: View {
                         Button("Add secret") { edit = .add }
                             .buttonStyle(.appleProminent)
                             .controlSize(.small)
+                        Button(L10n.tr("Add payment card")) { edit = .addCard }
+                            .buttonStyle(.appleSecondary)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("vault.addCard")
                     }
                     Button("Refresh") {
                         if let server { Task { await refresh(server) } }
@@ -415,86 +423,90 @@ struct HerdrVaultSettings: View {
                         } else {
                             ForEach(Array(listing.entries.enumerated()), id: \.element.id) { index, entry in
                                 if index > 0 { SettingsRowDivider() }
-                                let revealedValue = revealController.revealedValue(for: entry.id)
-                                let isRevealing = revealController.revealingIDs.contains(entry.id)
-                                let isCopied = revealController.copiedIDs.contains(entry.id)
-                                VStack(alignment: .leading, spacing: 8) {
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "key.fill")
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(AppColor.sky)
-                                            .frame(width: 22)
-                                            .accessibilityHidden(true)
-                                        Text(verbatim: entry.name)
-                                            .font(.system(.body, design: .monospaced).weight(.medium))
-                                            .textSelection(.enabled)
-                                        Spacer(minLength: 8)
-                                        HStack(spacing: 6) {
-                                            Button {
-                                                toggleReveal(entry)
-                                            } label: {
-                                                if isRevealing {
-                                                    ProgressView().controlSize(.mini)
-                                                } else {
+                                if entry.isCard {
+                                    cardRow(entry, grants: listing.grants ?? [])
+                                } else {
+                                    let revealedValue = revealController.revealedValue(for: entry.id)
+                                    let isRevealing = revealController.revealingIDs.contains(entry.id)
+                                    let isCopied = revealController.copiedIDs.contains(entry.id)
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "key.fill")
+                                                .font(.system(size: 13))
+                                                .foregroundStyle(AppColor.sky)
+                                                .frame(width: 22)
+                                                .accessibilityHidden(true)
+                                            Text(verbatim: entry.name)
+                                                .font(.system(.body, design: .monospaced).weight(.medium))
+                                                .textSelection(.enabled)
+                                            Spacer(minLength: 8)
+                                            HStack(spacing: 6) {
+                                                Button {
+                                                    toggleReveal(entry)
+                                                } label: {
+                                                    if isRevealing {
+                                                        ProgressView().controlSize(.mini)
+                                                    } else {
+                                                        Label(
+                                                            revealedValue != nil ? L10n.tr("Hide") : L10n.tr("Reveal"),
+                                                            systemImage: revealedValue != nil ? "eye.slash" : "eye"
+                                                        )
+                                                    }
+                                                }
+                                                .buttonStyle(.appleSecondary)
+                                                .controlSize(.small)
+                                                .disabled(isRevealing)
+                                                .accessibilityIdentifier("vault.secret.reveal.\(entry.name)")
+
+                                                Button {
+                                                    copySecret(entry)
+                                                } label: {
                                                     Label(
-                                                        revealedValue != nil ? L10n.tr("Hide") : L10n.tr("Reveal"),
-                                                        systemImage: revealedValue != nil ? "eye.slash" : "eye"
+                                                        isCopied ? L10n.tr("Copied") : L10n.tr("Copy"),
+                                                        systemImage: isCopied ? "checkmark" : "doc.on.doc"
                                                     )
                                                 }
-                                            }
-                                            .buttonStyle(.appleSecondary)
-                                            .controlSize(.small)
-                                            .disabled(isRevealing)
-                                            .accessibilityIdentifier("vault.secret.reveal.\(entry.name)")
+                                                .buttonStyle(.appleSecondary)
+                                                .controlSize(.small)
+                                                .disabled(isRevealing)
+                                                .accessibilityIdentifier("vault.secret.copy.\(entry.name)")
 
-                                            Button {
-                                                copySecret(entry)
-                                            } label: {
-                                                Label(
-                                                    isCopied ? L10n.tr("Copied") : L10n.tr("Copy"),
-                                                    systemImage: isCopied ? "checkmark" : "doc.on.doc"
-                                                )
-                                            }
-                                            .buttonStyle(.appleSecondary)
-                                            .controlSize(.small)
-                                            .disabled(isRevealing)
-                                            .accessibilityIdentifier("vault.secret.copy.\(entry.name)")
+                                                Button("Rename") {
+                                                    revealController.clearAll()
+                                                    edit = .rename(entry)
+                                                }
+                                                .buttonStyle(.appleSecondary)
+                                                .controlSize(.small)
 
-                                            Button("Rename") {
-                                                revealController.clearAll()
-                                                edit = .rename(entry)
+                                                Button("Delete", role: .destructive) {
+                                                    revealController.clearAll()
+                                                    edit = .remove(entry)
+                                                }
+                                                .buttonStyle(.appleDestructive)
+                                                .controlSize(.small)
                                             }
-                                            .buttonStyle(.appleSecondary)
-                                            .controlSize(.small)
-
-                                            Button("Delete", role: .destructive) {
-                                                revealController.clearAll()
-                                                edit = .remove(entry)
+                                        }
+                                        if let revealedValue {
+                                            HStack(alignment: .center, spacing: 10) {
+                                                Text(verbatim: revealedValue)
+                                                    .font(.system(.callout, design: .monospaced))
+                                                    .textSelection(.enabled)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                    .accessibilityIdentifier("vault.secret.value.\(entry.name)")
+                                                Text(L10n.tr("Auto-hides after 30s"))
+                                                    .font(.caption2)
+                                                    .foregroundStyle(AppColor.secondaryText)
+                                                    .fixedSize()
                                             }
-                                            .buttonStyle(.appleDestructive)
-                                            .controlSize(.small)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 7)
+                                            .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            .overlay {
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .strokeBorder(AppColor.outline.opacity(0.45), lineWidth: 1)
+                                            }
+                                            .padding(.leading, 32)
                                         }
-                                    }
-                                    if let revealedValue {
-                                        HStack(alignment: .center, spacing: 10) {
-                                            Text(verbatim: revealedValue)
-                                                .font(.system(.callout, design: .monospaced))
-                                                .textSelection(.enabled)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                .accessibilityIdentifier("vault.secret.value.\(entry.name)")
-                                            Text(L10n.tr("Auto-hides after 30s"))
-                                                .font(.caption2)
-                                                .foregroundStyle(AppColor.secondaryText)
-                                                .fixedSize()
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 7)
-                                        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                        .overlay {
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .strokeBorder(AppColor.outline.opacity(0.45), lineWidth: 1)
-                                        }
-                                        .padding(.leading, 32)
                                     }
                                 }
                             }
@@ -509,7 +521,7 @@ struct HerdrVaultSettings: View {
                 }
             }
 
-            if let grants = listing?.grants, let server {
+            if let grants = listing?.grants?.filter({ !$0.isForCard }), let server {
                 let trimmedQuery = grantQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                 let visibleGrants = trimmedQuery.isEmpty ? grants : grants.filter {
                     $0.bot.localizedCaseInsensitiveContains(trimmedQuery)
@@ -645,12 +657,20 @@ struct HerdrVaultSettings: View {
                     ) { name, value in
                         try await mutate(server) { try await $0.vaultAdd(name: name, value: value) }
                     }
+                case .addCard:
+                    HerdrVaultCardSheet(replacing: nil) { name, card in
+                        try await mutate(server) { try await $0.vaultAddCard(name: name, card: card) }
+                    }
+                case .replaceCard(let entry):
+                    HerdrVaultCardSheet(replacing: entry.name) { _, card in
+                        try await mutate(server) { try await $0.vaultReplaceCard(entry, card: card) }
+                    }
                 case .rename(let entry):
-                    HerdrVaultEntrySheet(title: "Rename secret", action: "Rename", name: entry.name) { name, _ in
+                    HerdrVaultEntrySheet(title: entry.isCard ? L10n.tr("Rename card") : "Rename secret", action: "Rename", name: entry.name) { name, _ in
                         try await mutate(server) { try await $0.vaultRename(entry, name: name) }
                     }
                 case .remove(let entry):
-                    HerdrVaultEntrySheet(title: "Delete secret", action: "Delete", name: entry.name, deleting: true) { _, _ in
+                    HerdrVaultEntrySheet(title: entry.isCard ? L10n.tr("Delete card") : "Delete secret", action: "Delete", name: entry.name, deleting: true) { _, _ in
                         try await mutate(server) { try await $0.vaultRemove(entry) }
                     }
                 }
@@ -683,6 +703,97 @@ struct HerdrVaultSettings: View {
             }
         } message: { target in
             Text("Bots will need your approval again before using these secrets (\(target.grants.count) permanent grants).")
+        }
+    }
+
+    /// A payment card shows its brand, last four digits and expiry. There is nothing to reveal or copy.
+    private func cardRow(_ entry: HerdrVault.Entry, grants: [HerdrVault.Grant]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: "creditcard.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(AppColor.sky)
+                    .frame(width: 22)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: entry.name)
+                        .font(.system(.body, design: .monospaced).weight(.medium))
+                        .textSelection(.enabled)
+                    Text(verbatim: cardDetail(entry))
+                        .font(.caption)
+                        .foregroundStyle(AppColor.secondaryText)
+                        .accessibilityIdentifier("vault.card.summary.\(entry.name)")
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    Button(L10n.tr("Replace card")) {
+                        revealController.clearAll()
+                        edit = .replaceCard(entry)
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .accessibilityIdentifier("vault.card.replace.\(entry.name)")
+                    Button("Rename") {
+                        revealController.clearAll()
+                        edit = .rename(entry)
+                    }
+                    .buttonStyle(.appleSecondary)
+                    Button("Delete", role: .destructive) {
+                        revealController.clearAll()
+                        edit = .remove(entry)
+                    }
+                    .buttonStyle(.appleDestructive)
+                }
+                .controlSize(.small)
+            }
+            if entry.card != nil, let server {
+                DisclosureGroup(L10n.tr("Bots that may ask to use this card")) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.tr("A bot that is turned on can ask you to use this card. It can never read the number."))
+                            .font(.caption)
+                            .foregroundStyle(AppColor.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                        ForEach(store.herdrBots(on: server).filter { !$0.isReadOnlyArchive && !$0.isDemo }) { bot in
+                            Toggle(isOn: mayAsk(entry, bot: bot, grants: grants, on: server)) {
+                                Text(verbatim: bot.name)
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .disabled(changingCardGrant)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.callout)
+                .padding(.leading, 32)
+            }
+        }
+    }
+
+    private func cardDetail(_ entry: HerdrVault.Entry) -> String {
+        guard let card = entry.card else { return L10n.tr("This card cannot be opened. Replace or delete it.") }
+        let brand = card.brandTitle ?? L10n.tr("Payment card")
+        return "\(brand) \(card.maskedNumber) · \(L10n.tr("Expires %@", card.expiryText))"
+    }
+
+    private func mayAsk(
+        _ entry: HerdrVault.Entry, bot: Bot, grants: [HerdrVault.Grant], on workspace: HerdrServer
+    ) -> Binding<Bool> {
+        let botID = bot.id
+        let id = botID.uuidString.lowercased()
+        return Binding {
+            grants.contains { $0.isForCard && $0.name == entry.name && $0.botId?.lowercased() == id }
+        } set: { allowed in
+            guard !changingCardGrant else { return }
+            changingCardGrant = true
+            error = nil
+            Task {
+                defer { changingCardGrant = false }
+                do {
+                    try await mutate(workspace) { try await $0.vaultSetCardGrant(entry, bot: botID, allowed: allowed) }
+                } catch {
+                    if self.server == workspace { self.error = error.localizedDescription }
+                }
+            }
         }
     }
 
@@ -863,6 +974,111 @@ enum VaultBrowserBoxBridge {
         }
 
         return .saved
+    }
+}
+
+/// Enters a payment card, new or in place of a saved one. What was typed is dropped on submit and on close.
+@MainActor
+private struct HerdrVaultCardSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var number = ""
+    @State private var expiry = ""
+    @State private var cvc = ""
+    @State private var holder = ""
+    @State private var busy = false
+    @State private var error: String?
+    /// The name of the entry whose card is replaced.
+    let replacing: String?
+    let commit: (String, VaultCardInput) async throws -> Void
+
+    private var card: VaultCardInput? {
+        VaultCardInput(number: number, expiry: expiry, cvc: cvc, name: holder)
+    }
+
+    private var entryName: String {
+        replacing ?? name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(replacing == nil ? L10n.tr("Add payment card") : L10n.tr("Replace card")).font(.title2)
+            Group {
+                if let replacing {
+                    Text(verbatim: replacing).font(.system(.body, design: .monospaced))
+                } else {
+                    TextField(L10n.tr("Name in Vault (e.g. Company Visa)"), text: $name)
+                        .accessibilityIdentifier("vault.card.name")
+                }
+                TextField(L10n.tr("Card number"), text: $number)
+                    .accessibilityIdentifier("vault.card.number")
+                HStack(spacing: 8) {
+                    TextField(L10n.tr("Expires (MM/YY)"), text: $expiry)
+                        .accessibilityIdentifier("vault.card.expiry")
+                    SecureField(L10n.tr("Security code (optional)"), text: $cvc)
+                        .accessibilityIdentifier("vault.card.cvc")
+                }
+                TextField(L10n.tr("Name on card"), text: $holder)
+                    .accessibilityIdentifier("vault.card.holder")
+            }
+            .disabled(busy)
+            .autocorrectionDisabled(true)
+            .privacySensitive()
+            Text(L10n.tr("The number and security code are encrypted on the workspace host and never shown again. To change a card, enter it again."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if replacing != nil {
+                Text(L10n.tr("Replacing this card turns off every bot’s permission to ask for it."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let error {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(replacing == nil ? "Save" : L10n.tr("Replace card")) { save() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(card == nil || !VaultValidation.isValidName(entryName))
+            }
+            .disabled(busy)
+        }
+        .padding(24)
+        .frame(width: 440)
+        .fixedSize(horizontal: false, vertical: true)
+        .interactiveDismissDisabled(busy)
+        .onDisappear { clear() }
+    }
+
+    private func clear() {
+        number = ""
+        cvc = ""
+    }
+
+    private func save() {
+        guard !busy, let card else { return }
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do {
+                try await commit(entryName, card)
+                clear()
+                dismiss()
+            } catch let failure as HerdrClient.Failure {
+                error = failure.localizedDescription
+            } catch {
+                self.error = "Could not reach the workspace Vault."
+            }
+        }
     }
 }
 

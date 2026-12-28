@@ -218,6 +218,9 @@ struct MobileVaultView: View {
     @State private var error: String?
     @State private var actionError: String?
     @State private var showsAddSheet = false
+    @State private var showsAddCardSheet = false
+    @State private var replacingCard: VaultEntry?
+    @State private var changingCardGrant = false
     @State private var replacingEntry: VaultEntry?
     @State private var renamingEntry: VaultEntry?
     @State private var deletingEntry: VaultEntry?
@@ -316,7 +319,28 @@ struct MobileVaultView: View {
                             description: Text("Add a secret here or approve a bot's Vault request.")
                         )
                     } else {
-                        ForEach(listing.entries) { entry in
+                        ForEach(listing.entries.filter(\.isCard)) { entry in
+                            VaultCardRow(
+                                entry: entry,
+                                bots: store.bots,
+                                mayAsk: { listing.mayAsk(botID: $0.id, toUse: entry) },
+                                changing: changingCardGrant,
+                                onSetMayAsk: { bot, allowed in setMayAsk(bot, allowed, toUse: entry) },
+                                onReplace: {
+                                    clearAllRevealed()
+                                    replacingCard = entry
+                                },
+                                onRename: {
+                                    clearAllRevealed()
+                                    renamingEntry = entry
+                                },
+                                onDelete: {
+                                    clearAllRevealed()
+                                    deletingEntry = entry
+                                }
+                            )
+                        }
+                        ForEach(listing.entries.filter { !$0.isCard }) { entry in
                             let entryGrants = listing.grants.filter {
                                 $0.name.caseInsensitiveCompare(entry.name) == .orderedSame
                             }
@@ -379,7 +403,7 @@ struct MobileVaultView: View {
                 }
             }
 
-            if let grants = listing?.grants, !grants.isEmpty {
+            if let grants = listing?.secretGrants, !grants.isEmpty {
                 Section("Active Bot Grants (\(grants.count))") {
                     ForEach(grants) { grant in
                         HStack(spacing: 8) {
@@ -415,6 +439,17 @@ struct MobileVaultView: View {
                 .accessibilityLabel("Add Secret")
                 .accessibilityIdentifier("vault.addSecret")
             }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    clearAllRevealed()
+                    showsAddCardSheet = true
+                } label: {
+                    Image(systemName: "creditcard")
+                }
+                .disabled(listing?.configured != true)
+                .accessibilityLabel(L10n.tr("Add payment card"))
+                .accessibilityIdentifier("vault.addCard")
+            }
         }
         .refreshable {
             await loadVault()
@@ -428,6 +463,16 @@ struct MobileVaultView: View {
         }
         .sheet(isPresented: $showsAddSheet) {
             VaultAddSecretSheet(connection: connection) {
+                await loadVault()
+            }
+        }
+        .sheet(isPresented: $showsAddCardSheet) {
+            VaultCardSheet(replacing: nil, connection: connection) {
+                await loadVault()
+            }
+        }
+        .sheet(item: $replacingCard) { entry in
+            VaultCardSheet(replacing: entry, connection: connection) {
                 await loadVault()
             }
         }
@@ -447,7 +492,7 @@ struct MobileVaultView: View {
             titleVisibility: .visible,
             presenting: deletingEntry
         ) { entry in
-            Button("Delete Secret", role: .destructive) {
+            Button(entry.isCard ? L10n.tr("Delete card") : L10n.tr("Delete Secret"), role: .destructive) {
                 deletingEntry = nil
                 deleteEntry(entry)
             }
@@ -579,6 +624,21 @@ struct MobileVaultView: View {
             defer { revokingGrantIDs.remove(grant.id) }
             do {
                 try await api.vaultRevokeGrant(id: grant.id)
+                await loadVault()
+            } catch {
+                actionError = error.localizedDescription
+            }
+        }
+    }
+
+    private func setMayAsk(_ bot: Bot, _ allowed: Bool, toUse entry: VaultEntry) {
+        guard !changingCardGrant, connection == store.connectionID, let api = store.api else { return }
+        changingCardGrant = true
+        actionError = nil
+        Task {
+            defer { changingCardGrant = false }
+            do {
+                try await api.vaultSetCardGrant(id: entry.id, revision: entry.revision, botID: bot.id, allowed: allowed)
                 await loadVault()
             } catch {
                 actionError = error.localizedDescription
@@ -753,6 +813,190 @@ private struct VaultEntryRow: View {
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button("Delete", role: .destructive, action: onDelete)
             Button("Replace", action: onReplace).tint(.orange)
+        }
+    }
+}
+
+// MARK: - Payment Card Row & Sheet
+
+/// A payment card shows its brand, last four digits and expiry. There is nothing to reveal or copy.
+private struct VaultCardRow: View {
+    let entry: VaultEntry
+    let bots: [Bot]
+    let mayAsk: (Bot) -> Bool
+    let changing: Bool
+    let onSetMayAsk: (Bot, Bool) -> Void
+    let onReplace: () -> Void
+    let onRename: () -> Void
+    let onDelete: () -> Void
+
+    private var detail: String {
+        guard let card = entry.card else { return L10n.tr("This card cannot be opened. Replace or delete it.") }
+        let brand = card.brandTitle ?? L10n.tr("Payment card")
+        return "\(brand) \(card.maskedNumber) · \(L10n.tr("Expires %@", card.expiryText))"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "creditcard.fill")
+                    .foregroundStyle(.tint)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: entry.name)
+                        .font(.system(.body, design: .monospaced).weight(.medium))
+                    Text(verbatim: detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("vault.card.summary.\(entry.name)")
+                }
+                Spacer(minLength: 4)
+                Menu {
+                    Button(L10n.tr("Replace card"), systemImage: "creditcard", action: onReplace)
+                    Button("Rename", systemImage: "pencil", action: onRename)
+                    Divider()
+                    Button("Delete", systemImage: "trash", role: .destructive, action: onDelete)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityLabel("Actions for \(entry.name)")
+            }
+            if entry.card != nil, !bots.isEmpty {
+                DisclosureGroup(L10n.tr("Bots that may ask to use this card")) {
+                    Text(L10n.tr("A bot that is turned on can ask you to use this card. It can never read the number."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(bots) { bot in
+                        Toggle(isOn: Binding(get: { mayAsk(bot) }, set: { onSetMayAsk(bot, $0) })) {
+                            Text(verbatim: bot.name)
+                        }
+                        .disabled(changing)
+                    }
+                }
+                .font(.subheadline)
+            }
+        }
+        .padding(.vertical, 4)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button("Delete", role: .destructive, action: onDelete)
+            Button("Replace", action: onReplace).tint(.orange)
+        }
+    }
+}
+
+/// Enters a payment card, new or in place of a saved one. What was typed is dropped on submit and on close.
+private struct VaultCardSheet: View {
+    let replacing: VaultEntry?
+    let connection: UUID
+    let onSaved: () async -> Void
+    @Environment(MobileStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var number = ""
+    @State private var expiry = ""
+    @State private var cvc = ""
+    @State private var holder = ""
+    @State private var busy = false
+    @State private var error: String?
+
+    private var card: VaultCardInput? {
+        VaultCardInput(number: number, expiry: expiry, cvc: cvc, name: holder)
+    }
+
+    private var entryName: String {
+        replacing?.name ?? name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if let replacing {
+                        Text(verbatim: replacing.name)
+                            .font(.system(.body, design: .monospaced))
+                    } else {
+                        TextField(L10n.tr("Name in Vault (e.g. Company Visa)"), text: $name)
+                            .accessibilityIdentifier("vault.card.name")
+                    }
+                }
+                Section {
+                    TextField(L10n.tr("Card number"), text: $number)
+                        .textContentType(.creditCardNumber)
+                        .keyboardType(.numberPad)
+                        .accessibilityIdentifier("vault.card.number")
+                    TextField(L10n.tr("Expires (MM/YY)"), text: $expiry)
+                        .keyboardType(.numbersAndPunctuation)
+                        .accessibilityIdentifier("vault.card.expiry")
+                    SecureField(L10n.tr("Security code (optional)"), text: $cvc)
+                        .keyboardType(.numberPad)
+                        .accessibilityIdentifier("vault.card.cvc")
+                    TextField(L10n.tr("Name on card"), text: $holder)
+                        .textContentType(.name)
+                        .accessibilityIdentifier("vault.card.holder")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.tr("The number and security code are encrypted on the workspace host and never shown again. To change a card, enter it again."))
+                        if replacing != nil {
+                            Text(L10n.tr("Replacing this card turns off every bot’s permission to ask for it."))
+                        }
+                    }
+                }
+                if let error {
+                    Section {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+            .autocorrectionDisabled(true)
+            .privacySensitive()
+            .disabled(busy)
+            .navigationTitle(replacing == nil ? L10n.tr("Add payment card") : L10n.tr("Replace card"))
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(busy)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .disabled(busy)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { save() }
+                        .disabled(busy || card == nil || !VaultValidation.isValidName(entryName))
+                        .accessibilityIdentifier("vault.card.save")
+                }
+            }
+            .onDisappear { clear() }
+        }
+    }
+
+    private func clear() {
+        number = ""
+        cvc = ""
+    }
+
+    private func save() {
+        guard !busy, let card, connection == store.connectionID, let api = store.api else { return }
+        let submittedName = entryName
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do {
+                if let replacing {
+                    try await api.vaultReplaceCard(id: replacing.id, revision: replacing.revision, card: card)
+                } else {
+                    try await api.vaultCreateCard(name: submittedName, card: card)
+                }
+                clear()
+                await onSaved()
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 }
@@ -963,7 +1207,7 @@ private struct VaultRenameSecretSheet: View {
                     }
                 }
             }
-            .navigationTitle("Rename Secret")
+            .navigationTitle(entry.isCard ? L10n.tr("Rename card") : L10n.tr("Rename Secret"))
             .navigationBarTitleDisplayMode(.inline)
             .interactiveDismissDisabled(busy)
             .toolbar {

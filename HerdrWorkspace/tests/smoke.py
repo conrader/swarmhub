@@ -3444,7 +3444,7 @@ def smoke(hc, bridge, chrome=None):
                     assert vault_cmd("status", first) == {"status":"approved","name":first}
                     assert vault_cmd("status", second) == {"status":"cancelled","name":second}
                     saved, = request(endpoint)["entries"]
-                    assert set(saved) == {"id","name","revision","updated_ms"} and saved["name"] == first
+                    assert set(saved) == {"id","name","revision","updated_ms","kind"} and saved["kind"] == "secret" and saved["name"] == first
                     request(endpoint + "/" + saved["id"], status=404)
                     command = (
                         'test -z "${SWARMHUB_VAULT_SESSION+x}" || exit 24; '

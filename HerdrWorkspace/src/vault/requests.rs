@@ -265,6 +265,10 @@ impl Desk {
         }
         let mut records = self.records.lock().map_err(|_| StoreError)?;
         let entry = saved(db, name)?;
+        // No request or proposal reaches a payment card, whatever its bot was allowed to ask.
+        if entry.as_ref().is_some_and(|entry| entry.kind != super::Kind::Secret) {
+            return Ok("unavailable");
+        }
         if proposal.is_some() && entry.is_some() {
             return Ok("exists");
         }
@@ -1027,6 +1031,48 @@ mod tests {
         desk.revoke(&mut db, &vault, &grant.id).unwrap();
         assert!(desk.take(&mut db, &vault, &next, &[NAME.into()], later).is_err());
         assert_eq!(desk.status(&db, &vault, &next, NAME, later).unwrap(), "unavailable");
+    }
+
+    #[tokio::test]
+    async fn a_payment_card_is_refused_by_every_request_path_even_with_a_valid_grant() {
+        let (dir, history) = crate::bots::testing::journal(&["Research"]);
+        let vault = file_vault(&dir);
+        let mut workspace = crate::steer_turn_tests::test_workspace(dir.path().join("unused.sock"), history.clone());
+        workspace.vault = Some(vault.clone());
+        let desk = &vault.requests;
+        let owner = registered(&vault, "launch", "research-id");
+        // A request that waited for a value when the person saved a card under the same name.
+        let waiting = request(&vault, &history.db().unwrap(), &owner, AT);
+        super::super::cards::tests::add(&workspace, NAME).await;
+        vault.grant_for_test(&history, "research-id", "Research", NAME).unwrap();
+
+        let mut db = history.db().unwrap();
+        assert_eq!(grants::list(&db, &vault).unwrap().len(), 1, "the grant itself is valid");
+        assert!(grants::authorized(&db, &vault, Some("research-id"), NAME).unwrap().is_none());
+        assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT).is_err());
+        for action in [Action::Save, Action::AllowRepeated, Action::AllowPermanently] {
+            assert!(desk.resolve(&mut db, &vault, &waiting.id, action, Some(VALUE.into()), AT).is_err());
+        }
+        desk.resolve(&mut db, &vault, &waiting.id, Action::Cancel, None, AT).unwrap();
+
+        // A new request or proposal for it is not even put before the person.
+        let next = registered(&vault, "next", "research-id");
+        assert_eq!(desk.request(&db, &vault, &next, NAME, "Card", "Pay", AT).unwrap(), "unavailable");
+        let proposal = Some(Proposal::seal(VALUE).unwrap());
+        assert_eq!(desk.enqueue(&db, &vault, &next, NAME, "Card", "Pay", proposal, AT).unwrap(), "unavailable");
+        assert_eq!(desk.status(&db, &vault, &next, NAME, AT).unwrap(), "unavailable");
+        assert!(desk.list(AT).unwrap().is_empty());
+
+        // An approval that somehow held the card would not open it either.
+        let entry = saved(&db, NAME).unwrap().unwrap();
+        assert!(vault.check_exec_entry(&entry).is_err());
+        desk.records.lock().unwrap().values_mut().for_each(|record| {
+            record.grant = Grant::Approved { entry: saved(&db, NAME).unwrap().unwrap(), remaining: 5 };
+            record.expires = AT + ONCE_MS;
+        });
+        assert_eq!(desk.status(&db, &vault, &owner, NAME, AT).unwrap(), "approved");
+        assert!(desk.take(&mut db, &vault, &owner, &[NAME.into()], AT).is_err());
+        assert!(desk.take_approved_for_launch(&db, &vault, "research-id", "launch", NAME, AT).unwrap().is_none());
     }
 
     #[test]
