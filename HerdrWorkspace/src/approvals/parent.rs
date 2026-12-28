@@ -164,7 +164,15 @@ fn deletion(request: &Request<'_>, folder: &Path, args: &[&str], flags: &str) ->
 fn builds_here(request: &Request<'_>, folder: &Path) -> bool {
     match request.worktree {
         Some(plan) => own_worktree(plan).is_some_and(|root| folder.starts_with(root)),
-        None => folder.ancestors().any(|dir| dir.join(".git").exists()),
+        None => {
+            let temp = fs::canonicalize(std::env::temp_dir()).ok();
+            folder.ancestors().any(|dir| {
+                dir.parent().is_some()
+                    && temp.as_deref() != Some(dir)
+                    && dir != std::env::temp_dir()
+                    && (dir.join(".git/HEAD").is_file() || dir.join(".git").is_file())
+            })
+        }
     }
 }
 
@@ -266,7 +274,7 @@ mod tests {
         for dir in [repo.join(".git"), repo.join("src"), own.join("src"), own.join(".claude"), own.join("target/debug")] {
             fs::create_dir_all(dir).unwrap();
         }
-        for file in [repo.join("src/main.rs"), own.join("src/main.rs"), own.join(".git"), own.join("a b.txt")] {
+        for file in [repo.join(".git/HEAD"), repo.join("src/main.rs"), own.join("src/main.rs"), own.join(".git"), own.join("a b.txt")] {
             fs::write(file, "x\n").unwrap();
         }
         std::os::unix::fs::symlink(repo.join("src"), own.join("link")).unwrap();
