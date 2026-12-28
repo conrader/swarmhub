@@ -282,7 +282,7 @@ struct HerdrBackend: AgentBackend {
                         continuation.yield(.status(HerdrTurnStatus.starting(program: starting.program).code))
                         await starting.settled()
                     }
-                    continuation.yield(.status(HerdrTurnStatus.connecting.code))
+                    continuation.yield(.status(backend.client.sendTransportStatus.code))
                     let report: @Sendable (HerdrTurnStatus) -> Void = { status in
                         switch status {
                         case .waitingForIdle: _ = backend.preparingSession.swap(sessionID)
@@ -306,7 +306,8 @@ struct HerdrBackend: AgentBackend {
                             } else { sources = [backend.handoff].compactMap { $0 } }
                             context = try await backend.questionContext(text: text, files: files, sources: sources)
                             _ = backend.handingOver.swap(false)
-                            if !sources.isEmpty { continuation.yield(.status(HerdrTurnStatus.sending.code)) }
+                            // Replaces what the steps above said: a wait for the agent, or reading the history.
+                            continuation.yield(.status(backend.client.sendTransportStatus.code))
                         }
                         _ = backend.preparingSession.swap(sessionID)
                         let submitContext = context

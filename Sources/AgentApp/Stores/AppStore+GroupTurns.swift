@@ -61,7 +61,7 @@ extension AppStore {
             assistant = ChatMessage(role: .assistant, content: "", isStreaming: true, metadata: [TurnKey.forUser: trigger.id.uuidString], authorID: bot.id, turnState: .incomplete)
             group.messages.append(assistant)
         }
-        if activeBackend is HerdrBackend { assistant.metadata[TurnKey.agent] = HerdrTurnStatus.connecting.code }
+        if let herdr = activeBackend as? HerdrBackend { assistant.metadata[TurnKey.agent] = herdr.client.sendTransportStatus.code }
         if runningTurns[group.id]?.token == token { group.activeMemberID = bot.id }
         if let turn = turn(token: token) {
             turn.botID = bot.id; turn.assistant = assistant; turn.backend = activeBackend

@@ -201,7 +201,7 @@ private final class WarmBridge: @unchecked Sendable {
     let instructions = "Be brief.\n\n" + HerdrBotMessage.note, once = [(marker: HerdrBotMessage.marker, note: HerdrBotMessage.note)]
     let heard = LockedTrace()
     let first = try await client.deliver("hi", name: "ada-abc123", template: nil, instructions: instructions, once: once, status: { heard.add($0.code) })
-    #expect(!first.launched && first.program == "Agent One" && first.after == 0 && bridge.launches.count == 1 && heard.read() == [HerdrTurnStatus.connecting.code, HerdrTurnStatus.sending.code], "the message finds the agent running and ready")
+    #expect(!first.launched && first.program == "Agent One" && first.after == 0 && bridge.launches.count == 1 && heard.read() == [HerdrTurnStatus.sending.code], "the message finds the agent running and ready")
     #expect(bridge.texts == [HerdrClient.firstTask("hi", instructions: instructions)] && bridge.texts[0].hasPrefix("Standing instructions for this whole conversation:\nBe brief.") && bridge.texts[0].hasSuffix("My first message:\nhi"))
     _ = try await client.deliver("more", name: "ada-abc123", template: nil, instructions: instructions, once: once)
     #expect(bridge.texts.last == "more", "the second message carries none of it")
@@ -228,10 +228,10 @@ private final class WarmBridge: @unchecked Sendable {
     #expect(agent.isStarting && HerdrAgentReadiness(agent, in: early) == .starting(program: "Agent One"))
     let heard = LockedTrace()
     let turn = try await client.deliver("hi", name: "ada-abc123", template: nil, instructions: "Be brief.", status: { heard.add($0.code) })
-    #expect(!turn.launched && turn.queued && turn.starting && heard.read() == [HerdrTurnStatus.connecting.code, HerdrTurnStatus.sending.code, HerdrTurnStatus.starting(program: "Agent One").code], "the message is with the bridge, which keeps it")
+    #expect(!turn.launched && turn.queued && turn.starting && heard.read() == [HerdrTurnStatus.sending.code, HerdrTurnStatus.starting(program: "Agent One").code], "the message is with the bridge, which keeps it")
     #expect(bridge.texts == [HerdrClient.firstTask("hi", instructions: "Be brief.")] && bridge.launches.count == 1)
     let reply = try await client.reply(to: turn, status: { heard.add($0.code) })
-    #expect(reply == "ok" && bridge.texts.count == 1 && heard.read().dropFirst(2).allSatisfy { $0 == HerdrTurnStatus.starting(program: "Agent One").code }, "typed once, and the chat said \"starting\" meanwhile")
+    #expect(reply == "ok" && bridge.texts.count == 1 && heard.read().dropFirst().allSatisfy { $0 == HerdrTurnStatus.starting(program: "Agent One").code }, "typed once, and the chat said \"starting\" meanwhile")
     let later = try await client.workspace()
     #expect(HerdrAgentReadiness(later.agents.first, in: later) == .ready)
 
@@ -254,7 +254,7 @@ private final class WarmBridge: @unchecked Sendable {
     #expect(refused == .unavailable && bridge.launches.isEmpty)
     let heard = LockedTrace()
     let turn = try await client.deliver("hi", name: "ada-abc123", template: nil, instructions: "Be brief.", status: { heard.add($0.code) })
-    #expect(turn.launched && bridge.launches.count == 1 && bridge.launches[0]["warm"] == nil && heard.read() == [HerdrTurnStatus.connecting.code, HerdrTurnStatus.sending.code, HerdrTurnStatus.starting(program: "Agent One").code])
+    #expect(turn.launched && bridge.launches.count == 1 && bridge.launches[0]["warm"] == nil && heard.read() == [HerdrTurnStatus.sending.code, HerdrTurnStatus.starting(program: "Agent One").code])
     let now = try await client.workspace(), live = try #require(now.agents.first)
     #expect(live.ready == nil && !live.isStarting && HerdrAgentReadiness(live, in: now) == .ready, "an agent of a bridge that says nothing about readiness is ready")
     // An agent that shows a prompt in its terminal is running but takes no message: the header says so.

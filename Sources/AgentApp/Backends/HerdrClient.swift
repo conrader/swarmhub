@@ -464,6 +464,13 @@ struct HerdrClient: Sendable {
     var prepareTransport: (@Sendable () async throws -> ResolvedTransport)? = nil
     var transportFailed: (@Sendable (ResolvedTransport, Error) async throws -> ResolvedTransport?)? = nil
     var transportAnswered: (@Sendable (ResolvedTransport) -> Void)? = nil
+    /// Whether the connection this server's bots share is up, so a request goes out at once. Set for `.ssh` servers.
+    var isTransportConnected: (@Sendable () -> Bool)? = nil
+    /// What a message that has not been posted yet is waiting for: the connection while it is being opened, otherwise
+    /// only the send itself. A server with nothing to open first never says that it connects.
+    var sendTransportStatus: HerdrTurnStatus {
+        isTransportConnected?() ?? (prepare == nil && prepareTransport == nil) ? .sending : .connecting
+    }
     /// Builds an on-demand SSH loopback tunnel client for flows requiring loopback callbacks (Google OAuth).
     var sshTunnelClient: (@Sendable (URLSession) throws -> HerdrClient)? = nil
     /// Notified whenever `/api/workspace` decodes cleanly so the store can auto-populate `directAddress`.
@@ -1389,7 +1396,8 @@ struct HerdrClient: Sendable {
         try Self.validateMessage(text)
         try TaskFile.validate(files)
         var text = Self.plain(text, bytes: Int.max)
-        status(.connecting)
+        // `.sending` is reported right before the message is posted: `HerdrBackend` reads it as "Stop may now stop a run".
+        if sendTransportStatus == .connecting { status(.connecting) }
         let current: Workspace
         if let retryTarget {
             current = try await workspace(useCache: false)

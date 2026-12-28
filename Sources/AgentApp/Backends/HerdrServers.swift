@@ -630,6 +630,14 @@ final class HerdrTunnels: @unchecked Sendable {
     /// True while this server's forward is the app's own running ssh.
     func isOpen(_ id: String) -> Bool { lock.withLock { entries[id].map { $0.process.isRunning && $0.ready } ?? false } }
 
+    /// True when `ensure` has nothing to wait for: the forward is open and is not being replaced.
+    func isConnected(_ id: String) -> Bool {
+        lock.withLock {
+            guard opening[id] == nil, recovering[id] == nil, let entry = entries[id] else { return false }
+            return entry.ready && entry.process.isRunning
+        }
+    }
+
     func ensure(_ server: HerdrServer, avoiding configuredPorts: Set<Int>) async throws -> Int {
         try await ensure(server, avoiding: configuredPorts, joiningRecovery: true)
     }
@@ -1015,6 +1023,15 @@ final class HerdrTransportRouter: @unchecked Sendable {
 
     func activeTransport(for serverID: String) -> HerdrActiveTransport? {
         lock.withLock { entries[serverID]?.state }
+    }
+
+    /// True when `resolve` has a route that is already up. `isTunnelOpen` answers for the SSH forward.
+    func isConnected(_ server: HerdrServer, isTunnelOpen: () -> Bool) -> Bool {
+        switch activeTransport(for: server.id) {
+        case .directHTTPS(let url): server.transportMode != .sshTunnel && url == server.effectiveDirectURL
+        case .sshTunnelFallback, .sshTunnelOnly: server.transportMode != .directHTTPS && isTunnelOpen()
+        case nil: false
+        }
     }
 
     func isDirectHTTPS(_ serverID: String) -> Bool {

@@ -7,6 +7,8 @@ import Foundation
 /// A status travels through the chat's stream as its `code` (`AgentEvent.status`), and the reply row keeps that under
 /// `TurnKey.agent` while the turn runs. Foundation only, like the rest of the Herdr client.
 enum HerdrTurnStatus: Equatable, Sendable {
+    /// The connection to the server, which all its bots share, is being opened (`HerdrClient.sendTransportStatus`) or
+    /// opened again after it dropped. A message over a connection that is up says `sending` from the start.
     case connecting, reconnectingTunnel
     /// The message is on its way to the server.
     case sending

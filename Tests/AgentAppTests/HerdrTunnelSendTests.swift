@@ -21,6 +21,39 @@ struct HerdrTunnelSendTests {
         #expect(MockHTTPProtocol.recorded(http.host).isEmpty)
     }
 
+    /// The bots of a server share one connection: only a message that has to wait for it says that it connects.
+    @Test(arguments: [true, false]) func aMessageSaysItConnectsOnlyWhileTheConnectionIsDown(connected: Bool) async throws {
+        let id = UUID(), name = HerdrBackend.agentName(botName: "Test", botID: id)
+        let http = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace":
+                return (200, ["core": "c", "templates": [],
+                              "agents": [["name": name, "address": "t7", "created_ms": 1, "state": "live"]]])
+            case "/api/history/c/t7/1", "/api/history/c/t7/1/draft": return (200, ["items": [], "tools": []])
+            case "/api/agents/t7/1/messages": return (200, MockHTTPProtocol.PendingResponse())
+            default: return (404, [:])
+            }
+        }
+        var client = HerdrClient(baseURL: URL(string: "http://\(http.host):8787")!, token: "fixture", session: http.session)
+        #expect(client.sendTransportStatus == .sending, "nothing to open first")
+        client.prepare = { 8787 }
+        #expect(client.sendTransportStatus == .connecting, "a connection of unknown state")
+        client.isTransportConnected = { connected }
+        let backend = HerdrBackend(client: client, botName: "Test", botID: id, template: nil)
+        let stream = try await backend.send(.init(sessionID: id.uuidString, systemPrompt: "", messages: [("user", "Hello")]))
+        let statuses = AwaitableLog<HerdrTurnStatus>()
+        let consuming = Task {
+            for try await event in stream {
+                if case .status(let code) = event, let status = HerdrTurnStatus(code: code) { statuses.append(status) }
+            }
+        }
+        defer { consuming.cancel() }
+        try await MockHTTPProtocol.log(http.host).wait(ceiling: .seconds(5)) { $0.contains { $0.url?.path == "/api/agents/t7/1/messages" } }
+        try await statuses.wait(ceiling: .seconds(5)) { $0.contains(.sending) }
+        #expect(statuses.all.first == (connected ? .sending : .connecting) && statuses.all.last == .sending)
+        #expect(statuses.all.contains(.connecting) == !connected)
+    }
+
     @Test func consecutiveTimeoutsAndRecycleBackoff() {
         var health = HerdrTunnelHealth()
         let start = ContinuousClock.now
