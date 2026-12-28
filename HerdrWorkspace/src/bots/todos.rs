@@ -2915,7 +2915,7 @@ fn move_idle_review_findings(db: &Connection, now_ms: i64) -> rusqlite::Result<u
             "SELECT t.id, t.bot, t.title, t.helper_launch, coalesce(t.helper_name, '?'), t.detail, t.updated_ms, t.completed_ms,
                     (SELECT c.review_name FROM helper_review_chains c
                      WHERE c.source_launch = t.helper_launch AND c.state = 'completed'
-                     ORDER BY c.id DESC LIMIT 1)
+                     ORDER BY c.created_ms DESC LIMIT 1)
              FROM bot_todos t JOIN journal j ON j.id = t.helper_launch
              WHERE t.source = 'helper' AND t.status = 'in_progress' AND t.updated_ms <= ?1
                AND NOT EXISTS (SELECT 1 FROM helper_review_chains c
