@@ -218,18 +218,32 @@ function cleanText(value, maxChars) {
   return text || null;
 }
 
+function isSafeMediaUrl(url) {
+  if (typeof url !== "string" || !url.startsWith(MEDIA_HOST_PREFIX)) return false;
+  try {
+    return new URL(url).origin === "https://mmg.whatsapp.net";
+  } catch {
+    return false;
+  }
+}
+
+function isSafeDirectPath(directPath) {
+  return (
+    typeof directPath === "string" &&
+    directPath.startsWith("/") &&
+    !directPath.startsWith("//") &&
+    !directPath.startsWith("/\\")
+  );
+}
+
 /**
  * The least that is needed to download the file later. The sender chooses `url` and `directPath`,
  * so only WhatsApp's own media host is kept.
  */
 export function buildMediaDescriptor(messageType, media) {
   const mediaKey = toBase64(media?.mediaKey);
-  const url =
-    typeof media?.url === "string" && media.url.startsWith(MEDIA_HOST_PREFIX) ? media.url : null;
-  const directPath =
-    typeof media?.directPath === "string" && media.directPath.startsWith("/")
-      ? media.directPath
-      : null;
+  const url = isSafeMediaUrl(media?.url) ? media.url : null;
+  const directPath = isSafeDirectPath(media?.directPath) ? media.directPath : null;
   if (!mediaKey || (!url && !directPath)) return null;
   return {
     message_type: messageType === "ptvMessage" ? "videoMessage" : messageType,
@@ -288,11 +302,15 @@ function buildDownloadMessage(cmd) {
   if (typeof cmd.participant === "string" && cmd.participant.trim()) {
     key.participant = cmd.participant.trim();
   }
+  const finalUrl = clean.url || `${MEDIA_HOST_PREFIX.slice(0, -1)}${clean.direct_path}`;
+  if (!isSafeMediaUrl(finalUrl)) {
+    throw new Error("Refused non-WhatsApp media host.");
+  }
   return {
     key,
     message: {
       [clean.message_type]: {
-        url: clean.url || `${MEDIA_HOST_PREFIX.slice(0, -1)}${clean.direct_path}`,
+        url: finalUrl,
         directPath: clean.direct_path || undefined,
         mediaKey: bytes(clean.media_key),
         fileSha256: bytes(clean.file_sha256),
@@ -388,7 +406,8 @@ export async function executeDownloadCommand(
     const requested = Number(cmd.max_bytes);
     const maxBytes = requested > 0 ? Math.min(requested, MAX_ATTACHMENT_BYTES) : MAX_ATTACHMENT_BYTES;
     let message = buildDownloadMessage(cmd);
-    let refreshed = false;
+    const [originalMessageType, originalMedia] = Object.entries(message.message)[0];
+    let refreshedDescriptor = null;
     const partPath = `${destPath}.${crypto.randomBytes(6).toString("hex")}.part`;
     tmpPath = partPath;
     const download = () =>
@@ -400,23 +419,33 @@ export async function executeDownloadCommand(
       if (!MEDIA_REFRESH_STATUS.has(mediaErrorStatus(err)) || typeof sock.updateMediaMessage !== "function") {
         throw err;
       }
-      message = await withTimeout(
+      const updated = await withTimeout(
         sock.updateMediaMessage(message),
         refreshTimeoutMs,
         "The WhatsApp link expired and the phone did not upload the file again.",
       );
-      refreshed = true;
+      const updatedMedia = updated?.message?.[originalMessageType];
+      if (!updatedMedia || typeof updatedMedia !== "object") {
+        throw new Error("Refreshed WhatsApp media message was malformed.");
+      }
+      refreshedDescriptor = buildMediaDescriptor(originalMessageType, {
+        ...updatedMedia,
+        fileSha256: originalMedia.fileSha256 ?? updatedMedia.fileSha256,
+      });
+      if (!refreshedDescriptor) {
+        throw new Error("Refreshed WhatsApp media link failed host validation.");
+      }
+      message = buildDownloadMessage({ ...cmd, descriptor: refreshedDescriptor });
       fs.rmSync(partPath, { force: true });
       size = await download();
     }
     fs.renameSync(partPath, destPath);
     tmpPath = null;
-    const [messageType, media] = Object.entries(message.message)[0];
     emit({
       ...result,
       ok: true,
       file_size: size,
-      descriptor: refreshed ? buildMediaDescriptor(messageType, media) : null,
+      descriptor: refreshedDescriptor,
       error: null,
     });
   } catch (err) {

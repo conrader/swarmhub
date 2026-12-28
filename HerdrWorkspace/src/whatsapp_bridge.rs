@@ -1111,6 +1111,7 @@ impl BridgeManager {
             let rt = guard.get_mut(account_id)?;
             (rt.commands.take(), rt.stop_tx.take(), rt.task.take())
         };
+        self.fail_pending_downloads(account_id);
         if let Some(tx) = cmd_tx {
             let _ = tx.send(WorkerCommand::Stop);
         }
@@ -1396,6 +1397,7 @@ impl BridgeManager {
                 }
                 rt.commands = None;
             }
+            self.fail_pending_downloads(&account_id);
 
             if logged_out {
                 return;
@@ -1525,6 +1527,9 @@ impl BridgeManager {
                     if normalized == "connected" {
                         rt.state.reconnect_attempts = 0;
                     }
+                }
+                if normalized != "connected" {
+                    self.fail_pending_downloads(account_id);
                 }
                 for old_id in deduplicated_ids {
                     self.cleanup_removed_account_runtime(&old_id);

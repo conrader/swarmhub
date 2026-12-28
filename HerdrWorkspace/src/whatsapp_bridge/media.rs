@@ -73,7 +73,12 @@ impl MediaDescriptor {
         self.direct_path = self
             .direct_path
             .take()
-            .filter(|path| path.len() <= 2048 && path.starts_with('/'));
+            .filter(|path| {
+                path.len() <= 2048
+                    && path.starts_with('/')
+                    && !path.starts_with("//")
+                    && !path.starts_with("/\\")
+            });
         self.file_sha256 = self.file_sha256.take().filter(is_base64);
         self.file_enc_sha256 = self.file_enc_sha256.take().filter(is_base64);
         let usable = is_base64(&self.media_key) && (self.url.is_some() || self.direct_path.is_some());
@@ -512,6 +517,13 @@ impl BridgeManager {
         Ok(())
     }
 
+    /// Drops in-flight downloads for an account whose worker stopped or disconnected so waiters
+    /// fail fast instead of waiting out `DOWNLOAD_WAIT`.
+    pub(super) fn fail_pending_downloads(&self, account_id: &str) {
+        let mut pending = self.pending_downloads.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|_, download| download.account_id != account_id);
+    }
+
     /// The worker finished a download. Only a request of this account counts, at the path chosen here.
     pub(super) fn finish_download(
         &self,
@@ -779,5 +791,50 @@ mod tests {
         }
         bridge.remove_auth_dir_and_empty_parent("acct").unwrap();
         assert!(!file.exists() && !bridge.account_dir("acct").exists());
+    }
+
+    #[test]
+    fn protocol_relative_direct_paths_are_rejected() {
+        for bad in ["//evil.example/x", "/\\evil.example/x", "evil.example/x", ""] {
+            assert!(descriptor(bad).checked().is_none(), "expected rejection for {bad:?}");
+        }
+        assert!(descriptor("/v/t62/ok").checked().is_some());
+    }
+
+    #[test]
+    fn fail_pending_downloads_drains_account_and_wakes_waiter() {
+        let (_dir, history) = history_with_message("M1");
+        let bridge = BridgeManager::with_factory(history, MockTransportFactory::new());
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        {
+            let mut pending = bridge.pending_downloads.lock().unwrap();
+            pending.insert(
+                "r1".into(),
+                PendingDownload {
+                    account_id: "acct-a".into(),
+                    message_id: "M1".into(),
+                    dest: PathBuf::from("/tmp/m1"),
+                    since: Instant::now(),
+                    waiter: Some(tx1),
+                },
+            );
+            pending.insert(
+                "r2".into(),
+                PendingDownload {
+                    account_id: "acct-b".into(),
+                    message_id: "M2".into(),
+                    dest: PathBuf::from("/tmp/m2"),
+                    since: Instant::now(),
+                    waiter: Some(tx2),
+                },
+            );
+        }
+        bridge.fail_pending_downloads("acct-a");
+        assert!(rx1.try_recv().is_err(), "acct-a waiter should be dropped immediately");
+        assert!(matches!(rx2.try_recv(), Err(oneshot::error::TryRecvError::Empty)), "acct-b waiter must stay open");
+        let pending = bridge.pending_downloads.lock().unwrap();
+        assert!(!pending.contains_key("r1"));
+        assert!(pending.contains_key("r2"));
     }
 }

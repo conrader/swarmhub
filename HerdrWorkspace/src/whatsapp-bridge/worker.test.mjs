@@ -635,10 +635,12 @@ test("extractMediaInfo keeps the least a later download needs, and only WhatsApp
   assert.equal(document.kind, "document");
   assert.equal(document.file_name, "ab.pdf");
 
-  // The sender picks the address: any other host is dropped, and without one there is nothing to download.
+  // The sender picks the address: any other host or protocol-relative path is dropped.
   for (const [url, directPath] of [
     ["https://evil.example/x", undefined],
     ["https://mmg.whatsapp.net.evil.example/x", "@evil.example/x"],
+    ["https://mmg.whatsapp.net@127.0.0.1:8080/x", "//evil.example/x"],
+    [undefined, "/\\evil.example/x"],
     ["http://mmg.whatsapp.net/x", ""],
   ]) {
     assert.equal(buildMediaDescriptor("imageMessage", { url, directPath, mediaKey: MEDIA_KEY }), null);
@@ -737,6 +739,40 @@ test("executeDownloadCommand refreshes an expired link once and returns the new 
     assert.equal(result.descriptor.direct_path, "/v/t62/new");
     assert.equal(refreshes, 1);
     assert.deepEqual(fs.readFileSync(dest), IMAGE_BYTES);
+  }
+});
+
+test("executeDownloadCommand rejects malicious refreshed links before retrying download", async (t) => {
+  for (const badPatch of [
+    { url: "https://mmg.whatsapp.net.evil.example/x", directPath: ".evil.example/x" },
+    { url: "https://mmg.whatsapp.net@127.0.0.1:8080/x", directPath: "@127.0.0.1:8080/x" },
+    { url: undefined, directPath: "//evil.example/x" },
+  ]) {
+    const { dir, run } = downloadFixture(t);
+    let downloadCalls = 0;
+    const result = await run({
+      sock: {
+        async updateMediaMessage(message) {
+          return {
+            ...message,
+            message: {
+              imageMessage: {
+                ...message.message.imageMessage,
+                ...badPatch,
+              },
+            },
+          };
+        },
+      },
+      downloadMediaMessage: async () => {
+        downloadCalls += 1;
+        throw Object.assign(new Error("expired"), { response: { status: 410 } });
+      },
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /host validation/i);
+    assert.equal(downloadCalls, 1, "must not call downloadMediaMessage with unvalidated refreshed host");
+    assert.deepEqual(fs.readdirSync(dir), []);
   }
 });
 
