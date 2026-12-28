@@ -1232,8 +1232,10 @@ impl SessionBackend for HolderBackend {
         let info = match client.get(&session_id).await.map_err(map_client_error) {
             Ok(info) => info,
             Err(failure) => {
+                let _ = client.detach().await;
                 // It was reaped before, for example by an end whose answer was lost.
                 if matches!(failure, Failure::Missing) {
+                    self.registry.write().await.remove(&session_id);
                     self.clear_staged(&session_id).await;
                 }
                 return Err(failure);
