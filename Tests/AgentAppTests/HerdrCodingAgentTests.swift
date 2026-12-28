@@ -540,8 +540,12 @@ import Testing
         store.setHelperBranchFolded(true, branch: ancestor.branch, for: bot)
         store.setSessionsExpanded(false, for: bot)
         store.setSidebarSectionCollapsed(section, true)
+        // Its state decides in which place it stands now; whichever that is opens as well.
+        for place in ListPlace.allCases { store.setSidebarPlaceFolded(place, true) }
+        #expect(!store.sidebarPlan.visible.contains(bot.id))
         store.open(bot, helper: target)
         #expect(store.sessionsExpanded(for: bot) && store.sidebar.section(section)?.collapsed == false)
+        #expect(store.sidebarPlan.visible.contains(bot.id))
         #expect(store.sessionRows(under: root, for: bot).map(\.selection.native?.thread) == [nil, review, child, otherReview])
     }
 

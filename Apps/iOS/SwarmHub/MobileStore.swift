@@ -424,7 +424,8 @@ import SwiftUI
             unread: existing.unread,
             readThrough: existing.readThrough,
             last: existing.last,
-            latestSession: existing.latestSession
+            latestSession: existing.latestSession,
+            sleeping: existing.sleeping
         )
         rebuildListSnapshot()
     }

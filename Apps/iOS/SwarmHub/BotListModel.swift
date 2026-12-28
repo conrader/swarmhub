@@ -159,7 +159,7 @@ enum BotActivity: Equatable, Sendable {
 }
 
 struct BotListSection: Identifiable, Equatable, Sendable {
-    enum Kind: Equatable, Sendable { case pinned, section, rest }
+    enum Kind: Equatable, Sendable { case pinned, section, rest, sleeping }
     let id: String
     /// nil: one list with no headers, as the Mac shows while nothing is arranged.
     let title: String?
@@ -179,13 +179,28 @@ enum BotListModel {
 
     /// The Mac's `SidebarLayout.make`: Pinned in pin order, then the sections in order, then the rest; inside each,
     /// newest conversation first. `folds` are the person's own folds on this phone, by section id ("unsectioned").
+    /// The bots in `asleep` leave all of them and stand together at the end, as on the Mac; with none there is no such section.
     static func sections(_ bots: [Bot], layout: PhoneLayout?, folds: [String: Bool],
-                         localLatestAtMs: [String: Int64] = [:]) -> [BotListSection] {
-        let recent = newestFirst(bots, localLatestAtMs: localLatestAtMs)
+                         localLatestAtMs: [String: Int64] = [:], asleep: Set<String> = []) -> [BotListSection] {
+        let all = newestFirst(bots, localLatestAtMs: localLatestAtMs)
+        let sleepers = all.filter { asleep.contains($0.id) }
+        guard !sleepers.isEmpty else { return arranged(all, layout: layout, folds: folds) }
+        let awake = all.filter { !asleep.contains($0.id) }
+        return (awake.isEmpty ? [] : arranged(awake, layout: layout, folds: folds))
+            + [BotListSection(id: "sleeping", title: "Sleeping", kind: .sleeping, collapsed: folds["sleeping"] ?? false, bots: sleepers)]
+    }
+
+    /// A sleeping bot with nothing to look at. One that works, waits or has news stays where that is seen, and so does the
+    /// main bot.
+    static func isAsleep(_ bot: Bot, main: Bool, activity: BotActivity) -> Bool {
+        bot.sleeping && !main && bot.unread == 0 && activity == .idle
+    }
+
+    private static func arranged(_ recent: [Bot], layout: PhoneLayout?, folds: [String: Bool]) -> [BotListSection] {
         guard let layout, !(layout.pinned.isEmpty && layout.sections.isEmpty) else {
             return [BotListSection(id: "all", title: nil, kind: .rest, collapsed: false, bots: recent)]
         }
-        let byID = Dictionary(bots.map { ($0.id.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+        let byID = Dictionary(recent.map { ($0.id.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
         var pinnedIDs = Set<String>()
         let pinned = layout.pinned.compactMap { id -> Bot? in
             guard let bot = byID[id.lowercased()], pinnedIDs.insert(bot.id).inserted else { return nil }
@@ -339,7 +354,6 @@ enum BotListModel {
                          avatarProvider: (Bot) -> Avatar,
                          now: Date = .now, calendar: Calendar = .current) -> Snapshot {
         let localLatestAtMs = localActivity.mapValues(\.atMs)
-        let sections = Self.sections(bots, layout: layout, folds: folds, localLatestAtMs: localLatestAtMs)
         let agentIndex = AgentIndex(workspace: workspace)
         let approvalAgents = Set(approvals.map(\.agent))
         let vaultRequestBots = Set(vaultRequests.map { $0.bot.lowercased() })
@@ -349,6 +363,7 @@ enum BotListModel {
         var helperRowsByBot: [String: [HelperRow]] = [:]
         var latestAtMsByBot: [String: Int64] = [:]
         var hasUnread = false
+        var asleep = Set<String>()
 
         for bot in bots {
             if bot.unread > 0 { hasUnread = true }
@@ -356,6 +371,7 @@ enum BotListModel {
             let activity = Self.activity(bot, agentIndex: agentIndex, helpers: helperList,
                                          approvalAgents: approvalAgents, vaultRequestBots: vaultRequestBots)
             activitiesByBot[bot.id] = activity
+            if Self.isAsleep(bot, main: bot.main || bot.id == mainBot, activity: activity) { asleep.insert(bot.id) }
             if let helperList {
                 let rows = Self.helperRows(helperList, now: now)
                 if !rows.isEmpty { helperRowsByBot[bot.id] = rows }
@@ -381,7 +397,7 @@ enum BotListModel {
         }
 
         return Snapshot(
-            sections: sections,
+            sections: Self.sections(bots, layout: layout, folds: folds, localLatestAtMs: localLatestAtMs, asleep: asleep),
             rowsByBot: rowsByBot,
             activitiesByBot: activitiesByBot,
             helperRowsByBot: helperRowsByBot,

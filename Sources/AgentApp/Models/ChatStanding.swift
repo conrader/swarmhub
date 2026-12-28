@@ -1,9 +1,9 @@
 import Foundation
 import SwarmHubCore
 
-/// The four places in the list. Where a chat stands says what it needs, does or has finished.
+/// The five places in the list. Where a chat stands says what it needs, does or has finished, or that it sleeps.
 enum ListPlace: Int, CaseIterable, Sendable {
-    case needsYou, working, finished, resting
+    case needsYou, working, finished, resting, sleeping
 
     var title: String {
         switch self {
@@ -11,6 +11,7 @@ enum ListPlace: Int, CaseIterable, Sendable {
         case .working: L10n.tr("Working")
         case .finished: L10n.tr("Finished")
         case .resting: L10n.tr("Resting")
+        case .sleeping: L10n.tr("Sleeping")
         }
     }
 }
@@ -32,6 +33,7 @@ struct ChatFacts {
     var need: Need?
     var works = false
     var unread = false
+    var sleeping = false
     /// What the running reply does now, and since when it runs.
     var workingLine: String?
     var workingSince: Date?
@@ -62,15 +64,17 @@ struct ChatStanding: Equatable {
         return line.hasPrefix(phase) ? String(line.dropFirst(phase.count)) : line
     }
 
-    /// Only the place, for sorting: it needs none of the words.
-    static func place(need: Bool, works: Bool, unread: Bool) -> ListPlace {
+    /// Only the place, for sorting: it needs none of the words. A sleeping bot that asks, works or has news stands where
+    /// that is seen; it goes to the sleeping ones when nothing is left to look at.
+    static func place(need: Bool, works: Bool, unread: Bool, sleeping: Bool = false) -> ListPlace {
         if need { return .needsYou }
         if works { return .working }
-        return unread ? .finished : .resting
+        if unread { return .finished }
+        return sleeping ? .sleeping : .resting
     }
 
     init(_ facts: ChatFacts) {
-        place = Self.place(need: facts.need != nil, works: facts.works, unread: facts.unread)
+        place = Self.place(need: facts.need != nil, works: facts.works, unread: facts.unread, sleeping: facts.sleeping)
         action = nil
         switch place {
         case .needsYou:
@@ -94,7 +98,7 @@ struct ChatStanding: Equatable {
         case .working:
             sentence = facts.workingLine.map(Self.withoutPhase).flatMap { $0.isEmpty ? nil : $0 } ?? L10n.tr("Working")
             since = facts.workingSince ?? facts.lastDate
-        case .finished, .resting:
+        case .finished, .resting, .sleeping:
             let draft = SidebarFragment.plain(facts.draft)
             sentence = draft.isEmpty ? facts.lastLine : L10n.tr("Draft: %@", draft)
             since = facts.lastDate
@@ -113,7 +117,7 @@ extension ChatStanding {
         return switch place {
         case .needsYou: L10n.tr("%@ waits for you", name)
         case .working: sentence
-        case .finished, .resting: sleeping ? L10n.tr("%@ is asleep and wakes when you write", name) : L10n.tr("%@ is ready", name)
+        case .finished, .resting, .sleeping: sleeping ? L10n.tr("%@ is asleep and wakes when you write", name) : L10n.tr("%@ is ready", name)
         }
     }
 }
@@ -164,31 +168,39 @@ struct ListOrder: Equatable {
 }
 
 /// What the list draws, top to bottom. Pins and folders are the person's own order inside the places: a pinned chat
-/// stands first in its place, and a folder holds its chats while they rest.
+/// stands first in its place, and a folder holds its chats while they rest. The main bot stands over all of them, and
+/// the bots that sleep stand under the folders.
 struct SidebarPlan: Equatable {
     struct Folder: Equatable, Identifiable {
         let id: UUID, name: String, isFolded: Bool
         /// The chats that rest in it now, and how many belong to it in all.
         let chats: [UUID], members: Int
     }
+    /// The main bot, and the place its state would give it.
+    struct Main: Equatable { let id: UUID, place: ListPlace }
 
     private(set) var chats: [ListPlace: [UUID]] = [:]
     private(set) var folders: [Folder] = []
-    private(set) var restingFolded = false
+    private(set) var folded: Set<ListPlace> = []
     private(set) var pinned: Set<UUID> = []
+    private(set) var main: Main?
 
-    init(order: ListOrder, organisation: SidebarOrganisation) {
+    /// `main`: the main bot. It is in none of the places under it; while it needs the person its card is the first one.
+    init(order: ListOrder, organisation: SidebarOrganisation, main mainBot: UUID? = nil) {
         let all = Set(order.rows.values.joined())
+        let lead = mainBot.flatMap { id in order.place(of: id).map { Main(id: id, place: $0) } }
+        main = lead
         var folderOf: [UUID: UUID] = [:]
         for section in organisation.sections { for id in section.chats where folderOf[id] == nil { folderOf[id] = section.id } }
         pinned = Set(organisation.pinned).intersection(all)
-        restingFolded = organisation.unsectionedCollapsed
+        folded = Set(ListPlace.allCases.filter(organisation.isFolded))
         for place in ListPlace.allCases {
-            let here = order.rows[place] ?? [], hereSet = Set(here)
+            let here = (order.rows[place] ?? []).filter { $0 != lead?.id }, hereSet = Set(here)
             let first = organisation.pinned.filter(hereSet.contains)
             chats[place] = first + here.filter { !pinned.contains($0) && (place != .resting || folderOf[$0] == nil) }
         }
-        let resting = (order.rows[.resting] ?? []).filter { !pinned.contains($0) }
+        if let lead, lead.place == .needsYou { chats[.needsYou, default: []].insert(lead.id, at: 0) }
+        let resting = (order.rows[.resting] ?? []).filter { !pinned.contains($0) && $0 != lead?.id }
         folders = organisation.sections.map { section in
             Folder(id: section.id, name: section.name, isFolded: section.collapsed,
                    chats: resting.filter { folderOf[$0] == section.id }, members: section.chats.filter(all.contains).count)
@@ -200,9 +212,18 @@ struct SidebarPlan: Equatable {
     /// How many chats stand in a place, folded or not.
     func count(_ place: ListPlace) -> Int { self[place].count }
 
+    /// The rows drawn under a place's title: none while it is folded.
+    func shown(_ place: ListPlace) -> [UUID] { folded.contains(place) ? [] : self[place] }
+
+    /// The folded place a chat is hidden in.
+    func foldedPlace(of id: UUID) -> ListPlace? { folded.first { self[$0].contains(id) } }
+
+    /// The main bot while it stands over the places. While it needs the person it is a card like the others.
+    var top: Main? { main.flatMap { $0.place == .needsYou ? nil : $0 } }
+
     /// Every row that is drawn, top to bottom: ⌘1 to ⌘9 and the previous and next chat walk this.
     var visible: [UUID] {
-        self[.needsYou] + self[.working] + self[.finished] + (restingFolded ? [] : self[.resting])
-            + folders.flatMap { $0.isFolded ? [] : $0.chats }
+        self[.needsYou] + (top.map { [$0.id] } ?? []) + shown(.working) + shown(.finished) + shown(.resting)
+            + folders.flatMap { $0.isFolded ? [] : $0.chats } + shown(.sleeping)
     }
 }
