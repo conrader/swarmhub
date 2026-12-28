@@ -136,7 +136,7 @@ extension AppStore {
         }
         let priorReply = ReplySnapshot(row)
         priorReply.prepareForRetry(row)
-        if activeBackend is HerdrBackend { row.metadata[TurnKey.agent] = HerdrTurnStatus.connecting.code }
+        if let herdr = activeBackend as? HerdrBackend { row.metadata[TurnKey.agent] = herdr.client.sendTransportStatus.code }
         if let failure = saveBeforeSending() {
             restoreRefusedRetry(row, snapshot: priorReply, failure: failure, bot: bot, in: conversation)
             return

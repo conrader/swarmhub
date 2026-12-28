@@ -216,6 +216,7 @@ extension AppStore {
         client.prepare = { try await tunnels.ensure(server, avoiding: reserved) }
         client.recoverTunnel = { try await tunnels.recover(server, avoiding: reserved, failedPort: $0) }
         client.tunnelAnswered = { tunnels.answered(server, on: $0) }
+        client.isTransportConnected = { tunnels.isConnected(server.id) }
         if typed == nil {
             client.readCache = herdrWorkspaceCache(for: server, token: token)
         }
@@ -255,6 +256,7 @@ extension AppStore {
                 try await router.handleFailure(for: server, token: token, avoiding: reserved, failedRoute: route, error: error)
             }
             client.transportAnswered = { router.answered(for: server, route: $0) }
+            client.isTransportConnected = { router.isConnected(server) { tunnels.isConnected(server.id) } }
             client.sshTunnelClient = { session in
                 router.holdSSHTunnel(for: server.id)
                 let port = try tunnels.forwardPort(for: server, avoiding: reserved)
@@ -264,6 +266,7 @@ extension AppStore {
                 tunnel.prepare = { try await tunnels.ensure(server, avoiding: reserved) }
                 tunnel.recoverTunnel = { try await tunnels.recover(server, avoiding: reserved, failedPort: $0) }
                 tunnel.tunnelAnswered = { tunnels.answered(server, on: $0) }
+                tunnel.isTransportConnected = { tunnels.isConnected(server.id) }
                 return tunnel
             }
         } else {

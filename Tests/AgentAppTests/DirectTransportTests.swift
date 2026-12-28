@@ -181,6 +181,8 @@ private final class AsyncSignal: @unchecked Sendable {
             stateHistory.withLock { $0.append(state) }
         }
 
+        #expect(!router.isConnected(tsServer) { true }, "no route was resolved yet")
+
         // 1. Initial probe succeeds -> Direct HTTPS with zero SSH tunnel opens.
         let initial = try await router.resolve(for: tsServer, token: "secret", avoiding: [])
         #expect(initial.isDirectHTTPS)
@@ -188,6 +190,8 @@ private final class AsyncSignal: @unchecked Sendable {
         #expect(initial.forwardedHost == nil)
         #expect(openCount.withLock { $0 } == 0)
         #expect(router.activeTransport(for: tsServer.id)?.badgeLabel == "Direct HTTPS")
+
+        #expect(router.isConnected(tsServer) { false }, "direct HTTPS needs no tunnel")
 
         // 2. Runtime transport failure on direct HTTPS -> falls back to SSH tunnel.
         probeResult.withLock { $0 = false }

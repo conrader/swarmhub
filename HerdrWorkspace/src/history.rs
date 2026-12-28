@@ -1,3 +1,4 @@
+mod checkpoint;
 mod pending_replies;
 
 use crate::core::Terminal;
@@ -322,6 +323,8 @@ impl History {
             );
         }
         db.pragma_update(None, "synchronous", "NORMAL")?;
+        // `checkpoint` copies the log back. A commit must never do it while it holds the mutex of `db`.
+        leave_checkpoints_to_the_server(&db)?;
         // One desk round needs about 3 MB of pages, more than SQLite's default of 2 MB, so every round read all of
         // them again. Up to 16 MB, for this connection only: readers lose their cache at each commit anyway.
         db.pragma_update(None, "cache_size", -16_000)?;
@@ -480,9 +483,11 @@ impl History {
         });
     }
 
-    /// Tells `changes` when the journal moved. It reads two counters and no rows, and only while someone listens.
+    /// Starts the server's background work on the journal: replies still to save, checkpoints of the log, and telling
+    /// `changes` when the journal moved (that one reads two counters and no rows, and only while someone listens).
     pub(crate) fn watch_changes(&self) {
         pending_replies::start(self.file().to_owned());
+        checkpoint::start(self);
         self.ensure_watching_changes();
     }
 
@@ -1862,6 +1867,7 @@ impl Drop for Reader<'_> {
     }
 }
 
+// A read-only connection cannot checkpoint, so it needs no `wal_autocheckpoint`.
 fn open_reader(file: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_millis(100))?;
@@ -1943,7 +1949,14 @@ fn writer_connection(
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     configure(&db)?;
     db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+    leave_checkpoints_to_the_server(&db)?;
     Ok(db)
+}
+
+/// For every connection that writes to the workspace journal, also the short-lived ones of agent hooks: a commit that
+/// checkpoints can take longer than a hook may run. The last connection to close still copies the log.
+pub(crate) fn leave_checkpoints_to_the_server(db: &Connection) -> rusqlite::Result<()> {
+    db.pragma_update(None, "wal_autocheckpoint", 0)
 }
 
 /// Used on blocking workers so maintenance cannot hold the browser's database mutex

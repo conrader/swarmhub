@@ -64,7 +64,7 @@ func herdrStopFindsTheRightAgentWhileDeliveryIsStillSending(inGroup: Bool, outco
     defer { consuming.cancel() }
     try await MockHTTPProtocol.log(host).wait(ceiling: .seconds(5)) { $0.contains { $0.url?.path == target + "/messages" } }
     try await statuses.wait(ceiling: .seconds(5)) { $0.contains(.sending) }
-    #expect(statuses.all.first == .connecting && statuses.all.last == .sending)
+    #expect(statuses.all.allSatisfy { $0 == .sending })
     let reportsTransportOnly = statuses.all.allSatisfy { $0.isSendTransport }
     #expect(reportsTransportOnly)
     let expected: StopOutcome = switch outcome {
