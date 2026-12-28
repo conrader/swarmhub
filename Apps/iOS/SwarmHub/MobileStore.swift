@@ -749,8 +749,10 @@ import SwiftUI
                 if health != okHealth { health = okHealth }
                 directoryAnswered(asked: asked, in: connection) { take(orderedBots, main: found.main) }
 
-                let nextWorkspace = try? await agents
+                let answer = try? await agents
                 guard current() else { return }
+                if let answer { takeReadings(of: answer) }
+                let nextWorkspace = answer?.withoutReadings
                 take(orderedBots, main: found.main)
                 if problem != nil { problem = nil }
                 if nextWorkspace != nil, wsGeneration == workspaceGeneration { workspaceFront = asked }
