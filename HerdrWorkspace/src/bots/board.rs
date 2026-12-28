@@ -55,7 +55,8 @@ pub(crate) struct PostRequest {
     pub urgency: String,
     #[serde(default)]
     pub suggested_bots: Vec<String>,
-    /// A family, health, HR, legal or bank matter: only the person and the bot that has it see the contents.
+    /// A family, health, HR, legal or bank matter: only the person and the bot that has it, if it may read such an
+    /// entry (`inbound::may_read`), see the contents.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
 }
@@ -145,7 +146,8 @@ pub(crate) struct BoardEntry {
     pub reserved_ms: Option<i64>,
 }
 
-/// Who reads the board. Contents of a private entry are for the person and the bot that has it.
+/// Who reads the board. Contents of a private entry are for the person and for the bot that has it, when that is the
+/// main bot, its poster, the owner of the trigger that brought it or a bot a confirmed route names for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Viewer<'a> {
     Person,
@@ -277,18 +279,19 @@ fn entry_from_row(db: &Connection, row: &Row<'_>) -> rusqlite::Result<BoardEntry
 }
 
 /// The entry as `viewer` may see it. The stored entry of a private message carries only placeholders; its contents
-/// are added for the person and the bot that has it, and everything but channel, time and state is taken out for
-/// everyone else.
+/// are added for the person and the bot that has it and may read it, and everything but channel, time and state is
+/// taken out for everyone else.
 fn see(db: &Connection, mut entry: BoardEntry, viewer: Viewer<'_>) -> rusqlite::Result<BoardEntry> {
     if !entry.private {
         return Ok(entry);
     }
     let may = match viewer {
         Viewer::Person => true,
-        Viewer::Bot(bot) => match entry.state.as_str() {
-            "open" => entry.reserved_by.as_deref() == Some(bot),
-            _ => entry.claimed_by.as_deref() == Some(bot),
-        },
+        Viewer::Bot(bot) => {
+            let owner = if entry.state == "open" { &entry.reserved_by } else { &entry.claimed_by };
+            // To have it is not enough: a wait or an earlier claim may have given it.
+            owner.as_deref() == Some(bot) && inbound::may_read(db, entry.id, bot)?
+        }
     };
     if may {
         db.prepare_cached(
@@ -851,9 +854,9 @@ pub(crate) fn claim_entry(
 ) -> rusqlite::Result<Result<BoardEntry, String>> {
     if let Some(entry) = get_entry(ctx.db, id)?.filter(|entry| entry.state == "open" && !bot.main) {
         let mine = entry.reserved_by.as_deref() == Some(bot.id.as_str());
-        if entry.private && !mine && !inbound::names(&entry.suggested_bots, bot) {
+        if entry.private && !inbound::may_read(ctx.db, id, &bot.id)? {
             return Ok(Err(format!(
-                "Board entry #{id} is private: only the bot it is reserved for, a suggested bot or the main bot may claim it."
+                "Board entry #{id} is private: only the main bot, the bot that posted it or gets its messages, or a bot that a confirmed route names for it may claim it."
             )));
         }
         if entry.reserved_by.is_some() && !mine && (entry.private || inbound::is_live(ctx.db, id)?) {
@@ -989,7 +992,10 @@ pub(crate) fn close_entry(
     } else {
         existing.posted_by == bot.id
             || existing.reserved_by.as_deref() == Some(bot.id.as_str())
-            || (outcome == "no_action" && existing.reserved_by.is_none() && inbound::names(&existing.suggested_bots, bot))
+            || (outcome == "no_action"
+                && existing.reserved_by.is_none()
+                && inbound::names(&existing.suggested_bots, bot)
+                && (!existing.private || inbound::may_read(ctx.db, id, &bot.id)?))
     };
     if !allowed {
         return Ok(Err(format!(

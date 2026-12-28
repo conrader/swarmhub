@@ -1678,7 +1678,7 @@ fn board_tool_definitions() -> Value {
     json!([
         {
             "name": "board_suggest",
-            "description": "Name one to three bots that may own an open board entry no rule matched. They are told with their next work, at once if it is urgent.",
+            "description": "Name one to three bots that may own an open board entry no rule matched. They are told with their next work, at once if it is urgent. A private entry can only go to a bot that a confirmed route names for it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1711,7 +1711,7 @@ fn board_tool_definitions() -> Value {
         },
         {
             "name": "board_route_add",
-            "description": "Main bot: confirm a route for inbound messages. Every field given must fit; a shared notice address needs contains or thread_id too. Give bot, or no_action: true.",
+            "description": "Main bot: confirm a route for inbound messages. Routes apply before earlier claims and waits, and only a route lets another bot read a private message. Every field given must fit; a shared notice address needs contains or thread_id too. Give bot, or no_action: true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1719,10 +1719,10 @@ fn board_tool_definitions() -> Value {
                     "recipient": {"type": "string", "description": "Mailbox or account it was sent to: address or *@domain."},
                     "sender": {"type": "string", "description": "Address, *@domain, chat id or exact name."},
                     "thread_id": {"type": "string", "description": "Conversation or chat id."},
-                    "contains": {"type": "string", "description": "Word or phrase in the message, such as a seller, product or order."},
+                    "contains": {"type": "string", "description": "Word or phrase in the message, such as a seller, product or order; | between several means any of them. With sender or thread_id, other messages of that person or chat wait unassigned."},
                     "bot": {"type": "string"},
                     "no_action": {"type": "boolean", "description": "Close such messages at once."},
-                    "private": {"type": "boolean", "description": "true: always private. false: a direct chat on this route is not private."}
+                    "private": {"type": "boolean", "description": "Inbound messages are private by default. true: always. false: not on this route, unless the contents are a private matter."}
                 },
                 "required": [],
                 "additionalProperties": false
@@ -1924,7 +1924,7 @@ fn tool_definitions_for(
                     "subject": {"type": "string", "description": "Optional short subject line. Max 200 chars."},
                     "summary": {"type": "string", "description": "Single-line summary (max 280 chars, no secrets or private message body)."},
                     "link": {"type": "string", "description": "Optional link to the original message. Max 500 chars."},
-                    "private": {"type": "boolean", "description": "A family, health, HR, legal or bank matter: only the person and the bot that has it see sender and contents."},
+                    "private": {"type": "boolean", "description": "A family, health, HR, legal or bank matter: only you, the main bot or a bot that a confirmed route names for it can claim it and see sender and contents."},
                     "urgency": {"type": "string", "enum": ["normal", "urgent"], "description": "normal (escalates after 2h) or urgent (escalates after 15m)."},
                     "suggested_bots": {"type": "array", "items": {"type": "string"}, "description": "Optional suggested bot names (max 8)."}
                 },
@@ -1988,7 +1988,7 @@ fn tool_definitions_for(
         },
         {
             "name": "wait_register",
-            "description": "Register an expected incoming message on the shared waiting list (default expiry 14 days, max 90). Provide at least one of sender, company, order_or_thread, or topic. Never include secrets or private message contents.",
+            "description": "Register an expected incoming message on the shared waiting list (default expiry 14 days, max 90). Provide at least one of sender, company, order_or_thread, or topic. It does not open private messages: that takes a route the main bot confirms. Never include secrets or private message contents.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

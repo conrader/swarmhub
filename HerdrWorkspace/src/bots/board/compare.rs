@@ -331,7 +331,8 @@ fn same_message(db: &Connection, message: &Message) -> rusqlite::Result<Vec<i64>
     .collect()
 }
 
-/// Reads the entry the way every other bot can, and looks through what the board itself wrote to them.
+/// Reads the entry the way every bot can that does not have it or may not read it, and looks through what the board
+/// itself wrote to them.
 fn visible_to_others(db: &Connection, id: i64, bots: &[Bot]) -> rusqlite::Result<bool> {
     let Some(whole) = view(db, id, Viewer::Person)? else { return Ok(false) };
     let secrets: Vec<&String> = [&whole.sender, &whole.subject, &whole.summary, &whole.link, &whole.message_ref, &whole.thread_id]
@@ -349,7 +350,7 @@ fn visible_to_others(db: &Connection, id: i64, bots: &[Bot]) -> rusqlite::Result
             "open" => whole.reserved_by.as_deref() == Some(&bot.id),
             _ => whole.claimed_by.as_deref() == Some(&bot.id),
         };
-        if has {
+        if has && inbound::may_read(db, id, &bot.id)? {
             continue;
         }
         let detail = get_entry_with_history(db, id, Viewer::Bot(&bot.id))?;

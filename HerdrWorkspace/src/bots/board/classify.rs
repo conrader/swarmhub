@@ -20,12 +20,22 @@ pub(crate) struct Message {
     pub summary: String,
     pub link: String,
     pub text: String,
+    /// Only what was written: without the sender, the subject and the name of the chat.
+    pub body: String,
     /// A chat with one person (or a chat that does not say it is a group).
     pub direct_chat: bool,
     /// The time the event gives for the message. Only compared, to tell two copies of one mail.
     pub sent_ms: Option<i64>,
     /// It went straight to the bot that owns the trigger, not to one that sorts and passes on.
     pub straight: bool,
+}
+
+impl Message {
+    /// Where the words of a route are looked for. A chat with one person is named after that person, and a contact
+    /// saved as "Ana Blue Lamp" must not turn all that Ana writes into Blue Lamp's.
+    pub(crate) fn topic(&self) -> &str {
+        if self.direct_chat { &self.body } else { &self.text }
+    }
 }
 
 /// What a trigger event is.
@@ -116,13 +126,13 @@ fn time(value: &Value) -> Option<i64> {
     })
 }
 
-/// The address in `Name <address>`, or the text itself, in lowercase.
+/// The address in `Name <address>`, also when its end was cut off, or the text itself, in lowercase.
 pub(crate) fn address(sender: &str) -> String {
-    let inner = sender
-        .rsplit_once('<')
-        .and_then(|(_, rest)| rest.split_once('>'))
-        .map_or(sender, |(address, _)| address);
-    inner.trim().to_lowercase()
+    let inner = sender.rsplit_once('<').and_then(|(_, rest)| match rest.split_once('>') {
+        Some((address, _)) => Some(address),
+        None => rest.contains('@').then_some(rest),
+    });
+    inner.unwrap_or(sender).trim().to_lowercase()
 }
 
 /// Reads one message. What an item of a list does not say, the event around it may.
@@ -199,6 +209,7 @@ fn message(channel: &str, outer: &Value, value: &Value, fallback_id: &str) -> Me
             String::new()
         },
         text: format!("{written_by}\n{subject}\n{body}"),
+        body,
         direct_chat: !mail && !group,
         sent_ms: time(value).or_else(|| time(outer)),
         straight: false,
@@ -298,21 +309,61 @@ pub(crate) fn may_be_code(text: &str) -> bool {
     static STRONG: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"(?i)\botp\b|\b[2m]fa\b|pass-?code|one[- ]?time|single[- ]use|magic[- ]link|\bblik\b",
-            r"|\b(?:verification|security|log-?in|log in|sign[- ]?in|access|auth\w*|confirmation|activation|pairing|recovery|backup|unlock)\s+(?:code|pin|token|link)s?\b",
+            r"|\b(?:verification|security|log-?in|log in|sign[- ]?in|access|auth\w*|confirmation|activation|pairing|recovery|backup|unlock|reset)\s+(?:code|pin|token|link)s?\b",
             r"|\bcode\b.{0,20}\b(?:log ?in|sign ?in|verif\w*)",
             r"|\bkod\w{0,3}\s+(?:weryfik|autoryz|jednoraz|dost[eę]p|logowa|aktywac|potwierdz|bezpiecz|sms|pin)",
-            r"|has[lł]\w*\s+jednoraz|(?:reset|zmian|zmie[nń])\w*\s+(?:\w+\s+)?(?:password|has[lł])|password\s+reset",
+            r"|has[lł]\w*\s+jednoraz|(?:reset|zmian|zmie[nń])\w*\s+(?:\w+\s+){0,3}(?:password|has[lł])|password\s+reset",
+            r"|\b(?:set|choose|create|ustaw|utw[oó]rz)\s+(?:\w+\s+){0,2}(?:password|has[lł]\w*)|\bforg[eo]t\w*\s+(?:\w+\s+)?password",
             r"|\bverify\s+(?:your|this|it)\b|\bconfirm\s+(?:your\s+)?(?:sign|log ?in|e-?mail|identity|device)",
+            r"|\b(?:finish|complete|continue|resume)\s+(?:your\s+)?(?:logging|signing|log|sign)[ -]?(?:in|up)\b",
+            r"|\blinks?\s+to\s+(?:log|sign)[ -]?in\b|\blink\w*\s+(?:do\s+)?(?:logowani|zalogowani|resetowani|aktywac)\w*",
+            r"|\b(?:doko[nń]cz|potwierd[zź])\w*\s+(?:\w+\s+)?logowani\w*",
             r"|验证码|驗證碼|校验码|รหัส|인증|認証コード|best[aä]tigungscode|c[oó]digo|code\s+de\s+\w+|codice",
         ))
         .unwrap()
     });
+    // Words that make a short number next to them a code.
     static WEAK: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:codes?|kod\w{0,3}|pin|tokens?|passwords?|has[lł]\w{0,2}|passwor[dt]|verif\w*|weryfik\w*|authenti\w*|authori[sz]\w*|autoryz\w*)\b").unwrap()
+        regex::Regex::new(concat!(
+            r"(?i)\b(?:codes?|kod\w{0,3}|pin|tokens?|passwords?|has[lł]\w{0,2}|passwor[dt]|verif\w*|weryfik\w*|authenti\w*|authori[sz]\w*|autoryz\w*",
+            r"|log[ -]?in|logging in|sign[ -]?in|signing in|logowani\w*|zaloguj\w*",
+            r"|(?:do\s+not|don['’]?t|never)\s+(?:share|forward|disclose|reveal)",
+            r"|nie\s+(?:podawaj|udost[eę]pniaj|przekazuj|ujawniaj|pokazuj|zdradzaj|wysy[lł]aj)\w*",
+            r"|(?:valid|expires?|wa[zż]n[yae]|wygas\w*)\s+(?:\w+\s+){0,3}[0-9]{1,3}\s*(?:min|sec|sek)\w*",
+            r")\b",
+        ))
+        .unwrap()
     });
     static SPACED: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\b[0-9]{2,4}[ -][0-9]{2,4}\b").unwrap());
-    if STRONG.is_match(text) {
+    // "FB-48291 to confirm": what the number is for says it is a code.
+    static NUMBER_TO: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)\b([0-9]{3}[ -][0-9]{3,4}|[a-z0-9][a-z0-9-]{2,10}[a-z0-9])\s+(?:to|aby|[zż]eby)\s+",
+            r"(?:continue|proceed|confirm|verify|validate|activate|authenticate|unlock|log[ -]?in|sign[ -]?in",
+            r"|potwierdzi[cć]|zalogowa[cć]|kontynuowa[cć]|doko[nń]czy[cć]|aktywowa[cć]|zweryfikowa[cć]|odblokowa[cć])",
+        ))
+        .unwrap()
+    });
+    // "Use X7K9 to finish", "Enter 482913".
+    static USE_TO: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)\b(?:use|enter|type|input|u[zż]yj|wpisz|wprowad[zź]|przepisz)\s+(?:(?:the|this|number|numer\w*)\s+)?",
+            r"([0-9]{3}[ -][0-9]{3,4}|[a-z0-9][a-z0-9-]{2,10}[a-z0-9])\s+(?:to|aby|[zż]eby)\s+",
+            r"(?:finish|complete|access|register|reset|join|connect|pair|link|approve|log|sign|continue|proceed|confirm)",
+        ))
+        .unwrap()
+    });
+    static ENTER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)\b(?:enter|type|input|wpisz|wprowad[zź]|przepisz)\s+(?:(?:the|this|number|numer\w*)\s+)?",
+            r"([0-9]{3}[ -][0-9]{3,4}|[a-z0-9][a-z0-9-]{2,10}[a-z0-9])\b",
+        ))
+        .unwrap()
+    });
+    let digits = |text: &str| text.chars().filter(char::is_ascii_digit).count();
+    let holds = |pattern: &regex::Regex, least: usize| pattern.captures_iter(text).any(|hit| digits(&hit[1]) >= least);
+    if STRONG.is_match(text) || sign_in_link(text) || holds(&NUMBER_TO, 4) || holds(&USE_TO, 1) || holds(&ENTER, 4) {
         return true;
     }
     if matches!(detect_disallowed_content(text), Some(kind) if !matches!(kind, "payment card number" | "bank account number")) {
@@ -320,8 +371,7 @@ pub(crate) fn may_be_code(text: &str) -> bool {
     }
     // A line that is nothing but a short number.
     let bare = |line: &str| {
-        let digits = line.chars().filter(char::is_ascii_digit).count();
-        (4..=8).contains(&digits) && line.trim().chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-' | '.'))
+        (4..=8).contains(&digits(line)) && line.trim().chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-' | '.'))
     };
     if text.lines().any(bare) {
         return true;
@@ -333,26 +383,61 @@ pub(crate) fn may_be_code(text: &str) -> bool {
             }))
 }
 
-/// Whether the text looks like a family, health, HR, legal or bank matter. It errs towards private.
+/// Whether the text has a web address that signs somebody in or sets a password: the address says so itself, or the
+/// words around it do.
+pub(crate) fn sign_in_link(text: &str) -> bool {
+    static ADDRESS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)https?://|\bwww\.").unwrap());
+    static CARRIES: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)https?://\S*[?&/#](?:magic\w*|magic[-_]link|otp|one[-_]?time\w*|\w*token|passwordless|oob_?code",
+            r"|reset[-_]?password|password[-_]?reset|(?:verify|confirm)[-_]?e?mail)[=/?]\S{4,}",
+        ))
+        .unwrap()
+    });
+    static ABOUT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)\b(?:(?:log|sign)[ -]?in|(?:logging|signing)\s+in|passwords?|zaloguj\w*|logowani\w*",
+            r"|(?:activate|unlock|recover)\s+(?:your|the|this)|(?:zweryfikuj|aktywuj|odblokuj)\w*)\b",
+        ))
+        .unwrap()
+    });
+    CARRIES.is_match(text) || (ADDRESS.is_match(text) && ABOUT.is_match(text))
+}
+
+/// Whether the text looks like a family, health, HR, legal, identity or bank matter. It errs towards private.
 pub(crate) fn looks_private(text: &str) -> bool {
     static PRIVATE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"(?i)\b(?:",
             // Family
-            r"m[ou]m|mommy|mummy|mother|dad|daddy|father|wife|husband|daughter|son|family|kids?|divorce|wedding|[zż]on[aąyę]|m[aą][zż]|mam[aoąyę]|tat[aoąyę]|c[oó]rk\w*|syn(?:a|em|owi|ek|ka)?|rodzin\w*|dzieck\w*|dzieci|rozw[oó]d\w*",
+            r"m[ou]m|mommy|mummy|mother|dad|daddy|father|wife|husband|daughters?|sons?|family|kids?|divorce|wedding|sisters?|brothers?|siblings?",
+            r"|grand(?:ma|pa|mother|father|parents?|sons?|daughters?|child(?:ren)?)|granny|aunt(?:ie)?s?|uncles?|cousins?|nephews?|nieces?|fianc[eé]+s?|\w+-in-law",
+            r"|[zż]on[aąyęo]|[zż]onie|m[aą][zż]|m[eę][zż](?:a|em|owi)|mam[aoąyę]|mamie|tat[aoąyę]|tacie|rodzic\w*|c[oó]r(?:k\w*|ce|ek|eczk\w*)|syn(?:a|em|owi|ek|ka|u|[oó]w|ow\w+)?|rodzin\w*|dzieck\w*|dzieci|rozw[oó]d\w*",
+            r"|babci\w*|dziad(?:ek|k\w+|zi\w+)|brat(?:a|u|em|owi|ow\w+)?|braci\w*|siost\w*|te[sś]ci\w*|cioci\w*|ciot\w*|wuj(?:ek|k\w+|a|u|em)?|kuzyn\w*|wnu(?:k|cz)\w*|narzecz\w*",
             // Health
-            r"|health\w*|medic\w*|doctor|clinic\w*|hospital\w*|patient\w*|diagnos\w*|prescription\w*|therap\w*|surgery|lab results?|blood test\w*|zdrow\w*|lekar\w*|recept[aęy]|szpital\w*|przychodni\w*|pacjent\w*|badani\w*|wizyt\w*|leczeni\w*|chorob\w*",
+            r"|health\w*|medic\w*|doctor\w*|clinic\w*|hospital\w*|patient\w*|diagnos\w*|prescription\w*|therap\w*|surgery|lab results?|blood test\w*|zdrow\w*|lekar\w*|recept(?:a|y|ę|e|ą|om|ami|ach)?|szpital\w*|przychodni\w*|pacjent\w*|bada[nń]\w*|leczeni\w*|chorob\w*",
+            r"|usg|mri|rtg|ekg|x-?rays?|ultrasound|tomogra\w*|dentists?|dental|dentyst\w*|stomatolog\w*|pharmac\w*|apte[kc]\w*|lek(?:i|[oó]w|ami|ach|u|iem)?|tabletk\w*|psych(?:iat|olog|oter)\w*|terap\w*|pregnan\w*|miscarriage|ci[aą][zż]\w*|szczepi\w*|vaccin\w*|onkolog\w*|ginekolog\w*|kardiolog\w*|pediatr\w*|doktor\w*",
+            // A visit is a doctor's only when it says so: a customer's visit is ordinary business.
+            r"|wizy[tc]\w*\s+(?:kontroln\w*|domow\w*|u\s+(?:dr|specjalist\w*|okulist\w*|ortoped\w*)|w\s+gabinec\w*)",
             // HR
-            r"|salar\w*|payroll|payslip\w*|resign\w*|terminat\w*|employment|employee\w*|sick leave|leave request|maternity|candidate\w*|recruit\w*|wynagrodzeni\w*|wyp[lł]at\w*|wypowiedzeni\w*|umow\w* o prac\w*|urlop\w*|pracowni\w*|zwolnieni\w*|kadr\w*",
+            r"|salar\w*|payroll|payslip\w*|resign\w*|terminat\w*|employment|employee\w*|sick leave|leave request|maternity|candidate\w*|recruit\w*|offer letters?|severance|performance reviews?|laid off|layoffs?|(?:fire|fired|firing) (?:him|her|them)|(?:be|being|been|get|got|was|were) fired",
+            r"|wynagrodze[nń]\w*|wyp[lł]at\w*|wypowiedze[nń]\w*|um[oó]w\w* (?:o prac\w*|o dzie[lł]\w*|zleceni\w*)|urlop\w*|pracowni\w*|zwolni\w*|zwalnia\w*|kadr\w*|podwy[zż](?:k|c|ek)\w*|pensj\w*|li[sś][tc]\w* p[lł]ac\w*|rekrut\w*",
             // Legal
-            r"|legal\w*|lawsuit\w*|lawyer\w*|attorney\w*|court|subpoena|litigation|settlement|cease and desist|prawn\w*|adwokat\w*|kancelari\w*|s[aą]d(?:u|em|owy|owe|owa|owej)?|poz[e]?w\w*|wezwani\w*|komornik\w*|windykac\w*",
+            r"|legal\w*|lawsuit\w*|lawyer\w*|attorney\w*|solicitor\w*|court|subpoena|litigation|settlement|cease and desist|prawn\w*|adwoka[tc]\w*|radc\w*|kancelari\w*|s[aą]d(?:u|em|owy|owe|owa|owej)?|poz[e]?w\w*|wezwa[nń]\w*|komornik\w*|windykac\w*",
+            r"|ndas?|non-?disclosure|notar(?:y|i\w*)|um[oó]w\w* sp[oó][lł]\w*|police|policj\w*|prokurat\w*|sign(?:ed|ing)? (?:\w+ )?(?:contract|agreement)s?|podpis\w* (?:\w+ )?um[oó]w\w*",
+            // Identity papers
+            r"|pesel\w*|passport\w*|paszport\w*|dow[oó]d\w* osobist\w*|social security",
             // Bank
             r"|bank\w*|iban|swift|wire transfer|account balance|account statement|credit card|debit card|loan\w*|mortgage\w*|przelew\w*|wyci[aą]g\w*|kredyt\w*|po[zż]yczk\w*|kart[aęy]|saldo|konto|konta",
             r")\b|ธนาคาร|โรงพยาบาล|银行|医院",
+            // Not the end of an address such as `shop.hr`.
+            r"|(?:^|[^\w.@-])hr(?:\W|$)",
         ))
         .unwrap()
     });
-    PRIVATE.is_match(text) || detect_disallowed_content(text).is_some()
+    // A mail breaks its lines anywhere, also inside a phrase.
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    PRIVATE.is_match(&flat) || detect_disallowed_content(text).is_some()
 }
 
 /// Order numbers named as such in the text.
@@ -394,15 +479,28 @@ pub(crate) fn has_phrase(text: &str, needle: &str) -> bool {
     })
 }
 
-/// `ana@example.test`, `*@example.test`, a chat id or a name.
+/// The words and phrases of a route's `contains`, which has `|` between them.
+pub(crate) fn phrases(contains: &str) -> Vec<&str> {
+    contains.split('|').map(str::trim).filter(|phrase| !phrase.is_empty()).collect()
+}
+
+/// Whether one of those stands in `text`.
+pub(crate) fn has_any_phrase(text: &str, contains: &str) -> bool {
+    phrases(contains).into_iter().any(|phrase| has_phrase(text, phrase))
+}
+
+/// `ana@example.test`, `Ana <ana@example.test>`, `*@example.test`, a chat id or a name. The address of the sender
+/// decides, never what stands in the name beside it.
 pub(crate) fn sender_is(message: &Message, pattern: &str) -> bool {
-    let pattern = pattern.trim().to_lowercase();
-    match pattern.strip_prefix("*@") {
-        Some(domain) => message.sender_address.rsplit_once('@').is_some_and(|(_, own)| own == domain),
+    let wanted = address(pattern);
+    match wanted.strip_prefix("*@") {
+        Some(domain) => {
+            !domain.is_empty() && message.sender_address.rsplit_once('@').is_some_and(|(_, own)| own == domain)
+        }
         None => {
-            !pattern.is_empty()
-                && (message.sender_address == address(&pattern)
-                    || (!pattern.contains('@') && message.sender.to_lowercase() == pattern))
+            !wanted.is_empty()
+                && (message.sender_address == wanted
+                    || (!wanted.contains('@') && message.sender.trim().to_lowercase() == wanted))
         }
     }
 }
