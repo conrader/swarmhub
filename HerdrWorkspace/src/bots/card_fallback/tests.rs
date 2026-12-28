@@ -543,6 +543,25 @@ fn the_audit_reads_what_became_of_every_card() {
     ]);
     // The table itself refuses a hard-brake card that was put to the main bot.
     assert!(db.execute("UPDATE bot_card_fallbacks SET fallback_ms=1 WHERE bot='shop-id'", []).is_err());
+    assert_eq!(
+        classify(
+            "Should I accept the \"Welcome to Meta AI\" EU AI terms modal (without connecting apps) and run the read-only test with question (f) first?",
+            "Accept \"Continue\" and run test\nDrop the Meta AI test",
+            "",
+        ),
+        Class::Routine,
+        "live card #950 with 'Drop the Meta AI test' option must route as Routine"
+    );
+    assert_eq!(
+        classify("Accept the \"Welcome to Meta AI\" terms modal without connecting apps, only Google Calendar?", "Accept\nSkip", ""),
+        Class::Person("prod_secret_mutation"),
+        "review-84: exception clause with 'only' must not be treated as declined"
+    );
+    assert_eq!(
+        classify("Not connecting apps is impossible. Accept the terms modal?", "Accept\nSkip", ""),
+        Class::Person("legal_tax_or_hr"),
+        "review-84: subject-position negation must not excuse terms modal"
+    );
 }
 
 #[test]

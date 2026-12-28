@@ -423,7 +423,10 @@ fn declined(words: &[Token], verb: usize) -> Option<usize> {
         !matches!(
             word(words, end),
             "but" | "except" | "other" | "besides" | "beyond" | "apart" | "unless" | "until" | "first" | "yet"
-        )
+                | "only" | "just" | "merely" | "solely"
+                | "is" | "was" | "are" | "were" | "be" | "would" | "will" | "can" | "cannot" | "cant" | "could"
+                | "should" | "may" | "might" | "impossible" | "blocked" | "fails" | "failed"
+        ) && !words[end..].iter().any(|(_, said)| TURNS.contains(&said.as_str()))
     })
 }
 
@@ -480,18 +483,30 @@ impl Excused {
                         }
                     }
                     // Any other consent dialog may be the one that links an account.
-                    "consent" => named |= matches!(word(words, at + 1), "banner" | "banners"),
-                    "welcome" if word(words, at + 1) == "to" => {
+                    "consent" if first == at => named |= matches!(word(words, at + 1), "banner" | "banners"),
+                    "welcome" if first == at && word(words, at + 1) == "to" => {
                         named |= (at + 2..at + 12).any(|next| popup(words, next));
                     }
-                    "welcome" => named |= bounded && popup(words, at + 1),
+                    "welcome" if first == at => named |= bounded && popup(words, at + 1),
                     // Of steps, not of goods: "the order" and "a test order" stay with the person.
                     "order"
-                        if at > 1
+                        if first == at
+                            && at > 1
                             && matches!(word(words, at - 1), "which" | "what")
                             && word(words, at - 2) == "in" =>
                     {
                         out.push(words[at].0.clone());
+                    }
+                    // Canceling a read-only test/check ("Drop the Meta AI test") is not dropping data/tables.
+                    "drop" if first == at && bounded => {
+                        let tail = (at + 1..words.len().min(at + 6)).map(|i| word(words, i)).collect::<Vec<_>>();
+                        let ends_test = tail.iter().any(|w| matches!(*w, "test" | "tests" | "check" | "checks" | "probe" | "experiment"));
+                        let names_data = tail.iter().any(|w| {
+                            matches!(*w, "table" | "tables" | "database" | "databases" | "db" | "data" | "schema" | "column" | "index" | "row" | "rows" | "volume" | "file" | "files")
+                        });
+                        if ends_test && !names_data {
+                            out.push(words[at].0.clone());
+                        }
                     }
                     _ => {}
                 }
