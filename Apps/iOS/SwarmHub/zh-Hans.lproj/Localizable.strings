@@ -239,3 +239,4 @@
 "Always on for the main bot. It looks after the other bots." = "主机器人始终开启。它负责照看其他机器人。";
 "The heartbeat waits while this bot sleeps." = "此机器人休眠期间，心跳会暂停等待。";
 "Turn on “Takes initiative” to use the heartbeat." = "请打开“Takes initiative”以使用心跳。";
+"Mention a bot" = "提及机器人";

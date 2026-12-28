@@ -239,3 +239,4 @@
 "Always on for the main bot. It looks after the other bots." = "メインボットでは常にオンです。ほかのボットの面倒を見ます。";
 "The heartbeat waits while this bot sleeps." = "このボットがスリープしている間、ハートビートは待機します。";
 "Turn on “Takes initiative” to use the heartbeat." = "ハートビートを使うには「Takes initiative」をオンにしてください。";
+"Mention a bot" = "ボットをメンション";

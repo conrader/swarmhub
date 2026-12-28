@@ -20,6 +20,7 @@ struct ComposerTextBox: UIViewRepresentable {
         view.delegate = context.coordinator
         view.accessibilityIdentifier = identifier
         context.coordinator.text = $text
+        context.coordinator.box = box
         view.show(text)
         box.view = view
         return view
@@ -27,6 +28,7 @@ struct ComposerTextBox: UIViewRepresentable {
 
     func updateUIView(_ view: ComposerTextView, context: Context) {
         context.coordinator.text = $text
+        context.coordinator.box = box
         box.view = view
         view.prompt = placeholder
         if view.isEditable != context.environment.isEnabled { view.isEditable = context.environment.isEnabled }
@@ -41,32 +43,62 @@ struct ComposerTextBox: UIViewRepresentable {
 
     @MainActor final class Coordinator: NSObject, UITextViewDelegate {
         var text: Binding<String>?
+        var box: ComposerBox?
 
         func textViewDidChange(_ textView: UITextView) {
             guard let view = textView as? ComposerTextView else { return }
             if view.acceptChange(), text?.wrappedValue != view.shown { text?.wrappedValue = view.shown }
+            box?.readMention()
         }
+
+        func textViewDidChangeSelection(_ textView: UITextView) { box?.readMention() }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
             #if DEBUG
             (textView as? ComposerTextView)?.openCompositionForUITest()
             #endif
+            box?.readMention()
         }
+
+        func textViewDidEndEditing(_ textView: UITextView) { box?.endMention() }
     }
 }
 
-/// The chat's hold on its message box: SwiftUI state alone cannot end a dictation.
-@MainActor final class ComposerBox {
-    fileprivate(set) weak var view: ComposerTextView?
+/// The chat's hold on its message box: SwiftUI state alone cannot end a dictation, and does not know the caret.
+@MainActor @Observable final class ComposerBox {
+    @ObservationIgnored fileprivate(set) weak var view: ComposerTextView?
+    /// The `@name` being typed at the caret, while the box has the keyboard.
+    private(set) var mention: BotMention.Typed?
 
     /// The words on screen, with an open composition accepted as it stands.
     func settle() -> String? { view?.settle() }
 
     /// Empties the box now, and keeps a late result of the ended dictation from putting `sent` back.
-    func clear(sent: String) { view?.clear(sent: sent) }
+    func clear(sent: String) {
+        view?.clear(sent: sent)
+        endMention()
+    }
 
     /// Ends a dictation, so that a voice recording gets the microphone. The keyboard stays as it is.
     func endComposition() { view?.endComposition() }
+
+    /// Writes `@name ` in place of the mention being typed. The keyboard stays open.
+    func completeMention(with name: String) {
+        guard let view, let typed = view.typedMention else { return }
+        view.complete(typed, with: name)
+        // A longer name can begin with the chosen one. The choice is made, so nothing more is offered for it.
+        endMention()
+    }
+
+    fileprivate func readMention() {
+        guard let view, !view.writing else { return }
+        let typed = view.typedMention
+        if mention != typed { mention = typed }
+    }
+
+    fileprivate func endMention() {
+        if mention != nil { mention = nil }
+    }
 }
 
 final class ComposerTextView: UITextView {
@@ -74,7 +106,7 @@ final class ComposerTextView: UITextView {
     private(set) var shown = ""
     private var echo: SentTextEcho?
     /// True while the app itself changes the text: ending a composition reports the old words as typing.
-    private var writing = false
+    fileprivate private(set) var writing = false
     private let placeholderLabel = UILabel()
     /// Takes the keyboard for a moment, so it stays open while the dictation or correction of this box ends.
     private let parking = UITextView(frame: .zero)
@@ -155,6 +187,23 @@ final class ComposerTextView: UITextView {
         shown = next
         textChanged()
         return true
+    }
+
+    /// The `@name` that ends at the caret. Nothing is typed while words are selected.
+    var typedMention: BotMention.Typed? {
+        let selected = selectedRange
+        guard selected.length == 0 else { return nil }
+        let compositionEnd = markedTextRange.map { offset(from: beginningOfDocument, to: $0.end) }
+        return BotMention.typed(in: text ?? "", caret: selected.location, compositionEnd: compositionEnd)
+    }
+
+    func complete(_ typed: BotMention.Typed, with name: String) {
+        let done = BotMention.complete(typed, with: name)
+        write(done.text)
+        selectedRange = NSRange(location: done.caret, length: 0)
+        scrollRangeToVisible(selectedRange)
+        // The text view reports only the person's own changes. The draft has to take this one too.
+        delegate?.textViewDidChange?(self)
     }
 
     /// Pasting the sent words again is the person's choice.

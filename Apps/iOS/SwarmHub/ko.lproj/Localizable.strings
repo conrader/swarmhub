@@ -239,3 +239,4 @@
 "Always on for the main bot. It looks after the other bots." = "메인 봇은 항상 켜져 있습니다. 다른 봇들을 돌봅니다.";
 "The heartbeat waits while this bot sleeps." = "이 봇이 잠자는 동안 하트비트는 대기합니다.";
 "Turn on “Takes initiative” to use the heartbeat." = "하트비트를 사용하려면 ‘Takes initiative’를 켜세요.";
+"Mention a bot" = "봇 멘션하기";

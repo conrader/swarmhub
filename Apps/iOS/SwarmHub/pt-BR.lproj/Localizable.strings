@@ -239,3 +239,4 @@
 "Always on for the main bot. It looks after the other bots." = "Sempre ativo para o bot principal. Ele cuida dos outros bots.";
 "The heartbeat waits while this bot sleeps." = "O heartbeat espera enquanto este bot dorme.";
 "Turn on “Takes initiative” to use the heartbeat." = "Ative “Takes initiative” para usar o heartbeat.";
+"Mention a bot" = "Mencionar um bot";

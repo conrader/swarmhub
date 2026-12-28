@@ -239,3 +239,4 @@
 "Always on for the main bot. It looks after the other bots." = "Altijd aan voor de hoofdbot. Die let op de andere bots.";
 "The heartbeat waits while this bot sleeps." = "De heartbeat wacht zolang deze bot slaapt.";
 "Turn on “Takes initiative” to use the heartbeat." = "Zet ‘Takes initiative’ aan om de heartbeat te gebruiken.";
+"Mention a bot" = "Een bot vermelden";

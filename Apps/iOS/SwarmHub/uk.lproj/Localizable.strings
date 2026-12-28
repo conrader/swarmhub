@@ -239,3 +239,4 @@
 "Always on for the main bot. It looks after the other bots." = "Завжди ввімкнено для головного бота. Він дбає про інших ботів.";
 "The heartbeat waits while this bot sleeps." = "Heartbeat чекає, поки цей бот спить.";
 "Turn on “Takes initiative” to use the heartbeat." = "Увімкніть «Takes initiative», щоб користуватися heartbeat.";
+"Mention a bot" = "Згадати бота";
