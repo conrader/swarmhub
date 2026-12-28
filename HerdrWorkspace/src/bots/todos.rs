@@ -20,6 +20,12 @@ const ROLLUP_DETAIL_SUFFIX: &str =
     "; start with security, payments and production; reopen what is still broken";
 const CLEANUP_SETTLE_MS: i64 = 60_000;
 const CLEANUP_TODO_ID: i64 = 0;
+/// An `in_progress` Todo without any change for this long is flagged in every list its bot reads.
+pub(crate) const STALE_IN_PROGRESS_MS: i64 = 24 * 60 * 60 * 1_000;
+/// Marks the release check in `bot_todo_nudges`, as `CLEANUP_TODO_ID` marks the daily cleanup.
+const RELEASE_TODO_ID: i64 = -1;
+const RELEASE_VERSION_KEY: &str = "todo_release_version";
+const RELEASE_SHOWN: usize = 12;
 const CLEANUP_LEAD: &str = "Daily Todo cleanup:";
 const CLEANUP_PROMPT: &str = "[From SwarmHub] Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state). Mark completed or shipped items todo_done, todo_dismiss superseded, duplicate, or obsolete items with a reason, todo_wait items that wait for a person, a date, another Todo or an event, resolve any legacy in_review items that waited on person approval (verify and todo_done, todo_start to rework, or todo_review naming another bot, Jarvis, or a review helper), and keep only genuinely active work.";
 pub(crate) const DONE_PER_BOT_LIMIT: i64 = 50;
@@ -1117,6 +1123,8 @@ fn open_filtered(
            )
            AND t.status IN ('failed', 'in_review', 'in_progress', 'queued')
          ORDER BY
+           -- What the person asked for stays inside the row limit of the bot's own lists.
+           CASE WHEN NOT ?3 AND t.source = 'bot' AND t.external_ref LIKE 'journal:%' THEN 0 ELSE 1 END,
            CASE t.status
              WHEN 'failed' THEN 0
              WHEN 'in_review' THEN 1
@@ -1135,6 +1143,58 @@ fn open_filtered(
     hydrate_many(db, &mut todos)?;
     todos.sort_by_key(|todo| todo.waiting.is_some());
     Ok(todos)
+}
+
+/// How a request of the person stands that its bot must see before its other work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PersonRequest {
+    /// A reply is recorded for exactly this message. A later reply that only may cover it does not count.
+    pub answered: bool,
+    /// The message is known to have reached the bot.
+    pub delivered: bool,
+}
+
+/// The open Todos made from the person's own messages (`journal:<task>`) that have no recorded answer or
+/// changed in the last day, and those another message of the person was added to in the last day.
+pub(super) fn person_requests(
+    db: &Connection,
+    bot: &str,
+    now_ms: i64,
+) -> rusqlite::Result<HashMap<i64, PersonRequest>> {
+    let recent = now_ms.saturating_sub(STALE_IN_PROGRESS_MS);
+    db.prepare_cached(
+        "WITH own AS (
+             SELECT t.id, t.updated_ms, CAST(substr(t.external_ref, 9) AS INTEGER) AS task
+             FROM bot_todos t
+             WHERE t.bot = ?1 AND t.source = 'bot' AND t.external_ref LIKE 'journal:%'
+               AND t.status NOT IN ('done', 'dismissed')
+         ), asked AS (
+             SELECT own.id, own.updated_ms,
+                    EXISTS (SELECT 1 FROM journal_reply_links l WHERE l.task_id = own.task)
+                    OR EXISTS (SELECT 1 FROM task_reply_receipts r WHERE r.task = own.task)
+                    OR EXISTS (SELECT 1 FROM journal a WHERE a.answers_task = own.task
+                                 AND a.kind = 'reply' AND a.state = 'received') AS answered,
+                    coalesce((SELECT j.state = 'sent' FROM journal j WHERE j.id = own.task), 0) AS delivered
+             FROM own
+         )
+         SELECT id, answered, delivered FROM asked WHERE NOT answered OR updated_ms > ?2
+         UNION ALL
+         SELECT t.id, 1, 1 FROM bot_todos t
+         WHERE t.bot = ?1 AND t.source IN ('user', 'bot') AND t.status NOT IN ('done', 'dismissed')
+           AND t.updated_ms > ?2 AND instr(coalesce(t.detail, ''), 'Follow-up [journal:') > 0
+           AND t.id NOT IN (SELECT id FROM own)",
+    )?
+    .query_map(params![bot, recent], |r| {
+        Ok((r.get(0)?, PersonRequest { answered: r.get(1)?, delivered: r.get(2)? }))
+    })?
+    .collect()
+}
+
+/// Why an `in_progress` Todo is flagged: nobody changed it for `STALE_IN_PROGRESS_MS`.
+pub(super) fn stale_note(todo: &BotTodo, now_ms: i64) -> Option<String> {
+    (todo.status == "in_progress" && now_ms.saturating_sub(todo.updated_ms) >= STALE_IN_PROGRESS_MS).then(|| {
+        format!("[untouched {}]", super::todo_autotrack::format_age(now_ms, todo.updated_ms))
+    })
 }
 
 /// Includes open todos, their visible plan context, and recent completions up to the fleet limit.
@@ -1229,6 +1289,7 @@ fn grouped_todos(
 
 /// Formats open user, bot, and passive external mirrored tasks for the CLI and MCP.
 pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> {
+    let now_ms = crate::history::now();
     let mut items = grouped_todos(db, Some(&bot.id), None, LIST_TEXT_LIMIT + 1)?;
     let truncated = items.len() > LIST_TEXT_LIMIT as usize;
     items.truncate(LIST_TEXT_LIMIT as usize);
@@ -1238,7 +1299,7 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         after.push(format!("Waiting ({}), not open work:", waiting.len()));
         after.extend(waiting.iter().map(|todo| format!("  {}", super::todo_waits::line(todo, &todo.title))));
     }
-    let dismissed = super::todo_waits::dismissed_lines(db, &bot.id, crate::history::now())?;
+    let dismissed = super::todo_waits::dismissed_lines(db, &bot.id, now_ms)?;
     if !dismissed.is_empty() {
         after.push("Dismissed in the last 24 h:".into());
         after.extend(dismissed);
@@ -1271,6 +1332,7 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         children: &BTreeMap<Option<i64>, Vec<&BotTodo>>,
         progress: &BTreeMap<i64, (usize, usize)>,
         legacy_review_ids: &HashSet<i64>,
+        now_ms: i64,
         lines: &mut Vec<String>,
     ) {
         let status = match todo.status.as_str() {
@@ -1318,9 +1380,14 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         {
             line.push_str(&format!(" ({url})"));
         }
+        if todo.source != "external"
+            && let Some(note) = stale_note(todo, now_ms)
+        {
+            line.push_str(&format!(" {note}"));
+        }
         lines.push(line);
         for child in nested {
-            render(child, depth + 1, children, progress, legacy_review_ids, lines);
+            render(child, depth + 1, children, progress, legacy_review_ids, now_ms, lines);
         }
     }
     let mut legacy_review_ids = HashSet::new();
@@ -1338,7 +1405,16 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         }
     }
     for todo in children.get(&None).into_iter().flatten() {
-        render(todo, 0, &children, &progress, &legacy_review_ids, &mut lines);
+        render(todo, 0, &children, &progress, &legacy_review_ids, now_ms, &mut lines);
+    }
+    let stale = items
+        .iter()
+        .filter(|todo| todo.source != "external" && stale_note(todo, now_ms).is_some())
+        .count();
+    if stale > 0 {
+        lines.push(format!(
+            "{stale} in_progress for over 24 h without a change (marked [untouched]): check each against the real state, then todo_done, todo_wait, todo_dismiss or continue it."
+        ));
     }
     lines.extend(after);
     if truncated {
@@ -4410,7 +4486,7 @@ pub(crate) fn reconcile_gone_helpers(
 }
 
 /// Candidate actionable leaf ids in priority order: `in_progress` first, then unblocked `queued`,
-/// each ordered by `sort_order, id`. Open children still own the work.
+/// the person's own requests first, then by `sort_order, id`. Open children still own the work.
 /// Only local (`user` / `bot`) todos are dispatchable; `helper` and passive `external` mirrors are excluded.
 fn actionable_candidates(db: &Connection, bot: &str) -> rusqlite::Result<Vec<(i64, String)>> {
     db.prepare_cached(
@@ -4431,7 +4507,10 @@ fn actionable_candidates(db: &Connection, bot: &str) -> rusqlite::Result<Vec<(i6
                WHERE d.todo_id=t.id AND p.status NOT IN ('done','dismissed')))
            AND NOT EXISTS (SELECT 1 FROM bot_todos c WHERE c.bot=t.bot AND c.parent_id=t.id
                AND c.source IN ('user','bot') AND c.status NOT IN ('done','dismissed'))
-         ORDER BY t.status='queued',t.sort_order,t.id",
+         ORDER BY t.status='queued',
+           -- The first one is the only one a bot is woken for, so an old untouched Todo must not hide these.
+           CASE WHEN t.source='bot' AND t.external_ref LIKE 'journal:%' THEN 0 ELSE 1 END,
+           t.sort_order,t.id",
     )?
     .query_map([bot], |r| Ok((r.get(0)?, r.get(1)?)))?
     .collect()
@@ -4906,6 +4985,125 @@ fn prompt(db: &Connection, todo: &BotTodo, include_cleanup: bool) -> rusqlite::R
     Ok(text)
 }
 
+fn release_check_key(bot: &str) -> String {
+    format!("todo_release_check:{bot}")
+}
+
+fn saved_state(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    db.prepare_cached("SELECT value FROM bot_state WHERE key=?1")?
+        .query_row([key], |r| r.get(0))
+        .optional()
+}
+
+/// Whether a text speaks of a release, an upgrade or a version, in English or Polish.
+fn mentions_release(text: &str) -> bool {
+    const WORDS: [&str; 10] = [
+        "release", "upgrade", "deploy", "rollout", "roll out", "next version", "wydani", "aktualizacj", "wdroż", "wdroz",
+    ];
+    let lower = text.to_lowercase();
+    WORDS.iter().any(|word| lower.contains(word))
+        || lower.split(|c: char| !(c.is_ascii_digit() || c == '.')).any(|part| {
+            let numbers: Vec<&str> = part.trim_matches('.').split('.').collect();
+            numbers.len() == 3 && numbers.iter().all(|n| (1..=3).contains(&n.len()))
+        })
+}
+
+/// The Todos a new server version may have settled: work that speaks of a release or was not changed for a
+/// day, and those that wait for a release.
+fn release_todos(db: &Connection, bot: &str, now_ms: i64) -> rusqlite::Result<Vec<BotTodo>> {
+    let mut todos = open_local(db, bot, LIST_TEXT_LIMIT)?;
+    todos.retain(|todo| match &todo.waiting {
+        Some(wait) => mentions_release(&wait.what),
+        None => {
+            todo.status == "in_progress"
+                && matches!(todo.source.as_str(), "user" | "bot")
+                && (stale_note(todo, now_ms).is_some()
+                    || mentions_release(&todo.title)
+                    || todo.detail.as_deref().is_some_and(mentions_release))
+        }
+    });
+    Ok(todos)
+}
+
+fn release_prompt(from: &str, version: &str, todos: &[BotTodo]) -> String {
+    let mut text = format!(
+        "{} Release check: the SwarmHub server was upgraded from {from} to {version}. These open Todos speak of a release or had no change for over 24 h:",
+        super::notes::SERVER_LEAD
+    );
+    for todo in todos.iter().take(RELEASE_SHOWN) {
+        text.push_str(&format!(
+            "\n- #todo-{} [{}] {}",
+            todo.id,
+            todo.status,
+            super::rotation::clip_bytes(&collapse_line(&todo.title, TITLE_MAX_CHARS), 120)
+        ));
+    }
+    if todos.len() > RELEASE_SHOWN {
+        text.push_str(&format!("\n- {} more in todo_list", todos.len() - RELEASE_SHOWN));
+    }
+    text.push_str(
+        "\nCheck each against the running version and the real state (commits, live behavior). Shipped and verified: \
+        todo_done. Still waiting: todo_wait with what for and the next check date. Obsolete: todo_dismiss with a \
+        reason. Otherwise continue it.",
+    );
+    text
+}
+
+/// Notices a newer server version once and leaves a release check for every bot with Todos it may have settled.
+/// The first version seen is only noted. An older one never counts, so going back and forth wakes nobody.
+fn note_release(ctx: &super::Ctx<'_>, version: &str) -> rusqlite::Result<usize> {
+    let known = saved_state(ctx.db, RELEASE_VERSION_KEY)?;
+    if known.as_deref().is_some_and(|known| !crate::update::newer(version, known)) {
+        return Ok(0);
+    }
+    ctx.db.execute(
+        "INSERT INTO bot_state(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![RELEASE_VERSION_KEY, version],
+    )?;
+    let Some(known) = known else {
+        return Ok(0);
+    };
+    let bots = ctx
+        .db
+        .prepare_cached("SELECT id FROM bots WHERE removed_ms IS NULL")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut noted = 0;
+    for bot in bots {
+        if release_todos(ctx.db, &bot, ctx.now)?.is_empty() {
+            continue;
+        }
+        // One that still waits for an earlier check hears of both upgrades at once.
+        noted += ctx.db.execute(
+            "INSERT OR IGNORE INTO bot_state(key, value) VALUES (?1, ?2)",
+            params![release_check_key(&bot), known],
+        )?;
+    }
+    Ok(noted)
+}
+
+/// Takes back the Todo of a person's message that ended as not sent: the bot never saw it, and the person is
+/// told so and sends it again. Queued messages can end this way long after their Todo was made.
+fn drop_unsent_person_todos(db: &Connection) -> rusqlite::Result<usize> {
+    let unsent = db
+        .prepare_cached(
+            "SELECT t.bot, j.id FROM bot_todos t
+             JOIN journal j ON j.id = CAST(substr(t.external_ref, 9) AS INTEGER)
+             WHERE t.status = 'in_progress' AND t.source = 'bot' AND t.external_ref LIKE 'journal:%'
+               AND t.created_ms = t.updated_ms AND j.kind = 'task' AND j.state = 'not_sent'
+               AND NOT EXISTS (SELECT 1 FROM person_pending p
+                               WHERE p.task = j.id AND p.state IN ('pending', 'delivering'))",
+        )?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut dropped = 0;
+    for (bot, task) in unsent {
+        dropped += super::todo_autotrack::rollback_person_task(db, &bot, task)?;
+    }
+    Ok(dropped)
+}
+
 /// A queued prompt may become obsolete while a terminal starts.
 pub(crate) fn delivery_ready(db: &Connection, outbox: i64) -> rusqlite::Result<bool> {
     delivery_ready_at(db, outbox, crate::history::now())
@@ -4936,6 +5134,14 @@ pub(crate) fn delivery_ready_at(db: &Connection, outbox: i64, now: i64) -> rusql
             && last_cleanup_ms(db, &bot)? == seen
             && queued == CLEANUP_PROMPT);
     }
+    if id == RELEASE_TODO_ID {
+        let Some(from) = saved_state(db, &release_check_key(&bot))? else {
+            return Ok(false);
+        };
+        let version = saved_state(db, RELEASE_VERSION_KEY)?.unwrap_or_default();
+        let todos = release_todos(db, &bot, now)?;
+        return Ok(!user_wake && !todos.is_empty() && queued == release_prompt(&from, &version, &todos));
+    }
     if select_head(db, &bot, now, user_wake)? != Some(id) {
         return Ok(false);
     }
@@ -4963,7 +5169,9 @@ pub(super) fn delivered(db: &Connection, outbox: i64) -> rusqlite::Result<()> {
         })
         .optional()?
     {
-        if todo_id != CLEANUP_TODO_ID {
+        if todo_id == RELEASE_TODO_ID {
+            db.execute("DELETE FROM bot_state WHERE key=?1", [release_check_key(&bot)])?;
+        } else if todo_id != CLEANUP_TODO_ID {
             db.execute(
                 "DELETE FROM bot_todo_wakes WHERE bot=?1 AND user_wake_ms<=?2",
                 params![bot, at],
@@ -5079,8 +5287,14 @@ fn next_count(
 /// Called last in the desk's immediate transaction. The outbox check and
 /// receipt commit together, including across simultaneous desk ticks.
 pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
+    advance_as(ctx, crate::update::VERSION)
+}
+
+fn advance_as(ctx: &super::Ctx<'_>, version: &str) -> rusqlite::Result<usize> {
     let db = ctx.db;
     super::todo_waits::bring_back(ctx)?;
+    drop_unsent_person_todos(db)?;
+    note_release(ctx, version)?;
     let last_sweep: i64 = db
         .prepare_cached("SELECT value FROM bot_state WHERE key = ?1")?
         .query_row([STALE_HELPER_SWEEP_STATE_KEY], |r| r.get::<_, String>(0))
@@ -5126,7 +5340,8 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
                     ORDER BY id DESC LIMIT 1),0) AS activity
          FROM bots b LEFT JOIN bot_todo_wakes w ON w.bot=b.id
          WHERE b.removed_ms IS NULL AND NOT b.sleeping AND b.takes_initiative AND b.takes_messages
-           AND (w.bot IS NOT NULL OR EXISTS (SELECT 1 FROM bot_todos WHERE bot=b.id
+           AND (w.bot IS NOT NULL OR EXISTS (SELECT 1 FROM bot_state s WHERE s.key='todo_release_check:'||b.id)
+             OR EXISTS (SELECT 1 FROM bot_todos WHERE bot=b.id
                 AND status IN ('queued','in_progress','in_review','failed') AND source IN ('user','bot')
                 AND NOT EXISTS (
                     SELECT 1 FROM bot_todo_cleanup_added a
@@ -5137,9 +5352,37 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
     )?;
     let mut posted = 0;
     for row in candidates.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))? {
-        let (bot, requested, activity) = row?;
+        let (bot, requested, activity): (String, bool, i64) = row?;
         let last_cleanup = last_cleanup_ms(db, &bot)?;
         let due_cleanup = ctx.now.saturating_sub(last_cleanup) >= CLEANUP_INTERVAL_MS;
+        if !requested && let Some(from) = saved_state(db, &release_check_key(&bot))? {
+            let todos = release_todos(db, &bot, ctx.now)?;
+            if todos.is_empty() {
+                db.execute("DELETE FROM bot_state WHERE key=?1", [release_check_key(&bot)])?;
+            } else if (activity == 0 || ctx.now - activity >= CLEANUP_SETTLE_MS) && available(db, &bot, None)? {
+                // An older server that runs again for a while does not change what is told.
+                let version = saved_state(db, RELEASE_VERSION_KEY)?.unwrap_or_default();
+                let outbox = super::rules::post(
+                    ctx,
+                    super::rules::Post {
+                        bot: &bot,
+                        text: &release_prompt(&from, &version, &todos),
+                        cause: "notice",
+                        ..Default::default()
+                    },
+                )?;
+                db.execute(
+                    "INSERT INTO bot_todo_nudges(outbox,bot,todo_id,seen_updated_ms,last_nudged_ms,nudge_count)
+                     VALUES (?1,?2,?3,0,?4,0)",
+                    params![outbox, bot, RELEASE_TODO_ID, ctx.now],
+                )?;
+                posted += 1;
+                if posted + recent == 2 {
+                    break;
+                }
+                continue;
+            }
+        }
         if let Some(id) = select_head(db, &bot, ctx.now, requested)? {
             if let Some(todo) = one(db, &bot, id)?
                 && let Some(count) = next_count(ctx, &todo, activity, requested)?
@@ -6871,6 +7114,122 @@ mod tests {
                    DONE_PER_BOT_LIMIT + 1);
         assert_eq!(fleet.iter().filter(|todo| todo.title == "Standalone").count() as i64,
                    DONE_PER_BOT_LIMIT);
+    }
+
+    #[test]
+    fn todo_list_flags_in_progress_work_nobody_touched_for_a_day() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let now = crate::history::now();
+        let day_old = now - STALE_IN_PROGRESS_MS - 60_000;
+        let add = |title: &str, status: &str, at: i64| {
+            create(&db, "alpha", title, status, "bot", None, at).unwrap().unwrap().id
+        };
+        let fresh = add("Fresh work", "in_progress", now);
+        let old = add("Old work", "in_progress", day_old);
+        let planned = add("Old plan", "queued", day_old);
+        let bot = super::super::one(&db, "alpha").unwrap().unwrap();
+        let list = list_text(&db, &bot).unwrap();
+        let lines: Vec<&str> = list.lines().collect();
+        assert!(lines.contains(&format!("#todo-{fresh} [in_progress] Fresh work").as_str()), "{list}");
+        assert!(lines.contains(&format!("#todo-{old} [in_progress] Old work [untouched 1d]").as_str()), "{list}");
+        assert!(lines.contains(&format!("#todo-{planned} [ready] Old plan").as_str()), "{list}");
+        assert!(list.contains("1 in_progress for over 24 h without a change"), "{list}");
+    }
+
+    #[test]
+    fn a_request_of_the_person_is_nudged_before_an_older_untouched_todo() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let old = create(&db, "alpha", "Old backlog", "in_progress", "bot", None, 1000).unwrap().unwrap();
+        db.execute(
+            "INSERT INTO bot_todos(bot, title, status, source, created_ms, updated_ms, sort_order, external_ref)
+             VALUES ('alpha', 'Fix the login', 'in_progress', 'bot', 2000, 2000, 99, 'journal:7')",
+            [],
+        )
+        .unwrap();
+        let asked = db.last_insert_rowid();
+        assert_eq!(head(&db, "alpha").unwrap(), Some(asked));
+        transition(&db, "alpha", asked, "done", None, None, 3000).unwrap().unwrap().unwrap();
+        assert_eq!(head(&db, "alpha").unwrap(), Some(old.id));
+    }
+
+    #[test]
+    fn the_todo_of_a_message_that_was_never_sent_is_taken_back() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let ask = |text: &str, state: &str| -> i64 {
+            let task: i64 = db
+                .query_row(
+                    "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, at_ms)
+                     VALUES ('core', 't1', 42, 'alpha-1', 'task', ?1, ?2, 1000) RETURNING id",
+                    params![state, text],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            super::super::todo_autotrack::track_person_task(&db, "alpha", task, text, 1000).unwrap().unwrap().0
+        };
+        let expired = ask("Fix the login button in the Mac app", "not_sent");
+        let waiting = ask("Send the invoice report to the accountant", "pending");
+        let unsure = ask("Rename the beta channel", "start_not_observed");
+        assert_eq!(drop_unsent_person_todos(&db).unwrap(), 1);
+        assert!(one(&db, "alpha", expired).unwrap().is_none());
+        for kept in [waiting, unsure] {
+            assert_eq!(one(&db, "alpha", kept).unwrap().unwrap().status, "in_progress");
+        }
+        assert_eq!(drop_unsent_person_todos(&db).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_new_server_version_wakes_once_the_bots_whose_todos_it_may_settle() {
+        const AT: i64 = 10 * 24 * 60 * 60 * 1_000;
+        let (_dir, history) = setup();
+        let set = crate::bots::Settings::default();
+        let add = |bot: &str, title: &str| {
+            create(&history.db().unwrap(), bot, title, "in_progress", "bot", None, AT).unwrap().unwrap().id
+        };
+        let shipped = add("alpha", "Footer fix is merged, waits for release 0.2.180");
+        add("beta", "Write the minutes");
+        let note = |version: &str| {
+            crate::bots::testing::at(&history, AT, &set, |ctx| note_release(ctx, version))
+        };
+        assert_eq!(note("0.2.179"), 0, "the first version seen is only noted");
+        assert_eq!(note("0.2.178"), 0, "an older server is no upgrade");
+        let run = |now: i64| crate::bots::testing::at(&history, now, &set, |ctx| advance_as(ctx, "0.2.180"));
+        let checks = || -> Vec<(i64, String, String)> {
+            history
+                .db()
+                .unwrap()
+                .prepare("SELECT id, bot, text FROM bot_outbox WHERE text LIKE '%Release check:%'")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        run(AT + 1_000);
+        let told = checks();
+        assert_eq!(told.len(), 1, "{told:?}");
+        let (outbox, bot, text) = &told[0];
+        assert_eq!(bot, "alpha");
+        assert!(text.contains("upgraded from 0.2.179 to 0.2.180"), "{text}");
+        assert!(text.contains(&format!("#todo-{shipped} [in_progress] Footer fix")), "{text}");
+        assert!(delivery_ready_at(&history.db().unwrap(), *outbox, AT + 2_000).unwrap());
+
+        crate::bots::testing::at(&history, AT + 3_000, &set, |ctx| crate::bots::rules::typed(ctx, *outbox));
+        assert_eq!(saved_state(&history.db().unwrap(), &release_check_key("alpha")).unwrap(), None);
+        run(AT + 10 * 60_000);
+        assert_eq!(checks().len(), 1, "one check per upgrade");
+    }
+
+    #[test]
+    fn release_words_and_versions_are_recognized_in_both_languages() {
+        for text in ["Waits for the next release", "Czeka na wydanie", "Po wdrożeniu sprawdzić", "Shipped in 0.2.179?"] {
+            assert!(mentions_release(text), "{text}");
+        }
+        for text in ["Write the minutes", "Call 192.168.1.20", "Meeting on 28.12.2026", "Version one"] {
+            assert!(!mentions_release(text), "{text}");
+        }
     }
 
     #[test]

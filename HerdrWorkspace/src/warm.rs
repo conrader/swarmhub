@@ -723,10 +723,9 @@ async fn send_prompt(
 ) -> Result<Delivery, Failure> {
     let guard_state = if matches!(wait, Wait::BotMessage { .. })
         && agent.status.as_ref().is_some_and(|s| s.state == "idle") { Some("idle") } else { None };
-    let prompt = crate::bots::with_live_todos_for_session(
+    let prompt = crate::bots::with_live_todos_for_task(
         &w.history,
         agent.display_name(),
-        Some((&agent.address, agent.created_ms)),
         record,
         prompt,
     );
@@ -885,10 +884,9 @@ pub(crate) async fn send_completion(
     } else {
         prompt
     };
-    let prompt = crate::bots::with_live_todos_for_session(
+    let prompt = crate::bots::with_live_todos_for_task(
         &w.history,
         agent.display_name(),
-        Some((&agent.address, agent.created_ms)),
         Some(record),
         prompt,
     );
