@@ -1257,6 +1257,82 @@
    }
   },
   {
+   "name": "browser_fill_vault_card",
+   "description": "Fill a payment card from SwarmHub Vault into the visible card form (also inside payment iframes) for one purchase. You never see the card. First go to the card form and check the merchant and the total yourself. The first call asks the person to approve this purchase and fills nothing: end your turn, you are woken with the decision. When approved, call it again with exactly the same arguments; it fills once. Then check the total again and press Pay once. Never type, ask for or read card details yourself. Do not run browser_evaluate on the payment page.",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "vault_name": {
+      "type": "string",
+      "description": "The card's name in Vault."
+     },
+     "merchant": {
+      "type": "string",
+      "maxLength": 80,
+      "description": "Who is paid, as the page names it."
+     },
+     "amount": {
+      "type": "string",
+      "description": "The total to pay as the page shows it, for example 129.90. No currency or thousands separators."
+     },
+     "currency": {
+      "type": "string",
+      "description": "Three-letter code, for example PLN."
+     },
+     "description": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "What is bought, in a few words for the person."
+     },
+     "tab_index": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional 0-based tab index (defaults to the tab in front)."
+     },
+     "targets": {
+      "type": "object",
+      "description": "Optional, only when the tool says a field is unclear: CSS selector, id or name per field.",
+      "properties": {
+       "number": {
+        "type": "string"
+       },
+       "exp": {
+        "type": "string"
+       },
+       "exp_month": {
+        "type": "string"
+       },
+       "exp_year": {
+        "type": "string"
+       },
+       "cvc": {
+        "type": "string"
+       },
+       "name": {
+        "type": "string"
+       }
+      },
+      "additionalProperties": false
+     }
+    },
+    "required": [
+     "vault_name",
+     "merchant",
+     "amount",
+     "currency",
+     "description"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "Fill a payment card for one approved purchase",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "openWorldHint": true
+   }
+  },
+  {
    "name": "browser_narrate",
    "description": "Show a concise status pill inside the Browser Box describing the current atomic step or form goal you are working on (for example, 'Signing into Google Cloud Console' or 'Filling OAuth consent screen'). Call when starting a meaningful step or form rather than on every individual click.",
    "inputSchema": {

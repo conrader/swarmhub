@@ -8,6 +8,7 @@
     "chrome://settings/autofill/*"
   ],
   "PasswordManagerEnabled": true,
+  "AutofillCreditCardEnabled": false,
   "BrowserSignin": 0,
   "DownloadDirectory": "/files",
   "PromptForDownloadLocation": false

@@ -181,6 +181,17 @@ pub(super) fn authorized(
     Ok(item.verify(vault)?.then_some(item.entry))
 }
 
+/// The card a bot may ask the person to use for a purchase. It is never a yes to one.
+pub(super) fn may_ask(db: &Connection, vault: &Vault, bot: &str, name: &str) -> Result<Option<Stored>, StoreError> {
+    let item = db
+        .query_row(&format!("{SELECT} AND g.bot=?1 AND g.name=?2"), [bot, name], candidate)
+        .optional()?;
+    let Some(item) = item.filter(|item| item.entry.kind == Kind::Card && item.bot == bot) else {
+        return Ok(None);
+    };
+    Ok(item.verify(vault)?.then_some(item.entry))
+}
+
 pub(super) fn remove(db: &Connection, vault: &Vault, id: &str) -> Result<(String, String), StoreError> {
     let item = db.query_row(&format!("{SELECT} AND g.id=?1"), [id], candidate)?;
     if !item.verify(vault)? {

@@ -31,7 +31,7 @@ mod grants;
 mod grant_keys;
 mod session_key;
 pub(crate) mod workload;
-pub(crate) use requests::{NOTE, SESSION_ENV, USAGE, cli, listen};
+pub(crate) use requests::{NOTE, Order, Purchase, SESSION_ENV, USAGE, cli, listen};
 
 pub(crate) const KEY_FILE: &str = "SWARMHUB_VAULT_KEY_FILE";
 
@@ -713,7 +713,7 @@ impl Kind {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Stored {
     id: String,
     name: String,

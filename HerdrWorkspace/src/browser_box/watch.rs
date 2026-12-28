@@ -580,6 +580,7 @@ pub(crate) fn redact_notice_text(
     text: String,
     fallback: &str,
 ) -> String {
+    let text = super::card_guard::mask_text(data, bot, &text);
     let mut redact_secrets = secrets::load(data, bot);
     redact_secrets.extend(keys::sensitive_strings(data, bot));
     let redacted = if redact_secrets.is_empty() {

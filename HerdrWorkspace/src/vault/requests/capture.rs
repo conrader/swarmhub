@@ -112,6 +112,7 @@ impl Desk {
                 proposal: false,
                 can_allow_permanently: true,
                 capture: Some(Card { made_by: order.maker.name.clone(), host: host.into() }),
+                purchase: None,
             },
             owner: Some(order.user.id.clone()),
             expires: at + CAPTURE_MS,
@@ -146,7 +147,7 @@ impl Desk {
                 record.expires = at + ONCE_MS;
                 return Ok(name);
             }
-            Action::AcceptProposal => return Err(STALE),
+            Action::AcceptProposal | Action::ApprovePurchase => return Err(STALE),
             Action::Save => (format!("one command within {} minutes", ONCE_MS / 60_000), Some((ONCE_MS, 1))),
             Action::AllowRepeated => (
                 format!("up to {REUSABLE_USES} commands within {} minutes", REUSABLE_MS / 60_000),

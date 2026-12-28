@@ -1,4 +1,4 @@
-// Keeps the values of password, one-time-code and card-security-code fields out of tool results.
+// Keeps the values of password, one-time-code and payment-card fields out of tool results.
 //
 // Two layers:
 //   1. Playwright reads field values for its snapshots in its own isolated world of each frame. The CDP
@@ -33,6 +33,9 @@ function protectWorld(MASK, REPORT) {
   ]);
   const PASSWORD_CJK = /密码|密碼|パスワード|비밀번호/;
   const CARD = / (cvv2?|cvc2?|csc|cvn|card verification( \S+)?|card security( \S+)?|prüfziffer|kartenprüfnummer) /;
+  // The rest of a payment card: number, expiry date and the name on it.
+  const PAYMENT =
+    / (card ?(number|no|num)|cc ?(number|num|no|exp|name)|nume?r karty|nr karty|kartennummer|expir\S*( date)?|exp (date|month|year)|valid (thru|until)|data ważności|termin ważności|ważna do|ablaufdatum|gültig bis|name on card|card ?holder( name)?|posiadacz\S* karty|karteninhaber\S*) /;
   const CODE =
     / (otp|totp|2fa|mfa|one time (pass)?code|one time password|onetimecode|(verification|verify|security|auth|authentication|authenticator|sms|login|2fa) code|einmalcode|bestätigungscode|kod sms) /;
   const kinds = new WeakMap(); // Every field that was ever protected stays protected.
@@ -64,13 +67,13 @@ function protectWorld(MASK, REPORT) {
     const complete = String(el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
     if (complete.includes("current-password") || complete.includes("new-password")) return "password";
     if (complete.includes("one-time-code")) return "code";
-    if (complete.includes("cc-csc")) return "card";
+    if (complete.some((token) => /^cc-(csc|number|exp|exp-month|exp-year|name|given-name|additional-name|family-name)$/.test(token))) return "card";
     const own = words(el.name, el.id, el.getAttribute("aria-label"), el.placeholder);
     if (own.some((w) => PASSWORD.has(w) || PASSWORD_CJK.test(w))) return "password";
     let label = "";
     try { label = [...(el.labels || [])].map((l) => l.textContent).join(" "); } catch {}
     const text = ` ${[...own, ...words(label)].join(" ")} `;
-    if (CARD.test(text)) return "card";
+    if (CARD.test(text) || PAYMENT.test(text)) return "card";
     if (CODE.test(text) || splitGroup(el)) return "code";
     try {
       const drawn = getComputedStyle(el).webkitTextSecurity;

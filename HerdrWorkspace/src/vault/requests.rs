@@ -7,6 +7,7 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Path, State, rejection::JsonRejection},
+    http::{HeaderMap, header},
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -25,6 +26,8 @@ mod capture;
 mod local;
 mod output;
 mod proposal;
+mod purchase;
+pub(crate) use purchase::{Order, Purchase};
 use proposal::Proposal;
 #[cfg(test)]
 pub(super) use output::run_workload;
@@ -58,6 +61,9 @@ struct Request {
     /// Set when a browser bot made the key and it waits here (`capture`).
     #[serde(skip_serializing_if = "Option::is_none")]
     capture: Option<capture::Card>,
+    /// Set when the bot wants to pay with a card once (`purchase`). Only `approve_purchase` allows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purchase: Option<purchase::Shown>,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +80,7 @@ enum Action {
     Save,
     AllowRepeated,
     AllowPermanently,
+    ApprovePurchase,
     Cancel,
 }
 
@@ -121,6 +128,7 @@ pub(super) struct Desk {
     signing: Arc<tokio::sync::OnceCell<Signer>>,
     records: Arc<Mutex<SessionRequests>>,
     staged: Arc<Mutex<proposal::Staged>>,
+    purchases: Arc<Mutex<Vec<purchase::Record>>>,
 }
 
 fn clear_for_grant(records: &mut SessionRequests, owner: Option<&str>, name: &str) {
@@ -192,6 +200,7 @@ impl Desk {
             signing: Arc::new(tokio::sync::OnceCell::new_with(signer)),
             records: Arc::default(),
             staged: Arc::default(),
+            purchases: Arc::default(),
         }
     }
 
@@ -218,6 +227,9 @@ impl Desk {
     }
 
     pub(super) fn invalidate(&self, old: &super::Stored) {
+        if let Ok(mut purchases) = self.purchases.lock() {
+            purchases.retain(|record| !record.is_for(old));
+        }
         if let Ok(mut records) = self.records.lock() {
             records.retain(|_, record| {
                 let entry = match &record.grant {
@@ -240,7 +252,10 @@ impl Desk {
                 && matches!(record.grant, Grant::Pending(_) | Grant::Proposal(_) | Grant::Captured(_)))
             .collect();
         pending.sort_unstable_by(|a, b| (a.expires, &a.request.id).cmp(&(b.expires, &b.request.id)));
-        Ok(pending.into_iter().map(|record| record.request.clone()).collect())
+        let mut pending: Vec<Request> = pending.into_iter().map(|record| record.request.clone()).collect();
+        let purchases = self.purchases.lock().map_err(|_| StoreError)?;
+        pending.extend(purchases.iter().filter(|record| record.waits(at)).map(|record| record.request.clone()));
+        Ok(pending)
     }
 
     fn request(
@@ -313,6 +328,7 @@ impl Desk {
                     proposal: proposal.is_some(),
                     can_allow_permanently: proposal.is_none() && owner.is_some(),
                     capture: None,
+                    purchase: None,
                 },
                 owner: owner.map(|bot| bot.id),
                 expires: at + if proposal.is_some() { PROPOSAL_MS } else { PENDING_MS },
@@ -365,6 +381,9 @@ impl Desk {
         value: Option<String>,
         at: i64,
     ) -> Result<String, ApiError> {
+        if let Some(name) = self.resolve_purchase(db, vault, id, &action, value.is_some(), at)? {
+            return Ok(name);
+        }
         let mut records = self.records.lock().map_err(|_| StoreError)?;
         let captured = records.iter()
             .find(|(_, record)| record.request.id == id && record.expires > at && matches!(record.grant, Grant::Captured(_)))
@@ -426,6 +445,7 @@ impl Desk {
             Action::Save => Some((ONCE_MS, 1)),
             Action::AllowRepeated => Some((REUSABLE_MS, REUSABLE_USES)),
             Action::AllowPermanently => None,
+            Action::ApprovePurchase => return Err(STALE),
         };
         let Grant::Pending(entry) = &record.grant else { return Err(STALE) };
         let mut sealed = None;
@@ -572,6 +592,7 @@ fn wake(db: &Connection, bot: &str, id: &str, name: &str, action: &Action, at: i
             "up to {REUSABLE_USES} commands within {} minutes", REUSABLE_MS / 60_000
         )),
         Action::AllowPermanently => approved("permanent access for this bot until revoked"),
+        Action::ApprovePurchase => return Err(StoreError), // Never for a secret; `resolve` refused it before.
         Action::Cancel => "denied. Continue without this secret.".into(),
     };
     post_wake(db, bot, &format!("[SwarmHub] Vault request {id} for {name} was {outcome}"), at)
@@ -608,12 +629,26 @@ async fn pending(State(w): State<Workspace>) -> Result<Json<Vec<Request>>, ApiEr
     }))
 }
 
+/// The workspace access token, which apps hold and agents are never given. A bot's or helper's session token is not it.
+/// The router asks for the token too; a purchase does not rely on that alone.
+fn by_person(headers: &HeaderMap, token: &str) -> bool {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    bearer.is_some_and(|bearer| !token.is_empty() && crate::token_matches(bearer, token))
+}
+
 async fn decide(
     State(w): State<Workspace>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Result<Json<Decision>, JsonRejection>,
 ) -> Result<Json<Status<'static, String>>, ApiError> {
     let Decision { action, value } = secret_body(body)?;
+    if matches!(action, Action::ApprovePurchase) && !by_person(&headers, &w.token) {
+        return Err(ApiError::Conflict("Only the person can approve a purchase, in the SwarmHub app."));
+    }
     let vault = w.vault.ok_or(DISABLED)?;
     let mut db = w.history.db()?;
     let name = vault
@@ -1351,12 +1386,12 @@ mod tests {
             let value = (!matches!(action, Action::Cancel | Action::AcceptProposal)).then(|| VALUE.into());
             let before = crate::bots::desk::kick_count();
             let path = Path(pending.id.clone());
-            let Json(response) = decide(State(workspace.clone()), path, Ok(Json(Decision { action, value })))
+            let Json(response) = decide(State(workspace.clone()), path, HeaderMap::new(), Ok(Json(Decision { action, value })))
                 .await.unwrap();
             assert_eq!(response.status, "resolved");
             assert!(crate::bots::desk::kick_count() > before);
             let duplicate = Decision { action: Action::Cancel, value: None };
-            assert!(decide(State(workspace), Path(pending.id.clone()), Ok(Json(duplicate))).await.is_err());
+            assert!(decide(State(workspace), Path(pending.id.clone()), HeaderMap::new(), Ok(Json(duplicate))).await.is_err());
             let db = history.db().unwrap();
             assert_eq!(db.query_row("SELECT count(*) FROM bot_outbox", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
             let text: String = db.query_row(

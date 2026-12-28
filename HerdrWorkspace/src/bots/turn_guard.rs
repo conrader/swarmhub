@@ -291,7 +291,7 @@ const BROWSER_STEPS_GO_ON: &str = " This does not apply to steps in your own Bro
 /// in the middle of a form.
 fn format_browser_soft_nudge(reasons: &str) -> String {
     format!(
-        "{MARATHON_STEER_PREFIX}: {reasons}. You are in the middle of Browser Box steps: finish the page sequence you were asked to do (click Next, fill the fields, continue) in this turn, up to the real boundary (payment confirmation, 2FA or CAPTCHA), then reply. Do not put a check-in between pages, do not pass the open form to a helper, and start no other work in this turn."
+        "{MARATHON_STEER_PREFIX}: {reasons}. You are in the middle of Browser Box steps: finish the page sequence you were asked to do (click Next, fill the fields, continue) in this turn, up to the real boundary (purchase approval, 2FA or CAPTCHA), then reply. Do not put a check-in between pages, do not pass the open form to a helper, and start no other work in this turn."
     )
 }
 
@@ -2101,7 +2101,7 @@ mod tests {
             assert_eq!(soft[0].reason, NudgeReason::MarathonSoftWarn);
             assert!(soft[0].browser_turn);
             assert!(soft[0].message.contains("25 tool calls in this turn (ceiling 28)"));
-            assert!(soft[0].message.contains("payment confirmation, 2FA or CAPTCHA"));
+            assert!(soft[0].message.contains("purchase approval, 2FA or CAPTCHA"));
             assert!(soft[0].message.contains("Do not put a check-in between pages"));
             no_deferral(&soft[0].message);
             assert!(soft[0].still_applicable(&obs, &drafts));
