@@ -72,6 +72,66 @@ private struct MissionStatusViewBody: View {
     }
 }
 
+/// The bot's own timer, set right in the Details overview: whether it wakes itself, and how often.
+struct BotHeartbeatCard: View {
+    let bot: Bot
+
+    var body: some View {
+        BotStoreAware(bot: bot) { relay in
+            BotHeartbeatCardBody(store: relay.store, bot: bot, setting: relay.store.heartbeat(of: bot))
+        }
+    }
+}
+
+private struct BotHeartbeatCardBody: View {
+    let store: AppStore
+    let bot: Bot
+    let setting: HeartbeatSetting
+    /// What was chosen, shown until the server answers.
+    @State private var chosen: (on: Bool, interval: Int)?
+    @State private var problem: String?
+
+    private var isOn: Bool { chosen?.on ?? setting.isOn }
+    private var interval: Int { chosen?.interval ?? setting.intervalSeconds }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if setting.isMainBot {
+                SettingBlock(title: "Heartbeat", detail: setting.captionKey) { rhythm }
+            } else {
+                SettingSwitch(title: "Heartbeat", detail: setting.captionKey,
+                              isOn: Binding(get: { isOn }, set: { save(on: $0, interval: interval) }))
+                    .accessibilityIdentifier("heartbeat.switch")
+                if isOn { rhythm }
+            }
+            if let problem {
+                Text(problem).font(.caption).foregroundStyle(AppColor.caution).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .disabled(chosen != nil || setting.hold != nil)
+        .inspectorCard()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.heartbeat")
+    }
+
+    private var rhythm: some View {
+        Picker(L10n.tr("Interval"), selection: Binding(get: { interval }, set: { save(on: true, interval: $0) })) {
+            ForEach(setting.intervals, id: \.self) { Text(MissionCopy.rhythm($0)).tag($0) }
+        }
+        .fixedSize()
+        .accessibilityIdentifier("heartbeat.interval")
+    }
+
+    private func save(on: Bool, interval: Int) {
+        guard chosen == nil, on != setting.isOn || interval != setting.intervalSeconds else { return }
+        chosen = (on, interval)
+        Task {
+            problem = await store.saveHeartbeat(on: on, intervalSeconds: interval, in: bot)
+            chosen = nil
+        }
+    }
+}
+
 /// An absent edit follows the last server read. An explicitly empty budget is a request to remove it.
 struct MissionForm {
     var baseline: HerdrClient.ServerMission?

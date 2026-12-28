@@ -2476,7 +2476,7 @@ fn tool_definitions_for(
                 "properties": {
                     "cycle": { "type": "string", "description": "Exact cycle token given in the mission cycle prompt." },
                     "outcome": { "type": "string", "enum": ["progress", "no_progress", "blocked", "complete", "failed"], "description": "Use progress for a new result, no_progress for a monitoring cycle, or blocked for a needed decision. A complete report counts as progress and a failed report counts as a stall." },
-                    "value": { "type": "string", "enum": ["productive", "blocked", "no_op"], "description": "Honest cycle value for deterministic auto-backoff (12h -> 24h -> 72h): productive (real progress), blocked (waiting on decision/dependency), or no_op (nothing actionable changed). Defaults to productive." },
+                    "value": { "type": "string", "enum": ["productive", "blocked", "no_op"], "description": "Honest cycle value for deterministic auto-backoff: productive (real progress), blocked (waiting on decision/dependency), or no_op (nothing actionable changed). Defaults to productive." },
                     "did": { "type": "string", "description": "What this cycle did and its concrete result." },
                     "next": { "type": "string", "description": "What the next cycle should start with." },
                     "learned": { "type": "string", "description": "A fact or decision worth keeping for later cycles." },
@@ -2539,12 +2539,12 @@ fn tool_definitions_for(
         },
         {
             "name": "mission_rate",
-            "description": "Main bot only: rate a worker bot's previous mission cycle (`productive`, `blocked`, or `no_op`) without waking the bot (0 worker tokens). Downgrading to `no_op` or `blocked` immediately increments `consecutive_low_value`, sets backoff (12h -> 24h -> 72h), and logs a `rate` entry.",
+            "description": "Main bot only: rate a worker bot's previous mission cycle (`productive`, `blocked`, or `no_op`) without waking the bot (0 worker tokens). Downgrading to `no_op` or `blocked` immediately increments `consecutive_low_value`, sets backoff (12h -> 24h -> 72h; 2x -> 3x -> 4x its interval, at most a day, for a `self_timer` bot), and logs a `rate` entry.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bot": { "type": "string", "description": "Name of the worker bot to rate." },
-                    "value": { "type": "string", "enum": ["productive", "blocked", "no_op"], "description": "Evaluated cycle value: `productive` clears backoff; `blocked` or `no_op` increments consecutive_low_value and sets 12h -> 24h -> 72h backoff." },
+                    "value": { "type": "string", "enum": ["productive", "blocked", "no_op"], "description": "Evaluated cycle value: `productive` clears backoff; `blocked` or `no_op` increments consecutive_low_value and sets backoff." },
                     "reason": { "type": "string", "description": "Optional brief explanation recorded in the mission journal (up to 800 characters)." }
                 },
                 "required": ["bot", "value"],

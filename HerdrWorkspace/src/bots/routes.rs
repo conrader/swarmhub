@@ -1479,7 +1479,9 @@ async fn resume_goal(State(w): State<Workspace>, Path(id): Path<String>) -> Resp
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewMission {
-    objective: String,
+    /// Left out, only the settings below change (the Heartbeat switch); empty, the mission is cleared.
+    #[serde(default)]
+    objective: Option<String>,
     #[serde(default)]
     interval_seconds: Option<i64>,
     #[serde(default)]
@@ -1511,23 +1513,22 @@ async fn mission(State(w): State<Workspace>, Path(id): Path<String>, Query(query
     })())
 }
 
-/// Sets the bot's mission, changes the one it has, or clears/stops it when `objective` is empty.
+/// Sets the bot's mission, changes the one it has, or clears/stops it when `objective` is empty. Without an
+/// `objective` only the rhythm, wake mode and budget change.
 async fn set_mission(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
     answered((|| {
-        let wanted: NewMission = body(&bytes, "Send the objective in words (or empty to clear the mission), and optionally interval_seconds, daily_budget_usd, no_budget or wake_mode.")?;
+        let wanted: NewMission = body(&bytes, "Send the objective in words (empty clears the mission; left out, only the settings change), and optionally interval_seconds, daily_budget_usd, no_budget or wake_mode.")?;
         let set = for_bot(&w, &id, |ctx, bot| {
-            missions::save_or_clear(
-                ctx,
-                bot,
-                &wanted.objective,
-                &missions::Options {
-                    interval_seconds: wanted.interval_seconds,
-                    daily_budget_usd: wanted.daily_budget_usd,
-                    no_budget: wanted.no_budget,
-                    wake_mode: wanted.wake_mode,
-                },
-                missions::Author::Person,
-            )
+            let options = missions::Options {
+                interval_seconds: wanted.interval_seconds,
+                daily_budget_usd: wanted.daily_budget_usd,
+                no_budget: wanted.no_budget,
+                wake_mode: wanted.wake_mode,
+            };
+            match wanted.objective.as_deref() {
+                Some(objective) => missions::save_or_clear(ctx, bot, objective, &options, missions::Author::Person),
+                None => missions::save_settings(ctx, bot, &options),
+            }
         })?
         .map_err(|why| invalid(&why))?;
         desk::kick();
@@ -4048,6 +4049,21 @@ mod tests {
         assert_eq!(paused_json["kind"], "mission_pause_disabled");
         assert!(paused_json["error"].as_str().unwrap().contains("cannot be paused"));
         assert_eq!(missions::latest(&history.db().unwrap(), &bot_id, 0).unwrap().unwrap().state, "active");
+
+        // Without an objective only the settings change. This is the main bot, so its timer cannot be taken away.
+        let rhythm = send_json(reqwest::Method::PUT, endpoint.clone(), json!({"interval_seconds": 1800, "wake_mode": "self_timer"}))
+            .await
+            .unwrap();
+        assert_eq!(rhythm.status(), StatusCode::OK);
+        let rhythm_json = json_of(rhythm).await;
+        assert_eq!(rhythm_json["mission"]["objective"], "Grow weekly signups");
+        assert_eq!(rhythm_json["mission"]["interval_seconds"], 1800);
+        for refused in [json!({"wake_mode": "main_directed"}), json!({"objective": "Rest", "wake_mode": "main_directed"}), json!({})] {
+            let answer = send_json(reqwest::Method::PUT, endpoint.clone(), refused.clone()).await.unwrap();
+            assert!(answer.status().is_client_error(), "{refused}");
+        }
+        let kept = missions::latest(&history.db().unwrap(), &bot_id, 0).unwrap().unwrap();
+        assert_eq!((kept.objective.as_str(), kept.wake_mode, kept.state.as_str()), ("Grow weekly signups", missions::WakeMode::SelfTimer, "active"));
 
         // PUT /mission with whitespace objective clears/stops the active mission cleanly.
         let cleared = send_json(

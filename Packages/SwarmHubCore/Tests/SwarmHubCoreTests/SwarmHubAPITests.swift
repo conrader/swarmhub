@@ -252,6 +252,40 @@ struct SwarmHubAPITests {
         #expect(rateBody["note"] as? String == "Shipped fix")
     }
 
+    @Test func missionSettingsAloneLeaveTheObjectiveOut() throws {
+        let on = try jsonObject(from: JSONEncoder().encode(MissionSetRequest(intervalSeconds: 3600, wakeMode: "self_timer")))
+        #expect(Set(on.keys) == ["interval_seconds", "wake_mode"])
+        let off = try jsonObject(from: JSONEncoder().encode(MissionSetRequest(wakeMode: "main_directed")))
+        #expect(Set(off.keys) == ["wake_mode"])
+        // An empty objective is something else: it clears the mission, so it must reach the server.
+        let clear = try jsonObject(from: JSONEncoder().encode(MissionSetRequest(objective: "")))
+        #expect(clear["objective"] as? String == "")
+        #expect(try JSONDecoder().decode(MissionSetRequest.self, from: Data(#"{"wake_mode":"self_timer"}"#.utf8)).objective == nil)
+    }
+
+    @Test func heartbeatSettingFollowsTheMissionAndSaysWhyItWaits() {
+        func mission(_ wakeMode: String?, interval: Int = 7200, state: String = "active") -> WorkspaceMission {
+            WorkspaceMission(id: 1, bot: "bot-1", objective: "Keep CI green", state: state, intervalSeconds: interval,
+                             cycle: 0, nextMs: 0, running: false, stalls: 0, detail: "", nextStep: "", wakeMode: wakeMode)
+        }
+        func setting(_ mission: WorkspaceMission?, main: Bool = false, sleeping: Bool = false, initiative: Bool = true) -> HeartbeatSetting {
+            HeartbeatSetting(mission: mission, isMainBot: main, isSleeping: sleeping, takesInitiative: initiative)
+        }
+        let on = setting(mission("self_timer"))
+        #expect(on.isOn && on.showsInterval && on.intervalSeconds == 7200 && on.hold == nil)
+        #expect(on.intervals.first == 1_800 && on.intervals.last == 86_400)
+        #expect(!setting(mission("main_directed")).showsInterval)
+        #expect(!setting(nil).isOn && !setting(mission("self_timer", state: "stopped")).isOn)
+        // Another rhythm, set by the main bot, stays among the choices.
+        #expect(setting(mission("self_timer", interval: 5_400)).intervals.contains(5_400))
+        // The main bot keeps its interval, with or without a mission.
+        #expect(setting(nil, main: true).showsInterval && setting(mission("main_directed"), main: true).isOn)
+        #expect(setting(mission("self_timer"), sleeping: true, initiative: false).hold == .sleeping)
+        #expect(setting(mission("self_timer"), initiative: false).hold == .initiativeOff)
+        let captions = [on, setting(nil), setting(nil, main: true), setting(nil, sleeping: true), setting(nil, initiative: false)].map(\.captionKey)
+        #expect(Set(captions).count == 5)
+    }
+
     // MARK: - Email Drafts & Bot Directory / History API
 
     @Test func apiClientRoundTripsEmailDraftsAndBotDirectoryHistoryEndpoints() async throws {

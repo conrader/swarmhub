@@ -134,6 +134,44 @@ public struct BotPlaybookPartition: Sendable, Equatable {
 
 // MARK: - Mission Presentation & Budget Parsing
 
+/// A bot's Heartbeat switch: whether it wakes itself, how often, and why it cannot now. The same on Mac and iPhone.
+public struct HeartbeatSetting: Sendable, Equatable {
+    public enum Hold: Sendable, Equatable { case sleeping, initiativeOff }
+
+    /// The main bot always has a heartbeat: nobody else could wake it.
+    public let isMainBot: Bool
+    public let isOn: Bool
+    public let intervalSeconds: Int
+    public let hold: Hold?
+
+    public init(mission: WorkspaceMission?, isMainBot: Bool, isSleeping: Bool, takesInitiative: Bool) {
+        let live = mission.flatMap { $0.isLive ? $0 : nil }
+        self.isMainBot = isMainBot
+        isOn = isMainBot || live.map { !$0.isMainDirected } ?? false
+        intervalSeconds = live?.intervalSeconds ?? MissionPresentation.defaultRhythm
+        hold = isSleeping ? .sleeping : takesInitiative ? nil : .initiativeOff
+    }
+
+    public var showsInterval: Bool { isOn }
+
+    /// 30 minutes to 24 hours, and the rhythm it has now when that is another one.
+    public var intervals: [Int] {
+        Array(Set(MissionPresentation.rhythms + [intervalSeconds])).sorted()
+    }
+
+    /// What the switch means now: the key of a string in each app's own table.
+    public var captionKey: String {
+        switch hold {
+        case .sleeping: return "The heartbeat waits while this bot sleeps."
+        case .initiativeOff: return "Turn on “Takes initiative” to use the heartbeat."
+        case nil: break
+        }
+        if isMainBot { return "Always on for the main bot. It looks after the other bots." }
+        return isOn ? "The bot wakes itself and goes on with its work, day and night."
+            : "Off: the main bot wakes this bot when there is work."
+    }
+}
+
 /// Shared pure-Swift formatting and parsing helpers for `WorkspaceMission` across macOS and iOS.
 public enum MissionPresentation {
     public static let rhythms = [1_800, 3_600, 7_200, 14_400, 28_800, 43_200, 86_400]

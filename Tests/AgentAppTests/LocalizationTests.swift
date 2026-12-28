@@ -59,6 +59,18 @@ struct LocalizationTests {
         }
     }
 
+    @Test func everyHeartbeatCaptionIsTranslated() throws {
+        let settings = [(false, false, true), (true, false, true), (false, true, true), (false, false, false)].map {
+            HeartbeatSetting(mission: nil, isMainBot: $0.0, isSleeping: $0.1, takesInitiative: $0.2)
+        }
+        for locale in L10n.supportedLocales {
+            let strings = try Self.loadStrings(forLocale: locale)
+            for key in settings.map(\.captionKey) + ["Heartbeat", "Interval"] {
+                #expect(strings[key] != nil, "Missing '\(key)' in \(locale).lproj")
+            }
+        }
+    }
+
     @Test func polishAndGermanRuntimeLookups() {
         #expect(L10n.tr("1 approval waiting", locale: "en") == "1 approval waiting")
         #expect(L10n.tr("1 approval waiting", locale: "pl") == "1 oczekująca akceptacja")

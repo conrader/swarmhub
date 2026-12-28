@@ -650,3 +650,10 @@
 "Scan the QR code with your iPhone’s Camera or in %@ for iPhone. The iPhone reaches %@ through Tailscale." = "iPhone のカメラまたは %@ for iPhone で QR コードをスキャンしてください。iPhone は Tailscale 経由で %@ に接続します。";
 "The QR code holds this server’s access key. Anyone who scans it can control your bots." = "QR コードにはこのサーバーのアクセスキーが含まれます。スキャンした人は誰でもボットを操作できます。";
 "Couldn’t load iPhone pairing. %@" = "iPhone のペアリングを読み込めませんでした。%@";
+"Heartbeat" = "ハートビート";
+"Interval" = "間隔";
+"The bot wakes itself and goes on with its work, day and night." = "ボットは昼も夜も自分で起動し、作業を続けます。";
+"Off: the main bot wakes this bot when there is work." = "オフ：作業があるときにメインボットがこのボットを起動します。";
+"Always on for the main bot. It looks after the other bots." = "メインボットでは常にオンです。ほかのボットの面倒を見ます。";
+"The heartbeat waits while this bot sleeps." = "このボットがスリープしている間、ハートビートは待機します。";
+"Turn on “Takes initiative” to use the heartbeat." = "ハートビートを使うには「Takes initiative」をオンにしてください。";

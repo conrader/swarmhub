@@ -90,9 +90,12 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
     public var latestSession: WorkspaceSessionRef?
     /// The person put it to sleep: it starts nothing by itself and takes no messages from other bots.
     public var sleeping: Bool
+    /// Off: its missions, heartbeat and planned check-ins wait.
+    public var takesInitiative: Bool
 
     public enum CodingKeys: String, CodingKey {
         case id, name, main, template, model, instructions, projects, unread, last, sleeping
+        case takesInitiative = "takes_initiative"
         case agentName = "agent_name"
         case readThrough = "read_through"
         case latestSession = "latest_session"
@@ -111,7 +114,8 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         readThrough: Int = 0,
         last: Last? = nil,
         latestSession: WorkspaceSessionRef? = nil,
-        sleeping: Bool = false
+        sleeping: Bool = false,
+        takesInitiative: Bool = true
     ) {
         self.id = id
         self.name = name
@@ -126,6 +130,7 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         self.last = last
         self.latestSession = latestSession
         self.sleeping = sleeping
+        self.takesInitiative = takesInitiative
     }
 
     public init(from decoder: Decoder) throws {
@@ -143,6 +148,7 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         last = try c.decodeWireIfPresent(Last.self, "last")
         latestSession = try c.decodeWireIfPresent(WorkspaceSessionRef.self, "latest_session")
         sleeping = try c.decodeWireIfPresent(Bool.self, "sleeping") ?? false
+        takesInitiative = try c.decodeWireIfPresent(Bool.self, "takes_initiative") ?? true
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -160,6 +166,7 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         try c.encodeIfPresent(last, forKey: .last)
         try c.encodeIfPresent(latestSession, forKey: .latestSession)
         try c.encode(sleeping, forKey: .sleeping)
+        try c.encode(takesInitiative, forKey: .takesInitiative)
     }
 }
 
