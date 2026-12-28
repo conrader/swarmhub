@@ -260,7 +260,10 @@ impl Shown {
     fn shows(&self, command: &str) -> bool {
         !self.command.is_empty()
             && (command == self.command
-                || self.command.strip_suffix('…').is_some_and(|start| command.starts_with(start.trim_end())))
+                || self.command.strip_suffix('…').is_some_and(|start| {
+                    let prefix = start.trim_end();
+                    !prefix.is_empty() && command.starts_with(prefix)
+                }))
     }
 
     fn known<'a>(&self, saved: &'a [BackgroundCommand]) -> Option<&'a BackgroundCommand> {
