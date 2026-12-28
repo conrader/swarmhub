@@ -2155,6 +2155,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-episode-search-events.sql"),
         include_str!("migrate-email-drafts-from.sql"),
         include_str!("migrate-gmail-drafts.sql"),
+        include_str!("migrate-whatsapp-bot-accounts.sql"),
     ]
 }
 
@@ -2346,7 +2347,7 @@ pub(crate) fn migrate(
             } else {
                 db.execute_batch(script)?;
             }
-        } else if matches!(target, 139 | 140 | 148 | 149 | 151 | 169 | 174 | 176) {
+        } else if matches!(target, 139 | 140 | 148 | 149 | 151 | 169 | 174 | 176 | 178) {
             // A historical migration may be replayed and reset user_version while keeping newer columns.
             let mut sql = String::new();
             for line in script.lines() {

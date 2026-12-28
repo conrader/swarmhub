@@ -5,6 +5,7 @@ use crate::{
     Workspace, bots,
     helpers::{Action, cli as road},
     history::{History, now},
+    whatsapp_accounts::{self, AccountPolicy, RELINK_REQUIRED},
     whatsapp_bridge::{
         BridgeManager, DeleteUnlinkedOutcome, IngestMessage, OutboundAttachment, ReplyQuote,
         SendError, UNLINK_WARNING, manager_for, random_hex_id, upsert_message_row,
@@ -42,9 +43,6 @@ const MAX_ATTACHMENT_FILENAME_CHARS: usize = 180;
 const MAX_LABEL_CHARS: usize = 80;
 const MAX_REPLY_TO_CHARS: usize = 200;
 const DEDUP_WINDOW_MS: i64 = 10 * 60 * 1_000;
-const RATE_LIMIT_WINDOW_MS: i64 = 60 * 60 * 1_000;
-const RATE_LIMIT_TOTAL_PER_HOUR: i64 = 10;
-const RATE_LIMIT_PER_RECIPIENT_PER_HOUR: i64 = 3;
 const BOT_NOTICE_TTL_MS: i64 = 6 * 60 * 60 * 1_000;
 const UNCONFIRMED_ERROR: &str = "Delivery unconfirmed. Check WhatsApp before resending.";
 pub(crate) const STANDING_ALLOWLIST_FILE: &str = "wa-standing-allowlist.json";
@@ -226,6 +224,15 @@ pub(crate) struct AccountSummary {
     pub message_count: i64,
     pub qr: Option<String>,
     pub qr_expires_ms: Option<i64>,
+    pub pairing_code: Option<String>,
+    pub pairing_code_expires_ms: Option<i64>,
+    #[serde(flatten)]
+    pub policy: AccountPolicy,
+    pub owner_bot_name: Option<String>,
+    /// The phone unlinked this bot's number: show "Link again".
+    pub needs_relink: bool,
+    /// Unknown senders waiting for the person's decision.
+    pub contact_requests: i64,
     pub grants: Vec<BotGrant>,
     pub pending_drafts: Vec<OutboundDraft>,
 }
@@ -245,6 +252,9 @@ struct QrResponse {
     status: String,
     qr: Option<String>,
     expires_ms: Option<i64>,
+    pairing_code: Option<String>,
+    pairing_code_expires_ms: Option<i64>,
+    pairing_phone: Option<String>,
     last_error: Option<String>,
 }
 
@@ -257,6 +267,24 @@ struct CreateAccountBody {
     ingest_groups: Option<bool>,
     #[serde(default)]
     self_chat_drafts: Option<bool>,
+    /// Links by a code for this phone number instead of the QR.
+    #[serde(default)]
+    pairing_phone: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+    /// The owner's id; its name works too.
+    #[serde(default, alias = "owner_bot")]
+    owner_bot_id: Option<String>,
+    #[serde(default)]
+    contact_policy: Option<String>,
+    #[serde(default)]
+    inbound_wake_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "whatsapp_accounts::present")]
+    rate_limit_account_10m: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "whatsapp_accounts::present")]
+    rate_limit_chat_10m: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "whatsapp_accounts::present")]
+    active_hours: Option<Option<whatsapp_accounts::ActiveHours>>,
 }
 
 #[derive(Deserialize)]
@@ -270,6 +298,21 @@ struct PatchAccountBody {
     ingest_groups: Option<bool>,
     #[serde(default)]
     self_chat_drafts: Option<bool>,
+    #[serde(default)]
+    purpose: Option<String>,
+    /// The owner's id; its name works too.
+    #[serde(default, alias = "owner_bot")]
+    owner_bot_id: Option<String>,
+    #[serde(default)]
+    contact_policy: Option<String>,
+    #[serde(default)]
+    inbound_wake_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "whatsapp_accounts::present")]
+    rate_limit_account_10m: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "whatsapp_accounts::present")]
+    rate_limit_chat_10m: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "whatsapp_accounts::present")]
+    active_hours: Option<Option<whatsapp_accounts::ActiveHours>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -314,6 +357,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/integrations/whatsapp/accounts/{id}/grants", put(put_grants_http))
         .route("/api/integrations/whatsapp/drafts/{id}/approve", post(approve_draft_http))
         .route("/api/integrations/whatsapp/drafts/{id}/reject", post(reject_draft_http))
+        .merge(whatsapp_accounts::routes())
 }
 
 fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -1131,9 +1175,26 @@ fn account_summary(
         .query_map([&id], read_draft_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    let policy = AccountPolicy::load(db, &id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let owner_bot_name = match policy.owner() {
+        Some(owner) => db.query_row("SELECT name FROM bots WHERE id=?1", [owner], |row| row.get(0)).optional()?,
+        None => None,
+    };
+    let contact_requests = db.query_row(
+        "SELECT count(*) FROM whatsapp_account_contacts WHERE account_id=?1 AND status='request'",
+        [&id],
+        |row| row.get(0),
+    )?;
+    let pairing_code = bridge.current_pairing_code(&id, now_ms);
     let cleanup_failed = status == "logged_out" && bridge.auth_dir(&id).try_exists().unwrap_or(true);
     Ok(Some(AccountSummary {
         cleanup_failed,
+        needs_relink: status == RELINK_REQUIRED,
+        policy,
+        owner_bot_name,
+        contact_requests,
+        pairing_code_expires_ms: pairing_code.as_ref().map(|code| code.expires_ms),
+        pairing_code: pairing_code.map(|code| code.code),
         id,
         label,
         phone_number,
@@ -1239,11 +1300,31 @@ async fn create_account_http(
     };
     let ingest_groups = body.ingest_groups.unwrap_or(true);
     let self_chat_drafts = body.self_chat_drafts.unwrap_or(true);
+    let pairing_phone = match body.pairing_phone.as_deref().map(whatsapp_accounts::e164_digits).transpose() {
+        Ok(phone) => phone,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+    };
+    let ownership = whatsapp_accounts::OwnershipChange {
+        purpose: body.purpose,
+        owner_bot: body.owner_bot_id,
+        contact_policy: body.contact_policy,
+        inbound_wake_enabled: body.inbound_wake_enabled,
+        rate_limit_account_10m: body.rate_limit_account_10m,
+        rate_limit_chat_10m: body.rate_limit_chat_10m,
+        active_hours: body.active_hours,
+    };
     let id = random_hex_id();
     let ts = now();
 
     let bridge = manager_for(&w.history);
-    if let Err(err) = bridge.create_and_connect_account(&id, &label, ingest_groups, self_chat_drafts, ts) {
+    if let Err((status, err)) =
+        bridge.create_owned_and_connect(&id, &label, ingest_groups, self_chat_drafts, &ownership, ts)
+    {
+        return json_error(status, err);
+    }
+    if let Some(phone) = &pairing_phone
+        && let Err(err) = bridge.request_pairing_code(&id, phone)
+    {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
 
@@ -1275,6 +1356,7 @@ async fn account_qr_http(State(w): State<Workspace>, Path(id): Path<String>) -> 
     let bridge = manager_for(&w.history);
     let live = bridge.live_state(&id);
     let qr = bridge.current_qr(&id, now_ms);
+    let pairing_code = bridge.current_pairing_code(&id, now_ms);
     let status = live.as_ref().map(|s| s.status.clone()).unwrap_or(db_status);
     let last_error = live
         .as_ref()
@@ -1286,6 +1368,9 @@ async fn account_qr_http(State(w): State<Workspace>, Path(id): Path<String>) -> 
         status,
         qr: qr.as_ref().map(|q| q.qr.clone()),
         expires_ms: qr.as_ref().map(|q| q.expires_ms),
+        pairing_code: pairing_code.as_ref().map(|code| code.code.clone()),
+        pairing_code_expires_ms: pairing_code.as_ref().map(|code| code.expires_ms),
+        pairing_phone: pairing_code.and_then(|code| code.phone),
         last_error,
     })
     .into_response()
@@ -1488,6 +1573,13 @@ async fn delete_account_http(
         Ok(confirmed) => confirmed,
         Err(reason) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, reason),
     };
+    // Logging out keeps a bot's number and its history. Here the person asked to delete it.
+    let kept = w.history.db().ok().and_then(|db| AccountPolicy::load(&db, &id).ok().flatten());
+    if kept.is_some_and(|policy| policy.is_bot())
+        && let Err(reason) = bridge.delete_unlinked_bot_account(&id)
+    {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, reason);
+    }
     let removed_in_db = match w.history.db() {
         Ok(db) => match account_summary(&db, &bridge, &id, now()) {
             Ok(Some(_)) => false,
@@ -1525,9 +1617,19 @@ async fn patch_account_http(
         None => None,
     };
 
+    let ingest_groups = body.ingest_groups;
+    let ownership = whatsapp_accounts::OwnershipChange {
+        purpose: body.purpose,
+        owner_bot: body.owner_bot_id,
+        contact_policy: body.contact_policy,
+        inbound_wake_enabled: body.inbound_wake_enabled,
+        rate_limit_account_10m: body.rate_limit_account_10m,
+        rate_limit_chat_10m: body.rate_limit_chat_10m,
+        active_hours: body.active_hours,
+    };
     let mut should_disconnect = false;
     {
-        let Ok(db) = w.history.db() else {
+        let Ok(mut db) = w.history.db() else {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not open workspace history.");
         };
         let exists: bool = db
@@ -1544,7 +1646,15 @@ async fn patch_account_http(
         let enabled_i = body.enabled.map(|v| if v { 1 } else { 0 });
         let ingest_groups_i = body.ingest_groups.map(|v| if v { 1 } else { 0 });
         let self_chat_i = body.self_chat_drafts.map(|v| if v { 1 } else { 0 });
-        if db
+        let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not update WhatsApp account.");
+        };
+        if !ownership.is_empty()
+            && let Err((status, reason)) = whatsapp_accounts::apply_ownership(&tx, &id, &ownership, ts)
+        {
+            return json_error(status, reason);
+        }
+        if tx
             .execute(
                 "UPDATE whatsapp_accounts
                  SET label = COALESCE(?2, label),
@@ -1556,6 +1666,7 @@ async fn patch_account_http(
                 params![id, validated_label, enabled_i, ingest_groups_i, self_chat_i, ts],
             )
             .is_err()
+            || tx.commit().is_err()
         {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not update WhatsApp account.");
         }
@@ -1591,7 +1702,7 @@ async fn patch_account_http(
             Ok(false) => {}
             Err(reason) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, reason),
         }
-    } else if let Some(ingest_groups) = body.ingest_groups {
+    } else if let Some(ingest_groups) = ingest_groups {
         bridge.set_ingest_groups(&id, ingest_groups);
     }
 
@@ -1737,14 +1848,18 @@ fn check_send_guards(
         }
     }
 
-    let rate_cutoff = now_ms.saturating_sub(RATE_LIMIT_WINDOW_MS);
+    let policy = AccountPolicy::load(tx, account_id).ok().flatten().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "Could not check the WhatsApp send limits.".to_owned())
+    })?;
+    let (account_limit, chat_limit) = policy.send_limits();
+    let every = |limit: whatsapp_accounts::SendLimit| if limit.per() == "hour" { "hourly " } else { "" };
     let total_hour: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM whatsapp_outbound_drafts
              WHERE account_id = ?1 AND id != ?2
                AND (status = 'sent' OR (status = 'approved' AND error IS NOT NULL))
                AND COALESCE(sent_ms, updated_ms) >= ?3",
-            params![account_id, draft_id, rate_cutoff],
+            params![account_id, draft_id, now_ms.saturating_sub(account_limit.window_ms)],
             |row| row.get(0),
         )
         .map_err(|_| {
@@ -1753,11 +1868,12 @@ fn check_send_guards(
                 "Could not check WhatsApp hourly rate limit.".to_owned(),
             )
         })?;
-    if total_hour >= RATE_LIMIT_TOTAL_PER_HOUR {
+    if total_hour >= account_limit.count {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             format!(
-                "WhatsApp hourly rate limit exceeded ({RATE_LIMIT_TOTAL_PER_HOUR} messages/hour total)."
+                "WhatsApp {}rate limit exceeded ({} messages/{} total).",
+                every(account_limit), account_limit.count, account_limit.per()
             ),
         ));
     }
@@ -1768,7 +1884,7 @@ fn check_send_guards(
              WHERE account_id = ?1 AND chat_jid = ?2 AND id != ?3
                AND (status = 'sent' OR (status = 'approved' AND error IS NOT NULL))
                AND COALESCE(sent_ms, updated_ms) >= ?4",
-            params![account_id, chat_jid, draft_id, rate_cutoff],
+            params![account_id, chat_jid, draft_id, now_ms.saturating_sub(chat_limit.window_ms)],
             |row| row.get(0),
         )
         .map_err(|_| {
@@ -1777,11 +1893,12 @@ fn check_send_guards(
                 "Could not check WhatsApp per-recipient rate limit.".to_owned(),
             )
         })?;
-    if recipient_hour >= RATE_LIMIT_PER_RECIPIENT_PER_HOUR {
+    if recipient_hour >= chat_limit.count {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             format!(
-                "WhatsApp per-recipient rate limit exceeded ({RATE_LIMIT_PER_RECIPIENT_PER_HOUR} messages/hour to this chat)."
+                "WhatsApp per-recipient rate limit exceeded ({} messages/{} to this chat).",
+                chat_limit.count, chat_limit.per()
             ),
         ));
     }
@@ -2016,6 +2133,14 @@ async fn execute_claimed_draft(
                     "Connect the verified sender before approving.".to_owned(),
                 )
             })?;
+        // A person or the standing list approved this message, so only a blocked contact stops it.
+        match whatsapp_accounts::outbound_refusal(&tx, &existing.account_id, &existing.chat_jid, true) {
+            Ok(None) => {}
+            Ok(Some(reason)) => return Err((StatusCode::FORBIDDEN, reason)),
+            Err(_) => {
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, "Could not check the WhatsApp contacts.".to_owned()));
+            }
+        }
         check_send_guards(&tx, &existing.account_id, &existing.chat_jid, draft_id, &final_body, ts)?;
         let reply_quote: Option<ReplyQuote> = if let Some(ref reply_id) = existing.reply_to {
             let resolved: Option<(String, bool, String)> = tx
@@ -2179,6 +2304,8 @@ async fn execute_claimed_draft(
                     media_type: stored_media_type,
                     timestamp_ms: done_ms,
                     raw_json: stored_raw_json,
+                    history: false,
+                    sender_alt_jid: None,
                 },
                 draft.chat_jid.ends_with("@g.us"),
             )
@@ -2565,6 +2692,17 @@ fn resolve_bot_grant(
         .filter(|g| g.access != "none")
         .collect();
 
+    // A bot with its own number uses that one unless it names another. An own number that is offline is an error,
+    // never a reason to write from somebody else's.
+    let own: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT id, label, status FROM whatsapp_accounts WHERE purpose = 'bot' AND owner_bot_id = ?1",
+            [&bot.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| "Could not check WhatsApp permissions.".to_owned())?;
+
     let selected = if let Some(raw_id) = requested_account.map(str::trim).filter(|s| !s.is_empty()) {
         let mut matches = granted.into_iter().filter(|g| {
             g.account_id == raw_id
@@ -2583,6 +2721,33 @@ fn resolve_bot_grant(
                 bot.name, raw_id
             )
         })?
+    } else if let Some((id, label, status)) = own {
+        let grant = granted.into_iter().find(|g| g.account_id == id);
+        let ready = grant.as_ref().is_some_and(|g| {
+            g.account_enabled
+                && g.account_jid.is_some()
+                && (status == "connected"
+                    || (matches!(capability, RequiredCapability::Read) && status == "reconnecting"))
+        });
+        match grant {
+            Some(grant) if ready => grant,
+            Some(grant) if !grant.account_enabled => {
+                return Err(format!(
+                    "Your own WhatsApp number '{label}' ({id}) is disabled. No other account was used in its place."
+                ));
+            }
+            _ => {
+                let next = match status.as_str() {
+                    RELINK_REQUIRED => "The person has to link it again in Integrations.",
+                    "connected" => "The person has not granted you access to it.",
+                    _ => "Retry shortly, or ask the person to check it in Integrations.",
+                };
+                return Err(format!(
+                    "Your own WhatsApp number '{label}' ({id}) cannot be used now (status: '{status}'). {next} \
+                     No other account was used in its place; name one with `account_id` only if the person wants that."
+                ));
+            }
+        }
     } else {
         let pool: Vec<ResolvedGrant> = if granted.len() > 1 {
             let active: Vec<ResolvedGrant> = granted
@@ -3753,6 +3918,11 @@ pub(crate) async fn execute_bot_command_for_launch(
                         "Permission denied: group chat sending is disabled for this bot.".into(),
                     );
                 }
+                if let Some(reason) = whatsapp_accounts::outbound_refusal(&tx, &grant.account_id, &chat_jid, false)
+                    .map_err(|_| "Could not check the WhatsApp contacts.".to_owned())?
+                {
+                    return Err(reason);
+                }
                 check_send_guards(&tx, &grant.account_id, &chat_jid, &draft_id, &audit_body, ts)
                     .map_err(|(_status, reason)| reason)?;
                 let recipient = if access_allows_read(&grant.access) {
@@ -4693,6 +4863,8 @@ mod tests {
                 media_type: None,
                 timestamp_ms: 2_000,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             },
         );
         factory.emit(
@@ -4709,6 +4881,8 @@ mod tests {
                 media_type: None,
                 timestamp_ms: 2_500,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             },
         );
         for _ in 0..40 {
@@ -4948,6 +5122,8 @@ mod tests {
                 media_type: None,
                 timestamp_ms: 5_000,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             },
             5_000,
         );
@@ -5144,6 +5320,8 @@ mod tests {
                 media_type: None,
                 timestamp_ms: 2000,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             },
             2000,
         );
@@ -5169,6 +5347,8 @@ mod tests {
                 media_type: None,
                 timestamp_ms: 3000,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             },
             3000,
         );
@@ -6607,6 +6787,8 @@ mod tests {
                     media_type: None,
                     timestamp_ms: 2_000,
                     raw_json: None,
+                    history: false,
+                    sender_alt_jid: None,
                 },
                 true,
             )
@@ -6741,6 +6923,8 @@ mod tests {
                 media_type: None,
                 timestamp_ms: 1_700_000_001_000,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             },
             1_700_000_001_000,
         );
@@ -6807,6 +6991,8 @@ mod tests {
                     media_type: None,
                     timestamp_ms: ts,
                     raw_json: None,
+                    history: false,
+                    sender_alt_jid: None,
                 },
                 ts,
             );
@@ -6894,6 +7080,8 @@ mod tests {
                 media_type: None,
                 timestamp_ms: 1_700_000_010_000,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             },
             1_700_000_010_000,
         );
@@ -6912,6 +7100,8 @@ mod tests {
                 media_type: None,
                 timestamp_ms: 1_700_000_020_000,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             },
             1_700_000_020_000,
         );
@@ -6930,6 +7120,8 @@ mod tests {
                 media_type: None,
                 timestamp_ms: 1_700_000_030_000,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             },
             1_700_000_030_000,
         );
@@ -6948,6 +7140,8 @@ mod tests {
                 media_type: None,
                 timestamp_ms: 1_700_000_015_000,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             },
             1_700_000_015_000,
         );
@@ -6966,6 +7160,8 @@ mod tests {
                 media_type: None,
                 timestamp_ms: 1_700_000_040_000,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             },
             1_700_000_040_000,
         );

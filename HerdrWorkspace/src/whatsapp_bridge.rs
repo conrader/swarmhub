@@ -9,7 +9,7 @@
 use crate::{
     bots,
     history::{History, now},
-    triggers,
+    triggers, whatsapp_accounts::{self, RELINK_MESSAGE, RELINK_REQUIRED},
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -46,6 +46,10 @@ pub(crate) const ABANDONED_PAIRING_TTL_MS: i64 = 5 * 60 * 1_000;
 /// can be pruned as dead (protects brand-new sessions racing with list/create calls).
 pub(crate) const UNLINKED_PRUNE_GRACE_MS: i64 = 30_000;
 pub(crate) const UNLINK_WARNING: &str = "Local access retired. Remote logout was not confirmed. Open WhatsApp on your phone and remove this device under Linked devices.";
+/// How long a pairing code for the phone is shown. WhatsApp itself ends it with the pairing connection.
+pub(crate) const PAIRING_CODE_TTL_MS: i64 = 150_000;
+/// Starts the reasons for which a phone that was just linked is turned away from a bot's number.
+const LINK_REFUSED: &str = "This phone was not linked:";
 const CLEANUP_FAILED: &str = "Local session cleanup failed. Retry logout.";
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const MEDIA_SEND_TIMEOUT: Duration = Duration::from_secs(120);
@@ -57,6 +61,14 @@ const RECONNECT_BACKOFF_SECS: [u64; 5] = [2, 4, 8, 16, 30];
 pub(crate) enum WorkerEvent {
     Qr {
         qr: String,
+    },
+    PairingCode {
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        phone: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
     },
     Status {
         status: String,
@@ -93,6 +105,12 @@ pub(crate) enum WorkerEvent {
         timestamp_ms: i64,
         #[serde(default)]
         raw_json: Option<String>,
+        /// Part of the history WhatsApp hands over, not a message that just came in.
+        #[serde(default)]
+        history: bool,
+        /// The sender's other JID, when WhatsApp names both the phone number and the `@lid`.
+        #[serde(default)]
+        sender_alt_jid: Option<String>,
     },
     LogoutResult { remote_unlinked: bool },
     SendResult {
@@ -163,6 +181,9 @@ pub(crate) enum WorkerCommand {
     SetConfig {
         ingest_groups: bool,
     },
+    Pair {
+        phone_number: String,
+    },
     Logout,
     Stop,
 }
@@ -174,6 +195,14 @@ pub(crate) struct QrState {
     pub expires_ms: i64,
 }
 
+/// A code to type on the phone under Linked devices, instead of scanning the QR.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct PairingCode {
+    pub code: String,
+    pub phone: Option<String>,
+    pub expires_ms: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LiveAccountState {
     pub status: String,
@@ -181,6 +210,7 @@ pub(crate) struct LiveAccountState {
     pub phone: Option<String>,
     pub last_error: Option<String>,
     pub qr: Option<QrState>,
+    pub pairing_code: Option<PairingCode>,
     pub reconnect_attempts: u32,
 }
 
@@ -192,6 +222,7 @@ impl Default for LiveAccountState {
             phone: None,
             last_error: None,
             qr: None,
+            pairing_code: None,
             reconnect_attempts: 0,
         }
     }
@@ -251,6 +282,8 @@ struct AccountRuntime {
     commands: Option<mpsc::UnboundedSender<WorkerCommand>>,
     stop_tx: Option<oneshot::Sender<SupervisorStop>>,
     task: Option<JoinHandle<()>>,
+    /// A pairing code was asked for before the worker ran: sent once, when it starts.
+    pair_phone: Option<String>,
 }
 
 impl Default for AccountRuntime {
@@ -260,6 +293,7 @@ impl Default for AccountRuntime {
             commands: None,
             stop_tx: None,
             task: None,
+            pair_phone: None,
         }
     }
 }
@@ -422,6 +456,58 @@ impl BridgeManager {
         None
     }
 
+    pub(crate) fn current_pairing_code(&self, account_id: &str, now_ms: i64) -> Option<PairingCode> {
+        self.live_state(account_id)?.pairing_code.filter(|code| code.expires_ms > now_ms)
+    }
+
+    /// Whether the account is a bot's own number: unlinking and clean-up never delete those.
+    fn is_bot_account(&self, account_id: &str) -> bool {
+        self.history
+            .db()
+            .ok()
+            .and_then(|db| whatsapp_accounts::AccountPolicy::load(&db, account_id).ok().flatten())
+            .is_some_and(|policy| policy.is_bot())
+    }
+
+    /// Asks for a code to type on the phone `digits`, starting the pairing connection if none runs.
+    pub(crate) fn request_pairing_code(self: &Arc<Self>, account_id: &str, digits: &str) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let (status, jid, phone): (String, Option<String>, Option<String>) = self
+            .history
+            .db()
+            .map_err(|_| "Could not open WhatsApp history.")?
+            .query_row(
+                "SELECT status, jid, phone_number FROM whatsapp_accounts WHERE id=?1",
+                [account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|_| "Could not verify WhatsApp account.")?;
+        if status != RELINK_REQUIRED && has_linked_creds(&self.auth_dir(account_id)) {
+            return Err("This account is already linked. Log it out before linking it again.".into());
+        }
+        if let Some(known) = canonical_identity_key(jid.as_deref(), phone.as_deref())
+            && known != digits
+        {
+            return Err(format!("This account belongs to +{known}. Link it with that number."));
+        }
+        let running = {
+            let guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(account_id).and_then(|rt| rt.task.as_ref()).is_some_and(|task| !task.is_finished())
+        };
+        if !running {
+            self.connect_locked(account_id)?;
+        }
+        let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = guard.entry(account_id.to_owned()).or_default();
+        rt.state.pairing_code = None;
+        rt.state.last_error = None;
+        let command = WorkerCommand::Pair { phone_number: digits.to_owned() };
+        if !rt.commands.as_ref().is_some_and(|commands| commands.send(command).is_ok()) {
+            rt.pair_phone = Some(digits.to_owned());
+        }
+        Ok(())
+    }
+
     /// Prunes dead `logged_out` ghost rows (whose credentials are already gone), abandoned
     /// unlinked QR sessions, and duplicate rows for the same phone number / JID while never
     /// disturbing an active `connected` session.
@@ -443,6 +529,7 @@ impl BridgeManager {
             created_ms: i64,
             updated_ms: i64,
             has_private_data: bool,
+            is_bot: bool,
         }
 
         let rows: Vec<RowInfo> = {
@@ -452,7 +539,9 @@ impl BridgeManager {
                         (EXISTS(SELECT 1 FROM whatsapp_chats WHERE account_id = a.id)
                          OR EXISTS(SELECT 1 FROM whatsapp_messages WHERE account_id = a.id)
                          OR EXISTS(SELECT 1 FROM whatsapp_bot_grants WHERE account_id = a.id)
-                         OR EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id = a.id))
+                         OR EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id = a.id)
+                         OR a.purpose = 'bot'),
+                        a.purpose = 'bot'
                  FROM whatsapp_accounts a
                  ORDER BY a.created_ms ASC",
             ) else {
@@ -471,6 +560,7 @@ impl BridgeManager {
                     created_ms: row.get(8)?,
                     updated_ms: row.get(9)?,
                     has_private_data: row.get::<_, i64>(10)? != 0,
+                    is_bot: row.get(11)?,
                 })
             })
             .ok()
@@ -498,6 +588,10 @@ impl BridgeManager {
         let mut by_identity: HashMap<String, Vec<&RowInfo>> = HashMap::new();
 
         for row in &rows {
+            // A bot's number waits for its phone as long as it takes, and is never merged into another account.
+            if row.is_bot {
+                continue;
+            }
             if row.status == "logged_out" {
                 // Only prune retired rows once their auth directory is confirmed gone on disk;
                 // rows with leftover credentials stay visible so the operator can retry logout.
@@ -638,7 +732,7 @@ impl BridgeManager {
                 let Ok(mut stmt) = tx.prepare(
                     "SELECT a.id, a.status
                      FROM whatsapp_accounts a
-                     WHERE a.jid IS NULL AND a.phone_number IS NULL
+                     WHERE a.jid IS NULL AND a.phone_number IS NULL AND a.purpose != 'bot'
                        AND NOT EXISTS(SELECT 1 FROM whatsapp_chats WHERE account_id = a.id)
                        AND NOT EXISTS(SELECT 1 FROM whatsapp_messages WHERE account_id = a.id)
                        AND NOT EXISTS(SELECT 1 FROM whatsapp_bot_grants WHERE account_id = a.id)
@@ -699,11 +793,29 @@ impl BridgeManager {
         self_chat_drafts: bool,
         ts: i64,
     ) -> Result<(), String> {
+        self.create_owned_and_connect(id, label, ingest_groups, self_chat_drafts, &Default::default(), ts)
+            .map_err(|(_, reason)| reason)
+    }
+
+    /// Like `create_and_connect_account`, with the account's owner and rules saved before its phone is linked.
+    pub(crate) fn create_owned_and_connect(
+        self: &Arc<Self>,
+        id: &str,
+        label: &str,
+        ingest_groups: bool,
+        self_chat_drafts: bool,
+        ownership: &whatsapp_accounts::OwnershipChange,
+        ts: i64,
+    ) -> Result<(), whatsapp_accounts::Refusal> {
+        let broken = |reason: &str| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, reason.to_owned());
         let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.prune_unlinked_pairing_before_create_locked(ts);
         {
-            let db = self.history.db().map_err(|_| "Could not open workspace history.")?;
-            db.execute(
+            let mut db = self.history.db().map_err(|_| broken("Could not open workspace history."))?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| broken("Could not create WhatsApp account."))?;
+            tx.execute(
                 "INSERT INTO whatsapp_accounts
                     (id, label, status, enabled, ingest_groups, self_chat_drafts, created_ms, updated_ms)
                  VALUES (?1, ?2, 'pairing', 1, ?3, ?4, ?5, ?5)",
@@ -715,7 +827,11 @@ impl BridgeManager {
                     ts,
                 ],
             )
-            .map_err(|_| "Could not create WhatsApp account.")?;
+            .map_err(|_| broken("Could not create WhatsApp account."))?;
+            if !ownership.is_empty() {
+                whatsapp_accounts::apply_ownership(&tx, id, ownership, ts)?;
+            }
+            tx.commit().map_err(|_| broken("Could not create WhatsApp account."))?;
         }
         if let Err(err) = self.connect_locked(id) {
             if let Ok(mut db) = self.history.db()
@@ -731,7 +847,7 @@ impl BridgeManager {
                 );
                 let _ = tx.commit();
             }
-            return Err(err);
+            return Err(broken(&err));
         }
         Ok(())
     }
@@ -755,6 +871,16 @@ impl BridgeManager {
 
         for (id, status) in rows {
             let has_creds = self.auth_dir(&id).join("creds.json").exists();
+            if !has_creds && self.is_bot_account(&id) {
+                // Nothing to reconnect with: it waits for "Link again", and does not start pairing by itself.
+                if let Ok(db) = self.history.db() {
+                    let _ = db.execute(
+                        "UPDATE whatsapp_accounts SET status=CASE WHEN jid IS NULL THEN 'disconnected' ELSE ?2 END WHERE id=?1",
+                        params![id, RELINK_REQUIRED],
+                    );
+                }
+                continue;
+            }
             if status != "logged_out" && (has_creds || matches!(status.as_str(), "connected" | "reconnecting")) {
                 let _ = self.connect(&id);
             }
@@ -786,6 +912,10 @@ impl BridgeManager {
         self.stop_supervisor(account_id);
 
         let auth_dir = self.auth_dir(account_id);
+        if existing_status == RELINK_REQUIRED {
+            // What is left of the unlinked session cannot log in any more.
+            self.remove_auth_dir_and_empty_parent(account_id).map_err(|_| CLEANUP_FAILED)?;
+        }
         if let Err(e) = ensure_private_dir(&auth_dir) {
             let reason = format!("Could not prepare private WhatsApp auth directory: {e}");
             self.record_error(account_id, "disconnected", &reason, now());
@@ -795,7 +925,7 @@ impl BridgeManager {
         let has_creds = has_linked_creds(&auth_dir);
         let has_identity = existing_jid.as_deref().is_some_and(|s| !s.trim().is_empty())
             || existing_phone.as_deref().is_some_and(|s| !s.trim().is_empty());
-        let initial_status = if has_identity || has_creds {
+        let initial_status = if has_creds || (has_identity && !self.is_bot_account(account_id)) {
             "reconnecting"
         } else {
             "pairing"
@@ -821,6 +951,8 @@ impl BridgeManager {
             rt.state.status = initial_status.into();
             rt.state.last_error = None;
             rt.state.qr = None;
+            rt.state.pairing_code = None;
+            rt.pair_phone = None;
             rt.state.reconnect_attempts = 0;
             rt.stop_tx = Some(stop_tx);
         }
@@ -854,7 +986,8 @@ impl BridgeManager {
                         (EXISTS(SELECT 1 FROM whatsapp_chats WHERE account_id = a.id)
                          OR EXISTS(SELECT 1 FROM whatsapp_messages WHERE account_id = a.id)
                          OR EXISTS(SELECT 1 FROM whatsapp_bot_grants WHERE account_id = a.id)
-                         OR EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id = a.id))
+                         OR EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id = a.id)
+                         OR a.purpose = 'bot')
                  FROM whatsapp_accounts a WHERE a.id = ?1",
                 [account_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
@@ -1005,6 +1138,16 @@ impl BridgeManager {
         self.stop_supervisor(id);
         let cleanup = self.remove_auth_dir_and_empty_parent(id);
         let failed = cleanup.is_err();
+        if self.is_bot_account(id) {
+            // Only the link is gone. `connect_locked` tries the clean-up again before the next one.
+            let message = match error.filter(|error| error == UNLINK_WARNING) {
+                Some(warning) => format!("{RELINK_MESSAGE} {warning}"),
+                None => RELINK_MESSAGE.to_owned(),
+            };
+            self.accounts.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+            self.persist_status(id, RELINK_REQUIRED, Some(&message), now());
+            return if failed { Err(CLEANUP_FAILED.into()) } else { Ok(()) };
+        }
         if failed {
             error = Some(match error {
                 Some(message) => format!("{message} {CLEANUP_FAILED}"),
@@ -1048,6 +1191,20 @@ impl BridgeManager {
             drop(guard);
             self.persist_status(id, "logged_out", error.as_deref(), ts);
         }
+        Ok(())
+    }
+
+    /// Deletes a bot's number for good, history and contacts included: only when the person deletes the account.
+    pub(crate) fn delete_unlinked_bot_account(&self, id: &str) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let failure = "Could not delete the WhatsApp account.";
+        let mut db = self.history.db().map_err(|_| failure)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| failure)?;
+        delete_account_rows_in_tx(&tx, id, now(), "WhatsApp account deleted").map_err(|_| failure)?;
+        tx.commit().map_err(|_| failure)?;
+        drop(db);
+        self.cleanup_removed_account_runtime(id);
+        self.history.notify_changed();
         Ok(())
     }
 
@@ -1291,6 +1448,9 @@ impl BridgeManager {
                     return;
                 }
                 rt.commands = Some(commands.clone());
+                if let Some(phone_number) = rt.pair_phone.take() {
+                    let _ = commands.send(WorkerCommand::Pair { phone_number });
+                }
             }
 
             let mut logged_out = false;
@@ -1389,6 +1549,7 @@ impl BridgeManager {
             rt.state.status = status.into();
             rt.state.last_error = Some(error.to_owned());
             rt.state.qr = None;
+            rt.state.pairing_code = None;
         }
         self.persist_status(account_id, status, Some(error), at_ms);
     }
@@ -1400,6 +1561,7 @@ impl BridgeManager {
             rt.state.status = "reconnecting".into();
             rt.state.last_error = Some(reason.to_owned());
             rt.state.qr = None;
+            rt.state.pairing_code = None;
             rt.state.reconnect_attempts = attempts;
         }
         self.persist_status(account_id, "reconnecting", Some(reason), at_ms);
@@ -1434,6 +1596,21 @@ impl BridgeManager {
                 }
                 self.persist_status(account_id, "pairing", None, at_ms);
             }
+            WorkerEvent::PairingCode { code, phone, error } => {
+                let code = code.filter(|code| !code.trim().is_empty());
+                let error = code
+                    .is_none()
+                    .then(|| error.unwrap_or_else(|| "WhatsApp gave no pairing code. Try again or scan the QR.".into()));
+                {
+                    let mut guard = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+                    let rt = guard.entry(account_id.to_owned()).or_default();
+                    rt.state.status = "pairing".into();
+                    rt.state.last_error = error.clone();
+                    rt.state.pairing_code =
+                        code.map(|code| PairingCode { code, phone, expires_ms: at_ms + PAIRING_CODE_TTL_MS });
+                }
+                self.persist_status(account_id, "pairing", error.as_deref(), at_ms);
+            }
             WorkerEvent::Status {
                 status,
                 jid,
@@ -1457,12 +1634,19 @@ impl BridgeManager {
                         Ok(removed) => deduplicated_ids = removed,
                         Err(reason) => {
                             self.stop_supervisor(account_id);
-                            self.record_error(account_id, "disconnected", &reason, at_ms);
+                            let mut status = "disconnected";
+                            if reason.starts_with(LINK_REFUSED) {
+                                // The wrong phone was linked. Without its session the right one can be linked next.
+                                let _ = self.remove_auth_dir_and_empty_parent(account_id);
+                                status = RELINK_REQUIRED;
+                            }
+                            self.record_error(account_id, status, &reason, at_ms);
                             return;
                         }
                     }
                     if normalized == "logged_out" {
                         let _ = self.finish_logout(account_id, error);
+                        let _ = bots::write(&self.history, |ctx| whatsapp_accounts::tell_unlinked(ctx, account_id));
                         return;
                     }
                 } else {
@@ -1478,6 +1662,7 @@ impl BridgeManager {
                     }
                     rt.state.last_error = error.clone();
                     if normalized != "pairing" {
+                        rt.state.pairing_code = None;
                         rt.state.qr = None;
                     }
                     if normalized == "connected" {
@@ -1514,6 +1699,8 @@ impl BridgeManager {
                 media_type,
                 timestamp_ms,
                 raw_json,
+                history,
+                sender_alt_jid,
             } => {
                 if !self.live_state(account_id).is_some_and(|state| state.status == "connected") {
                     return;
@@ -1530,6 +1717,8 @@ impl BridgeManager {
                     media_type,
                     timestamp_ms: if timestamp_ms > 0 { timestamp_ms } else { at_ms },
                     raw_json,
+                    history,
+                    sender_alt_jid,
                 };
                 if let Ok(inserted) = self.ingest_message(account_id, &msg, at_ms)
                     && inserted
@@ -1588,6 +1777,8 @@ impl BridgeManager {
             "SELECT jid, status='logged_out', label FROM whatsapp_accounts WHERE id=?1",
             [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).map_err(|_| failure)?;
+        let is_bot = is_bot_row(&tx, id).map_err(|_| failure)?;
+        let first_link = old.is_none();
         if let Some(jid) = owner {
             let new = normalize_self_jid(jid).ok_or("Invalid WhatsApp owner.")?;
             let matches = match old {
@@ -1595,14 +1786,29 @@ impl BridgeManager {
                 None => tx.query_row(
                     "SELECT NOT (EXISTS(SELECT 1 FROM whatsapp_chats WHERE account_id=?1)
                      OR EXISTS(SELECT 1 FROM whatsapp_messages WHERE account_id=?1)
-                     OR EXISTS(SELECT 1 FROM whatsapp_bot_grants WHERE account_id=?1)
+                     OR (?2=0 AND EXISTS(SELECT 1 FROM whatsapp_bot_grants WHERE account_id=?1))
                      OR EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id=?1))",
-                    [id], |r| r.get(0),
+                    // A bot's number may have rights before it has a phone.
+                    params![id, is_bot], |r| r.get(0),
                 ).map_err(|_| failure)?,
             };
+            if is_bot && !matches {
+                return Err(format!(
+                    "{LINK_REFUSED} it is not the number this account belongs to. Remove SwarmHub under Linked devices on it and link the original phone."
+                ));
+            }
             if retired || !matches {
                 return Err("Cannot verify the original WhatsApp owner. History preserved. Connect a new account.".into());
             }
+        } else if is_bot {
+            // Unlinking takes only the link away. The owner's JID stays, so that only the same number comes back.
+            tx.execute(
+                "UPDATE whatsapp_accounts SET status=?2, linked_ms=NULL, last_error=?3, updated_ms=?4 WHERE id=?1",
+                params![id, RELINK_REQUIRED, error.unwrap_or(RELINK_MESSAGE), ts],
+            ).map_err(|_| failure)?;
+            tx.commit().map_err(|_| failure)?;
+            self.history.notify_changed();
+            return Ok(Vec::new());
         } else {
             close_account_draft_cards_in_tx(&tx, id, ts, "WhatsApp account logged out")
                 .map_err(|_| failure)?;
@@ -1618,6 +1824,7 @@ impl BridgeManager {
         if !matches!(tx.execute(
             "UPDATE whatsapp_accounts SET status=?2, jid=?3, phone_number=?4,
              last_connected_ms=?5, last_error=?6, updated_ms=?7,
+             linked_ms=CASE WHEN ?3 IS NULL THEN NULL ELSE coalesce(linked_ms,?7) END,
              enabled=CASE WHEN ?3 IS NULL THEN 0 ELSE enabled END WHERE id=?1",
             params![id, status, owner, owner.and(phone), owner.map(|_| ts), error, ts],
         ), Ok(1)) {
@@ -1646,6 +1853,12 @@ impl BridgeManager {
                 {
                     continue;
                 }
+                // Merging would delete a bot's number, or take a person's number over for a bot.
+                if is_bot || is_bot_row(&tx, &other_id).map_err(|_| failure)? {
+                    return Err(format!(
+                        "{LINK_REFUSED} its number is already used by the WhatsApp account \"{other_label}\". Remove SwarmHub under Linked devices on it and link another phone."
+                    ));
+                }
                 let adopt = if !adopted_label && !is_default_account_label(&other_label) {
                     adopted_label = true;
                     Some(other_label.as_str())
@@ -1665,6 +1878,9 @@ impl BridgeManager {
             }
         }
 
+        if is_bot {
+            whatsapp_accounts::settle_owner(&tx, id, first_link, ts).map_err(|_| failure)?;
+        }
         tx.commit().map_err(|_| failure)?;
         self.history.notify_changed();
         Ok(deduplicated_ids)
@@ -1735,22 +1951,24 @@ impl BridgeManager {
         at_ms: i64,
     ) -> Result<bool, String> {
         let is_group = msg.is_group || msg.chat_jid.trim().ends_with("@g.us");
+        let live;
         let inserted = {
             let db = self
                 .history
                 .db()
                 .map_err(|_| "Could not open workspace history database.".to_owned())?;
-            let flags: Option<(i64, i64)> = db
+            let flags: Option<(i64, i64, Option<i64>)> = db
                 .query_row(
-                    "SELECT enabled, ingest_groups FROM whatsapp_accounts WHERE id = ?1 AND status = 'connected' AND jid IS NOT NULL",
+                    "SELECT enabled, ingest_groups, linked_ms FROM whatsapp_accounts WHERE id = ?1 AND status = 'connected' AND jid IS NOT NULL",
                     [account_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()
                 .map_err(|e| format!("Could not query WhatsApp account: {e}"))?;
-            let Some((enabled, ingest_groups)) = flags else {
+            let Some((enabled, ingest_groups, linked_ms)) = flags else {
                 return Ok(false);
             };
+            live = whatsapp_accounts::is_live(linked_ms, msg);
             if enabled == 0 || (is_group && ingest_groups == 0) {
                 return Ok(false);
             }
@@ -1758,7 +1976,7 @@ impl BridgeManager {
                 .map_err(|e| format!("Could not store WhatsApp message: {e}"))?
         };
 
-        if inserted && !msg.from_me {
+        if inserted && live && !msg.from_me {
             let mut woke = false;
             let _ = bots::write(&self.history, |ctx| {
                 woke = forward_to_triggers(ctx, account_id, msg, is_group, at_ms)?;
@@ -1785,6 +2003,9 @@ pub(crate) struct IngestMessage {
     pub media_type: Option<String>,
     pub timestamp_ms: i64,
     pub raw_json: Option<String>,
+    /// Handed over as history: kept, but nobody wakes for it.
+    pub history: bool,
+    pub sender_alt_jid: Option<String>,
 }
 
 pub(crate) fn upsert_chat_metadata_row(
@@ -1834,7 +2055,7 @@ pub(crate) fn upsert_message_row(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(trimmed_jid))
         .unwrap_or(trimmed_jid);
-    let unread_inc: i64 = if msg.from_me { 0 } else { 1 };
+    let unread_inc: i64 = if msg.from_me || msg.history { 0 } else { 1 };
     db.execute(
         "INSERT INTO whatsapp_chats (account_id, jid, name, is_group, muted, last_message_ms, unread_count)
          VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)
@@ -1887,6 +2108,9 @@ fn forward_to_triggers(
     is_group: bool,
     _at_ms: i64,
 ) -> rusqlite::Result<bool> {
+    let Some(admitted) = whatsapp_accounts::admit(ctx.db, account_id, msg, is_group, ctx.now, ctx.zone)? else {
+        return Ok(false);
+    };
     let all_triggers = triggers::list(ctx.db)?;
     if all_triggers.is_empty() {
         return Ok(false);
@@ -1914,7 +2138,7 @@ fn forward_to_triggers(
         })
         .unwrap_or_else(|| trimmed_jid.to_owned());
     let chat_name = chat_name_owned.as_str();
-    let payload = json!({
+    let mut payload = json!({
         "source": "whatsapp",
         "quiet": true,
         "account_id": account_id,
@@ -1928,6 +2152,9 @@ fn forward_to_triggers(
         "body": msg.body,
         "timestamp_ms": msg.timestamp_ms,
     });
+    if let Some(until) = admitted.hold_until_ms {
+        payload[triggers::HOLD_UNTIL] = json!(until);
+    }
     let preview: String = msg.body.chars().take(180).collect();
     let summary = if is_group {
         format!(
@@ -1955,6 +2182,10 @@ fn forward_to_triggers(
     let mut woke = false;
     for trigger in all_triggers {
         if !trigger.enabled || trigger.circuit_open || trigger.source_kind != "webhook" {
+            continue;
+        }
+        // The owner of the number gets each message once, by the number's own trigger.
+        if admitted.owner.as_ref() == Some(&trigger.owner_bot) && !triggers::config_direct(&trigger.config) {
             continue;
         }
         let cfg = parse_webhook_config(&trigger.config);
@@ -2303,6 +2534,8 @@ pub(crate) fn delete_account_rows_in_tx(
     tx.execute("DELETE FROM whatsapp_chats WHERE account_id = ?1", [account_id])?;
     tx.execute("DELETE FROM whatsapp_bot_grants WHERE account_id = ?1", [account_id])?;
     tx.execute("DELETE FROM whatsapp_outbound_drafts WHERE account_id = ?1", [account_id])?;
+    tx.execute("DELETE FROM whatsapp_account_contacts WHERE account_id = ?1", [account_id])?;
+    triggers::remove_direct_whatsapp(tx, account_id)?;
     let deleted = tx.execute("DELETE FROM whatsapp_accounts WHERE id = ?1", [account_id])?;
     Ok(deleted > 0)
 }
@@ -2345,6 +2578,10 @@ async fn finish_removed_account_cleanup_async(
     }
 }
 
+fn is_bot_row(db: &Connection, account_id: &str) -> rusqlite::Result<bool> {
+    Ok(whatsapp_accounts::AccountPolicy::load(db, account_id)?.is_some_and(|policy| policy.is_bot()))
+}
+
 pub(crate) fn prune_dead_row_if_still_eligible_in_tx(
     tx: &rusqlite::Transaction<'_>,
     account_id: &str,
@@ -2359,7 +2596,8 @@ pub(crate) fn prune_dead_row_if_still_eligible_in_tx(
                     (EXISTS(SELECT 1 FROM whatsapp_chats WHERE account_id = a.id)
                      OR EXISTS(SELECT 1 FROM whatsapp_messages WHERE account_id = a.id)
                      OR EXISTS(SELECT 1 FROM whatsapp_bot_grants WHERE account_id = a.id)
-                     OR EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id = a.id))
+                     OR EXISTS(SELECT 1 FROM whatsapp_outbound_drafts WHERE account_id = a.id)
+                     OR a.purpose = 'bot')
              FROM whatsapp_accounts a WHERE a.id = ?1",
             [account_id],
             |r| {
@@ -2379,7 +2617,7 @@ pub(crate) fn prune_dead_row_if_still_eligible_in_tx(
     };
     let still_eligible = match reason {
         PruneDeadReason::LoggedOut => {
-            status == "logged_out" && matches!(auth_dir.try_exists(), Ok(false))
+            status == "logged_out" && !is_bot_row(tx, account_id)? && matches!(auth_dir.try_exists(), Ok(false))
         }
         PruneDeadReason::UnlinkedStale { startup } => {
             let unlinked_clean = status != "logged_out"
@@ -2409,7 +2647,7 @@ pub(crate) fn consolidate_duplicate_if_still_eligible_in_tx(
     ts: i64,
     note: &str,
 ) -> rusqlite::Result<bool> {
-    if keeper_id == duplicate_id {
+    if keeper_id == duplicate_id || is_bot_row(tx, keeper_id)? || is_bot_row(tx, duplicate_id)? {
         return Ok(false);
     }
     let keeper: Option<(String, String, Option<String>, Option<String>)> = tx
@@ -2507,7 +2745,10 @@ fn has_linked_creds(auth_dir: &Path) -> bool {
         .and_then(|me| me.get("id"))
         .and_then(Value::as_str)
         .is_some_and(|id| !id.trim().is_empty());
-    registered || has_me_id
+    // A code that was asked for and never typed on the phone leaves a `me` without the phone's signature.
+    let code_not_typed = obj.get("pairingCode").and_then(Value::as_str).is_some_and(|code| !code.is_empty())
+        && obj.get("account").is_none_or(Value::is_null);
+    registered || (has_me_id && !code_not_typed)
 }
 
 #[cfg(test)]
@@ -2644,6 +2885,8 @@ pub(crate) mod mock {
                 media_type: None,
                 timestamp_ms: 2000,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             },
             2000,
         );
@@ -2705,6 +2948,8 @@ pub(crate) mod mock {
                 media_type: None,
                 timestamp_ms: 2200,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             },
             2200,
         );
@@ -2796,6 +3041,8 @@ pub(crate) mod mock {
                     media_type: None,
                     timestamp_ms: 2300,
                     raw_json: None,
+                    history: false,
+                    sender_alt_jid: None,
                 },
                 2300,
             );
