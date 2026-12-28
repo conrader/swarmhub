@@ -657,6 +657,8 @@ mod tests {
                 media_type: Some("image".into()),
                 timestamp_ms: 2_000,
                 raw_json: None,
+                history: false,
+                sender_alt_jid: None,
             };
             assert!(upsert_message_row(&db, "acct", &stored, false).unwrap());
         }

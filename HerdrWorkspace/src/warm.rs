@@ -21,7 +21,7 @@ use crate::{
     core::{self, Delivery, Failure, Terminal},
     history::{History, StoreError, now},
 };
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep};

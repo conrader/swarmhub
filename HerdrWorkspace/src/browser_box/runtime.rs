@@ -1738,6 +1738,7 @@ esac"#,
                 daemon: None,
                 selection: None,
                 docker_probe_error: None,
+                box_cpus_override: None,
             };
             assert_eq!(r.can_isolate().await.unwrap_err(), NO_ISOLATION, "{help}");
         }
@@ -1760,6 +1761,7 @@ esac"#,
                 daemon: None,
                 selection: None,
                 docker_probe_error: None,
+                box_cpus_override: None,
             };
             assert_eq!(
                 r.can_isolate().await.unwrap_err(),
@@ -1784,6 +1786,7 @@ esac"#,
                 daemon: None,
                 selection: None,
                 docker_probe_error: None,
+                box_cpus_override: None,
             };
             assert_eq!(r.podman_network_ready().await.is_ok(), ok, "{backend}");
         }
