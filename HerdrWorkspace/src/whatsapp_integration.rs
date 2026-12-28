@@ -258,7 +258,7 @@ struct QrResponse {
     last_error: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateAccountBody {
     #[serde(default)]
@@ -5769,6 +5769,7 @@ mod tests {
                 label: Some("FailTest".into()),
                 ingest_groups: Some(true),
                 self_chat_drafts: Some(true),
+                ..Default::default()
             }),
         )
         .await;
