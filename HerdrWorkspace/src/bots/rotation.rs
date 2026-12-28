@@ -626,7 +626,7 @@ pub(crate) async fn rotate_if_due(
     if w.core.identify().await?.core.id != core {
         return Ok(false);
     }
-    let mut agents = w.core.agents().await?;
+    let mut agents = w.agents().await?;
     crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
     let Some(agent) = agents.iter().find(|a| {
         a.address == old.address && a.created_ms == old.created_ms && a.launch_key() == Some(key)
@@ -639,7 +639,7 @@ pub(crate) async fn rotate_if_due(
     crate::check_rollover(w, core, &agents, agent, key)?;
     let current = crate::dispatch::structured::reconcile_terminal(
         &w.history,
-        w.core.agent(&agent.address, agent.created_ms).await?,
+        w.refresh_agent(agent).await?,
     );
     if current.launch_key() != Some(key)
         || !ready(&current)
@@ -658,7 +658,7 @@ pub(crate) async fn rotate_if_due(
     if !claimed {
         return Ok(false);
     }
-    let result = w.core.end(&current).await;
+    let result = w.end_agent(&current).await;
     if result.is_ok() {
         if let Ok(db) = w.history.db() {
             let _ = db.execute("DELETE FROM session_active_task WHERE launch_key = ?1", [key]);

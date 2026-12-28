@@ -14,7 +14,7 @@ use crate::{
     },
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixListener,
@@ -647,5 +647,134 @@ async fn context_rotation_and_the_end_of_a_retired_program_wait_for_the_message_
     assert!(d.old_runs().await);
     d.set_old("test_screen", json!(BOX));
     retired_gemini(&d.w, "core", &d.w.agents().await.unwrap()).await;
+    assert!(!d.old_runs().await);
+}
+
+impl Desk {
+    /// Core goes away. Returns the number of calls that still try to reach it.
+    fn without_core(&mut self) -> Arc<AtomicUsize> {
+        let socket = self.w.core.0.clone();
+        std::fs::remove_file(&socket).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        self.tasks.push(tokio::spawn(async move {
+            // Each call opens a connection of its own. It is closed without an answer.
+            while let Ok((stream, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        }));
+        calls
+    }
+
+    fn started_without_auto(&self) {
+        self.history.db().unwrap()
+            .execute("UPDATE journal SET launch_auto=0 WHERE launch_key=?1", [&self.old_key]).unwrap();
+    }
+
+    async fn reap(&self) {
+        // Idle for longer than the limit of the reaper below.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let agents = sessions_of(&self.w, &self.bot).await.unwrap().agents;
+        let config = crate::antigravity_reaper::Config { max_idle_count: 0, idle_reap_ms: 1 };
+        crate::antigravity_reaper::reap(&self.w, "core", &agents, config).await;
+    }
+}
+
+#[tokio::test]
+async fn a_holder_session_is_found_and_written_to_while_core_is_away() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    let outbox = d.hand_off();
+    let calls = d.without_core();
+
+    let found = sessions_of(&d.w, &d.bot).await.unwrap();
+    assert_eq!(found.core_id, "core", "the id that its launch is recorded under");
+    assert_eq!(found.agents.len(), 1);
+    assert_eq!((found.agents[0].address.as_str(), found.agents[0].is_holder()), (d.old.address.as_str(), true));
+
+    let mut item = crate::history::PersonPending {
+        id: 1, bot: Some(d.bot.id.clone()), core_id: "core".into(), address: String::new(), created_ms: 0,
+        task: 1, prompt: TEXT.into(),
+    };
+    let (core_id, hello) = person_core(&d.w, &item).await.unwrap();
+    assert_eq!((core_id.as_str(), hello.is_none()), ("core", true), "a message for the bot");
+    item.bot = None;
+    (item.address, item.created_ms) = (d.old.address.clone(), d.old.created_ms);
+    let (core_id, hello) = person_core(&d.w, &item).await.unwrap();
+    assert_eq!((core_id.as_str(), hello.is_none()), ("core", true), "a message for the session");
+
+    // The wrapper hangs up, so the message did reach the transport of the session and waits for the next try.
+    let sent = d.deliver().await;
+    assert!(matches!(sent, Outcome::Deferred), "{sent:?}");
+    assert_eq!(d.phases(), ["not_sent"]);
+    assert_eq!(d.row(outbox), ("pending".into(), Some("unsent".into())));
+    assert!(d.old_runs().await);
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_newer_launch_or_a_missing_session_is_looked_up_in_core_too() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    assert!(holder_session_of(&d.w, &d.bot).await.unwrap().is_some());
+    let newer = testing::session(&d.history, "Worker", "t3");
+    d.history.db().unwrap()
+        .execute("UPDATE journal SET parent_bot_id=?1 WHERE launch_key=?2", params![d.bot.id, newer]).unwrap();
+    assert!(holder_session_of(&d.w, &d.bot).await.unwrap().is_none(), "the newer launch can run in Core");
+    d.history.db().unwrap().execute("UPDATE journal SET parent_bot_id=NULL WHERE launch_key=?1", [&newer]).unwrap();
+
+    d.w.end_agent(&d.old).await.unwrap();
+    assert!(holder_session_of(&d.w, &d.bot).await.unwrap().is_none());
+    assert!(sessions_of(&d.w, &d.bot).await.unwrap().agents.is_empty());
+    let calls = d.without_core();
+    assert!(sessions_of(&d.w, &d.bot).await.is_err(), "no session is not the same as no answer");
+    assert!(calls.load(Ordering::SeqCst) > 0);
+}
+
+#[tokio::test]
+async fn auto_mode_ends_a_holder_session_only_at_a_permission_prompt() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    d.started_without_auto();
+    let calls = d.without_core();
+    crate::bot_agent_settings::end_session_stuck_without_auto(&d.w, &d.bot.id).await;
+    assert!(d.old_runs().await, "nothing waits for the person");
+
+    let _hold = d.w.approvals.push_test_pending(7, &d.bot.agent_name, "Bash", "{}");
+    d.w.approvals.assign_test_pending(7, &d.old_key);
+    crate::bot_agent_settings::end_session_stuck_without_auto(&d.w, &d.bot.id).await;
+    assert!(!d.old_runs().await);
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn an_idle_antigravity_session_in_the_holder_is_reaped_without_core() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    let calls = d.without_core();
+    let _hold = d.w.approvals.push_test_pending(7, &d.bot.agent_name, "Bash", "{}");
+    d.w.approvals.assign_test_pending(7, &d.old_key);
+    d.reap().await;
+    assert!(d.old_runs().await, "an open approval keeps it");
+    d.w.approvals.clear_test_pending(7);
+    d.reap().await;
+    assert!(!d.old_runs().await);
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_core_session_is_still_found_renewed_and_reaped_through_core() {
+    let d = core_desk(json!(BOX)).await;
+    let found = sessions_of(&d.w, &d.bot).await.unwrap();
+    assert_eq!((found.core_id.as_str(), found.agents.len()), ("core", 1));
+    assert_eq!((found.agents[0].address.as_str(), found.agents[0].is_holder()), ("t2", false));
+    assert!(d.w.output(&d.old).await.unwrap().text.contains('❯'));
+    d.started_without_auto();
+    crate::bot_agent_settings::end_session_stuck_without_auto(&d.w, &d.bot.id).await;
+    assert!(d.old_runs().await);
+    d.set_old("status", json!({"state": "blocked", "kind": "permission", "app": "antigravity", "msg": ""}));
+    crate::bot_agent_settings::end_session_stuck_without_auto(&d.w, &d.bot.id).await;
+    assert!(!d.old_runs().await);
+
+    let d = core_desk(json!(BOX)).await;
+    d.reap().await;
     assert!(!d.old_runs().await);
 }

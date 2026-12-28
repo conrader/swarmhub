@@ -190,24 +190,33 @@ impl Workspace {
     /// Lists terminals from Core plus any live/recorded sessions from the Holder backend
     /// when this workspace uses holder sessions.
     pub(crate) async fn agents(&self) -> Result<Vec<core::Terminal>, Failure> {
+        Ok(self.listed_agents().await?.0)
+    }
+
+    /// `agents`, and whether the holder listed its sessions too. After `false` a holder session that is missing
+    /// from the list can still run.
+    pub(crate) async fn listed_agents(&self) -> Result<(Vec<core::Terminal>, bool), Failure> {
         let mut agents = self.core.agents().await?;
-        if sessions::holder::holder_active_for(&self.history)
-            && let Ok(Ok(holder_agents)) = tokio::time::timeout(
-                HOLDER_LOOKUP_TIMEOUT,
-                sessions::holder_for(&self.history).list(),
-            )
-            .await
-        {
-            for terminal in holder_agents {
-                if !agents
-                    .iter()
-                    .any(|a| a.address == terminal.address && a.created_ms == terminal.created_ms)
-                {
-                    agents.push(terminal);
-                }
+        if !sessions::holder::holder_active_for(&self.history) {
+            return Ok((agents, true));
+        }
+        let Ok(Ok(holder_agents)) = tokio::time::timeout(
+            HOLDER_LOOKUP_TIMEOUT,
+            sessions::holder_for(&self.history).list(),
+        )
+        .await
+        else {
+            return Ok((agents, false));
+        };
+        for terminal in holder_agents {
+            if !agents
+                .iter()
+                .any(|a| a.address == terminal.address && a.created_ms == terminal.created_ms)
+            {
+                agents.push(terminal);
             }
         }
-        Ok(agents)
+        Ok((agents, true))
     }
 
     /// False when this workspace has holder sessions and the holder does not list them, so that a session
@@ -223,7 +232,12 @@ impl Workspace {
     /// Looks up a single terminal by `(id, created)` from Holder or Core.
     pub(crate) async fn agent(&self, id: &str, created: u64) -> Result<core::Terminal, Failure> {
         if sessions::is_holder_session(&self.history, id, created).await {
-            sessions::holder_for(&self.history).get(id, created).await
+            tokio::time::timeout(
+                HOLDER_LOOKUP_TIMEOUT,
+                sessions::holder_for(&self.history).get(id, created),
+            )
+            .await
+            .unwrap_or(Err(Failure::Unreachable))
         } else {
             self.core.agent(id, created).await
         }
@@ -245,6 +259,23 @@ impl Workspace {
             .unwrap_or(Err(Failure::Unreachable))
         } else {
             self.core.agent(&agent.address, agent.created_ms).await
+        }
+    }
+
+    /// What a terminal shows, from its owning backend. Core gives the screen. The holder has only the raw output or
+    /// the frames of the session, which can quote any text: do not look for a dialog or a prompt in them.
+    pub(crate) async fn output(&self, agent: &core::Terminal) -> Result<core::Output, Failure> {
+        if agent.is_holder()
+            || sessions::is_holder_session(&self.history, &agent.address, agent.created_ms).await
+        {
+            tokio::time::timeout(
+                HOLDER_LOOKUP_TIMEOUT,
+                sessions::holder_for(&self.history).observe(agent),
+            )
+            .await
+            .unwrap_or(Err(Failure::Unreachable))
+        } else {
+            self.core.output(agent).await
         }
     }
 
@@ -3464,7 +3495,8 @@ async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, tex
     for file in files {
         const STAGING: ApiError =
             ApiError::Conflict("A file could not be attached. The task was not sent.");
-        if w.core.identify().await?.core.id != core_id {
+        // The holder keeps the files of its sessions, whatever Core runs now.
+        if !agent.is_holder() && w.core.identify().await?.core.id != core_id {
             return Err(CHANGED);
         }
         let staged = w
@@ -3482,7 +3514,7 @@ async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, tex
     let text = if paths.is_empty() {
         text.to_owned()
     } else {
-        if w.core.identify().await?.core.id != core_id {
+        if !agent.is_holder() && w.core.identify().await?.core.id != core_id {
             return Err(CHANGED);
         }
         let current = w.refresh_agent(agent).await?;
@@ -4963,17 +4995,29 @@ async fn deliver_completion(
         let _ = bots::write(&w.history, |ctx| completions::defer(ctx, outbox, blocker));
     };
     let _turn = task_turn(w, &agent.address, agent.created_ms).await;
-    let Ok(hello) = w.core.identify().await else {
-        return defer(Blocker::Core);
-    };
-    if hello.core.id != core {
-        return defer(Blocker::Changed);
-    }
-    if !hello.supports_completion_send() {
-        return defer(Blocker::Unsupported);
-    }
-    let Ok(agents) = w.core.agents().await else {
-        return defer(Blocker::Core);
+    let agents = if agent.is_holder() {
+        if !core::HOLDER_COMPLETIONS {
+            return defer(Blocker::Unsupported);
+        }
+        match w.refresh_agent(agent).await {
+            Ok(current) => vec![dispatch::structured::reconcile_terminal(&w.history, current)],
+            Err(Failure::Missing) => return defer(Blocker::Changed),
+            Err(_) => return defer(Blocker::NotReady),
+        }
+    } else {
+        let Ok(hello) = w.core.identify().await else {
+            return defer(Blocker::Core);
+        };
+        if hello.core.id != core {
+            return defer(Blocker::Changed);
+        }
+        if !hello.supports_completion_send() {
+            return defer(Blocker::Unsupported);
+        }
+        let Ok(agents) = w.agents().await else {
+            return defer(Blocker::Core);
+        };
+        agents
     };
     let Some(key) = agent.launch_key() else {
         return defer(Blocker::Unmapped);

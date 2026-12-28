@@ -992,7 +992,7 @@ async fn mission_agents(w: &Workspace, core_retry: &mut Option<Instant>) -> Opti
     if core_retry.is_some_and(|until| Instant::now() < until) {
         return Some(Vec::new());
     }
-    match w.core.agents().await {
+    match w.agents().await {
         Ok(agents) => {
             *core_retry = None;
             Some(agents)
@@ -1048,7 +1048,7 @@ async fn tick(
                     (hello.core.id, keys)
                 })
             } else {
-                match (w.core.identify().await, w.core.agents().await) {
+                match (w.core.identify().await, w.agents().await) {
                     (Ok(hello), Ok(list)) => {
                         let keys = list
                             .iter()
@@ -1772,7 +1772,7 @@ pub(crate) fn busy_front_desk_turn(w: &Workspace, core_id: &str, agent: &Termina
 
 /// The agent's whole screen, or `None` when it cannot be read now.
 pub(crate) async fn screen(w: &Workspace, agent: &Terminal) -> Option<String> {
-    match tokio::time::timeout(std::time::Duration::from_secs(2), w.core.output(agent)).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), w.output(agent)).await {
         Ok(Ok(output)) if output.is_complete() => Some(output.text),
         _ => None,
     }
@@ -1910,19 +1910,31 @@ pub(crate) async fn observe_turns(
     }
     let mut watching = BTreeSet::new();
     if !targets.is_empty() {
-        let (hello, mut agents) = tokio::join!(w.core.identify(), w.core.agents());
-        if let Ok(list) = &mut agents {
-            crate::dispatch::structured::reconcile_terminals(&w.history, list);
-        }
+        // Asked once, and only when the session of a bot is not in the holder.
+        let mut on_core = None;
         for target in targets {
             let bot = super::one(&*w.history.db()?, &target)?;
-            let agent = match (&hello, &agents, bot) {
-                (Ok(hello), Ok(agents), Some(bot)) => agent_of(&w.history, &hello.core.id, agents, &bot)
-                    .map(|index| &agents[index]),
-                _ => None,
+            let held = match &bot {
+                Some(bot) => holder_session_of(w, bot).await,
+                None => Ok(None),
+            };
+            if matches!(held, Ok(None)) && on_core.is_none() {
+                let (hello, mut agents) = tokio::join!(w.core.identify(), w.agents());
+                if let Ok(list) = &mut agents {
+                    crate::dispatch::structured::reconcile_terminals(&w.history, list);
+                }
+                on_core = Some((hello, agents));
+            }
+            let (known, agent) = match (&held, &on_core) {
+                (Ok(Some((_, agent))), _) => (true, Some(agent)),
+                (Ok(None), Some((Ok(hello), Ok(agents)))) => {
+                    let index = bot.as_ref().and_then(|bot| agent_of(&w.history, &hello.core.id, agents, bot));
+                    (true, index.map(|index| &agents[index]))
+                }
+                _ => (false, None),
             };
             let turn = match agent {
-                None if hello.is_err() || agents.is_err() => Turn::Unknown,
+                None if !known => Turn::Unknown,
                 None => Turn::Offline,
                 Some(a) => match (a.status.as_ref().map(|s| s.state.as_str()),
                     a.launch_key().and_then(|key| w.approvals.waits_on(key).ok())) {
@@ -1961,8 +1973,9 @@ pub(crate) async fn observe_turns(
                 }
                 Ok(())
             })?;
-            if matches!(turn, Turn::Working | Turn::Prompt) && hello.as_ref().is_ok_and(|h| h.supports("events.subscribe"))
-                && let Some(agent) = agent
+            if matches!(turn, Turn::Working | Turn::Prompt)
+                && matches!(&on_core, Some((Ok(hello), _)) if hello.supports("events.subscribe"))
+                && let Some(agent) = agent.filter(|agent| !agent.is_holder())
             {
                 watching.insert(agent.address.clone());
                 if subscriptions.get(&agent.address).is_none_or(|task| task.is_finished()) {
@@ -2693,6 +2706,38 @@ fn goes_mid_turn(w: &Workspace, item: &crate::history::PersonPending, agent: &Te
         })
 }
 
+/// The Core id that a waiting person message is delivered under. Core is asked, and its answer returned, unless the
+/// session of the message runs in the holder: Core does not know that one and may be away.
+async fn person_core(
+    w: &Workspace,
+    item: &crate::history::PersonPending,
+) -> Result<(String, Option<crate::core::Hello>), crate::core::Failure> {
+    let held = if !item.address.is_empty()
+        && crate::sessions::is_holder_session(&w.history, &item.address, item.created_ms).await
+    {
+        w.history.reader().ok().and_then(|db| {
+            db.query_row(
+                "SELECT core_id FROM journal WHERE address=?1 AND created_ms=?2 AND launch_key IS NOT NULL",
+                params![item.address, item.created_ms],
+                |row| row.get(0),
+            )
+            .ok()
+        })
+    } else {
+        let bot = item.bot.as_deref()
+            .and_then(|id| w.history.reader().ok().and_then(|db| super::one(&db, id).ok().flatten()));
+        match &bot {
+            Some(bot) => holder_session_of(w, bot).await?.map(|(core_id, _)| core_id),
+            None => None,
+        }
+    };
+    if let Some(core_id) = held {
+        return Ok((core_id, None));
+    }
+    let hello = w.core.identify().await?;
+    Ok((hello.core.id.clone(), Some(hello)))
+}
+
 /// Delivers the next queued person turn once its agent is free.
 pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> bool {
     use crate::{core::Failure, history::{History, State}};
@@ -2715,14 +2760,14 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
         }
         false
     };
-    let Ok(hello) = w.core.identify().await else {
+    let Ok((core_id, hello)) = person_core(w, item).await else {
         return waiting("Waiting for Herdr Core.");
     };
-    if !(durable.is_some() && item.core_id.is_empty()) && hello.core.id != item.core_id {
+    if !(durable.is_some() && item.core_id.is_empty()) && core_id != item.core_id {
         return fail("Herdr Core changed before the queued message could be sent.");
     }
     let agent = if let Some(request) = &durable {
-        match request.resolve(w, &hello.core.id, item.task).await {
+        match request.resolve(w, &core_id, item.task).await {
             Ok(agent) => agent,
             Err(person_message::Hold::Wait(reason)) => return waiting(&reason),
             Err(person_message::Hold::Failed(reason)) => return fail(reason),
@@ -2730,7 +2775,7 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
     } else if let Some(ref bot_id) = item.bot
         && (item.address.is_empty() || item.created_ms == 0)
     {
-        match resolve_bot_agent_for_person(w, &hello.core.id, bot_id).await {
+        match resolve_bot_agent_for_person(w, &core_id, bot_id).await {
             Ok(Some(agent)) => agent,
             Ok(None) => return false,
             Err(why) => return fail(&why),
@@ -2759,7 +2804,7 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
         if launch.as_deref() != agent.launch_key() {
             return waiting("Waiting for the current bot session.");
         }
-        if let Err(reason) = request.ready(w, &hello.core.id, &agent, item.task).await {
+        if let Err(reason) = request.ready(w, &core_id, &agent, item.task).await {
             return waiting(reason);
         }
     } else if agent.require_live().is_err()
@@ -2779,19 +2824,21 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
     {
         return waiting(reason);
     }
-    if crate::bot_agent_settings::delivery(w, &agent, Some(&hello.core.id), item.bot.as_deref()).is_err() {
+    if crate::bot_agent_settings::delivery(w, &agent, Some(&core_id), item.bot.as_deref()).is_err() {
         return waiting("Waiting for the bot’s reviewed session.");
     }
     // Only a message with files is staged; one without can be typed together with the next ones.
     let staged = if let Some(request) = &durable {
         let Ok(files) = person_message::files(w, item.task) else { return waiting("Waiting to read attachments."); };
-        if !files.is_empty() && !hello.supports("terminal.put") {
+        if !files.is_empty() && !agent.is_holder()
+            && !hello.as_ref().is_some_and(|hello| hello.supports("terminal.put"))
+        {
             return waiting("Waiting for attachment support on this Core.");
         }
         if !files.is_empty() && request.begin_effects(w, item.task).is_err() {
             return waiting("Waiting for the queue.");
         }
-        match crate::stage_message(w, &agent, &hello.core.id, &item.prompt, &files).await {
+        match crate::stage_message(w, &agent, &core_id, &item.prompt, &files).await {
             Ok(prompt) if crate::core::validate_task(&prompt).is_ok() => (!files.is_empty()).then_some(prompt),
             Ok(_) => return fail("The message with its attachment paths is too long."),
             // Core may already have stored a partial upload. Keep the effects fence
@@ -2805,7 +2852,7 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
         if current.launch_key() != agent.launch_key() {
             return waiting("Waiting for the current launch.");
         }
-        if let Err(reason) = request.ready(w, &hello.core.id, &current, item.task).await {
+        if let Err(reason) = request.ready(w, &core_id, &current, item.task).await {
             return waiting(reason);
         }
     }
@@ -2815,7 +2862,7 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
         let Ok(mut db) = w.history.db() else { return false };
         let _ = History::expire_stale_person_pending(&db);
         let Ok(Some((batch, prompt))) = History::claim_person_burst_for(&mut db, item, coalesce,
-            durable.as_ref().map(|_| (hello.core.id.as_str(), &agent))) else {
+            durable.as_ref().map(|_| (core_id.as_str(), &agent))) else {
             return false;
         };
         let active = agent.launch_key().and_then(|key| {
@@ -2954,9 +3001,11 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
     let proven_dead_unstarted = if durable.is_some()
         && sent.as_ref().is_ok_and(|delivery| delivery.started == Some(false))
     {
-        let dead_without_turn = match w.core.agent(&agent.address, agent.created_ms).await {
+        let dead_without_turn = match w.refresh_agent(&agent).await {
             Ok(current) => {
-                current.launch_key() == agent.launch_key()
+                // The holder counts no turns, so it cannot prove this.
+                !current.is_holder()
+                    && current.launch_key() == agent.launch_key()
                     && current.require_live().is_err()
                     && current.turn() == agent.turn()
             }
@@ -3027,7 +3076,7 @@ async fn resolve_bot_agent_for_person(
     if w.history.db().is_ok_and(|db| super::quota_fallback::held(&db, &bot.id)) {
         return Ok(None);
     }
-    let Ok(mut agents) = w.agents().await else {
+    let Ok(Sessions { mut agents, .. }) = sessions_of(w, &bot).await else {
         return Ok(None);
     };
     if let Some(index) = agent_of(&w.history, core_id, &agents, &bot) {
@@ -3078,6 +3127,69 @@ fn quota_error(db: &rusqlite::Connection, bot: &Bot, agent: &Terminal, at: i64) 
     let status = agent.status.as_ref().filter(|status| status.state == "error")?;
     let template = agent.template.clone().unwrap_or_else(|| super::quota_fallback::launch_as(db, bot).template);
     super::quota_fallback::status_event(db, &template, &status.msg, at)
+}
+
+/// The sessions to look for one bot in, and the Core id that the journal keeps them under.
+pub(crate) struct Sessions {
+    pub(crate) core_id: String,
+    pub(crate) agents: Vec<Terminal>,
+}
+
+/// A bot whose session runs in the holder is found there, without a call to Core. For every other bot Core and the
+/// holder list their sessions.
+pub(crate) async fn sessions_of(w: &Workspace, bot: &Bot) -> Result<Sessions, crate::core::Failure> {
+    if let Some((core_id, agent)) = holder_session_of(w, bot).await? {
+        return Ok(Sessions { core_id, agents: vec![agent] });
+    }
+    let core_id = w.core.identify().await?.core.id;
+    Ok(Sessions { core_id, agents: w.agents().await? })
+}
+
+/// The live holder session of a bot that uses the holder, and the Core id its launch is recorded under. `None` when
+/// the holder alone cannot tell which session is the bot's: it has none or several, or a newer launch of the bot is
+/// recorded. Core has to be asked then.
+async fn holder_session_of(
+    w: &Workspace,
+    bot: &Bot,
+) -> Result<Option<(String, Terminal)>, crate::core::Failure> {
+    use crate::sessions::{SessionBackend, SessionBackendKind};
+
+    let uses_holder = w.history.reader().ok()
+        .and_then(|db| crate::sessions::effective_session_backend(&db, Some(&bot.id)).ok())
+        .is_some_and(|chosen| chosen.session_backend == SessionBackendKind::Holder);
+    if !uses_holder {
+        return Ok(None);
+    }
+    let holder = crate::sessions::holder_for(&w.history);
+    let listed = match tokio::time::timeout(crate::HOLDER_LOOKUP_TIMEOUT, holder.list()).await {
+        Ok(Ok(listed)) => listed,
+        Ok(Err(_)) => return Ok(None),
+        // It hangs, so the session may well run. The bot must not get a second one.
+        Err(_) => return Err(crate::core::Failure::Unreachable),
+    };
+    let Ok(db) = w.history.reader() else { return Ok(None) };
+    let mut found = None;
+    for agent in listed {
+        let Some(key) = agent.launch_key().filter(|_| agent.require_live().is_ok()) else { continue };
+        if !matches!(super::of_launch(&db, key), Ok(Who::Bot(owner)) if owner.id == bot.id) {
+            continue;
+        }
+        let core_id: Option<String> = db
+            .query_row(
+                "SELECT core_id FROM journal j WHERE launch_key=?1
+                   AND NOT EXISTS (SELECT 1 FROM journal n WHERE n.parent_bot_id=?2 AND n.id>j.id
+                                     AND n.launch_key IS NOT NULL
+                                     AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch=n.id))",
+                params![key, bot.id],
+                |row| row.get(0),
+            )
+            .ok();
+        let Some(core_id) = core_id else { return Ok(None) };
+        if found.replace((core_id, agent)).is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(found.map(|(core_id, agent)| (core_id, crate::dispatch::structured::reconcile_terminal(&w.history, agent))))
 }
 
 pub(crate) fn agent_of(history: &crate::history::History, core_id: &str, agents: &[Terminal], bot: &Bot) -> Option<usize> {
@@ -3161,7 +3273,7 @@ async fn completion_command(
         Who::Helper => return Err(HELPER.into()),
         Who::Nobody => return Err(UNKNOWN_BOT.into()),
     };
-    let agents = w.core.agents().await.map_err(crate::helpers::explain)?;
+    let agents = w.agents().await.map_err(crate::helpers::explain)?;
     let current = completion_launch(w, core, &agents, &owner).map_err(|_| STORAGE)?;
     if !matches!(current, CompletionLaunch::Current(i) if agents[i].launch_key() == Some(key)) {
         return Err("Use the owner's current session for this completion.".into());
@@ -3239,26 +3351,38 @@ async fn deliver_completion(w: &Workspace, item: &Waiting) {
         Ok(Ok(None)) => return defer(Blocker::Removed),
         _ => return,
     };
-    let Ok(hello) = w.core.identify().await else {
-        return defer(Blocker::Core);
+    let Ok(held) = holder_session_of(w, &bot).await else {
+        return defer(Blocker::NotReady);
     };
-    if !hello.supports_completion_send() {
-        return defer(Blocker::Unsupported);
-    }
-    let Ok(mut agents) = w.core.agents().await else {
-        return defer(Blocker::Core);
+    let (core_id, mut agents, can_start) = if let Some((core_id, agent)) = held {
+        if !crate::core::HOLDER_COMPLETIONS {
+            return defer(Blocker::Unsupported);
+        }
+        (core_id, vec![agent], false)
+    } else {
+        let Ok(hello) = w.core.identify().await else {
+            return defer(Blocker::Core);
+        };
+        if !hello.supports_completion_send() {
+            return defer(Blocker::Unsupported);
+        }
+        let Ok(agents) = w.agents().await else {
+            return defer(Blocker::Core);
+        };
+        let can_start = hello.supports_completion_start();
+        (hello.core.id, agents, can_start)
     };
     if !background_clear(w, &item.bot) { return; }
-    let agent = match completion_launch(w, &hello.core.id, &agents, &bot.id) {
+    let agent = match completion_launch(w, &core_id, &agents, &bot.id) {
         Ok(CompletionLaunch::Current(index)) => agents.swap_remove(index),
         Ok(CompletionLaunch::Unmapped) => return defer(Blocker::Unmapped),
         Ok(CompletionLaunch::Absent) => {
-            if !hello.supports_completion_start() {
+            if !can_start {
                 return defer(Blocker::Unsupported);
             }
             let mut fixture = w.clone();
             fixture.vault = None;
-            match start(&fixture, &bot, Some(hello.core.id.clone())).await {
+            match start(&fixture, &bot, Some(core_id.clone())).await {
                 Ok(agent) => agent,
                 Err(why)
                     if why.contains("already starting")
@@ -3272,7 +3396,7 @@ async fn deliver_completion(w: &Workspace, item: &Waiting) {
         }
         Err(_) => return,
     };
-    crate::deliver_completion(w, &hello.core.id, &agent, item.id, &item.bot, &item.text).await;
+    crate::deliver_completion(w, &core_id, &agent, item.id, &item.bot, &item.text).await;
 }
 
 /// Spawns a non-blocking background pass to retire any idle live bot terminal whose
@@ -3840,16 +3964,23 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         let _ = super::write(&w.history, |ctx| super::missions::hold_untyped(ctx.db, &bot.id));
         return Outcome::Later;
     }
-    let (Ok(hello), Ok(mut agents)) = (w.core.identify().await, w.agents().await) else {
+    let Ok(Sessions { core_id, mut agents }) = sessions_of(w, &bot).await else {
         return Outcome::Later;
+    };
+    // The helpers of a bot in the holder can run in Core.
+    let helpers = if item.todo && agents.iter().any(Terminal::is_holder) {
+        let Ok(everywhere) = w.agents().await else { return Outcome::Later };
+        Some(everywhere)
+    } else {
+        None
     };
     if !background_clear(w, &item.bot) { return Outcome::Preempted; }
     if item.todo && w.history.reader().map_or(true, |db| {
-        super::todos::live_helper(&db, &bot, &agents).unwrap_or(true)
+        super::todos::live_helper(&db, &bot, helpers.as_ref().unwrap_or(&agents)).unwrap_or(true)
     }) {
         return Outcome::Deferred;
     }
-    let agent = match agent_of(&w.history, &hello.core.id, &agents, &bot) {
+    let agent = match agent_of(&w.history, &core_id, &agents, &bot) {
         Some(index) => agents.swap_remove(index),
         None => match start(w, &bot, None).await {
             // A new session: an earlier one ended without the person stopping it (it crashed, or SwarmHub
@@ -3869,7 +4000,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         },
     };
     let agent = crate::dispatch::structured::reconcile_terminal(&w.history, agent);
-    if crate::bot_agent_settings::delivery(w, &agent, Some(&hello.core.id), Some(&bot.id)).is_err() {
+    if crate::bot_agent_settings::delivery(w, &agent, Some(&core_id), Some(&bot.id)).is_err() {
         return if item.recoverable { Outcome::Later }
             else { Outcome::Failed(crate::bot_agent_settings::ROLE_UNAVAILABLE.into()) };
     }
@@ -3910,7 +4041,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             .and_then(|db| {
                 steer_matches_active_turn(
                     &db,
-                    &hello.core.id,
+                    &core_id,
                     &agent.address,
                     agent.created_ms,
                     Some(launch),
@@ -3920,7 +4051,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             })
             .unwrap_or(false);
         if matches_active {
-            return deliver_trigger_steer(w, &hello.core.id, &bot, &agent, launch, item).await;
+            return deliver_trigger_steer(w, &core_id, &bot, &agent, launch, item).await;
         }
         let has_other_steer = super::write(&w.history, |ctx| {
             defer_busy_outbox(ctx, &item.bot, item.id)?;
@@ -3948,17 +4079,17 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         return Outcome::Deferred;
     }
     if working && w.history.db().ok().and_then(|db| {
-        super::turn_guard::active_turn_kind(&db, &hello.core.id, &agent.address, agent.created_ms, Some(launch)).ok()
+        super::turn_guard::active_turn_kind(&db, &core_id, &agent.address, agent.created_ms, Some(launch)).ok()
     }).is_none_or(|(_, _, kind)| !kind.is_background_outbox()) {
         return Outcome::Deferred;
     }
     if !background_clear(w, &item.bot) { return Outcome::Preempted; }
-    if !working && rotate_idle_if_template_mismatched(w, &hello.core.id, &bot, &agent).await {
+    if !working && rotate_idle_if_template_mismatched(w, &core_id, &bot, &agent).await {
         return Outcome::Rotated;
     }
     if super::rotation::ready(&agent)
         && matches!(
-            super::rotation::rotate_if_due(w, &hello.core.id, &agent).await,
+            super::rotation::rotate_if_due(w, &core_id, &agent).await,
             Ok(true)
         )
     {
@@ -4207,7 +4338,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         let record = crate::history::History::start_outbox_task_on(
             ctx.db,
             item.id,
-            &hello.core.id,
+            &core_id,
             &agent,
             &delivery_text,
         )?;
@@ -4393,7 +4524,7 @@ async fn deliver_trigger_steer(
     if !background_clear(w, &item.bot) {
         return Outcome::Preempted;
     }
-    let current = match w.core.agent(&agent.address, agent.created_ms).await {
+    let current = match w.refresh_agent(agent).await {
         Ok(found) => crate::dispatch::structured::reconcile_terminal(&w.history, found),
         Err(Failure::Missing) => return Outcome::Rotated,
         Err(_) => return Outcome::Later,
@@ -4588,7 +4719,7 @@ async fn deliver_trigger_steer(
                         if matches!(kind.as_str(), "status_mismatch" | "not_working")
                 );
             if race_to_idle {
-                let now_idle_or_gone = match w.core.agent(&current.address, current.created_ms).await {
+                let now_idle_or_gone = match w.refresh_agent(&current).await {
                     Ok(latest) => {
                         let latest = crate::dispatch::structured::reconcile_terminal(&w.history, latest);
                         latest.require_live().is_err() || !effectively_working(w, &latest).await
@@ -5699,6 +5830,12 @@ fn refresh_background(
     }));
 }
 
+fn holder_launch_keys(db: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+    db.prepare_cached("SELECT launch_key FROM session_launches WHERE backend='holder' AND launch_key IS NOT NULL")?
+        .query_map([], |row| row.get(0))?
+        .collect()
+}
+
 pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     seen.round = seen.round.wrapping_add(1);
     let mut recovered_any =
@@ -5717,7 +5854,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     };
     // Snapshot helper watcher candidates and open session_metrics rows BEFORE asking Core for
     // its terminal list. A helper that launches and transitions out of `pending` during
-    // `w.core.agents().await` or later awaits in this tick must never be judged absent against
+    // `w.listed_agents().await` or later awaits in this tick must never be judged absent against
     // a stale `agents` snapshot.
     let (helper_cursor, helper_candidates) = w
         .history
@@ -5735,7 +5872,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     } else {
         None
     };
-    let Ok(mut agents) = w.core.agents().await else {
+    let Ok((mut agents, holder_listed)) = w.listed_agents().await else {
         if let Ok(db) = w.history.db()
             && crate::history::reconcile_stale_active_tasks(&db).unwrap_or(0) > 0
         {
@@ -5748,10 +5885,13 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     };
     crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
     if let Ok(db) = w.history.db() {
+        // Without the holder's list nothing shows that one of its sessions ended.
+        let unlisted = if holder_listed { Vec::new() } else { holder_launch_keys(&db).unwrap_or_default() };
         let live_keys: std::collections::HashSet<&str> = agents
             .iter()
             .filter(|agent| agent.require_live().is_ok())
             .filter_map(Terminal::launch_key)
+            .chain(unlisted.iter().map(String::as_str))
             .collect();
         let ended_keys: std::collections::HashSet<&str> = agents
             .iter()
@@ -5996,8 +6136,8 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         seen.gemini_busy.retain(|key, _| still_gemini_busy.contains(key));
     }
 
-    // Helpers snapshotted before `w.core.agents()` that have ended with no reply after their latest task.
-    // Confirm any helper absent from `agents` directly with Core (or across consecutive ticks when it has
+    // Helpers snapshotted before `w.listed_agents()` that have ended with no reply after their latest task.
+    // Confirm any helper absent from `agents` directly with its backend (or across consecutive ticks when it has
     // no Core address yet) and re-check the journal for a late reply before firing a silent-stop flag.
     {
         let mut passed = helper_cursor;
@@ -6029,7 +6169,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
                 if let (Some(address), Some(created_ms)) =
                     (row.address.as_deref(), row.created_ms)
                 {
-                    match w.core.agent(address, created_ms).await {
+                    match w.agent(address, created_ms).await {
                         Ok(current)
                             if current.require_live().is_ok()
                                 && current.launch_key() == Some(row.key.as_str()) =>
@@ -6039,7 +6179,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
                         }
                         Ok(_) | Err(crate::core::Failure::Missing) => {}
                         Err(_) => {
-                            // Transient Core error: do not falsely declare the helper stopped.
+                            // Transient error of the backend: do not falsely declare the helper stopped.
                             unbroken = false;
                             continue;
                         }
@@ -6106,7 +6246,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
             super::quota_fallback::on_quota(ctx, &bot, Some(&key), &event, &reason)
         });
         if matches!(decision, Ok(super::quota_fallback::Decision::Switched(_) | super::quota_fallback::Decision::Stopped)) {
-            if w.core.end(&agents[idx]).await.is_ok() {
+            if w.end_agent(&agents[idx]).await.is_ok() {
                 replaced_session(w, &bot);
             }
             kick();
@@ -6123,7 +6263,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         }
         // Re-fetch live terminal before killing: it may have recovered, started a new turn,
         // rotated launch_key, or transitioned to a quota error during earlier awaits.
-        let current = match w.core.agent(&agents[idx].address, agents[idx].created_ms).await {
+        let current = match w.refresh_agent(&agents[idx]).await {
             Ok(current) => current,
             Err(crate::core::Failure::Missing) => {
                 seen.errored.remove(&key);
@@ -6148,7 +6288,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
             .status
             .as_ref()
             .map_or(reason, |status| status.msg.clone());
-        if w.core.end(&current).await.is_ok() {
+        if w.end_agent(&current).await.is_ok() {
             seen.error_recovery
                 .entry(bot.id.clone())
                 .or_default()
@@ -6196,7 +6336,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     for id in &back {
         if let Ok(Some(bot)) = w.history.db().map(|db| super::one(&db, id)).unwrap_or(Ok(None))
             && let Some(index) = agent_of(&w.history, &hello.core.id, &agents, &bot)
-            && w.core.end(&agents[index]).await.is_ok()
+            && w.end_agent(&agents[index]).await.is_ok()
         {
             replaced_session(w, &bot);
         }
@@ -6209,7 +6349,11 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     // Recover Gemini CLI sessions stuck working after a cancelled/refused turn, or detect mid-session expired auth.
     for (idx, key, owned) in gemini_probes {
         let agent = &agents[idx];
-        let Ok(screen) = w.core.output(agent).await else {
+        // The holder has no screen, and what it has can quote a sign-in page.
+        if agent.is_holder() {
+            continue;
+        }
+        let Ok(screen) = w.output(agent).await else {
             continue;
         };
         if let Some(reason) = crate::gemini_agent::sign_in::screen_auth_expired(&screen.text) {

@@ -2026,7 +2026,10 @@ backend is `holder`: the holder then runs the template’s own command and
 keeps the files attached to that session until the session is ended. A
 message or guidance for a holder session goes through its structured
 transport. A holder session without one is refused with a conflict, and
-nothing is recorded, staged or typed. Structured wrappers keep
+nothing is recorded, staged or typed. Messages, check-ins and approvals for a
+bot whose session already runs in the holder do not need Core. Starting a
+session, the desk’s regular look at all sessions and a reminder about open
+to-dos, which first looks for running helpers, still do. Structured wrappers keep
 provider input private. ACP guidance queues for the next turn. Codex guidance
 targets the active root turn. Existing hooks and reviewer configuration
 remain in place. Unhandled native permission requests are declined. A lost
