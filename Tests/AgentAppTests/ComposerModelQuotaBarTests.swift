@@ -668,19 +668,276 @@ import Testing
         #expect(nonHerdrStatic.model.helpText == "custom-model")
     }
 
-    /// Load and quota stand in Workspace > Usage. Under a chat they were numbers nobody acts on.
-    @Test func messageBoxShowsTheModelButNeitherLoadNorQuota() async throws {
-        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    /// #todo-6698: the new look dropped both readings from the message box. They stay beside the model for every metered AI.
+    @Test func messageBoxKeepsQuotaAndServerLoadBesideTheModel() async throws {
+        let fixture = ServerFixture { _ in (404, [:]) }
+        let store = fixture.store
         store.launchWorkEnabled = false
-        PreviewTeam.fill(store)
-        let bot = try #require(store.bots.first { $0.backend == .herdr })
-        let host = NSHostingView(rootView: ComposerModelQuotaBar(store: store, bot: bot).environmentObject(store).frame(width: 520, height: 40))
-        host.frame = NSRect(x: 0, y: 0, width: 520, height: 40)
-        host.layoutSubtreeIfNeeded()
-        let frames = probeFrames(in: host)
-        #expect(frames["composer_quota"] == nil && frames["composer_server_load"] == nil)
+        let server = store.theHerdrServer
+        store.herdrAIQuotas[server.id] = AIQuota.rows([
+            AIQuota(provider: "Claude", secondary: .init(usedPercent: 48, windowMins: 10_080), updatedMs: 100),
+            AIQuota(provider: "Codex", secondary: .init(usedPercent: 88, windowMins: 10_080), updatedMs: 100),
+            AIQuota(provider: "Antigravity Gemini", secondary: .init(usedPercent: 36, windowMins: 10_080), updatedMs: 100),
+        ], server: server, core: "core")
+        store.herdrPolling.serverLoad(for: server).record(.init(oneMinuteLoadAverage: 2.5))
+
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let originalEnhanced = app.accessibilityAttributeValue(enhanced)
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(originalEnhanced ?? false, forAttribute: enhanced) }
+
+        let cases: [(template: HerdrClient.Template, quota: String)] = [
+            (makeTemplate(name: "swarmhub-claude", harness: "Claude Code", displayName: "Claude", modelAgent: "Claude",
+                          models: [.init(id: "claude-opus-5-5", label: "Claude Opus 5.5")]),
+             "Claude, Weekly, 48% used, 52% left"),
+            (makeTemplate(name: "swarmhub-codex", harness: "Codex", displayName: "Codex", modelAgent: "Codex",
+                          models: [.init(id: "gpt-6.2-sol", label: "GPT-6.2 Sol")]),
+             "Codex, Weekly, 88% used, 12% left"),
+            (makeTemplate(name: "swarmhub-antigravity", harness: "Antigravity CLI", displayName: "Gemini", modelAgent: "Antigravity",
+                          models: [.init(id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)")]),
+             "Antigravity Gemini, Weekly, 36% used, 64% left"),
+        ]
+        for (template, quotaValue) in cases {
+            let model = try #require(template.models?.first)
+            let bot = Bot(name: template.name, backend: .herdr)
+            store.bots = [bot]
+            store.setHerdrTemplate(template.name, for: bot)
+            store.setHerdrModel(model.id, for: bot)
+            var reading = HerdrAgentReading(templates: [template], ownTemplate: template.name, sharedTemplate: nil,
+                                            ownModel: model.id, offered: template.models ?? [])
+            reading.catalogServer = server
+            store.herdrAgentReadings[bot.id] = reading
+
+            let view = ComposerView(
+                text: .constant(""), attachments: .constant([]), isStreaming: false, send: {}, stop: {},
+                statusBar: AnyView(ComposerModelQuotaBar(store: store, bot: bot))
+            ).environment(\.locale, Locale(identifier: "en_US"))
+            for width in [320.0, 520.0] {
+                try await withMountedBlock(view, fixture: fixture, size: .init(width: width, height: 220)) { host in
+                    _ = try await mountedText(host) // Lets the layout settle.
+                    let quota = try #require(accessibilityElement("composer.quota", in: host), "No quota for \(template.name) at \(width)")
+                    #expect((quota.accessibilityValue?() as String?) == quotaValue)
+                    let load = try #require(accessibilityElement("composer.serverLoad", in: host), "No load for \(template.name) at \(width)")
+                    #expect((load.accessibilityValue?() as String?) == "2.50")
+
+                    let frames = probeFrames(in: host)
+                    let bar = try #require(frames["composer_status_bar"])
+                    let modelFrame = try #require(frames["composer_model"])
+                    let loadFrame = try #require(frames["composer_server_load"])
+                    let quotaFrame = try #require(frames["composer_quota"])
+                    #expect(modelFrame.maxX < loadFrame.minX && loadFrame.maxX < quotaFrame.minX)
+                    #expect(bar.contains(loadFrame) && bar.contains(quotaFrame))
+                    #expect(abs(bar.height - ComposerMetrics.statusBarHeight) < 1.0)
+                }
+            }
+        }
     }
 
+    @Test func composerLoadFollowsWorkspaceAndServerChangesWithMultilineDraft() async throws {
+        let fixture = ServerFixture { request in
+            guard let url = request.url, url.path == "/api/workspace", let host = url.host else { return (404, [:]) }
+            var body: [String: Any] = [
+                "agents": [], "templates": [], "helper_session_parents": [], "archived_helper_parents": []
+            ]
+            switch MockHTTPProtocol.recorded(host).filter({ $0.url?.path == url.path }).count {
+            case 1: body["server_load"] = ["one_minute_load_average": 0.0]
+            case 2: body["server_load"] = ["one_minute_load_average": 12.75]
+            case 3: break // Older bridge with no telemetry.
+            case 4: body["server_load"] = ["one_minute_load_average": 1.5]
+            default: return (503, [:])
+            }
+            return (200, body)
+        }
+        let store = fixture.store
+        store.launchWorkEnabled = false
+        let server = fixture.server
+        let other = HerdrServer(id: "other", name: "Studio", kind: .address, address: "http://studio.test")
+        store.saveHerdrServers([server, other])
+        store.herdrPolling.serverLoad(for: other).record(.init(oneMinuteLoadAverage: 4.25))
+        let bot = Bot(name: "Composer", backend: .herdr)
+        store.bots = [bot]
+        let view = ComposerView(
+            text: .constant("First line\nSecond line\nThird line"), attachments: .constant([]),
+            isStreaming: false, send: {}, stop: {},
+            statusBar: AnyView(ComposerModelQuotaBar(store: store, bot: bot))
+        ).environment(\.locale, Locale(identifier: "en_US"))
+
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let originalEnhanced = app.accessibilityAttributeValue(enhanced)
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(originalEnhanced ?? false, forAttribute: enhanced) }
+
+        try await withMountedBlock(view, fixture: fixture, size: .init(width: 320, height: 240)) { host in
+            @MainActor func checkLoad(_ value: String, on server: HerdrServer) async throws {
+                let text = try await mountedText(host)
+                let load = try #require(accessibilityElement("composer.serverLoad", in: host))
+                #expect(load.accessibilityLabel?() == "One-minute load average for \(server.name)")
+                #expect((load.accessibilityValue?() as String?) == value, "Rendered: \(text)")
+                let frames = probeFrames(in: host)
+                let input = try #require(frames["composer_input"])
+                let bar = try #require(frames["composer_status_bar"])
+                let model = try #require(frames["composer_model"])
+                let reading = try #require(frames["composer_server_load"])
+                let quota = try #require(frames["composer_quota"])
+                #expect(input.height > ComposerMetrics.minInput && input.maxY <= bar.minY)
+                #expect(model.maxX < reading.minX && reading.maxX < quota.minX)
+                #expect(bar.contains(reading) && bar.contains(quota))
+            }
+
+            try await checkLoad("Loading", on: server)
+            for value in ["0.00", "12.75", "Unavailable", "1.50", "Unavailable"] {
+                await store.refreshHerdrHelpers(on: server.id)
+                try await checkLoad(value, on: server)
+            }
+            #expect(!fixture.paths.contains("/api/server-load"))
+
+            store.setHerdrServer(other.id, for: bot)
+            try await checkLoad("4.25", on: other)
+            var replacement = other
+            replacement.address = "http://replacement.test"
+            store.saveHerdrServers([server, replacement])
+            try await checkLoad("Loading", on: replacement)
+            store.herdrPolling.serverLoad(for: replacement).record(.init(oneMinuteLoadAverage: 2.5))
+            try await checkLoad("2.50", on: replacement)
+        }
+    }
+
+    @Test func permanentStatusBarFitsNarrowWidthWithoutOverlapOrHeightJump() async throws {
+        let fixture = ServerFixture { _ in (404, [:]) }
+        let store = fixture.store
+        store.launchWorkEnabled = false
+        let server = store.theHerdrServer
+
+        let bot = Bot(name: "Composer Bar Bot")
+        bot.backend = .herdr
+        store.bots = [bot]
+        store.setHerdrTemplate("swarmhub-antigravity", for: bot)
+        store.setHerdrModel("gemini-4-neon-high", for: bot)
+        let agyTemplate = makeTemplate(
+            name: "swarmhub-antigravity",
+            harness: "Antigravity CLI",
+            displayName: "Gemini",
+            modelAgent: "Antigravity",
+            models: [.init(id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)")]
+        )
+        var reading = HerdrAgentReading(
+            templates: [agyTemplate],
+            ownTemplate: "swarmhub-antigravity",
+            sharedTemplate: nil,
+            ownModel: "gemini-4-neon-high",
+            offered: agyTemplate.models ?? []
+        )
+        reading.catalogServer = server
+        store.herdrAgentReadings[bot.id] = reading
+
+        let view = ComposerView(
+            text: .constant(""),
+            attachments: .constant([]),
+            isStreaming: false,
+            send: {},
+            stop: {},
+            statusBar: AnyView(ComposerModelQuotaBar(store: store, bot: bot))
+        )
+
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let originalEnhanced = app.accessibilityAttributeValue(enhanced)
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(originalEnhanced ?? false, forAttribute: enhanced) }
+
+        // Narrow window (320pt): status bar must sit cleanly below input/attach/send without overlap or jump,
+        // and quotaControl must compact via ViewThatFits before truncating modelControl.
+        try await withMountedBlock(view, fixture: fixture, size: .init(width: 320, height: 220)) { host in
+            let loadingText = try await mountedText(host)
+            let loadingFrames = probeFrames(in: host)
+            #expect(loadingText.contains("Gemini 4 Neon (High)"), "Expected full model label in loading state, got: \(loadingText)")
+            #expect(!loadingText.contains("36%") && !loadingText.contains("100%"))
+            let loadingQuota = try #require(accessibilityElement("composer.quota", in: host))
+            #expect((loadingQuota.accessibilityValue?() as String?) == "Loading")
+
+            let input = try #require(loadingFrames["composer_input"])
+            let attach = try #require(loadingFrames["composer_attach"])
+            let send = try #require(loadingFrames["composer_send"])
+            let barLoading = try #require(loadingFrames["composer_status_bar"])
+            let modelLoading = try #require(loadingFrames["composer_model"])
+            let quotaLoading = try #require(loadingFrames["composer_quota"])
+
+            #expect(attach.maxX < input.minX && input.maxX < send.minX)
+            #expect(barLoading.minY >= input.maxY)
+            #expect(barLoading.minY >= send.maxY)
+            #expect(barLoading.minX >= 10 && barLoading.maxX <= 310)
+            #expect(abs(barLoading.height - ComposerMetrics.statusBarHeight) < 1.0)
+            #expect(modelLoading.maxX < quotaLoading.minX)
+            #expect(quotaLoading.width >= 40)
+
+            // Transition from loading ("Quota —") to live quota (36%) and exhausted (100%): zero height jump!
+            store.herdrAIQuotas[server.id] = AIQuota.rows([
+                AIQuota(
+                    provider: "Antigravity Gemini",
+                    secondary: .init(usedPercent: 36, windowMins: 10_080),
+                    updatedMs: 100
+                )
+            ], server: server, core: "core")
+            store.herdrPolling.serverLoad(for: server).record(.init(oneMinuteLoadAverage: 12.75))
+            let liveText = try await mountedText(host)
+            let liveFrames = probeFrames(in: host)
+            #expect(!liveText.contains("Quota"), "Expected Quota placeholder to clear after 36% snapshot, got: \(liveText)")
+            #expect(liveText.contains("36%"), "Expected 36% quota text after snapshot, got: \(liveText)")
+            #expect(liveText.contains("Gemini 4 Neon (High)"), "Expected model label not truncated while quota compacts, got: \(liveText)")
+            let liveQuota = try #require(accessibilityElement("composer.quota", in: host))
+            #expect((liveQuota.accessibilityValue?() as String?) == "Antigravity Gemini, Weekly, 36% used, 64% left")
+
+            let barLive = try #require(liveFrames["composer_status_bar"])
+            let modelLive = try #require(liveFrames["composer_model"])
+            let quotaLive = try #require(liveFrames["composer_quota"])
+            #expect(abs(barLive.height - barLoading.height) < 0.5)
+            #expect(abs(barLive.minY - barLoading.minY) < 0.5)
+            #expect(modelLive.maxX < quotaLive.minX)
+            #expect(abs(modelLive.width - modelLoading.width) < 1.0)
+
+            store.herdrAIQuotas[server.id] = AIQuota.rows([
+                AIQuota(
+                    provider: "Antigravity Gemini",
+                    secondary: .init(usedPercent: 100, windowMins: 10_080),
+                    updatedMs: 200
+                )
+            ], server: server, core: "core")
+            let exhaustedText = try await mountedText(host)
+            let exhaustedFrames = probeFrames(in: host)
+            #expect(!exhaustedText.contains("Quota"), "Expected Quota placeholder to stay cleared after 100% snapshot, got: \(exhaustedText)")
+            #expect(exhaustedText.contains("100%"), "Expected 100% quota text after snapshot, got: \(exhaustedText)")
+            #expect(exhaustedText.contains("Gemini 4 Neon (High)"), "Expected model label not truncated while exhausted quota compacts, got: \(exhaustedText)")
+            let exhaustedQuota = try #require(accessibilityElement("composer.quota", in: host))
+            #expect((exhaustedQuota.accessibilityValue?() as String?) == "Antigravity Gemini, Weekly, 100% used, 0% left, limit reached")
+
+            let barExhausted = try #require(exhaustedFrames["composer_status_bar"])
+            let modelExhausted = try #require(exhaustedFrames["composer_model"])
+            let quotaExhausted = try #require(exhaustedFrames["composer_quota"])
+            let loadExhausted = try #require(exhaustedFrames["composer_server_load"])
+            #expect(modelExhausted.maxX < loadExhausted.minX && loadExhausted.maxX < quotaExhausted.minX)
+            #expect(barExhausted.contains(quotaExhausted))
+            #expect(abs(barExhausted.height - barLoading.height) < 0.5)
+            #expect(abs(barExhausted.minY - barLoading.minY) < 0.5)
+            #expect(modelExhausted.maxX < quotaExhausted.minX)
+            #expect(abs(modelExhausted.width - modelLoading.width) < 1.0)
+        }
+
+        // Wide window (520pt): quotaControl expands back to wide variant ("36% used") with full remaining width.
+        store.herdrAIQuotas[server.id] = AIQuota.rows([
+            AIQuota(
+                provider: "Antigravity Gemini",
+                secondary: .init(usedPercent: 36, windowMins: 10_080),
+                updatedMs: 300
+            )
+        ], server: server, core: "core")
+        try await withMountedBlock(view, fixture: fixture, size: .init(width: 520, height: 220)) { host in
+            let wideText = try await mountedText(host)
+            #expect(wideText.contains("Gemini 4 Neon (High)"), "Expected full model label in wide bar, got: \(wideText)")
+            #expect(wideText.contains("36% used"), "Expected wide quota label in wide bar, got: \(wideText)")
+        }
+    }
 
     @Test func quotaPopoverRendersAllConnectedSubscriptionsActiveBadgeAndServerLoad() async throws {
         let fixture = ServerFixture { _ in (404, [:]) }
