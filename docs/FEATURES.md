@@ -52,6 +52,7 @@ The app says **bot** everywhere. The agent program a bot runs on is its **AI** a
 - Each server has one main bot (**Main bot** in the bot's settings, under **Advanced**). It wears a star in the sidebar, the chat header and its Details.
 - The main bot creates bots. It asks the app in its reply. A bot it suggests shows above the composer with **Create** and **Not now**. A bot it decided on is added at once and shows there with **Keep** and **Remove**, so nothing it adds goes unseen.
 - **Ask me before creating bots** makes every new bot wait for your Create.
+- The main bot suggests a starter team in its chat: an **Operator** bot for the Browser Box while no other bot has it, and a **Comms** bot for incoming messages once a mail or chat account is connected. It asks about each at most once and creates neither without your yes.
 - **New bot…** in the **+** menu of the main bot's composer writes the start of such a request into the composer.
 - Any other bot that wants a new bot asks the main bot. The app passes the request into the main bot's chat, where it shows as a card with the asking bot's face, and the answer back.
 - What a reply asks the app for is never drawn as code. It reads as one plain line under the reply, such as **Suggested a new bot: Legal**.

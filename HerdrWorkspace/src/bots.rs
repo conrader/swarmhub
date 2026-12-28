@@ -52,6 +52,7 @@ pub(crate) mod quota_fallback;
 pub(crate) mod retired;
 mod routes;
 pub(crate) mod rules;
+pub(crate) mod starter;
 pub(crate) mod circuit_breaker;
 pub(crate) mod subtasks;
 pub(crate) mod todo_autotrack;
@@ -1186,10 +1187,12 @@ pub(crate) struct Change {
 
 /// Remembers that the agent of this launch was given the notes for bots.
 pub(crate) fn noted(history: &History, bot: &str, key: &str) -> Result<(), StoreError> {
-    history.db()?.execute(
+    let db = history.db()?;
+    db.execute(
         "UPDATE bots SET noted_launch=?2 WHERE id=?1",
         params![bot, key],
     )?;
+    starter::note_launch_offers(&db, bot, key)?;
     Ok(())
 }
 
@@ -1266,6 +1269,14 @@ pub(crate) fn launch_dynamic_note_excluding(
         &mission,
         &granted_brains,
     );
+    let offers = starter::offers(&db, &bot, &others, holder.as_ref(), &cmd)?;
+    if !offers.is_empty() {
+        if note.is_empty() {
+            note.push_str(notes::DYNAMIC_LEAD);
+        }
+        note.push('\n');
+        note.push_str(&offers);
+    }
     if let Some(gmail_hint) =
         crate::gmail_integration::prompt_hint_for_bot(&db, &bot.name, Some(&bot.id), &cmd)?
     {
