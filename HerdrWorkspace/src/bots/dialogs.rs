@@ -455,13 +455,26 @@ fn observe(ctx: &Ctx<'_>, agent: &Terminal, launch: &str, dialog: Option<&Dialog
 }
 
 /// Reads the screens of `agents` and records which dialogs are open. A screen that cannot be read changes nothing.
-pub(crate) async fn look(w: &Workspace, agents: &[&Terminal], at: i64) {
+/// `resting`: the launches nothing but their screen says anything about. A new dialog of theirs counts only with
+/// options that were recognised, because a screen nobody knows is no open window.
+async fn look(w: &Workspace, agents: &[&Terminal], resting: &BTreeSet<String>, at: i64) {
+    // All at once: a screen that answers late must not keep the others waiting.
+    let reads: Vec<_> = agents
+        .iter()
+        .map(|agent| {
+            let (w, agent) = (w.clone(), Terminal::clone(agent));
+            tokio::spawn(async move { w.core.dialog_screen(&agent).await })
+        })
+        .collect();
     let mut seen = Vec::new();
-    for agent in agents {
+    for (agent, read) in agents.iter().zip(reads) {
         let Some(launch) = agent.launch_key() else { continue };
-        let Ok(screen) = w.core.dialog_screen(agent).await else { continue };
+        let Ok(Ok(screen)) = read.await else { continue };
         let dialog = screen.and_then(|screen| parse(&screen, &w.drafts.open_commands(launch)));
         let known = w.history.reader().is_ok_and(|db| live(&db, launch).is_ok_and(|open| open.is_some()));
+        if !known && resting.contains(launch) && dialog.as_ref().is_some_and(|dialog| dialog.choices.is_empty()) {
+            continue;
+        }
         if dialog.is_some() || known {
             seen.push((*agent, launch, dialog));
         }
@@ -478,9 +491,10 @@ pub(crate) async fn look(w: &Workspace, agents: &[&Terminal], at: i64) {
     });
 }
 
-/// Every session a dialog may be open in: blocked ones, helpers at rest, and those with a known open dialog.
+/// Every session a dialog may be open in: blocked ones, helpers and bots' own sessions at rest, and those with a
+/// known open dialog. Core calls a session idle or done also while a dialog stands in it.
 pub(crate) async fn refresh(w: &Workspace, agents: &[Terminal], at: i64) {
-    let Ok((helpers, known)) = w.history.reader().map(|db| {
+    let Ok((helpers, own, known)) = w.history.reader().map(|db| {
         let keys = |sql: &str| -> BTreeSet<String> {
             db.prepare(sql)
                 .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>())
@@ -488,6 +502,13 @@ pub(crate) async fn refresh(w: &Workspace, agents: &[Terminal], at: i64) {
         };
         (
             keys("SELECT j.launch_key FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key IS NOT NULL"),
+            agents
+                .iter()
+                .filter(|agent| agent.at_rest())
+                .filter_map(Terminal::launch_key)
+                .filter(|key| matches!(super::of_launch(&db, key), Ok(Who::Bot(_))))
+                .map(str::to_owned)
+                .collect::<BTreeSet<String>>(),
             keys("SELECT launch FROM dialogs WHERE state IN ('open','answering')"),
         )
     }) else {
@@ -502,12 +523,12 @@ pub(crate) async fn refresh(w: &Workspace, agents: &[Terminal], at: i64) {
             let state = agent.status.as_ref().map_or("", |status| status.state.as_str());
             let signs_in = agent.status.as_ref().and_then(|status| status.kind.as_deref()) == Some("auth");
             !signs_in
-                && (state == "blocked" || known.contains(key) || (helpers.contains(key) && matches!(state, "idle" | "done")))
+                && (state == "blocked" || known.contains(key) || own.contains(key) || (helpers.contains(key) && agent.at_rest()))
                 // A structured session has no screen to read: its questions are approvals.
                 && !matches!(crate::dispatch::structured::route(&w.history, agent, None), Ok(Some(_)))
         })
         .collect();
-    look(w, &look_at, at).await;
+    look(w, &look_at, &own, at).await;
     let ended: Vec<&String> = known.iter().filter(|key| !present.contains(*key)).collect();
     if !ended.is_empty() {
         let _ = super::write(&w.history, |ctx| ended.iter().try_for_each(|key| close(&Ctx { now: at, ..*ctx }, key)));
