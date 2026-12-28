@@ -658,6 +658,28 @@ At the pair limit, an authorized launch of either participant can file a summary
 - `create_bot` and `decline_bot` are not touched. The app reads them from the main bot's replies, as before.
 - What a bot writes at the end of its turn is never taken for its answer to another bot: "I will look into it" is not an answer. A bot whose turn was started by an ask or a hand-off and ended with it still open, without a message to any bot, is reminded once that its own chat does not reach the bot that asked, and how to answer. After that the ask stays open until it is answered, declined or out of time.
 
+### Searching a bot's episodic memory
+
+`swarmhub-herdr memory search --query TEXT` searches the memory of the bot that runs it. To measure recall and
+speed on the real server path, add `--bot NAME_OR_ID`:
+
+```sh
+swarmhub-herdr memory search --bot Leon --query "Which account pays the supplier?"
+```
+
+- **Who may do it:** any session of a registered bot on this server, and its helpers, with the launch key the
+  workspace gave it. The caller does not need episodic memory; the bot after `--bot` does. **So every bot here can
+  read what the five pilot bots remember.** The MCP tool `memory_search` has no such argument and stays with the
+  caller's own memory.
+- **It only reads.** The episodes it finds do not count as used, so a test does not change what is evicted later.
+- **Timing:** the answer has `meta.read_only` with `server_elapsed_ms` (until the answer is put together),
+  `embed_ms` and `warm`. Each search is also a row in `bot_episode_search_events` with `total_latency_ms` and
+  `embed_latency_ms`. `bot_id` is the bot searched and `reader_bot_id` the one that asked; it is empty for a bot's
+  own searches, so real use and tests can be told apart.
+
+Keys and passcodes are taken out before an episode is stored. At every start the server also takes them out of
+episodes an earlier version stored; `memory repair` does the same.
+
 ### Planned check-ins
 
 A check-in is the workspace typing "you planned this" into the bot's agent at the planned time, starting the agent if none runs. No client has to be connected.

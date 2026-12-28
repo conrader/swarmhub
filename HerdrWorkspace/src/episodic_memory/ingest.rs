@@ -2,7 +2,7 @@
 //! per-bot `<= 32 MiB/bot` LRU storage cap, 90-day TTL pruning, and 14-day idempotent backfill.
 
 use super::{
-    steers,
+    secrets, steers,
     DEFAULT_MAX_BOT_STORAGE_BYTES, DEFAULT_RETENTION_DAYS, embed, is_feature_enabled, is_pilot_bot,
     search,
 };
@@ -58,11 +58,14 @@ pub(crate) struct SanitizedText {
     pub(crate) fail_closed: bool,
 }
 
+/// What a row holds whose secret could not be cut out.
+pub(super) const REDACTED: &str = "[REDACTED_SECRET]";
+
 /// Fail-closed secret gate: runs BOTH `project_notes::secret_scan::redact` AND `secret_mask::mask`,
 /// then verifies zero `secret_scan` hits remain. Never echoes secret values.
 pub(crate) fn sanitize_text(raw: &str) -> SanitizedText {
     let initial_hits = !secret_scan::find(raw).is_empty();
-    let step1 = secret_scan::redact(raw);
+    let step1 = secret_scan::redact(&secrets::hide_keys(raw));
     let step2 = secret_mask::mask(&step1);
     let had_secret = initial_hits || step1 != raw || step2 != step1;
     // Second pass in case masking exposed a boundary pattern; fail closed if any hit survives.
@@ -70,7 +73,7 @@ pub(crate) fn sanitize_text(raw: &str) -> SanitizedText {
     let step4 = secret_mask::mask(&step3);
     if !secret_scan::find(&step4).is_empty() {
         return SanitizedText {
-            text: "[REDACTED_SECRET]".to_owned(),
+            text: REDACTED.to_owned(),
             had_secret: true,
             fail_closed: true,
         };
@@ -80,6 +83,24 @@ pub(crate) fn sanitize_text(raw: &str) -> SanitizedText {
         had_secret,
         fail_closed: false,
     }
+}
+
+/// The gate for a whole episode, and the only way into the table: live replies, steers, digests, both backfills,
+/// `memory repair` and the scrub at start all pass it. A passcode is only digits, so what gives it away can stand
+/// in another part of the episode than the digits do.
+pub(super) fn sanitize_episode(title: &str, body: &str) -> (SanitizedText, SanitizedText) {
+    let (mut title, mut body) = (sanitize_text(title), sanitize_text(body));
+    if let Some((clean_title, clean_body)) = secrets::without_passcodes(&title.text, &body.text) {
+        (title.text, body.text) = (clean_title, clean_body);
+        (title.had_secret, body.had_secret) = (true, true);
+    }
+    (title, body)
+}
+
+/// Whether stored text still has something in it that the gate takes out.
+pub(super) fn holds_secret(title: &str, body: &str) -> bool {
+    let (clean_title, clean_body) = sanitize_episode(title, body);
+    clean_title.text != title || clean_body.text != body
 }
 
 /// Computes lowercase hex SHA-256 over `(kind, title, body)` for idempotent deduplication.
@@ -586,12 +607,11 @@ fn insert_row(
     skip_same_text: bool,
 ) -> rusqlite::Result<Option<i64>> {
     // 1. Fail-closed secret scan + masking BEFORE any SQLite write.
-    let title_san = sanitize_text(raw_title);
-    let body_san = sanitize_text(raw_body);
+    let (title_san, body_san) = sanitize_episode(raw_title, raw_body);
     let (title, body, embed_state) = if title_san.fail_closed || body_san.fail_closed {
         (
-            "[REDACTED_SECRET]".to_owned(),
-            "[REDACTED_SECRET]".to_owned(),
+            REDACTED.to_owned(),
+            REDACTED.to_owned(),
             "skipped_secret",
         )
     } else {
@@ -1304,7 +1324,8 @@ pub(super) fn steer_text(raw: &str) -> String {
 
 /// Whether the bot already has a turn or message with this very text.
 pub(super) fn is_stored_text(db: &Connection, bot_id: &str, title: &str, body: &str) -> rusqlite::Result<bool> {
-    let hash = episode_body_hash("turn_pair", &sanitize_text(title).text, &sanitize_text(body).text);
+    let (title, body) = sanitize_episode(title, body);
+    let hash = episode_body_hash("turn_pair", &title.text, &body.text);
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_episodes WHERE bot_id=?1 AND body_hash=?2 AND archived_ms IS NULL)",
         params![bot_id, hash],

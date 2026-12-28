@@ -11,6 +11,7 @@ mod ranking;
 mod repair;
 mod response;
 pub(crate) mod search;
+mod secrets;
 mod steers;
 mod telemetry;
 
@@ -59,13 +60,23 @@ pub(crate) const INDEXES: &str =
      CREATE INDEX IF NOT EXISTS journal_steers_by_agent ON journal(agent, at_ms, state)
          WHERE kind='task' AND detail='steer';";
 
+/// `reader_bot_id` marks a search in another bot's memory. Added like the indexes and not by a numbered migration.
+pub(crate) fn add_columns(db: &Connection) -> rusqlite::Result<()> {
+    let known = db.prepare("SELECT 1 FROM pragma_table_info('bot_episode_search_events') WHERE name='reader_bot_id'")?.exists([])?;
+    match (!known).then(|| db.execute_batch("ALTER TABLE bot_episode_search_events ADD COLUMN reader_bot_id TEXT")) {
+        // Another process that opened the database at the same moment was first.
+        Some(Err(error)) if !error.to_string().contains("duplicate column") => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// Conflict-precedence rule surfaced in every `memory_search` response and pilot prompt note.
 pub(crate) const CONFLICT_RULE: &str = "Episodic memory reflects past session turns and rotation digests for this bot only. If an episodic hit conflicts with a Canonical Second Brain note (`note_context_pack`) or live system state, Canonical SB and live state ALWAYS win.";
 
 /// Standing guidance line injected ONLY for pilot bots in `bots::launch_dynamic_note`.
 pub(crate) const PILOT_PROMPT_NOTE: &str = "- Episodic Memory (this bot only): After a session rotation or when recalling prior exchanges not in `conversation-so-far.md`, call `memory_search` instead of re-reading raw logs or asking the user to repeat context. Canonical Second Brain (`note_context_pack`) and live state always override episodic memory.";
 
-pub(crate) const CLI_USAGE: &str = "memory search '{\"query\":\"...\"}' | memory search --query TEXT [--kind all|turn_pair|rotation_summary] [--since-days N] [--limit N] [--max-chars N] | memory backfill [--days 14] [--bot NAME|--all] [--db PATH] | memory repair [--dry-run] [--days 14] [--backup PATH] [--db PATH] | memory repair --undo [--backup PATH] [--db PATH] | memory status [--bot NAME] [--db PATH]";
+pub(crate) const CLI_USAGE: &str = "memory search '{\"query\":\"...\"}' | memory search --query TEXT [--bot NAME_OR_ID] [--kind all|turn_pair|rotation_summary] [--since-days N] [--limit N] [--max-chars N] | memory backfill [--days 14] [--bot NAME|--all] [--db PATH] | memory repair [--dry-run] [--days 14] [--backup PATH] [--db PATH] | memory repair --undo [--backup PATH] [--db PATH] | memory status [--bot NAME] [--db PATH]";
 
 const ENV_FEATURE_FLAG: &str = "SWARMHUB_EPISODIC_MEMORY";
 const ENV_PILOT_BOTS: &str = "SWARMHUB_EPISODIC_PILOT_BOTS";
@@ -79,6 +90,9 @@ const SLOW_SEARCH_MS: u64 = 2_000;
 const STORAGE_ERR: &str = "The workspace could not use its saved history. Nothing was changed.";
 const UNKNOWN_BOT_ERR: &str = "Episodic memory is only available to a registered SwarmHub bot launch.";
 const DISABLED_ERR: &str = "Episodic memory is currently disabled.";
+const NO_SUCH_BOT_ERR: &str = "There is no bot with this name or ID.";
+const SHARED_NAME_ERR: &str = "Several bots have this name. Give the ID after `--bot`.";
+const TARGET_NOT_PILOT_ERR: &str = "Episodic memory is not enabled for the bot after `--bot`.";
 const NOT_PILOT_ERR: &str = "Episodic memory is not enabled for this bot.";
 
 /// Master kill-switch (`SWARMHUB_EPISODIC_MEMORY=off|false|0|disabled|none` disables Layer 2 cleanly).
@@ -232,7 +246,7 @@ impl EpisodeKindFilter {
     }
 }
 
-/// Typed command for `memory_search` (strictly NO `bot_id` parameter).
+/// Typed command for `memory_search`. The MCP tool has no parameter for a bot; only `memory search --bot` sets `bot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SearchCommand {
     pub(crate) query: String,
@@ -244,6 +258,9 @@ pub(crate) struct SearchCommand {
     pub(crate) limit: usize,
     #[serde(default = "default_max_chars")]
     pub(crate) max_chars: usize,
+    /// Name or ID of the bot whose memory is read, for measuring. Such a search changes nothing in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bot: Option<String>,
     // Internal road metadata. Never accept this from a tool argument or store the RPC id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mcp_frame_chars: Option<usize>,
@@ -340,6 +357,7 @@ impl SearchCommand {
             since_days,
             limit,
             max_chars: max_chars.min(default_max_chars()),
+            bot: None,
             mcp_frame_chars: None,
         };
         cmd.validate()?;
@@ -405,6 +423,21 @@ pub(crate) fn resolve_caller_bot(
     }
 }
 
+/// The one bot with this ID, or else with this name.
+fn named_bot(db: &Connection, wanted: &str) -> rusqlite::Result<Result<Bot, String>> {
+    let wanted = wanted.trim();
+    let mut all = bots::all(db)?;
+    if let Some(at) = all.iter().position(|bot| bot.id.eq_ignore_ascii_case(wanted)) {
+        return Ok(Ok(all.swap_remove(at)));
+    }
+    let mut named = all.into_iter().filter(|bot| bot.name.to_lowercase() == wanted.to_lowercase());
+    Ok(match (named.next(), named.next()) {
+        (Some(bot), None) => Ok(bot),
+        (Some(_), Some(_)) => Err(SHARED_NAME_ERR.to_owned()),
+        _ => Err(NO_SUCH_BOT_ERR.to_owned()),
+    })
+}
+
 /// Checks whether a launch session should see `memory_search` in MCP `tools/list`.
 pub(crate) fn mcp_enabled_for_launch(db: &Connection, launch_key: &str) -> bool {
     if !is_feature_enabled() {
@@ -441,16 +474,20 @@ pub(crate) async fn bot_command_async_with_embedder(
 
     let history_clone = history.clone();
     let key_owned = key.to_owned();
-    let (bot_id, role) = tokio::task::spawn_blocking(move || {
+    let wanted = command.bot.clone();
+    let (bot_id, role, reader_bot_id) = tokio::task::spawn_blocking(move || {
         history_clone.read_snapshot(|db| {
-            let (bot, role) = match resolve_caller_bot(db, &key_owned)? {
+            // First of all the launch key: only a session of a registered bot, or its helper, may search at all.
+            let (caller, role) = match resolve_caller_bot(db, &key_owned)? {
                 Ok(b) => b,
                 Err(msg) => return Ok(Err(msg)),
             };
-            if !is_pilot_bot(&bot) {
-                return Ok(Err(NOT_PILOT_ERR.to_owned()));
-            }
-            Ok(Ok((bot.id, role)))
+            let Some(wanted) = wanted else {
+                return Ok(if is_pilot_bot(&caller) { Ok((caller.id, role, None)) } else { Err(NOT_PILOT_ERR.to_owned()) });
+            };
+            Ok(named_bot(db, &wanted)?.and_then(|bot| {
+                if is_pilot_bot(&bot) { Ok((bot.id, role, Some(caller.id))) } else { Err(TARGET_NOT_PILOT_ERR.to_owned()) }
+            }))
         })
     })
     .await
@@ -459,6 +496,13 @@ pub(crate) async fn bot_command_async_with_embedder(
 
     let resolve_ms = started.elapsed().as_millis() as u64;
     let mut response = search::search_for_bot(history, &bot_id, &command, emb, ts_ms).await?;
+    if reader_bot_id.is_some() {
+        response.meta.read_only = Some(search::ReadOnly {
+            server_elapsed_ms: started.elapsed().as_millis() as u64,
+            embed_ms: response.meta.embed_latency_ms,
+            warm: response.meta.warm,
+        });
+    }
     let (text, response_chars) = response.serialize_bounded(&command)?;
     let total_latency_ms = started.elapsed().as_millis() as u64;
     if total_latency_ms >= SLOW_SEARCH_MS {
@@ -470,6 +514,7 @@ pub(crate) async fn bot_command_async_with_embedder(
         telemetry::Event {
             ts_ms,
             bot_id,
+            reader_bot_id,
             role,
             mcp: command.mcp_frame_chars.is_some(),
             total_latency_ms,
@@ -546,6 +591,7 @@ fn parse_search_cli_args(
         return SearchCommand::parse_mcp(&fields);
     }
     let mut query: Option<String> = None;
+    let mut bot: Option<String> = None;
     let mut kind = EpisodeKindFilter::All;
     let mut since_days: Option<u32> = None;
     let mut limit: usize = default_limit();
@@ -561,6 +607,11 @@ fn parse_search_cli_args(
                         .ok_or("Provide a query string after --query.")?
                         .clone(),
                 );
+            }
+            "--bot" => {
+                i += 1;
+                let named = items.get(i).map(|name| name.trim()).filter(|name| !name.is_empty() && !name.starts_with("--"));
+                bot = Some(named.ok_or("Provide a bot name or ID after --bot.")?.to_owned());
             }
             "--kind" => {
                 i += 1;
@@ -606,6 +657,7 @@ fn parse_search_cli_args(
         since_days,
         limit,
         max_chars: max_chars.min(default_max_chars()),
+        bot,
         mcp_frame_chars: None,
     };
     cmd.validate()?;
@@ -668,7 +720,12 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
                 helpers::{Action, cli as road},
             };
             let command = parse_search_cli_args(args)?;
+            let other = command.bot.is_some();
             let said = road::ask(Action::Bot(Ask::MemorySearch { command }), road::PATIENCE)?;
+            // An older server does not know the field and searches the caller's own memory.
+            if other && !said.text.contains("\"read_only\":{") {
+                return Err("This server cannot search another bot's memory yet. Update it first.".into());
+            }
             println!("{}", said.text);
             Ok(())
         }
@@ -753,6 +810,8 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod gate_tests;
 #[cfg(test)]
 mod recall_tests;
 #[cfg(test)]

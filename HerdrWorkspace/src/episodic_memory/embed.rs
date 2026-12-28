@@ -12,7 +12,7 @@
 use super::{
     DEFAULT_BACKFILL_DAYS, DEFAULT_MAX_BOT_STORAGE_BYTES, DEFAULT_RETENTION_DAYS, ENV_EMBED_MODEL,
     ENV_EMBED_QUERY_TIMEOUT_MS, ENV_EMBED_URL, ingest, is_allowed_local_or_tailscale_url,
-    is_feature_enabled, ranking::Voice, search, steers,
+    is_feature_enabled, ranking::Voice, repair, search, steers,
 };
 use crate::{
     history::{self, History},
@@ -330,6 +330,8 @@ pub(crate) struct DrainStats {
     pub(crate) skipped_secret: usize,
     pub(crate) yielded_to_foreground: bool,
     pub(crate) has_more: bool,
+    /// Own-words vectors left out because the bot is at its storage cap.
+    pub(crate) no_room: usize,
     pub(crate) embed_error: Option<EmbedError>,
 }
 
@@ -417,11 +419,7 @@ fn prepare_pending_batch(
 
     for (ep_id, bot_id, kind, title, body, origin, paired, own) in candidates {
         // Re-check secret invariants on BOTH title and body before ever touching the embedder.
-        if !secret_scan::find(&title).is_empty()
-            || secret_mask::mask(&title) != title
-            || !secret_scan::find(&body).is_empty()
-            || secret_mask::mask(&body) != body
-        {
+        if ingest::holds_secret(&title, &body) {
             secret_episode_ids.push(ep_id);
             continue;
         }
@@ -754,11 +752,12 @@ pub(crate) async fn drain_own_words(
         }
     };
     let history = history.clone();
-    stats.chunks_embedded = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+    (stats.chunks_embedded, stats.no_room) = tokio::task::spawn_blocking(move || -> Result<(usize, usize), String> {
         let failed = |e: rusqlite::Error| format!("Failed to store vectors of the person's own words: {e}");
         let mut db = history.db().map_err(|_| "Could not open SQLite for the person's own words.".to_owned())?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(failed)?;
         let mut added: std::collections::HashMap<String, Vec<(i64, Vec<u8>)>> = std::collections::HashMap::new();
+        let mut no_room = 0;
         for ((chunk, body_hash), vector) in chunks.iter().zip(&vectors) {
             // The episode may have been changed, archived or evicted while its words were embedded.
             let same: bool = tx.query_row(
@@ -767,7 +766,11 @@ pub(crate) async fn drain_own_words(
                 params![chunk.episode_id, body_hash], |r| r.get(0),
             ).map_err(failed)?;
             let size = vector.len() * 2 + ingest::CHUNK_ROW_OVERHEAD_BYTES;
-            if !same || ingest::bot_storage_bytes(&tx, &chunk.bot_id).map_err(failed)? + size > max_bot_bytes {
+            if !same {
+                continue;
+            }
+            if ingest::bot_storage_bytes(&tx, &chunk.bot_id).map_err(failed)? + size > max_bot_bytes {
+                no_room += 1;
                 continue;
             }
             store_chunk(&tx, chunk, &model, vector).map_err(failed)?;
@@ -777,7 +780,7 @@ pub(crate) async fn drain_own_words(
         for (bot_id, rows) in &added {
             search::extend_bot_cache(bot_id, rows);
         }
-        Ok(added.values().map(Vec::len).sum())
+        Ok((added.values().map(Vec::len).sum(), no_room))
     })
     .await
     .map_err(|_| "Storing the person's own words panicked.".to_owned())??;
@@ -808,10 +811,11 @@ fn prepare_own_words(
             let (bot_id, kind, origin): (String, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
             let (paired, own, title, body): (bool, bool, String, String) = (r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?);
             let voice = Voice::of(&kind, origin.as_deref(), own, paired, &title);
-            Ok((own_words_chunk(id, &bot_id, voice, &body, model), r.get::<_, String>(7)?))
+            // The same last check as for a new episode, before any text goes to the embedder.
+            let chunk = own_words_chunk(id, &bot_id, voice, &body, model).filter(|_| !ingest::holds_secret(&title, &body));
+            Ok((chunk, r.get::<_, String>(7)?))
         })?;
-        // The same last check as for a new episode, before any text goes to the embedder.
-        if let Some(chunk) = chunk.filter(|c| secret_scan::find(&c.embed_text).is_empty() && secret_mask::mask(&c.embed_text) == c.embed_text) {
+        if let Some(chunk) = chunk {
             let len = chunk.embed_text.len();
             if !chunks.is_empty() && batch_chars + len > MAX_BATCH_CHARS {
                 break;
@@ -885,6 +889,104 @@ pub(crate) fn plan_worker_wait(
     }
 }
 
+/// What the worker embeds next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Episodes that have no vector yet.
+    New,
+    /// Older episodes without a vector of the person's own words, below this id.
+    OwnWords(i64),
+    Rest,
+}
+
+/// What is left to embed. The place in the older episodes is kept here until none is left, and it alone says whether
+/// that work goes on. It used to be a flag the loop had to set again in every round: one new episode in between
+/// cleared it, and the worker slept five minutes after each batch of four.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Backlog {
+    more_new: bool,
+    own_words_before: Option<i64>,
+    /// The last batch of new episodes changed nothing. The older ones get a turn before it is tried again.
+    stuck: bool,
+}
+
+impl Backlog {
+    pub(crate) fn new(pending: usize) -> Self {
+        Self { more_new: pending >= MIN_WARM_FLUSH_CHUNKS, own_words_before: Some(i64::MAX), stuck: false }
+    }
+
+    pub(crate) fn waiting(&self) -> bool {
+        self.more_new || self.own_words_before.is_some()
+    }
+
+    /// New episodes go first. A few of them wait for more only when the model would have to be loaded for them.
+    pub(crate) fn next(&mut self, pending: usize, flushed_lately: bool) -> Step {
+        let small = !self.waiting() && pending < MIN_WARM_FLUSH_CHUNKS && flushed_lately;
+        let stuck = std::mem::take(&mut self.stuck) && self.own_words_before.is_some();
+        if pending > 0 && !small && !stuck {
+            return Step::New;
+        }
+        self.more_new &= pending > 0;
+        self.own_words_before.map_or(Step::Rest, Step::OwnWords)
+    }
+
+    pub(crate) fn new_done(&mut self, stats: &DrainStats) {
+        let progress = stats.chunks_embedded > 0 || stats.episodes_embedded > 0 || stats.skipped_secret > 0;
+        self.more_new = progress && stats.has_more;
+        self.stuck = !progress;
+    }
+
+    pub(crate) fn own_words_done(&mut self, next: Option<i64>) {
+        self.own_words_before = next;
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Worked {
+    pub(crate) failed: bool,
+    /// A search came first; the same work is tried again.
+    pub(crate) yielded: bool,
+    /// New episodes were embedded.
+    pub(crate) flushed: bool,
+}
+
+/// One round of the worker: one small batch of whatever is next.
+pub(crate) async fn work_once(
+    history: &History, emb: &dyn Embedder, backlog: &mut Backlog, flushed_lately: bool, max_bot_bytes: usize,
+) -> Worked {
+    let h_cnt = history.clone();
+    let pending = tokio::task::spawn_blocking(move || h_cnt.read_snapshot(pending_count).unwrap_or(0)).await.unwrap_or(0);
+    let failed = Worked { failed: true, ..Worked::default() };
+    let yielded = Worked { yielded: true, ..Worked::default() };
+    match backlog.next(pending, flushed_lately) {
+        Step::New => match drain_one_batch(history, emb, DEFAULT_BATCH_CHUNKS, max_bot_bytes).await {
+            Ok(stats) if stats.embed_error.is_some() => failed,
+            Ok(stats) if stats.yielded_to_foreground => yielded,
+            Ok(stats) => {
+                backlog.new_done(&stats);
+                Worked { flushed: true, ..Worked::default() }
+            }
+            Err(_) => failed,
+        },
+        Step::OwnWords(before) => match drain_own_words(history, emb, before, DEFAULT_BATCH_CHUNKS, max_bot_bytes).await {
+            Ok((stats, _)) if stats.embed_error.is_some() => failed,
+            Ok((stats, _)) if stats.yielded_to_foreground => yielded,
+            Ok((stats, next)) => {
+                if stats.no_room > 0 {
+                    eprintln!("SwarmHub episodic memory: {} own-words vectors left out, the bot is at its storage cap.", stats.no_room);
+                }
+                backlog.own_words_done(next);
+                if next.is_none() {
+                    eprintln!("SwarmHub episodic memory: every older episode was looked at for a vector of the person's own words.");
+                }
+                Worked::default()
+            }
+            Err(_) => failed,
+        },
+        Step::Rest => Worked::default(),
+    }
+}
+
 /// Stores the person's messages that are in no episode: steers the server did not hear of again, and messages that
 /// got no reply. Finding them only reads; each one is a short write of its own, so a delivery never waits for the
 /// whole round.
@@ -917,6 +1019,14 @@ pub(crate) fn start_background_worker(history: History) {
             return;
         }
 
+        // Before anything is read, embedded or added: episodes an earlier version stored with a secret in them.
+        let h_sec = history.clone();
+        match tokio::task::spawn_blocking(move || repair::hide_stored_secrets(&h_sec)).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(hidden)) => eprintln!("SwarmHub episodic memory: took secrets out of {hidden} stored episodes."),
+            _ => eprintln!("SwarmHub episodic memory: the look for secrets in stored episodes did not finish."),
+        }
+
         // One-time idempotent 14-day startup backfill for pilot bots.
         let h_bf = history.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -934,16 +1044,15 @@ pub(crate) fn start_background_worker(history: History) {
         })
         .await
         .unwrap_or(0);
-        let mut draining_backlog = initial_pending >= MIN_WARM_FLUSH_CHUNKS;
+        let mut backlog = Backlog::new(initial_pending);
         let mut yielded_recently = false;
-        // Episodes of an earlier version without a vector of the person's own words, from this id down.
-        let mut own_words_before = Some(i64::MAX);
-        let mut catching_up = false;
+        // Nothing can be embedded for now: wait the long interval, whatever is left to do.
+        let mut paused = false;
         let mut last_flush = tokio::time::Instant::now();
         let mut last_prune = tokio::time::Instant::now();
 
         loop {
-            match plan_worker_wait(consecutive_failures, draining_backlog || catching_up, yielded_recently) {
+            match plan_worker_wait(consecutive_failures, backlog.waiting() && !paused, yielded_recently) {
                 WorkerWait::Backoff(dur) => {
                     tokio::time::sleep(dur).await;
                 }
@@ -962,9 +1071,8 @@ pub(crate) fn start_background_worker(history: History) {
                 }
             }
 
-            let was_catching_up = std::mem::take(&mut catching_up);
-            if !is_feature_enabled() {
-                draining_backlog = false;
+            paused = !is_feature_enabled();
+            if paused {
                 continue;
             }
             if history::now() < ACTIVE_UNTIL_MS.load(Ordering::Acquire) {
@@ -994,61 +1102,19 @@ pub(crate) fn start_background_worker(history: History) {
 
             let Some(emb) = configured_embedder() else {
                 // FTS5-only mode (`SWARMHUB_EPISODIC_EMBED_URL=off` or invalid/non-local).
-                draining_backlog = false;
+                paused = true;
                 continue;
             };
-
-            // Avoid thrashing cold Ollama model loads for tiny queues unless max wait elapsed
-            // or we are actively draining a warm backlog.
-            let h_cnt = history.clone();
-            let pending = tokio::task::spawn_blocking(move || {
-                h_cnt.read_snapshot(pending_count).unwrap_or(0)
-            })
-            .await
-            .unwrap_or(0);
-            let small = !draining_backlog
-                && !was_catching_up
-                && pending < MIN_WARM_FLUSH_CHUNKS
-                && last_flush.elapsed() < MAX_SMALL_QUEUE_WAIT;
-            if pending == 0 || small {
-                draining_backlog = false;
-                // New episodes go first; the older ones get the rest of the embedder's time.
-                if let Some(before) = own_words_before {
-                    match drain_own_words(&history, emb, before, DEFAULT_BATCH_CHUNKS, DEFAULT_MAX_BOT_STORAGE_BYTES).await {
-                        Ok((stats, next)) if stats.embed_error.is_none() => {
-                            consecutive_failures = 0;
-                            own_words_before = next;
-                            catching_up = next.is_some();
-                            yielded_recently = stats.yielded_to_foreground;
-                        }
-                        _ => consecutive_failures = consecutive_failures.saturating_add(1),
-                    }
-                }
-                continue;
+            let done = work_once(&history, emb, &mut backlog, last_flush.elapsed() < MAX_SMALL_QUEUE_WAIT,
+                DEFAULT_MAX_BOT_STORAGE_BYTES).await;
+            yielded_recently = done.yielded;
+            if done.failed {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+            } else if !done.yielded {
+                consecutive_failures = 0;
             }
-
-            match drain_one_batch(&history, emb, DEFAULT_BATCH_CHUNKS, DEFAULT_MAX_BOT_STORAGE_BYTES)
-                .await
-            {
-                Ok(stats) => {
-                    if stats.embed_error.is_some() {
-                        consecutive_failures = consecutive_failures.saturating_add(1);
-                        draining_backlog = false;
-                    } else if stats.yielded_to_foreground {
-                        yielded_recently = true;
-                    } else {
-                        consecutive_failures = 0;
-                        last_flush = tokio::time::Instant::now();
-                        let made_progress = stats.chunks_embedded > 0
-                            || stats.episodes_embedded > 0
-                            || stats.skipped_secret > 0;
-                        draining_backlog = made_progress && stats.has_more;
-                    }
-                }
-                Err(_) => {
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    draining_backlog = false;
-                }
+            if done.flushed {
+                last_flush = tokio::time::Instant::now();
             }
         }
     });
