@@ -46,6 +46,18 @@ pub(crate) fn of(db: &Connection, key: &str) -> rusqlite::Result<Vec<BackgroundC
     .collect()
 }
 
+/// What the bot's current session has running, which is the newest that started.
+pub(crate) fn of_bot(db: &Connection, bot: &str) -> rusqlite::Result<Vec<BackgroundCommand>> {
+    let key: Option<String> = db
+        .prepare_cached(
+            "SELECT launch_key FROM journal WHERE agent=(SELECT agent_name FROM bots WHERE id=?1)
+               AND launch_key IS NOT NULL AND state='sent' ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([bot], |r| r.get(0))
+        .optional()?;
+    key.map_or_else(|| Ok(Vec::new()), |key| of(db, &key))
+}
+
 fn same(saved: &[BackgroundCommand], running: &[BackgroundCommand]) -> bool {
     saved.len() == running.len()
         && running.iter().all(|now| saved.iter().any(|old| old.id == now.id && old.command == now.command))
@@ -149,6 +161,26 @@ pub(crate) async fn refresh(w: &Workspace, agent: &Terminal) {
     let unchanged = w.history.reader().and_then(|db| Ok(same(&of(&db, key)?, &running(&db)?)));
     if matches!(unchanged, Ok(false)) && let Ok(db) = w.history.db() {
         let _ = running(&db).and_then(|running| replace(&db, key, &running));
+    }
+}
+
+/// Keeps the lists right while no app asks for them (`desk::watch_at`): the wakes about Todos look at them too.
+/// A session that has ended runs nothing any more.
+pub(crate) async fn refresh_all(w: &Workspace, agents: &[Terminal]) {
+    for agent in agents {
+        if agent.require_live().is_ok() {
+            refresh(w, agent).await;
+            continue;
+        }
+        let Some(key) = agent.launch_key() else { continue };
+        // Core can list an ended terminal beside the live one of the same launch.
+        if agents.iter().any(|other| other.require_live().is_ok() && other.launch_key() == Some(key)) {
+            continue;
+        }
+        let listed = w.history.reader().is_ok_and(|db| of(&db, key).is_ok_and(|saved| !saved.is_empty()));
+        if listed && let Ok(db) = w.history.db() {
+            let _ = replace(&db, key, &[]);
+        }
     }
 }
 
