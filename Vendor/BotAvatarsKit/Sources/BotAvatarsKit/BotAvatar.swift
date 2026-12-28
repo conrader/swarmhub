@@ -238,8 +238,9 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
         var props: BotAvatarProps
         var applyRevision: Int
 
-        init(model: BotAvatarModel, props: BotAvatarProps, applyRevision: Int) {
+        init(model: BotAvatarModel, props: BotAvatarProps, applyRevision: Int, leaves: Bool = false) {
             self.model = model
+            self.leaves = leaves
             self.props = props
             self.applyRevision = applyRevision
             super.init(frame: .zero)
@@ -247,7 +248,11 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
             layerContentsRedrawPolicy = .onSetNeedsDisplay
             layer?.backgroundColor = NSColor.clear.cgColor
             layer?.isOpaque = false
-            attach(to: model)
+            if leaves {
+                isHidden = true
+            } else {
+                attach(to: model)
+            }
         }
 
         @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
@@ -338,19 +343,26 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> BotAvatarNSView {
-        let view = BotAvatarNSView(model: model, props: props, applyRevision: applyRevision)
-        view.leaves = leaves
-        return view
+        BotAvatarNSView(model: model, props: props, applyRevision: applyRevision, leaves: leaves)
     }
 
     func updateNSView(_ view: BotAvatarNSView, context: Context) {
         view.leaves = leaves // TORVLI: (l)
-        if view.model !== model || model.host !== view || view.props != props || view.applyRevision != applyRevision {
-            if view.model !== model || model.host !== view {
+        if leaves {
+            if view.model !== model {
                 view.detach()
                 view.model = model
-                view.attach(to: model)
             }
+            return
+        }
+        let currentHost = model.host as? BotAvatarNSView
+        let shouldReclaim = view.model !== model || currentHost == nil || currentHost?.leaves == true
+        if shouldReclaim {
+            view.detach()
+            view.model = model
+            view.attach(to: model)
+        }
+        if shouldReclaim || view.props != props || view.applyRevision != applyRevision {
             view.props = props
             view.applyRevision = applyRevision
             view.needsDisplay = true
