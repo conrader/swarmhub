@@ -1,3 +1,4 @@
+import BotAvatarsKit
 import Foundation
 import SwiftUI
 import Testing
@@ -128,6 +129,13 @@ import Testing
         log.launch(newest: sent, before: nil, windowShown: true, now: now)
         log.landed([sent])
         #expect(log.travels(now: now + 0.3) && !log.travels(now: now + 1))
+    }
+
+    @Test func theStandIsLowAndAHopStaysInsideIt() {
+        #expect(ChatBotStand.height <= 28, "Half of the 56 points it took before (#todo-6756)")
+        // The kit draws a hop on a canvas larger than the avatar. Its top edge, measured from the top of the stand:
+        let above = ChatBotStand.size * ((BOT_AVATAR_OVERSCAN - 1) / 2 + BOT_AVATAR_RISE)
+        #expect(ChatBotStand.height + ChatBotStand.drop - ChatBotStand.size - above >= 0, "A hop never reaches into the messages")
     }
 }
 
