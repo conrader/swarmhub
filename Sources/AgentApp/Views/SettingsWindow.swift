@@ -56,7 +56,7 @@ final class SettingsWindowSetupView: NSView {
         guard let window else { return }
         SettingsWindowChrome.apply(to: window)
         // The saved frame may be restored after the content is in the window.
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
             if let window = self?.window { SettingsWindowChrome.apply(to: window) }
         }
     }
