@@ -554,6 +554,11 @@ fn the_audit_reads_what_became_of_every_card() {
     );
     assert_eq!(
         classify("Accept the \"Welcome to Meta AI\" terms modal without connecting apps, only Google Calendar?", "Accept\nSkip", ""),
+        Class::Person("legal_tax_or_hr"),
+        "review-84: exception clause with 'only' must not excuse terms modal"
+    );
+    assert_eq!(
+        classify("Accept the welcome modal without connecting apps, only Google Calendar?", "Accept\nSkip", ""),
         Class::Person("prod_secret_mutation"),
         "review-84: exception clause with 'only' must not be treated as declined"
     );
