@@ -493,6 +493,55 @@ fn command(text: &str, cwd: &Path, guard: &Guard) -> Option<()> {
     (before == Token::Then && !first).then_some(())
 }
 
+/// One command in literal words, for a caller that judges the program itself (`approvals::parent`).
+#[derive(Debug, PartialEq)]
+pub(crate) struct Plain {
+    /// The folder of a `cd FOLDER &&` before it.
+    pub(crate) folder: Option<String>,
+    pub(crate) words: Vec<String>,
+}
+
+/// The one command of a shell line that the shell runs word for word: no variable, pattern, second command or
+/// output file. What it prints may be shortened with `head` or `tail`. A `~` stays a `~`.
+pub(crate) fn plain_command(text: &str) -> Option<Plain> {
+    if text.len() > MAX_COMMAND {
+        return None;
+    }
+    let mut steps = vec![Vec::new()];
+    let mut joints = Vec::new();
+    for token in tokens(text.trim_matches([' ', '\t', '\n']), "~")? {
+        match token {
+            Token::Word(word) if word.glob => return None,
+            Token::Word(word) => steps.last_mut()?.push(word.text),
+            joint => {
+                joints.push(joint);
+                steps.push(Vec::new());
+            }
+        }
+    }
+    let mut folder = None;
+    if steps[0].first().is_some_and(|name| name == "cd") {
+        // As in `command`: only to a folder that `CDPATH` cannot change.
+        let [_, to] = steps[0].as_slice() else { return None };
+        let sure = matches!(to.as_str(), "." | "..") || ["/", "./", "../"].iter().any(|start| to.starts_with(*start));
+        if !sure || joints.first() != Some(&Token::And) {
+            return None;
+        }
+        folder = Some(to.clone());
+        steps.remove(0);
+        joints.remove(0);
+    }
+    let shortens = |step: &Vec<String>| {
+        step.split_first().is_some_and(|(name, args)| {
+            matches!(name.as_str(), "head" | "tail")
+                && args.iter().all(|arg| arg.trim_start_matches('-').trim_start_matches('n').bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    let words = steps.remove(0);
+    (!words.is_empty() && joints.iter().all(|joint| *joint == Token::Pipe) && steps.iter().all(shortens))
+        .then_some(Plain { folder, words })
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Takes {
     Nothing,

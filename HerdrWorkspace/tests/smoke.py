@@ -289,8 +289,9 @@ for turn, line in enumerate(sys.stdin, start=1):
         if result.stdout:
             event = json.loads(result.stdout)["hookSpecificOutput"]
             assert event["hookEventName"] == "PermissionRequest"
-            assert set(event["decision"]) == {"behavior"}
             outcome = event["decision"]["behavior"]
+            # A denial tells the agent why; an approval has nothing to add.
+            assert set(event["decision"]) == ({"behavior", "message"} if outcome == "deny" else {"behavior"})
         else:
             outcome = "terminal"
         print(f"{task}: permission outcome {outcome}", flush=True)

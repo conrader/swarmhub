@@ -4895,12 +4895,39 @@ pub(super) fn tell_helper_owner(ctx: &super::Ctx<'_>, launch: &str, flag: &str, 
     let Some(owner) = helper_owner(ctx.db, launch).filter(|bot| !bot.main) else {
         return Ok(());
     };
-    let id = rules::post(ctx, rules::Post { bot: &owner.id, text, cause: "notice", ..rules::Post::default() })?;
+    note_bot(ctx, &owner, flag, text)
+}
+
+/// Writes to a bot in a way that `take_back` can undo while nobody has read it.
+fn note_bot(ctx: &super::Ctx<'_>, bot: &Bot, flag: &str, text: &str) -> rusqlite::Result<()> {
+    let id = rules::post(ctx, rules::Post { bot: &bot.id, text, cause: "notice", ..rules::Post::default() })?;
     ctx.db.execute(
         "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,?2)",
         params![format!("{PROMPT_NOTE_PREFIX}{flag}"), id],
     )?;
     Ok(())
+}
+
+fn approval_flag(id: i64) -> String {
+    format!("approval:{id}")
+}
+
+/// Tells a bot that its helper waits for its answer. The main bot too is written to at once: a flag for its next
+/// note would come after the request has ended.
+pub(crate) fn note_approval(ctx: &super::Ctx<'_>, owner: &Bot, id: i64, text: &str) -> rusqlite::Result<()> {
+    note_bot(ctx, owner, &approval_flag(id), text)
+}
+
+/// The request has ended: takes back what its helper's bot has not read about it yet.
+pub(crate) fn approval_closed(history: &crate::History, id: i64) {
+    let flag = approval_flag(id);
+    let noted = history.reader().is_ok_and(|db| {
+        db.query_row("SELECT EXISTS(SELECT 1 FROM bot_state WHERE key=?1)", [format!("{PROMPT_NOTE_PREFIX}{flag}")], |r| r.get(0))
+            .unwrap_or(false)
+    });
+    if noted {
+        let _ = super::write(history, |ctx| take_back(ctx, &flag, "The approval request has ended."));
+    }
 }
 
 /// Takes back what was noted about prompts that are gone and that nobody has read yet.
