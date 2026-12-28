@@ -4658,6 +4658,8 @@ pub(super) struct Seen {
     missing_helpers: BTreeMap<i64, u32>,
     /// Main-turn auto-steer watchdog state.
     turn_guard: super::turn_guard::TurnGuard,
+    /// The last reading of what runs in the background (`refresh_background`).
+    background: Option<tokio::task::JoinHandle<()>>,
     round: u32,
 }
 
@@ -5541,6 +5543,16 @@ fn due_people(db: &rusqlite::Connection, at: i64) -> rusqlite::Result<std::colle
     )?.query_map([at], |row| row.get(0))?.collect()
 }
 
+/// Reads what the agents left running in the background. It goes on beside the watch, one reading at a time: a screen
+/// that answers late holds up nothing.
+fn refresh_background(w: &Workspace, agents: &[Terminal], reading: &mut Option<tokio::task::JoinHandle<()>>) {
+    if reading.as_ref().is_some_and(|task| !task.is_finished()) {
+        return;
+    }
+    let (w, agents) = (w.clone(), agents.to_vec());
+    *reading = Some(tokio::spawn(async move { crate::background_commands::refresh_all(&w, &agents).await }));
+}
+
 pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     seen.round = seen.round.wrapping_add(1);
     let mut recovered_any =
@@ -5625,6 +5637,9 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
             recovered_any = true;
             kick();
         }
+    }
+    if seen.round.is_multiple_of(3) {
+        refresh_background(w, &agents, &mut seen.background);
     }
     let person_waiting_bots = w.history.db().ok()
         .and_then(|db| due_people(&db, at).ok()).unwrap_or_default();
@@ -10177,6 +10192,46 @@ Started the background server.\n\
             .unwrap();
         assert_eq!(addr, "");
         assert_eq!(created_ms, 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn the_watch_keeps_background_commands_current_without_an_app() {
+        use crate::background_commands::{claude_started, of};
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Main", "Resting", "Gone"]);
+        let started = |name: &str, address: &str, state: &str| {
+            let key = testing::session(&history, name, address);
+            claude_started(&history.db().unwrap(), &key, "c1", "npm run dev", 1_000).unwrap();
+            let terminal = serde_json::json!({
+                "address": address,
+                "created_ms": 42,
+                "name": testing::bot(&history, name).agent_name,
+                "state": state,
+                "template": "antigravity",
+                "status": {"state": "idle", "app": "antigravity"},
+                "turn": 0,
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+            });
+            (key, terminal)
+        };
+        let (resting, at_rest) = started("Resting", "t1", "live");
+        let (gone, ended) = started("Gone", "t2", "ended");
+        let terminals = Arc::new(Mutex::new(vec![at_rest, ended]));
+        let socket = scratch.path().join("desk-background.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, Arc::default(), Arc::default());
+        let w = test_workspace(&history, socket);
+        let listed = |key: &str| of(&history.db().unwrap(), key).unwrap().len();
+        assert_eq!((listed(&resting), listed(&gone)), (1, 1));
+
+        let mut seen = Seen::default();
+        for look in 0..3 {
+            watch_at(&w, &mut seen, 1_000_000 + look * 5_000).await;
+        }
+        seen.background.take().expect("every third look reads them").await.unwrap();
+        assert_eq!((listed(&resting), listed(&gone)), (0, 0));
 
         server.abort();
     }

@@ -27,6 +27,19 @@ const RELEASE_TODO_ID: i64 = -1;
 const RELEASE_VERSION_KEY: &str = "todo_release_version";
 const RELEASE_SHOWN: usize = 12;
 const CLEANUP_LEAD: &str = "Daily Todo cleanup:";
+/// So many wakes a bot gets about one version of a Todo. Then the next one in the queue has its turn.
+const WAKES_PER_TODO: i64 = 3;
+/// So many wakes in a row a bot gets while nothing comes of them (`wakes_spent`).
+const WAKES_WITHOUT_PROGRESS: i64 = 6;
+/// The time from a wake that led to nothing to one about another Todo.
+const NO_PROGRESS_PAUSE_MS: i64 = 15 * 60_000;
+/// An open card holds the wakes of its bot for this long: the person may be about to answer.
+const CARD_HOLD_MS: i64 = 15 * 60_000;
+/// A command in the background holds them for this long after the bot's last activity: most often it ends by then
+/// and the bot goes on by itself.
+const BACKGROUND_HOLD_MS: i64 = 30 * 60_000;
+const BACKGROUND_LEAD: &str = "\nStill running in the background: ";
+const BACKGROUND_SHOWN: usize = 3;
 const CLEANUP_PROMPT: &str = "[From SwarmHub] Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state). Mark completed or shipped items todo_done, todo_dismiss superseded, duplicate, or obsolete items with a reason, todo_wait items that wait for a person, a date, another Todo or an event, resolve any legacy in_review items that waited on person approval (verify and todo_done, todo_start to rework, or todo_review naming another bot, Jarvis, or a review helper), and keep only genuinely active work.";
 pub(crate) const DONE_PER_BOT_LIMIT: i64 = 50;
 const FLEET_LIMIT: i64 = 1000;
@@ -4808,7 +4821,14 @@ fn head_any(db: &Connection, bot: &str) -> rusqlite::Result<Option<i64>> {
 /// Select across the whole queue, including plans beyond the UI page limit, skipping
 /// `in_progress` items actively waiting on a future check-in, future ETA, or outgoing handoff/ask.
 fn head_at(db: &Connection, bot: &str, now: i64) -> rusqlite::Result<Option<i64>> {
+    head_without(db, bot, now, &HashSet::new())
+}
+
+fn head_without(db: &Connection, bot: &str, now: i64, skipped: &HashSet<i64>) -> rusqlite::Result<Option<i64>> {
     for (id, status) in actionable_candidates(db, bot)? {
+        if skipped.contains(&id) {
+            continue;
+        }
         if status != "in_progress" {
             return Ok(Some(id));
         }
@@ -4821,21 +4841,41 @@ fn head_at(db: &Connection, bot: &str, now: i64) -> rusqlite::Result<Option<i64>
     Ok(None)
 }
 
-/// Non-waiting ready todos always win; an explicit human wake (`requested == true`) falls
-/// back to the top actionable todo only when every actionable item is currently waiting.
+/// The Todos whose wakes are used up: the bot was told about them `WAKES_PER_TODO` times and they did not change since.
+fn used_up(db: &Connection, bot: &str) -> rusqlite::Result<HashSet<i64>> {
+    db.prepare_cached(
+        "SELECT n.todo_id FROM bot_todo_nudges n JOIN bot_outbox o ON o.id=n.outbox JOIN bot_todos t ON t.id=n.todo_id
+         WHERE n.bot=?1 AND n.nudge_count>=?2 AND n.seen_updated_ms=t.updated_ms AND o.state='typed'",
+    )?
+    .query_map(params![bot, WAKES_PER_TODO], |r| r.get(0))?
+    .collect()
+}
+
+/// The Todo that a wake is about. `advance` and `delivery_ready_at` both ask here, so a wake that was just queued is
+/// not dropped at the next look.
+///
+/// One whose wakes are used up is passed over. One that only waits for its next wake is not: it keeps its place, and
+/// nothing behind it is taken meanwhile. An explicit human wake (`requested == true`) always finds one: with nothing
+/// fresh left it falls back to the first that is used up, and to one that is waiting when every actionable item is.
 fn select_head(
     db: &Connection,
     bot: &str,
     now: i64,
     requested: bool,
 ) -> rusqlite::Result<Option<i64>> {
-    if let Some(id) = head_at(db, bot, now)? {
+    let used_up = used_up(db, bot)?;
+    if let Some(id) = head_without(db, bot, now, &used_up)? {
         return Ok(Some(id));
     }
-    if requested {
-        return head_any(db, bot);
+    if !requested {
+        return Ok(None);
     }
-    Ok(None)
+    if !used_up.is_empty()
+        && let Some(id) = head_at(db, bot, now)?
+    {
+        return Ok(Some(id));
+    }
+    head_any(db, bot)
 }
 
 #[cfg(test)]
@@ -4863,14 +4903,15 @@ pub(super) fn actionable(todo: &BotTodo) -> bool {
 
 // The session target survives replies. Only an unanswered current dispatch
 // blocks a new turn. During warm delivery the target may already be our own.
-fn available(db: &Connection, bot: &str, own: Option<i64>) -> rusqlite::Result<bool> {
-    db.prepare_cached(
+// A command in the background does not hold what a person asked for (`requested`).
+fn available(db: &Connection, bot: &str, own: Option<i64>, now: i64, requested: bool) -> rusqlite::Result<bool> {
+    let free: bool = db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM bots b WHERE b.id=?1 AND b.removed_ms IS NULL
            AND NOT b.sleeping AND b.takes_initiative AND b.takes_messages
            AND NOT EXISTS (SELECT 1 FROM bot_outbox WHERE bot=b.id AND id IS NOT ?2
                AND state IN ('pending','typing'))
            AND NOT EXISTS (SELECT 1 FROM person_pending WHERE bot=b.id AND state IN ('pending','delivering'))
-           AND NOT EXISTS (SELECT 1 FROM bot_cards WHERE bot=b.id AND state='open')
+           AND NOT EXISTS (SELECT 1 FROM bot_cards WHERE bot=b.id AND state='open' AND posted_ms>?3)
            AND NOT EXISTS (SELECT 1 FROM bot_goals WHERE bot=b.id AND state='running')
            AND NOT EXISTS (SELECT 1 FROM bot_missions WHERE bot=b.id AND attempt IS NOT NULL)
            AND NOT EXISTS (
@@ -4893,7 +4934,61 @@ fn available(db: &Connection, bot: &str, own: Option<i64>) -> rusqlite::Result<b
                          WHERE s.core_id=j.core_id AND s.address=j.address AND s.created_ms=j.created_ms
                            AND s.kind='task' AND s.state!='not_sent'),j.id))))",
     )?
-    .query_row(params![bot, own], |r| r.get(0))
+    .query_row(params![bot, own, now - CARD_HOLD_MS], |r| r.get(0))?;
+    Ok(free && (requested || !held_by_background(db, bot, own, now)?))
+}
+
+/// Whether the bot left a command running and was active a short time ago. The delivery of the wake itself (`own`) is
+/// in the journal before it is typed and does not count.
+fn held_by_background(db: &Connection, bot: &str, own: Option<i64>, now: i64) -> rusqlite::Result<bool> {
+    if crate::background_commands::of_bot(db, bot)?.is_empty() {
+        return Ok(false);
+    }
+    let last: Option<i64> = db
+        .prepare_cached(
+            "SELECT at_ms FROM journal WHERE agent=(SELECT agent_name FROM bots WHERE id=?1) AND kind IN ('task','reply')
+               AND id IS NOT (SELECT task FROM bot_outbox WHERE id=?2)
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row(params![bot, own], |r| r.get(0))
+        .optional()?;
+    Ok(last.is_some_and(|at| now - at < BACKGROUND_HOLD_MS))
+}
+
+/// The text of a wake, with a line about what the bot still has running in the background.
+fn with_background(ctx: &super::Ctx<'_>, bot: &str, mut text: String) -> rusqlite::Result<String> {
+    let running = crate::background_commands::of_bot(ctx.db, bot)?;
+    if running.is_empty() {
+        return Ok(text);
+    }
+    let mut shown: Vec<String> = running
+        .iter()
+        .filter(|running| !running.command.is_empty())
+        .take(BACKGROUND_SHOWN)
+        .map(|running| {
+            let command: String = running.command.chars().filter(|c| !c.is_control()).take(120).collect();
+            match running.started_ms {
+                Some(at) => format!("`{command}` (for {})", super::card_life::ago(ctx.now - at)),
+                None => format!("`{command}`"),
+            }
+        })
+        .collect();
+    match (running.len() - shown.len(), shown.is_empty()) {
+        (0, _) => {}
+        (rest, true) => shown.push(format!("{rest} command(s) whose text is not known")),
+        (rest, false) => shown.push(format!("{rest} more")),
+    }
+    text.push_str(&format!(
+        "{BACKGROUND_LEAD}{}. Look at how far it is before you start the same again.",
+        shown.join(", ")
+    ));
+    Ok(text)
+}
+
+/// Whether a queued wake still says `text`. The line about the background is left out of it: commands come and go
+/// while the wake waits, and that must not drop it.
+fn still_says(queued: &str, text: &str) -> bool {
+    queued.strip_prefix(text).is_some_and(|rest| rest.is_empty() || rest.starts_with(BACKGROUND_LEAD))
 }
 
 /// Core may still be running a helper after a reply was recorded (e.g. background tools).
@@ -5122,17 +5217,17 @@ pub(crate) fn delivery_ready_at(db: &Connection, outbox: i64, now: i64) -> rusql
     let Some((bot, id, seen, queued_ms, queued)) = receipt else {
         return Ok(true);
     };
-    if !available(db, &bot, Some(outbox))? {
-        return Ok(false);
-    }
     let user_wake: bool = db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM bot_todo_wakes WHERE bot=?1)")?
         .query_row([&bot], |r| r.get(0))?;
+    if !available(db, &bot, Some(outbox), now, user_wake)? {
+        return Ok(false);
+    }
     if id == CLEANUP_TODO_ID {
         return Ok(!user_wake
             && has_open_non_helper_todos(db, &bot)?
             && last_cleanup_ms(db, &bot)? == seen
-            && queued == CLEANUP_PROMPT);
+            && still_says(&queued, CLEANUP_PROMPT));
     }
     if id == RELEASE_TODO_ID {
         let Some(from) = saved_state(db, &release_check_key(&bot))? else {
@@ -5140,7 +5235,7 @@ pub(crate) fn delivery_ready_at(db: &Connection, outbox: i64, now: i64) -> rusql
         };
         let version = saved_state(db, RELEASE_VERSION_KEY)?.unwrap_or_default();
         let todos = release_todos(db, &bot, now)?;
-        return Ok(!user_wake && !todos.is_empty() && queued == release_prompt(&from, &version, &todos));
+        return Ok(!user_wake && !todos.is_empty() && still_says(&queued, &release_prompt(&from, &version, &todos)));
     }
     if select_head(db, &bot, now, user_wake)? != Some(id) {
         return Ok(false);
@@ -5153,7 +5248,7 @@ pub(crate) fn delivery_ready_at(db: &Connection, outbox: i64, now: i64) -> rusql
         return Ok(false);
     }
     // Renaming the parent changes the prompt without touching the child's timestamp.
-    Ok(todo.updated_ms == seen && prompt(db, &todo, with_cleanup)? == queued)
+    Ok(todo.updated_ms == seen && still_says(&queued, &prompt(db, &todo, with_cleanup)?))
 }
 
 /// Commit the reservation at the outbox's first confirmed delivery time.
@@ -5204,6 +5299,38 @@ pub(crate) const BOT_PROGRESS: &str =
                         AND p.launch_key IS NOT NULL AND j.launch_key IS NOT NULL AND j.state!='not_sent'),0))
              FROM bots b WHERE b.id=?1";
 
+/// When the bot last changed a Todo or started a helper.
+fn progress(db: &Connection, bot: &str) -> rusqlite::Result<i64> {
+    db.prepare_cached(BOT_PROGRESS)?.query_row([bot], |r| r.get(0))
+}
+
+/// Whether nothing came of the last `WAKES_WITHOUT_PROGRESS` wakes: since the first of them no Todo changed, no helper
+/// was started and the person asked for nothing. Any of these lets the bot be woken again.
+fn wakes_spent(db: &Connection, bot: &str) -> rusqlite::Result<bool> {
+    let first: Option<i64> = db
+        .prepare_cached(
+            "SELECT coalesce(o.typed_ms, n.last_nudged_ms)
+             FROM bot_todo_nudges n JOIN bot_outbox o ON o.id=n.outbox
+             WHERE n.bot=?1 AND n.todo_id>0 AND o.state='typed'
+             ORDER BY n.outbox DESC LIMIT 1 OFFSET ?2",
+        )?
+        .query_row(params![bot, WAKES_WITHOUT_PROGRESS - 1], |r| r.get(0))
+        .optional()?;
+    let Some(first) = first else {
+        return Ok(false);
+    };
+    if progress(db, bot)? >= first {
+        return Ok(false);
+    }
+    let asked: Option<i64> = db
+        .prepare_cached(
+            "SELECT max(at_ms) FROM journal
+             WHERE agent=(SELECT agent_name FROM bots WHERE id=?1) AND task_origin='user' AND state='sent'",
+        )?
+        .query_row([bot], |r| r.get(0))?;
+    Ok(asked.is_none_or(|at| at < first))
+}
+
 fn next_count(
     ctx: &super::Ctx<'_>,
     todo: &BotTodo,
@@ -5230,6 +5357,10 @@ fn next_count(
         return Ok(Some(prior + 1));
     }
 
+    if wakes_spent(ctx.db, &todo.bot_id)? {
+        return Ok(None);
+    }
+
     if let Some((count, last)) = same_version {
         let retry = match count {
             1 => 15 * 60_000,
@@ -5243,8 +5374,9 @@ fn next_count(
     }
 
     // Never nudged yet for this (bot, todo_id, seen_updated_ms): start at 1.
-    // Shorten settle to 5s only when the bot just made todo/helper progress or moved
-    // from a previous todo; otherwise respect the 60s idle settle window.
+    // Shorten settle to 5s only when the bot made todo/helper progress since its last wake;
+    // otherwise respect the 60s idle settle window. A bot that did nothing about the last Todo
+    // is not chased through the rest of its queue: the wake about another one waits longer.
     let previous: Option<(i64, i64, i64)> = ctx
         .db
         .prepare_cached(
@@ -5255,15 +5387,12 @@ fn next_count(
         )?
         .query_row([&todo.bot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
-    let progress: i64 = ctx
-        .db
-        .prepare_cached(
-            BOT_PROGRESS,
-        )?
-        .query_row([&todo.bot_id], |r| r.get(0))?;
+    let progress = progress(ctx.db, &todo.bot_id)?;
     let settle = if let Some((prev_id, prev_seen, prev_last)) = previous {
-        if prev_id != todo.id || todo.updated_ms > prev_seen || progress > prev_last {
+        if progress > prev_last || (prev_id == todo.id && todo.updated_ms > prev_seen) {
             5_000
+        } else if prev_id != todo.id && ctx.now < prev_last + NO_PROGRESS_PAUSE_MS {
+            return Ok(None);
         } else {
             60_000
         }
@@ -5359,14 +5488,16 @@ fn advance_as(ctx: &super::Ctx<'_>, version: &str) -> rusqlite::Result<usize> {
             let todos = release_todos(db, &bot, ctx.now)?;
             if todos.is_empty() {
                 db.execute("DELETE FROM bot_state WHERE key=?1", [release_check_key(&bot)])?;
-            } else if (activity == 0 || ctx.now - activity >= CLEANUP_SETTLE_MS) && available(db, &bot, None)? {
+            } else if (activity == 0 || ctx.now - activity >= CLEANUP_SETTLE_MS)
+                && available(db, &bot, None, ctx.now, false)?
+            {
                 // An older server that runs again for a while does not change what is told.
                 let version = saved_state(db, RELEASE_VERSION_KEY)?.unwrap_or_default();
                 let outbox = super::rules::post(
                     ctx,
                     super::rules::Post {
                         bot: &bot,
-                        text: &release_prompt(&from, &version, &todos),
+                        text: &with_background(ctx, &bot, release_prompt(&from, &version, &todos))?,
                         cause: "notice",
                         ..Default::default()
                     },
@@ -5387,14 +5518,14 @@ fn advance_as(ctx: &super::Ctx<'_>, version: &str) -> rusqlite::Result<usize> {
             if let Some(todo) = one(db, &bot, id)?
                 && let Some(count) = next_count(ctx, &todo, activity, requested)?
             {
-                if !available(db, &bot, None)? {
+                if !available(db, &bot, None, ctx.now, requested)? {
                     continue;
                 }
                 let outbox = super::rules::post(
                     ctx,
                     super::rules::Post {
                         bot: &bot,
-                        text: &prompt(db, &todo, due_cleanup)?,
+                        text: &with_background(ctx, &bot, prompt(db, &todo, due_cleanup)?)?,
                         cause: "notice",
                         ..Default::default()
                     },
@@ -5416,13 +5547,13 @@ fn advance_as(ctx: &super::Ctx<'_>, version: &str) -> rusqlite::Result<usize> {
         if due_cleanup
             && (activity == 0 || ctx.now - activity >= CLEANUP_SETTLE_MS)
             && has_open_non_helper_todos(db, &bot)?
-            && available(db, &bot, None)?
+            && available(db, &bot, None, ctx.now, false)?
         {
             let outbox = super::rules::post(
                 ctx,
                 super::rules::Post {
                     bot: &bot,
-                    text: CLEANUP_PROMPT,
+                    text: &with_background(ctx, &bot, CLEANUP_PROMPT.into())?,
                     cause: "notice",
                     ..Default::default()
                 },
@@ -5979,6 +6110,206 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(counts, [1, 2, 3, 4]);
+    }
+
+    const MINUTE: i64 = 60_000;
+
+    /// The Todos the bot was woken for, in order, and which wake about each it was.
+    fn woken(history: &History) -> Vec<(i64, i64)> {
+        let db = history.db().unwrap();
+        let mut rows = db.prepare("SELECT todo_id, nudge_count FROM bot_todo_nudges ORDER BY outbox").unwrap();
+        rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    fn pending_wake(history: &History) -> (i64, String) {
+        history
+            .db()
+            .unwrap()
+            .query_row("SELECT id, text FROM bot_outbox WHERE state='pending'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    }
+
+    #[test]
+    fn follower_passes_a_used_up_todo_over_for_the_next_in_the_queue() {
+        let (_dir, history) = setup();
+        let ids = plan(
+            &history.db().unwrap(),
+            serde_json::json!([{"key":"first","title":"First"}, {"key":"second","title":"Second"}]),
+        )
+        .unwrap()
+        .keys;
+        let (first, second) = (ids["first"], ids["second"]);
+        assert_eq!(tick(&history, 100_000), 1);
+        deliver_pending(&history, 100_000);
+        // Between its wakes the first one keeps its place: the second is not taken meanwhile.
+        for at in [1_000_000, 4_600_000] {
+            assert_eq!(tick(&history, at - 1), 0);
+            assert_eq!(tick(&history, at), 1);
+            deliver_pending(&history, at);
+        }
+        assert_eq!(woken(&history), [(first, 1), (first, 2), (first, 3)]);
+
+        // Nothing came of the last wake, so the next Todo waits a quarter of an hour, not five seconds.
+        let turn = 4_600_000 + 15 * MINUTE;
+        assert_eq!(tick(&history, 4_606_000), 0);
+        assert_eq!(tick(&history, turn - 1), 0);
+        assert_eq!(tick(&history, turn), 1);
+        // The next look chooses the same Todo and keeps the wake.
+        let (outbox, text) = pending_wake(&history);
+        assert!(text.contains(&format!("Continue #todo-{second} ")), "{text}");
+        assert!(delivery_ready_at(&history.db().unwrap(), outbox, turn + 2_000).unwrap());
+        assert_eq!(tick(&history, turn + 2_000), 0);
+        assert_eq!(pending_wake(&history).0, outbox);
+        deliver_pending(&history, turn + 3_000);
+
+        // A change gives the first one its turn again, and at once.
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE bot_todos SET updated_ms=?1 WHERE id=?2", params![turn + 10_000, first])
+            .unwrap();
+        assert_eq!(tick(&history, turn + 60_000), 1);
+        assert_eq!(woken(&history)[3..], [(second, 1), (first, 1)]);
+    }
+
+    #[test]
+    fn follower_leaves_a_bot_alone_after_six_wakes_without_progress() {
+        const DAY: i64 = 24 * 60 * MINUTE;
+        let (_dir, history) = setup();
+        let ids: Vec<i64> = {
+            let db = history.db().unwrap();
+            // The daily cleanup prompt is not what this test looks at.
+            db.execute(
+                "INSERT INTO bot_state(key, value) VALUES('todo_cleanup_ms:alpha', ?1)",
+                [(1_000 * DAY).to_string()],
+            )
+            .unwrap();
+            (0..10)
+                .map(|n| create(&db, "alpha", &format!("Ignored {n}"), "queued", "bot", None, 1_000).unwrap().unwrap().id)
+                .collect()
+        };
+        // Two days in which the bot answers every wake with nothing.
+        let ignored_from = |from: i64| -> Vec<i64> {
+            (0..2 * 24 * 4)
+                .map(|step| from + step * 15 * MINUTE)
+                .filter(|at| tick(&history, *at) == 1 && deliver_pending(&history, *at) > 0)
+                .collect()
+        };
+        let wakes = ignored_from(100_000);
+        assert_eq!(wakes.len(), 6, "{wakes:?}");
+        assert!(wakes.windows(2).all(|pair| pair[1] - pair[0] >= 15 * MINUTE), "{wakes:?}");
+        assert_eq!(
+            woken(&history),
+            [(ids[0], 1), (ids[0], 2), (ids[0], 3), (ids[1], 1), (ids[1], 2), (ids[1], 3)]
+        );
+
+        // A message of the person, a helper it started, and a change to a Todo each let it be woken again.
+        for (day, news) in [
+            (3, "INSERT INTO journal(core_id,agent,kind,state,text,at_ms,task_origin)
+                 VALUES('c','alpha-1','task','sent','hi',{at},'user')"),
+            (6, "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES
+                 (901,'key','c','alpha-1','task','sent','work',{at}),(902,'h','c','helper','task','sent','help',{at});
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                 VALUES(902,'key','H','easy','code','small');
+                 INSERT INTO bot_todos(bot,title,status,source,helper_launch,created_ms,updated_ms)
+                 VALUES('alpha','H','done','helper',902,1,1)"),
+            (9, "UPDATE bot_todos SET updated_ms={at} WHERE title='Ignored 9'"),
+        ] {
+            let at = day * DAY;
+            assert_eq!(tick(&history, at), 0, "{news}");
+            history.db().unwrap().execute_batch(&news.replace("{at}", &at.to_string())).unwrap();
+            let wakes = ignored_from(at + 2 * MINUTE);
+            assert_eq!(wakes.len(), 6, "{news}: {wakes:?}");
+        }
+    }
+
+    #[test]
+    fn follower_waits_a_quarter_of_an_hour_for_an_open_card() {
+        let (_dir, history) = setup();
+        let posted = 10_000_000_i64;
+        {
+            let db = history.db().unwrap();
+            plan(&db, serde_json::json!([{"title":"Ready"}])).unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms)
+                 VALUES(1,'key','c','alpha-1','task','sent','work',1);
+                 INSERT INTO bot_cards(bot,launch_key,reply,card,question,posted_ms,state,created_ms)
+                 VALUES('alpha','key',1,1,'?',{posted},'open',{posted})"
+            ))
+            .unwrap();
+        }
+        assert_eq!(tick(&history, posted + 14 * MINUTE), 0);
+        assert_eq!(tick(&history, posted + 16 * MINUTE), 1);
+        let (outbox, _) = pending_wake(&history);
+        assert!(delivery_ready_at(&history.db().unwrap(), outbox, posted + 16 * MINUTE).unwrap());
+    }
+
+    #[test]
+    fn follower_waits_half_an_hour_for_a_command_in_the_background() {
+        let (_dir, history) = setup();
+        let active = 10_000_000_i64;
+        {
+            let db = history.db().unwrap();
+            plan(&db, serde_json::json!([{"title":"Ready"}])).unwrap();
+            db.execute(
+                "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms)
+                 VALUES(1,'key','c','alpha-1','task','sent','work',?1)",
+                [active],
+            )
+            .unwrap();
+            crate::background_commands::claude_started(&db, "key", "b1", "cargo test --workspace", active - 5 * MINUTE)
+                .unwrap();
+        }
+        assert_eq!(tick(&history, active + 29 * MINUTE), 0);
+        let due = active + 31 * MINUTE;
+        assert_eq!(tick(&history, due), 1);
+        let (outbox, text) = pending_wake(&history);
+        assert!(
+            text.contains("\nStill running in the background: `cargo test --workspace` (for 36 min). "),
+            "{text}"
+        );
+        assert!(crate::core::validate_task(&text).is_ok());
+
+        // The delivery itself is in the journal before it is typed. It is no activity that holds its own wake.
+        history
+            .db()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO journal(id,core_id,agent,kind,state,text,at_ms)
+                 VALUES(2,'c','alpha-1','task','pending','wake',{due});
+                 UPDATE bot_outbox SET state='typing',task=2 WHERE id={outbox}"
+            ))
+            .unwrap();
+        assert!(delivery_ready_at(&history.db().unwrap(), outbox, due + 1_000).unwrap());
+        // Nor does it drop the wake that the command ends just then.
+        crate::background_commands::claude_stopped(&history.db().unwrap(), "key", Some(&serde_json::json!([]))).unwrap();
+        assert!(delivery_ready_at(&history.db().unwrap(), outbox, due + 1_000).unwrap());
+    }
+
+    #[test]
+    fn follower_does_not_hold_a_persons_request_for_a_command_in_the_background() {
+        let (_dir, history) = setup();
+        let active = 10_000_000_i64;
+        {
+            let db = history.db().unwrap();
+            plan(&db, serde_json::json!([{"title":"Ready"}])).unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms)
+                 VALUES(1,'key','c','alpha-1','task','sent','work',{active});
+                 INSERT INTO background_commands(launch,id,command) VALUES(1,'b1','npm run dev'),(1,'b2','')"
+            ))
+            .unwrap();
+        }
+        assert_eq!(tick(&history, active + 2 * MINUTE), 0);
+        history
+            .db()
+            .unwrap()
+            .execute("INSERT INTO bot_todo_wakes VALUES('alpha',?1)", [active + 2 * MINUTE])
+            .unwrap();
+        assert_eq!(tick(&history, active + 2 * MINUTE), 1);
+        let (outbox, text) = pending_wake(&history);
+        assert!(text.contains("background: `npm run dev`, 1 more. "), "{text}");
+        assert!(delivery_ready_at(&history.db().unwrap(), outbox, active + 2 * MINUTE).unwrap());
     }
 
     #[test]
@@ -6958,7 +7289,8 @@ mod tests {
             "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms) VALUES('alpha','notice','x','typing',1,9999999999999)",
             "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms) VALUES('alpha','c','t',1,1,'p',1)",
             "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms,state) VALUES('alpha','c','t',1,1,'p',1,'delivering')",
-            "INSERT INTO bot_cards(bot,launch_key,reply,card,question,posted_ms,state,created_ms) VALUES('alpha','key',1,1,'?',1,'open',1)",
+            // Asked at `now`.
+            "INSERT INTO bot_cards(bot,launch_key,reply,card,question,posted_ms,state,created_ms) VALUES('alpha','key',1,1,'?',1800000000000,'open',1)",
             "INSERT INTO bot_goals(bot,objective,state,step_limit,created_ms,updated_ms) VALUES('alpha','g','running',1,1,1)",
             "INSERT INTO bot_missions(bot,objective,interval_seconds,next_ms,attempt,report_due_ms,created_ms,updated_ms)
                 VALUES('alpha','m',1,2,'attempt',3,1,1)",
