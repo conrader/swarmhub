@@ -1516,9 +1516,10 @@ pub(crate) fn strip_boot_todos_section(text: &str) -> String {
 /// this one: nothing else looks at a session that is gone.
 /// Cross-joined from `task_status` (tiny) into `journal` by primary key so SQLite never inverts the
 /// join order to scan `journal` via `by_kind` on every 2-second desk tick.
+/// The last column is when the newest reply that ended before the steer was saved, if any.
 const UNCOVERED_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms,
-                EXISTS (
-                    SELECT 1 FROM journal r
+                (
+                    SELECT max(r.at_ms) FROM journal r
                     JOIN journal_reply_boundaries b ON b.reply_id = r.id
                     WHERE r.reply_for = ?4 AND r.kind = 'reply' AND r.state = 'received'
                       AND r.id > j.id AND b.after_id < j.id
@@ -1527,7 +1528,7 @@ const UNCOVERED_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms,
                           'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
                           'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
                       )
-                ) AS has_pre_steer_reply
+                ) AS pre_steer_reply_at
          FROM task_status ts
          CROSS JOIN journal j ON j.id = ts.task
          WHERE ts.state = 'steer_accepted'
@@ -1562,7 +1563,9 @@ const UNCOVERED_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms,
            )
          ORDER BY j.id ASC";
 
-const ENDED_SESSION_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms, 1
+/// A reply its own session saved after the steer covers it here too: a fast reply can be saved before the steer is
+/// marked accepted, so it did not retire the mark, and an answered message must not start the next session.
+const ENDED_SESSION_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms, 0
              FROM task_status ts
              CROSS JOIN journal j ON j.id = ts.task
              CROSS JOIN bots b ON b.id = ts.bot AND b.agent_name = j.agent
@@ -1579,11 +1582,75 @@ const ENDED_SESSION_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms, 1
                    WHERE r.answers_task = j.id AND r.kind = 'reply' AND r.state = 'received'
                )
                AND NOT EXISTS (
+                   SELECT 1 FROM journal r
+                   WHERE r.core_id = j.core_id AND r.address = j.address AND r.created_ms = j.created_ms
+                     AND r.id > j.id AND +r.kind = 'reply' AND r.state = 'received'
+                     AND (r.answers_task IS NULL OR r.answers_task >= j.id)
+                     AND trim(coalesce(r.text, '')) != ''
+                     AND coalesce(r.detail, '') NOT IN (
+                         'fast_desk', 'quota_choice',
+                         'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
+                         'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
+                     )
+                     AND coalesce(r.detail, '') NOT IN (?6, ?7)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM journal_reply_boundaries b
+                         WHERE b.reply_id = r.id AND b.after_id < j.id
+                     )
+               )
+               AND NOT EXISTS (
                    SELECT 1 FROM bot_todos t
                    WHERE t.bot = ts.bot AND t.external_ref = 'journal:' || j.id
                      AND t.status IN ('done', 'dismissed')
                )
              ORDER BY j.id ASC";
+
+/// How the value of `steer_redelivered:<task_id>` starts when the steer was moved to the next session. A reply of
+/// that session says nothing about the copy the ended session had.
+const MOVED_STEER: &str = "moved:";
+
+/// Whether `task` is a steer that was queued again and has been answered since from its first copy, which was typed
+/// into the running turn: by an exact link or receipt, or by a real reply of the same session after it.
+pub(crate) fn requeued_steer_answered(db: &Connection, task: i64) -> rusqlite::Result<bool> {
+    let Some(value) = db
+        .prepare_cached("SELECT value FROM bot_state WHERE key = 'steer_redelivered:' || ?1")?
+        .query_row([task], |r| r.get::<_, String>(0))
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    db.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id = ?1)
+             OR EXISTS (SELECT 1 FROM task_reply_receipts WHERE task = ?1)
+             OR (?2 AND EXISTS (
+                 SELECT 1 FROM journal j CROSS JOIN journal r
+                 WHERE j.id = ?1 AND r.core_id = j.core_id AND r.address = j.address
+                   AND r.created_ms = j.created_ms AND r.id > j.id
+                   AND +r.kind = 'reply' AND r.state = 'received'
+                   AND (r.answers_task IS NULL OR r.answers_task >= j.id)
+                   AND trim(coalesce(r.text, '')) != ''
+                   AND coalesce(r.detail, '') NOT IN (
+                       'fast_desk', 'quota_choice',
+                       'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
+                       'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
+                   )
+                   AND coalesce(r.detail, '') NOT IN (?3, ?4)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM journal_reply_boundaries b
+                       WHERE b.reply_id = r.id AND b.after_id < j.id
+                   )
+             ))",
+    )?
+    .query_row(
+        params![
+            task,
+            !value.starts_with(MOVED_STEER),
+            crate::helpers::STOPPED_SOURCE,
+            crate::helpers::CLOSED_SOURCE
+        ],
+        |r| r.get(0),
+    )
+}
 
 /// Candidate steers that were accepted (or start_not_observed) on this session and were NOT
 /// retired by `clear_steer_task_status_up_to_on` when a covering reply arrived.
@@ -1610,7 +1677,7 @@ pub(crate) fn requeue_uncovered_steers_on_ready(
     };
 
     let mut stmt = ctx.db.prepare_cached(UNCOVERED_STEERS_SQL)?;
-    let candidates: Vec<(i64, String, i64, bool)> = stmt
+    let candidates: Vec<(i64, String, i64, Option<i64>)> = stmt
         .query_map(params![core_id, address, created_ms, key, bot_id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
@@ -1624,18 +1691,24 @@ pub(crate) fn requeue_uncovered_steers_on_ready(
             params![task_id, core_id, address, created_ms],
         )?;
     }
+    let moved = lost.len();
     let candidates: Vec<_> = lost.into_iter().chain(candidates).collect();
 
     let mut requeued = 0usize;
-    for (task_id, text, at_ms, has_pre_steer_reply) in candidates {
-        // Wait for either a pre-steer closing reply OR a short settle window while idle so we
-        // never double-deliver a steer that was just accepted milliseconds ago.
-        if !has_pre_steer_reply && ctx.now.saturating_sub(at_ms) < STEER_SETTLE_GRACE_MS {
+    for (index, (task_id, text, at_ms, pre_steer_reply_at)) in candidates.into_iter().enumerate() {
+        // Wait a short settle window while idle, so we never double-deliver a steer that was just accepted
+        // milliseconds ago. After a reply that ended before the steer, the window starts at that reply: the
+        // agent may take the message it holds as its next turn right then.
+        let quiet_since = pre_steer_reply_at.unwrap_or(at_ms);
+        let settling = ctx.now.saturating_sub(quiet_since) < STEER_SETTLE_GRACE_MS
+            && (pre_steer_reply_at.is_none() || quiet_since <= ctx.now);
+        if settling {
             continue;
         }
+        let mark = if index < moved { format!("{MOVED_STEER}{}", ctx.now) } else { ctx.now.to_string() };
         ctx.db.execute(
             "INSERT OR IGNORE INTO bot_state(key, value) VALUES('steer_redelivered:' || ?1, ?2)",
-            params![task_id, ctx.now.to_string()],
+            params![task_id, mark],
         )?;
         if ctx.db.changes() == 0 {
             continue;
@@ -1658,13 +1731,13 @@ pub(crate) fn requeue_uncovered_steers_on_ready(
 }
 
 /// Accepted steers of the last day whose session is not the bot's current one, without an answer that
-/// covers them and with no closed Todo: `(task, text, at_ms, true)`, oldest first.
+/// covers them and with no closed Todo: `(task, text, at_ms, Some(0))`, oldest first. Nothing is left to wait for.
 fn steers_of_ended_sessions(
     ctx: &Ctx<'_>,
     bot_id: &str,
     launch_key: &str,
     (core_id, address, created_ms): (&str, &str, i64),
-) -> rusqlite::Result<Vec<(i64, String, i64, bool)>> {
+) -> rusqlite::Result<Vec<(i64, String, i64, Option<i64>)>> {
     // Only the bot's newest session may take over, never an older one that is still shown.
     let newest: bool = ctx.db.query_row(
         "SELECT NOT EXISTS (
@@ -1680,7 +1753,15 @@ fn steers_of_ended_sessions(
     ctx.db
         .prepare_cached(ENDED_SESSION_STEERS_SQL)?
         .query_map(
-            params![bot_id, core_id, address, created_ms, ctx.now.saturating_sub(LOST_STEER_MAX_AGE_MS)],
+            params![
+                bot_id,
+                core_id,
+                address,
+                created_ms,
+                ctx.now.saturating_sub(LOST_STEER_MAX_AGE_MS),
+                crate::helpers::STOPPED_SOURCE,
+                crate::helpers::CLOSED_SOURCE
+            ],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?
         .collect()
@@ -2343,6 +2424,123 @@ mod tests {
         // Its delivery joins the Todo it already has.
         let again = track_person_task(&db, &bot.id, lost, "Rotate the staging key", t0 + 61_000).unwrap();
         assert_eq!(again, Some((lost_todo, false)));
+    }
+
+    fn accepted_steer(history: &crate::history::History, bot: &super::super::Bot, key: &str, text: &str, at: i64) -> i64 {
+        let db = history.db().unwrap();
+        let id: i64 = db
+            .query_row(
+                "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, detail, task_origin, at_ms)
+                 SELECT core_id, address, created_ms, ?2, 'task', 'sent', ?3, 'steer', 'user', ?4
+                 FROM journal WHERE launch_key = ?1 RETURNING id",
+                params![key, bot.agent_name, text, at],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO task_status(task, bot, client_id, state) VALUES (?1, ?2, ?3, 'steer_accepted')",
+            params![id, bot.id, format!("c{id}")],
+        )
+        .unwrap();
+        id
+    }
+
+    #[test]
+    fn a_steer_answered_after_it_was_queued_again_is_not_typed_twice() {
+        for answered in [true, false] {
+            let (_dir, history) = testing::journal(&["Alpha"]);
+            let bot = testing::bot(&history, "Alpha");
+            let key = testing::session(&history, "Alpha", "t1");
+            let t0 = 1_700_000_000_000_i64;
+            let steer = accepted_steer(&history, &bot, &key, "Also check staging", t0);
+            let requeued = testing::at(&history, t0 + STEER_SETTLE_GRACE_MS + 1, &Settings::default(), |ctx| {
+                requeue_uncovered_steers_on_ready(ctx, &bot.id, Some(&key))
+            });
+            assert_eq!(requeued, 1);
+            let head = crate::history::History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+            assert_eq!(head.task, steer);
+            // It is on its way already: the reminder of unanswered messages must not carry it as well.
+            assert!(crate::history::unanswered_user_questions(&history.db().unwrap(), &key).unwrap().is_empty());
+            if answered {
+                // The agent held the first copy and answers it now.
+                crate::history::publish_reply(history.file(), &key, "Codex", "Staging is fine.", None).unwrap();
+            }
+            let claimed = crate::history::History::claim_person_burst(&mut history.db().unwrap(), &head, true).unwrap();
+            assert_eq!(claimed.is_none(), answered);
+            let state: String = history
+                .db()
+                .unwrap()
+                .query_row("SELECT state FROM person_pending WHERE task = ?1", [steer], |r| r.get(0))
+                .unwrap();
+            assert_eq!(state, if answered { "delivered" } else { "delivering" });
+        }
+    }
+
+    #[test]
+    fn a_steer_settles_after_the_reply_that_ended_before_it() {
+        let (_dir, history) = testing::journal(&["Alpha"]);
+        let bot = testing::bot(&history, "Alpha");
+        let key = testing::session(&history, "Alpha", "t1");
+        let t0 = 1_700_000_000_000_i64;
+        let steer = accepted_steer(&history, &bot, &key, "Also check staging", t0);
+        {
+            let db = history.db().unwrap();
+            assert!(crate::history::publish_recovered_reply_on(&db, &key, "Codex", "The turn before.", "r:before", steer - 1).unwrap());
+            db.execute("UPDATE journal SET at_ms = ?1 WHERE event_key = 'r:before'", [t0 + 60_000]).unwrap();
+        }
+        let ready = |at: i64| {
+            testing::at(&history, at, &Settings::default(), |ctx| {
+                requeue_uncovered_steers_on_ready(ctx, &bot.id, Some(&key))
+            })
+        };
+        assert_eq!(ready(t0 + 60_100), 0, "the agent may take the message it holds as its next turn");
+        assert_eq!(ready(t0 + 60_000 + STEER_SETTLE_GRACE_MS), 1);
+    }
+
+    #[test]
+    fn an_answered_steer_does_not_start_the_next_session_after_a_rotation() {
+        for (source, text, redelivered) in [
+            ("Codex", "Renamed, as you asked.", 0),
+            // Neither is an answer: the message is still owed one.
+            ("fast_desk", "Message received.", 1),
+            (crate::helpers::STOPPED_SOURCE, "Stopped.", 1),
+        ] {
+            let (_dir, history) = testing::journal(&["Alpha"]);
+            let bot = testing::bot(&history, "Alpha");
+            let old = testing::session(&history, "Alpha", "t1");
+            let t0 = 1_700_000_000_000_i64;
+            let steer = accepted_steer(&history, &bot, &old, "Rename the beta channel", t0);
+            {
+                // The reply is saved before the steer is marked accepted, so it leaves the mark behind.
+                let db = history.db().unwrap();
+                db.execute("UPDATE task_status SET state = 'steer_requested' WHERE task = ?1", [steer]).unwrap();
+            }
+            // No link names the steer, so only the reply itself shows that it was answered.
+            let reply = |key: &str, source: &str, text: &str| {
+                history
+                    .db()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, detail, reply_for, at_ms)
+                         SELECT core_id, address, created_ms, agent, 'reply', 'received', ?3, ?2, ?1, ?4
+                         FROM journal WHERE launch_key = ?1",
+                        params![key, source, text, t0 + 1_000],
+                    )
+                    .unwrap();
+            };
+            reply(&old, source, text);
+            crate::fast_desk::steer_accepted(&history, steer);
+            let new = testing::session(&history, "Alpha", "t2");
+            let requeued = testing::at(&history, t0 + 60_000, &Settings::default(), |ctx| {
+                requeue_uncovered_steers_on_ready(ctx, &bot.id, Some(&new))
+            });
+            assert_eq!(requeued, redelivered, "{source}");
+            if redelivered == 1 {
+                // What the next session says before it got the message does not answer it.
+                reply(&new, "Codex", "Something else.");
+                assert!(!requeued_steer_answered(&history.db().unwrap(), steer).unwrap());
+            }
+        }
     }
 
     #[test]
@@ -3292,7 +3490,7 @@ mod tests {
         let ended_plan: Vec<String> = db
             .prepare(&format!("EXPLAIN QUERY PLAN {ENDED_SESSION_STEERS_SQL}"))
             .unwrap()
-            .query_map(params![bot.id, "core", "t1", 1_i64, 0_i64], |r| r.get(3))
+            .query_map(params![bot.id, "core", "t1", 1_i64, 0_i64, "Stopped", "Closed"], |r| r.get(3))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();

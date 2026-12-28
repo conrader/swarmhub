@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Shows one card when a bot asks nearly the same question again: the newer card replaces the older one, also when only the punctuation, the order of the options or a few added words differ. Another number, name or "not" is still another question, and a check-in repeats "Still waiting" only for cards that are open (#todo-7100).
+- Gives a busy bot the messages you sent meanwhile in one turn, in order, instead of one turn each. Every message keeps its own receipt and gets the answer. Commands, messages with files, replies in a thread and messages for another model still go alone (#todo-7100).
+- Delivers a message sent into a running turn once: if the bot answers it while a second copy waits, that copy is not typed, and no reminder repeats it. A crash while several messages are typed together sends none of them again (#todo-7100).
+- No longer tells a bot that its session ended before it reported back when it already had. A hand-off that is answered, declined or accepted before it is given back is not given back, and a message answered in an earlier session does not start the next one again (#todo-7100).
+
 ## 0.8.262 (build 294)
 
 Server 0.2.183 · iOS 0.8.262 (build 29).

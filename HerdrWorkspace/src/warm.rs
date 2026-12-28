@@ -69,8 +69,12 @@ impl Wait {
                 return Err(not_ready());
             }
             let db = w.history.db().map_err(|_| not_ready())?;
-            if db.execute("UPDATE person_pending SET dispatch_ms=?2 WHERE task=?1 AND state='delivering'",
-                rusqlite::params![task,crate::history::now()]).ok() != Some(1) { return Err(not_ready()); }
+            // Every message typed with this one crosses the write boundary with it: after a crash none of them is
+            // taken for untyped and sent again.
+            if db.execute("UPDATE person_pending SET dispatch_ms=?2 WHERE state='delivering'
+                    AND (task=?1 OR task IN (SELECT task FROM person_turn_members WHERE lead=?1))
+                    AND EXISTS (SELECT 1 FROM person_pending lead WHERE lead.task=?1 AND lead.state='delivering')",
+                rusqlite::params![task,crate::history::now()]).unwrap_or(0) == 0 { return Err(not_ready()); }
         }
         Ok(())
     }

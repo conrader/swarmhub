@@ -2220,6 +2220,7 @@ const PERSON_BACKGROUND_SEP: &str = "\n\n---\n\nBackground notices (for context;
 pub(crate) fn take_deferred(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<Vec<(i64, String)>> {
     // Claimed in one statement, so a held result cannot be released to go alone (`update_turn`) while it rides.
     let at = now();
+    rules::drop_settled_resumes(db, bot)?;
     let claimed: Vec<i64> = db
         .prepare_cached(
             "INSERT OR REPLACE INTO bot_state(key,value)
@@ -2780,6 +2781,7 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
     if crate::bot_agent_settings::delivery(w, &agent, Some(&hello.core.id), item.bot.as_deref()).is_err() {
         return waiting("Waiting for the bot’s reviewed session.");
     }
+    // Only a message with files is staged; one without can be typed together with the next ones.
     let staged = if let Some(request) = &durable {
         let Ok(files) = person_message::files(w, item.task) else { return waiting("Waiting to read attachments."); };
         if !files.is_empty() && !hello.supports("terminal.put") {
@@ -2789,7 +2791,7 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
             return waiting("Waiting for the queue.");
         }
         match crate::stage_message(w, &agent, &hello.core.id, &item.prompt, &files).await {
-            Ok(prompt) if crate::core::validate_task(&prompt).is_ok() => Some(prompt),
+            Ok(prompt) if crate::core::validate_task(&prompt).is_ok() => (!files.is_empty()).then_some(prompt),
             Ok(_) => return fail("The message with its attachment paths is too long."),
             // Core may already have stored a partial upload. Keep the effects fence
             // and finish this item so a permanent refusal cannot starve the FIFO.
@@ -2811,7 +2813,7 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
     let (batch, prompt, active) = {
         let Ok(mut db) = w.history.db() else { return false };
         let _ = History::expire_stale_person_pending(&db);
-        let Ok(Some((batch, prompt))) = History::claim_person_burst_for(&mut db, item, coalesce && durable.is_none(),
+        let Ok(Some((batch, prompt))) = History::claim_person_burst_for(&mut db, item, coalesce,
             durable.as_ref().map(|_| (hello.core.id.as_str(), &agent))) else {
             return false;
         };
@@ -2947,8 +2949,8 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
     // proves the exact terminal incarnation died without advancing `turn` AND Antigravity's
     // bound transcript still ends at the exact pre-send `after_step` (see safety invariant in
     // `antigravity_agent::dispatch_unstarted_after_exit`). Any ambiguity stays `StartNotObserved`.
+    // A batch is typed as one prompt under its first task, so the proof covers all of it.
     let proven_dead_unstarted = if durable.is_some()
-        && batch.len() == 1
         && sent.as_ref().is_ok_and(|delivery| delivery.started == Some(false))
     {
         let dead_without_turn = match w.core.agent(&agent.address, agent.created_ms).await {
@@ -10066,10 +10068,28 @@ Started the background server.\n\
         assert_eq!(head().task,first);
         terminals.lock().unwrap()[0]["test_refuse_send"] = serde_json::json!(false);
         for job in drain(&w) { job.await.unwrap(); }
-        assert_eq!(head().task,second);
+        // Both messages that waited for the switch are typed as one turn, in order and once each.
+        assert!(History::pending_person_messages(&history.db().unwrap()).unwrap().is_empty());
         assert!(!deliver_person(&w,&original).await);
         assert_eq!(sends.lock().unwrap().len(),1);
-        assert!(sends.lock().unwrap()[0]["text"].as_str().unwrap().contains("first"));
+        {
+            let sent = sends.lock().unwrap();
+            let text = sent[0]["text"].as_str().unwrap();
+            let at = [(first,"first"),(second,"second")].map(|(task,said)| {
+                let whole = format!("[SwarmHub message #{task}]\n{said}");
+                assert_eq!(text.matches(&whole).count(),1,"{text}");
+                text.find(&whole).unwrap()
+            });
+            assert!(at[0] < at[1],"{text}");
+        }
+        for task in [first,second] {
+            assert_eq!(history.db().unwrap().query_row(
+                "SELECT state FROM journal WHERE id=?1",[task],|r| r.get::<_,String>(0)).unwrap(),"sent");
+        }
+        // A message sent during that turn waits for the next one.
+        let third = crate::bot_messages::admit(&history,&bot.id,serde_json::from_value(
+            serde_json::json!({"text":"third","client_message_id":"third","requested_template":"codex","requested_model":"@provider-default"})).unwrap(),&[]).unwrap();
+        assert_eq!(head().task,third);
         assert!(ready_outbox(&history.db().unwrap()).is_empty());
         terminals.lock().unwrap()[0]["status"] = serde_json::Value::Null;
         assert!(!deliver_person(&w, &head()).await);

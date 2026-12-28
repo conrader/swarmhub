@@ -1064,7 +1064,49 @@ pub(super) fn close_message(ctx: &Ctx<'_>, id: i64, state: &str) -> rusqlite::Re
         params![id, state, ctx.now],
     )?;
     ctx.db.execute("DELETE FROM bot_state WHERE key=?1", [busy_queued_key(id)])?;
+    drop_settled_resume(ctx, id, true)
+}
+
+const RESUME_SETTLED: &str = "The hand-off was settled before it was given back.";
+
+/// The receiver dealt with hand-off `id` while the copy given back after its session ended still waited for its
+/// next turn (it knew of the work from its Todos or its notes). That copy is not typed any more: it would say that
+/// the session ended before the report. When the hand-off is closed (`closed`), its sender's quiet note that it is
+/// still open goes too.
+fn drop_settled_resume(ctx: &Ctx<'_>, id: i64, closed: bool) -> rusqlite::Result<()> {
+    let dropped = ctx.db.execute(
+        "UPDATE bot_outbox SET state='dropped',detail=?2
+         WHERE id IN (SELECT outbox FROM bot_handoff_resume WHERE message=?1) AND state IN ('pending','deferred')",
+        params![id, RESUME_SETTLED],
+    )?;
+    if dropped == 0 || !closed {
+        return Ok(());
+    }
+    if let Some(about) = message(ctx.db, id)? {
+        ctx.db.execute(
+            "UPDATE bot_outbox SET state='dropped',detail=?3
+             WHERE bot=?1 AND cause='note' AND state='deferred' AND text=?2",
+            params![
+                about.sender,
+                notes::handoff_given_back(&super::name_of(ctx.db, &about.receiver), id),
+                RESUME_SETTLED
+            ],
+        )?;
+    }
     Ok(())
+}
+
+/// Drops the hand-offs given back to `bot` that are closed by now, whatever closed them, before its next turn takes
+/// the waiting rows along. Older versions left such rows behind.
+pub(super) fn drop_settled_resumes(db: &Connection, bot: &str) -> rusqlite::Result<usize> {
+    db.prepare_cached(
+        "UPDATE bot_outbox SET state='dropped',detail=?2
+         WHERE bot=?1 AND state='deferred' AND EXISTS (
+             SELECT 1 FROM bot_handoff_resume r JOIN bot_messages m ON m.id=r.message
+             JOIN bot_work w ON w.id=m.work
+             WHERE r.outbox=bot_outbox.id AND (m.state NOT IN ('open','accepted') OR w.state!='open'))",
+    )?
+    .execute(params![bot, RESUME_SETTLED])
 }
 
 /// When a hand-off ends while its `bot_work` remains open and is still owned by that
@@ -1358,6 +1400,8 @@ pub(crate) fn close(
                 "UPDATE bot_messages SET state='accepted',deadline_ms=NULL WHERE id=?1",
                 [id],
             )?;
+            // Given back as not accepted yet, and accepted before that copy was typed.
+            drop_settled_resume(ctx, id, false)?;
             ctx.db.execute("DELETE FROM bot_state WHERE key=?1", [busy_queued_key(id)])?;
             ctx.db.execute(
                 "UPDATE bot_work SET owner=?2 WHERE id=?1",
@@ -6972,6 +7016,75 @@ mod tests {
         // Infra reports as usual.
         closed(&history, T0 + 7_000, &set, "Infra", handoff, Closing::Reply("Connected.")).unwrap();
         assert_eq!(state(&history, handoff), "answered");
+    }
+
+    #[test]
+    fn a_hand_off_reported_before_its_give_back_is_typed_is_never_given_back() {
+        let resumes = |history: &History, state: &str| {
+            count(history, &format!("SELECT count(*) FROM bot_outbox o JOIN bot_handoff_resume r ON r.outbox=o.id WHERE o.state='{state}'"))
+        };
+        let set = Settings::default();
+        for closing in ["reply", "decline"] {
+            let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+            let handoff = sent(&history, T0, &set, "Jarvis", Kind::Handoff, "Infra", "Connect the WhatsApp feed.").unwrap();
+            deliver(&history, T0, &set);
+            closed(&history, T0 + 1_000, &set, "Infra", handoff, Closing::Accept).unwrap();
+            let infra = testing::bot(&history, "Infra");
+            // A context rotation: the hand-off waits for Infra's next turn, and Jarvis's note for its own.
+            testing::at(&history, T0 + 2_000, &set, |ctx| give_back_all(ctx, &infra));
+            assert_eq!(resumes(&history, "deferred"), 1);
+            // The new session knows the work from its Todos and settles it before that row is typed.
+            let how = if closing == "reply" { Closing::Reply("Connected.") } else { Closing::Decline("No access.") };
+            closed(&history, T0 + 3_000, &set, "Infra", handoff, how).unwrap();
+            assert_eq!((resumes(&history, "deferred"), resumes(&history, "dropped")), (0, 1), "{closing}");
+            let typed = deliver(&history, T0 + 4_000, &set);
+            assert!(!typed.iter().any(|(_, _, text)| text.starts_with(notes::GIVEN_BACK_LEAD)), "{typed:?}");
+            assert!(!typed.iter().any(|(_, _, text)| text.contains("It is still open")), "{typed:?}");
+            // The report itself still arrives, and a rotation after it gives nothing back.
+            assert!(typed.iter().any(|(bot, ..)| bot == "jarvis-id"), "{typed:?}");
+            testing::at(&history, T0 + 5_000, &set, |ctx| give_back_all(ctx, &infra));
+            testing::at(&history, T0 + 6_000, &set, |ctx| stop(ctx, &infra, Why::Session));
+            assert_eq!(resumes(&history, "deferred"), 0, "{closing}");
+        }
+    }
+
+    #[test]
+    fn a_hand_off_accepted_before_its_give_back_is_typed_is_given_back_only_by_the_next_session_end() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let set = Settings::default();
+        let handoff = sent(&history, T0, &set, "Jarvis", Kind::Handoff, "Infra", "Rotate the keys.").unwrap();
+        deliver(&history, T0, &set);
+        let infra = testing::bot(&history, "Infra");
+        let waiting = || count(&history, "SELECT count(*) FROM bot_outbox WHERE bot='infra-id' AND state='deferred'");
+        testing::at(&history, T0 + 1_000, &set, |ctx| give_back_all(ctx, &infra));
+        assert_eq!(waiting(), 1);
+        closed(&history, T0 + 2_000, &set, "Infra", handoff, Closing::Accept).unwrap();
+        assert_eq!(waiting(), 0, "it is not told that its session ended before it accepted");
+        // Work that is really open when a session ends is still given back.
+        testing::at(&history, T0 + 3_000, &set, |ctx| give_back_all(ctx, &infra));
+        assert_eq!(waiting(), 1);
+    }
+
+    #[test]
+    fn a_stale_give_back_of_an_older_version_does_not_ride_with_the_next_turn() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra", "Ops"]);
+        let set = Settings::default();
+        let (done, open) = (
+            sent(&history, T0, &set, "Jarvis", Kind::Handoff, "Infra", "Connect the WhatsApp feed.").unwrap(),
+            sent(&history, T0 + 10, &set, "Ops", Kind::Handoff, "Infra", "Rotate the keys.").unwrap(),
+        );
+        deliver(&history, T0 + 20, &set);
+        for id in [done, open] {
+            closed(&history, T0 + 1_000, &set, "Infra", id, Closing::Accept).unwrap();
+        }
+        let infra = testing::bot(&history, "Infra");
+        testing::at(&history, T0 + 2_000, &set, |ctx| give_back_all(ctx, &infra));
+        // The answer as an older version saved it: the waiting row stayed.
+        history.db().unwrap().execute("UPDATE bot_messages SET state='answered' WHERE id=?1", [done]).unwrap();
+        let riders = super::super::desk::take_deferred(&history.db().unwrap(), "infra-id").unwrap();
+        let given_back: Vec<_> = riders.iter().filter(|(_, text)| text.starts_with(notes::GIVEN_BACK_LEAD)).collect();
+        assert_eq!(given_back.len(), 1, "{riders:?}");
+        assert!(given_back[0].1.contains(&format!("hand-off #{open} ")), "{riders:?}");
     }
 
     #[test]

@@ -742,6 +742,132 @@ mod tests {
         );
     }
 
+    fn terminal(history: &History, key: &str) -> core::Terminal {
+        serde_json::from_value(json!({
+            "state": "live", "address": "t1", "created_ms": 42,
+            "name": crate::bots::testing::bot(history, "Alpha").agent_name,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        }))
+        .unwrap()
+    }
+
+    fn claim(history: &History, agent: &core::Terminal) -> (Vec<i64>, String) {
+        let mut db = history.db().unwrap();
+        let head = History::pending_person_messages(&db).unwrap().remove(0);
+        let (batch, prompt) = History::claim_person_burst_for(&mut db, &head, true, Some(("core", agent)))
+            .unwrap()
+            .unwrap();
+        (batch.iter().map(|item| item.task).collect(), prompt)
+    }
+
+    #[test]
+    fn messages_queued_for_a_busy_bot_share_one_turn_in_order_and_keep_their_receipts() {
+        let (dir, history) = journal(&["Alpha"]);
+        let key = crate::bots::testing::session(&history, "Alpha", "t1");
+        let agent = terminal(&history, &key);
+        let tasks: Vec<i64> = ["a", "b", "c"].iter().map(|client| {
+            let mut message = body(client);
+            message.text = format!("Message {client}");
+            admit(&history, "alpha-id", message, &[]).unwrap()
+        }).collect();
+        let (batch, prompt) = claim(&history, &agent);
+        assert_eq!(batch, tasks);
+        let at: Vec<usize> = tasks.iter().zip(["a", "b", "c"]).map(|(task, client)| {
+            let whole = format!("[SwarmHub message #{task}]\nMessage {client}");
+            assert_eq!(prompt.matches(&whole).count(), 1, "{prompt}");
+            prompt.find(&whole).unwrap()
+        }).collect();
+        assert!(at.is_sorted(), "{prompt}");
+        {
+            let db = history.db().unwrap();
+            assert!(History::pending_person_messages(&db).unwrap().is_empty(), "nothing is left for a second turn");
+            for (task, client) in tasks.iter().zip(["a", "b", "c"]) {
+                // Its own receipt, bound to the session that got it.
+                assert_eq!(known_task(&db, "alpha-id", client).unwrap(), Some(*task));
+                let bound: (String, String, i64) = db.query_row(
+                    "SELECT core_id,address,created_ms FROM journal WHERE id=?1", [task],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+                assert_eq!(bound, ("core".into(), "t1".into(), 42));
+            }
+        }
+        for task in &tasks {
+            assert!(!cancel_pending(&history, "alpha-id", *task).unwrap(), "it may be typed already");
+        }
+        // The write boundary is crossed by all of them, so a crash after it sends none of them again.
+        let w = crate::steer_turn_tests::test_workspace(dir.path().join("unused.sock"), history.clone());
+        crate::warm::Wait::BotMessage { task: tasks[0] }.before_write(&w, &agent).unwrap();
+        let undated: i64 = history.db().unwrap()
+            .query_row("SELECT count(*) FROM person_pending WHERE dispatch_ms IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(undated, 0);
+        // One answer to the turn answers every message in it.
+        history.set_active_task_from_journal(&key, tasks[0]).unwrap();
+        assert!(crate::history::publish_reply(history.file(), &key, "Codex", "All three are done.", None).unwrap());
+        let db = history.db().unwrap();
+        for task in &tasks {
+            let links: i64 = db.query_row(
+                "SELECT count(*) FROM journal_reply_links WHERE task_id=?1", [task], |r| r.get(0)).unwrap();
+            assert_eq!(links, 1);
+        }
+    }
+
+    #[test]
+    fn a_coalesced_batch_is_released_whole_and_never_sent_again_after_a_crash() {
+        let (dir, history) = journal(&["Alpha"]);
+        let key = crate::bots::testing::session(&history, "Alpha", "t1");
+        let agent = terminal(&history, &key);
+        let tasks = [admit(&history, "alpha-id", body("a"), &[]).unwrap(), admit(&history, "alpha-id", body("b"), &[]).unwrap()];
+        // Before anything is typed, a crash puts both back in order.
+        assert_eq!(claim(&history, &agent).0, tasks);
+        drop(history);
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        assert_eq!(claim(&history, &agent).0, tasks);
+        let w = crate::steer_turn_tests::test_workspace(dir.path().join("unused.sock"), history.clone());
+        crate::warm::Wait::BotMessage { task: tasks[0] }.before_write(&w, &agent).unwrap();
+        drop(w);
+        drop(history);
+        // After the write began, neither is typed again.
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let db = history.db().unwrap();
+        assert!(History::pending_person_messages(&db).unwrap().is_empty());
+        for task in tasks {
+            let state: String = db.query_row("SELECT state FROM journal WHERE id=?1", [task], |r| r.get(0)).unwrap();
+            assert_eq!(state, "unconfirmed");
+        }
+    }
+
+    #[test]
+    fn commands_files_thread_replies_and_other_models_keep_a_turn_of_their_own() {
+        let (_dir, history) = journal(&["Alpha"]);
+        let key = crate::bots::testing::session(&history, "Alpha", "t1");
+        let agent = terminal(&history, &key);
+        crate::history::publish_reply(history.file(), &key, "Codex", "An earlier answer.", None).unwrap();
+        let earlier: i64 = history.db().unwrap()
+            .query_row("SELECT max(id) FROM journal WHERE kind='reply'", [], |r| r.get(0)).unwrap();
+        let file = [Upload { name: "fixture.txt".into(), data: b"content".as_slice().into() }];
+        let say = |client: &str, text: &str, files: &[Upload]| {
+            let mut message = body(client);
+            message.text = text.into();
+            admit(&history, "alpha-id", message, files).unwrap()
+        };
+        let first = say("a", "First", &[]);
+        let second = say("b", "Second", &[]);
+        let command = say("c", "/compact", &[]);
+        let filed = say("d", "Read this", &file);
+        let threaded = say("e", "About that answer", &[]);
+        history.db().unwrap().execute("UPDATE journal SET in_reply_to=?2 WHERE id=?1", params![threaded, earlier]).unwrap();
+        let mut other = body("f");
+        other.requested_model = Some("gpt-6.1-luna".into());
+        let other = admit(&history, "alpha-id", other, &[]).unwrap();
+        let last = say("g", "Last", &[]);
+        for expected in [vec![first, second], vec![command], vec![filed], vec![threaded], vec![other], vec![last]] {
+            assert_eq!(claim(&history, &agent).0, expected);
+            history.db().unwrap().execute("UPDATE person_pending SET state='delivered' WHERE state='delivering'", []).unwrap();
+        }
+        let kept: Option<i64> = history.db().unwrap()
+            .query_row("SELECT in_reply_to FROM journal WHERE id=?1", [threaded], |r| r.get(0)).unwrap();
+        assert_eq!(kept, Some(earlier));
+    }
+
     #[test]
     fn long_busy_periods_do_not_expire_bot_tasks_or_delay_admission() {
         let (dir, history) = journal(&["Alpha"]);
