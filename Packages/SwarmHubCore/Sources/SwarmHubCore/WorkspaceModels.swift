@@ -88,9 +88,11 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
     public var last: Last?
     /// The bot's newest non-helper session, from a workspace that sends it.
     public var latestSession: WorkspaceSessionRef?
+    /// The person put it to sleep: it starts nothing by itself and takes no messages from other bots.
+    public var sleeping: Bool
 
     public enum CodingKeys: String, CodingKey {
-        case id, name, main, template, model, instructions, projects, unread, last
+        case id, name, main, template, model, instructions, projects, unread, last, sleeping
         case agentName = "agent_name"
         case readThrough = "read_through"
         case latestSession = "latest_session"
@@ -108,7 +110,8 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         unread: Int = 0,
         readThrough: Int = 0,
         last: Last? = nil,
-        latestSession: WorkspaceSessionRef? = nil
+        latestSession: WorkspaceSessionRef? = nil,
+        sleeping: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -122,6 +125,7 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         self.readThrough = readThrough
         self.last = last
         self.latestSession = latestSession
+        self.sleeping = sleeping
     }
 
     public init(from decoder: Decoder) throws {
@@ -138,6 +142,7 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         readThrough = try c.decodeWireIfPresent(Int.self, "read_through") ?? 0
         last = try c.decodeWireIfPresent(Last.self, "last")
         latestSession = try c.decodeWireIfPresent(WorkspaceSessionRef.self, "latest_session")
+        sleeping = try c.decodeWireIfPresent(Bool.self, "sleeping") ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -154,6 +159,7 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         try c.encode(readThrough, forKey: .readThrough)
         try c.encodeIfPresent(last, forKey: .last)
         try c.encodeIfPresent(latestSession, forKey: .latestSession)
+        try c.encode(sleeping, forKey: .sleeping)
     }
 }
 

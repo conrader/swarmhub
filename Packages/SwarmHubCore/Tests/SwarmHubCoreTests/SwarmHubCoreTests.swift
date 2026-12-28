@@ -273,7 +273,8 @@ struct SwarmHubCoreTests {
               "unread": 3,
               "read_through": 99,
               "last": { "kind": "answer", "state": "done", "text": "Hi", "at_ms": 1234 },
-              "latest_session": { "core": "c1", "address": "t1", "created_ms": 1000 }
+              "latest_session": { "core": "c1", "address": "t1", "created_ms": 1000 },
+              "sleeping": true
             }
           ]
         }
@@ -282,6 +283,7 @@ struct SwarmHubCoreTests {
         let iosDir = try SwarmHubWire.makeSnakeCaseDecoder().decode(BotDirectory.self, from: dirJSON)
         #expect(macDir == iosDir)
         #expect(macDir.bots.first?.latestSession?.createdMs == 1000)
+        #expect(macDir.bots.first?.sleeping == true)
 
         let missionJSON = Data(#"""
         {

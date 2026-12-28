@@ -29,18 +29,37 @@ struct SidebarOrganisation: Codable, Equatable {
     static let maxNameLength = 48
     var pinned: [UUID] = []
     var sections: [SidebarSection] = []
+    /// Resting is folded. The workspace keeps this one too (`ServerSidebarLayout`).
     var unsectionedCollapsed = false
+    /// The other places that are folded. Only this Mac knows them.
+    private(set) var foldedPlaces: Set<ListPlace> = []
 
     init() {}
 
-    var isEmpty: Bool { pinned.isEmpty && sections.isEmpty && !unsectionedCollapsed }
+    var isEmpty: Bool { pinned.isEmpty && sections.isEmpty && !unsectionedCollapsed && foldedPlaces.isEmpty }
 
-    enum CodingKeys: String, CodingKey { case pinned, sections, unsectionedCollapsed }
+    /// The places in `foldedPlaces` by the names the file keeps for them.
+    private static let placeNames: [(place: ListPlace, name: String)] = [(.working, "working"), (.finished, "finished"), (.sleeping, "sleeping")]
+
+    enum CodingKeys: String, CodingKey { case pinned, sections, unsectionedCollapsed, foldedPlaces }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         pinned = try c.decodeIfPresent([UUID].self, forKey: .pinned) ?? []
         sections = try c.decodeIfPresent([SidebarSection].self, forKey: .sections) ?? []
         unsectionedCollapsed = try c.decodeIfPresent(Bool.self, forKey: .unsectionedCollapsed) ?? false
+        // A fold is never worth the pins and sections beside it: what cannot be read is open.
+        let names = (try? c.decodeIfPresent([String].self, forKey: .foldedPlaces)) ?? []
+        foldedPlaces = Set(Self.placeNames.filter { names.contains($0.name) }.map(\.place))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(pinned, forKey: .pinned)
+        try c.encode(sections, forKey: .sections)
+        try c.encode(unsectionedCollapsed, forKey: .unsectionedCollapsed)
+        if !foldedPlaces.isEmpty {
+            try c.encode(Self.placeNames.filter { foldedPlaces.contains($0.place) }.map(\.name), forKey: .foldedPlaces)
+        }
     }
 
     // MARK: Names
@@ -98,6 +117,17 @@ struct SidebarOrganisation: Codable, Equatable {
         guard let id else { unsectionedCollapsed = collapsed; return }
         guard let index = sections.firstIndex(where: { $0.id == id }) else { return }
         sections[index].collapsed = collapsed
+    }
+
+    func isFolded(_ place: ListPlace) -> Bool { place == .resting ? unsectionedCollapsed : foldedPlaces.contains(place) }
+
+    /// What needs the person is never folded away.
+    mutating func setFolded(_ place: ListPlace, _ folded: Bool) {
+        switch place {
+        case .needsYou: return
+        case .resting: unsectionedCollapsed = folded
+        case .working, .finished, .sleeping: if folded { foldedPlaces.insert(place) } else { foldedPlaces.remove(place) }
+        }
     }
 
     /// A chat is in at most one section: it leaves every other one first. nil puts it in Unsectioned.

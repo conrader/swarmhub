@@ -490,3 +490,25 @@ private final class SortActivityProtocol: URLProtocol, @unchecked Sendable {
     #expect(row?.preview == "Attachment")
     #expect(row?.timeText == BotListModel.listTime(replyAtMs, now: Date(timeIntervalSince1970: TimeInterval(replyAtMs) / 1000), calendar: warsaw))
 }
+
+@Test func sleepingBotsStandInTheirOwnSectionAtTheEnd() throws {
+    let layout = try PhoneLayout.decode(Data(#"{"pinned":["p"],"sections":[{"id":"S1","name":"Infra","collapsed":false,"bots":["d","o"]}],"unsectioned_collapsed":false,"bots":{}}"#.utf8))
+    func asleep(_ bot: Bot) -> Bot { var bot = bot; bot.sleeping = true; return bot }
+    func list(_ bots: [Bot], layout: PhoneLayout?, folds: [String: Bool] = [:]) -> [BotListSection] {
+        BotListModel.snapshot(bots: bots, mainBot: "m", browserBot: nil, missions: [:], layout: layout, folds: folds, workspace: nil,
+                              helperLists: [:], approvals: [], failedSendBots: [], avatarProvider: { BotListModel.avatar(nil, botID: $0.id) },
+                              now: now, calendar: warsaw).sections
+    }
+    let bots = [asleep(bot("p", "Pin", at: 90)), bot("d", "DMT", at: 30), asleep(bot("o", "OVH", at: 95)), bot("a", "Apex", at: 15),
+                asleep(bot("m", "Main", main: true, at: 10)), asleep(bot("u", "News", at: 5, unread: 2))]
+    let sections = list(bots, layout: layout)
+    #expect(sections.map(\.title) == ["Infra", "Unsectioned", "Sleeping"])
+    #expect(sections.map { $0.bots.map(\.name) } == [["DMT"], ["Apex", "Main", "News"], ["OVH", "Pin"]], "unread news and the main bot stay in sight")
+    #expect(sections.last?.collapsed == false && list(bots, layout: layout, folds: ["sleeping": true]).last?.collapsed == true)
+    // Nothing arranged on the Mac: the plain list keeps no header, the sleeping ones have theirs.
+    #expect(list(bots, layout: nil).map(\.title) == [nil, "Sleeping"])
+    #expect(list([asleep(bot("p", "Pin"))], layout: nil).map(\.title) == ["Sleeping"])
+    // Nobody sleeps: no such section.
+    #expect(list([bot("d", "DMT"), bot("a", "Apex")], layout: nil).map(\.title) == [nil])
+    #expect(!list([bot("d", "DMT"), bot("a", "Apex")], layout: layout).contains { $0.kind == .sleeping })
+}

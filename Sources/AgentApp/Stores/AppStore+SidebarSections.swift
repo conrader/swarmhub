@@ -77,6 +77,12 @@ extension AppStore {
         sidebar.setCollapsed(id, collapsed); save(); sidebarLayoutChanged()
     }
 
+    /// Folds one of the places a chat stands in by its state. Needs you stays open.
+    func setSidebarPlaceFolded(_ place: ListPlace, _ folded: Bool) {
+        guard storeRestoreOffer == nil else { return }
+        sidebar.setFolded(place, folded); save(); sidebarLayoutChanged()
+    }
+
     func moveChat(_ chat: UUID, toSection section: UUID?) {
         guard storeRestoreOffer == nil else { return }
         sidebar.moveChat(chat, toSection: section); save(); sidebarLayoutChanged()
