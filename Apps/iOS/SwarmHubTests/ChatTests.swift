@@ -1687,7 +1687,8 @@ func busyServerSteerFallsBackToTheQueueUnlessItCouldArriveTwice(status: Int, kno
 
     let write = try #require(f.store.submit("do not lose this", to: chatBot, in: f.connection))
     let steer = try await f.next("/api/agents/t1/123/steer")
-    let clientID = try #require(try #require(steer.jsonBody())["client_message_id"] as? String)
+    let steerBody = try #require(steer.jsonBody())
+    let clientID = try #require(steerBody["client_message_id"] as? String)
     steer.finish(#"{"error":"Busy"}"#, status: status)
 
     if status >= 500 && !knowsBothAsOne {

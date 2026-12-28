@@ -12,7 +12,8 @@ private final class BotEditorServer: URLProtocol, @unchecked Sendable {
 
         var line: String { "\(method) \(path)" }
         func object() throws -> [String: Any] {
-            try #require(try JSONSerialization.jsonObject(with: #require(body)) as? [String: Any])
+            let data = try #require(body)
+            return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         }
     }
     /// Answers a request; `count` is how many like it (method and path) came before.
