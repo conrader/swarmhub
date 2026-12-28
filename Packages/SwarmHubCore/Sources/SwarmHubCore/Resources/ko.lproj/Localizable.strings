@@ -364,3 +364,8 @@
 "Link this number" = "이 번호 연결";
 "Link again" = "다시 연결";
 "WhatsApp gave no code. Check the phone number and try again, or scan the QR code." = "WhatsApp에서 코드를 받지 못했습니다. 전화번호를 확인하고 다시 시도하거나 QR 코드를 스캔하세요.";
+"Approve purchase" = "구매 승인";
+"Amount reported by %@" = "%@이(가) 보고한 금액";
+"Page: %@" = "페이지: %@";
+"Payment form: %@" = "결제 양식: %@";
+"Fills the card once within 10 minutes, for one press of Pay." = "10분 안에 한 번만 카드를 입력하며, 결제 한 번에만 유효합니다.";

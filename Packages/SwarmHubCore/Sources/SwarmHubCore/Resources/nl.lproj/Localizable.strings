@@ -364,3 +364,8 @@
 "Link this number" = "Dit nummer koppelen";
 "Link again" = "Opnieuw koppelen";
 "WhatsApp gave no code. Check the phone number and try again, or scan the QR code." = "WhatsApp gaf geen code. Controleer het telefoonnummer en probeer het opnieuw, of scan de QR-code.";
+"Approve purchase" = "Aankoop goedkeuren";
+"Amount reported by %@" = "Bedrag volgens %@";
+"Page: %@" = "Pagina: %@";
+"Payment form: %@" = "Betaalformulier: %@";
+"Fills the card once within 10 minutes, for one press of Pay." = "Vult de kaart één keer in binnen 10 minuten, voor één betaling.";

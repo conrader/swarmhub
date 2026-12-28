@@ -364,3 +364,8 @@
 "Link this number" = "この番号をリンク";
 "Link again" = "再リンク";
 "WhatsApp gave no code. Check the phone number and try again, or scan the QR code." = "WhatsAppからコードを取得できませんでした。電話番号を確認してもう一度試すか、QRコードをスキャンしてください。";
+"Approve purchase" = "購入を承認";
+"Amount reported by %@" = "%@が報告した金額";
+"Page: %@" = "ページ: %@";
+"Payment form: %@" = "支払いフォーム: %@";
+"Fills the card once within 10 minutes, for one press of Pay." = "10分以内に1回だけカードを入力します。支払いは1回分です。";

@@ -364,3 +364,8 @@
 "Link this number" = "关联此号码";
 "Link again" = "重新关联";
 "WhatsApp gave no code. Check the phone number and try again, or scan the QR code." = "WhatsApp 未提供代码。请检查电话号码后重试，或扫描二维码。";
+"Approve purchase" = "批准购买";
+"Amount reported by %@" = "%@ 报告的金额";
+"Page: %@" = "页面：%@";
+"Payment form: %@" = "付款表单：%@";
+"Fills the card once within 10 minutes, for one press of Pay." = "在 10 分钟内填写一次银行卡，仅用于一次付款。";

@@ -1411,6 +1411,7 @@ struct PageSession {
 }
 
 enum PendingRequest {
+    Call(oneshot::Sender<Result<Value, String>>),
     SetAutoAttach {
         tried_without_filter: bool,
     },
@@ -1476,6 +1477,20 @@ enum PendingRequest {
 /// Per tab, in tab order: its session and what the expression gave there.
 pub(crate) type EvalAnswers = Vec<(String, Result<Value, String>)>;
 
+/// A cross-process iframe of a tab. Chrome gives it a CDP session of its own.
+struct FrameSession {
+    /// The session it was attached through: the tab's, or that of another iframe around it.
+    parent: String,
+}
+
+/// One tab with every CDP session below it, in tab order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TabSessions {
+    pub(crate) session: String,
+    pub(crate) target_id: String,
+    pub(crate) frames: Vec<String>,
+}
+
 struct EvalBatch {
     reply: oneshot::Sender<Result<EvalAnswers, String>>,
     remaining: usize,
@@ -1535,6 +1550,17 @@ pub(crate) enum CoordinatorCmd {
         expression: String,
         reply: oneshot::Sender<Result<EvalAnswers, String>>,
     },
+    /// Every tab and the sessions of its cross-process iframes.
+    Tabs {
+        reply: oneshot::Sender<Vec<TabSessions>>,
+    },
+    /// One CDP call of the server's own. Parameters and answers can hold a card: never log them.
+    Call {
+        session: String,
+        method: &'static str,
+        params: Value,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
     StartIphoneCeremony {
         ttl_ms: u64,
         reply: oneshot::Sender<Result<IphoneCeremonyStarted, IphoneOpFailure>>,
@@ -1568,6 +1594,7 @@ pub(crate) struct WebAuthnCoordinator {
     targets_ready: bool,
     sessions: HashMap<String, PageSession>,
     session_order: Vec<String>,
+    frames: HashMap<String, FrameSession>,
     detached_targets: HashSet<String>,
     pending: HashMap<u64, PendingRequest>,
     probes: HashMap<u64, FocusProbeBatch>,
@@ -1598,6 +1625,7 @@ impl WebAuthnCoordinator {
             targets_ready: false,
             sessions: HashMap::new(),
             session_order: Vec::new(),
+            frames: HashMap::new(),
             detached_targets: HashSet::new(),
             pending: HashMap::new(),
             probes: HashMap::new(),
@@ -1678,6 +1706,36 @@ impl WebAuthnCoordinator {
             msg["sessionId"] = json!(sid);
         }
         (id, msg)
+    }
+
+    /// Drops an iframe's session and those nested below it.
+    fn forget_frames(&mut self, session: &str) {
+        let mut gone = vec![session.to_string()];
+        while let Some(parent) = gone.pop() {
+            self.frames.remove(&parent);
+            gone.extend(self.frames.iter().filter(|(_, frame)| frame.parent == parent).map(|(sid, _)| sid.clone()));
+        }
+    }
+
+    fn tabs(&self) -> Vec<TabSessions> {
+        self.session_order
+            .iter()
+            .filter_map(|session| {
+                let tab = self.sessions.get(session)?;
+                let mut frames: Vec<String> = Vec::new();
+                let mut around = vec![session.as_str()];
+                while let Some(parent) = around.pop() {
+                    for (sid, frame) in &self.frames {
+                        if frame.parent == parent && !frames.contains(sid) {
+                            frames.push(sid.clone());
+                            around.push(sid);
+                        }
+                    }
+                }
+                frames.sort_unstable();
+                Some(TabSessions { session: session.clone(), target_id: tab.target_id.clone(), frames })
+            })
+            .collect()
     }
 
     fn set_auto_attach_params(include_filter: bool) -> Value {
@@ -2349,6 +2407,13 @@ impl WebAuthnCoordinator {
                         }
                     }
                 }
+                PendingRequest::Call(reply) => {
+                    // Chrome's own error texts can quote what was sent, so they are not passed on.
+                    let _ = reply.send(match msg.get("result") {
+                        Some(result) if msg.get("error").is_none() => Ok(result.clone()),
+                        _ => Err("Chrome refused a step on this page.".to_string()),
+                    });
+                }
                 PendingRequest::EvaluateIn { batch_id, index } => {
                     // Chrome's own error texts can quote the page, so they are not passed on.
                     let answer = match msg.pointer("/result/result/value") {
@@ -2472,6 +2537,9 @@ impl WebAuthnCoordinator {
                     }),
                 );
                 if target_type == "iframe" {
+                    if let Some(parent) = session_id {
+                        self.frames.insert(sid.to_string(), FrameSession { parent: parent.to_string() });
+                    }
                     return vec![attach_frames, enable_runtime, install_cookie_dismissal];
                 }
                 let target_id = target_info["targetId"]
@@ -2527,6 +2595,7 @@ impl WebAuthnCoordinator {
             }
             "Target.detachedFromTarget" => {
                 if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                    self.forget_frames(sid);
                     if self.proxy_ext_session.as_deref() == Some(sid) {
                         self.proxy_ext_session = None;
                         self.origin_probes.clear();
@@ -3023,6 +3092,19 @@ impl WebAuthnCoordinator {
                         },
                     );
                     out.push(msg);
+                }
+            }
+            CoordinatorCmd::Tabs { reply } => {
+                // Before Chrome has named every open tab, one that is missing here is not a closed one.
+                let _ = reply.send(if self.targets_ready { self.tabs() } else { Vec::new() });
+            }
+            CoordinatorCmd::Call { session, method, params, reply } => {
+                if self.sessions.contains_key(&session) || self.frames.contains_key(&session) {
+                    let (id, msg) = self.send_cmd(Some(&session), method, params);
+                    self.pending.insert(id, PendingRequest::Call(reply));
+                    out.push(msg);
+                } else {
+                    let _ = reply.send(Err("That part of the page is gone.".to_string()));
                 }
             }
             CoordinatorCmd::EvaluateIn { session, expression, reply } => {
@@ -4172,6 +4254,9 @@ impl WebAuthnCoordinator {
                 PendingRequest::FillPassword { reply, .. } => {
                     let _ = reply.send(Err(reason.to_string()));
                 }
+                PendingRequest::Call(reply) => {
+                    let _ = reply.send(Err(reason.to_string()));
+                }
                 _ => {}
             }
         }
@@ -4460,6 +4545,27 @@ impl AuthenticatorHandle {
         Ok(rx)
     }
 
+    pub(crate) fn request_tabs(&self) -> Result<oneshot::Receiver<Vec<TabSessions>>, String> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoordinatorCmd::Tabs { reply })
+            .map_err(|_| "Browser Box Chrome CDP session is not connected.".to_string())?;
+        Ok(rx)
+    }
+
+    pub(crate) fn request_call(
+        &self,
+        session: String,
+        method: &'static str,
+        params: Value,
+    ) -> Result<oneshot::Receiver<Result<Value, String>>, String> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoordinatorCmd::Call { session, method, params, reply })
+            .map_err(|_| "Browser Box Chrome CDP session is not connected.".to_string())?;
+        Ok(rx)
+    }
+
     pub(crate) fn request_start_iphone_ceremony(
         &self,
         ttl_ms: u64,
@@ -4622,6 +4728,13 @@ pub(crate) async fn await_probe_page(
         .await
         .map_err(|_| "Timed out inspecting Browser Box page state.".to_string())?
         .map_err(|_| "Browser Box Chrome CDP session disconnected.".to_string())?
+}
+
+pub(crate) async fn await_cdp<T>(rx: oneshot::Receiver<T>) -> Result<T, String> {
+    tokio::time::timeout(TYPE_PROBE_TIMEOUT + Duration::from_secs(3), rx)
+        .await
+        .map_err(|_| "Timed out waiting for Browser Box.".to_string())?
+        .map_err(|_| "Browser Box Chrome CDP session disconnected.".to_string())
 }
 
 pub(crate) async fn await_evaluate(

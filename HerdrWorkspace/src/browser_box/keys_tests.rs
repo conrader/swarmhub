@@ -2376,3 +2376,16 @@ fn fill_password_sends_no_secret_after_its_caller_gave_up() {
     drop(rx); // The second tab hung until the time limit.
     assert!(answer_probe(&mut coord, &probes[1], false, "https://two.example").is_empty());
 }
+
+#[test]
+fn an_iframe_session_stays_with_its_tab_until_it_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut coordinator = WebAuthnCoordinator::new(dir.path().into(), "ana".into());
+    for (target_type, id, parent) in [("page", "page", Value::Null), ("iframe", "frame", json!("page")), ("iframe", "nested", json!("frame"))] {
+        coordinator.on_cdp_message(&json!({"method": "Target.attachedToTarget", "sessionId": parent, "params": {
+            "sessionId": id, "targetInfo": {"targetId": id, "type": target_type, "url": "about:blank"}}}));
+    }
+    assert_eq!(coordinator.tabs()[0].frames, ["frame", "nested"]);
+    coordinator.on_cdp_message(&json!({"method": "Target.detachedFromTarget", "sessionId": "page", "params": {"sessionId": "frame"}}));
+    assert!(coordinator.tabs()[0].frames.is_empty());
+}

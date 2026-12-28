@@ -74,6 +74,8 @@ const GENERATE_PASSWORD: &str = "browser_generate_password";
 const FILL_VAULT_SECRET: &str = "browser_fill_vault_secret";
 /// Tool: make a key at a site and put it into Vault unseen.
 const VAULT_CAPTURE: &str = "browser_vault_capture";
+/// Card fill for one approved purchase (`card_fill`).
+const FILL_VAULT_CARD: &str = "browser_fill_vault_card";
 const NO_VAULT_CAPTURE_CHROME: &str =
     "browser_vault_capture is only available in Browser Box. In the person's own Chrome the key would be shown to you.";
 const TOOK_BACK: &str = "You have the browser again; the person's take-over ended and they were told.";
@@ -394,6 +396,12 @@ fn fill_vault_secret_tool() -> Value {
     })
 }
 
+fn fill_vault_card_tool() -> Value {
+    let tools: Value = serde_json::from_str(include_str!("tools.json")).unwrap_or_default();
+    let list = tools.get("tools").unwrap_or(&tools);
+    list.as_array().into_iter().flatten().find(|tool| tool["name"] == FILL_VAULT_CARD).cloned().unwrap_or_default()
+}
+
 fn vault_capture_tool() -> Value {
     json!({
         "name": VAULT_CAPTURE,
@@ -456,6 +464,9 @@ fn with_take_back(mut result: Value) -> Value {
         }
         if !tools.iter().any(|tool| tool["name"] == FILL_VAULT_SECRET) {
             tools.push(fill_vault_secret_tool());
+        }
+        if !tools.iter().any(|tool| tool["name"] == FILL_VAULT_CARD) {
+            tools.push(fill_vault_card_tool());
         }
         if !tools.iter().any(|tool| tool["name"] == VAULT_CAPTURE) {
             tools.push(vault_capture_tool());
@@ -1855,6 +1866,18 @@ impl Relay {
                         };
                     }
                 };
+                let line = match super::card_guard::redact(&self.data, &self.bot, &line) {
+                    super::secrets::Redacted::Clean => line,
+                    super::secrets::Redacted::Masked(masked) => masked,
+                    super::secrets::Redacted::Unreadable => {
+                        let tail = &line[line.len().saturating_sub(TOO_LONG_HEAD)..];
+                        let head = &line[..line.len().min(TOO_LONG_HEAD)];
+                        return match id_of_long_line(head, tail).and_then(|id| self.pending.remove(&id.to_string())) {
+                            Some(request) => self.to_client(&failed(&request.id, &request.method, HIDDEN)).await,
+                            None => true,
+                        };
+                    }
+                };
                 let mode = self.upstream.as_ref().map_or(Mode::Box, |up| up.mode);
                 let line = masked(mode, line);
                 let line = if self.boxes.capture.quiet(&self.bot) { super::vault_capture::hide_keys(line) } else { line };
@@ -2635,6 +2658,29 @@ impl Relay {
     }
 
     /// Reads a new key from the page into the person's Vault card; the answer holds its length, never the key.
+    async fn handle_fill_vault_card(&self, id: &Value, message: &Value) -> Value {
+        let Some(args) = message.pointer("/params/arguments").and_then(Value::as_object) else {
+            return tool_error(id, "Cannot fill the card: 'arguments' must be an object.");
+        };
+        let ask = match parse_tab_index(args).and_then(|tab| super::card_fill::Ask::parse(args, tab)) {
+            Ok(ask) => ask,
+            Err(why) => return tool_error(id, &why),
+        };
+        let (Some(vault), Some(history)) = (self.vault_ctx.vault.clone(), self.vault_ctx.history.clone()) else {
+            return tool_error(id, "SwarmHub Vault is not configured on this server.");
+        };
+        self.boxes.cancel_page_watch(&self.bot);
+        // Its own task: when the bot's connection ends half way, the fill still ends in a known state.
+        let run = tokio::spawn(super::card_fill::purchase(
+            self.boxes.clone(), self.data.clone(), vault, history, self.bot.clone(), self.launch.clone(), ask,
+        ));
+        match run.await {
+            Ok(Ok(body)) => json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":body.to_string()}]}}),
+            Ok(Err(why)) => tool_error(id, &why),
+            Err(_) => tool_error(id, "Filling the card stopped unexpectedly. Do not press Pay. Reload the page and tell the person."),
+        }
+    }
+
     async fn handle_vault_capture(&self, id: &Value, message: &Value) -> Value {
         use super::vault_capture::{How, WAIT_DEFAULT, WAIT_MOST, capture};
         let Some(args) = message.pointer("/params/arguments").and_then(Value::as_object) else {
@@ -2736,6 +2782,9 @@ impl Relay {
         }
         if tool == GENERATE_PASSWORD || tool == FILL_VAULT_SECRET {
             return refuse_with(NO_VAULT_FILL_CHROME);
+        }
+        if tool == FILL_VAULT_CARD {
+            return refuse_with("browser_fill_vault_card is only available in Browser Box, never in the person's own Chrome.");
         }
         if tool == VAULT_CAPTURE {
             return refuse_with(NO_VAULT_CAPTURE_CHROME);
@@ -3002,6 +3051,29 @@ impl Relay {
                 let reply = self.handle_hand_to_person(id, &message).await;
                 return self.to_client(&reply).await;
             }
+            if mode == Mode::Box {
+                let page = super::card_fill::BoxPage { boxes: &self.boxes, bot: &self.bot };
+                super::card_fill::refresh_guard(
+                    &page, &self.data, &self.bot, self.vault_ctx.vault.as_ref(), self.vault_ctx.history.as_ref(),
+                ).await;
+                let to_file = message.pointer("/params/arguments/filename").is_some_and(|name| !name.is_null());
+                if let Some(why) = super::card_guard::refusal(&self.data, &self.bot, &tool, to_file) {
+                    return self.to_client(&tool_error(id, why)).await;
+                }
+                if tool == "browser_evaluate" {
+                    // Noted before it runs: no card is filled into a page that ran the bot's own code.
+                    let loaders = super::card_fill::open_documents(&page).await.ok().filter(|open| !open.is_empty())
+                        .and_then(|open| open.into_iter().map(|(_, loaders)| loaders).collect::<Option<Vec<_>>>())
+                        .map(|loaders| loaders.concat());
+                    if super::card_guard::note_code(&self.data, &self.bot, loaders).is_err() {
+                        return self.to_client(&tool_error(id, "SwarmHub could not write its browser state, so browser_evaluate did not run. Tell the person.")).await;
+                    }
+                }
+            }
+            if mode == Mode::Box && tool == FILL_VAULT_CARD {
+                let reply = self.handle_fill_vault_card(id, &message).await;
+                return self.to_client(&reply).await;
+            }
             if mode == Mode::Box && tool == WATCH_PAGE {
                 let reply = self.handle_watch_page(id, &message).await;
                 return self.to_client(&reply).await;
@@ -3092,8 +3164,13 @@ impl Relay {
                     | WATCH_CANCEL
                     | GENERATE_PASSWORD
                     | FILL_VAULT_SECRET
+                    | FILL_VAULT_CARD
                     | VAULT_CAPTURE
             ) {
+                return true;
+            }
+            // Code run without an answer could not be noted, and a guarded card needs every call checked.
+            if mode == Mode::Box && (tool == "browser_evaluate" || super::card_guard::active(&self.data, &self.bot)) {
                 return true;
             }
             // Nobody hears an answer to this, so nothing is lost: no unseen picture or file around a captured key.

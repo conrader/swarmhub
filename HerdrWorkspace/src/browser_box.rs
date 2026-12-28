@@ -2,6 +2,8 @@
 //! This file holds the per-server setting and the shared secrets; `runtime` talks to the container CLI.
 
 mod cleanup;
+pub(crate) mod card_fill;
+pub(crate) mod card_guard;
 mod docker_transport;
 pub(crate) mod install;
 pub(crate) mod own_docker;
@@ -607,6 +609,10 @@ impl Default for Boxes {
             watch_timings: std::sync::OnceLock::new(),
         }
     }
+}
+
+fn card_fill_label(label: &str) -> Result<(), String> {
+    if label.trim() == "1" { Ok(()) } else { Err(card_fill::OLD_IMAGE.to_string()) }
 }
 
 /// A local image must exist already (it is built, never pulled); a published one is pulled when `pull`
@@ -1443,6 +1449,39 @@ impl Boxes {
             handle.request_evaluate(session, expression)?
         };
         keys::await_evaluate(rx).await
+    }
+
+    pub(crate) async fn cdp_tabs(&self, bot: &str) -> Result<Vec<keys::TabSessions>, String> {
+        let rx = {
+            let guard = self.webauthn.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(bot).ok_or("Browser Box is not running or its Chrome is not connected. Open the page first.")?.request_tabs()?
+        };
+        keys::await_cdp(rx).await
+    }
+
+    /// One Chrome call of the server's own. Never log its parameters or its answer.
+    pub(crate) async fn cdp_call(
+        &self, bot: &str, session: &str, method: &'static str, params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let rx = {
+            let guard = self.webauthn.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(bot).ok_or("Browser Box is not running or its Chrome is not connected. Open the page first.")?
+                .request_call(session.to_owned(), method, params)?
+        };
+        keys::await_cdp(rx).await?
+    }
+
+    /// The label is read from the running container, so an old box that was not replaced yet is refused too.
+    pub(crate) async fn card_fill_ready(&self, data: &Path, bot: &str) -> Result<(), String> {
+        runtime::valid_bot(bot)?;
+        let runtime = configured_runtime(&program_folders(), &settings(data)).await?;
+        let owner = runtime::Owner::existing(data, bot)?;
+        let format = format!("{{{{index .Config.Labels \"{}\"}}}}", card_fill::CAPABILITY);
+        let label = runtime
+            .exec(vec!["inspect".into(), "--format".into(), format.into(), owner.box_name().into()])
+            .await
+            .map_err(|err| format!("Browser Box is not running or could not be checked ({err}). Open the payment page first. Nothing was filled."))?;
+        card_fill_label(&label)
     }
 
     pub(crate) async fn fill_password(
@@ -2951,6 +2990,7 @@ pub(crate) fn finish_bot_removal(w: Workspace, bot: String) {
         let lock = boxes.start_lock(&bot);
         let _guard = lock.lock().await;
         secrets::forget(data, &bot);
+        card_guard::forget(data, &bot);
         keys::forget(data, &bot);
         boxes.cancel_page_watch(&bot);
         boxes.stop_webauthn(&bot);

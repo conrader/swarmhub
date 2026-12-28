@@ -12,3 +12,5 @@
 
 ## Known Error Recovery
 - For a 401 or expired session, verify the host and account and check the existing profile before asking for a fresh sign-in.
+
+Paying by card is not part of signing in: check the merchant and the total, then use `browser_fill_vault_card`. Never type, ask for or read card details. Wait for the purchase approval, check the total again, press Pay once, and use `browser_hand_to_person` for 3DS. Never save the card or retry an unclear payment.

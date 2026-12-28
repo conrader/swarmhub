@@ -28,6 +28,9 @@ COPY box-init.sh chrome-preferences.mjs door.mjs file-upload.mjs cdp-visual.mjs 
 RUN chmod 0755 /opt/swarmhub/box-init.sh /opt/swarmhub/door.mjs /opt/swarmhub/cdp-visual.mjs /opt/swarmhub/mcp-proxy.mjs /opt/swarmhub/stream-bridge.mjs /opt/swarmhub/webauthn-proxy-ext \
  && chmod 0644 /opt/swarmhub/webauthn-proxy-ext/manifest.json /opt/swarmhub/webauthn-proxy-ext/background.js
 
+# The server fills payment cards only into a box that says it hides them (protected-fields.mjs, policy.json).
+LABEL io.swarmhub.browser.card-fill="1"
+
 USER 10001:10001
 ENV HOME=/home/browser
 ENTRYPOINT ["/usr/bin/tini","--"]

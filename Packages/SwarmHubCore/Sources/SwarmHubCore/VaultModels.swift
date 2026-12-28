@@ -363,6 +363,39 @@ public enum VaultAccessScope: String, Sendable, Equatable, Hashable, CaseIterabl
     }
 }
 
+/// One purchase a bot asks to pay with a payment card. The amount is what the bot reported; the server read the sites.
+public struct VaultPurchase: Codable, Sendable, Equatable {
+    public let merchant: String
+    public let amount: String
+    public let currency: String
+    public let description: String
+    public let brand: String
+    public let last4: String
+    public let pageOrigin: String
+    public let frameOrigins: [String]
+
+    public enum CodingKeys: String, CodingKey {
+        case merchant, amount, currency, description, brand, last4
+        case pageOrigin = "page_origin"
+        case frameOrigins = "frame_origins"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: WireKey.self)
+        merchant = try c.decodeWire(String.self, "merchant")
+        amount = try c.decodeWire(String.self, "amount")
+        currency = try c.decodeWire(String.self, "currency")
+        description = try c.decodeWire(String.self, "description")
+        brand = try c.decodeWire(String.self, "brand")
+        last4 = try c.decodeWire(String.self, "last4")
+        pageOrigin = try c.decodeWire(String.self, "page_origin", camel: "pageOrigin")
+        frameOrigins = try c.decodeWire([String].self, "frame_origins", camel: "frameOrigins")
+    }
+
+    public var total: String { "\(amount) \(currency)" }
+    public var cardTitle: String { "\(brand.capitalized) •••• \(last4)" }
+}
+
 /// Pending `vault request` or `vault propose` item returned by `GET /api/vault/requests`.
 public struct VaultRequest: Codable, Sendable, Equatable, Identifiable {
     public let id: String
@@ -373,16 +406,18 @@ public struct VaultRequest: Codable, Sendable, Equatable, Identifiable {
     public let needsValue: Bool
     public let proposal: Bool
     public let canAllowPermanently: Bool
+    /// Set for a purchase, which only `approvePurchase` allows.
+    public let purchase: VaultPurchase?
 
     public var isProposal: Bool { proposal }
 
     public var accessOptions: [VaultAccessScope] {
-        if isProposal { return [] }
+        if isProposal || purchase != nil { return [] }
         return canAllowPermanently ? [.once, .repeated, .permanent] : [.once, .repeated]
     }
 
     public enum CodingKeys: String, CodingKey {
-        case id, bot, name, label, description, proposal
+        case id, bot, name, label, description, proposal, purchase
         case needsValue = "needs_value"
         case canAllowPermanently = "can_allow_permanently"
     }
@@ -395,7 +430,8 @@ public struct VaultRequest: Codable, Sendable, Equatable, Identifiable {
         description: String,
         needsValue: Bool,
         proposal: Bool = false,
-        canAllowPermanently: Bool = false
+        canAllowPermanently: Bool = false,
+        purchase: VaultPurchase? = nil
     ) {
         self.id = id
         self.bot = bot
@@ -405,11 +441,14 @@ public struct VaultRequest: Codable, Sendable, Equatable, Identifiable {
         self.needsValue = needsValue
         self.proposal = proposal
         self.canAllowPermanently = canAllowPermanently
+        self.purchase = purchase
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: WireKey.self)
         id = try c.decodeWire(String.self, "id")
+        // One that cannot be read must fail, or the purchase would look like an ordinary request.
+        purchase = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(VaultPurchase.self, forKey: .purchase)
         bot = try c.decodeWire(String.self, "bot")
         name = try c.decodeWire(String.self, "name")
         label = try c.decodeWireIfPresent(String.self, "label") ?? ""
@@ -439,6 +478,7 @@ public enum VaultDecision: Sendable, Equatable, CustomStringConvertible, CustomD
     case save(String?)
     case allowRepeated(String?)
     case allowPermanently(String?)
+    case approvePurchase
     case cancel
 
     public var actionString: String {
@@ -447,13 +487,14 @@ public enum VaultDecision: Sendable, Equatable, CustomStringConvertible, CustomD
         case .save: "save"
         case .allowRepeated: "allow_repeated"
         case .allowPermanently: "allow_permanently"
+        case .approvePurchase: "approve_purchase"
         case .cancel: "cancel"
         }
     }
 
     public var secretValue: String? {
         switch self {
-        case .acceptProposal, .cancel: nil
+        case .acceptProposal, .approvePurchase, .cancel: nil
         case .save(let value), .allowRepeated(let value), .allowPermanently(let value): value
         }
     }

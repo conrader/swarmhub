@@ -5,6 +5,7 @@ use super::{
     ApiError, CHANGED, DISABLED, Entry, Failure, Sealed, StoreError, Stored, Vault, Workspace, checked_name, grants, now,
     secret_body, version, workload,
 };
+use crate::browser_box::card_guard::CardValues;
 use axum::{
     Json, Router,
     extract::{Path, State, rejection::JsonRejection},
@@ -168,6 +169,18 @@ impl Vault {
             return Err(StoreError);
         }
         Ok(card)
+    }
+
+    /// The card for the page or for the guard that hides it. The callers are in `requests::purchase`.
+    pub(super) fn card_values(&self, stored: &Stored) -> Result<CardValues, StoreError> {
+        let Card { number, exp_month, exp_year, cvc, name } = self.open_card(stored)?;
+        Ok(CardValues { number, exp_month, exp_year, cvc, name })
+    }
+
+    /// Brand and last four, for the person's question.
+    pub(super) fn card_label(&self, stored: &Stored) -> Result<(&'static str, String), StoreError> {
+        let Summary { brand, last4, .. } = self.open_card(stored)?.summary();
+        Ok((brand, last4))
     }
 
     /// Adds what an app may show. A card that cannot be opened is listed without it, so that it can be removed.
