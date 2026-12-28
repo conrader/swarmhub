@@ -35,18 +35,36 @@ pub(super) fn recover(journal: &Path, key: &str, transcript: &Path) -> Result<us
         return Ok(0);
     }
     let mut saved = 0;
-    for (tasks, text) in finished_turns(&read_tail(transcript)?) {
+    for (tasks, msg_id, text) in finished_turns(&read_tail(transcript)?) {
         if text.len() > super::MAX_TEXT {
             continue;
         }
-        let Some(task) = tasks.into_iter().rfind(|task| open.contains(task)) else { continue };
-        let mut db = history::connection(journal)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // The turn's own hook may have finished meanwhile.
-        if !unanswered(&tx, key)?.contains(&task) {
+        // Only recover when ALL tasks in the batched prompt are still unanswered (avoid re-publishing
+        // for an earlier tag in the same batch after the rightmost tag was already answered).
+        if !tasks.iter().all(|task| open.contains(task)) {
             continue;
         }
-        let event = format!("claude-recovered:{task}");
+        let Some(&task) = tasks.last() else { continue };
+        let mut db = history::connection(journal)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The turn's own hook may have finished meanwhile (or saved the exact reply under a Stop event_key).
+        let live_open = unanswered(&tx, key)?;
+        if !tasks.iter().all(|t| live_open.contains(t)) {
+            continue;
+        }
+        let duplicate_text: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 AND trim(text)=trim(?3))",
+            params![key, task, text],
+            |row| row.get(0),
+        )?;
+        if duplicate_text {
+            continue;
+        }
+        let event = if msg_id.is_empty() {
+            format!("claude-recovered:{task}")
+        } else {
+            format!("claude-recovered:{msg_id}:{task}")
+        };
         let (stored, evidence) =
             history::publish_recovered_hook_reply_on(&tx, key, "Claude Code", &text, &event, task, None)?;
         history::commit_hook_reply(tx, journal, key, evidence)?;
@@ -85,9 +103,9 @@ fn read_tail(path: &Path) -> Result<Vec<Value>, Error> {
     Ok(bytes.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect())
 }
 
-/// Each completed turn that has a later prompt after it: the messages it was given and its final reply. The
-/// newest turn is left out, because its own hook saves it.
-fn finished_turns(records: &[Value]) -> Vec<(Vec<i64>, String)> {
+/// Each completed turn that has a later prompt after it: the messages it was given, assistant message id, and final reply.
+/// The newest turn is left out, because its own hook saves it.
+fn finished_turns(records: &[Value]) -> Vec<(Vec<i64>, String, String)> {
     let mut turns = Vec::new();
     let mut tasks: Vec<i64> = Vec::new();
     // The last assistant message: Claude writes its blocks as separate records with one id.
@@ -100,11 +118,11 @@ fn finished_turns(records: &[Value]) -> Vec<(Vec<i64>, String)> {
                     reply = None;
                     continue;
                 };
-                if let Some((_, text, true)) = reply.take()
+                if let Some((msg_id, text, true)) = reply.take()
                     && !tasks.is_empty()
                     && !text.trim().is_empty()
                 {
-                    turns.push((std::mem::take(&mut tasks), text));
+                    turns.push((std::mem::take(&mut tasks), msg_id, text));
                 }
                 tasks = message_ids(&prompt);
             }
@@ -132,7 +150,13 @@ fn prompt_text(content: &Value) -> Option<String> {
     if let Some(text) = content.as_str() {
         return Some(text.to_owned());
     }
-    let texts: Vec<&str> = content.as_array()?.iter()
+    let blocks = content.as_array()?;
+    // Tool-result records can also carry text blocks (e.g. system reminders); never treat them as a new user prompt.
+    if blocks.iter().any(|block| block["type"] == "tool_result") {
+        return None;
+    }
+    let texts: Vec<&str> = blocks
+        .iter()
         .filter(|block| block["type"] == "text")
         .filter_map(|block| block["text"].as_str())
         .collect();
@@ -188,7 +212,7 @@ mod tests {
             prompt(2), reply("c", "Cut off", "tool_use"),
             prompt(3), reply("d", "Still the newest turn", "end_turn"),
         ];
-        assert_eq!(finished_turns(&records), [(vec![1], "Done now.".to_owned())]);
+        assert_eq!(finished_turns(&records), [(vec![1], "b".to_owned(), "Done now.".to_owned())]);
     }
 
     #[test]

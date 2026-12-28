@@ -2045,8 +2045,20 @@ fn root_input(log: &Transcript, mut end: i64, compact: &Path) -> Option<Input> {
 
 /// Whether `input` is the first request after a dispatch's pre-send step, so its turn is that dispatch's turn.
 fn first_request_after(log: &Transcript, after_step: i64, input: &Input) -> bool {
-    log.lines()
+    let mut parsed = log
+        .lines()
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .peekable();
+    if log.partial {
+        // If truncation dropped steps after `after_step`, an intervening USER_INPUT may be missing.
+        let Some(first_index) = parsed.peek().and_then(|step| step["step_index"].as_i64()) else {
+            return false;
+        };
+        if first_index > after_step + 1 {
+            return false;
+        }
+    }
+    parsed
         .filter(|step| step["type"] == "USER_INPUT" && !is_mid_turn_guard_steer(step["content"].as_str()))
         .filter_map(|step| step["step_index"].as_i64())
         .find(|index| *index > after_step)
@@ -2944,9 +2956,14 @@ fn answered_dispatch(
     text: &str,
 ) -> rusqlite::Result<Option<i64>> {
     let mut query = conn.prepare(
-        "SELECT task,after_step FROM antigravity_dispatches
-         WHERE launch=?1 AND prompt_hash=?2 AND conversation=?3
-           AND dispatched_ms BETWEEN ?4-135000 AND ?4+999 AND after_step<?5",
+        "SELECT d.task, d.after_step FROM antigravity_dispatches d
+         JOIN journal j ON j.id=d.task
+         WHERE d.launch=?1 AND d.prompt_hash=?2 AND d.conversation=?3
+           AND d.dispatched_ms BETWEEN ?4-135000 AND ?4+999 AND d.after_step<?5
+           AND j.kind='task' AND j.state IN ('sent','unconfirmed')
+           AND (EXISTS(SELECT 1 FROM journal_reply_links WHERE task_id=d.task)
+                OR EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=d.task)
+                OR EXISTS(SELECT 1 FROM journal WHERE answers_task=d.task))",
     )?;
     let found = query
         .query_map(params![launch, input.hash, id, input.at_ms, input.index], |r| {
@@ -2983,13 +3000,14 @@ fn recover_replies(
     let mut failure: Option<Error> = None;
     let lines: Vec<_> = log.lines().filter(|line| !line.is_empty()).collect();
     for turn in lines.split(|line| {
-        serde_json::from_slice::<Value>(line).is_ok_and(|s| s["type"] == "USER_INPUT")
+        serde_json::from_slice::<Value>(line)
+            .is_ok_and(|s| s["type"] == "USER_INPUT" && !is_mid_turn_guard_steer(s["content"].as_str()))
     }) {
         // A helper reports once, with its last reply. A bot's turn can hold several finished replies: a system
         // message or a guardrail can start it again after one, and each of them was written for the person.
         let last = final_step(turn.iter().rev().copied()).map(|found| found.index);
         for line in turn {
-            let Some(found) = final_step(std::iter::once(*line)) else { continue };
+            let Some(mut found) = final_step(std::iter::once(*line)) else { continue };
             let newest = last == Some(found.index);
             if !newest && (is_helper || step_ms(line).is_none_or(|at| at < fresh_after)) {
                 continue;
@@ -3006,10 +3024,14 @@ fn recover_replies(
                 failure.get_or_insert_with(|| format!("Missing Antigravity input for step {}.", found.index).into());
                 continue;
             };
+            if found.truncated && path.file_name().is_some_and(|n| n == "transcript.jsonl") {
+                found = expand_truncated_final_step(path, found, false);
+            }
             // Avoid usage scans and write transactions for unrelated history.
             let answered = if matching_recovery_task(&conn, launch, id, &input)?.is_some() {
                 None
             } else if !is_helper
+                && !found.truncated
                 && step_ms(line).is_some_and(|at| at >= fresh_after)
                 && let Some(task) = answered_dispatch(&conn, launch, id, &input, transcript, &found.text)?
             {
