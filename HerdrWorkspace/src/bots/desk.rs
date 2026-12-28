@@ -3079,7 +3079,7 @@ async fn resolve_bot_agent_for_person(
     if w.history.db().is_ok_and(|db| super::quota_fallback::held(&db, &bot.id)) {
         return Ok(None);
     }
-    let Ok(Sessions { mut agents, .. }) = sessions_of(w, &bot).await else {
+    let Ok(mut agents) = agents_of(w, &bot).await else {
         return Ok(None);
     };
     if let Some(index) = agent_of(&w.history, core_id, &agents, &bot) {
@@ -3149,6 +3149,15 @@ pub(crate) async fn sessions_of(w: &Workspace, bot: &Bot) -> Result<Sessions, cr
     let core_id = w.core.identify().await?.core.id;
     let (agents, holder_listed) = w.listed_agents().await?;
     Ok(Sessions { core_id, agents, holder_listed })
+}
+
+/// The sessions to look for one bot in when the caller already has its Core id. A bot whose session runs in the
+/// holder is found there without asking Core.
+async fn agents_of(w: &Workspace, bot: &Bot) -> Result<Vec<Terminal>, crate::core::Failure> {
+    if let Some((_, agent)) = holder_session_of(w, bot).await? {
+        return Ok(vec![agent]);
+    }
+    w.agents().await
 }
 
 /// The live holder session of a bot that uses the holder, and the Core id its launch is recorded under. `None` when
