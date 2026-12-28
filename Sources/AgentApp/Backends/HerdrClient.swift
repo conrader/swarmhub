@@ -238,6 +238,9 @@ struct HerdrClient: Sendable {
         var terminalTurnSteer: Bool? = nil
         /// The server takes a steer into an agent's turn in progress that the app did not start (`steerCurrentTurn`).
         var currentTurnSteer: Bool? = nil
+        /// A steer and a queued message with the same client ID are one message there, so queueing it after a steer
+        /// whose answer was lost cannot deliver it twice.
+        var steerQueueFallback: Bool? = nil
         var launchAttachments: Bool? = nil
         var groupWorkflowFile: Bool? = nil
         func launchTemplate(named name: String?) -> Template? {
@@ -1260,13 +1263,17 @@ struct HerdrClient: Sendable {
         throw IdempotentDeliveryUnconfirmed(target: target)
     }
 
+    /// The message's own ID for the steer sent in this task. Set only for a server with `steerQueueFallback`.
+    @TaskLocal static var steerClientID: UUID?
+
     func steer(_ turn: Turn, text: String, files: [TaskFile]) async throws {
         guard let reference = turn.steerReference else { throw BackendError.unavailable("This session cannot receive a live follow-up.") }
         struct Receipt: Decodable { let delivered: Bool }
         let value = text.isEmpty && !files.isEmpty ? "Read the attached files." : text
         try Self.validateMessage(value)
         try TaskFile.validate(files)
-        let body = ["text": Self.plain(value, bytes: Int.max), "expected_core": turn.core, "reference": reference]
+        var body = ["text": Self.plain(value, bytes: Int.max), "expected_core": turn.core, "reference": reference]
+        body["client_message_id"] = Self.steerClientID?.uuidString
         let path = "/api/agents/\(turn.address)/\(turn.createdMs)/steer"
         do {
             let receipt: Receipt

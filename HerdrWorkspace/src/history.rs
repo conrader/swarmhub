@@ -1428,6 +1428,8 @@ impl History {
         if let Some(bot_id) = bot {
             let _ = crate::bots::missions::reset_backoff(&db, bot_id, at);
         }
+        drop(db);
+        crate::bots::desk::wake_people();
         Ok(id)
     }
 

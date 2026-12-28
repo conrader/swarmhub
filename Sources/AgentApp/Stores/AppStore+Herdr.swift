@@ -162,6 +162,7 @@ extension AppStore {
         if legacyHelperParentServers.remove(old) != nil { legacyHelperParentServers.insert(updated) }
         if let queueCore = botQueueCores.removeValue(forKey: old) { botQueueCores[updated] = queueCore }
         if botChoiceReplyServers.remove(old) != nil { botChoiceReplyServers.insert(updated) }
+        if steerQueueServers.remove(old) != nil { steerQueueServers.insert(updated) }
         if let receipt = autonomyReceipts.removeValue(forKey: old) { autonomyReceipts[updated] = receipt }
         if changingAutonomy.remove(old) != nil { changingAutonomy.insert(updated) }
         if integrationStatusServer == old { integrationStatusServer = updated }

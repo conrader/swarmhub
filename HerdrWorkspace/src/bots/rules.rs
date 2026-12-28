@@ -1996,11 +1996,13 @@ const SETTLED_ATTEMPTS: &str =
                 OR EXISTS (SELECT 1 FROM journal WHERE answers_task=o.task))
            AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)";
 
-// A warning belongs to the outbox row, independent of how often the desk
-// restarts or retries. Never send a second agent task as a warning.
+// A message between bots that only waits for its turn is routine: it goes to the log once, never to the person's
+// chat. `not_typed` tells the person when one is given up. The mark belongs to the outbox row, independent of
+// how often the desk restarts or retries.
 fn warn_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
+    use std::io::Write;
     let rows = ctx.db.prepare_cached(
-        "SELECT o.id,o.bot,m.id,m.sender,m.receiver,o.created_ms,o.state,
+        "SELECT o.id,o.bot,m.id,o.created_ms,o.state,
                 EXISTS(SELECT 1 FROM person_pending p JOIN journal j ON j.id=p.task
                        WHERE p.bot=o.bot AND p.state IN ('pending','delivering')
                          AND j.detail LIKE 'Model switch%'),
@@ -2013,22 +2015,17 @@ fn warn_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
            AND NOT EXISTS(SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
          ORDER BY o.id LIMIT 50",
     )?.query_map([ctx.now], |r| Ok((
-        r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,i64>(2)?,
-        r.get::<_,String>(3)?, r.get::<_,String>(4)?, r.get::<_,i64>(5)?,
-        r.get::<_,String>(6)?, r.get::<_,bool>(7)?, r.get::<_,bool>(8)?,
+        r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,i64>(2)?, r.get::<_,i64>(3)?,
+        r.get::<_,String>(4)?, r.get::<_,bool>(5)?, r.get::<_,bool>(6)?,
     )))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, bot, message, sender, receiver, created, state, switching, blocked) in rows {
+    for (id, bot, message, created, state, switching, blocked) in rows {
         if reconcile_pending(ctx, id)? { continue; }
-        let sender = if sender == bot { receiver } else { sender };
         let age = notes::span(ctx.now.saturating_sub(created).max(0) as u64 / 1000);
         let name = notes::line(&super::name_of(ctx.db, &bot));
         let reason = if state == "typing" { "waiting for delivery confirmation" }
             else if switching { "waiting for a model switch" }
             else { "waiting for the agent to be available" };
-        let line = format!("Message #{message} to {name} has been queued for {age}, {reason}. No resend is needed.");
-        entry(ctx, &sender, "notice", &line, About {
-            code: Some("delivery_wait"), message: Some(message), ..About::default()
-        }, true, true)?;
+        let _ = writeln!(std::io::stderr(), "Message #{message} to {name} has been queued for {age}, {reason}.");
         ctx.db.execute("INSERT INTO bot_state(key,value) VALUES('delivery_warned:'||?1,?2)",
             params![id, ctx.now])?;
         // Allow one more dispatch window for an actively blocked peer. Do
@@ -4999,7 +4996,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_warning_is_once_and_only_grants_one_window() {
+    fn a_waiting_bot_message_stays_out_of_the_chat_and_gets_one_more_window() {
         let (_dir, history) = testing::journal(&["A", "B"]);
         let set = Settings::default();
         sent(&history, T0, &set, "A", Kind::Ask, "B", "status").unwrap();
@@ -5010,7 +5007,8 @@ mod tests {
                 give_up(ctx)
             });
         }
-        assert_eq!(count(&history, "SELECT count(*) FROM bot_history WHERE bot='a-id' AND code='delivery_wait'"), 1);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_history WHERE code='delivery_wait' OR text LIKE '%has been queued for%'"), 0);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_state WHERE key LIKE 'delivery_warned:%'"), 1);
         assert_eq!(count(&history, "SELECT give_up_ms FROM bot_outbox"), T0+2*seconds(set.deliver_seconds));
     }
 

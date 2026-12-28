@@ -311,6 +311,8 @@ extension AppStore {
             if workspace.botMessageQueue == true { botQueueCores[server] = workspace.core }
             if workspace.botChoiceReply == true { botChoiceReplyServers.insert(server) }
             else { botChoiceReplyServers.remove(server) }
+            if workspace.steerQueueFallback == true { steerQueueServers.insert(server) }
+            else { steerQueueServers.remove(server) }
             if canSubmitToWorkspace(next.bubble, bot: bot) { return }
             let name = bot.herdrAgentName
             let agent = client.liveAgent(named: name, in: workspace)

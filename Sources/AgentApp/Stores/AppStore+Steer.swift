@@ -193,6 +193,9 @@ extension AppStore {
             turns.steers[origin, default: PendingSteer(conversation: conversation)].bubbles.append(message)
         }
         let goalID = (conversation as? Bot)?.goal.flatMap { $0.state.active ? $0.id : nil }
+        let queueServer = (conversation as? Bot).flatMap { usesWorkspaceQueue($0) ? herdrServer(for: $0) : nil }
+        // With the message's ID the server keeps a steer and its queued repeat apart from a second message.
+        let keyed = queueServer.map { steerQueueServers.contains($0) } ?? false
         turns.inFlightSteers.insert(message.id)
         objectWillChange.send(); save()
         let preceding = slot?.lastSteerDelivery
@@ -225,7 +228,9 @@ extension AppStore {
                 }
                 try validateArtifactAccess(message, botID: recipient)
                 if let failure = saveBeforeSending() { throw failure }
-                try await activeBackend.steer(sessionID: sessionID, text: value, files: files)
+                try await HerdrClient.$steerClientID.withValue(keyed ? message.id : nil) {
+                    try await activeBackend.steer(sessionID: sessionID, text: value, files: files)
+                }
                 state = .sent
                 message.metadata[SteerKey.steer] = "delivered"
                 message.markReceiptDelivered()
@@ -237,7 +242,11 @@ extension AppStore {
                     turns.steers[key]?.bubbles.removeAll { $0 === message }
                     if turns.steers[key]?.bubbles.isEmpty == true { turns.steers[key] = nil }
                 }
-                if isTurnUnavailableSteerError(error),
+                if let bot = conversation as? Bot, let queueServer,
+                   keyed || !steerDeliveryIsUncertain(error),
+                   queueFailedSteer(message, bot: bot, server: queueServer, error: error) {
+                    promotedToNext = true
+                } else if isTurnUnavailableSteerError(error),
                    let recipient,
                    canAutoPromoteSteer(message, recipient: recipient, in: conversation) {
                     message.discardQuickAcknowledgement()
@@ -304,6 +313,46 @@ extension AppStore {
         message.metadata[TurnReplyText.origin] = nil
         message.metadata[SteerKey.targetTask] = nil
         message.metadata[SteerKey.afterVisibleReply] = nil
+    }
+
+    /// Whether the same message can still arrive through the bot's queue. A message the server calls invalid, one it
+    /// refuses to take from this Mac and one whose recipient is gone would fail there too.
+    func steerFailureCanQueue(_ error: Error) -> Bool {
+        switch error {
+        case HerdrClient.Failure.http(let code, _), BackendError.http(let code, _):
+            code == 404 || code == 408 || code == 409 || code == 429 || code >= 500
+        case HerdrClient.Failure.unconfirmedDelivery, is DecodingError, is URLError: true
+        case BackendError.unavailable(let reason):
+            reason == Self.currentTurnUnavailable || reason == "This session cannot receive a live follow-up."
+                || isTurnUnavailableSteerError(error)
+        default: false
+        }
+    }
+
+    static let currentTurnUnavailable = "The current turn is unavailable."
+
+    /// Sends a failed steer to the bot's queue on the server, at once and under the same client ID. The caller makes
+    /// sure that this cannot deliver it twice. False when it stays a failed steer; its row is unchanged then.
+    func queueFailedSteer(_ message: ChatMessage, bot: Bot, server: HerdrServer, error: Error) -> Bool {
+        guard steerFailureCanQueue(error), storeRestoreOffer == nil,
+              message.metadata[Self.herdrTaskIDKey] == nil, !message.workspaceRetired,
+              usesWorkspaceQueue(bot), herdrServer(for: bot) == server,
+              bots.contains(where: { $0 === bot }), bot.messages.contains(where: { $0 === message }) else { return false }
+        let keys = [SteerKey.steer, SteerKey.targetTask, SteerKey.afterVisibleReply, SteerKey.failedRecipient, TurnReplyText.origin]
+        let saved = keys.map { message.metadata[$0] }
+        let status = message.workspaceStatus, line = message.workspaceLine
+        for key in keys { message.metadata[key] = nil }
+        message.workspaceStatus = nil
+        message.workspaceLine = nil
+        guard waitForTurn(message, in: bot, reason: "Draft on this Mac · awaiting workspace confirmation",
+                          predecessor: .independent) else {
+            for (key, value) in zip(keys, saved) { message.metadata[key] = value }
+            message.workspaceStatus = status
+            message.workspaceLine = line
+            return false
+        }
+        armWorkspaceReceipt(message, bot: bot)
+        return true
     }
 
     func steerDeliveryIsUncertain(_ error: Error) -> Bool {

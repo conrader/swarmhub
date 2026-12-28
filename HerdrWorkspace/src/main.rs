@@ -2463,7 +2463,7 @@ fn workspace_roster(
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
-               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"message_idempotency":true,"bot_message_queue":true,"bot_choice_reply":true,"bot_history_person":true,"async_message_ingest":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
+               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"steer_queue_fallback":true,"helper_results":true,"message_idempotency":true,"bot_message_queue":true,"bot_choice_reply":true,"bot_history_person":true,"async_message_ingest":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
                "remote_hosts":remote_hosts,
                "reviewed_roles_v1":hello.supports_reviewed_role(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
@@ -3584,20 +3584,38 @@ fn steer_runtime_text(text: &str, on_outbox_turn: bool) -> String {
     }
 }
 
+enum SteerRecord {
+    New(i64),
+    /// This message already has a task, from an earlier steer or from the bot's queue.
+    Known(i64),
+}
+
+/// The workspace keeps the message under this task; the client has nothing to send again.
+fn steer_kept(task: i64) -> Response {
+    Json(json!({"delivered":false,"queued":true,"task_id":task})).into_response()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_steer_task(
-    w: &Workspace, arrival: tokio::time::Instant, client_id: Option<&str>,
+    w: &Workspace, arrival: tokio::time::Instant, client_id: Option<&str>, bot: Option<&str>,
     core_id: &str,
     agent: &core::Terminal,
     text: &str,
     files: &[groups::Upload],
-) -> Result<i64, StoreError> {
+    claim: &mut Option<bot_messages::SteerClaim>,
+) -> Result<SteerRecord, StoreError> {
     let history = &w.history;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
     let mut db = history.db()?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let (Some(bot), Some(client)) = (bot, client_id)
+        && let Some(task) = bot_messages::known_task(&tx, bot, client)?
+    {
+        return Ok(SteerRecord::Known(task));
+    }
     let id: i64 = tx.query_row(
         "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
          VALUES (?1, ?2, ?3, ?4, 'task', 'pending', ?5, 'steer', ?6)
@@ -3619,14 +3637,21 @@ fn record_steer_task(
         )?;
     }
     let status = fast_desk::TaskStatus::legacy(&tx, agent, id, true)?;
-    // Correlation only. A steer is never replayed through durable message admission.
+    let mut bound = None;
     if let Some(client) = client_id {
         tx.execute("UPDATE task_status SET client_id=?1 WHERE task=?2", rusqlite::params![client,id])?;
+        // In the same transaction, so the queue admits this ID only once, whichever comes first.
+        if let Some(bot) = bot {
+            let steer = bot_messages::SteerClaim { bot: bot.to_owned(), client: client.to_owned(), task: id };
+            steer.bind(&tx)?;
+            bound = Some(steer);
+        }
     }
     tx.commit()?;
     drop(db);
+    *claim = bound;
     status.start(w, arrival, Some(agent));
-    Ok(id)
+    Ok(SteerRecord::New(id))
 }
 
 fn set_steer_task_state(history: &History, id: i64, state: &str) -> Result<(), StoreError> {
@@ -3757,7 +3782,58 @@ fn validate_steer_target(
     Ok(())
 }
 
-async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer, files: Vec<groups::Upload>) -> Result<Response, ApiError> {
+/// Steers into the running turn. A message with a client ID is kept once it is recorded: what was certainly not
+/// typed goes to the bot's queue, and what may have been typed is watched by the desk. Only a message no agent can
+/// take (400) and a steer refused before it was recorded are given back to the client.
+async fn steer_turn(w: Workspace, target: (String, u64), body: Steer, files: Vec<groups::Upload>) -> Result<Response, ApiError> {
+    // A client that hangs up must not stop a steer half way: its message is then neither sent nor refused.
+    tokio::spawn(async move {
+        let raw = body.text.clone();
+        let mut claim = None;
+        let result = steer_once(w.clone(), target, body, files, &mut claim).await;
+        match (claim, result) {
+            (Some(claim), Err(error)) => keep_failed_steer(&w, &claim, &raw, error),
+            (_, result) => result,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err(Failure::Uncertain.into()))
+}
+
+/// Whether this refusal proves that nothing was typed into the agent.
+fn steer_not_typed(error: &ApiError) -> bool {
+    match error {
+        ApiError::Recorded(error, _) => steer_not_typed(error),
+        ApiError::Conflict(_) => true,
+        ApiError::Core(error) => {
+            error.output_unsettled() || matches!(delivery_failure(error).0, DeliveryState::NotSent)
+        }
+        _ => false,
+    }
+}
+
+fn keep_failed_steer(
+    w: &Workspace, claim: &bot_messages::SteerClaim, raw: &str, error: ApiError,
+) -> Result<Response, ApiError> {
+    if matches!(error, ApiError::Core(Failure::Input(_))) {
+        claim.release(&w.history)?;
+        return Err(error);
+    }
+    if steer_not_typed(&error)
+        && let Ok(Some(task)) = claim.queue(w, raw)
+    {
+        return Ok(steer_kept(task));
+    }
+    if claim.watch(&w.history, raw).unwrap_or(false) {
+        return Ok(steer_kept(claim.task));
+    }
+    Err(error)
+}
+
+async fn steer_once(
+    w: Workspace, (address, created): (String, u64), body: Steer, files: Vec<groups::Upload>,
+    claim: &mut Option<bot_messages::SteerClaim>,
+) -> Result<Response, ApiError> {
     let arrival = tokio::time::Instant::now();
     core::validate_task(&body.text)?;
     validate_turn_reference(&body.reference)?;
@@ -3816,7 +3892,12 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     validate_steer_target(&w, &agent, &hello.core.id, key, body.expected_human_task)?;
     if let Some(role) = reviewed {
         bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), Some(&role.bot))?;
-        let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
+        let record = match record_steer_task(
+            &w, arrival, client_id, steer_bot_id.as_deref(), &hello.core.id, &agent, &masked, &files, claim,
+        )? {
+            SteerRecord::New(record) => record,
+            SteerRecord::Known(task) => return Ok(steer_kept(task)),
+        };
         let (prompt, tracked_bot) =
             track_person_delivery(&w.history, steer_bot_id.as_deref(), record, &body.text, prompt);
         let sent = match w.core.send_reviewed(&role, &agent, &prompt, Some("working")).await {
@@ -3879,10 +3960,18 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
                 mirror_person_message_for_launch(&db, key, record, &body.text, !files.is_empty());
             }
         }
+        if !delivered && watch_steer(&w, claim.as_ref(), &body.text) {
+            return Ok(steer_kept(record));
+        }
         return Ok(Json(json!({"delivered":delivered,"task_id":record})).into_response());
     }
     if let Some(mut transport) = dispatch::structured::route(&w.history, &agent, None)? {
-        let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
+        let record = match record_steer_task(
+            &w, arrival, client_id, steer_bot_id.as_deref(), &hello.core.id, &agent, &masked, &files, claim,
+        )? {
+            SteerRecord::New(record) => record,
+            SteerRecord::Known(task) => return Ok(steer_kept(task)),
+        };
         if transport.protocol == dispatch::structured::Protocol::Acp {
             // No ACP steer. Queue against the exact session, never a successor bot.
             // Store raw `&text` (not playbook-prefixed `&prompt`) because `deliver_person`
@@ -3923,7 +4012,12 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         return Ok(Json(json!({"delivered":true,"task_id":record})).into_response());
     }
     if is_codex {
-        let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
+        let record = match record_steer_task(
+            &w, arrival, client_id, steer_bot_id.as_deref(), &hello.core.id, &agent, &masked, &files, claim,
+        )? {
+            SteerRecord::New(record) => record,
+            SteerRecord::Known(task) => return Ok(steer_kept(task)),
+        };
         let (prompt, tracked_bot) =
             track_person_delivery(&w.history, steer_bot_id.as_deref(), record, &body.text, prompt);
         if let Err(err) = codex_agent::stream::steer(w.history.file(), key, &body.reference, &prompt).await {
@@ -3949,7 +4043,12 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         return Err(ApiError::Conflict("The intended turn is no longer available."));
     }
 
-    let record = record_steer_task(&w, arrival, client_id, &hello.core.id, &agent, &masked, &files)?;
+    let record = match record_steer_task(
+        &w, arrival, client_id, steer_bot_id.as_deref(), &hello.core.id, &agent, &masked, &files, claim,
+    )? {
+        SteerRecord::New(record) => record,
+        SteerRecord::Known(task) => return Ok(steer_kept(task)),
+    };
     let (prompt, tracked_bot) =
         track_person_delivery(&w.history, steer_bot_id.as_deref(), record, &body.text, prompt);
     // The fallback's normal send path adds rules and playbooks itself, so it gets the original text
@@ -4030,7 +4129,7 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     }
     let delivered = delivery.started != Some(false);
     if !delivered {
-        // Nothing delivers it later: the person sees it as not started and sends it again.
+        // Without a client ID nothing delivers it later: the person sees it as not started and sends it again.
         rollback_person_delivery(&w.history, tracked_bot.as_deref(), record);
     }
     if let Ok(db) = w.history.db() {
@@ -4039,7 +4138,14 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
             mirror_person_message_for_launch(&db, key, record, &body.text, !files.is_empty());
         }
     }
+    if !delivered && watch_steer(&w, claim.as_ref(), &body.text) {
+        return Ok(steer_kept(record));
+    }
     Ok(Json(json!({"delivered":delivered,"task_id":record})).into_response())
+}
+
+fn watch_steer(w: &Workspace, claim: Option<&bot_messages::SteerClaim>, raw: &str) -> bool {
+    claim.is_some_and(|claim| claim.watch(&w.history, raw).unwrap_or(false))
 }
 
 /// A steer that met no message box waits in the queue of its session instead of being given back.
@@ -5787,6 +5893,108 @@ mod steer_turn_tests {
         }
 
         server.abort();
+    }
+
+    fn keyed_steer(text: &str, client: &str) -> Steer {
+        Steer {
+            expected_human_task: None,
+            client_message_id: Some(client.into()),
+            expected_core: "core".into(),
+            reference: CURRENT_TURN.into(),
+            text: text.into(),
+        }
+    }
+
+    fn queued_message(text: &str, client: &str) -> Message {
+        serde_json::from_value(json!({"text": text, "client_message_id": client})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_steer_and_its_queued_repeat_are_one_task() {
+        let (root, history) = bots::testing::journal(&["Main"]);
+        let key = bots::testing::session(&history, "Main", "t1");
+        let bot = bots::testing::bot(&history, "Main");
+        let socket = root.path().join("core.sock");
+        let (sent, _, server) = spawn_mock_core(&socket, json!({
+            "address":"t1", "created_ms":1, "name":bot.agent_name, "state":"live", "template":"fixture",
+            "status":{"state":"working"}, "turn":0,
+            "labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
+        }));
+        let w = test_workspace(socket, history.clone());
+        let body = |resp: Response| async move {
+            serde_json::from_slice::<serde_json::Value>(
+                &axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap()
+        };
+
+        // The steer went through, but its answer was lost: the client queues the message under the same ID.
+        let first = body(steer_turn(w.clone(), ("t1".into(), 1), keyed_steer("Only once", "k-1"), vec![]).await.unwrap()).await;
+        assert_eq!(first["delivered"], json!(true));
+        let task = first["task_id"].as_i64().unwrap();
+        assert_eq!(bot_messages::admit(&history, &bot.id, queued_message("Only once", "k-1"), &[]).unwrap(), task);
+        // The same steer again is not typed again either.
+        let again = body(steer_turn(w.clone(), ("t1".into(), 1), keyed_steer("Only once", "k-1"), vec![]).await.unwrap()).await;
+        assert_eq!((&again["queued"], again["task_id"].as_i64()), (&json!(true), Some(task)));
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        // The other way round: the queue took it first, so a late steer types nothing.
+        let queued = bot_messages::admit(&history, &bot.id, queued_message("Queue first", "k-2"), &[]).unwrap();
+        let late = body(steer_turn(w, ("t1".into(), 1), keyed_steer("Queue first", "k-2"), vec![]).await.unwrap()).await;
+        assert_eq!((&late["queued"], late["task_id"].as_i64()), (&json!(true), Some(queued)));
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        let rows: i64 = history.db().unwrap().query_row(
+            "SELECT count(*) FROM person_pending WHERE state='pending'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "only the queued message waits");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_keyed_steer_is_queued_or_watched_but_never_given_back() {
+        let (root, history) = bots::testing::journal(&["Main"]);
+        bots::testing::session(&history, "Main", "t1");
+        let bot = bots::testing::bot(&history, "Main");
+        let w = test_workspace(root.path().join("nobody-listens.sock"), history.clone());
+        let steer = |client: &str| {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,detail,at_ms)
+                 VALUES('core','t1',1,?1,'task','not_sent','Do this','steer',5)", [&bot.agent_name]).unwrap();
+            let claim = bot_messages::SteerClaim {
+                bot: bot.id.clone(), client: client.to_owned(), task: db.last_insert_rowid(),
+            };
+            claim.bind(&db).unwrap();
+            claim
+        };
+        let state = |task: i64| -> (String, Option<String>) {
+            history.db().unwrap().query_row(
+                "SELECT j.state,p.client_id FROM journal j LEFT JOIN person_pending p ON p.task=j.id WHERE j.id=?1",
+                [task], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+
+        // The turn ended: nothing was typed, so the same task waits in the bot's queue under the same ID.
+        let ended = steer("ended");
+        let answer = keep_failed_steer(&w, &ended, "Do this", ApiError::Conflict("The intended turn is no longer available."));
+        assert_eq!(answer.unwrap().status(), StatusCode::OK);
+        assert_eq!(state(ended.task), ("pending".into(), Some("ended".into())));
+        assert_eq!(bot_messages::admit(&history, &bot.id, queued_message("Do this", "ended"), &[]).unwrap(), ended.task);
+
+        // Core stopped answering while typing: a second copy could repeat it, so the desk watches it instead.
+        let unknown = steer("unknown");
+        assert!(keep_failed_steer(&w, &unknown, "Do this", Failure::Uncertain.into()).is_ok());
+        assert_eq!(state(unknown.task), ("start_not_observed".into(), None));
+        assert_eq!(bot_messages::admit(&history, &bot.id, queued_message("Do this", "unknown"), &[]).unwrap(), unknown.task);
+
+        // The client queued its own copy first: that one is the message, not a second row.
+        let raced = steer("raced");
+        let own = bot_messages::admit(&history, &bot.id, queued_message("Do this", "raced"), &[]).unwrap();
+        assert_ne!(own, raced.task);
+        assert!(keep_failed_steer(&w, &raced, "Do this", ApiError::Conflict("The intended turn is no longer available.")).is_ok());
+        assert_eq!(state(raced.task), ("not_sent".into(), None));
+
+        // A message no agent can take goes back to the person.
+        let invalid = steer("invalid");
+        assert!(matches!(keep_failed_steer(&w, &invalid, "Do this", Failure::Input("Too long.").into()),
+            Err(ApiError::Core(Failure::Input(_)))));
+        assert_eq!(bot_messages::known_task(&history.db().unwrap(), &bot.id, "invalid").unwrap(), None);
     }
 
     #[tokio::test]

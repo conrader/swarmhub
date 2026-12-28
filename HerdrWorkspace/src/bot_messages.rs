@@ -109,6 +109,146 @@ fn legacy_task(db: &Connection, bot: &bots::Bot, key: &str) -> Result<Option<i64
     Ok(id)
 }
 
+/// The task that already carries this client ID for the bot, queued or steered. A steer that was certainly
+/// not typed does not count, so its message can still be queued.
+pub(crate) fn known_task(db: &Connection, bot: &str, client: &str) -> rusqlite::Result<Option<i64>> {
+    let queued = db
+        .query_row(
+            "SELECT task FROM person_pending WHERE bot=?1 AND client_id=?2",
+            params![bot, client],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if queued.is_some() {
+        return Ok(queued);
+    }
+    db.query_row(
+        "SELECT k.task FROM legacy_message_keys k JOIN journal j ON j.id=k.task
+         WHERE k.bot=?1 AND k.client_id=?2 AND NOT (j.state='not_sent' AND j.detail IS 'steer')",
+        params![bot, client],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// A recorded steer into a bot's turn whose client gave the message an ID. From here on the workspace owns
+/// the message: the same ID never makes a second task, and a steer that fails waits in the bot's queue.
+pub(crate) struct SteerClaim {
+    pub(crate) bot: String,
+    pub(crate) client: String,
+    pub(crate) task: i64,
+}
+
+impl SteerClaim {
+    /// Call it in the transaction that records the task, after `known_task` found nothing.
+    pub(crate) fn bind(&self, db: &Connection) -> rusqlite::Result<()> {
+        db.execute(
+            "INSERT OR REPLACE INTO legacy_message_keys(bot,client_id,task) VALUES(?1,?2,?3)",
+            params![self.bot, self.client, self.task],
+        )?;
+        Ok(())
+    }
+
+    /// Lets the client send the message again as a new task.
+    pub(crate) fn release(&self, history: &History) -> Result<(), StoreError> {
+        history.db()?.execute(
+            "DELETE FROM legacy_message_keys WHERE task=?1 AND bot=?2 AND client_id=?3",
+            params![self.task, self.bot, self.client],
+        )?;
+        Ok(())
+    }
+
+    /// Puts a steer that was certainly not typed into the bot's queue, under the same task and client ID.
+    /// Returns the task that carries the message now, `None` when the steer is not in that state.
+    pub(crate) fn queue(&self, w: &Workspace, raw: &str) -> Result<Option<i64>, ApiError> {
+        let text = match w.vault.as_ref() {
+            Some(vault) => vault.chat_prompt(&self.bot, raw),
+            None => crate::secret_mask::mask(raw),
+        };
+        let mut prompt = crate::runtime_task(&text, None)?;
+        let tag = format!("[SwarmHub message #{}]\n", self.task);
+        if prompt.len() + tag.len() <= core::MAX_TASK_BYTES {
+            prompt.insert_str(0, &tag);
+        }
+        let mut db = w.history.db()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        // The client's own copy can have been queued between the refusal and this transaction.
+        if let Some(task) = known_task(&tx, &self.bot, &self.client).map_err(StoreError::from)? {
+            return Ok((task != self.task).then_some(task));
+        }
+        let at = history::now();
+        let earlier = History::has_person_pending_for_bot(&tx, &self.bot).map_err(StoreError::from)?;
+        let (reason, status) = if earlier {
+            ("Waiting for an earlier message.", "queued_behind_active_work")
+        } else {
+            ("Waiting for the bot.", "received")
+        };
+        let changed = tx
+            .execute(
+                "UPDATE journal SET state='pending',core_id='',address=NULL,created_ms=NULL,
+                        task_origin='user',parent_bot_id=?2,detail=?3
+                 WHERE id=?1 AND kind='task' AND state='not_sent' AND detail='steer'
+                   AND NOT EXISTS (SELECT 1 FROM person_pending WHERE task=?1)",
+                params![self.task, self.bot, reason],
+            )
+            .map_err(StoreError::from)?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms,preempt_after_ms,
+                                       bot_message,client_id)
+             VALUES(?1,'','',0,?2,?3,?4,?4,1,?5)",
+            params![self.bot, self.task, prompt, at, self.client],
+        )
+        .map_err(StoreError::from)?;
+        tx.execute("DELETE FROM legacy_message_keys WHERE task=?1", [self.task])
+            .map_err(StoreError::from)?;
+        tx.execute(
+            "UPDATE task_status SET state=?2 WHERE task=?1 AND state IN ('steer_requested','steer_accepted')",
+            params![self.task, status],
+        )
+        .map_err(StoreError::from)?;
+        self.show(&tx, raw).map_err(StoreError::from)?;
+        tx.commit().map_err(StoreError::from)?;
+        drop(db);
+        w.history.notify_changed();
+        bots::desk::dispatch_person_now(w.clone(), Some(self.bot.clone()), String::new(), String::new(), 0);
+        Ok(Some(self.task))
+    }
+
+    /// Hands a steer that may have been typed to the desk. When the bot is ready again and nothing it said
+    /// covers the message, the desk types it once more (`todo_autotrack::requeue_uncovered_steers_on_ready`).
+    pub(crate) fn watch(&self, history: &History, raw: &str) -> Result<bool, StoreError> {
+        let db = history.db()?;
+        let changed = db.execute(
+            "UPDATE journal SET state='start_not_observed' WHERE id=?1 AND kind='task' AND detail='steer'
+               AND state IN ('not_sent','unconfirmed','start_not_observed')",
+            [self.task],
+        )?;
+        if changed == 1 {
+            self.show(&db, raw)?;
+        }
+        drop(db);
+        if changed == 1 {
+            crate::fast_desk::steer_accepted(history, self.task);
+        }
+        Ok(changed == 1)
+    }
+
+    // A refusal takes the message out of the chat; it is back once the workspace keeps it.
+    fn show(&self, db: &Connection, raw: &str) -> rusqlite::Result<()> {
+        let (at, files): (i64, bool) = db.query_row(
+            "SELECT at_ms,EXISTS(SELECT 1 FROM direct_task_files WHERE task_id=?1) FROM journal WHERE id=?1",
+            [self.task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        bots::rules::record_person_message(db, &self.bot, self.task, raw, at, files).map(|_| ())
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn admit(history: &History, id: &str, body: Message, files: &[Upload]) -> Result<i64, ApiError> {
     commit(history, id, body, files, None)
@@ -136,26 +276,8 @@ fn commit(
         .map_err(StoreError::from)?
         .ok_or(ApiError::NotFound)?;
     if let Some(key) = key {
-        if let Some(task) = tx
-            .query_row(
-                "SELECT task FROM person_pending WHERE bot=?1 AND client_id=?2",
-                params![bot.id, key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(StoreError::from)?
-        {
-            return Ok(task);
-        }
-        if let Some(task) = tx
-            .query_row(
-                "SELECT task FROM legacy_message_keys WHERE bot=?1 AND client_id=?2",
-                params![bot.id, key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(StoreError::from)?
-        {
+        // Also a steer: a client that lost its answer sends the same message here.
+        if let Some(task) = known_task(&tx, &bot.id, key).map_err(StoreError::from)? {
             return Ok(task);
         }
         let mut matched = legacy_task(&tx, &bot, key)?;
@@ -439,15 +561,7 @@ async fn receipt(
 ) -> Result<Response, ApiError> {
     let owner = owner.to_ascii_lowercase();
     let db = w.history.reader().map_err(StoreError::from)?;
-    let task: Option<i64> = db
-        .query_row(
-            "SELECT task FROM person_pending WHERE bot=?1 AND client_id=?2
-         UNION ALL SELECT task FROM legacy_message_keys WHERE bot=?1 AND client_id=?2 LIMIT 1",
-            params![owner, client],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(StoreError::from)?;
+    let task = known_task(&db, &owner, &client).map_err(StoreError::from)?;
     Ok(accepted(task.ok_or(ApiError::NotFound)?))
 }
 
