@@ -430,15 +430,16 @@ impl Steer {
                 }
                 NudgeReason::MarathonCeiling => obs.tool_running(drafts),
                 NudgeReason::HeavyInlineTools => {
-                    obs.tool_running(drafts) && obs.can_offload() && !obs.browser_turn()
+                    obs.tool_running(drafts) && obs.can_offload() && !obs.browser_active
                 }
                 NudgeReason::MarathonSoftWarn => {
                     obs.tool_running(drafts)
                         // The first browser call, or a human message, can land after the tick looked.
                         && self.browser_turn == obs.browser_turn()
+                        && (!self.message.contains(BROWSER_STEPS_GO_ON) || !obs.any_person_waiting())
                         && ((!self.message.contains("helper start")
                             && !self.message.contains("start a helper"))
-                            || obs.can_offload())
+                            || (obs.can_offload() && !obs.browser_active))
                 }
             }
     }
@@ -782,7 +783,7 @@ impl TurnGuard {
 
             // Heavy inline tool nudge specifically asks the main bot to spawn a helper on a human turn.
             // A browser call shows as a plain "Tool call", and an open form is not work for a helper.
-            if browser_turn || !is_human_turn || !obs.can_offload() || !obs.is_main_bot || entry.inline_or_waiting_nudged {
+            if obs.browser_active || !is_human_turn || !obs.can_offload() || !obs.is_main_bot || entry.inline_or_waiting_nudged {
                 continue;
             }
             if !entry.marathon_soft_warned && age_ms >= HEAVY_INLINE_MS
