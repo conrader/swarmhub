@@ -3825,6 +3825,41 @@ fn latest_transcript_steps(log: &Transcript) -> Option<Vec<crate::todo_steps::To
     None
 }
 
+/// The shell commands a session called for lately, newest first, each with the `toolSummary` that says what it is for.
+pub(crate) fn launched_commands(
+    history: &history::History,
+    launch_key: &str,
+    template: Option<&str>,
+    home: &Path,
+) -> Vec<crate::background_commands::Launched> {
+    antigravity_conversation_for_launch(history, launch_key)
+        .and_then(|conversation| compact_path(&account_home(history.file(), template, home), &conversation))
+        .and_then(|path| Transcript::read(&path, STEPS_READ_LIMIT).ok().flatten())
+        .map(|log| transcript_commands(&log))
+        .unwrap_or_default()
+}
+
+fn transcript_commands(log: &Transcript) -> Vec<crate::background_commands::Launched> {
+    // The log keeps a text argument as JSON of its own: `"CommandLine":"\"cargo test\""`.
+    let text = |args: &Value, key: &str| {
+        let raw = args[key].as_str()?;
+        Some(serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_owned()))
+    };
+    let mut commands = Vec::new();
+    for line in log.lines().rev().filter(|line| !line.is_empty()) {
+        let Ok(step) = serde_json::from_slice::<Value>(line) else { continue };
+        if step["type"] != "PLANNER_RESPONSE" {
+            continue;
+        }
+        for call in step["tool_calls"].as_array().into_iter().flatten().rev().filter(|call| call["name"] == "run_command") {
+            if let Some(command) = text(&call["args"], "CommandLine") {
+                commands.push(crate::background_commands::Launched { command, summary: text(&call["args"], "toolSummary") });
+            }
+        }
+    }
+    commands
+}
+
 fn antigravity_conversation_for_launch(
     history: &history::History,
     launch_key: &str,
@@ -5994,6 +6029,24 @@ mod tests {
         assert_eq!(saved, "Helper answer.");
         assert!(!plain_dir.join(".agents").exists(), "helper must not pollute working dir");
         assert!(!plain_dir.join(".swarmhub-workspace").exists());
+    }
+
+    /// #todo-7026: the words for a command that its terminal line does not have.
+    #[test]
+    fn a_transcript_names_its_commands_newest_first() {
+        let steps = [
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"tool_calls":[
+                {"name":"run_command","args":{"CommandLine":"\"cd app \\u0026\\u0026 make\"","WaitMsBeforeAsync":"500","toolSummary":"\"Build the app\""}},
+                {"name":"read_file","args":{"Path":"\"notes.md\"","toolSummary":"\"Read notes\""}},
+                {"name":"run_command","args":{"CommandLine":"cargo test"}}]}),
+            json!({"type":"GENERIC","step_index":2,"content":"Tool is running as a background task with task id: c/task-2"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":3,"tool_calls":[
+                {"name":"run_command","args":{"CommandLine":"\"make\"","toolSummary":"\"Build again\""}}]}),
+        ];
+        let log = Transcript { bytes: steps.iter().map(|step| format!("{step}\n")).collect::<String>().into_bytes(), partial: false };
+        let told: Vec<_> = transcript_commands(&log).into_iter().map(|call| (call.command, call.summary)).collect();
+        let row = |command: &str, summary: Option<&str>| (command.to_owned(), summary.map(str::to_owned));
+        assert_eq!(told, [row("make", Some("Build again")), row("cargo test", None), row("cd app && make", Some("Build the app"))]);
     }
 
     #[test]

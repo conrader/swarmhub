@@ -325,7 +325,11 @@ fn apply(journal: &Path, key: &str, e: &Value) -> rusqlite::Result<()> {
 pub(super) fn shell() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Read;
     #[derive(Deserialize)]
-    struct Input { command: String }
+    struct Input {
+        command: String,
+        /// What the command is for, in the bot's own words.
+        description: Option<String>,
+    }
     #[derive(Deserialize)]
     struct Output {
         stdout: Option<String>,
@@ -349,7 +353,10 @@ pub(super) fn shell() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok((journal, key)) = super::session()
                 && let Ok(db) = history::connection(&journal)
             {
-                let _ = crate::background_commands::claude_started(&db, &key, &id, &event.tool_input.command, history::now());
+                let input = &event.tool_input;
+                let _ = crate::background_commands::claude_started(
+                    &db, &key, &id, &input.command, input.description.as_deref(), history::now(),
+                );
             }
         }
         return Ok(());

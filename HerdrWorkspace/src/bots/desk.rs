@@ -10299,7 +10299,7 @@ Started the background server.\n\
         let (scratch, history) = testing::journal(&["Main", "Resting", "Gone"]);
         let started = |name: &str, address: &str, state: &str| {
             let key = testing::session(&history, name, address);
-            claude_started(&history.db().unwrap(), &key, "c1", "npm run dev", 1_000).unwrap();
+            claude_started(&history.db().unwrap(), &key, "c1", "npm run dev", None, 1_000).unwrap();
             let terminal = serde_json::json!({
                 "address": address,
                 "created_ms": 42,

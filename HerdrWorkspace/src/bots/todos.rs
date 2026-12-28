@@ -6504,7 +6504,7 @@ mod tests {
                 [active],
             )
             .unwrap();
-            crate::background_commands::claude_started(&db, "key", "b1", "cargo test --workspace", active - 5 * MINUTE)
+            crate::background_commands::claude_started(&db, "key", "b1", "cargo test --workspace", None, active - 5 * MINUTE)
                 .unwrap();
         }
         assert_eq!(tick(&history, active + 29 * MINUTE), 0);
