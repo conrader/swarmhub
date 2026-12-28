@@ -1188,15 +1188,30 @@ const BACKFILL_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 /// one connection; under the workspace's writer mutex it kept every delivery waiting until it was done. This one
 /// looks for what is missing on a reader and takes the mutex for a few rows at a time.
 pub(crate) fn backfill_beside_requests(history: &History, now_ms: i64, days: i64) -> rusqlite::Result<usize> {
+    if !super::is_feature_enabled() {
+        return Ok(0);
+    }
     let cutoff = now_ms.saturating_sub(days.clamp(1, DEFAULT_RETENTION_DAYS).saturating_mul(86_400_000));
     let (replies, rotations) = history.read_snapshot(|db| {
+        let target_ids: std::collections::HashSet<String> = crate::bots::all(db)?
+            .into_iter()
+            .filter(is_pilot_bot)
+            .map(|b| b.id)
+            .collect();
+        if target_ids.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let replies: Vec<i64> = db.prepare(
             "SELECT id FROM journal
              WHERE kind = 'reply' AND state = 'received' AND at_ms >= ?1
                AND id NOT IN (SELECT source_journal_id FROM bot_episodes WHERE source_journal_id IS NOT NULL)
              ORDER BY id ASC",
         )?.query_map([cutoff], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok((replies, rotations_since(db, cutoff)?))
+        let rotations = rotations_since(db, cutoff)?
+            .into_iter()
+            .filter(|(_, bot, _, _, _)| target_ids.contains(bot))
+            .collect();
+        Ok((replies, rotations))
     })?;
     let mut inserted = 0;
     for step in replies.chunks(BACKFILL_STEP) {

@@ -333,9 +333,19 @@ pub(crate) struct DrainStats {
     pub(crate) embed_error: Option<EmbedError>,
 }
 
+const MAX_OWN_WORDS_CHARS: usize = 1_200;
+
 /// The chunk of the person's own words, when the episode holds more than them.
+/// Capped to `MAX_OWN_WORDS_CHARS` so a huge pasted prompt never overflows the embedder batch/context.
 fn own_words_chunk(episode_id: i64, bot_id: &str, voice: Voice, body: &str, model: &str) -> Option<PreparedChunk> {
-    let said = steers::own_words(voice, body)?;
+    let said_full = steers::own_words(voice, body)?;
+    let said = match said_full.char_indices().nth(MAX_OWN_WORDS_CHARS) {
+        Some((cut, _)) => said_full[..cut].trim_end(),
+        None => said_full,
+    };
+    if said.is_empty() {
+        return None;
+    }
     let byte_start = said.as_ptr() as usize - body.as_ptr() as usize;
     Some(PreparedChunk {
         episode_id,
@@ -791,9 +801,9 @@ fn prepare_own_words(
          FROM bot_episodes WHERE id = ?1",
     )?;
     let mut chunks = Vec::new();
+    let mut batch_chars = 0usize;
     let mut next = None;
     for id in ids {
-        next = Some(id);
         let (chunk, body_hash) = row.query_row([id], |r| {
             let (bot_id, kind, origin): (String, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
             let (paired, own, title, body): (bool, bool, String, String) = (r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?);
@@ -802,10 +812,18 @@ fn prepare_own_words(
         })?;
         // The same last check as for a new episode, before any text goes to the embedder.
         if let Some(chunk) = chunk.filter(|c| secret_scan::find(&c.embed_text).is_empty() && secret_mask::mask(&c.embed_text) == c.embed_text) {
+            let len = chunk.embed_text.len();
+            if !chunks.is_empty() && batch_chars + len > MAX_BATCH_CHARS {
+                break;
+            }
+            batch_chars += len;
+            next = Some(id);
             chunks.push((chunk, body_hash));
             if chunks.len() == max_chunks {
                 break;
             }
+        } else {
+            next = Some(id);
         }
     }
     Ok((chunks, next))

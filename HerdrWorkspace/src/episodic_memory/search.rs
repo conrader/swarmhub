@@ -205,8 +205,14 @@ impl BotVectorIndex {
         self.episode_ids.truncate(kept);
         self.f16_data.truncate(kept * self.dim);
         for (id, blob) in added {
-            self.episode_ids.push(*id);
-            self.f16_data.extend(blob.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+            let row: Vec<u16> = blob.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            let dup = self.episode_ids.iter().enumerate().any(|(idx, ep)| {
+                *ep == *id && &self.f16_data[idx * self.dim..(idx + 1) * self.dim] == row.as_slice()
+            });
+            if !dup {
+                self.episode_ids.push(*id);
+                self.f16_data.extend(row);
+            }
         }
         true
     }

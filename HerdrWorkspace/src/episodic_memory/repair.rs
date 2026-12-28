@@ -303,41 +303,57 @@ pub(super) fn run(
             }))?.collect::<rusqlite::Result<_>>()?;
             let Some(last) = part.last() else { break };
             after = last.id;
-            let counts = report.bots.get_mut(&bot.name).expect("pilot");
-            counts.episodes_checked += part.len();
             let mut changes: Vec<Change> = Vec::new();
+            let mut batch_with_notes = 0usize;
+            let mut batch_still = 0usize;
+            let mut batch_emptied = 0usize;
+            let mut batch_cleaned = 0usize;
+            let mut batch_context_added = 0usize;
+            let mut batch_chunks_to_embed = 0usize;
             for ep in &part {
                 let has_notes = noted(&ep.title, &ep.body);
                 if !has_notes && !(ep.own && steers::lacks_context(&ep.body)) {
                     continue;
                 }
-                counts.with_launch_notes += usize::from(has_notes);
+                batch_with_notes += usize::from(has_notes);
                 let Some((title, body)) = wanted(db, ep)? else {
                     if has_notes {
-                        counts.emptied += 1;
+                        batch_emptied += 1;
                         changes.push((ep.id, None));
                     }
                     continue;
                 };
                 let (title, body) = (ingest::sanitize_text(&title), ingest::sanitize_text(&body));
                 if title.fail_closed || body.fail_closed || (title.text == ep.title && body.text == ep.body) {
-                    counts.still_with_launch_notes += usize::from(has_notes);
+                    batch_still += usize::from(has_notes);
                     continue;
                 }
-                counts.still_with_launch_notes += usize::from(noted(&title.text, &body.text));
+                batch_still += usize::from(noted(&title.text, &body.text));
                 if has_notes {
-                    counts.cleaned += 1;
+                    batch_cleaned += 1;
                 } else {
-                    counts.context_added += 1;
+                    batch_context_added += 1;
                 }
-                counts.chunks_to_embed += chunker::chunk_body(&body.text).len();
+                batch_chunks_to_embed += chunker::chunk_body(&body.text).len();
                 changes.push((ep.id, Some((ep.kind.clone(), title.text, body.text))));
             }
-            let Some(backup) = backup.as_deref_mut().filter(|_| !opts.dry_run && !changes.is_empty()) else { continue };
-            keep_original(db, backup, &changes.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
-            if patiently(opts.pause, || apply(db, &changes, now_ms))?.is_none() {
-                report.stopped = Some(BUSY);
-                return Ok(report);
+            if let Some(backup) = backup.as_deref_mut().filter(|_| !opts.dry_run && !changes.is_empty()) {
+                keep_original(db, backup, &changes.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
+                if patiently(opts.pause, || apply(db, &changes, now_ms))?.is_none() {
+                    report.stopped = Some(BUSY);
+                    return Ok(report);
+                }
+            }
+            let counts = report.bots.get_mut(&bot.name).expect("pilot");
+            counts.episodes_checked += part.len();
+            counts.with_launch_notes += batch_with_notes;
+            counts.still_with_launch_notes += batch_still;
+            counts.emptied += batch_emptied;
+            counts.cleaned += batch_cleaned;
+            counts.context_added += batch_context_added;
+            counts.chunks_to_embed += batch_chunks_to_embed;
+            if opts.dry_run || changes.is_empty() {
+                continue;
             }
             std::thread::sleep(opts.pause);
             if !wait_for_embedder(db, opts)? {
