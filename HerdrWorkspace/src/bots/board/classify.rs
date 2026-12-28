@@ -36,6 +36,12 @@ impl Message {
     pub(crate) fn topic(&self) -> &str {
         if self.direct_chat { &self.body } else { &self.text }
     }
+
+    /// It may carry a code or a sign-in link, in its text or beside it: then it never goes on the board, whoever
+    /// posts it.
+    pub(crate) fn may_be_code(&self) -> bool {
+        may_be_code(&self.text) || sign_in_link(&self.link)
+    }
 }
 
 /// What a trigger event is.
@@ -413,6 +419,8 @@ pub(crate) fn looks_private(text: &str) -> bool {
             r"m[ou]m|mommy|mummy|mother|dad|daddy|father|wife|husband|daughters?|sons?|family|kids?|divorce|wedding|sisters?|brothers?|siblings?",
             r"|grand(?:ma|pa|mother|father|parents?|sons?|daughters?|child(?:ren)?)|granny|aunt(?:ie)?s?|uncles?|cousins?|nephews?|nieces?|fianc[eé]+s?|\w+-in-law",
             r"|[zż]on[aąyęo]|[zż]onie|m[aą][zż]|m[eę][zż](?:a|em|owi)|mam[aoąyę]|mamie|tat[aoąyę]|tacie|rodzic\w*|c[oó]r(?:k\w*|ce|ek|eczk\w*)|syn(?:a|em|owi|ek|ka|u|[oó]w|ow\w+)?|rodzin\w*|dzieck\w*|dzieci|rozw[oó]d\w*",
+            // Not `aliment\w*`: French and Spanish say so of a power supply and of food. "Rozwieźć" is to deliver.
+            r"|rozwi(?:e[sś][cć]|[eoó]d[lł]\w*|edzi\w*)|aliment(?:y|[oó]w|om|ami|ach|acyjn\w*)|alimenciar\w*|testament\w*",
             r"|babci\w*|dziad(?:ek|k\w+|zi\w+)|brat(?:a|u|em|owi|ow\w+)?|braci\w*|siost\w*|te[sś]ci\w*|cioci\w*|ciot\w*|wuj(?:ek|k\w+|a|u|em)?|kuzyn\w*|wnu(?:k|cz)\w*|narzecz\w*",
             // Health
             r"|health\w*|medic\w*|doctor\w*|clinic\w*|hospital\w*|patient\w*|diagnos\w*|prescription\w*|therap\w*|surgery|lab results?|blood test\w*|zdrow\w*|lekar\w*|recept(?:a|y|ę|e|ą|om|ami|ach)?|szpital\w*|przychodni\w*|pacjent\w*|bada[nń]\w*|leczeni\w*|chorob\w*",
@@ -435,9 +443,29 @@ pub(crate) fn looks_private(text: &str) -> bool {
         ))
         .unwrap()
     });
+    // Sick leave. `L4` by itself is also a graphics card, a network layer or a shelf: only as Polish speaks of it. Kept
+    // apart because `PRIVATE` is not far from the size a pattern may have.
+    static SICK_LEAVE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)\b(?:(?:na|mam|masz|ma|maj[aą]|mia[lł]\w*|wzi[aąeę][lł]\w*|we[zź]mie|bierze|bior[aąeę]|bra[lł]\w*|dosta[lł]\w*|przyni[oó]s[lł]\w*",
+            r"|wystawi[lł]\w*|przed[lł]u[zż]\w*|druk(?:u|i|iem)?|moje|jej|jego|d[lł]ugi(?:e|m)|kolejn(?:e|ym)|dni|tydzie[nń]|tygodni\w*) l-?4",
+            r"|nieobecn\w*\W{1,3}l-?4|l-?4 na (?:\w+ )?(?:dni|dzie[nń]|tydzie[nń]|tygodni\w*|miesi[aą]c\w*)",
+            r"|l-?4 (?:od|do) (?:jutra|dzi[sś]|dzisiaj|wczoraj|poniedzia[lł]\w*|wtork\w*|[sś]rod\w*|czwartk\w*|pi[aą]tk\w*|sobot\w*|niedziel\w*|ko[nń]ca",
+            r"|[0-9]{1,2}(?:[./-][0-9]+| (?:stycz|lut|mar|kwie|maj|czerw|lip|sierp|wrze|pa[zź]dz|list|grud)\w*)))\b",
+        ))
+        .unwrap()
+    });
+    // "A testament to the team's work" is no last will.
+    static PRAISE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:\b(?:an?|the|is|are|was|were|as|another|stands?)|['’]s) (\w+ )?testament to\b",
+        )
+        .unwrap()
+    });
     // A mail breaks its lines anywhere, also inside a phrase.
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    PRIVATE.is_match(&flat) || detect_disallowed_content(text).is_some()
+    let flat = PRAISE.replace_all(&flat, "$1");
+    PRIVATE.is_match(&flat) || SICK_LEAVE.is_match(&flat) || detect_disallowed_content(text).is_some()
 }
 
 /// Order numbers named as such in the text.
