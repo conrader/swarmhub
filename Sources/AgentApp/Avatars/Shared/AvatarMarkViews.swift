@@ -10,7 +10,7 @@ struct AvatarMarkView: View {
     var isSelected = false
     var fillHex: String?
     var pose: AvatarPose = .resting
-    /// Counts the hops asked for since the mark appeared; one more is exactly one hop.
+    /// Counts the hops asked for since the mark appeared; one more is exactly one hop, except while the bot works and hops anyway.
     var hops = 0
     /// What the eyes follow while the mark is alive; nil looks where the pose and the place say.
     var gazeTarget: BotAvatarGazeTarget?
@@ -144,22 +144,31 @@ extension AvatarMotion {
     /// A step's hop is small and straight; the jump at the end of a job is the only one with a turn.
     static let hop = BotAvatarJumpConfig(height: 10, time: 0.46, spin: 0, lean: 0, every: 0)
     static let turn = BotAvatarJumpConfig(every: 0)
+    /// A working mark already hops as high as its canvas allows, so a step that finishes meanwhile adds nothing to it.
+    static let noExtraHop = BotAvatarJumpConfig(height: 0, time: 0.2, stretch: 0, squash: 0, clickSquashTime: 0.05, spin: 0, lean: 0, every: 0)
 
     static func playback(mode: AvatarMotionMode, context: AvatarMotionContext, calm: Bool, isSelected: Bool = false, hops: Int = 0) -> AvatarPlayback {
-        let state: BotAvatarState = mode == .asleep ? .sleeping : .default
+        let state: BotAvatarState, jump: BotAvatarJumpConfig
+        // Only the kit's working state keeps hopping by itself, so the loop lasts exactly as long as the work.
+        switch mode {
+        case .working: state = .working; jump = noExtraHop
+        case .celebrating: state = .default; jump = turn
+        case .asleep: state = .sleeping; jump = hop
+        case .still, .idle, .hovered, .waiting: state = .default; jump = hop
+        }
         let scenario: String, speed: Double
         switch mode {
         case .still, .idle:
             scenario = context == .list ? "idle" : "focused"
             speed = isSelected || context == .focus ? 0.6 : 0.55
         case .hovered: scenario = "attentive"; speed = 0.6
-        case .working: scenario = "working"; speed = 0.6
+        case .working: scenario = "working"; speed = 0.5
         case .waiting: scenario = "waiting"; speed = 0.55
         case .celebrating: scenario = "completion"; speed = 1
         case .asleep: scenario = "asleep"; speed = 0.5
         }
-        // Nothing jumps by itself: `every` is 0, and one more in `hops` is one hop.
-        return AvatarPlayback(state: state, jump: mode == .celebrating ? turn : hop,
+        // Outside work nothing jumps by itself: `every` is 0, and one more in `hops` is one hop.
+        return AvatarPlayback(state: state, jump: jump,
                               speed: calm ? 0.35 : speed, reaction: calm ? 0 : hops, scenario: scenario)
     }
 }

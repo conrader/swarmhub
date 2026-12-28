@@ -375,7 +375,8 @@ struct BotMark: View {
         Group {
             switch avatar.look {
             case .mark(let shape, let colour):
-                AvatarMarkView(shape: shape, colour: colour, size: size, mode: mode, seed: avatar.seed, facing: .sidebar, context: .list)
+                AvatarMarkView(shape: shape, colour: colour, size: size, mode: mode, seed: avatar.seed, facing: .sidebar, context: .list,
+                               hops: mode == .celebrating ? 1 : 0)
             case .classic(let name):
                 PhoneClassicAvatar(name: name)
                     .modifier(ClassicAvatarFrame(size: size, accent: AvatarLook.accent(avatar.accent),

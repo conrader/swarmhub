@@ -200,7 +200,7 @@ import Testing
     }
 }
 
-/// The pose is the state, and one finished step is one hop.
+/// The pose is the state, a working bot keeps hopping, and one finished step is one hop.
 @MainActor @Suite struct BotPoseTests {
     @Test func thePoseIsTheState() {
         #expect(AvatarPose.of(isWaiting: true, isWorking: true, isAsleep: true) == .needsYou)
@@ -210,11 +210,11 @@ import Testing
         #expect(AvatarPose.working.facing(.right) == .down && AvatarPose.needsYou.facing(.right) == .forward && AvatarPose.resting.facing(.right) == .right)
     }
 
-    @Test func nothingLoops() {
+    @Test func onlyAWorkingBotKeepsHopping() {
         for mode in AvatarMotionMode.allCases {
             let playback = AvatarMotion.playback(mode: mode, context: .list, calm: false, hops: 3)
             #expect(playback.jump.every == 0, "\(mode) jumps by itself")
-            #expect(playback.state != .working, "The kit's working state hops for ever")
+            #expect((playback.state == .working) == (mode == .working), "The kit's working state hops for as long as it lasts")
             #expect(playback.reaction == 3, "A change of mode must not look like a new hop")
             #expect(playback.jump.spin == (mode == .celebrating ? 1 : 0), "Only the end of a job turns")
         }
