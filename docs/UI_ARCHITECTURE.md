@@ -148,7 +148,7 @@ SwarmHub's macOS interface is partitioned into **six non-overlapping spatial zon
 * **Owns:**
   * Uniform **`54pt` height** across **every** Zone 3 view (`ChatView`, `GroupChatView`, `HerdrHelperView`, `NativeSessionView`, `WorkspaceActivityView(attentionOnly: true)`, and any future full-canvas view) with `.windowDragStrip(...)`.
   * Leading edge: `ShowSidebarItem()` when sidebar is hidden (plus compact active-recording indicator **only while actively recording** if sidebar is hidden, and compact updates badge when pending).
-  * Context identity: Back button (for helper drill-ins), avatar/icon, title + single-line subtitle/status, readiness indicator.
+  * Context identity: Back button (for helper drill-ins), avatar/icon, title + single-line subtitle/status, readiness indicator. In a direct bot chat the title is a button (`ChatHeaderTitle`): it opens `BotEditorView`, with a pill and a pencil on hover. It is identity, not one of the trailing controls below.
   * Trailing actions — **HARD CAP: maximum 4 contextual controls** (all `28pt` uniform height):
     1. **Model** (`ChatModelButton`, direct bots only)
     2. **Mission** (bots supporting missions only)
@@ -263,13 +263,13 @@ SwarmHub has **two distinct audio workflows** that must live in their natural sc
 | **Meeting & Call Recorder** | Sidebar top row + Chat header (`ChatView.swift:185`) + Menu Bar Extra | **Zone 1 Sidebar top row** (`28pt`) + Menu Bar Extra | Active-recording pill beside `ShowSidebarItem` only while recording with sidebar hidden | Remove `ChatView.swift:185` |
 | **Quick Voice Memo (`Voice Note`)** | Composer row (direct chat only) + inside Meeting Recorder popover | **Zone 3 Composer secondary row** (`24pt`, both bot & group chats) | — | Remove `QuickVoiceMemoPopoverSection` from `MeetingRecorderPopoverView` |
 | **App Settings** | Sidebar footer pill + App menu + Menu Bar Extra | **Zone 1 Sidebar footer** (`Settings` pill, `28pt`) | `⌘,`, App menu, Menu Bar Extra | None (clarify distinction from Bot Settings) |
-| **Bot Settings (`BotEditorView`)** | Bottom-right `gearshape` in `InfoPanel` footer + Sidebar right-click `Edit` + `Team` tab button + `⌥⌘,` | **Zone 4 Inspector `Overview` identity header:** explicit `Edit…` button (`pencil`, `24pt` `.appleGhost`) | Sidebar right-click `Edit`, `Chat → Bot Settings…` (`⌥⌘,`), `⌘K` | Remove `InfoPanel.swift:84` bottom-right `gearshape` and entire `InfoPanel.panelActions` footer |
+| **Bot Settings (`BotEditorView`)** | Bottom-right `gearshape` in `InfoPanel` footer + Sidebar right-click `Edit` + `Team` tab button + `⌥⌘,` | **Zone 4 Inspector `Overview` identity header:** explicit `Edit…` button (`pencil`, `24pt` `.appleGhost`) | Clicking the bot name in the chat header, `More actions → Change name or avatar`, sidebar right-click `Edit`, `Chat → Bot Settings…` (`⌥⌘,`), `⌘K` | Remove `InfoPanel.swift:84` bottom-right `gearshape` and entire `InfoPanel.panelActions` footer |
 | **New Bot / Group / Section** | Sidebar top-right `+` menu + File menu | **Zone 1 Sidebar top-right `+` menu** (`28×28`) | `⌘N`, `⇧⌘N`, File menu, `⌘K` | None |
 | **Search / Quick Switcher** | Sidebar search bar + Navigate menu | **Zone 1 Sidebar search field** (`28pt`) | `⌘K`, Navigate menu | None |
 | **Needs Attention** | Sidebar top button | **Zone 1 Sidebar top destination** (`32pt` nav row) → renders in Zone 3 | Menu Bar Extra jump list | Standardize Zone 3 header to `54pt` + `ShowSidebarItem` |
 | **Fleet Todos** | Sidebar footer `Todos` | **Zone 1 Sidebar footer** (`28pt`) → opens Zone 5 sheet | `⌘K` | None (per-bot todos stay in Zone 4 `Todos` tab) |
 | **Workspace Activity** | Navigate menu `Activity` | **Zone 1 Settings row**, context menu (`28pt`) → opens Zone 5 sheet | `⇧⌘A`, Navigate menu, `⌘K` | None |
-| **Toggle Details / Inspector** | Chat/Group/Helper/Attention headers + Inspector `×` | **Zone 2 Header trailing slot** (`Details`, `28pt`) + **Zone 4 Header trailing `×`** (`28×28`) | `⇧⌘I`, View menu, clicking bot name in header | Standardize both to `AppleStyle` (remove `.bordered`) |
+| **Toggle Details / Inspector** | Chat/Group/Helper/Attention headers + Inspector `×` | **Zone 2 Header trailing slot** (`Details`, `28pt`) + **Zone 4 Header trailing `×`** (`28×28`) | `⇧⌘I`, View menu | Standardize both to `AppleStyle` (remove `.bordered`) |
 | **Browser Box** | Zone 4 `Desktop` tab + Settings → Servers | **Zone 4 Inspector `Desktop` tab** + `"Pop Out"` to Zone 5 `BrowserBoxWindow` | Settings → Servers for host toggle & bot assignment | Never add to Zone 1 or Zone 2 |
 
 ---
