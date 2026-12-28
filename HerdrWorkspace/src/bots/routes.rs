@@ -40,8 +40,15 @@ const PAGE: usize = 200;
 pub(crate) struct BotsCache {
     agents: std::sync::Mutex<Option<(i64, Arc<HashMap<String, Vec<String>>>)>>,
     fleet: tokio::sync::Mutex<Option<Arc<FleetDbSnapshot>>>,
+    presence: super::card_fallback::Presence,
     #[cfg(test)]
     fleet_recomputes: std::sync::atomic::AtomicU64,
+}
+
+impl BotsCache {
+    pub(crate) fn presence(&self) -> &super::card_fallback::Presence {
+        &self.presence
+    }
 }
 
 pub(crate) fn routes() -> Router<Workspace> {
@@ -1963,6 +1970,7 @@ fn bounds() -> Value {
         super::BOUNDS
             .iter()
             .chain(crate::triggers::QUIET_BOUNDS.iter())
+            .chain(super::card_fallback::BOUNDS.iter())
             .map(|(name, low, high)| ((*name).to_owned(), json!([low, high])))
             .collect(),
     )
@@ -1986,13 +1994,15 @@ async fn set_settings(State(w): State<Workspace>, bytes: Bytes) -> Response {
     })())
 }
 
-/// The settings as the app reads them: the fleet settings with the trigger quiet period beside them (kept under
-/// its own key, see `triggers::Quiet`), the bounds, and who last changed the quiet period.
+/// The settings as the app reads them: the fleet settings with the trigger quiet period and the card fallback beside
+/// them (each kept under its own key, see `triggers::Quiet` and `card_fallback::Config`), the bounds, and who last
+/// changed the quiet period.
 fn settings_answer(db: &rusqlite::Connection, set: &Settings) -> rusqlite::Result<Value> {
     let quiet = crate::triggers::Quiet::load(db)?;
     let mut shown = serde_json::to_value(set).unwrap_or(Value::Null);
     shown["trigger_quiet_seconds"] = json!(quiet.seconds);
     shown["trigger_quiet_max_seconds"] = json!(quiet.max_seconds);
+    super::card_fallback::Config::load(db)?.show(&mut shown);
     Ok(json!({"settings":shown,"bounds":bounds(),"trigger_quiet_changed":crate::triggers::quiet_changed(db)?}))
 }
 
@@ -2002,11 +2012,15 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
     let Some(wanted) = wanted.as_object() else {
         return Err(invalid(SHAPE));
     };
-    // The quiet period has its own key; the rest are fleet settings.
+    // The quiet period and the card fallback have their own keys; the rest are fleet settings.
     let mut wanted = wanted.clone();
     let quiet_wanted: serde_json::Map<String, Value> = crate::triggers::QUIET_BOUNDS
         .iter()
         .filter_map(|(name, _, _)| wanted.remove(*name).map(|value| ((*name).to_owned(), value)))
+        .collect();
+    let fallback_wanted: serde_json::Map<String, Value> = super::card_fallback::NAMES
+        .iter()
+        .filter_map(|name| wanted.remove(*name).map(|value| ((*name).to_owned(), value)))
         .collect();
     super::attempt(history, |ctx| {
         let mut merged = serde_json::to_value(ctx.set).unwrap_or(Value::Null);
@@ -2027,6 +2041,10 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
         if let Some(problem) = quiet.problem() {
             return Ok(Err(problem));
         }
+        let fallback = match super::card_fallback::Config::load(ctx.db)?.with(&fallback_wanted) {
+            Ok(fallback) => fallback,
+            Err(why) => return Ok(Err(why)),
+        };
         if set.fallback_models != ctx.set.fallback_models {
             for fallback in &set.fallback_models {
                 if !crate::ai_accounts::template_registered(ctx.db, &fallback.template)? {
@@ -2035,6 +2053,9 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
             }
         }
         set.save(ctx.db)?;
+        if !fallback_wanted.is_empty() {
+            fallback.save(ctx.db)?;
+        }
         if quiet != before {
             quiet.save(ctx.db)?;
             crate::triggers::record_quiet_change(ctx.db, "person", None, ctx.now, &quiet)?;
@@ -2897,6 +2918,33 @@ mod tests {
         assert_eq!((changed["by"].as_str(), changed["bot"].is_null(), changed["seconds"].as_u64()), (Some("person"), true, Some(90)));
         assert!(save_settings(&history, br#"{"trigger_quiet_seconds":300,"trigger_quiet_max_seconds":200}"#).is_err());
         assert_eq!(crate::triggers::Quiet::load(&crate::history::connection(history.file()).unwrap()).unwrap().seconds, 90);
+    }
+
+    #[test]
+    fn the_card_fallback_is_saved_beside_the_fleet_settings() {
+        use crate::bots::card_fallback::Config;
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = || crate::history::connection(history.file()).unwrap();
+        let shown = || settings_answer(&db(), &Settings::load(&db()).unwrap()).unwrap();
+        assert_eq!(shown()["settings"]["card_jarvis_fallback_minutes"], 10);
+        assert_eq!(shown()["settings"]["card_jarvis_offline_immediate"], true);
+        assert_eq!(shown()["settings"]["person_offline_grace_minutes"], 5);
+        assert_eq!(shown()["bounds"]["card_jarvis_fallback_minutes"], json!([0, 1440]));
+        save_settings(&history, br#"{"card_jarvis_fallback_minutes":0,"card_jarvis_offline_immediate":false}"#).unwrap();
+        let saved = Config { card_jarvis_fallback_minutes: 0, card_jarvis_offline_immediate: false, person_offline_grace_minutes: 5 };
+        assert_eq!(Config::load(&db()).unwrap(), saved);
+        for bad in [
+            r#"{"card_jarvis_fallback_minutes":-1}"#,
+            r#"{"card_jarvis_fallback_minutes":1441}"#,
+            r#"{"card_jarvis_offline_immediate":1}"#,
+            r#"{"person_offline_grace_minutes":0}"#,
+        ] {
+            assert!(save_settings(&history, bad.as_bytes()).is_err(), "{bad}");
+        }
+        assert_eq!(Config::load(&db()).unwrap(), saved, "a refused change saves nothing");
+        // The fleet settings an older server reads carry none of it.
+        save_settings(&history, br#"{"ask_seconds":700}"#).unwrap();
+        assert!(!Settings::saved(&db()).unwrap().unwrap().contains("card_jarvis"));
     }
 
     #[test]

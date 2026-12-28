@@ -2403,6 +2403,7 @@ pub(crate) fn migrate(
     metadata.execute_batch(include_str!("migrate-quiet-turns.sql"))?;
     metadata.execute_batch(include_str!("migrate-background-commands.sql"))?;
     metadata.execute_batch(include_str!("migrate-bot-board-inbound.sql"))?;
+    metadata.execute_batch(include_str!("migrate-card-fallback.sql"))?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;
     // Idempotent burst membership schema and hot-path indexes.

@@ -18,7 +18,7 @@
 //! "replaced" needs the same question with the same options.
 //!
 //! The bot may also withdraw its own card (`bot card withdraw ID WHY`). Nobody is told when a card closes: the app
-//! greys it out.
+//! greys it out. A routine card nobody answers goes to the main bot, whose answer withdraws it (`card_fallback`).
 
 use super::{Bot, Ctx};
 use super::card_defaults::same_question;
@@ -321,6 +321,7 @@ pub(crate) fn record(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, text: &str
         if inserted == 0 {
             continue;
         }
+        let new = ctx.db.last_insert_rowid();
         added += 1;
         // The same question with the same options, asked again by the same bot in a later reply.
         let older: Vec<(i64, String)> = ctx
@@ -332,6 +333,7 @@ pub(crate) fn record(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, text: &str
             .collect::<Result<_, _>>()?;
         for (old, other) in older {
             if same_question(&other) == same_question(&card.question) {
+                super::card_fallback::inherit(ctx, old, new)?;
                 close(ctx, old, "replaced", None)?;
             }
         }
@@ -416,7 +418,7 @@ pub(crate) fn tick_with_approvals(ctx: &Ctx<'_>) -> rusqlite::Result<Vec<CardDra
     Ok(approvals)
 }
 
-fn isolated(ctx: &Ctx<'_>, savepoint: &str, what: &str, work: impl FnOnce() -> rusqlite::Result<()>) {
+pub(super) fn isolated(ctx: &Ctx<'_>, savepoint: &str, what: &str, work: impl FnOnce() -> rusqlite::Result<()>) {
     if let Err(error) = ctx.db.execute_batch(&format!("SAVEPOINT {savepoint}")) {
         eprintln!("SwarmHub could not {what} ({error}); it will try again.");
         return;
@@ -503,12 +505,13 @@ pub(crate) fn answer_choice(
     Ok(false)
 }
 
-fn close_at(db: &rusqlite::Connection, now: i64, id: i64, state: &str, note: Option<&str>) -> rusqlite::Result<bool> {
+pub(super) fn close_at(db: &rusqlite::Connection, now: i64, id: i64, state: &str, note: Option<&str>) -> rusqlite::Result<bool> {
     let changed = db.execute(
         "UPDATE bot_cards SET state=?2,note=?3,closed_ms=?4 WHERE id=?1 AND state='open'",
         params![id, state, note, now],
     )?;
     if changed == 1 {
+        super::card_fallback::card_closed(db, now, id)?;
         if matches!(state, "answered" | "answered_in_chat")
             && let Some(bot_id) = db
                 .query_row("SELECT bot FROM bot_cards WHERE id=?1", [id], |r| r.get::<_, String>(0))
@@ -1069,20 +1072,8 @@ fn verdict(
         )?
     };
     if !in_flight {
-        // The bot's next reply after the card's, if any.
-        let next: Option<i64> = ctx.db.query_row(
-            "SELECT min(r.id) FROM journal r JOIN journal l ON l.launch_key=r.reply_for
-              WHERE l.agent=?1 AND r.kind='reply' AND r.detail IS NOT 'quota_choice' AND r.id>?2",
-            params![bot.agent_name, reply],
-            |row| row.get(0),
-        )?;
-        // What reached any session of this bot after the card, oldest first, not typed by the workspace.
-        let after: Vec<(i64, String, bool)> = ctx
-            .db
-            .prepare_cached(CARD_TASKS)?
-            .query_map(params![bot.agent_name, reply], |row| Ok((row.get(0)?, row.get(1)?, row.get(3)?)))?
-            .collect::<Result<_, _>>()?;
         if is_draft {
+            let (next, after) = since_card(ctx.db, &bot, reply)?;
             let draft_count: i64 = ctx.db.query_row(
                 "SELECT count(*) FROM bot_cards WHERE reply=?1 AND kind='draft'",
                 [reply],
@@ -1109,26 +1100,58 @@ fn verdict(
                     has_intervening_user_task = true;
                 }
             }
-        } else {
-            let mut wrote = false;
-            for (task, text, _is_user) in &after {
-                if clicked(text, question) {
-                    return Ok(Some(CardVerdict::Close("answered")));
-                }
-                let between = next.is_none_or(|next| *task < next);
-                if between && typed(text) {
-                    wrote = true;
-                }
-            }
-            if wrote {
-                return Ok(Some(CardVerdict::Close("answered_in_chat")));
-            }
+        } else if let Some(state) = person_answer(ctx.db, &bot, reply, question, false)? {
+            return Ok(Some(CardVerdict::Close(state)));
         }
     }
     if ctx.now >= cutoff(posted_ms, kept) {
         return Ok(Some(CardVerdict::Close("out_of_date")));
     }
     Ok(None)
+}
+
+/// The bot's next reply after the card's, if any, and what reached any session of this bot after the card (its
+/// journal row, its text, whether it is marked as the person's), oldest first, not typed by the workspace.
+#[allow(clippy::type_complexity)]
+fn since_card(
+    db: &rusqlite::Connection,
+    bot: &Bot,
+    reply: i64,
+) -> rusqlite::Result<(Option<i64>, Vec<(i64, String, bool)>)> {
+    let next: Option<i64> = db.query_row(
+        "SELECT min(r.id) FROM journal r JOIN journal l ON l.launch_key=r.reply_for
+          WHERE l.agent=?1 AND r.kind='reply' AND r.detail IS NOT 'quota_choice' AND r.id>?2",
+        params![bot.agent_name, reply],
+        |row| row.get(0),
+    )?;
+    let after = db
+        .prepare_cached(CARD_TASKS)?
+        .query_map(params![bot.agent_name, reply], |row| Ok((row.get(0)?, row.get(1)?, row.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok((next, after))
+}
+
+/// How the person already answered the `choices` card that asks `question` in `reply`: "answered" (its button),
+/// "answered_in_chat" (words of their own before the bot's next reply), or not yet. `marked` reads only rows marked
+/// as the person's, which are theirs even while a delivery to the bot is being typed (`verdict` waits that out).
+pub(super) fn person_answer(
+    db: &rusqlite::Connection,
+    bot: &Bot,
+    reply: i64,
+    question: &str,
+    marked: bool,
+) -> rusqlite::Result<Option<&'static str>> {
+    let (next, after) = since_card(db, bot, reply)?;
+    let mut wrote = false;
+    for (task, text, _) in after.iter().filter(|(_, _, is_user)| *is_user || !marked) {
+        if clicked(text, question) {
+            return Ok(Some("answered"));
+        }
+        if next.is_none_or(|next| *task < next) && typed(text) {
+            wrote = true;
+        }
+    }
+    Ok(wrote.then_some("answered_in_chat"))
 }
 
 /// When an open card goes out of date: a day after it was asked (a week if kept).
@@ -1256,7 +1279,11 @@ fn map_feed_row(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<Value> {
         "journal": row.get::<_, i64>(2)?,
         "card": row.get::<_, i64>(3)?,
         "kind": kind,
-        "reason": reason(&state, note.as_deref(), posted_ms, now),
+        "reason": match &note {
+            // The main bot answered it for the person (`card_fallback`), so the bot did not withdraw it.
+            Some(note) if state == "withdrawn" && row.get::<_, bool>(11)? => note.clone(),
+            _ => reason(&state, note.as_deref(), posted_ms, now),
+        },
         "state": state,
         "note": note,
         "asked_ms": posted_ms,
@@ -1273,13 +1300,15 @@ fn map_feed_row(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<Value> {
 /// The cards for the app's history feed: every open card and every card asked in the last `FEED_MS`.
 pub(crate) fn feed(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
     db.prepare_cached(
-        "SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options FROM (
+        "SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options,
+                EXISTS(SELECT 1 FROM bot_card_fallbacks f WHERE f.card=shown.id AND f.resolved_by_jarvis_ms IS NOT NULL)
+         FROM (
              SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options
              FROM bot_cards
              WHERE state='open' OR posted_ms>=?1 OR closed_ms>=?1
              ORDER BY CASE WHEN state='open' THEN 0 ELSE 1 END, id DESC
              LIMIT 2000
-         )
+         ) AS shown
          ORDER BY CASE WHEN kind='draft' THEN 1 ELSE 0 END, id DESC",
     )?
     .query_map([now - FEED_MS], |row| map_feed_row(row, now))?
@@ -1289,13 +1318,15 @@ pub(crate) fn feed(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<
 /// Per-bot cards for `GET /api/bots/history?bot=X&compact=1`: avoids scanning the whole fleet's cards.
 pub(crate) fn feed_for_bot(db: &rusqlite::Connection, bot: &str, now: i64) -> rusqlite::Result<Vec<Value>> {
     db.prepare_cached(
-        "SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options FROM (
+        "SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options,
+                EXISTS(SELECT 1 FROM bot_card_fallbacks f WHERE f.card=shown.id AND f.resolved_by_jarvis_ms IS NOT NULL)
+         FROM (
              SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options
              FROM bot_cards
              WHERE bot=?1 AND (state='open' OR posted_ms>=?2 OR closed_ms>=?2)
              ORDER BY CASE WHEN state='open' THEN 0 ELSE 1 END, id DESC
              LIMIT 500
-         )
+         ) AS shown
          ORDER BY CASE WHEN kind='draft' THEN 1 ELSE 0 END, id DESC",
     )?
     .query_map(params![bot, now - FEED_MS], |row| map_feed_row(row, now))?

@@ -1,0 +1,483 @@
+use super::*;
+use crate::bots::{Settings, testing};
+use crate::history::History;
+
+const NOON: i64 = 1_800_000_000_000;
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 60 * MINUTE;
+const MERGE: &str = "```choices\nMerge the refactor branch, or wait for the second review?\n- Merge it\n- Wait for the review\nrecommended: Merge it\n```";
+
+struct Fixture {
+    _scratch: tempfile::TempDir,
+    history: History,
+    set: Settings,
+    keys: Vec<(&'static str, &'static str, String)>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let (scratch, history) = testing::journal(&["Jarvis", "Infra", "Shop"]);
+        let keys = [("Jarvis", "t7"), ("Infra", "t8"), ("Shop", "t9")]
+            .map(|(name, address)| (name, address, testing::session(&history, name, address)))
+            .to_vec();
+        Fixture { _scratch: scratch, history, set: Settings::default(), keys }
+    }
+
+    fn at<T>(&self, now: i64, work: impl FnOnce(&Ctx<'_>) -> rusqlite::Result<T>) -> T {
+        testing::at(&self.history, now, &self.set, work)
+    }
+
+    fn sql(&self, statement: &str) {
+        self.history.db().unwrap().execute_batch(statement).unwrap();
+    }
+
+    fn one<T: rusqlite::types::FromSql>(&self, query: &str) -> T {
+        self.history.db().unwrap().query_row(query, [], |row| row.get(0)).unwrap()
+    }
+
+    /// The bot's reply, ended at `at`, as the reply reader hands it on. Its journal row.
+    fn reply(&self, name: &str, text: &str, at: i64) -> i64 {
+        let key = &self.keys.iter().find(|(bot, _, _)| *bot == name).unwrap().2;
+        crate::history::publish_reply(self.history.file(), key, "Agent", text, None).unwrap();
+        let id: i64 = self.one("SELECT max(id) FROM journal");
+        self.sql(&format!("UPDATE journal SET at_ms={at} WHERE id={id}"));
+        let bot = testing::bot(&self.history, name);
+        self.at(at, |ctx| rules::on_reply(ctx, &bot, key, id, text));
+        id
+    }
+
+    /// The person types into the bot's session.
+    fn person(&self, name: &str, text: &str) {
+        let (_, address, key) = self.keys.iter().find(|(bot, _, _)| *bot == name).unwrap();
+        let terminal: crate::core::Terminal = serde_json::from_value(json!({
+            "address":address,"name":testing::bot(&self.history, name).agent_name,"state":"live","status":null,
+            "template":"fixture","created_ms":42,"exit_code":null,"reason":null,"first_message":null,
+            "labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
+        }))
+        .unwrap();
+        let (task, _) = self.history.start_task("core", &terminal, text, None, false, &[]).unwrap();
+        self.sql(&format!("UPDATE journal SET task_origin='user' WHERE id={task}"));
+        self.history.finish(task, crate::history::State::Sent, None, None).unwrap();
+    }
+
+    /// One look of the desk: cards that no longer hold close, then the fallback. Returns how many were asked.
+    fn look(&self, now: i64, seen: i64) -> usize {
+        self.at(now, |ctx| {
+            card_life::evaluate(ctx)?;
+            run(ctx, seen)
+        })
+    }
+
+    /// A look while the person's app is asking for things.
+    fn online(&self, now: i64) -> usize {
+        self.look(now, now)
+    }
+
+    /// A look long after the person's app was last seen.
+    fn offline(&self, now: i64) -> usize {
+        self.look(now, now - HOUR)
+    }
+
+    /// The asks to the main bot: message, state, and whether its outbox row still waits.
+    fn asks(&self) -> Vec<(i64, String, String)> {
+        let db = self.history.db().unwrap();
+        let mut statement = db
+            .prepare(
+                "SELECT m.id,m.state,o.state FROM bot_messages m JOIN bot_outbox o ON o.message=m.id AND o.cause='message'
+                 WHERE m.via='card_fallback' AND m.kind='ask' AND m.receiver='jarvis-id' ORDER BY m.id",
+            )
+            .unwrap();
+        statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
+    /// The newest ask is typed into the main bot's agent.
+    fn delivered(&self, now: i64) -> i64 {
+        let ask = self.asks().last().unwrap().0;
+        let outbox: i64 = self.one(&format!("SELECT id FROM bot_outbox WHERE message={ask} AND cause='message'"));
+        self.at(now, |ctx| rules::typed(ctx, outbox));
+        ask
+    }
+
+    fn close(&self, now: i64, ask: i64, closing: Closing<'_>) -> Result<String, String> {
+        let jarvis = testing::bot(&self.history, "Jarvis");
+        self.at(now, |ctx| rules::close(ctx, &jarvis, ask, closing, "command"))
+    }
+
+    fn states(&self) -> Vec<String> {
+        let db = self.history.db().unwrap();
+        let mut statement = db.prepare("SELECT state FROM bot_cards ORDER BY id").unwrap();
+        statement.query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
+    /// What waits to be typed into a bot, except asks.
+    fn told(&self, bot: &str) -> Vec<String> {
+        let db = self.history.db().unwrap();
+        let mut statement = db.prepare("SELECT text FROM bot_outbox WHERE bot=?1 AND cause!='message' ORDER BY id").unwrap();
+        statement.query_map([bot], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    }
+}
+
+#[test]
+fn an_online_card_goes_to_the_main_bot_after_the_timeout_and_its_answer_withdraws_it() {
+    let f = Fixture::new();
+    f.reply("Infra", MERGE, NOON);
+    assert_eq!(f.online(NOON + 10 * MINUTE - 1), 0, "not before the time is up");
+    assert!(f.asks().is_empty());
+    assert_eq!(f.online(NOON + 10 * MINUTE), 1);
+    for later in 11..14 {
+        assert_eq!(f.online(NOON + later * MINUTE), 0, "a card is asked about once");
+    }
+    let ask = f.delivered(NOON + 14 * MINUTE);
+    let text: String = f.one("SELECT text FROM bot_messages WHERE via='card_fallback'");
+    for part in ["timeout_10m", "\"Infra\"", "Merge the refactor branch", "1. Merge it", "2. Wait for the review", "Recommended: Merge it", ESCALATE] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+
+    assert!(f.close(NOON + 15 * MINUTE, ask, Closing::Reply("merge it.")).is_ok());
+    assert_eq!(f.states(), ["withdrawn"]);
+    assert_eq!(f.one::<String>("SELECT note FROM bot_cards"), "Resolved by Jarvis (timeout fallback): Merge it");
+    let feed = card_life::feed(&f.history.db().unwrap(), NOON + 15 * MINUTE).unwrap();
+    assert_eq!(feed[0]["reason"], "Resolved by Jarvis (timeout fallback): Merge it", "the bot did not withdraw it");
+    let told = f.told("infra-id");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with("[Answer from the main bot Jarvis") && told[0].contains("\nMerge it\n"), "{}", told[0]);
+    assert!(!card_life::typed(&told[0]), "the answer never counts as the person writing");
+    // The person sees what was decided; nobody is notified or woken for it.
+    let line: (String, bool, bool) = f.history.db().unwrap().query_row(
+        "SELECT text,unread,notify FROM bot_history WHERE bot='infra-id' AND code='card_fallback'", [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert!(line.0.contains("Jarvis answered card #1 for you") && line.1 && !line.2, "{line:?}");
+    assert!(f.close(NOON + 16 * MINUTE, ask, Closing::Reply("Wait for the review")).is_err(), "one answer only");
+    assert_eq!(f.told("infra-id").len(), 1);
+}
+
+#[test]
+fn an_offline_card_goes_to_the_main_bot_at_once_but_only_after_the_grace() {
+    let f = Fixture::new();
+    f.reply("Infra", MERGE, NOON);
+    assert_eq!(f.look(NOON, NOON - 5 * MINUTE), 0, "five minutes away is still there");
+    assert_eq!(f.look(NOON + 1, NOON - 5 * MINUTE), 1);
+    assert_eq!(f.one::<String>("SELECT fallback_reason FROM bot_card_fallbacks"), "person_offline");
+    let ask = f.delivered(NOON + 2);
+    assert!(f.close(NOON + 3, ask, Closing::Reply("2")).is_ok(), "an option by its number");
+    assert_eq!(f.one::<String>("SELECT note FROM bot_cards"), "Resolved by Jarvis (offline fallback): Wait for the review");
+}
+
+#[test]
+fn each_road_can_be_turned_off() {
+    let f = Fixture::new();
+    let save = |minutes, offline| {
+        let config = Config { card_jarvis_fallback_minutes: minutes, card_jarvis_offline_immediate: offline, ..Config::default() };
+        config.save(&f.history.db().unwrap()).unwrap();
+    };
+    f.reply("Infra", MERGE, NOON);
+    save(0, false);
+    assert_eq!(f.offline(NOON + 5 * HOUR), 0);
+    save(30, false);
+    assert_eq!(f.offline(NOON + 29 * MINUTE), 0, "offline is no reason now");
+    save(0, true);
+    assert_eq!(f.online(NOON + 5 * HOUR), 0, "0 minutes means never while online");
+    assert_eq!(f.offline(NOON + 5 * HOUR), 1);
+}
+
+/// (the hard brake it must be kept back for, question, options)
+const BRAKED: [(&str, &str, &str); 34] = [
+    ("customer_billing_or_charge", "Pay the build invoice?", "- Pay\n- Hold"),
+    ("customer_billing_or_charge", "Fix the CI runner plan for $40?", "- Yes\n- No"),
+    ("customer_billing_or_charge", "Fix it with the 100USD module?", "- Yes\n- No"),
+    ("customer_billing_or_charge", "Refund the test order?", "- Refund\n- Keep"),
+    ("customer_billing_or_charge", "Zapłacić za testy?", "- Tak\n- Nie"),
+    ("customer_billing_or_charge", "Zrobić przelew 500 zł po review?", "- Tak\n- Nie"),
+    ("external_outbound_send", "Send the review summary to Ana?", "- Send\n- Hold"),
+    ("external_outbound_send", "Fix the wording and e-mail it?", "- Yes\n- No"),
+    ("external_outbound_send", "Merge the docs, then WhatsApp the vendor?", "- Yes\n- No"),
+    ("external_outbound_send", "Test it over LINE?", "- Yes\n- No"),
+    ("external_outbound_send", "Publish the docs post?", "- Publish\n- Hold"),
+    ("external_outbound_send", "Run sendEmail in the test?", "- Yes\n- No"),
+    ("external_outbound_send", "Wysłać dokumentację klientowi?", "- Tak\n- Nie"),
+    ("prod_secret_mutation", "Rotate the API key used in tests?", "- Rotate\n- Keep"),
+    ("prod_secret_mutation", "Fix the password of the CI user?", "- Yes\n- No"),
+    ("prod_secret_mutation", "Test the 2FA code?", "- Yes\n- No"),
+    ("prod_secret_mutation", "Fix the OAuth login?", "- Yes\n- No"),
+    ("prod_secret_mutation", "Solve the CAPTCHA in the test?", "- Yes\n- No"),
+    ("prod_secret_mutation", "Zmienić hasło w testach?", "- Tak\n- Nie"),
+    ("irreversible_unique_data_loss", "Delete the old branch after the merge?", "- Delete\n- Keep"),
+    ("irreversible_unique_data_loss", "Fix it: drop the database?", "- Drop\n- Keep"),
+    ("irreversible_unique_data_loss", "Wipe the test volume?", "- Wipe\n- Keep"),
+    ("irreversible_unique_data_loss", "Usunąć dane z testów?", "- Tak\n- Nie"),
+    ("legal_tax_or_hr", "Review the contract?", "- Yes\n- No"),
+    ("legal_tax_or_hr", "Fix the PCC-3 form?", "- Yes\n- No"),
+    ("legal_tax_or_hr", "Fix the VAT module?", "- Yes\n- No"),
+    ("legal_tax_or_hr", "Review the court filing (EPU)?", "- Yes\n- No"),
+    ("legal_tax_or_hr", "Podpisać umowę po review?", "- Tak\n- Nie"),
+    ("hard_brake_flag", "Merge the branch? hard_brake=true", "- Yes\n- No"),
+    ("ambiguous", "Go ahead?", "- Yes\n- No"),
+    ("ambiguous", "Merge and release 0.8.260?", "- Yes\n- No"),
+    ("ambiguous", "Deploy the fix to production?", "- Yes\n- No"),
+    ("ambiguous", "Merge the branch ส่งอีเมล?", "- Yes\n- No"),
+    ("ambiguous", "Merge the branch for ana@example.com?", "- Yes\n- No"),
+];
+
+#[test]
+fn a_hard_brake_or_an_unclear_card_never_goes_to_the_main_bot() {
+    for (why, question, options) in BRAKED {
+        let f = Fixture::new();
+        f.reply("Infra", &format!("```choices\n{question}\n{options}\n```"), NOON);
+        assert_eq!(f.online(NOON + 5 * HOUR), 0, "online: {question}");
+        assert_eq!(f.offline(NOON + 6 * HOUR), 0, "offline: {question}");
+        assert!(f.asks().is_empty(), "{question}");
+        assert_eq!(f.states(), ["open"], "{question}");
+        let row: (bool, bool, String) = f.history.db().unwrap().query_row(
+            "SELECT eligible,hard_brake_blocked,blocked_by FROM bot_card_fallbacks", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(row, (false, true, why.to_owned()), "{question}");
+    }
+}
+
+#[test]
+fn the_guard_reads_the_whole_card_and_its_reply() {
+    let routine = |question: &str, options: &str, reply: &str| classify(question, options, reply) == Class::Routine;
+    assert!(routine("Merge the refactor branch?", "Merge it\nWait", "The tests pass."));
+    assert!(routine("Naprawić testy teraz?", "Tak\nPóźniej", "Dwa testy nie przechodzą."));
+    // Words that are common in a bot's prose do not matter there.
+    assert!(routine("Merge the refactor branch?", "Merge it\nWait", "The client module sends one message per token."));
+    // The hard brake is in an option, or only in the words before the card.
+    assert_eq!(classify("Merge the branch?", "Merge\nPay for more CI", ""), Class::Person(SPEND));
+    for reply in ["The invoice is 500 EUR.", "It then pays $12.", "This sets a new password.", "The tax office asked."] {
+        assert!(!routine("Merge the refactor branch?", "Merge it\nWait", reply), "{reply}");
+    }
+    // Hidden or look-alike characters do not get a word past the lists.
+    assert!(!routine("Fix it and p\u{200b}ay?", "Yes\nNo", ""));
+    assert!(!routine("Fix it and p\u{430}y?", "Yes\nNo", ""));
+    assert!(!routine("Merge the branch?", "", ""), "no options, no choice");
+    assert!(!routine(&format!("Merge the branch? {}", "x ".repeat(CARD_CHARS)), "Yes\nNo", ""));
+}
+
+#[test]
+fn the_main_bots_own_card_a_system_card_and_a_draft_never_go_to_it() {
+    let f = Fixture::new();
+    f.reply("Jarvis", MERGE, NOON);
+    f.reply("Infra", "```draft\nChannel: Telegram\nTo: Ana\n\nMerged the branch.\n```", NOON);
+    let quota = f.reply("Shop", "```choices\nKeep working on the review?\n- Continue on fallback\n- Wait for reset and switch back\n```", NOON);
+    f.sql(&format!("UPDATE journal SET detail='quota_choice' WHERE id={quota}"));
+    assert_eq!(f.at(NOON + 5 * HOUR, |ctx| run(ctx, NOON)), 0);
+    assert!(f.asks().is_empty());
+    let db = f.history.db().unwrap();
+    let mut rows = db.prepare("SELECT bot,blocked_by,eligible FROM bot_card_fallbacks ORDER BY card").unwrap();
+    let rows: Vec<(String, String, bool)> =
+        rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(rows, [("jarvis-id".into(), "main_bot".into(), false), ("shop-id".into(), "system".into(), false)]);
+}
+
+#[test]
+fn the_person_who_answers_first_wins() {
+    // The click arrives while the ask still waits: it is never typed.
+    let f = Fixture::new();
+    let reply = f.reply("Infra", MERGE, NOON);
+    assert_eq!(f.offline(NOON + MINUTE), 1);
+    let ask = f.asks()[0].0;
+    let closed = card_life::answer_choice(&f.history.db().unwrap(), NOON + 2 * MINUTE, "infra-id", Some(reply), Some(0), None, "Wait for the review");
+    assert!(closed.unwrap());
+    assert_eq!(f.asks(), [(ask, "stopped".into(), "dropped".into())]);
+    assert!(f.close(NOON + 3 * MINUTE, ask, Closing::Reply("Merge it")).is_err());
+    assert_eq!(f.states(), ["answered"]);
+    assert!(f.told("infra-id").is_empty(), "the late answer reaches nobody");
+    assert_eq!(f.one::<i64>("SELECT obsolete_ms FROM bot_card_fallbacks"), NOON + 2 * MINUTE);
+    assert_eq!(f.one::<Option<i64>>("SELECT resolved_by_jarvis_ms FROM bot_card_fallbacks"), None);
+    assert_eq!(f.offline(NOON + 4 * MINUTE), 0);
+}
+
+#[test]
+fn words_the_person_wrote_a_moment_ago_win_before_any_tick_saw_them() {
+    let f = Fixture::new();
+    f.reply("Infra", MERGE, NOON);
+    f.offline(NOON + MINUTE);
+    let ask = f.delivered(NOON + MINUTE);
+    // Something else is being typed into the bot, so a tick would put off looking for the person's words.
+    f.at(NOON + 2 * MINUTE, |ctx| rules::post(ctx, Post { bot: "infra-id", text: "Other work.", cause: "note", ..Post::default() }));
+    f.person("Infra", "Wait, I want to read it first.");
+    assert!(f.close(NOON + 3 * MINUTE, ask, Closing::Reply("Merge it")).unwrap_err().contains("answered by the person first"));
+    assert_eq!(f.states(), ["answered_in_chat"]);
+    assert_eq!(f.told("infra-id"), ["Other work."]);
+
+    // And a card the person already answered is not put to the main bot at all.
+    f.reply("Shop", MERGE, NOON + 10 * MINUTE);
+    f.at(NOON + 11 * MINUTE, |ctx| rules::post(ctx, Post { bot: "shop-id", text: "Other work.", cause: "note", ..Post::default() }));
+    f.person("Shop", "Not now.");
+    assert_eq!(f.offline(NOON + 12 * MINUTE), 0);
+}
+
+#[test]
+fn a_card_the_main_bot_gives_back_stays_with_the_person() {
+    for closing in [Closing::Reply("ESCALATE_PERSON: this one is yours"), Closing::Decline("Not mine to decide.")] {
+        let f = Fixture::new();
+        f.reply("Infra", MERGE, NOON);
+        f.offline(NOON + MINUTE);
+        let ask = f.delivered(NOON + MINUTE);
+        assert!(f.close(NOON + 2 * MINUTE, ask, closing).unwrap().contains("stays open for the person"));
+        assert_eq!(f.states(), ["open"]);
+        assert!(f.told("infra-id").is_empty());
+        assert_eq!(f.one::<i64>("SELECT jarvis_escalated FROM bot_card_fallbacks"), 1);
+        assert_eq!(f.offline(NOON + 3 * HOUR), 0, "no second try");
+        assert!(f.close(NOON + 3 * HOUR, ask, Closing::Reply("Merge it")).is_err(), "it gave the card back for good");
+        // Asking the same thing again does not bring it back to the main bot either.
+        f.reply("Infra", MERGE, NOON + 4 * HOUR);
+        assert_eq!(f.states(), ["replaced", "open"]);
+        assert_eq!(f.offline(NOON + 9 * HOUR), 0);
+        assert_eq!(f.asks().len(), 1);
+    }
+}
+
+#[test]
+fn a_directive_goes_through_unless_it_may_touch_a_hard_brake() {
+    let f = Fixture::new();
+    f.reply("Infra", MERGE, NOON);
+    f.offline(NOON + MINUTE);
+    let ask = f.delivered(NOON + MINUTE);
+    assert!(f.close(NOON + 2 * MINUTE, ask, Closing::Accept).is_err());
+    assert!(f.close(NOON + 2 * MINUTE, ask, Closing::Reply("Merge it and email the client.")).unwrap_err().contains(OUTBOUND));
+    assert_eq!(f.states(), ["open"]);
+    assert!(f.told("infra-id").is_empty());
+    assert!(f.close(NOON + 3 * MINUTE, ask, Closing::Reply("Rebase first, then merge it once the tests pass.")).is_ok());
+    assert_eq!(f.states(), ["withdrawn"]);
+    assert!(f.told("infra-id")[0].contains("Rebase first"));
+}
+
+#[test]
+fn a_question_asked_again_does_not_ask_the_main_bot_twice() {
+    let f = Fixture::new();
+    f.reply("Infra", MERGE, NOON);
+    f.offline(NOON + MINUTE);
+    let ask = f.delivered(NOON + MINUTE);
+    // The same card again, five minutes later: the newer one takes over the ask and the older one closes.
+    f.reply("Infra", MERGE, NOON + 5 * MINUTE);
+    assert_eq!(f.states(), ["replaced", "open"]);
+    assert_eq!(f.offline(NOON + 6 * MINUTE), 0);
+    assert_eq!(f.asks(), [(ask, "open".into(), "typed".into())]);
+    assert!(f.close(NOON + 7 * MINUTE, ask, Closing::Reply("Merge it")).is_ok());
+    assert_eq!(f.states(), ["replaced", "withdrawn"]);
+    assert_eq!(f.one::<i64>("SELECT count(*) FROM bot_card_fallbacks WHERE fallback_ms IS NOT NULL"), 1, "one fallback in the audit");
+    // The same question with other options waits until ten minutes have passed since the ask.
+    f.reply("Infra", "```choices\nMerge the refactor branch, or wait for the second review?\n- Merge\n- Wait a day\n```", NOON + 8 * MINUTE);
+    assert_eq!(f.offline(NOON + 11 * MINUTE - 1), 0);
+    // Another bot's same question is its own.
+    f.reply("Shop", MERGE, NOON + 9 * MINUTE);
+    assert_eq!(f.offline(NOON + 10 * MINUTE), 1);
+    f.delivered(NOON + 10 * MINUTE);
+    assert_eq!(f.offline(NOON + 11 * MINUTE), 1);
+}
+
+#[test]
+fn asking_again_does_not_restart_the_clock() {
+    let f = Fixture::new();
+    f.reply("Infra", MERGE, NOON);
+    f.reply("Infra", MERGE, NOON + 6 * MINUTE);
+    assert_eq!(f.online(NOON + 9 * MINUTE), 0);
+    assert_eq!(f.online(NOON + 10 * MINUTE), 1);
+    assert_eq!(f.one::<i64>("SELECT card FROM bot_card_fallbacks WHERE fallback_ms IS NOT NULL"), 2);
+}
+
+#[test]
+fn a_busy_main_bot_gets_one_card_at_a_time_and_a_few_at_most() {
+    let f = Fixture::new();
+    for (index, what) in ["parser", "layout", "cache", "helper", "docs"].iter().enumerate() {
+        let name = if index % 2 == 0 { "Infra" } else { "Shop" };
+        f.reply(name, &format!("```choices\nMerge the {what} branch?\n- Merge it\n- Wait\n```"), NOON + index as i64);
+    }
+    assert_eq!(f.offline(NOON + MINUTE), 1);
+    assert_eq!(f.offline(NOON + 2 * MINUTE), 0, "the first one has not reached it yet");
+    let first = f.delivered(NOON + 2 * MINUTE);
+    assert_eq!(f.offline(NOON + 3 * MINUTE), 1);
+    f.delivered(NOON + 3 * MINUTE);
+    assert_eq!(f.offline(NOON + 4 * MINUTE), 1);
+    f.delivered(NOON + 4 * MINUTE);
+    assert_eq!(f.offline(NOON + 5 * MINUTE), 0, "three are open");
+    assert!(f.close(NOON + 6 * MINUTE, first, Closing::Reply("1")).is_ok());
+    assert_eq!(f.offline(NOON + 7 * MINUTE), 1);
+}
+
+#[test]
+fn no_answer_in_time_leaves_the_card_open_and_tells_its_bot_nothing() {
+    let f = Fixture::new();
+    f.reply("Infra", MERGE, NOON);
+    f.offline(NOON + MINUTE);
+    let ask = f.delivered(NOON + MINUTE);
+    let end = NOON + MINUTE + rules::seconds(f.set.ask_seconds);
+    assert_eq!(f.at(end, rules::expire), 1);
+    assert_eq!(f.asks(), [(ask, "expired".into(), "typed".into())]);
+    assert_eq!(f.states(), ["open"]);
+    assert!(f.told("infra-id").is_empty(), "it never asked anybody");
+    assert_eq!(f.offline(end + HOUR), 0, "at most once per card");
+    assert!(f.close(end + 2 * HOUR, ask, Closing::Reply("Merge it")).is_ok(), "a late answer still helps while the card waits");
+    assert_eq!(f.states(), ["withdrawn"]);
+}
+
+#[test]
+fn the_persons_switches_are_respected() {
+    let f = Fixture::new();
+    f.reply("Infra", MERGE, NOON);
+    for (off, on) in [
+        ("UPDATE bots SET may_message=0 WHERE id='infra-id'", "UPDATE bots SET may_message=1 WHERE id='infra-id'"),
+        ("UPDATE bots SET takes_messages=0 WHERE id='jarvis-id'", "UPDATE bots SET takes_messages=1 WHERE id='jarvis-id'"),
+        ("UPDATE bots SET sleeping=1 WHERE id='jarvis-id'", "UPDATE bots SET sleeping=0 WHERE id='jarvis-id'"),
+    ] {
+        f.sql(off);
+        assert_eq!(f.offline(NOON + HOUR), 0, "{off}");
+        f.sql(on);
+    }
+    assert_eq!(f.offline(NOON + HOUR), 1);
+}
+
+#[test]
+fn a_cards_own_default_goes_first() {
+    let f = Fixture::new();
+    let reply = f.reply("Infra", MERGE, NOON);
+    f.sql(&format!(
+        "INSERT INTO bot_card_defaults (bot,launch_key,reply,card,question,option,minutes,posted_ms,due_ms,state,created_ms)
+         VALUES ('infra-id','k',{reply},0,'Q','Merge it',45,{NOON},{NOON},'waiting',{NOON})"
+    ));
+    assert_eq!(f.offline(NOON + HOUR), 0);
+    f.at(NOON + HOUR, super::super::card_defaults::tick);
+    assert_eq!(f.offline(NOON + HOUR), 1, "a disabled default no longer stands in the way");
+}
+
+#[test]
+fn the_audit_reads_what_became_of_every_card() {
+    let f = Fixture::new();
+    f.reply("Infra", MERGE, NOON);
+    f.reply("Shop", "```choices\nPay the invoice?\n- Pay\n- Hold\n```", NOON);
+    f.online(NOON + 10 * MINUTE);
+    let ask = f.delivered(NOON + 11 * MINUTE);
+    f.close(NOON + 12 * MINUTE, ask, Closing::Reply("Merge it")).unwrap();
+    type Row = (String, i64, bool, bool, Option<String>, Option<i64>, Option<i64>, Option<i64>, Option<String>, bool);
+    let db = f.history.db().unwrap();
+    let mut rows = db.prepare(
+        "SELECT bot,asked_ms,eligible,hard_brake_blocked,fallback_reason,fallback_ms,fallback_msg_id,resolved_by_jarvis_ms,choice,jarvis_escalated
+         FROM bot_card_fallbacks ORDER BY card").unwrap();
+    let rows: Vec<Row> = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))
+        .unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(rows, [
+        ("infra-id".into(), NOON, true, false, Some("timeout".into()), Some(NOON + 10 * MINUTE), Some(ask), Some(NOON + 12 * MINUTE), Some("Merge it".into()), false),
+        ("shop-id".into(), NOON, false, true, None, None, None, None, None, false),
+    ]);
+    // The table itself refuses a hard-brake card that was put to the main bot.
+    assert!(db.execute("UPDATE bot_card_fallbacks SET fallback_ms=1 WHERE bot='shop-id'", []).is_err());
+}
+
+#[test]
+fn only_an_app_or_a_browser_counts_as_the_person() {
+    let presence = Presence(AtomicI64::new(NOON));
+    let headers = |name: &'static str| {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(name, "1".parse().unwrap());
+        headers
+    };
+    presence.seen(&headers("user-agent"), NOON + HOUR);
+    assert_eq!(presence.last_ms(), NOON);
+    presence.seen(&headers("x-swarmhub-app"), NOON + HOUR);
+    assert_eq!(presence.last_ms(), NOON + HOUR);
+    presence.seen(&headers("sec-fetch-mode"), NOON + MINUTE);
+    assert_eq!(presence.last_ms(), NOON + HOUR, "never backwards");
+}
