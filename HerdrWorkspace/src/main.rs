@@ -246,6 +246,22 @@ impl Workspace {
         }
     }
 
+    /// Stages a file for a terminal on its owning backend (Holder or Core). Core knows no holder session.
+    pub(crate) async fn stage_file(
+        &self,
+        agent: &core::Terminal,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<core::StagedFile, Failure> {
+        if agent.is_holder()
+            || sessions::is_holder_session(&self.history, &agent.address, agent.created_ms).await
+        {
+            sessions::holder_for(&self.history).stage(agent, name, bytes).await
+        } else {
+            self.core.stage(agent, name, bytes).await
+        }
+    }
+
     /// Ends a terminal on its owning backend (Holder or Core).
     pub(crate) async fn end_agent(
         &self,
@@ -3051,6 +3067,7 @@ async fn launch_agent(
         }
         gemini_agent::startup::watch(&w.core, w.history.file(), &key, &template);
         let session_backend_policy = route.backend;
+        let template_command = template.command.clone();
         let launch_source = if let Some(role) = reviewed.clone() {
             core::LaunchSource::Reviewed { role, task: (!body.warm).then_some(message) }
         } else if api_first_task {
@@ -3087,6 +3104,7 @@ async fn launch_agent(
                     owner.as_deref(),
                     body.name,
                     launch_source,
+                    &template_command,
                     launch_env,
                 )
                 .await
@@ -3416,8 +3434,7 @@ async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, tex
             return Err(CHANGED);
         }
         let staged = w
-            .core
-            .stage(agent, &file.name, &file.data)
+            .stage_file(agent, &file.name, &file.data)
             .await
             .map_err(|_| STAGING)?;
         if staged.bytes != file.data.len()
@@ -3434,7 +3451,7 @@ async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, tex
         if w.core.identify().await?.core.id != core_id {
             return Err(CHANGED);
         }
-        let current = w.core.agent(&agent.address, agent.created_ms).await?;
+        let current = w.refresh_agent(agent).await?;
         current.require_live()?;
         if current.launch_key() != agent.launch_key() {
             return Err(CHANGED);
@@ -5056,7 +5073,7 @@ async fn attach_file(
     if !hello.supports("terminal.put") {
         return Err(Failure::Input("This Herdr Core does not support file staging.").into());
     }
-    let terminal = w.core.agent(&id, created).await?;
+    let terminal = w.agent(&id, created).await?;
     stage_attachment(w, terminal, hello.core.id, query.name, body).await
 }
 
@@ -5068,7 +5085,7 @@ async fn stage_attachment(
     body: Bytes,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let transfer = tokio::spawn(async move {
-        let file = w.core.stage_file(&terminal, &name, &body).await?;
+        let file = w.stage_file(&terminal, &name, &body).await?;
         let recorded = w
             .history
             .record_attachment(&core_id, &terminal, &name, &file.path)
@@ -7300,5 +7317,197 @@ Started background server.\n\
         );
 
         server.abort();
+    }
+}
+
+/// Files go to the backend that runs the session.
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+    use crate::{
+        core::Terminal,
+        holder::{
+            auth::bind_private_socket,
+            protocol::SessionMode,
+            server::{HolderConfig, HolderServer},
+        },
+        sessions::holder::{HolderBackend, set_holder_for_test},
+    };
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+        sync::watch,
+    };
+
+    /// A Core that runs `on_core`, and a holder that runs `on_holder`, which this Core does not know.
+    pub(super) struct Desk {
+        pub(super) w: Workspace,
+        pub(super) on_core: Terminal,
+        pub(super) on_holder: Terminal,
+        /// The names of the files that Core was asked to stage.
+        pub(super) puts: Arc<Mutex<Vec<String>>>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+        _stop: watch::Sender<bool>,
+        _dirs: [tempfile::TempDir; 2],
+    }
+
+    impl Desk {
+        /// Ends the holder's program, which would outlive the test.
+        pub(super) async fn close(&self) {
+            let _ = self.w.end_agent(&self.on_holder).await;
+        }
+    }
+
+    impl Drop for Desk {
+        fn drop(&mut self) {
+            self.tasks.iter().for_each(|task| task.abort());
+        }
+    }
+
+    fn fake_core(
+        socket: &std::path::Path,
+        terminal: serde_json::Value,
+        puts: Arc<Mutex<Vec<String>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (terminal, puts) = (terminal.clone(), puts.clone());
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let params = &req["params"];
+                        let known = params["terminal"] == terminal["address"];
+                        let result = match req["method"].as_str().unwrap_or("") {
+                            "hello" => Some(json!({"generation":1,"version":"test","core":{"id":"core"},"methods":[
+                                "templates.list","terminal.get","terminal.list","terminal.run","terminal.read",
+                                "terminal.send","terminal.interrupt","terminal.kill","terminal.put"]})),
+                            "terminal.get" if known => Some(terminal.clone()),
+                            "terminal.put" if known => {
+                                let name = params["name"].as_str().unwrap().to_owned();
+                                let path = format!("/core/{name}");
+                                puts.lock().unwrap().push(name);
+                                // Every file in these tests has five bytes.
+                                Some(json!({"path": path, "bytes": 5}))
+                            }
+                            _ => None,
+                        };
+                        let reply = match result {
+                            Some(result) => json!({"jsonrpc":"2.0","id":req["id"],"result":result}),
+                            None => json!({"jsonrpc":"2.0","id":req["id"],"error":{
+                                "code":-32000,"message":"terminal not found","data":{"kind":"not_found"}}}),
+                        };
+                        let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
+                    }
+                });
+            }
+        })
+    }
+
+    pub(super) async fn desk() -> Desk {
+        // A socket path has to be short.
+        let hdir = tempfile::Builder::new().prefix("shld-put-").tempdir_in("/tmp").unwrap();
+        let hsock = hdir.path().join("st").join("h.sock");
+        let hlistener = bind_private_socket(&hsock).unwrap();
+        let server = HolderServer::new(HolderConfig::default()).unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let mut tasks = vec![tokio::spawn(async move {
+            let _ = server.serve(hlistener, stopped).await;
+        })];
+
+        let (scratch, history) = bots::testing::journal(&["Builder"]);
+        let key = bots::testing::session(&history, "Builder", "t1");
+        let terminal = json!({
+            "address": "t1", "created_ms": 42, "name": bots::testing::bot(&history, "Builder").agent_name,
+            "state": "live", "template": "fixture", "status": {"state": "idle"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let puts = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("core.sock");
+        tasks.push(fake_core(&socket, terminal.clone(), puts.clone()));
+
+        let holder = HolderBackend::new(hsock, 1, "ws-put", Some(history.clone()));
+        set_holder_for_test(&history, holder.clone());
+        let on_holder = holder
+            .spawn_direct(
+                "kept".into(),
+                "lk-put".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), "sleep 60".into()],
+                None,
+                BTreeMap::new(),
+                SessionMode::Pipe,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        Desk {
+            w: super::steer_turn_tests::test_workspace(socket, history),
+            on_core: serde_json::from_value(terminal).unwrap(),
+            on_holder,
+            puts,
+            tasks,
+            _stop: stop,
+            _dirs: [hdir, scratch],
+        }
+    }
+
+    fn upload(name: &str, data: &'static [u8]) -> groups::Upload {
+        groups::Upload { name: name.into(), data: Bytes::from_static(data) }
+    }
+
+    /// The paths that a message gives the agent.
+    fn paths(message: &str) -> Vec<String> {
+        let files: Vec<serde_json::Value> = serde_json::from_str(message.lines().last().unwrap()).unwrap();
+        files.iter().map(|file| file["path"].as_str().unwrap().to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_message_are_staged_where_its_session_runs() {
+        let desk = desk().await;
+        let files = [upload("image.png", b"first"), upload("image.png", b"other")];
+
+        let message = stage_message(&desk.w, &desk.on_holder, "core", "Look at these.", &files).await.unwrap();
+        let staged: Vec<_> = paths(&message).iter().map(|path| std::fs::read(path).unwrap()).collect();
+        assert_eq!(staged, [b"first".to_vec(), b"other".to_vec()], "each file keeps its own path");
+        assert!(desk.puts.lock().unwrap().is_empty(), "Core was given the files of a holder session");
+
+        let message = stage_message(&desk.w, &desk.on_core, "core", "Look at this.", &files[..1]).await.unwrap();
+        assert_eq!(paths(&message), ["/core/image.png"]);
+        assert_eq!(*desk.puts.lock().unwrap(), ["image.png"]);
+        desk.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_staged_where_its_session_runs() {
+        let desk = desk().await;
+        let attach = async |agent: &Terminal| {
+            let reply = attach_file(
+                State(desk.w.clone()),
+                Path((agent.address.clone(), agent.created_ms)),
+                Query(AttachmentQuery { name: "note.txt".into() }),
+                Bytes::from_static(b"hello"),
+            )
+            .await
+            .unwrap()
+            .into_response();
+            assert_eq!(reply.status(), StatusCode::CREATED);
+            let body = axum::body::to_bytes(reply.into_body(), 64 * 1024).await.unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(saved["bytes"], 5);
+            saved["path"].as_str().unwrap().to_owned()
+        };
+
+        assert_eq!(std::fs::read(attach(&desk.on_holder).await).unwrap(), b"hello");
+        assert!(desk.puts.lock().unwrap().is_empty(), "Core was given the file of a holder session");
+        assert_eq!(attach(&desk.on_core).await, "/core/note.txt");
+        assert_eq!(*desk.puts.lock().unwrap(), ["note.txt"]);
+        desk.close().await;
     }
 }

@@ -14155,6 +14155,7 @@ Done — finished background check-in.\n\
     #[tokio::test]
     async fn launch_agent_reaps_abandoned_session_or_blocks_until_gone() {
         use crate::{
+            dispatch::structured,
             holder::{
                 auth::bind_private_socket,
                 protocol::SessionMode,
@@ -14187,6 +14188,7 @@ Done — finished background check-in.\n\
             )
             .unwrap();
             set_bot_session_backend(&db, &bot_a.id, SessionBackendKind::Holder, true).unwrap();
+            structured::set_bot_transport(&db, &bot_a.id, "agy_acp").unwrap();
         }
         let bot_a = testing::bot(&history, "BotA");
 
@@ -14229,6 +14231,21 @@ Done — finished background check-in.\n\
         let core_sock = scratch.path().join("core.sock");
         let core_srv = spawn_holder_test_core(core_sock.clone());
         let w = test_workspace(&history, core_sock);
+        // The wrapper of each new session reports where it listens. Nothing is sent to it here.
+        let hist_pub = history.clone();
+        let endpoint = scratch.path().join("provider.sock");
+        let pub_task = tokio::spawn(async move {
+            loop {
+                if let Ok(db) = hist_pub.db() {
+                    let _ = db.execute(
+                        "UPDATE structured_launches SET endpoint=?1, provider_session='sess'
+                         WHERE endpoint IS NULL",
+                        params![endpoint.to_string_lossy().as_ref()],
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
 
         // 1. Live abandoned session is ended before launch, entry cleared, OtherBot preserved.
         let payload = serde_json::json!({
@@ -14328,6 +14345,7 @@ Done — finished background check-in.\n\
             .unwrap();
         assert_eq!(still_there.as_deref(), Some(stuck_payload.as_str()));
 
+        pub_task.abort();
         let _ = backend.end_session(&other_term).await;
         core_srv.abort();
         let _ = htx.send(true);

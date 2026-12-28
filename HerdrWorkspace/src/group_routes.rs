@@ -434,6 +434,8 @@ async fn deliver(
     quote: Option<&Quote>,
 ) -> Result<crate::core::Delivery, SendError> {
     let target = &delivery.target;
+    // Core only, so a holder session is reported as not sent: its transport delivers by journal task, which a
+    // group message does not have. Asking the holder here would turn that into "unconfirmed".
     let agent = match w.core.agent(&target.address, target.created_ms).await {
         Err(Failure::Rejected(kind, _)) if kind == "not_found" => {
             return Err(Failure::Missing.into());
@@ -453,7 +455,6 @@ async fn deliver(
             ))
         };
         let staged = w
-            .core
             .stage_file(&agent, &file.name, &file.data)
             .await
             .map_err(|_| error())?;
@@ -581,4 +582,44 @@ async fn outbound_text_review(
     crate::outbound::attach_review(&tx, group, review.answer, &review.park)?;
     tx.commit()?;
     Ok(Json(json!({"recorded": true})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::staging_tests::{Desk, desk};
+
+    async fn send_file(desk: &Desk, agent: &Terminal) -> Result<crate::core::Delivery, SendError> {
+        let delivery = Delivery {
+            id: 1,
+            target: Target { address: agent.address.clone(), created_ms: agent.created_ms },
+            name: "Builder".into(),
+            token: "token".into(),
+            launch_key: agent.launch_key().unwrap().into(),
+            context: String::new(),
+        };
+        let files = [Upload { name: "plan.txt".into(), data: "hello".into() }];
+        let group = PromptGroup { name: "Team".into(), candidates: vec![] };
+        deliver(&desk.w, &delivery, &files, "/usr/bin/swarmhub-herdr", &group, "Read it.", None).await
+    }
+
+    #[tokio::test]
+    async fn a_group_file_goes_to_core_and_a_holder_session_is_reported_as_not_sent() {
+        let desk = desk().await;
+        let Err(SendError::Core(error)) = send_file(&desk, &desk.on_holder).await else {
+            panic!("a holder session cannot take a group message");
+        };
+        assert!(matches!(error, Failure::Missing));
+        assert!(matches!(delivery_failure(&error).0, crate::history::State::NotSent));
+        assert!(desk.puts.lock().unwrap().is_empty());
+
+        // This Core takes the file. What it says to the message itself does not matter here.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            send_file(&desk, &desk.on_core),
+        )
+        .await;
+        assert_eq!(*desk.puts.lock().unwrap(), ["plan.txt"]);
+        desk.close().await;
+    }
 }
