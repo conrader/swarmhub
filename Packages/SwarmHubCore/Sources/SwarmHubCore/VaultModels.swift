@@ -388,8 +388,8 @@ public struct VaultPurchase: Codable, Sendable, Equatable {
         description = try c.decodeWire(String.self, "description")
         brand = try c.decodeWire(String.self, "brand")
         last4 = try c.decodeWire(String.self, "last4")
-        pageOrigin = try c.decodeWire(String.self, "page_origin", "pageOrigin")
-        frameOrigins = try c.decodeWire([String].self, "frame_origins", "frameOrigins")
+        pageOrigin = try c.decodeWire(String.self, "page_origin", camel: "pageOrigin")
+        frameOrigins = try c.decodeWire([String].self, "frame_origins", camel: "frameOrigins")
     }
 
     public var total: String { "\(amount) \(currency)" }
