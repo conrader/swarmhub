@@ -16,6 +16,9 @@ const STALE_HELPER_SWEEP_STATE_KEY: &str = "sweep:stale_helper_in_review_ms";
 pub(crate) const ABSORBED_BY_PARENT_REASON: &str = "absorbed by parent";
 pub(crate) const CLEANUP_HELPER_BATCH: &str = "cleanup_helper_in_review_v1";
 const SWEEP_HELPER_BATCH: &str = "sweep_48h_helper_in_review";
+/// A failed helper Todo nobody changed for this long is closed, except a failed review.
+const FAILED_HELPER_KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+const SWEEP_FAILED_HELPER_BATCH: &str = "sweep_7d_failed_helper";
 const ROLLUP_DETAIL_SUFFIX: &str =
     "; start with security, payments and production; reopen what is still broken";
 const CLEANUP_SETTLE_MS: i64 = 60_000;
@@ -2781,8 +2784,8 @@ fn apply_helper_in_review_rows(
             db.execute(
                 "UPDATE bot_todos
                  SET status = ?2, detail = ?3, updated_ms = ?4
-                 WHERE id = ?1 AND status = 'in_review' AND updated_ms = ?5",
-                params![row.id, new_status, new_detail, now_ms, row.updated_ms],
+                 WHERE id = ?1 AND status = ?6 AND updated_ms = ?5",
+                params![row.id, new_status, new_detail, now_ms, row.updated_ms, row.status],
             )?
         };
         if updated > 0 {
@@ -2809,6 +2812,7 @@ fn apply_helper_in_review_rows(
 ///
 /// Results the parent never answered within 48 h go into one passive queued Todo per bot
 /// (`sweep_leftovers`); with a `CONCERNS` or `FAIL` verdict they stay `in_review`.
+/// Failed helper Todos close after 7 days (`sweep_failed_helpers`).
 /// Records audit/undo metadata in `bot_todo_status_cleanups` via `INSERT OR IGNORE` so a second
 /// run never overwrites saved old values.
 pub(crate) fn sweep_stale_helper_in_review(
@@ -2832,12 +2836,69 @@ pub(crate) fn sweep_stale_helper_in_review(
     // All or nothing, also when the caller has no transaction open.
     db.execute_batch("SAVEPOINT helper_sweep")?;
     let swept = apply_helper_in_review_rows(db, &rows, SWEEP_HELPER_BATCH, now_ms, true)
-        .and_then(|(changed, _)| Ok(changed + sweep_leftovers(db, rows, cutoff, now_ms)?));
+        .and_then(|(changed, _)| Ok(changed + sweep_leftovers(db, rows, cutoff, now_ms)?))
+        .and_then(|changed| Ok(changed + sweep_failed_helpers(db, now_ms)?));
     if swept.is_err() {
         db.execute_batch("ROLLBACK TO helper_sweep")?;
     }
     db.execute_batch("RELEASE helper_sweep")?;
     swept
+}
+
+/// Dismisses failed helper Todos that nobody changed for `FAILED_HELPER_KEEP_MS` and keeps why they failed in the
+/// detail. Nothing else closes them. These stay:
+/// - a failed review, because its findings are still open;
+/// - one that another open Todo waits for, because dismissing it would start that Todo;
+/// - one that another cleanup batch tracks, because its saved old values belong to that batch's undo.
+///
+/// Unlike the `in_review` sweep this also takes Todos from before `bot_todo_sweep_start`: they have no result to lose.
+fn sweep_failed_helpers(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+    let candidates = db
+        .prepare_cached(
+            "SELECT t.id, t.bot, t.helper_launch, t.detail, t.updated_ms, t.completed_ms, t.parent_id
+             FROM bot_todos t
+             WHERE t.source = 'helper' AND t.status = 'failed' AND t.updated_ms <= ?1
+               AND NOT EXISTS (SELECT 1 FROM bot_todo_status_cleanups c WHERE c.todo_id = t.id)
+               AND NOT EXISTS (SELECT 1 FROM bot_todo_deps d JOIN bot_todos w ON w.id = d.todo_id
+                               WHERE d.depends_on_id = t.id AND w.status NOT IN ('done', 'dismissed'))
+             ORDER BY t.id",
+        )?
+        .query_map([now_ms.saturating_sub(FAILED_HELPER_KEEP_MS)], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows = Vec::new();
+    for (id, bot, launch, detail, updated_ms, completed_ms, parent_id) in candidates {
+        // 0 is no launch, so only the detail counts then.
+        let verdict = stored_helper_review_verdict(db, launch.unwrap_or(0), detail.as_deref())?;
+        if verdict == Some(ReviewVerdict::Fail) {
+            continue;
+        }
+        let why = detail.as_deref().map(str::trim).filter(|why| !why.is_empty()).unwrap_or("no reason recorded");
+        let closed = collapse_line(&format!("Failed, closed by age after 7 days: {why}"), DETAIL_MAX_CHARS);
+        rows.push(HelperInReviewRow {
+            id,
+            bot,
+            status: "failed".to_owned(),
+            detail,
+            updated_ms,
+            completed_ms,
+            parent_id,
+            delivered_ms: None,
+            verdict,
+            outcome: HelperInReviewOutcome::DismissByAge { reason: "failed_helper", detail: closed },
+        });
+    }
+    // Old failures are no news: they do not wake the bot.
+    Ok(apply_helper_in_review_rows(db, &rows, SWEEP_FAILED_HELPER_BATCH, now_ms, false)?.0)
 }
 
 /// Dry-run classification for the standalone one-time cleanup command (read-only).
@@ -10902,6 +10963,67 @@ mod tests {
         assert_eq!(sweep_stale_helper_in_review(&db, LEFTOVER_NOW).unwrap(), 2);
         let detail = open_local(&db, "alpha", 9).unwrap()[0].detail.clone().unwrap();
         assert!(detail.ends_with("NAME`: easy-1 (older one, #todo-701), easy-1"), "{detail}");
+    }
+
+    #[test]
+    fn sweep_dismisses_failed_helper_todos_after_seven_days_but_never_a_failed_review() {
+        let (_dir, history) = setup();
+        let old = LEFTOVER_NOW - FAILED_HELPER_KEEP_MS;
+        {
+            let db = history.db().unwrap();
+            // The start mark of the in_review sweep does not hold these back.
+            db.execute("UPDATE bot_todo_sweep_start SET after_todo_id = 10000", []).unwrap();
+            for id in 901..=907 {
+                seed_leftover(&db, id, "alpha", old);
+            }
+            // Its review said FAIL, and the reason it failed for later does not repeat that.
+            seed_helper_review_case(
+                &db, 908, 908, 10_908, "alpha", "Failed by its review", "Timed out after 30m without answering",
+                old, old, Some("FAIL\nBroken."),
+            );
+            db.execute("UPDATE bot_todos SET status = 'failed', detail = 'Timed out after 30m without answering'", [])
+                .unwrap();
+            for sql in [
+                "UPDATE bot_todos SET detail = NULL WHERE id = 902".to_owned(),
+                format!("UPDATE bot_todos SET detail = '{REVIEW_FAIL_DETAIL}' WHERE id = 903"),
+                format!("UPDATE bot_todos SET updated_ms = {} WHERE id = 904", old + 1),
+                "UPDATE bot_todos SET source = 'bot', helper_launch = NULL WHERE id = 905".to_owned(),
+                "INSERT INTO bot_todos(id,bot,title,status,source,created_ms,updated_ms)
+                 VALUES(950,'alpha','Waits for 906','queued','bot',1,1)".to_owned(),
+                "INSERT INTO bot_todo_deps(todo_id,depends_on_id) VALUES(950,906)".to_owned(),
+                "INSERT INTO bot_todo_status_cleanups VALUES(907,'other','in_review','in_progress',NULL,1,NULL,'r',2)".to_owned(),
+            ] {
+                assert_eq!(db.execute(&sql, []).unwrap(), 1, "{sql}");
+            }
+        }
+        let progress_before = progress(&history.db().unwrap(), "alpha").unwrap();
+        let _ = tick(&history, LEFTOVER_NOW);
+        let db = history.db().unwrap();
+        let why = "Timed out after 30m without answering";
+        assert_eq!(
+            todo_state(&db, 901),
+            ("dismissed".into(), Some(format!("Failed, closed by age after 7 days: {why}")), LEFTOVER_NOW)
+        );
+        assert_eq!(
+            todo_state(&db, 902).1.as_deref(),
+            Some("Failed, closed by age after 7 days: no reason recorded")
+        );
+        for (id, stays) in [
+            (903, "a failed review"), (904, "younger than 7 days"), (905, "a Todo of the bot itself"),
+            (906, "another Todo waits for it"), (907, "tracked by another batch"), (908, "a failed chained review"),
+        ] {
+            assert_eq!(todo_state(&db, id).0, "failed", "{stays}");
+        }
+        assert_eq!(progress(&db, "alpha").unwrap(), progress_before, "closing by age is no progress of the bot");
+        let reason: String = db
+            .query_row("SELECT reason FROM bot_todo_status_cleanups WHERE todo_id = 901", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reason, "dismissed by age (failed_helper)");
+
+        assert_eq!(sweep_stale_helper_in_review(&db, LEFTOVER_NOW).unwrap(), 0, "a second run changes nothing");
+        let undone = cleanup_helper_in_review_undo(&db, SWEEP_FAILED_HELPER_BATCH).unwrap();
+        assert_eq!(undone, HelperCleanupUndoResult { restored: 2, removed_added: 0, kept_added: 0 });
+        assert_eq!(todo_state(&db, 901), ("failed".into(), Some(why.into()), old));
     }
 
     #[test]
