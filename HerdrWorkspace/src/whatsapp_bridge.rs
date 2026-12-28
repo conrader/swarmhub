@@ -863,7 +863,7 @@ impl BridgeManager {
                 // Nothing to reconnect with: it waits for "Link again", and does not start pairing by itself.
                 if let Ok(db) = self.history.db() {
                     let _ = db.execute(
-                        "UPDATE whatsapp_accounts SET status=CASE WHEN jid IS NULL THEN 'disconnected' ELSE ?2 END WHERE id=?1",
+                        "UPDATE whatsapp_accounts SET status=CASE WHEN jid IS NULL THEN 'disconnected' ELSE ?2 END, linked_ms=NULL WHERE id=?1",
                         params![id, RELINK_REQUIRED],
                     );
                 }
@@ -873,6 +873,10 @@ impl BridgeManager {
                 let _ = self.connect(&id);
             }
         }
+    }
+
+    pub(crate) fn has_linked_creds(&self, account_id: &str) -> bool {
+        has_linked_creds(&self.auth_dir(account_id))
     }
 
     pub(crate) fn connect(self: &Arc<Self>, account_id: &str) -> Result<(), String> {
@@ -1133,6 +1137,9 @@ impl BridgeManager {
                 None => RELINK_MESSAGE.to_owned(),
             };
             self.accounts.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+            if let Ok(db) = self.history.db() {
+                let _ = db.execute("UPDATE whatsapp_accounts SET linked_ms=NULL WHERE id=?1", [id]);
+            }
             self.persist_status(id, RELINK_REQUIRED, Some(&message), now());
             return if failed { Err(CLEANUP_FAILED.into()) } else { Ok(()) };
         }

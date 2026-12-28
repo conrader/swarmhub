@@ -2537,7 +2537,7 @@ pub(crate) fn set_config(
     if let Err(why) = validate_config_for_kind(&t.source_kind, config) {
         return Ok(Err(why));
     }
-    if config.get(DIRECT) != t.config.get(DIRECT) {
+    if config_direct(&t.config) || config_direct(config) {
         return Ok(Err(DIRECT_ONLY_SERVER.into()));
     }
     let config_json = serde_json::to_string(config).unwrap_or_else(|_| "{}".into());

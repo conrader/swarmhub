@@ -306,6 +306,22 @@ pub(crate) fn admit(
     let allowed = match &contact {
         Some(contact) => {
             // Learn the other name of someone known by one: WhatsApp moves chats from the phone number to the id.
+            // Remove any lower-precedence duplicate row holding the learned alias so the winning row keeps both.
+            let rank = |s: &str| match s {
+                "blocked" => 3,
+                "approved" => 2,
+                _ => 1,
+            };
+            if (contact.phone.is_none() && who.phone.is_some()) || (contact.lid.is_none() && who.lid.is_some()) {
+                let winner_rank = rank(&contact.status);
+                let _ = db.execute(
+                    "DELETE FROM whatsapp_account_contacts
+                     WHERE account_id=?1 AND id!=?2
+                       AND ((?3 IS NOT NULL AND phone=?3) OR (?4 IS NOT NULL AND lid=?4))
+                       AND (CASE status WHEN 'blocked' THEN 3 WHEN 'approved' THEN 2 ELSE 1 END) <= ?5",
+                    params![account_id, contact.id, who.phone, who.lid, winner_rank],
+                );
+            }
             db.execute(
                 "UPDATE OR IGNORE whatsapp_account_contacts SET phone=coalesce(phone,?2), lid=coalesce(lid,?3)
                  WHERE id=?1 AND ((phone IS NULL AND ?2 IS NOT NULL) OR (lid IS NULL AND ?3 IS NOT NULL))",
@@ -663,7 +679,15 @@ async fn relink_http(State(w): State<Workspace>, Path(id): Path<String>, body: O
     let started = match phone.as_deref() {
         Some(phone) => start_pairing_code(&w, &id, Some(phone)),
         None => known_account(&w, &id).and_then(|()| {
-            manager_for(&w.history).connect(&id).map_err(|why| (StatusCode::CONFLICT, why))?;
+            let mgr = manager_for(&w.history);
+            let status: Option<String> = w.history.db().map_err(|_| no_history())?
+                .query_row("SELECT status FROM whatsapp_accounts WHERE id=?1", [&id], |r| r.get(0))
+                .optional()
+                .map_err(broken)?;
+            if status.as_deref() != Some(RELINK_REQUIRED) && mgr.has_linked_creds(&id) {
+                return Err((StatusCode::CONFLICT, "This WhatsApp account is already linked.".to_owned()));
+            }
+            mgr.connect(&id).map_err(|why| (StatusCode::CONFLICT, why))?;
             Ok(json!({ "account_id": id, "status": "pairing" }))
         }),
     };
