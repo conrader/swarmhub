@@ -130,7 +130,7 @@ A reply can use these Markdown conventions. The app draws them as cards; elsewhe
 
 Use **Other** to write your own answer. Unanswered Yes/No questions on finished replies stay available when you return to a chat. Answering an older card quotes the question and sends the reply to its author. Other choices are active only on the latest finished reply.
 
-When asking for approval before sending an email or outbound message, Herdr bots use a `draft` fence. The `channel:` line can name a service such as Email, WhatsApp, or Slack. The bot handles delivery after you click **Send**.
+When asking for approval before sending an email or outbound message, Herdr bots use a `draft` fence. The `channel:` line can name a service such as Email, WhatsApp, or Slack. The bot handles delivery after you click **Send**. A WhatsApp draft with a file ends with a line such as `[document: offer.pdf, 1.2 MB]`. You can edit the text above it; without that line nothing is sent.
 
 A fenced block with info string `swarmhub` is how a bot's agent asks the app for something: a new bot (`create_bot`, `request_bot`, `decline_bot`), a message to another bot (`message_bot`), an addition to "About you" (`about_you`), or another AI and model for several bots (`set_model`, from the main bot only). The chat never draws the block. It shows one plain line under the reply, such as "Suggested a new bot: Legal"; **Copy original** in that line's context menu copies the block. The blocks are described in [Architecture](architecture.md#bots-the-main-bot-and-helpers).
 

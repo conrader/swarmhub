@@ -1,12 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import {
+  buildMediaDescriptor,
   buildSendMessageContent,
   createBridgeController,
+  createTaskQueue,
+  executeDownloadCommand,
   executeSendCommand,
+  extractMediaInfo,
   normalizeChatName,
   parseArgs,
 } from "./worker.mjs";
@@ -581,4 +587,299 @@ test("executeSendCommand sends PDF documents, images, captions, and @lid/@g.us J
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+const MEDIA_KEY = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
+const IMAGE_BYTES = Buffer.from("synthetic image bytes");
+const IMAGE_SHA256 = crypto.createHash("sha256").update(IMAGE_BYTES).digest();
+
+function imageMessage(extra = {}) {
+  return {
+    imageMessage: {
+      url: "https://mmg.whatsapp.net/v/t62/x?oh=1",
+      directPath: "/v/t62/x?oh=1",
+      mediaKey: MEDIA_KEY,
+      fileSha256: IMAGE_SHA256,
+      fileLength: { toNumber: () => IMAGE_BYTES.length },
+      mimetype: "image/jpeg",
+      ...extra,
+    },
+  };
+}
+
+test("extractMediaInfo keeps the least a later download needs, and only WhatsApp's own host", () => {
+  const image = extractMediaInfo(imageMessage());
+  assert.equal(image.kind, "image");
+  assert.equal(image.file_size, IMAGE_BYTES.length);
+  assert.deepEqual(image.descriptor, {
+    message_type: "imageMessage",
+    url: "https://mmg.whatsapp.net/v/t62/x?oh=1",
+    direct_path: "/v/t62/x?oh=1",
+    media_key: MEDIA_KEY.toString("base64"),
+    file_sha256: IMAGE_SHA256.toString("base64"),
+    file_enc_sha256: null,
+    file_length: IMAGE_BYTES.length,
+    mimetype: "image/jpeg",
+  });
+
+  const voice = extractMediaInfo({
+    audioMessage: { directPath: "/v/a", mediaKey: MEDIA_KEY, ptt: true, mimetype: "audio/ogg; codecs=opus" },
+  });
+  assert.equal(voice.kind, "voice");
+  assert.equal(voice.is_voice, true);
+  const document = extractMediaInfo({
+    documentWithCaptionMessage: {
+      message: { documentMessage: { directPath: "/v/d", mediaKey: MEDIA_KEY, fileName: "a\nb.pdf" } },
+    },
+  });
+  assert.equal(document.kind, "document");
+  assert.equal(document.file_name, "ab.pdf");
+
+  // The sender picks the address: any other host or protocol-relative path is dropped.
+  for (const [url, directPath] of [
+    ["https://evil.example/x", undefined],
+    ["https://mmg.whatsapp.net.evil.example/x", "@evil.example/x"],
+    ["https://mmg.whatsapp.net@127.0.0.1:8080/x", "//evil.example/x"],
+    [undefined, "/\\evil.example/x"],
+    ["http://mmg.whatsapp.net/x", ""],
+  ]) {
+    assert.equal(buildMediaDescriptor("imageMessage", { url, directPath, mediaKey: MEDIA_KEY }), null);
+  }
+  assert.equal(buildMediaDescriptor("imageMessage", { directPath: "/v/x" }), null);
+
+  // A view-once file is named but cannot be downloaded.
+  for (const once of [
+    { viewOnceMessage: { message: imageMessage() } },
+    { viewOnceMessageV2: { message: imageMessage() } },
+    imageMessage({ viewOnce: true }),
+  ]) {
+    const info = extractMediaInfo(once);
+    assert.equal(info.kind, "image");
+    assert.equal(info.descriptor, null);
+  }
+  assert.equal(extractMediaInfo({ conversation: "Hello" }), null);
+  assert.equal(extractMediaInfo(null), null);
+});
+
+function downloadFixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-media-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dest = path.join(dir, "M1_image.jpg");
+  const run = async (options, cmd = {}) => {
+    const events = [];
+    await executeDownloadCommand(
+      {
+        cmd: "download_media",
+        req_id: "r1",
+        chat_jid: "120363000000000300@g.us",
+        message_id: "M1",
+        from_me: false,
+        participant: "15550300002@s.whatsapp.net",
+        descriptor: extractMediaInfo(imageMessage()).descriptor,
+        dest_path: dest,
+        max_bytes: 1024,
+        ...cmd,
+      },
+      { sock: {}, emit: (event) => events.push(event), ...options },
+    );
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, "media_result");
+    assert.equal(events[0].req_id, "r1");
+    return events[0];
+  };
+  return { dir, dest, run };
+}
+
+test("executeDownloadCommand writes a private file and reports its size", async (t) => {
+  const { dir, dest, run } = downloadFixture(t);
+  let asked = null;
+  const result = await run({
+    downloadMediaMessage: async (message, type) => {
+      asked = { message, type };
+      return Readable.from([IMAGE_BYTES.subarray(0, 5), IMAGE_BYTES.subarray(5)]);
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.file_size, IMAGE_BYTES.length);
+  assert.equal(result.descriptor, null);
+  assert.deepEqual(fs.readFileSync(dest), IMAGE_BYTES);
+  assert.equal(fs.statSync(dest).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readdirSync(dir), ["M1_image.jpg"]);
+  assert.equal(asked.type, "stream");
+  assert.deepEqual(asked.message.key, {
+    remoteJid: "120363000000000300@g.us",
+    id: "M1",
+    fromMe: false,
+    participant: "15550300002@s.whatsapp.net",
+  });
+  assert.deepEqual(asked.message.message.imageMessage.mediaKey, MEDIA_KEY);
+});
+
+test("executeDownloadCommand refreshes an expired link once and returns the new details", async (t) => {
+  for (const status of [403, 404, 410]) {
+    const { dest, run } = downloadFixture(t);
+    let refreshes = 0;
+    const result = await run({
+      sock: {
+        async updateMediaMessage(message) {
+          refreshes += 1;
+          message.message.imageMessage.directPath = "/v/t62/new";
+          message.message.imageMessage.url = "https://mmg.whatsapp.net/v/t62/new";
+          return message;
+        },
+      },
+      downloadMediaMessage: async (message) => {
+        if (message.message.imageMessage.directPath !== "/v/t62/new") {
+          throw Object.assign(new Error("expired"), { response: { status } });
+        }
+        return Readable.from([IMAGE_BYTES]);
+      },
+    });
+    assert.equal(result.ok, true, `${status}`);
+    assert.equal(result.descriptor.direct_path, "/v/t62/new");
+    assert.equal(refreshes, 1);
+    assert.deepEqual(fs.readFileSync(dest), IMAGE_BYTES);
+  }
+});
+
+test("executeDownloadCommand rejects malicious refreshed links before retrying download", async (t) => {
+  for (const badPatch of [
+    { url: "https://mmg.whatsapp.net.evil.example/x", directPath: ".evil.example/x" },
+    { url: "https://mmg.whatsapp.net@127.0.0.1:8080/x", directPath: "@127.0.0.1:8080/x" },
+    { url: undefined, directPath: "//evil.example/x" },
+  ]) {
+    const { dir, run } = downloadFixture(t);
+    let downloadCalls = 0;
+    const result = await run({
+      sock: {
+        async updateMediaMessage(message) {
+          return {
+            ...message,
+            message: {
+              imageMessage: {
+                ...message.message.imageMessage,
+                ...badPatch,
+              },
+            },
+          };
+        },
+      },
+      downloadMediaMessage: async () => {
+        downloadCalls += 1;
+        throw Object.assign(new Error("expired"), { response: { status: 410 } });
+      },
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /host validation/i);
+    assert.equal(downloadCalls, 1, "must not call downloadMediaMessage with unvalidated refreshed host");
+    assert.deepEqual(fs.readdirSync(dir), []);
+  }
+});
+
+test("executeDownloadCommand leaves nothing behind when it fails", async (t) => {
+  const { dir, run } = downloadFixture(t);
+  const bytes = (...chunks) => async () => Readable.from(chunks);
+  const expired = async () => {
+    throw Object.assign(new Error("expired"), { output: { statusCode: 410 } });
+  };
+  const never = () => new Promise(() => {});
+  const cases = [
+    [/byte limit/, { downloadMediaMessage: bytes(Buffer.alloc(2048)) }],
+    [/checksum/, { downloadMediaMessage: bytes(Buffer.from("other bytes")) }],
+    [/empty/, { downloadMediaMessage: bytes() }],
+    [/did not upload/, { downloadMediaMessage: expired, sock: { updateMediaMessage: never }, refreshTimeoutMs: 20 }],
+    [
+      /timed out/,
+      { downloadMediaMessage: async () => new Readable({ read() {} }), timeoutMs: 20 },
+    ],
+    [/not connected/, { downloadMediaMessage: bytes(IMAGE_BYTES), sock: null }],
+    [/dest_path/, { downloadMediaMessage: bytes(IMAGE_BYTES) }, { dest_path: "relative.jpg" }],
+    [/Incomplete/, { downloadMediaMessage: bytes(IMAGE_BYTES) }, { descriptor: { message_type: "imageMessage" } }],
+    [/Unsupported/, { downloadMediaMessage: bytes(IMAGE_BYTES) }, { descriptor: { message_type: "constructor" } }],
+  ];
+  for (const [expected, options, cmd] of cases) {
+    const result = await run(options, cmd);
+    assert.equal(result.ok, false, `${expected}`);
+    assert.match(result.error, expected);
+    assert.deepEqual(fs.readdirSync(dir), [], `${expected}`);
+  }
+});
+
+test("createTaskQueue limits parallel downloads and lets an urgent one pass", async () => {
+  const queue = createTaskQueue(1);
+  const order = [];
+  const task = (name) => async () => {
+    order.push(name);
+    if (name === "fails") throw new Error("x");
+  };
+  await Promise.all([
+    queue(task("first")),
+    queue(task("fails")),
+    queue(task("last")),
+    queue(task("urgent"), { urgent: true }),
+  ]);
+  assert.deepEqual(order, ["first", "urgent", "fails", "last"]);
+});
+
+test("messages.upsert reports a file right after its message", async () => {
+  const events = [];
+  const { sock } = makeFakeSock();
+  const controller = createBridgeController({
+    getSock: () => sock,
+    emit: (event) => events.push(event),
+    ingestGroups: true,
+  });
+  await controller.handleMessagesUpsert({
+    type: "notify",
+    messages: [
+      {
+        key: { remoteJid: "15550300002@s.whatsapp.net", id: "M1", fromMe: false },
+        messageTimestamp: 1_700_000_000,
+        pushName: "Alex",
+        message: imageMessage({ caption: "Look" }),
+      },
+      {
+        key: { remoteJid: "15550300002@s.whatsapp.net", id: "M2", fromMe: false },
+        messageTimestamp: 1_700_000_001,
+        message: { conversation: "Only text" },
+      },
+    ],
+  });
+  const seen = events.filter((event) => event.type === "message" || event.type === "media");
+  assert.deepEqual(
+    seen.map((event) => [event.type, event.id ?? event.message_id]),
+    [["message", "M1"], ["media", "M1"], ["message", "M2"]],
+  );
+  assert.equal(seen[1].chat_jid, seen[0].chat_jid);
+  assert.equal(seen[1].sender_jid, seen[0].sender_jid);
+  assert.equal(seen[1].timestamp_ms, seen[0].timestamp_ms);
+});
+
+test("buildSendMessageContent sends voice notes, audio and video natively", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-kind-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "staged.tmp");
+  fs.writeFileSync(file, "bytes");
+  const content = (extra) => buildSendMessageContent({ file_path: file, file_name: "x", ...extra });
+  assert.deepEqual(content({ media_kind: "voice", mimetype: "audio/ogg; codecs=opus" }), {
+    audio: { url: file },
+    mimetype: "audio/ogg; codecs=opus",
+    ptt: true,
+  });
+  assert.deepEqual(content({ media_kind: "audio", mimetype: "audio/mpeg" }), {
+    audio: { url: file },
+    mimetype: "audio/mpeg",
+  });
+  assert.deepEqual(content({ media_kind: "video", mimetype: "video/mp4", body: "Look" }), {
+    video: { url: file },
+    mimetype: "video/mp4",
+    caption: "Look",
+  });
+  assert.throws(() => content({ media_kind: "voice", mimetype: "audio/mpeg" }), /OGG/);
+  assert.throws(
+    () => content({ media_kind: "voice", mimetype: "audio/ogg; codecs=opus", body: "Hi" }),
+    /caption/,
+  );
+  // An older server sends no kind: a video is still a document then.
+  assert.ok(content({ mimetype: "video/mp4" }).document);
 });

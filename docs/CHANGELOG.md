@@ -6,6 +6,8 @@
 - Keeps Docker responsive on small servers while Browser Box runs: leaves CPU headroom for Docker (1.5 CPUs on a 2-CPU VM, scaling up to 4 on larger hosts; `SWARMHUB_BROWSER_CPUS` overrides it), and captures H.264 video at 20 fps instead of 60. The frame rate needs a new Browser Box image; the CPU limit takes effect immediately (#todo-14230).
 - Asks Docker once more when its info probe times out, and logs how many milliseconds it took and whether the host, the Docker daemon or the Docker runtime stood still, from a direct `/_ping` on the daemon's socket (#todo-14230).
 - Waits up to 30 s instead of 15 s for the browser tools before a bot's first message, so a bot that starts together with Browser Box has them, and logs the wait in milliseconds (#todo-14241).
+- Bots can open the images, voice notes, videos and documents people send on WhatsApp. `whatsapp_read` shows each file's local path, name, type and size, and the new `whatsapp_media` tool (`swarmhub-herdr whatsapp media CHAT_JID MESSAGE_ID`) downloads one that is not there yet. Recent files up to 10 MB are downloaded on arrival when a bot may read the chat, others up to 25 MB when a bot asks. Only bots with a read grant get them, and they are deleted with the account. View-once files are not kept, and files from before this version have to be sent again (#todo-7173).
+- WhatsApp drafts can carry a file: `whatsapp_draft` and `whatsapp_send` take `file_path`, `file_name` and `as_voice_note` (CLI: `--file`, `--filename`, `--voice-note`). The approval card names the file and its size, and exactly the copy you approved is sent. Videos and audio files now arrive as playable media instead of documents (#todo-7173).
 
 ## 0.8.262 (build 294)
 

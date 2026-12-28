@@ -32,8 +32,13 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod media;
 mod node;
 mod setup;
+
+pub(crate) use media::{
+    MediaDescriptor, MediaInfo, MediaMessage, StoredMedia, is_file_kind, load_media, store_media,
+};
 
 const WORKER_MJS: &str = include_str!("whatsapp-bridge/worker.mjs");
 const WORKER_PACKAGE_JSON: &str = include_str!("whatsapp-bridge/package.json");
@@ -93,6 +98,27 @@ pub(crate) enum WorkerEvent {
         timestamp_ms: i64,
         #[serde(default)]
         raw_json: Option<String>,
+    },
+    /// The file of a message, reported right after the message itself.
+    Media {
+        message_id: String,
+        chat_jid: String,
+        #[serde(default)]
+        sender_jid: String,
+        #[serde(default)]
+        from_me: bool,
+        #[serde(default)]
+        timestamp_ms: i64,
+        media: MediaInfo,
+    },
+    /// A download ended. `descriptor` is set when the phone had to upload the file again.
+    MediaResult {
+        req_id: String,
+        ok: bool,
+        #[serde(default)]
+        descriptor: Option<MediaDescriptor>,
+        #[serde(default)]
+        error: Option<String>,
     },
     LogoutResult { remote_unlinked: bool },
     SendResult {
@@ -159,6 +185,18 @@ pub(crate) enum WorkerCommand {
         file_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         media_kind: Option<String>,
+    },
+    DownloadMedia {
+        req_id: String,
+        chat_jid: String,
+        message_id: String,
+        from_me: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        participant: Option<String>,
+        descriptor: MediaDescriptor,
+        dest_path: String,
+        max_bytes: u64,
+        urgent: bool,
     },
     SetConfig {
         ingest_groups: bool,
@@ -294,6 +332,7 @@ pub(crate) struct BridgeManager {
     state_dir: PathBuf,
     accounts: Mutex<HashMap<String, AccountRuntime>>,
     pending_sends: Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>,
+    pending_downloads: Mutex<HashMap<String, media::PendingDownload>>,
     cached_availability: Mutex<Option<(Instant, BridgeAvailability)>>,
     factory: Arc<dyn TransportFactory>,
 }
@@ -311,6 +350,7 @@ impl BridgeManager {
             lifecycle: Mutex::new(()),
             accounts: Mutex::new(HashMap::new()),
             pending_sends: Mutex::new(HashMap::new()),
+            pending_downloads: Mutex::new(HashMap::new()),
             cached_availability: Mutex::new(None),
             factory: Arc::new(SubprocessTransportFactory::default()),
         })
@@ -329,6 +369,7 @@ impl BridgeManager {
             lifecycle: Mutex::new(()),
             accounts: Mutex::new(HashMap::new()),
             pending_sends: Mutex::new(HashMap::new()),
+            pending_downloads: Mutex::new(HashMap::new()),
             cached_availability: Mutex::new(None),
             factory,
         })
@@ -739,6 +780,7 @@ impl BridgeManager {
     /// Starts enabled accounts that already have persisted session credentials on disk.
     pub(crate) fn start_enabled_accounts(self: &Arc<Self>) {
         self.prune_stale_accounts(now(), true);
+        crate::whatsapp_integration::sweep_outbound_spool(&self.history, now());
         let Ok(db) = self.history.db() else { return };
         let Ok(mut stmt) = db.prepare(
             "SELECT id, status FROM whatsapp_accounts WHERE enabled = 1 ORDER BY created_ms ASC",
@@ -1069,6 +1111,7 @@ impl BridgeManager {
             let rt = guard.get_mut(account_id)?;
             (rt.commands.take(), rt.stop_tx.take(), rt.task.take())
         };
+        self.fail_pending_downloads(account_id);
         if let Some(tx) = cmd_tx {
             let _ = tx.send(WorkerCommand::Stop);
         }
@@ -1354,6 +1397,7 @@ impl BridgeManager {
                 }
                 rt.commands = None;
             }
+            self.fail_pending_downloads(&account_id);
 
             if logged_out {
                 return;
@@ -1484,6 +1528,9 @@ impl BridgeManager {
                         rt.state.reconnect_attempts = 0;
                     }
                 }
+                if normalized != "connected" {
+                    self.fail_pending_downloads(account_id);
+                }
                 for old_id in deduplicated_ids {
                     self.cleanup_removed_account_runtime(&old_id);
                 }
@@ -1537,6 +1584,32 @@ impl BridgeManager {
                     self.history.notify_changed();
                 }
             }
+            WorkerEvent::Media {
+                message_id,
+                chat_jid,
+                sender_jid,
+                from_me,
+                timestamp_ms,
+                media,
+            } => {
+                if !self.live_state(account_id).is_some_and(|state| state.status == "connected") {
+                    return;
+                }
+                let message = MediaMessage {
+                    id: message_id,
+                    chat_jid: chat_jid.trim().to_owned(),
+                    sender_jid,
+                    from_me,
+                    timestamp_ms: if timestamp_ms > 0 { timestamp_ms } else { at_ms },
+                };
+                self.ingest_media(account_id, &message, &media, at_ms);
+            }
+            WorkerEvent::MediaResult {
+                req_id,
+                ok,
+                descriptor,
+                error,
+            } => self.finish_download(account_id, &req_id, ok, descriptor, error, at_ms),
             WorkerEvent::SendResult {
                 req_id,
                 ok,
@@ -2299,6 +2372,7 @@ pub(crate) fn delete_account_rows_in_tx(
     close_account_draft_cards_in_tx(tx, account_id, ts, note)?;
     // Explicitly delete messages first so `whatsapp_messages_fts_ad` runs even without
     // `PRAGMA recursive_triggers = ON`.
+    tx.execute("DELETE FROM whatsapp_message_media WHERE account_id = ?1", [account_id])?;
     tx.execute("DELETE FROM whatsapp_messages WHERE account_id = ?1", [account_id])?;
     tx.execute("DELETE FROM whatsapp_chats WHERE account_id = ?1", [account_id])?;
     tx.execute("DELETE FROM whatsapp_bot_grants WHERE account_id = ?1", [account_id])?;
@@ -2311,10 +2385,13 @@ fn remove_auth_dir_and_empty_parent_paths(
     auth_dir: &Path,
     account_dir: &Path,
 ) -> std::io::Result<()> {
-    match fs::remove_dir_all(auth_dir) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+    // Downloaded files go with the credentials: their messages are deleted at the same time.
+    for dir in [auth_dir, account_dir.join("media").as_path()] {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
     }
     // Best-effort cleanup of the now-empty `<state_dir>/whatsapp/<id>` wrapper directory.
     let _ = fs::remove_dir(account_dir);
