@@ -232,3 +232,10 @@
 "Voice recording stopped when SwarmHub moved to the background." = "A gravação de voz parou quando o SwarmHub foi para o segundo plano.";
 "Voice recording stopped when you started recording in another chat." = "A gravação de voz parou quando você começou a gravar em outro chat.";
 "Recovered an unsent voice recording." = "Uma gravação de voz não enviada foi recuperada.";
+"Heartbeat" = "Heartbeat";
+"Interval" = "Intervalo";
+"The bot wakes itself and goes on with its work, day and night." = "O bot acorda sozinho e continua seu trabalho, dia e noite.";
+"Off: the main bot wakes this bot when there is work." = "Desativado: o bot principal acorda este bot quando há trabalho.";
+"Always on for the main bot. It looks after the other bots." = "Sempre ativo para o bot principal. Ele cuida dos outros bots.";
+"The heartbeat waits while this bot sleeps." = "O heartbeat espera enquanto este bot dorme.";
+"Turn on “Takes initiative” to use the heartbeat." = "Ative “Takes initiative” para usar o heartbeat.";

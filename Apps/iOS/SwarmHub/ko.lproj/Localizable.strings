@@ -232,3 +232,10 @@
 "Voice recording stopped when SwarmHub moved to the background." = "SwarmHub가 백그라운드로 이동하여 음성 녹음이 중지되었습니다.";
 "Voice recording stopped when you started recording in another chat." = "다른 채팅에서 녹음을 시작하여 음성 녹음이 중지되었습니다.";
 "Recovered an unsent voice recording." = "보내지 않은 음성 녹음을 복구했습니다.";
+"Heartbeat" = "하트비트";
+"Interval" = "간격";
+"The bot wakes itself and goes on with its work, day and night." = "봇이 밤낮으로 스스로 깨어나 작업을 이어 갑니다.";
+"Off: the main bot wakes this bot when there is work." = "꺼짐: 할 일이 있으면 메인 봇이 이 봇을 깨웁니다.";
+"Always on for the main bot. It looks after the other bots." = "메인 봇은 항상 켜져 있습니다. 다른 봇들을 돌봅니다.";
+"The heartbeat waits while this bot sleeps." = "이 봇이 잠자는 동안 하트비트는 대기합니다.";
+"Turn on “Takes initiative” to use the heartbeat." = "하트비트를 사용하려면 ‘Takes initiative’를 켜세요.";

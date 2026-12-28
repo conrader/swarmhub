@@ -19,6 +19,52 @@ struct MissionStrip: View {
     }
 }
 
+/// The bot's own timer, at the top of its mission screen: whether it wakes itself, and how often.
+struct MobileHeartbeatSection: View {
+    @Environment(MobileStore.self) private var store
+    let bot: Bot
+    let connection: UUID
+    let setting: HeartbeatSetting
+    let reload: () async -> Void
+    /// What was chosen, shown until the server answers.
+    @State private var chosen: (on: Bool, interval: Int)?
+    @State private var problem: String?
+
+    private var isOn: Bool { chosen?.on ?? setting.isOn }
+    private var interval: Int { chosen?.interval ?? setting.intervalSeconds }
+    /// The main bot has no switch above it that says what the interval is of.
+    private var rhythmTitle: LocalizedStringKey { setting.isMainBot ? "Heartbeat" : "Interval" }
+
+    var body: some View {
+        Section {
+            if !setting.isMainBot {
+                Toggle("Heartbeat", isOn: Binding(get: { isOn }, set: { save(on: $0, interval: interval) }))
+                    .accessibilityIdentifier("heartbeat.switch")
+            }
+            if isOn {
+                Picker(rhythmTitle, selection: Binding(get: { interval }, set: { save(on: true, interval: $0) })) {
+                    ForEach(setting.intervals, id: \.self) { Text(MissionPresentation.rhythm($0)).tag($0) }
+                }
+                .accessibilityIdentifier("heartbeat.interval")
+            }
+            if let problem { Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
+        } footer: {
+            Text(LocalizedStringKey(setting.captionKey))
+        }
+        .disabled(chosen != nil || setting.hold != nil)
+    }
+
+    private func save(on: Bool, interval: Int) {
+        guard chosen == nil, on != setting.isOn || interval != setting.intervalSeconds else { return }
+        chosen = (on, interval)
+        Task {
+            problem = await store.saveHeartbeat(on: on, intervalSeconds: interval, for: bot, in: connection)
+            await reload()
+            chosen = nil
+        }
+    }
+}
+
 struct MissionView: View {
     @Environment(MobileStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -37,9 +83,17 @@ struct MissionView: View {
         page?.mission.flatMap { $0.isLive ? $0 : nil }
     }
 
+    private var heartbeat: HeartbeatSetting {
+        let now = store.bots.first { $0.id == bot.id } ?? bot
+        return HeartbeatSetting(mission: page?.mission, isMainBot: now.main, isSleeping: now.sleeping, takesInitiative: now.takesInitiative)
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                if page != nil {
+                    MobileHeartbeatSection(bot: bot, connection: connection, setting: heartbeat) { await reloadAll() }
+                }
                 if let mission = page?.mission {
                     Section {
                         Text(mission.objective)

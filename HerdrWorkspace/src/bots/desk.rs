@@ -517,8 +517,8 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
         Ask::MissionSet { objective, reason, bot: target, settings } => {
             super::missions::change_by_bot(ctx, &bot, objective.as_deref(), &settings, &reason, target.as_deref())?
         }
-        Ask::MissionWake { bot: target, focus, cleanup } => {
-            super::missions::wake_by_chief(ctx, &bot, &target, focus.as_deref(), cleanup)?
+        Ask::MissionWake { bot: target, focus, cleanup, about } => {
+            super::missions::wake_by_chief(ctx, &bot, &target, focus.as_deref(), cleanup, &about)?
         }
         Ask::MissionRate { bot: target, value, reason } => {
             super::missions::rate_by_chief(ctx, &bot, &target, &value, reason.as_deref())?

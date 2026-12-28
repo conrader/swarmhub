@@ -164,6 +164,23 @@ extension AppStore {
         } catch { return Self.missionFailure(error) }
     }
 
+    func heartbeat(of bot: Bot) -> HeartbeatSetting {
+        HeartbeatSetting(mission: herdrMissions[bot.id], isMainBot: createsHerdrBots(bot),
+                         isSleeping: isSleeping(bot), takesInitiative: takesInitiative(bot))
+    }
+
+    /// Changes only when the bot wakes itself. Returns what went wrong in words, or nil.
+    func saveHeartbeat(on: Bool, intervalSeconds: Int, in bot: Bot) async -> String? {
+        let server = herdrServer(for: bot)
+        do {
+            _ = try await ensureTeam(server)
+            if let set = try await herdrClient(for: server).setHeartbeat(on: on, intervalSeconds: intervalSeconds, for: bot.id) {
+                herdrMissions[bot.id] = set
+            }
+            return nil
+        } catch { return Self.missionFailure(error) }
+    }
+
     func changeMission(_ action: HerdrClient.MissionAction, in bot: Bot) async -> String? {
         do {
             let changed = try await herdrClient(for: herdrServer(for: bot)).changeMission(action, for: bot.id)

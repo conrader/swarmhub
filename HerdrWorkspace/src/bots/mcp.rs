@@ -1140,6 +1140,12 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 .map(|v| v.as_bool().ok_or_else(|| "Argument `cleanup` must be a boolean.".to_owned()))
                 .transpose()?
                 .unwrap_or(false),
+            about: args
+                .get("about")
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value(v.clone()).map_err(|_| "Argument `about` must be a list of ids such as \"msg:812\".".to_owned()))
+                .transpose()?
+                .unwrap_or_default(),
         },
         "mission_rate" => {
             let value = required_str(args, "value")?.to_ascii_lowercase();
@@ -2476,7 +2482,7 @@ fn tool_definitions_for(
                 "properties": {
                     "cycle": { "type": "string", "description": "Exact cycle token given in the mission cycle prompt." },
                     "outcome": { "type": "string", "enum": ["progress", "no_progress", "blocked", "complete", "failed"], "description": "Use progress for a new result, no_progress for a monitoring cycle, or blocked for a needed decision. A complete report counts as progress and a failed report counts as a stall." },
-                    "value": { "type": "string", "enum": ["productive", "blocked", "no_op"], "description": "Honest cycle value for deterministic auto-backoff (12h -> 24h -> 72h): productive (real progress), blocked (waiting on decision/dependency), or no_op (nothing actionable changed). Defaults to productive." },
+                    "value": { "type": "string", "enum": ["productive", "blocked", "no_op"], "description": "Honest cycle value for deterministic auto-backoff: productive (real progress), blocked (waiting on decision/dependency), or no_op (nothing actionable changed). Defaults to productive." },
                     "did": { "type": "string", "description": "What this cycle did and its concrete result." },
                     "next": { "type": "string", "description": "What the next cycle should start with." },
                     "learned": { "type": "string", "description": "A fact or decision worth keeping for later cycles." },
@@ -2525,13 +2531,14 @@ fn tool_definitions_for(
         },
         {
             "name": "mission_wake",
-            "description": "Main bot only: start one tracked mission cycle on a worker bot with an optional targeted focus. Only wake bots with genuine unblocked Todos, `cleanup_due` stalling Todos (pass `cleanup: true`), actionable `new:` arrivals, or high-leverage work; never wake skip_recommended bots without an explicit cross-bot priority.",
+            "description": "Main bot only: start one tracked mission cycle on a worker bot with an optional targeted focus. Only wake bots with genuine unblocked Todos, `cleanup_due` stalling Todos (pass `cleanup: true`), actionable `new:` arrivals, something in \"Waiting on bots\" that is not `already raised` (pass its id in `about`), or high-leverage work; never wake skip_recommended bots without an explicit cross-bot priority.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bot": { "type": "string", "description": "Name of the worker bot to wake." },
                     "focus": { "type": "string", "description": "Optional targeted focus for this cycle (up to 800 characters)." },
-                    "cleanup": { "type": "boolean", "description": "Set true when nudging a `cleanup_due` bot to audit stalling or orphaned `in_review` Todos (stamps the 24h `last_cleanup_nudge_ms` cooldown and directs the bot to verify/close via `todo_done`, drop obsolete items via `todo_dismiss`, or escalate blockers)." }
+                    "cleanup": { "type": "boolean", "description": "Set true when nudging a `cleanup_due` bot to audit stalling or orphaned `in_review` Todos (stamps the 24h `last_cleanup_nudge_ms` cooldown and directs the bot to verify/close via `todo_done`, drop obsolete items via `todo_dismiss`, or escalate blockers)." },
+                    "about": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Optional ids from \"Waiting on bots\" that this wake is for, such as [\"msg:812\", \"board:41\", \"note:77\"]. The same id does not wake the same bot twice within 24 hours." }
                 },
                 "required": ["bot"],
                 "additionalProperties": false
@@ -2539,12 +2546,12 @@ fn tool_definitions_for(
         },
         {
             "name": "mission_rate",
-            "description": "Main bot only: rate a worker bot's previous mission cycle (`productive`, `blocked`, or `no_op`) without waking the bot (0 worker tokens). Downgrading to `no_op` or `blocked` immediately increments `consecutive_low_value`, sets backoff (12h -> 24h -> 72h), and logs a `rate` entry.",
+            "description": "Main bot only: rate a worker bot's previous mission cycle (`productive`, `blocked`, or `no_op`) without waking the bot (0 worker tokens). Downgrading to `no_op` or `blocked` immediately increments `consecutive_low_value`, sets backoff (12h -> 24h -> 72h; 2x -> 3x -> 4x its interval, at most a day, for a `self_timer` bot), and logs a `rate` entry.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bot": { "type": "string", "description": "Name of the worker bot to rate." },
-                    "value": { "type": "string", "enum": ["productive", "blocked", "no_op"], "description": "Evaluated cycle value: `productive` clears backoff; `blocked` or `no_op` increments consecutive_low_value and sets 12h -> 24h -> 72h backoff." },
+                    "value": { "type": "string", "enum": ["productive", "blocked", "no_op"], "description": "Evaluated cycle value: `productive` clears backoff; `blocked` or `no_op` increments consecutive_low_value and sets backoff." },
                     "reason": { "type": "string", "description": "Optional brief explanation recorded in the mission journal (up to 800 characters)." }
                 },
                 "required": ["bot", "value"],
@@ -4227,7 +4234,7 @@ mod tests {
         let wake = parse_tool_call("mission_wake", &json!({"bot": "Growth", "focus": "Ship v2"})).unwrap();
         assert!(matches!(
             wake,
-            Action::Bot(cli::Ask::MissionWake { ref bot, ref focus, cleanup: false })
+            Action::Bot(cli::Ask::MissionWake { ref bot, ref focus, cleanup: false, .. })
                 if bot == "Growth" && focus.as_deref() == Some("Ship v2")
         ));
         let cleanup_wake = parse_tool_call(
@@ -4237,12 +4244,17 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cleanup_wake,
-            Action::Bot(cli::Ask::MissionWake { ref bot, ref focus, cleanup: true })
+            Action::Bot(cli::Ask::MissionWake { ref bot, ref focus, cleanup: true, .. })
                 if bot == "NetROAS" && focus.as_deref() == Some("Audit stale queue")
         ));
         assert!(
             parse_tool_call("mission_wake", &json!({"bot": "NetROAS", "cleanup": "yes"})).is_err()
         );
+        assert!(matches!(
+            parse_tool_call("mission_wake", &json!({"bot": "Growth", "about": ["msg:812", "board:41"]})),
+            Ok(Action::Bot(cli::Ask::MissionWake { ref about, .. })) if *about == ["msg:812", "board:41"]
+        ));
+        assert!(parse_tool_call("mission_wake", &json!({"bot": "Growth", "about": "msg:812"})).is_err());
         let report = parse_tool_call(
             "mission_report",
             &json!({"cycle": "tok-1", "outcome": "no_progress", "value": "no_op", "did": "Nothing changed"}),

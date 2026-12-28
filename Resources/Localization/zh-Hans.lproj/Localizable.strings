@@ -652,3 +652,10 @@
 "Scan the QR code with your iPhone’s Camera or in %@ for iPhone. The iPhone reaches %@ through Tailscale." = "用 iPhone 的相机或 iPhone 版 %@ 扫描 QR 码。iPhone 通过 Tailscale 连接 %@。";
 "The QR code holds this server’s access key. Anyone who scans it can control your bots." = "QR 码包含此服务器的访问密钥。任何扫描它的人都能控制你的机器人。";
 "Couldn’t load iPhone pairing. %@" = "无法加载 iPhone 配对。%@";
+"Heartbeat" = "心跳";
+"Interval" = "间隔";
+"The bot wakes itself and goes on with its work, day and night." = "机器人会自行唤醒并继续工作，不分昼夜。";
+"Off: the main bot wakes this bot when there is work." = "关闭：有工作时由主机器人唤醒此机器人。";
+"Always on for the main bot. It looks after the other bots." = "主机器人始终开启。它负责照看其他机器人。";
+"The heartbeat waits while this bot sleeps." = "此机器人休眠期间，心跳会暂停等待。";
+"Turn on “Takes initiative” to use the heartbeat." = "请打开“Takes initiative”以使用心跳。";

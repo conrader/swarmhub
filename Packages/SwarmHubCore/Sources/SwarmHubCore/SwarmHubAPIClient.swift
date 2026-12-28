@@ -261,9 +261,10 @@ public struct SwarmHubAPIClient<Transport: SwarmHubHTTPTransport>: Sendable {
         return try await send(endpoint, as: WorkspaceMissionPage.self)
     }
 
+    /// `objective: nil` changes only the settings and keeps the mission's direction.
     public func setMission(
         botID: String,
-        objective: String,
+        objective: String?,
         intervalSeconds: Int? = nil,
         dailyBudgetUSD: Double? = nil,
         noBudget: Bool = false,

@@ -792,7 +792,7 @@ impl TurnGuard {
     }
 }
 
-fn matches_bot_agent(bot: &super::Bot, agent_name: &str) -> bool {
+pub(super) fn matches_bot_agent(bot: &super::Bot, agent_name: &str) -> bool {
     agent_name == bot.agent_name
         || (agent_name.contains('-')
             && super::suffix(agent_name) == super::suffix(&bot.agent_name))

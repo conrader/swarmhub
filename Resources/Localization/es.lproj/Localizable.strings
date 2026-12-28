@@ -652,3 +652,10 @@
 "Scan the QR code with your iPhone’s Camera or in %@ for iPhone. The iPhone reaches %@ through Tailscale." = "Escanea el código QR con la cámara de tu iPhone o en %@ para iPhone. El iPhone accede a %@ a través de Tailscale.";
 "The QR code holds this server’s access key. Anyone who scans it can control your bots." = "El código QR contiene la clave de acceso de este servidor. Quien lo escanee podrá controlar tus bots.";
 "Couldn’t load iPhone pairing. %@" = "No se pudo cargar el enlace con el iPhone. %@";
+"Heartbeat" = "Heartbeat";
+"Interval" = "Intervalo";
+"The bot wakes itself and goes on with its work, day and night." = "El bot se despierta solo y sigue con su trabajo, de día y de noche.";
+"Off: the main bot wakes this bot when there is work." = "Desactivado: el bot principal despierta a este bot cuando hay trabajo.";
+"Always on for the main bot. It looks after the other bots." = "Siempre activo para el bot principal. Se ocupa de los demás bots.";
+"The heartbeat waits while this bot sleeps." = "El heartbeat espera mientras este bot duerme.";
+"Turn on “Takes initiative” to use the heartbeat." = "Activa «Takes initiative» para usar el heartbeat.";

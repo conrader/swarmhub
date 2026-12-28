@@ -286,6 +286,9 @@ pub(crate) enum Ask {
         /// Stamp 24h cleanup nudge cooldown and direct the bot to audit stalling Todos (#45199/#45429).
         #[serde(default)]
         cleanup: bool,
+        /// What it is woken for, by the ids of "Waiting on bots": `msg:812`, `board:41`, `note:77` (#todo-6729).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        about: Vec<String>,
     },
     MissionRate {
         /// Worker bot name (or ID): only the chief of staff rates its previous cycle.
@@ -1269,7 +1272,7 @@ fn parse(
             _ => return Err("Use bot fleet-note set KEY TEXT, clear KEY or list.".into()),
         },
         ("bot", "mission") => {
-            const MISSION_USAGE: &str = "Use bot mission status, board, note TEXT, report [--value productive|blocked|no_op] JSON_OR_-, set OPTIONS, wake NAME [--focus TEXT] [--cleanup], or rate NAME productive|blocked|no_op [--reason TEXT].";
+            const MISSION_USAGE: &str = "Use bot mission status, board, note TEXT, report [--value productive|blocked|no_op] JSON_OR_-, set OPTIONS, wake NAME [--focus TEXT] [--about msg:ID,board:ID,note:ID] [--cleanup], or rate NAME productive|blocked|no_op [--reason TEXT].";
             match rest {
                 ["status"] => Ask::MissionStatus,
                 ["board"] => Ask::MissionBoard,
@@ -1279,6 +1282,7 @@ fn parse(
                 ["set", words @ ..] => mission_set(words, &mut text)?,
                 ["wake", name, flags @ ..] => {
                     let mut cleanup = false;
+                    let mut about: Vec<String> = Vec::new();
                     let mut focus_words: Option<Vec<&str>> = None;
                     let mut i = 0;
                     while i < flags.len() {
@@ -1287,18 +1291,19 @@ fn parse(
                                 cleanup = true;
                                 i += 1;
                             }
+                            "--about" => {
+                                let ids = flags.get(i + 1).filter(|ids| !ids.starts_with("--"));
+                                let ids = ids.ok_or("Give the ids after --about, such as msg:812,board:41.")?;
+                                about.extend(ids.split(',').filter(|id| !id.is_empty()).map(str::to_owned));
+                                i += 2;
+                            }
                             "--focus" => {
                                 if focus_words.is_some() {
                                     return Err(MISSION_USAGE.into());
                                 }
                                 let mut collected = Vec::new();
                                 i += 1;
-                                while i < flags.len() {
-                                    if flags[i] == "--cleanup" {
-                                        cleanup = true;
-                                        i += 1;
-                                        break;
-                                    }
+                                while i < flags.len() && !matches!(flags[i], "--cleanup" | "--about") {
                                     collected.push(flags[i]);
                                     i += 1;
                                 }
@@ -1318,6 +1323,7 @@ fn parse(
                         bot: (*name).into(),
                         focus,
                         cleanup,
+                        about,
                     }
                 }
                 ["rate", name, value, flags @ ..] => {
@@ -2574,28 +2580,28 @@ mod tests {
     fn mission_cli_parses_wake_and_report_value() {
         assert!(matches!(ask("bot", "mission status"), Ask::MissionStatus));
         assert!(matches!(ask("bot", "mission board"), Ask::MissionBoard));
-        let Ask::MissionWake { bot, focus, cleanup } = ask("bot", "mission wake NetROAS --focus Audit spend") else {
+        let Ask::MissionWake { bot, focus, cleanup, .. } = ask("bot", "mission wake NetROAS --focus Audit spend") else {
             panic!("expected MissionWake");
         };
         assert_eq!(bot, "NetROAS");
         assert_eq!(focus.as_deref(), Some("Audit spend"));
         assert!(!cleanup);
 
-        let Ask::MissionWake { bot, focus, cleanup } = ask("bot", "mission wake Growth") else {
+        let Ask::MissionWake { bot, focus, cleanup, .. } = ask("bot", "mission wake Growth") else {
             panic!("expected MissionWake without focus");
         };
         assert_eq!(bot, "Growth");
         assert_eq!(focus, None);
         assert!(!cleanup);
 
-        let Ask::MissionWake { bot, focus, cleanup } = ask("bot", "mission wake NetROAS --cleanup") else {
+        let Ask::MissionWake { bot, focus, cleanup, .. } = ask("bot", "mission wake NetROAS --cleanup") else {
             panic!("expected MissionWake with --cleanup");
         };
         assert_eq!(bot, "NetROAS");
         assert_eq!(focus, None);
         assert!(cleanup);
 
-        let Ask::MissionWake { bot, focus, cleanup } =
+        let Ask::MissionWake { bot, focus, cleanup, .. } =
             ask("bot", "mission wake NetROAS --focus Audit stale todos --cleanup")
         else {
             panic!("expected MissionWake with --focus and trailing --cleanup");
@@ -2604,7 +2610,7 @@ mod tests {
         assert_eq!(focus.as_deref(), Some("Audit stale todos"));
         assert!(cleanup);
 
-        let Ask::MissionWake { bot, focus, cleanup } =
+        let Ask::MissionWake { bot, focus, cleanup, .. } =
             ask("bot", "mission wake NetROAS --cleanup --focus Clean queue")
         else {
             panic!("expected MissionWake with leading --cleanup and --focus");
@@ -2612,6 +2618,16 @@ mod tests {
         assert_eq!(bot, "NetROAS");
         assert_eq!(focus.as_deref(), Some("Clean queue"));
         assert!(cleanup);
+
+        let Ask::MissionWake { focus, cleanup, about, .. } =
+            ask("bot", "mission wake Growth --focus Settle these --about msg:812,board:41 --cleanup --about note:7")
+        else {
+            panic!("expected MissionWake with --about");
+        };
+        assert_eq!((focus.as_deref(), cleanup), (Some("Settle these"), true));
+        assert_eq!(about, ["msg:812", "board:41", "note:7"]);
+        assert!(parsed("bot", "mission wake Growth --about").is_err());
+        assert!(parsed("bot", "mission wake Growth --about --cleanup").is_err());
 
         let Ask::MissionReport { report_json } =
             ask("bot", r#"mission report --value no_op {"cycle":"abc","outcome":"no_progress","did":"Checked"}"#)

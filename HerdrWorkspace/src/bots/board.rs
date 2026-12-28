@@ -737,6 +737,61 @@ pub(crate) fn get_entry_with_history(
     Ok(Some(BoardEntryDetail { entry, history }))
 }
 
+/// How much is on the board for the chief of staff's heartbeat. Private entries are only counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Totals {
+    pub open: usize,
+    /// Of the open ones that are not private: how urgent a private one is stays private too.
+    pub urgent: usize,
+    pub private: usize,
+    pub claimed: usize,
+}
+
+/// What the server posted beside the present delivery is only compared: nobody has to act on it.
+const COMPARED: &str =
+    "EXISTS (SELECT 1 FROM bot_board_meta c WHERE c.entry = e.id AND c.origin = 'server' AND c.live = 0)";
+const PRIVATE: &str = "EXISTS (SELECT 1 FROM bot_board_meta p WHERE p.entry = e.id AND p.private = 1)";
+
+pub(crate) fn totals(db: &Connection) -> rusqlite::Result<Totals> {
+    db.prepare_cached(&format!(
+        "SELECT coalesce(sum(e.state = 'open'), 0),
+                coalesce(sum(e.state = 'open' AND e.urgency = 'urgent' AND NOT {PRIVATE}), 0),
+                coalesce(sum(e.state = 'open' AND {PRIVATE}), 0),
+                coalesce(sum(e.state = 'claimed'), 0)
+         FROM bot_board_entries e WHERE e.state IN ('open', 'claimed') AND NOT {COMPARED}"
+    ))?
+    .query_row([], |row| {
+        let count = |index: usize| row.get::<_, i64>(index).map(|n| n.max(0) as usize);
+        Ok(Totals { open: count(0)?, urgent: count(1)?, private: count(2)?, claimed: count(3)? })
+    })
+}
+
+/// The open and claimed entries that may be named beside a bot. A private one never is: even when `reader` may read
+/// it, whose it is stays out.
+pub(crate) fn nameable(db: &Connection, reader: &str) -> rusqlite::Result<Vec<BoardEntry>> {
+    let mut out = Vec::new();
+    for state in ["open", "claimed"] {
+        let filter = ListFilter { state: Some(state.to_owned()), limit: Some(MAX_LIST_LIMIT), ..ListFilter::default() };
+        for entry in list_entries(db, &filter, "open", Viewer::Bot(reader))?.unwrap_or_default() {
+            let compared = entry.origin == "server" && !inbound::is_live(db, entry.id)?;
+            if !entry.private && !entry.redacted && !compared {
+                out.push(entry);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether an urgent entry that nobody took arrived after `since_ms`.
+pub(crate) fn has_urgent_since(db: &Connection, since_ms: i64) -> rusqlite::Result<bool> {
+    db.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM bot_board_entries e
+                       WHERE e.state = 'open' AND e.urgency = 'urgent' AND e.created_ms > ?1
+                         AND NOT {PRIVATE} AND NOT {COMPARED})"
+    ))?
+    .query_row([since_ms], |row| row.get(0))
+}
+
 pub(crate) fn counts(db: &Connection) -> rusqlite::Result<BoardCounts> {
     let mut stmt = db.prepare_cached(
         "SELECT CASE WHEN EXISTS(SELECT 1 FROM bot_board_meta m WHERE m.entry=e.id AND m.outcome='no_action' AND e.state='closed')

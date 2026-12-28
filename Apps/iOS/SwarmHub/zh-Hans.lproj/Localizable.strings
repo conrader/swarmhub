@@ -232,3 +232,10 @@
 "Voice recording stopped when SwarmHub moved to the background." = "SwarmHub 切换至后台时语音录制已停止。";
 "Voice recording stopped when you started recording in another chat." = "在另一个聊天中开始录音时，此语音录制已停止。";
 "Recovered an unsent voice recording." = "已恢复一段未发送的语音录音。";
+"Heartbeat" = "心跳";
+"Interval" = "间隔";
+"The bot wakes itself and goes on with its work, day and night." = "机器人会自行唤醒并继续工作，不分昼夜。";
+"Off: the main bot wakes this bot when there is work." = "关闭：有工作时由主机器人唤醒此机器人。";
+"Always on for the main bot. It looks after the other bots." = "主机器人始终开启。它负责照看其他机器人。";
+"The heartbeat waits while this bot sleeps." = "此机器人休眠期间，心跳会暂停等待。";
+"Turn on “Takes initiative” to use the heartbeat." = "请打开“Takes initiative”以使用心跳。";
