@@ -62,7 +62,8 @@ impl Drop for Desk {
 
 /// A Core that starts, lists, types into and ends terminals. `test_screen` is what a terminal shows, null for a
 /// screen that cannot be read. `test_kill` is what goes wrong when it is ended: "refused", or "unanswered" for
-/// a terminal that ends although the answer is an error.
+/// a terminal that ends although the answer is an error. `test_publish` is the socket of a wrapper that is there
+/// from the first `terminal.get` on.
 fn core(
     socket: std::path::PathBuf,
     terminals: Arc<Mutex<Vec<Value>>>,
@@ -91,7 +92,12 @@ fn core(
                         "terminal.list" => Ok(json!({"terminals": terminals.lock().unwrap().clone()})),
                         "terminal.get" => {
                             let list = terminals.lock().unwrap();
-                            find(&list).map(|i| list[i].clone()).ok_or(())
+                            let found = find(&list).map(|i| list[i].clone());
+                            if let Some(path) = found.as_ref().and_then(|t| t["test_publish"].as_str()) {
+                                // The file stays when the listener goes, and only the file is looked at.
+                                drop(bind_private_socket(std::path::Path::new(path)).unwrap());
+                            }
+                            found.ok_or(())
                         }
                         "terminal.read" => {
                             let list = terminals.lock().unwrap();
@@ -777,4 +783,144 @@ async fn a_core_session_is_still_found_renewed_and_reaped_through_core() {
     let d = core_desk(json!(BOX)).await;
     d.reap().await;
     assert!(!d.old_runs().await);
+}
+
+impl Desk {
+    /// From now on the holder is reached through a relay. `hang_up` says for each next connection whether it is
+    /// closed without an answer; the ones after that go through. A list of the sessions takes one connection.
+    fn relay_holder(&mut self, hang_up: &[bool]) {
+        let dir = self.endpoint.as_ref().unwrap().parent().unwrap().to_owned();
+        let (front, back) = (dir.join("relay.sock"), dir.join("h.sock"));
+        let listener = bind_private_socket(&front).unwrap();
+        let mut hang_up = hang_up.to_vec().into_iter();
+        self.tasks.push(tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                if hang_up.next().unwrap_or(false) {
+                    continue;
+                }
+                let mut far = tokio::net::UnixStream::connect(&back).await.unwrap();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+                });
+            }
+        }));
+        set_holder_for_test(&self.history, HolderBackend::new(front, 1, "ws-stale", Some(self.history.clone())));
+    }
+}
+
+/// The list of the sessions still had the error, and the wrapper answers by the time the session is looked at again.
+#[tokio::test]
+async fn an_errored_session_whose_transport_is_back_is_not_ended() {
+    let d = core_desk(json!(BOX)).await;
+    let dir = tempfile::Builder::new().prefix("shld-stale-").tempdir_in("/tmp").unwrap();
+    let endpoint = dir.path().join("st").join("turn");
+    {
+        let db = d.history.db().unwrap();
+        Protocol::Acp.pin(&db, &d.old_key).unwrap();
+        db.execute(
+            "UPDATE structured_launches SET endpoint=?2,provider_session='old-session',address=?3,created_ms=?4
+             WHERE launch_key=?1",
+            params![d.old_key, endpoint.to_str().unwrap(), d.old.address, d.old.created_ms],
+        )
+        .unwrap();
+    }
+    d.set_old("status", json!({"state": "error", "app": "antigravity", "msg": "HTTP 503"}));
+
+    let mut seen = Seen::default();
+    let start = 1_000_000;
+    watch_at(&d.w, &mut seen, start).await;
+    assert_eq!(seen.errored.get(&d.old_key).copied(), Some(start), "without its wrapper the reported error counts");
+
+    d.set_old("test_publish", json!(endpoint.to_str().unwrap()));
+    watch_at(&d.w, &mut seen, start + ERROR_RECOVERY_MS).await;
+    assert!(endpoint.exists(), "the session was looked at again");
+    assert!(d.old_runs().await, "its transport says that it is idle");
+    assert!(!seen.errored.contains_key(&d.old_key));
+    assert!(seen.error_recovery.get(&d.bot.id).is_none_or(|recovery| recovery.consecutive == 0));
+}
+
+#[tokio::test]
+async fn a_message_for_a_core_session_asks_core_although_the_bot_runs_in_the_holder() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    let item = crate::history::PersonPending {
+        id: 1, bot: Some(d.bot.id.clone()), core_id: "core".into(), address: "t9".into(), created_ms: 42,
+        task: 1, prompt: TEXT.into(),
+    };
+    assert!(holder_session_of(&d.w, &d.bot).await.unwrap().is_some());
+    let (core_id, hello) = person_core(&d.w, &item).await.unwrap();
+    assert_eq!(core_id, "core");
+    assert!(hello.is_some_and(|hello| hello.supports("terminal.put")), "Core says whether it takes attachments");
+
+    let calls = d.without_core();
+    assert!(person_core(&d.w, &item).await.is_err(), "the holder does not vouch for a session of Core");
+    assert!(calls.load(Ordering::SeqCst) > 0);
+}
+
+#[tokio::test]
+async fn a_todo_reminder_waits_while_the_holder_does_not_list_a_helper() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    d.history.db().unwrap().execute_batch(&format!(
+        "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+         VALUES('helper-launch','core','t9',42,'helper','task','sent','work',1);
+         INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+         VALUES(last_insert_rowid(),'{}','sub','easy','claude','default');", d.old_key,
+    )).unwrap();
+    d.holder.as_ref().unwrap()
+        .spawn_direct(
+            "helper".into(),
+            "helper-launch".into(),
+            "/bin/sh".into(),
+            vec!["-c".into(), "sleep 120".into()],
+            None,
+            BTreeMap::new(),
+            SessionMode::Pipe,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    let outbox = d.hand_off();
+    let mut reminder = ready_outbox_at(&d.history.db().unwrap(), now() + 10).remove(0);
+    reminder.todo = true;
+
+    d.relay_holder(&[false, true, true, true]);
+    // The bot's own session is found, then the list of all sessions fails.
+    let sent = deliver(&d.w, &reminder).await;
+    assert!(matches!(sent, Outcome::Later), "{sent:?}");
+    // Not even the bot's own session is found.
+    let sent = deliver(&d.w, &reminder).await;
+    assert!(matches!(sent, Outcome::Later), "{sent:?}");
+    // The holder answers again, and its list has the helper.
+    let sent = deliver(&d.w, &reminder).await;
+    assert!(matches!(sent, Outcome::Deferred), "{sent:?}");
+
+    assert!(d.phases().is_empty(), "nothing goes to the session");
+    assert!(d.terminals.lock().unwrap().is_empty(), "no second session is started");
+    assert_eq!(d.row(outbox).0, "pending");
+}
+
+#[tokio::test]
+async fn a_completion_goes_to_a_holder_session_through_its_transport_without_core() {
+    use crate::{bots::completions::{self, Blocker}, jobs::{self, tests as fixture}};
+
+    let mut d = desk(Wrapper::Refuses, false).await;
+    {
+        let mut db = d.history.db().unwrap();
+        let job = jobs::submit(&mut db, &d.bot.id, "holder-completion", &fixture::submission()).unwrap();
+        assert_eq!(fixture::dispatch(&mut db, &job), jobs::Dispatch::Recorded);
+        jobs::finish(&mut db, &job.id, fixture::ATTEMPT, &fixture::success()).unwrap();
+    }
+    crate::bots::write(&d.history, completions::stage_waiting).unwrap();
+    let calls = d.without_core();
+    let ready = ready_outbox_at(&d.history.db().unwrap(), now() + 10);
+    assert_eq!(ready.len(), 1);
+    assert!(ready[0].completion);
+    deliver_completion(&d.w, &ready[0]).await;
+
+    // The wrapper hangs up, so the completion did reach the transport of the session and waits for the next try.
+    assert_eq!(d.phases(), ["not_sent"]);
+    let (state, blocker): (String, Option<String>) = d.history.db().unwrap()
+        .query_row("SELECT state,blocker FROM job_deliveries WHERE outbox=?1", [ready[0].id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((state.as_str(), blocker.as_deref()), ("pending", Some(Blocker::Changed.text())));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
 }

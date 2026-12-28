@@ -1068,7 +1068,7 @@ pub(crate) async fn end_session_stuck_without_auto(w: &Workspace, bot: &str) {
     let Some(bot) = w.history.db().ok().and_then(|db| bots::one(&db, bot).ok().flatten()) else {
         return;
     };
-    let Ok(bots::desk::Sessions { core_id, mut agents }) = bots::desk::sessions_of(w, &bot).await else {
+    let Ok(bots::desk::Sessions { core_id, mut agents, .. }) = bots::desk::sessions_of(w, &bot).await else {
         return;
     };
     let Some(index) = bots::desk::agent_of(&w.history, &core_id, &agents, &bot) else {

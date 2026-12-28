@@ -2707,22 +2707,25 @@ fn goes_mid_turn(w: &Workspace, item: &crate::history::PersonPending, agent: &Te
 }
 
 /// The Core id that a waiting person message is delivered under. Core is asked, and its answer returned, unless the
-/// session of the message runs in the holder: Core does not know that one and may be away.
+/// session of the message runs in the holder: Core does not know that one and may be away. A message for one exact
+/// session goes to that session, so where the bot runs now does not matter for it.
 async fn person_core(
     w: &Workspace,
     item: &crate::history::PersonPending,
 ) -> Result<(String, Option<crate::core::Hello>), crate::core::Failure> {
-    let held = if !item.address.is_empty()
-        && crate::sessions::is_holder_session(&w.history, &item.address, item.created_ms).await
-    {
-        w.history.reader().ok().and_then(|db| {
-            db.query_row(
-                "SELECT core_id FROM journal WHERE address=?1 AND created_ms=?2 AND launch_key IS NOT NULL",
-                params![item.address, item.created_ms],
-                |row| row.get(0),
-            )
-            .ok()
-        })
+    let held: Option<String> = if !item.address.is_empty() && item.created_ms != 0 {
+        if crate::sessions::is_holder_session(&w.history, &item.address, item.created_ms).await {
+            w.history.reader().ok().and_then(|db| {
+                db.query_row(
+                    "SELECT core_id FROM journal WHERE address=?1 AND created_ms=?2 AND launch_key IS NOT NULL",
+                    params![item.address, item.created_ms],
+                    |row| row.get(0),
+                )
+                .ok()
+            })
+        } else {
+            None
+        }
     } else {
         let bot = item.bot.as_deref()
             .and_then(|id| w.history.reader().ok().and_then(|db| super::one(&db, id).ok().flatten()));
@@ -3133,16 +3136,19 @@ fn quota_error(db: &rusqlite::Connection, bot: &Bot, agent: &Terminal, at: i64) 
 pub(crate) struct Sessions {
     pub(crate) core_id: String,
     pub(crate) agents: Vec<Terminal>,
+    /// False when the holder did not list its sessions, so that one missing from `agents` can still run.
+    pub(crate) holder_listed: bool,
 }
 
 /// A bot whose session runs in the holder is found there, without a call to Core. For every other bot Core and the
 /// holder list their sessions.
 pub(crate) async fn sessions_of(w: &Workspace, bot: &Bot) -> Result<Sessions, crate::core::Failure> {
     if let Some((core_id, agent)) = holder_session_of(w, bot).await? {
-        return Ok(Sessions { core_id, agents: vec![agent] });
+        return Ok(Sessions { core_id, agents: vec![agent], holder_listed: true });
     }
     let core_id = w.core.identify().await?.core.id;
-    Ok(Sessions { core_id, agents: w.agents().await? })
+    let (agents, holder_listed) = w.listed_agents().await?;
+    Ok(Sessions { core_id, agents, holder_listed })
 }
 
 /// The live holder session of a bot that uses the holder, and the Core id its launch is recorded under. `None` when
@@ -3964,16 +3970,19 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         let _ = super::write(&w.history, |ctx| super::missions::hold_untyped(ctx.db, &bot.id));
         return Outcome::Later;
     }
-    let Ok(Sessions { core_id, mut agents }) = sessions_of(w, &bot).await else {
+    let Ok(Sessions { core_id, mut agents, mut holder_listed }) = sessions_of(w, &bot).await else {
         return Outcome::Later;
     };
     // The helpers of a bot in the holder can run in Core.
     let helpers = if item.todo && agents.iter().any(Terminal::is_holder) {
-        let Ok(everywhere) = w.agents().await else { return Outcome::Later };
+        let Ok((everywhere, listed)) = w.listed_agents().await else { return Outcome::Later };
+        holder_listed = listed;
         Some(everywhere)
     } else {
         None
     };
+    // A helper in the holder may still be at work: no reminder until the holder lists its sessions.
+    if item.todo && !holder_listed { return Outcome::Later; }
     if !background_clear(w, &item.bot) { return Outcome::Preempted; }
     if item.todo && w.history.reader().map_or(true, |db| {
         super::todos::live_helper(&db, &bot, helpers.as_ref().unwrap_or(&agents)).unwrap_or(true)
@@ -6263,8 +6272,9 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         }
         // Re-fetch live terminal before killing: it may have recovered, started a new turn,
         // rotated launch_key, or transitioned to a quota error during earlier awaits.
+        // As in the list above, the status of a structured session comes from its transport.
         let current = match w.refresh_agent(&agents[idx]).await {
-            Ok(current) => current,
+            Ok(current) => crate::dispatch::structured::reconcile_terminal(&w.history, current),
             Err(crate::core::Failure::Missing) => {
                 seen.errored.remove(&key);
                 continue;
