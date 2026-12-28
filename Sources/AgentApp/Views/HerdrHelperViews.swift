@@ -4,6 +4,17 @@ extension Bot {
     var sessionsExpandedKey: String { "sidebar.sessionsExpanded.\(id)" }
 }
 
+/// What the folded rows under a bot are, in words: "2 sessions, 1 working, 1 background command".
+enum SidebarSessionCount {
+    static func text(sessions: Int, working: Int, commands: Int) -> String {
+        var parts: [String] = []
+        if sessions > 0 || commands == 0 { parts.append(sessions == 1 ? "1 session" : "\(sessions) sessions") }
+        if working > 0 { parts.append("\(working) working") }
+        if commands > 0 { parts.append(commands == 1 ? "1 background command" : "\(commands) background commands") }
+        return parts.joined(separator: ", ")
+    }
+}
+
 /// The disclosure belongs to the bot. Direct and group sessions keep their own identities.
 struct SidebarBotSessions<ParentRow: View>: View {
     @EnvironmentObject private var store: AppStore
@@ -19,13 +30,15 @@ struct SidebarBotSessions<ParentRow: View>: View {
 
     var body: some View {
         let pollingBox = store.herdrPolling.botBox(for: bot.id)
-        let _ = pollingBox.helpersRevision
+        let _ = (pollingBox.helpersRevision, pollingBox.presenceRevision)
         let groups = explicitGroups ?? store.sidebarSessionGroups(for: bot, roots: store.sidebarRoots(for: bot))
         let expanded = store.sessionsExpanded(for: bot)
-        let hasSessions = !groups.isEmpty
-        let count = groups.reduce(0) { $0 + $1.rows.count }
+        // Needs Attention has no room for what only runs along.
+        let commands = store.showOnlyAttention ? [] : store.backgroundCommands(of: bot)
+        let hasSessions = !groups.isEmpty || !commands.isEmpty
+        let sessions = groups.reduce(0) { $0 + $1.rows.count }, count = sessions + commands.count
         let working = expanded ? 0 : groups.reduce(0) { $0 + $1.rows.filter(\.isWorking).count }
-        let summary = (count == 1 ? "1 session" : "\(count) sessions") + (working > 0 ? ", \(working) working" : "")
+        let summary = SidebarSessionCount.text(sessions: sessions, working: working, commands: commands.count)
         let countWidth: CGFloat = count < 10 ? 17 : (count < 100 ? 23 : 29)
         let disclosureWidth: CGFloat = expanded ? 28 : countWidth + 11
         // The bot's own terminal opens from its chat header; the row keeps the sessions disclosure, and the mark of a
@@ -93,6 +106,7 @@ struct SidebarBotSessions<ParentRow: View>: View {
                             .id(item.sidebarID)
                     }
                 }
+                ForEach(commands) { SidebarCommandRow(command: $0) }
             }
             .padding(.leading, 8)
             .padding(.trailing, 4)
@@ -101,6 +115,31 @@ struct SidebarBotSessions<ParentRow: View>: View {
             .padding(.top, 1)
             .padding(.bottom, 5)
         }
+    }
+}
+
+/// A shell command that the bot left running, under its helpers: a dot where a helper has its face, the command, and
+/// how long it has run. It has no conversation, so it opens nothing.
+struct SidebarCommandRow: View {
+    static let height: CGFloat = 26
+    let command: HerdrClient.BackgroundCommand
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: "circle.dotted").font(.system(size: 11, weight: .semibold)).foregroundStyle(Color.accentColor)
+                .frame(width: SidebarMetrics.helperMark)
+            Text(verbatim: command.label).font(.system(size: 11, design: command.command.isEmpty ? .default : .monospaced))
+                .foregroundStyle(AppColor.secondaryText).lineLimit(1).truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if command.startedMs != nil {
+                LiveDurationText(font: .monospacedSystemFont(ofSize: 10, weight: .regular), alignment: .right) { now in
+                    command.elapsed(at: now).map { ActivityCopy.duration($0, compact: true) }
+                }.fixedSize()
+            }
+        }.padding(.leading, 5).padding(.trailing, 3).frame(minHeight: Self.height)
+            .contentShape(Rectangle()).help(command.label)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(L10n.tr("Runs in the background: %@", command.label))
     }
 }
 

@@ -131,4 +131,38 @@ import Testing
         #expect(try await beside(.working) > 1)
         #expect(try await beside(.answered) == 0)
     }
+
+    /// #todo-6702: a helper has its bot's face, a script under the same bot has a dot.
+    @Test func aHelperHasAFaceAndAScriptHasADot() async throws {
+        let parent = bot(.orange), orange = try Self.hue(AvatarColour.orange.hex)
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        store.bots = [parent]
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let agent = try decoder.decode(HerdrClient.Agent.self, from: Data(#"""
+            {"address":"t1","created_ms":1,"name":"a","state":"live","status":{"state":"working"},"background_only":true,
+             "background_commands":[{"id":"b1","command":"npm run dev"}]}
+            """#.utf8))
+        store.herdrAgentPresence[parent.id] = HerdrAgentPresence(server: store.herdrServer(for: parent), agent: agent)
+        try #require(store.backgroundCommands(of: parent).count == 1)
+        func under(expanded: Bool) async throws -> NSBitmapImageRep {
+            store.setSessionsExpanded(expanded, for: parent)
+            let view = VStack(spacing: 0) { SidebarBotSessions(bot: parent, groups: []) { _ in Color.clear.frame(height: 30) } }
+                .environmentObject(store).frame(width: 236, height: 70, alignment: .top).background(AppColor.sidebar)
+            let data = try #require(await SnapshotRenderer.png(view, size: NSSize(width: 236, height: 70), scale: 2, scheme: .dark))
+            return try #require(NSBitmapImageRep(data: data))
+        }
+        /// Bright pixels below the bot's own row.
+        func ink(_ image: NSBitmapImageRep) -> Int {
+            var count = 0
+            for x in 60..<image.pixelsWide {
+                for y in 62..<image.pixelsHigh where (image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?.brightnessComponent ?? 0) > 0.4 { count += 1 }
+            }
+            return count
+        }
+        let open = try await under(expanded: true), folded = try await under(expanded: false)
+        #expect(ink(open) > 60 && ink(folded) == 0, "the script stands under the bot and folds with its helpers")
+        #expect(Self.ink(open, hue: orange, width: 236, scale: 2) < 3, "a script has no face")
+        #expect(Self.ink(try await row(helper(), of: parent), hue: orange, width: Self.column, scale: 2) > 80, "a helper keeps its face")
+    }
 }

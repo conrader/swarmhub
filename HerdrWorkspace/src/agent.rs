@@ -37,6 +37,8 @@ struct ClaudeEvent {
     hook_event_name: String,
     last_assistant_message: Option<String>,
     session_id: Option<String>,
+    /// What still runs in the background. Any shape: an unexpected one must not cost the reply.
+    background_tasks: Option<serde_json::Value>,
 }
 
 const CLAUDE_MODELS_REQUEST: &str =
@@ -911,6 +913,12 @@ fn capture_claude() -> Result<(), Box<dyn std::error::Error>> {
             .last_assistant_message
             .as_deref()
             .map_or(Ok(()), |text| publish("Claude Code", text));
+        // The reply is saved first; the list of running commands is an extra.
+        if let Ok((journal, key)) = session()
+            && let Ok(db) = history::connection(&journal)
+        {
+            let _ = crate::background_commands::claude_stopped(&db, &key, payload.background_tasks.as_ref());
+        }
         if let Some(session_id) = payload.session_id {
             claude_preview::clear(session_id);
         }

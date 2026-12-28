@@ -836,6 +836,17 @@ struct Agent: Decodable, Sendable, Equatable {
     var firstMessage: FirstMessage? = nil
     /// Core says `working` only for a command that a finished turn left in the background; the turn has replied.
     var backgroundOnly: Bool? = nil
+    /// The shell commands a bot's agent has running in the background: no helpers, and no work of the bot.
+    var backgroundCommands: [BackgroundCommand]? = nil
+    struct BackgroundCommand: Decodable, Sendable, Equatable, Identifiable {
+        let id: String
+        /// Empty when the bot's program says only that something runs.
+        let command: String
+        /// Nil when nobody saw it start.
+        var startedMs: Int64? = nil
+
+        var label: String { command.isEmpty ? "Background command" : command }
+    }
     struct Parent: Decodable, Sendable, Equatable {
         var address: String? = nil
         var createdMs: Int64? = nil

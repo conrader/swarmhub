@@ -607,6 +607,8 @@
 "Unsent draft" = "Nicht gesendeter Entwurf";
 "%@ has been waiting at a window in its terminal for %@." = "%@ wartet an einem Fenster im eigenen Terminal. Wartezeit: %@.";
 "Opens that terminal so you can answer." = "Öffnet dieses Terminal, damit du antworten kannst.";
+"Background command" = "Hintergrundbefehl";
+"Runs in the background: %@" = "Läuft im Hintergrund: %@";
 "Unread" = "Ungelesen";
 "Folded" = "Eingeklappt";
 "Inbox" = "Eingang";

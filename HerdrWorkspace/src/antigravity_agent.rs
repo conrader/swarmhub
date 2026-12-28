@@ -467,6 +467,11 @@ pub(crate) fn has_running_tasks_footer(screen: &str) -> bool {
 }
 
 fn line_has_running_tasks(line: &str) -> bool {
+    running_tasks(line).is_some()
+}
+
+/// The number of background commands in a status footer (`2 task(s)`), when `line` is one and it is not zero.
+pub(crate) fn running_tasks(line: &str) -> Option<u32> {
     let lower_line = line.to_ascii_lowercase();
     let has_cli_hint = lower_line.contains("/tasks")
         || lower_line.contains("for shortcuts")
@@ -475,17 +480,18 @@ fn line_has_running_tasks(line: &str) -> bool {
     // Ordinary Markdown bullet prose (`• Completed 2 tasks.`) or table rows (`| Status | 3 tasks |`)
     // are never CLI running-task footers unless they carry an explicit CLI status hint.
     if !has_cli_hint && (line.starts_with(['•', '|']) || line.ends_with('|')) {
-        return false;
+        return None;
     }
     let has_strong_context = has_cli_hint || crate::core::is_composer_footer(line);
     let has_sep = line.contains('·') || line.contains('•') || line.contains('|');
     if !has_strong_context && !has_sep {
-        return false;
+        return None;
     }
     let positive_count = |tok: &str| {
         tok.trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
             .parse::<u32>()
-            .is_ok_and(|n| n > 0)
+            .ok()
+            .filter(|n| *n > 0)
     };
     let mut prev2: Option<&str> = None;
     let mut prev: Option<&str> = None;
@@ -503,17 +509,17 @@ fn line_has_running_tasks(line: &str) -> bool {
             let has_bg_qualifier = prev.is_some_and(|p| {
                 matches!(p.to_ascii_lowercase().as_str(), "background" | "running" | "bg")
             });
-            if has_bg_qualifier && prev2.is_some_and(positive_count) {
-                return true;
+            if has_bg_qualifier && let Some(count) = prev2.and_then(positive_count) {
+                return Some(count);
             }
-            if prev.is_some_and(positive_count) && (has_strong_context || is_task_paren_s) {
-                return true;
+            if (has_strong_context || is_task_paren_s) && let Some(count) = prev.and_then(positive_count) {
+                return Some(count);
             }
         }
         prev2 = prev;
         prev = Some(token);
     }
-    false
+    None
 }
 
 fn is_braille_or_quadrant_spinner(ch: char) -> bool {

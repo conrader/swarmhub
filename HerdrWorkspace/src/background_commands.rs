@@ -1,0 +1,318 @@
+//! The shell commands that a bot left running in the background: a dev server, a watcher, a long test run
+//! (#todo-6702). They are no helpers. The apps list them under the bot with a dot, and they never make it busy.
+//!
+//! Claude Code names its running commands itself, in the receipt of the call that started one and in the input of every
+//! Stop hook. When one ends Claude takes another turn, so the next Stop leaves it out. Antigravity CLI shows its own in
+//! its terminal: a line for each by the composer, and their number in the footer.
+use crate::{Workspace, core::Terminal};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::Serialize;
+use serde_json::Value;
+
+/// As `/api/workspace` and an agent's event stream list it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct BackgroundCommand {
+    pub(crate) id: String,
+    /// One line of it. Empty when the program says only that something runs.
+    pub(crate) command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) started_ms: Option<i64>,
+}
+
+const COMMAND_CHARS: usize = 200;
+const MOST: usize = 20;
+
+fn one_line(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= COMMAND_CHARS {
+        return line;
+    }
+    let mut cut: String = line.chars().take(COMMAND_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+fn identifier(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
+}
+
+/// What the launch has running, oldest first; those with an unknown start come last.
+pub(crate) fn of(db: &Connection, key: &str) -> rusqlite::Result<Vec<BackgroundCommand>> {
+    db.prepare_cached(
+        "SELECT c.id, c.command, c.started_ms FROM background_commands c JOIN journal p ON p.id=c.launch
+         WHERE p.launch_key=?1 ORDER BY c.started_ms IS NULL, c.started_ms, c.id",
+    )?
+    .query_map([key], |r| Ok(BackgroundCommand { id: r.get(0)?, command: r.get(1)?, started_ms: r.get(2)? }))?
+    .collect()
+}
+
+fn same(saved: &[BackgroundCommand], running: &[BackgroundCommand]) -> bool {
+    saved.len() == running.len()
+        && running.iter().all(|now| saved.iter().any(|old| old.id == now.id && old.command == now.command))
+        && saved.iter().all(|old| running.iter().any(|now| now.id == old.id && now.command == old.command))
+}
+
+/// `running` is all that the launch has running now. A command that was known keeps its first start: a terminal says
+/// only the time of day, which is no longer enough after a day.
+fn replace(db: &Connection, key: &str, running: &[BackgroundCommand]) -> rusqlite::Result<()> {
+    let saved = of(db, key)?;
+    if same(&saved, running) {
+        return Ok(());
+    }
+    save(db, key, running, &saved)
+}
+
+fn save(db: &Connection, key: &str, running: &[BackgroundCommand], before: &[BackgroundCommand]) -> rusqlite::Result<()> {
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let Some(launch) = tx
+        .query_row("SELECT id FROM journal WHERE launch_key=?1", [key], |r| r.get::<_, i64>(0))
+        .optional()?
+    else {
+        return Ok(());
+    };
+    for old in before.iter().filter(|old| !running.iter().any(|now| now.id == old.id)) {
+        tx.execute("DELETE FROM background_commands WHERE launch=?1 AND id=?2", params![launch, old.id])?;
+    }
+    for now in running {
+        tx.execute(
+            "INSERT INTO background_commands(launch,id,command,started_ms) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(launch,id) DO UPDATE SET command=excluded.command,
+                started_ms=coalesce(background_commands.started_ms,excluded.started_ms)",
+            params![launch, now.id, now.command, now.started_ms],
+        )?;
+    }
+    tx.commit()
+}
+
+/// Claude Code's `Bash` tool answered at once and left its command running.
+pub(crate) fn claude_started(db: &Connection, key: &str, id: &str, command: &str, now: i64) -> rusqlite::Result<()> {
+    if !identifier(id) {
+        return Ok(());
+    }
+    save(db, key, &[BackgroundCommand { id: id.into(), command: one_line(command), started_ms: Some(now) }], &[])
+}
+
+/// `tasks` is `background_tasks` of a Stop hook. A Claude Code that does not send it cannot say when a command ends,
+/// so then nothing is listed.
+pub(crate) fn claude_stopped(db: &Connection, key: &str, tasks: Option<&Value>) -> rusqlite::Result<()> {
+    replace(db, key, &claude_tasks(tasks))
+}
+
+/// Only shell commands: sub-agents and workflows are listed as helpers.
+fn claude_tasks(tasks: Option<&Value>) -> Vec<BackgroundCommand> {
+    let mut seen = std::collections::HashSet::new();
+    tasks
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|task| {
+            matches!(task["type"].as_str(), Some("shell" | "monitor"))
+                && !matches!(task["status"].as_str(), Some("completed" | "failed" | "killed" | "stopped"))
+        })
+        .filter_map(|task| {
+            let id = task["id"].as_str().filter(|id| identifier(id))?;
+            let command = task["command"].as_str().map(one_line).filter(|command| !command.is_empty())?;
+            if !seen.insert(id.to_owned()) {
+                return None;
+            }
+            Some(BackgroundCommand { id: id.into(), command, started_ms: None })
+        })
+        .take(MOST)
+        .collect()
+}
+
+/// Read an Antigravity bot's commands from its terminal. Core says `working` for as long as one runs, so a bot at rest
+/// has none. An unreadable screen, or one without the composer, leaves the list as it was.
+pub(crate) async fn refresh(w: &Workspace, agent: &Terminal) {
+    let Some(key) = agent.launch_key() else { return };
+    if !agent.status.as_ref().is_some_and(|status| status.app == "antigravity")
+        || !matches!(crate::dispatch::structured::route(&w.history, agent, None), Ok(None))
+        || !w.history.reader().is_ok_and(|db| matches!(crate::bots::of_launch(&db, key), Ok(crate::bots::Who::Bot(_))))
+    {
+        return;
+    }
+    let shown = if crate::antigravity_agent::working(agent) {
+        let Some(shown) = crate::bots::desk::screen(w, agent).await.as_deref().and_then(on_screen) else { return };
+        shown
+    } else {
+        Vec::new()
+    };
+    let now = crate::history::now();
+    let running = |db: &Connection| -> rusqlite::Result<Vec<BackgroundCommand>> {
+        shown.iter().map(|line| Ok(BackgroundCommand {
+            id: line.id.clone(),
+            command: line.command.clone(),
+            started_ms: line.clock.as_deref().map_or(Ok(None), |clock| started(db, clock, now))?,
+        })).collect()
+    };
+    // Every poll of the roster comes here: take the writer only for a change.
+    let unchanged = w.history.reader().and_then(|db| Ok(same(&of(&db, key)?, &running(&db)?)));
+    if matches!(unchanged, Ok(false)) && let Ok(db) = w.history.db() {
+        let _ = running(&db).and_then(|running| replace(&db, key, &running));
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Shown {
+    id: String,
+    command: String,
+    /// "18:29:09", where the terminal runs.
+    clock: Option<String>,
+}
+
+/// The commands by the composer of an Antigravity screen. The footer has the number of them: a command without a
+/// readable line of its own is listed without its text. `None`: this screen shows no composer.
+fn on_screen(screen: &str) -> Option<Vec<Shown>> {
+    let mut tail: Vec<&str> = screen.lines().rev().map(str::trim).filter(|line| !line.is_empty()).take(12).collect();
+    tail.reverse();
+    let count = tail.iter().rev().take(6).find_map(|line| crate::antigravity_agent::running_tasks(line));
+    let Some(count) = count else {
+        return tail.iter().rev().take(3).any(|line| crate::core::is_composer_footer(line)).then(Vec::new);
+    };
+    let count = (count as usize).min(MOST);
+    let mut lines: Vec<_> = tail.iter().filter_map(|line| task_line(line)).collect();
+    // The answer above the composer can quote such a line; the terminal's own stand lowest.
+    lines.drain(..lines.len().saturating_sub(count));
+    let mut shown: Vec<Shown> = Vec::new();
+    for (clock, command) in lines {
+        let twins = shown.iter().filter(|other| other.clock.as_deref() == Some(clock)).count();
+        let id = if twins == 0 { format!("agy:{clock}") } else { format!("agy:{clock}#{}", twins + 1) };
+        shown.push(Shown { id, command, clock: Some(clock.into()) });
+    }
+    for unnamed in 1..=count - shown.len() {
+        shown.push(Shown { id: format!("agy:+{unnamed}"), command: String::new(), clock: None });
+    }
+    Some(shown)
+}
+
+/// `● [18:29:09] cargo test ... running`, or cut short by a narrow window: `● [18:29:09] cargo test --workspa…`.
+fn task_line(line: &str) -> Option<(&str, String)> {
+    if !crate::core::is_background_task_banner(line) && !line.ends_with('…') {
+        return None;
+    }
+    let rest = line.strip_prefix(['●', '•', '⏺', '▸', '⏵', '◦'])?.trim_start().strip_prefix('[')?;
+    let (clock, command) = rest.split_once(']')?;
+    let digits = |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit());
+    if clock.split(':').count() != 3 || !clock.split(':').all(digits) {
+        return None;
+    }
+    let mut command = command.trim();
+    for state in ["(running)", "(background)", " running", " background"] {
+        if let Some(cut) = command.strip_suffix(state) {
+            command = cut.trim_end();
+            command = command.strip_suffix("...").or_else(|| command.strip_suffix('…')).unwrap_or(command).trim_end();
+            break;
+        }
+    }
+    Some((clock, one_line(command)))
+}
+
+/// The latest moment not after `now` at which the clock here showed `clock`.
+fn started(db: &Connection, clock: &str, now: i64) -> rusqlite::Result<Option<i64>> {
+    for day in ["+0 days", "-1 day"] {
+        let at: Option<i64> = db.query_row(
+            "SELECT CAST(strftime('%s', date(?1,'unixepoch','localtime',?2) || ' ' || ?3, 'utc') AS INTEGER)",
+            params![now / 1000, day, clock],
+            |r| r.get(0),
+        )?;
+        match at {
+            None => return Ok(None),
+            Some(at) if at <= now / 1000 => return Ok(Some(at * 1000)),
+            Some(_) => {}
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn commands(rows: &[BackgroundCommand]) -> Vec<(&str, Option<i64>)> {
+        rows.iter().map(|row| (row.command.as_str(), row.started_ms)).collect()
+    }
+
+    /// The receipt says when a command started, every Stop which ones still run. A sub-agent is no command.
+    #[test]
+    fn claude_commands_are_listed_until_a_stop_leaves_them_out() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Oskar"]);
+        let key = crate::bots::testing::session(&history, "Oskar", "t1");
+        let db = history.db().unwrap();
+        claude_started(&db, &key, "b1", "npm run\n  dev", 1_000).unwrap();
+        assert_eq!(commands(&of(&db, &key).unwrap()), [("npm run dev", Some(1_000))]);
+
+        let stop = json!([
+            {"id":"b1","type":"shell","status":"running","description":"dev server","command":"npm run dev"},
+            {"id":"b2","type":"monitor","status":"running","description":"log","command":"tail -f app.log"},
+            {"id":"b3","type":"shell","status":"completed","description":"done","command":"true"},
+            {"id":"a1","type":"subagent","status":"running","description":"Review","agent_type":"Explore"},
+            {"id":"w1","type":"workflow","status":"running","description":"Audit","name":"audit"}
+        ]);
+        claude_stopped(&db, &key, Some(&stop)).unwrap();
+        assert_eq!(commands(&of(&db, &key).unwrap()), [("npm run dev", Some(1_000)), ("tail -f app.log", None)]);
+
+        claude_stopped(&db, &key, Some(&json!([]))).unwrap();
+        assert!(of(&db, &key).unwrap().is_empty());
+        // An older Claude Code never says that a command ended.
+        claude_started(&db, &key, "b4", "npm run dev", 2_000).unwrap();
+        claude_stopped(&db, &key, None).unwrap();
+        assert!(of(&db, &key).unwrap().is_empty());
+        claude_started(&db, "no such launch", "b5", "npm run dev", 2_000).unwrap();
+    }
+
+    #[test]
+    fn a_known_command_keeps_its_first_start() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Oskar"]);
+        let key = crate::bots::testing::session(&history, "Oskar", "t1");
+        let db = history.db().unwrap();
+        let row = |command: &str, started_ms| BackgroundCommand { id: "agy:18:29:09".into(), command: command.into(), started_ms };
+        replace(&db, &key, &[row("cargo te…", Some(5_000))]).unwrap();
+        replace(&db, &key, &[row("cargo test", Some(86_405_000))]).unwrap();
+        assert_eq!(commands(&of(&db, &key).unwrap()), [("cargo test", Some(5_000))]);
+        replace(&db, &key, &[]).unwrap();
+        assert!(of(&db, &key).unwrap().is_empty());
+    }
+
+    const RULE: &str = "────────────────────────────────────────";
+
+    fn screen(lines: &str, footer: &str) -> String {
+        format!("I started the dev server in the background.\n{RULE}\n>\n{RULE}\n{lines}  {footer}\n")
+    }
+
+    #[test]
+    fn antigravity_commands_are_read_beside_the_composer() {
+        let read = |screen: &str| on_screen(screen).map(|shown| {
+            shown.into_iter().map(|line| (line.id, line.command)).collect::<Vec<_>>()
+        });
+        let line = |id: &str, command: &str| (id.to_owned(), command.to_owned());
+        assert_eq!(
+            read(&screen("● [18:29:09] npm run dev ... running\n● [18:29:09] npm run css (running)\n",
+                         "esc to cancel · 2 task(s) · /tasks    auto · Gemini 4 Neon · high")).unwrap(),
+            [line("agy:18:29:09", "npm run dev"), line("agy:18:29:09#2", "npm run css")]
+        );
+        // One line is cut by the window and one has no line at all.
+        assert_eq!(
+            read(&screen("● [17:44:02] ssh mini-m4 very-long-comm…\n", "? for shortcuts · 2 tasks · /tasks")).unwrap(),
+            [line("agy:17:44:02", "ssh mini-m4 very-long-comm…"), line("agy:+1", "")]
+        );
+        // A quoted line in the answer is not one more command.
+        let quoted = format!("● [10:00:00] old job ... running\n{}",
+                             screen("● [18:29:09] npm run dev ... running\n", "? for shortcuts · 1 task(s) · /tasks"));
+        assert_eq!(read(&quoted).unwrap(), [line("agy:18:29:09", "npm run dev")]);
+        assert!(read(&screen("", "? for shortcuts    auto · Gemini 4 Neon · high")).unwrap().is_empty());
+        assert_eq!(read("Loading…\n"), None, "no composer: nothing is known");
+    }
+
+    #[test]
+    fn a_time_of_day_is_the_last_one_that_passed() {
+        let db = Connection::open_in_memory().unwrap();
+        let now = 1_766_900_000_000;
+        for ago in [0, 3_600, 23 * 3_600] {
+            let clock: String = db.query_row("SELECT strftime('%H:%M:%S',?1,'unixepoch','localtime')",
+                                             [now / 1000 - ago], |r| r.get(0)).unwrap();
+            assert_eq!(started(&db, &clock, now).unwrap(), Some(now - ago * 1000), "{clock}");
+        }
+        assert_eq!(started(&db, "99:99:99", now).unwrap(), None);
+    }
+}

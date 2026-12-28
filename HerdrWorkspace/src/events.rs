@@ -362,6 +362,7 @@ impl Stream {
 
     async fn view(&self, agent: &core::Terminal) -> Result<Value, StoreError> {
         let background_only = crate::background_only(&self.w, agent).await;
+        crate::background_commands::refresh(&self.w, agent).await;
         let parent = helpers::parents(&self.w.history, &self.core_id, std::slice::from_ref(agent))?
             .into_values()
             .next()

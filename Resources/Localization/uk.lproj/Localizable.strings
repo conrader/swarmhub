@@ -607,6 +607,8 @@
 "Unsent draft" = "Ненадіслана чернетка";
 "%@ has been waiting at a window in its terminal for %@." = "%@ чекає біля вікна у своєму терміналі. Час очікування: %@.";
 "Opens that terminal so you can answer." = "Відкриває цей термінал, щоб ви могли відповісти.";
+"Background command" = "Фонова команда";
+"Runs in the background: %@" = "Працює у фоновому режимі: %@";
 "Unread" = "Непрочитане";
 "Folded" = "Згорнуто";
 "Inbox" = "Вхідні";

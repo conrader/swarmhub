@@ -87,6 +87,22 @@ extension HerdrClient {
         }
     }
 
+    /// A shell command that a bot left running in the background, such as a dev server. The sidebar lists it under the
+    /// bot with a dot; it has no face, no conversation and no part in whether the bot works.
+    struct BackgroundCommand: Decodable, Sendable, Hashable, Identifiable {
+        let id: String
+        /// Empty when the bot's program says only that something runs.
+        let command: String
+        /// Nil when nobody saw it start.
+        var startedMs: Int64? = nil
+
+        var label: String { command.isEmpty ? L10n.tr("Background command") : command }
+
+        func elapsed(at now: Date) -> TimeInterval? {
+            startedMs.map { max(0, now.timeIntervalSince1970 - Double($0) / 1000) }
+        }
+    }
+
     struct NativeThread: Decodable, Sendable, Hashable, Identifiable {
         let id: String
         let parent: String

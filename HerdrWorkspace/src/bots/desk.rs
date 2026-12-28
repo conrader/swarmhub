@@ -1737,7 +1737,7 @@ pub(crate) fn busy_front_desk_turn(w: &Workspace, core_id: &str, agent: &Termina
 }
 
 /// The agent's whole screen, or `None` when it cannot be read now.
-async fn screen(w: &Workspace, agent: &Terminal) -> Option<String> {
+pub(crate) async fn screen(w: &Workspace, agent: &Terminal) -> Option<String> {
     match tokio::time::timeout(std::time::Duration::from_secs(2), w.core.output(agent)).await {
         Ok(Ok(output)) if output.is_complete() => Some(output.text),
         _ => None,
