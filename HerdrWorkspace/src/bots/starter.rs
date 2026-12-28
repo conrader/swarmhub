@@ -310,7 +310,7 @@ mod tests {
                 [],
             ).unwrap();
             db.execute(
-                "INSERT INTO bot_board_meta(entry,origin,private,updated_ms) VALUES(1,'server',0,100)",
+                "INSERT INTO bot_board_meta(entry,origin,private) VALUES(1,'server',0)",
                 [],
             ).unwrap();
         }

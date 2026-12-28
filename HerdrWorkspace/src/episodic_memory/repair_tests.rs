@@ -402,6 +402,7 @@ fn the_backfill_of_the_running_server_stores_what_is_missing_once() {
             let task = insert_launch(&db, &format!("b{n}"), "c", &format!("b{n}"), 1, "leon-1", &format!("Question {n}?"), T0 + n);
             insert_reply(&db, &format!("b{n}"), "c", &format!("b{n}"), 1, "leon-1", &format!("The answer to question {n} is long enough."), T0 + 50 + n, Some(task));
         }
+        let _ = insert_launch(&db, "o1", "c", "o", 1, "other-1", "Non-pilot question", T0 + 98);
         insert_reply(&db, "o1", "c", "o", 1, "other-1", "A bot outside the pilot answers this.", T0 + 99, None);
     }
     assert_eq!(ingest::backfill_beside_requests(&history, T0 + 1000, 14).unwrap(), 20);

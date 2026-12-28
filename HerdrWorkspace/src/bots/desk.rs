@@ -9203,9 +9203,10 @@ Started the background server.\n\
             assert!(task.len() <= crate::core::MAX_TASK_BYTES);
             crate::core::validate_task(task).unwrap();
             crate::person_profile::validate_prompt(wire).unwrap();
+            let body = task.split("\n\nOpen persistent Todos").next().unwrap_or(task);
             for (i, request) in requests.iter().enumerate() {
                 let expected = if person { i.min(1) == turn } else { i == turn };
-                assert_eq!(wire.matches(*request).count(), usize::from(expected));
+                assert_eq!(body.matches(*request).count(), usize::from(expected), "turn={turn} i={i} req={request}\n{body}");
             }
             assert_eq!(wire.matches(hint.as_str()).count(), usize::from(turn == 0));
             assert!(delivered_ms().is_some());
@@ -10672,7 +10673,10 @@ Started the background server.\n\
         while state() != "delivered" && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(state(), "delivered");
+        let debug_row: (String, Option<String>) = history.db().unwrap().query_row(
+            "SELECT state, detail FROM journal WHERE id=?1", [task], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(state(), "delivered", "journal={debug_row:?} sends={}", sends.lock().unwrap().len());
 
         // Nothing but the lane is asked for the second one.
         let second = crate::bot_messages::admit(
