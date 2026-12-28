@@ -5,8 +5,8 @@
 //!   `person_offline_grace_minutes` (5). After a start the person counts as just seen.
 //! - What: only `choices` cards of `bot_cards`, never a draft, never a card of the main bot itself, never a card
 //!   the server posted (a quota choice). `classify` fails closed: a card goes to the main bot only when its own
-//!   words name routine internal work and neither it nor its reply shows a hard brake. Anything else waits for the
-//!   person, exactly as before.
+//!   words name routine internal work (or getting past a routine web popup, `Excused`) and neither it nor its reply
+//!   shows a hard brake. Anything else waits for the person, exactly as before.
 //! - How: one ask (`bot_messages`) from the card's bot to the main bot, once per card. One undelivered ask at a
 //!   time and `MAX_OPEN` unanswered ones, so a busy main bot is not woken again and again. The same question of the
 //!   same bot is not put to it twice within `SAME_TOPIC_MS`; a card that asks an open one again takes over its ask.
@@ -149,6 +149,7 @@ pub(crate) enum Class {
 const AMBIGUOUS: &str = "ambiguous";
 const SPEND: &str = "customer_billing_or_charge";
 const OUTBOUND: &str = "external_outbound_send";
+const ACCESS: &str = "prod_secret_mutation";
 
 /// Words that keep a card with the person, by hard brake (`bot_agent_settings::HardBrake` names where there is
 /// one). They apply whatever hard brakes are configured. `x*` is any word starting with x. A word after `~` is
@@ -183,7 +184,7 @@ const BRAKES: &[(&str, &[&str])] = &[
         "~publik*", "~udostepn*", "~zapros*", "~zaprasz*", "~odpisz*", "~odpowiedz*", "~powiadom*", "~napisz*",
         "~skontakt*", "~zadzwon*", "~oglos*",
     ]),
-    ("prod_secret_mutation", &[
+    (ACCESS, &[
         "password*", "passwd*", "passphrase*", "passcode*", "passkey*", "~secret*", "credential*", "api key*",
         "apikey*", "private key*", "access key*", "access token*", "api token*", "refresh token*", "~key", "~keys",
         "~token*", "~bearer", "oauth*", "2fa", "mfa", "totp*", "otp", "otps", "one time code*", "verification code*",
@@ -191,7 +192,7 @@ const BRAKES: &[(&str, &[&str])] = &[
         "captcha*", "recaptcha*", "~auth", "~authent*", "~authoriz*", "~authoris*", "~cert", "~certs",
         "~certificat*", "~ssh", "~gpg", "~pgp", "~vault*", "~permission*", "~privileg*", "~access*", "~grant*",
         "~revok*", "~rotat*", "~cookie*", "~env", "~dotenv", "~sudo", "~bypass*", "~overrid*", "~guardrail*",
-        "~sandbox*", "~sso", "seed phrase*", "~account*", "~security",
+        "~sandbox*", "~sso", "seed phrase*", "~account*", "~security", "~consent screen*",
         "haslo", "hasla", "haslem", "~klucz*", "~logowan*", "~zalog*", "~dostep*", "~uprawn*", "poswiadczen*",
         "~konto", "~konta", "~kontem", "~koncie",
     ]),
@@ -231,7 +232,9 @@ const ROUTINE: &[&str] = &[
     "compil*", "ci", "review*", "docs", "documentation", "readme", "renam*", "helper*", "todo*", "subtask*",
     "backlog*", "priorit*", "fix", "fixes", "fixing", "bug*", "patch*", "ui", "layout*", "prototyp*", "spec", "specs",
     "investigat*", "debug*", "benchmark*", "implement*", "cache*", "caching", "module*", "galaz*", "testy", "testow*",
-    "zadani*", "napraw*", "popraw*", "dokumentac*", "refaktor*",
+    "zadani*", "napraw*", "popraw*", "dokumentac*", "refaktor*", "read only check*", "read only run*", "read only pass*",
+    "read only prob*", "read only quer*", "read only question*", "read only inspect*", "read only audit*",
+    "read only scan*", "read only look*", "read only step*",
 ];
 
 /// Lower case without Polish marks, combining marks or invisible characters, which could split or hide a word.
@@ -328,16 +331,238 @@ fn brake(text: &str, own: bool) -> Option<&'static str> {
     (unread || unclear).then_some(AMBIGUOUS)
 }
 
+// ---- Routine web popups.
+//
+// "Accept the welcome modal's terms, without connecting apps, and run the read-only test" is a step on the way, but
+// `terms` and `cookie` are hard-brake words. They are excused only inside the exact phrases below. Everything else
+// the card says still goes through every list, and through `POPUP_STAYS`.
+
+const POPUPS: &[&str] =
+    &["modal", "modals", "popup", "popups", "banner", "banners", "dialog", "dialogs", "overlay", "overlays"];
+/// Getting past one.
+const PAST: &[&str] = &[
+    "accept", "accepting", "dismiss", "dismissing", "close", "closing", "reject", "rejecting", "decline", "declining",
+    "skip", "skipping",
+];
+/// What may stand between `cookie` and the popup it names.
+const COOKIE_POPUP: &[&str] =
+    &["cookie", "cookies", "consent", "privacy", "policy", "notice", "preferences", "settings"];
+/// A popup with one of these does more than stand in the way, or its card is about the person's own product.
+const POPUP_STAYS: &[&str] = &[
+    "connect*", "link*", "allow*", "enabl*", "instal*", "regist*", "join*", "enrol*", "opt in", "upgrad*", "trial*",
+    "download*", "write*", "binding", "condition*", "behalf", "compan*", "firm*", "business*", "enterprise*",
+    "organis*", "organiz*", "age", "adult*", "camera*", "microphone*", "location*", "design*", "wording", "our",
+    "user*", "visitor*", "default*", "launch*", "polacz*",
+];
+const LINKING: &[&str] = &["connect", "connecting", "reconnect", "reconnecting", "link", "linking"];
+/// Linking one of these gives access to an account, whatever else the card says.
+const LINKED: &[&str] = &[
+    "app", "apps", "integration", "integrations", "google", "meta", "apple", "icloud", "microsoft", "calendar", "drive",
+    "dropbox", "notion",
+];
+/// Before "without connecting apps", these turn it round: "it cannot go on without …", "why not connect …".
+const TURNS: &[&str] = &[
+    "not", "t", "cannot", "cant", "never", "no", "nothing", "why", "if", "unless", "impossible", "fail", "fails",
+    "failed", "stuck", "blocked", "only", "instead", "rather", "than", "stop",
+];
+
+/// A word of a text as the lists read it, and where it stands.
+type Token = (std::ops::Range<usize>, String);
+
+/// The words of a text by sentence: no phrase below reaches over the end of one.
+fn sentences(text: &str) -> Vec<Vec<Token>> {
+    let mut all = Vec::new();
+    let mut sentence: Vec<Token> = Vec::new();
+    let mut start = None;
+    for (at, c) in text.char_indices().chain([(text.len(), '\n')]) {
+        if c.is_alphanumeric() {
+            start = start.or(Some(at));
+            continue;
+        }
+        if let Some(from) = start.take() {
+            sentence.push((from..at, fold(&text[from..at])));
+        }
+        if matches!(c, '.' | '?' | '!' | ';' | '\n') && !sentence.is_empty() {
+            all.push(std::mem::take(&mut sentence));
+        }
+    }
+    all
+}
+
+/// The word at `at`, or nothing.
+fn word(words: &[Token], at: usize) -> &str {
+    words.get(at).map_or("", |(_, word)| word.as_str())
+}
+
+/// Whether a popup is named at `at`.
+fn popup(words: &[Token], at: usize) -> bool {
+    POPUPS.contains(&word(words, at)) || (word(words, at) == "pop" && matches!(word(words, at + 1), "up" | "ups"))
+}
+
+/// Where "without connecting any apps" ends, for the linking word at `verb`. `None`: it is not plainly declined.
+fn declined(words: &[Token], verb: usize) -> Option<usize> {
+    let before = |back: usize| verb.checked_sub(back).map_or("", |at| word(words, at));
+    let from = match before(1) {
+        "without" | "never" | "dont" => verb - 1,
+        "t" if before(2) == "don" => verb - 2,
+        "not" if before(2) == "do" || word(words, verb).ends_with("ing") => verb - 1,
+        _ => return None,
+    };
+    if words[..from].iter().any(|(_, said)| TURNS.contains(&said.as_str())) {
+        return None;
+    }
+    let mut end = None;
+    for at in verb + 1..words.len() {
+        match word(words, at) {
+            "app" | "apps" | "account" | "accounts" | "service" | "services" | "anything" => end = Some(at + 1),
+            "a" | "an" | "any" | "the" | "your" | "my" | "its" | "other" | "or" => {}
+            _ => break,
+        }
+    }
+    end.filter(|&end| {
+        !matches!(
+            word(words, end),
+            "but" | "except" | "other" | "besides" | "beyond" | "apart" | "unless" | "until" | "first" | "yet"
+                | "only" | "just" | "merely" | "solely"
+                | "is" | "was" | "are" | "were" | "be" | "would" | "will" | "can" | "cannot" | "cant" | "could"
+                | "should" | "may" | "might" | "impossible" | "blocked" | "fails" | "failed"
+        ) && !words[end..].iter().any(|(_, said)| TURNS.contains(&said.as_str()))
+    })
+}
+
+/// A card, or an answer to one, with the phrases of a routine popup and "in which order" taken out.
+struct Excused {
+    rest: String,
+    /// It names a routine popup: `POPUP_STAYS` applies.
+    popup: bool,
+    /// Getting past that popup is what it is about, which is routine work by itself.
+    step: bool,
+    /// It links an app or an account.
+    links: bool,
+}
+
+impl Excused {
+    fn of(text: &str) -> Self {
+        let sentences = sentences(text);
+        let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+        let (mut links, mut undeclined) = (false, false);
+        for words in &sentences {
+            for at in (0..words.len()).filter(|&at| LINKING.contains(&word(words, at))) {
+                if let Some(end) = declined(words, at) {
+                    out.push(words[at].0.start..words[end - 1].0.end);
+                } else {
+                    undeclined = true;
+                    links |= (at + 1..at + 5).any(|next| LINKED.contains(&word(words, next)));
+                }
+            }
+        }
+        // One option links nothing and another one does.
+        links |= undeclined && !out.is_empty();
+        let all = Words::of(text);
+        let read_only =
+            all.has("read only") && !["not read only", "non read only", "t read only"].iter().any(|rule| all.has(rule));
+        // Terms are routine only on a card that says it links nothing or only reads.
+        let bounded = read_only || !out.is_empty();
+        let (mut any, mut step, mut terms) = (false, false, false);
+        for words in &sentences {
+            let mut named = false;
+            for at in 0..words.len() {
+                let first = at + usize::from(matches!(word(words, at), "gdpr" | "rodo"));
+                match word(words, first) {
+                    "terms" if first == at && bounded && popup(words, at + 1) => {
+                        out.push(words[at].0.clone());
+                        (named, terms) = (true, true);
+                    }
+                    "cookie" | "cookies" => {
+                        let end = (first..words.len())
+                            .find(|&next| !COOKIE_POPUP.contains(&word(words, next)))
+                            .unwrap_or(words.len());
+                        if popup(words, end) {
+                            out.push(words[at].0.start..words[end - 1].0.end);
+                            named = true;
+                        }
+                    }
+                    // Any other consent dialog may be the one that links an account.
+                    "consent" if first == at => named |= matches!(word(words, at + 1), "banner" | "banners"),
+                    "welcome" if first == at && word(words, at + 1) == "to" => {
+                        named |= (at + 2..at + 12).any(|next| popup(words, next));
+                    }
+                    "welcome" if first == at => named |= bounded && popup(words, at + 1),
+                    // Of steps, not of goods: "the order" and "a test order" stay with the person.
+                    "order"
+                        if first == at
+                            && at > 1
+                            && matches!(word(words, at - 1), "which" | "what")
+                            && word(words, at - 2) == "in" =>
+                    {
+                        out.push(words[at].0.clone());
+                    }
+                    // Canceling a read-only test/check ("Drop the Meta AI test") is not dropping data/tables.
+                    "drop" if first == at && bounded => {
+                        let tail = (at + 1..words.len().min(at + 6)).map(|i| word(words, i)).collect::<Vec<_>>();
+                        let ends_test = tail.iter().any(|w| matches!(*w, "test" | "tests" | "check" | "checks" | "probe" | "experiment"));
+                        let names_data = tail.iter().any(|w| {
+                            matches!(*w, "table" | "tables" | "database" | "databases" | "db" | "data" | "schema" | "column" | "index" | "row" | "rows" | "volume" | "file" | "files")
+                        });
+                        if ends_test && !names_data {
+                            out.push(words[at].0.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            any |= named;
+            step |= named && words.iter().any(|(_, said)| PAST.contains(&said.as_str()));
+        }
+        // An option names the same terms again: "Accept the terms and run (f) first".
+        for words in sentences.iter().filter(|_| terms) {
+            for at in (0..words.len()).filter(|&at| word(words, at) == "terms") {
+                let verb = if at > 0 && word(words, at - 1) == "the" { at.checked_sub(2) } else { at.checked_sub(1) };
+                if verb.is_some_and(|verb| PAST.contains(&word(words, verb)))
+                    && !matches!(word(words, at + 1), "of" | "for" | "with" | "from")
+                {
+                    out.push(words[at].0.clone());
+                }
+            }
+        }
+        let rest = text
+            .char_indices()
+            .map(|(at, c)| if out.iter().any(|excused| excused.contains(&at)) { ' ' } else { c })
+            .collect();
+        Self { rest, popup: any, step, links }
+    }
+}
+
+/// The first hard brake a card, or an answer to one, shows. `Ok(true)`: it is about getting past a routine popup.
+fn own_brake(text: &str) -> Result<bool, &'static str> {
+    let card = Excused::of(text);
+    if let Some(name) = brake(&card.rest, true) {
+        return Err(name);
+    }
+    if card.links {
+        return Err(ACCESS);
+    }
+    let words = Words::of(&card.rest);
+    if card.popup && POPUP_STAYS.iter().any(|rule| words.has(rule)) {
+        return Err(AMBIGUOUS);
+    }
+    Ok(card.step)
+}
+
 /// Who decides a card with this question and these options, asked in `reply` (its visible text).
 pub(crate) fn classify(question: &str, options: &str, reply: &str) -> Class {
     let card = format!("{question}\n{options}");
-    if let Some(name) = brake(&card, true).or_else(|| brake(reply, false)) {
+    let step = match own_brake(&card) {
+        Ok(step) => step,
+        Err(name) => return Class::Person(name),
+    };
+    if let Some(name) = brake(reply, false) {
         return Class::Person(name);
     }
     let words = Words::of(&card);
     if options.trim().is_empty()
         || card.chars().count() > CARD_CHARS
-        || !ROUTINE.iter().any(|rule| words.has(rule))
+        || !(step || ROUTINE.iter().any(|rule| words.has(rule)))
     {
         return Class::Person(AMBIGUOUS);
     }
@@ -700,13 +925,13 @@ pub(super) fn close(
     let choice = match picked(&card.options, &answer) {
         Some(option) => option.to_owned(),
         // The card was routine; a directive in the main bot's own words must be as well.
-        None => match brake(&answer, true) {
-            Some(name) => {
+        None => match own_brake(&answer) {
+            Err(name) => {
                 return Ok(Err(format!(
                     "Nothing was sent: your answer to ask #{id} is not one of the card's options and may touch a hard brake ({name}). Reply with exactly one option, or with {ESCALATE} to leave the card to the person."
                 )));
             }
-            None => answer,
+            Ok(_) => answer,
         },
     };
     let main = notes::line(&bot.name);
