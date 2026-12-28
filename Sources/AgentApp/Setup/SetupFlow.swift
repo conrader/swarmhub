@@ -12,13 +12,14 @@ enum HerdrSetupOutcome: Equatable, Sendable {
 
 /// A bot that is already on the server the wizard is setting up: it can stay or become the main bot, its name is
 /// taken, and its agent program needs no second bot. `template` nil: it starts from the server's first.
-struct HerdrSetupBot: Equatable, Identifiable, Sendable { let id: UUID; let name: String; let isMain: Bool; var template: String? = nil; var needsFirstConnection = false }
+struct HerdrSetupBot: Equatable, Identifiable, Sendable { let id: UUID; let name: String; let isMain: Bool; var template: String? = nil; var needsFirstConnection = false; var look: AvatarLook? = nil }
 
 /// The wizard's main bot until its last button: an existing bot that stays or becomes the main bot (`keep`), or a new
 /// one with a name, an avatar, optional instructions, and the agent program and model it starts on. `model` empty is
 /// the program's default, the first model the server offers for it.
 struct HerdrMainBotDraft: Equatable {
-    /// The look every new main bot starts with is derived from this, so the avatar shown is the avatar created.
+    /// The look a new main bot starts with is derived from this, unless a bot on the server has it; the avatar shown is
+    /// the avatar created.
     static let avatarSeed = "main-bot"
     var allowHelpers = false
     var keep: UUID?
@@ -33,7 +34,10 @@ struct HerdrMainBotDraft: Equatable {
     /// server's first when the ones chosen before are not offered there.
     mutating func begin(offer: HerdrOffer, bots: [HerdrSetupBot]) {
         keep = bots.first(where: \.isMain)?.id
-        if case .unpicked = avatar { let mark = GrokDefaultLook.mark(for: Self.avatarSeed); avatar = .mark(shape: mark.shape, colour: mark.colour) }
+        if case .unpicked = avatar {
+            let mark = UnusedAvatar.mark(besides: bots.compactMap(\.look), seed: Self.avatarSeed, preferred: GrokDefaultLook.mark(for: Self.avatarSeed))
+            avatar = .mark(shape: mark.shape, colour: mark.colour)
+        }
         if offer.program(template) == nil {
             model = template.isEmpty ? HerdrModelChoice.recommended : ""
             template = offer.programs.first?.template ?? ""

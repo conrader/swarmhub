@@ -131,7 +131,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(first.step == .mainBot && first.readsSavedServer && first.herdr.sshDestination == "deploy@box.example.com" && !store.setupAddsServer, "a server that is set up skips Connect")
     let other = Bot(name: "Other", backend: .herdr); store.bots = [other]; other.canManageBots = true
     #expect(store.wizardStart().step == .mainBot && !store.setupAddsServer, "THE server has its main bot: still no second server")
-    #expect(store.setupHerdrBots(on: boxServer) == [HerdrSetupBot(id: other.id, name: "Other", isMain: true, template: nil)])
+    #expect(store.setupHerdrBots(on: boxServer) == [HerdrSetupBot(id: other.id, name: "Other", isMain: true, template: nil, look: other.avatarLook)])
     // The stand-in for a list that was never saved is found by its place, so "This Mac" keeps the id the launch token belongs to.
     let fresh = wizardStore()
     #expect(fresh.setupHerdrID(for: HerdrServerDraft(kind: .local)) == HerdrServer.defaultID)

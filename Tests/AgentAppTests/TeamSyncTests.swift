@@ -552,6 +552,9 @@ struct TeamSyncTests {
             default: return (404, [:])
             }
         }
+        // Jarvis has the avatar the server's new bot would derive from its id.
+        let derived = GrokDefaultLook.mark(for: jetKey)
+        jarvis.avatarMark = derived
         store.bots = [jarvis]
         store.setCanManageBots(jarvis, true)
         store.removedBots[server.id] = [removedKey]
@@ -601,6 +604,8 @@ struct TeamSyncTests {
         #expect(!store.bots.contains { $0.id.uuidString.lowercased() == removedKey })
         #expect(imported.name == "JetClerk")
         #expect(imported.herdrAgentName == "jetclerk-abcdef")
+        #expect(imported.avatarMark != nil && imported.avatarMark != derived && imported.avatarLook != jarvis.avatarLook, "an avatar no other bot has")
+        #expect(store.unsettledAvatars == [jetID], "one the server's layout has for it still comes first")
         #expect(imported.persona == "Handle flight ops.")
         #expect(store.herdrTemplate(for: imported) == "swarmhub-codex")
         #expect(store.herdrModel(for: imported) == "custom-model-1")

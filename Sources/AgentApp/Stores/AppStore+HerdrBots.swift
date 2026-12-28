@@ -260,9 +260,8 @@ extension AppStore {
             bot.requiresToolReview = true
             bot.reviewedRole = reviewed.binding
         }
-        if request.shape != nil || request.colour != nil {
-            bot.avatarMark = AvatarLook.effectiveMark(shape: request.shape, colour: request.colour, seed: bot.avatarSeed); bot.avatarMarkMigrated = false
-        }
+        // The words the request has are kept; what it leaves out is one no other bot has.
+        bot.avatarMark = unusedAvatar(seed: bot.avatarSeed, shape: request.shape, colour: request.colour)
         bots.append(bot)
         setHerdrServer(server.id, for: bot)
         setHerdrTemplate(template?.name ?? herdrTemplate(for: manager) ?? "", for: bot)

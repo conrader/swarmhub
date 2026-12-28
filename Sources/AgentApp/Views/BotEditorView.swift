@@ -104,7 +104,7 @@ struct BotEditorView: View {
                 Button(remaining.isEmpty ? SimpleCopy.save : "Retry failed changes") { save() }.buttonStyle(.appleProminent).keyboardShortcut(.defaultAction).disabled(fields.name.trimmingCharacters(in: .whitespaces).isEmpty)
             }.controlSize(.large).padding(16)
         }.disabled(saving).interactiveDismissDisabled(saving).frame(width: 560, height: 720).background(AppColor.panel).onAppear {
-            fields = bot.map { BotEditorFields(bot: $0, store: store) } ?? .newAgent(avatarSeed: newAvatarSeed)
+            fields = bot.map { BotEditorFields(bot: $0, store: store) } ?? .newAgent(mark: store.unusedAvatar(seed: newAvatarSeed))
             if bot == nil { nameFocused = true }
         }
         .task {
@@ -221,10 +221,9 @@ struct BotEditorFields {
     private var originalCanManage = false
 
     init() {}
-    /// A new agent runs on Herdr.
-    static func newAgent(avatarSeed: String = UUID().uuidString.lowercased()) -> BotEditorFields {
+    /// A new agent runs on Herdr. `mark` is the avatar it starts with, one no other bot has (`AppStore.unusedAvatar`).
+    static func newAgent(mark: AvatarMark) -> BotEditorFields {
         var fields = BotEditorFields()
-        let mark = GrokDefaultLook.mark(for: avatarSeed)
         fields.avatar = .mark(shape: mark.shape, colour: mark.colour)
         return fields
     }
