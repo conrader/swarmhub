@@ -1,9 +1,29 @@
 # Changelog
 
-## Unreleased
+## 0.8.262 (build 294)
 
+Server 0.2.182 · iOS 0.8.262 (build 29).
+
+- Moves SQLite WAL checkpointing off the `History` write mutex (`PRAGMA wal_autocheckpoint = 0` + dedicated non-blocking background `PASSIVE` checkpointer) to prevent 20–28 s freezes on busy workspace servers, and stops showing misleading "Connecting to workspace…" banners over an already-connected tunnel (#todo-7113, #todo-7117).
+- Adds a dedicated fast-lane person queue (`serve_people`), automatic zero-loss steer-to-queue fallback with shared `client_message_id` across server, Mac, and iPhone, and suppresses routine bot-to-bot queue wait noise from chat (#todo-7087, #todo-7079, #todo-7085).
+- Brings iPhone companion UI parity with desktop (header status pill, unified work summary, live agent counts, inline checklists, refreshed bot editor & chat layout) and adds `@` bot mentions with autocomplete on iOS (#todo-6981, #todo-6999).
+- Fixes dropped Antigravity replies and Claude Stop-hook reply races (`capture-claude-reply` retry + JSONL backfill), turns protocol errors into retryable unreachable notices, reconciles orphaned sub-agent rows (fixing stale 70-hour helper indicators) across server and Mac sidebar, and exempts active Browser Box turns from premature human-turn guardrails (#todo-7100, #todo-7104, #todo-7091, #todo-7071).
+- Redesigned macOS Settings window with a compact 28 pt title bar, fixed 220 pt non-collapsible sidebar, and taller default size (`860×700`, min `760×580`) (#todo-7052).
 - Says what a bot's background script does instead of showing its shell command, in up to two lines (Mac and iPhone): the bot's own description of it, or else words read from the command, such as "Running release-preflight.sh on mini-m4". On the Mac the tooltip keeps the command (#todo-7026).
 - Bots no longer ask you about a website's welcome or cookie popup, the order of read-only tests or other tactics: they decide, or ask the bot that gave them the work or the main bot. If such a card still appears, it goes to the main bot. Money, sending, passwords, linking an account, data loss, contracts, legal and tax stay with you (#todo-7031).
+
+## 0.8.261 (build 293)
+
+Server 0.2.181.
+
+- Fixes a server-wide SQLite join-order regression in `0.2.180` where 2-second desk ticks scanned the full `journal` table under the write lock while checking uncovered steers (dropping query time from seconds to milliseconds).
+- Fixes `memory_search` coverage lookup picking the non-covering `bot_episodes_sizes` index (`538 ms → 6 ms`) and raises pooled SQLite reader cache size to 8 MB.
+- Fixes a macOS sidebar visual bug where a bot's animated avatar view could stay visible over the helper tree connector line after its row moved or left the list (#todo-6950).
+
+## 0.8.260 (build 292)
+
+Server 0.2.180.
+
 - Shows how many agents work beside the server load in the message box on the Mac: the total, then the bots and helpers in it, such as 6 (2b · 4h). A narrow window shows the total alone. The AI usage limits list the same count in words. A script that a finished turn left running and a helper that answered or stopped do not count (#todo-6821).
 - Brings the AI quota and the server's one-minute load back to the message box on the Mac, beside the model picker. Clicking the quota opens all AI usage limits and the server load (#todo-6698).
 - Lists the shell commands a bot left running in the background under it in the sidebar (Mac and iPhone), with a dot, the command and its running time. Helpers keep the bot's small face, and a running command does not make the bot look busy (#todo-6702).

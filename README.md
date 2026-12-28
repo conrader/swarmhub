@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.261`)
+## At a Glance (`v0.8.262`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,12 +76,14 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.261](docs/releases/v0.8.261.md) *(build 293)*
-- Fixes a server-wide SQLite join-order regression in `0.2.180` where 2-second desk ticks scanned the full `journal` table under the write lock while checking uncovered steers (dropping query time from seconds to milliseconds).
-- Fixes `memory_search` coverage lookup picking the non-covering `bot_episodes_sizes` index (`538 ms → 6 ms`) and raises pooled SQLite reader cache size to 8 MB.
-- Fixes a macOS sidebar visual bug where a bot's animated avatar view could stay visible over the helper tree connector line after its row moved or left the list.
+### [SwarmHub 0.8.262](docs/releases/v0.8.262.md) *(build 294)*
+- Moves SQLite WAL checkpointing off the write mutex (`wal_autocheckpoint = 0` with a non-blocking background `PASSIVE` checkpointer) to eliminate multi-second freezes on busy workspace servers, and stops showing misleading "Connecting to workspace…" banners over an already-connected tunnel.
+- Improves chat delivery reliability with a dedicated person fast-lane queue (`serve_people`), automatic zero-loss steer-to-queue fallback with shared client message IDs across server, Mac, and iPhone, and quieter routine bot-to-bot wait notices.
+- Brings iPhone companion UI parity with desktop (header status pill, unified work summary, live agent counts, inline checklists, refreshed bot editor & chat layout) and adds `@` bot mentions with autocomplete on iOS.
+- Fixes dropped Antigravity replies and Claude Stop-hook reply races, reconciles orphaned sub-agent statuses across sidebar and server, exempts active Browser Box turns from premature human-turn guardrails, and lets bots handle routine website/consent popups without interrupting you.
+- Redesigns the macOS Settings window with a compact 28 pt title bar, fixed 220 pt sidebar, and taller default frame, and shows human-readable two-line descriptions for running background scripts on Mac and iPhone.
 
-[Everything in 0.8.261](docs/releases/v0.8.261.md)
+[Everything in 0.8.262](docs/releases/v0.8.262.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)
