@@ -125,6 +125,37 @@ fn a_short_steer_passes_the_messages_that_are_a_bit_close_to_every_question() {
 }
 
 #[test]
+fn of_two_messages_with_close_words_the_one_whose_whole_turn_fits_comes_first() {
+    let (_dir, history) = temp_history();
+    let db = history.db().unwrap();
+    let bot = "recall-both";
+    insert_bot(&db, bot, "SwarmHub", "swarmhub-both");
+    let now = T0 + 10 * DAY;
+    let add = |request: &str, reply: &str, at_ms: i64, whole: [f32; 4], own: [f32; 4]| -> i64 {
+        let body = format!("Request:\n{request}\n\nReply:\n{reply}");
+        let id = ingest::insert_episode(&db, bot, "turn_pair", None, None, Some("user"), at_ms, None, request, &body, CAP).unwrap().unwrap();
+        for (index, vector) in [(0, whole), (embed::OWN_WORDS_CHUNK, own)] {
+            let length = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
+            db.execute("INSERT INTO bot_episode_chunks VALUES(?1,?2,?3,0,9,'h','m',4,?4)",
+                params![id, bot, index, encode_f16_le(&vector.map(|value| value / length))]).unwrap();
+        }
+        db.execute("UPDATE bot_episodes SET embed_state='embedded' WHERE id=?1", [id]).unwrap();
+        id
+    };
+    for n in 0..40_i64 {
+        let page = [0.93, 0.25, if n % 2 == 0 { 0.2 } else { -0.2 }, if n % 4 < 2 { 0.15 } else { -0.15 }];
+        add(&format!("Please look at page {n} again"), &format!("Page {n} is in order."), now - n * MIN, page, page);
+    }
+    let fits = add("Mowę puść na zapasowej maszynie", "Przeniosłem.", now - 3 * DAY, [0.6, 0.6, 0.5, 0.0], [0.6, 0.6, 0.52, 0.0]);
+    // Its words are a hair closer, but the turn was about something else.
+    let other = add("Puść to jeszcze raz", "Gotowe.", now - 3 * DAY, [0.9, 0.1, 0.0, -0.4], [0.6, 0.62, 0.5, 0.0]);
+    let cmd = SearchCommand::parse_mcp(&json!({"query": "Which computer does the transcription?"})).unwrap();
+    let query = [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2, 0.0, 0.0];
+    let hits = search::search_sync_on_db(&db, bot, &cmd, Some(&query), now).unwrap();
+    assert_eq!(ids(&hits)[..2], [fits, other], "{:?}", ids(&hits));
+}
+
+#[test]
 fn a_decision_right_after_an_answer_moves_up_only_when_the_search_found_it() {
     let (_dir, history) = temp_history();
     let db = history.db().unwrap();

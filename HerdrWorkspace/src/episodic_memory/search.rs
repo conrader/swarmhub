@@ -33,7 +33,7 @@ const MAX_COUNTED_WORDS: usize = 12;
 const MIN_SIMILARITY: f32 = 0.15;
 /// Nearly as close as the closest episode.
 const NEAR_SIMILARITY: f32 = 0.15;
-/// How many messages the mean of the person's vectors (`Centre`) starts with at nothing. With few messages the mean
+/// How many vectors the mean of all of them (`Centre`) starts with at nothing. With few messages the mean
 /// says more about each of them than about what they share; with hundreds this changes nothing.
 const CENTRE_PRIOR: f32 = 16.0;
 /// Share of the best BM25 value that still counts as a strong text match.
@@ -260,20 +260,34 @@ impl BotVectorIndex {
         &self.f16_data[at * self.dim..(at + 1) * self.dim]
     }
 
-    /// The mean of the person's own-words vectors, and `query` seen from there.
-    fn centre(&self, query: &[f32]) -> Option<Centre> {
+    /// The mean of the vectors of one kind, and `query` seen from there. `own`: those of the person's own words, or
+    /// else those of whole episodes. Both kinds share a large part, but not the same one.
+    fn centre(&self, query: &[f32], own: bool) -> Option<Centre> {
         if self.dim == 0 || query.len() != self.dim {
             return None;
         }
         let mut mean = vec![0.0f32; self.dim];
-        let mut messages = 0;
-        for at in (0..self.own_words.len()).filter(|at| self.own_words[*at]) {
+        let mut rows = 0;
+        for at in (0..self.own_words.len()).filter(|at| self.own_words[*at] == own) {
             mean.iter_mut().zip(self.row(at)).for_each(|(sum, &bits)| *sum += half(bits));
-            messages += 1;
+            rows += 1;
         }
-        let share = 1.0 / (messages as f32 + CENTRE_PRIOR);
+        let share = 1.0 / (rows as f32 + CENTRE_PRIOR);
         mean.iter_mut().for_each(|value| *value *= share);
         Centre::new(mean, query)
+    }
+
+    /// How close each episode as a whole is to the query, seen from the mean of all of them. Its best part counts.
+    fn whole_closeness(&self, query: &[f32]) -> HashMap<i64, f32> {
+        let mut closest = HashMap::new();
+        let Some(centre) = self.centre(query, false) else { return closest };
+        for at in (0..self.own_words.len()).filter(|at| !self.own_words[*at]) {
+            let closeness = centre.closeness(self.row(at));
+            closest.entry(self.episode_ids[at])
+                .and_modify(|best: &mut f32| *best = best.max(closeness))
+                .or_insert(closeness);
+        }
+        closest
     }
 
     /// Scans cosine similarity (dot product over unit-normalized vectors), returning max score per `episode_id`.
@@ -304,12 +318,12 @@ impl BotVectorIndex {
     }
 }
 
-/// Where the person's messages to a bot lie on average, and the query as seen from there.
+/// Where the person's messages to a bot (or the bot's whole episodes) lie on average, and the query as seen from there.
 ///
 /// All of these messages are alike in some ways: one person, one tone, the same few projects. In the pilot this shared
-/// part is 0.65 to 0.68 of the length of each vector. With the plain cosine a message near the average is therefore
-/// close to every question, and it stood above the one short message that says what was asked for. Seen from the
-/// average, only what sets a message apart is compared.
+/// part is 0.65 to 0.68 of the length of each vector, and 0.72 to 0.77 for whole episodes. With the plain cosine a
+/// message near the average is therefore close to every question, and it stood above the one short message that says what
+/// was asked for. Seen from the average, only what sets a message apart is compared.
 struct Centre {
     mean: Vec<f32>,
     /// From the mean to the query, as a unit vector.
@@ -780,6 +794,15 @@ fn own_similarity(
     }))
 }
 
+/// How close an episode is by the person's words in it and as a whole, both without what all of them share. `None`: it
+/// has no vector yet.
+fn closeness(own: Option<&OwnWords>, whole: Option<&f32>) -> Option<f32> {
+    match (own, whole) {
+        (Some(own), Some(whole)) => Some((own.closeness + whole) / 2.0),
+        (own, whole) => own.map(|own| own.closeness).or(whole.copied()),
+    }
+}
+
 /// The order by the person's own words, for those that are nearly as close to the query as the closest episode.
 fn own_places(own: &HashMap<i64, OwnWords>, best: f32) -> HashMap<i64, usize> {
     let mut near: Vec<(i64, f32)> = own.iter()
@@ -1231,10 +1254,12 @@ fn rank_on_db(
     let mut whole: HashMap<i64, f32> = HashMap::new();
     let mut best = 0.0;
     let mut centre = None;
+    let mut whole_closeness: HashMap<i64, f32> = HashMap::new();
     let vec_arm = if let Some(qv) = query_vec {
         let (index, cached) = get_or_load_bot_vectors(db, bot_id, qv.len())?;
         warm = cached;
-        centre = index.centre(qv);
+        centre = index.centre(qv, true);
+        whole_closeness = index.whole_closeness(qv);
         let scores = index.cosine_scores(qv);
         let (arm, filtered_best) = vector_arm(db, bot_id, &scores, kind_sql, since_ms)?;
         best = filtered_best;
@@ -1260,6 +1285,8 @@ fn rank_on_db(
         scored.push(hit);
     }
     let own_places = own_places(&own, best);
+    let closeness_of = |id: i64| closeness(own.get(&id), whole_closeness.get(&id));
+    let closest = scored.iter().filter_map(|hit| closeness_of(hit.id)).fold(f32::NEG_INFINITY, f32::max);
     scored.retain_mut(|hit| {
         let at = ranking::Places {
             text: text_arm.places.place(hit.id),
@@ -1268,7 +1295,8 @@ fn rank_on_db(
             own: own_places.get(&hit.id).copied(),
         };
         let Some(score) = ranking::score(at, hit.voice, recency_decay(now_ms, hit.created_ms)) else { return false };
-        hit.score = score;
+        // One that was not embedded yet keeps its score: nothing tells that it is further away.
+        hit.score = score * closeness_of(hit.id).map_or(1.0, |closeness| ranking::closeness_factor(closeness, closest));
         hit.strong = ranking::is_strong(at, hit.voice);
         hit.evidence = match (at.text, at.meaning.or(at.own)) {
             (Some(_), Some(_)) => "hybrid",
@@ -1447,16 +1475,32 @@ mod tests {
         let query = [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2, 0.0, 0.0];
         let (average, apart) = (f16_row(&unit([0.93, 0.25, 0.2, 0.15])), f16_row(&unit([0.55, 0.6, 0.55, 0.0])));
         assert!(dot_f16(&query, &average) > dot_f16(&query, &apart), "the average message is close to everything");
-        let centre = index(true, 40).centre(&query).expect("a centre");
-        assert!(centre.closeness(&apart) > centre.closeness(&average) + 0.2);
-        // Vectors of whole episodes do not count, and without any message it is the plain cosine.
-        for index in [index(false, 40), index(true, 0)] {
-            let centre = index.centre(&query).expect("a centre");
-            assert!((centre.closeness(&apart) - dot_f16(&query, &apart)).abs() < 1e-3);
+        for own in [true, false] {
+            let centre = index(own, 40).centre(&query, own).expect("a centre");
+            assert!(centre.closeness(&apart) > centre.closeness(&average) + 0.2);
+            // Vectors of the other kind do not count, and without any it is the plain cosine.
+            for index in [index(!own, 40), index(own, 0)] {
+                let centre = index.centre(&query, own).expect("a centre");
+                assert!((centre.closeness(&apart) - dot_f16(&query, &apart)).abs() < 1e-3);
+            }
         }
-        assert!(index(true, 40).centre(&[1.0, 0.0]).is_none(), "another vector size");
+        assert!(index(true, 40).centre(&[1.0, 0.0], true).is_none(), "another vector size");
+        assert!(index(false, 40).whole_closeness(&[1.0, 0.0]).is_empty());
         let broken = BotVectorIndex { dim: 4, episode_ids: vec![1; 40], own_words: vec![true; 40], f16_data: vec![0x7c00; 160] };
-        assert!(broken.centre(&query).is_none(), "vectors that are none");
+        assert!(broken.centre(&query, true).is_none(), "vectors that are none");
+
+        // An episode counts by its best part, and its own-words row is left to the other order.
+        let mut parts = index(false, 40);
+        let row = |own: bool, vector| (90, own, unit(vector));
+        assert!(parts.patch(&[], &[row(false, [0.93, 0.25, 0.2, 0.15]), row(false, [0.55, 0.6, 0.55, 0.0]), row(true, [0.7, 0.7, 0.0, 0.0])]));
+        let whole = parts.whole_closeness(&query);
+        let centre = parts.centre(&query, false).expect("a centre");
+        assert_eq!((whole.len(), whole[&90]), (41, centre.closeness(&apart)));
+        assert!(whole[&90] > whole[&0] + 0.2);
+
+        let words = |closeness| OwnWords { similarity: 0.9, closeness };
+        assert_eq!(closeness(Some(&words(0.5)), Some(&0.25)), Some(0.375));
+        assert_eq!((closeness(Some(&words(0.5)), None), closeness(None, Some(&0.25)), closeness(None, None)), (Some(0.5), Some(0.25), None));
     }
 
     #[test]

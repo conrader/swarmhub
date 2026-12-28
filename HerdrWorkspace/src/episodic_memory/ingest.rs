@@ -149,7 +149,20 @@ const ONE_LINE_NOTES: &[&str] = &[
     "Standing operational approvals:",
     // The app's note for every bot but the main one (`HerdrModelRequest.elsewhere`).
     "Only if the person is asking you to change which agent program or model a bot runs on",
+    MODEL_NOTE_LEAD,
+    MODEL_BRIEF_LEAD,
 ];
+
+/// The app's note for the main bot, in front of a message that asks for a model change (`HerdrModelRequest.how`), and
+/// the short one it has with its other notes (`HerdrModelRequest.brief`). An example block follows each of them; the
+/// lines after it are in `NOTE_LINES`.
+const MODEL_NOTE_LEAD: &str = "The person may be asking you to change which agent program or model";
+const MODEL_BRIEF_LEAD: &str = "For a model change, end with this block.";
+
+/// Notes with an example in a fence after them. Only there is it an example: a bot can write the same block in earnest.
+fn leads_to_example(line: &str) -> bool {
+    ["Choice cards", "Drafts for approval:", MODEL_NOTE_LEAD, MODEL_BRIEF_LEAD].iter().any(|lead| line.starts_with(lead))
+}
 
 fn one_line_note(line: &str) -> bool {
     ONE_LINE_NOTES.iter().any(|lead| line.starts_with(lead))
@@ -203,6 +216,8 @@ const NOTE_LINES: &[&str] = &[
     "Give an independent part of a larger task to a helper, so you stay free",
     "You can hand a self-contained subtask to a helper agent that works on its own",
     "then `swarmhub-herdr helper wait NAME` for its answer.",
+    r#""bots" is "all" (every bot on your server, you included) or a list of bot names."#,
+    "Tell the person which choice you requested. The app hides the block.",
 ];
 
 /// The examples in these notes. A block a bot wrote itself names a real bot and stays.
@@ -385,10 +400,10 @@ fn clean_text(raw: &str, cut: bool) -> String {
                 && !t.starts_with("Delegate a self-contained task ")
                 && !t.starts_with("SwarmHub team commands:")
                 && !one_line_note(t);
-            example = t.starts_with("Choice cards") || t.starts_with("Drafts for approval:");
+            example = leads_to_example(t);
             continue;
         }
-        if example && (t.starts_with("```choices") || t.starts_with("```draft")) {
+        if example && ["```choices", "```draft", "```swarmhub"].iter().any(|fence| t.starts_with(fence)) {
             fence = true;
             block = false;
             example = false;

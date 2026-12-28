@@ -252,6 +252,45 @@ fn the_one_line_notes_are_not_stored_and_take_nothing_else_along() {
     assert_eq!(ingest::distill_task_text(said), said, "talk about a note stays");
 }
 
+/// The app's two notes for the main bot on model changes (`HerdrModelRequest.how` and `.brief`), the first one shortened
+/// inside its lines.
+const MODEL_NOTES: [&str; 2] = [
+    r#"The person may be asking you to change which agent program or model bots run on. That is a setting of SwarmHub, the app they are chatting from, and you have it changed by ending your reply with a fenced block like this:
+
+```swarmhub
+{"op":"set_model","decision":"decided","bots":"all","runtime":"Codex","model":"sol 6.2"}
+```
+
+"bots" is "all" (every bot on your server, you included) or a list of bot names. "runtime" names the agent program. An answer already running finishes on its current model.
+Tell the person which choice you requested. The app hides the block. Do not edit files or restart agents yourself to change a model."#,
+    r#"For a model change, end with this block. Use "decided" only for an explicit request. "bots" is "all" or a name list.
+```swarmhub
+{"op":"set_model","decision":"decided","bots":"all","runtime":"Codex","model":"sol 6.2"}
+```"#,
+];
+
+#[test]
+fn the_notes_on_model_changes_go_with_their_example_and_a_real_request_stays() {
+    for note in MODEL_NOTES {
+        assert!(ingest::has_launch_notes(note) && ingest::has_launch_notes(&ingest::clip_chars(note, 120)), "{note}");
+        for raw in [format!("{note}\n\nPut Leon on Opus."), format!("{note}\nPut Leon on Opus."), format!("Put Leon on Opus.\n\n{note}")] {
+            let text = ingest::distill_task_text(&raw);
+            assert_eq!(text, "Put Leon on Opus.", "{raw}");
+            assert!(!ingest::has_launch_notes(&text));
+        }
+        assert_eq!(ingest::distill_task_text(note), "");
+        assert_eq!(ingest::clean_launch(&ingest::clip_chars(note, 100)), "", "the title an earlier version made of it");
+        // The reply behind it is kept with the block the bot wrote, also when that is the one of the example.
+        let block = "Every bot moves to Codex.\n\n```swarmhub\n{\"op\":\"set_model\",\"decision\":\"decided\",\"bots\":\"all\",\"runtime\":\"Codex\",\"model\":\"sol 6.2\"}\n```";
+        let (mut title, mut body) = (ingest::clip_chars(note, 100), format!("Request:\n{note}\n\nMove all bots.\n\nReply:\n{block}"));
+        ingest::clean_episode(&mut title, &mut body);
+        assert_eq!((title.as_str(), body), ("Move all bots.", format!("Move all bots.\n\nReply:\n{block}")));
+    }
+    let said = "The person may be asking you to wait. Is the model change done?";
+    assert!(!ingest::has_launch_notes(said));
+    assert_eq!(ingest::distill_task_text(said), said, "talk about it stays");
+}
+
 #[test]
 fn the_start_takes_the_one_line_notes_out_of_older_episodes() {
     let (_dir, history) = setup();
