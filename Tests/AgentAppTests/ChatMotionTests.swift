@@ -67,6 +67,33 @@ import Testing
         #expect(RowTravel.key(id, place: .working, reduceMotion: true) == RowTravel.key(id, place: .working, reduceMotion: true))
     }
 
+    private struct TravellingParts: View {
+        @Namespace private var travel
+        let id = UUID()
+        var body: some View {
+            VStack(alignment: .leading, spacing: 0) {
+                Group {
+                    // Not texts: theirs is the frame of the letters, and those pass each other even on one place.
+                    Color.clear.frame(height: 46).accessibilityElement().accessibilityIdentifier("travel.parent")
+                    Color.clear.frame(height: 120).accessibilityElement().accessibilityIdentifier("travel.helpers")
+                }.modifier(RowTravel(id: id, place: .working, namespace: travel))
+            }.frame(width: 264, height: 200, alignment: .top)
+        }
+    }
+
+    @Test func theViewsOfOneRowTravelTogetherAndNotToOnePlace() async throws {
+        let fixture = ServerFixture { _ in (404, [:]) }
+        fixture.store.launchWorkEnabled = false
+        try await withAccessibleBlock(TravellingParts(), fixture: fixture, size: .init(width: 264, height: 200)) { host in
+            try await waitUntil(timeout: .seconds(4)) { element("travel.helpers", in: host) != nil }
+            let parent = try #require(element("travel.parent", in: host)?.accessibilityFrame?())
+            let helpers = try #require(element("travel.helpers", in: host)?.accessibilityFrame?())
+            #expect(parent.height == 46 && helpers.height == 120)
+            // Screen coordinates: up is larger.
+            #expect(helpers.maxY <= parent.minY + 0.5, "\(helpers) stands under \(parent)")
+        }
+    }
+
     // MARK: The eyes
 
     @Test func theEyesFollowOnlyWhereThePoseDoesNotSpeak() {
