@@ -129,7 +129,7 @@ struct ChatServerStatusSheet: View {
                         if let memory = display.memoryLine { LabeledContent(L10n.tr("Memory"), value: memory) }
                     }
                     Section(L10n.tr("Working now")) {
-                        let agentIndex = AgentIndex(workspace: store.workspace)
+                        let agentIndex = BotListModel.AgentIndex(workspace: store.workspace)
                         Text(display.workingLine ?? L10n.tr("Not read yet")).foregroundStyle(.secondary)
                         ForEach(store.bots.filter { works($0, in: agentIndex) }) { workingRow($0) }
                     }
@@ -143,7 +143,7 @@ struct ChatServerStatusSheet: View {
         .accessibilityIdentifier("chat.serverStatusSheet")
     }
 
-    private func works(_ bot: Bot, in index: AgentIndex) -> Bool {
+    private func works(_ bot: Bot, in index: BotListModel.AgentIndex) -> Bool {
         index.liveAgent(of: bot)?.isInTurn == true || store.helperRows(of: bot).contains(where: \.working)
     }
 
