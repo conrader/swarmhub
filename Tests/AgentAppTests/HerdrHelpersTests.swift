@@ -31,7 +31,7 @@ private let listingJSON = """
     #expect(list.helpers[0].runLine == "some-model" && list.helpers[0].difficultyLine == "Easy task" && list.helpers[0].reply?.text == "follow-up ok" && list.helpers[1].runLine.isEmpty)
     #expect(list.helpers.map(\.statusLine) == ["Answered", "Working", "Answered", "Session ended"])
     #expect(list.helpers.map(\.isLive) == [true, true, false, false] && list.helpers.map(\.isWorking) == [false, true, false, false])
-    #expect(HerdrHelperRow.fragment(list.helpers[0]) == "Answered · follow-up ok · some-model" && HerdrHelperRow.fragment(list.helpers[1]) == "Working")
+    #expect(HerdrHelperRow.fragment(list.helpers[0]) == "Answered · some-model" && HerdrHelperRow.fragment(list.helpers[1]) == "Working")
     #expect(HerdrHelpersSection.count(list) == "2 of 3 running")
     #expect(HerdrHelpersSection.count(HerdrClient.Helpers(core: "c", parent: list.parent, helpers: [list.helpers[1]])) == "1 running")
     let waiting = HerdrClient.Helper(address: "a", createdMs: 1, name: "n", state: "live", status: .init(state: "blocked"))
@@ -98,25 +98,34 @@ private let listingJSON = """
     #expect(live.activeTurn == "second-turn" && live.state == "working")
 }
 
-@Test func sidebarHelperShowsModelAlongsideToolActivity() {
-    let helper = HerdrClient.Helper(address: "r", createdMs: 1, name: "checks", model: "gpt-6.2-sol",
-                                    modelLabel: "gpt-6.2-sol", sidebarSummary: "Shell command",
-                                    state: "live", status: .init(state: "working"))
-    #expect(HerdrHelperRow.fragment(helper) == "Working · Shell command · gpt-6.2-sol")
+/// #todo-6765: the line under a helper's name is its state and its model; the tool or file is in the tooltip.
+@Test func sidebarHelperShowsOnlyItsStateAndModel() {
+    var helper = HerdrClient.Helper(address: "r", createdMs: 1, name: "checks", model: "claude-opus-5-6", modelLabel: "Opus 5.6", task: "Run CI",
+                                    sidebarSummary: "Read · flame.png", state: "live", status: .init(state: "working"))
+    #expect(HerdrHelperRow.fragment(helper) == "Working · Opus 5.6")
+    #expect(HerdrHelperRow.tooltip(helper) == "checks · Opus 5.6 · Working · Read · flame.png · Run CI")
+    helper.sidebarSummary = nil
+    #expect(HerdrHelperRow.tooltip(helper) == "checks · Opus 5.6 · Working · Run CI", "the assignment is there once")
+    helper.status = .init(state: "blocked")
+    #expect(HerdrHelperRow.fragment(helper) == "Needs input · Opus 5.6")
+    #expect(HerdrHelperRow.tooltip(helper) == "checks · Opus 5.6 · Waiting for an answer in its terminal · Run CI")
 }
 
 @Test func sidebarDistinguishesCurrentWorkFromAnEarlierReply() {
-    let reply = HerdrClient.Helper.Reply(id: 1, text: "14 call sites updated.")
+    let reply = HerdrClient.Helper.Reply(id: 1, text: "14 call sites\nupdated.")
     var helper = HerdrClient.Helper(address: "r", createdMs: 4, name: "tests", task: "Run CI", state: "live",
                                     status: .init(state: "working"), answered: true, reply: reply)
-    #expect(HerdrHelperRow.fragment(helper) == "Working · Run CI")
+    #expect(HerdrHelperRow.fragment(helper) == "Working")
     helper.status = .init(state: "blocked")
-    #expect(HerdrHelperRow.fragment(helper) == "Waiting · Run CI")
+    #expect(HerdrHelperRow.fragment(helper) == "Needs input")
     helper.status = .init(state: "error")
-    #expect(HerdrHelperRow.fragment(helper) == "Reported an error · Run CI")
+    #expect(HerdrHelperRow.fragment(helper) == "Reported an error")
     let archived = HerdrClient.Helper(address: "r", createdMs: 4, name: "tests", state: "gone", answered: true, reply: reply)
-    #expect(archived.statusLine == "Answered")
-    #expect(HerdrHelperRow.fragment(archived) == "Answered · 14 call sites updated.")
+    #expect(archived.statusLine == "Answered" && HerdrHelperRow.fragment(archived) == "Answered")
+    #expect(HerdrHelperRow.tooltip(archived) == "tests · Answered · 14 call sites updated.")
+    #expect(HerdrHelperRow.brief(String(repeating: "a", count: 500)).count == 201)
+    let stopped = HerdrClient.Helper(address: "r", createdMs: 4, name: "tests", state: "finished")
+    #expect(HerdrHelperRow.fragment(stopped) == "Stopped" && HerdrHelperRow.tooltip(stopped) == "tests · Stopped without an answer")
 }
 
 /// A helper's terminal is named by the agent that started it; it is never taken for a bot's own agent.
