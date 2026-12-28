@@ -345,9 +345,10 @@ pub(super) fn shell() -> Result<(), Box<dyn std::error::Error>> {
     let Ok(event) = serde_json::from_reader::<_, Event>(std::io::stdin().lock().take(64 * 1024 * 1024)) else { return Ok(()) };
     let Some(child) = event.agent_id else {
         if let Some(id) = event.tool_response.and_then(|response| response.background) {
-            let (journal, key) = super::session()?;
             // The list is an extra: a hook that fails would show in the bot's terminal.
-            if let Ok(db) = history::connection(&journal) {
+            if let Ok((journal, key)) = super::session()
+                && let Ok(db) = history::connection(&journal)
+            {
                 let _ = crate::background_commands::claude_started(&db, &key, &id, &event.tool_input.command, history::now());
             }
         }

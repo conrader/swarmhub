@@ -49,6 +49,7 @@ pub(crate) fn of(db: &Connection, key: &str) -> rusqlite::Result<Vec<BackgroundC
 fn same(saved: &[BackgroundCommand], running: &[BackgroundCommand]) -> bool {
     saved.len() == running.len()
         && running.iter().all(|now| saved.iter().any(|old| old.id == now.id && old.command == now.command))
+        && saved.iter().all(|old| running.iter().any(|now| now.id == old.id && now.command == old.command))
 }
 
 /// `running` is all that the launch has running now. A command that was known keeps its first start: a terminal says
@@ -99,6 +100,7 @@ pub(crate) fn claude_stopped(db: &Connection, key: &str, tasks: Option<&Value>) 
 
 /// Only shell commands: sub-agents and workflows are listed as helpers.
 fn claude_tasks(tasks: Option<&Value>) -> Vec<BackgroundCommand> {
+    let mut seen = std::collections::HashSet::new();
     tasks
         .and_then(Value::as_array)
         .into_iter()
@@ -110,6 +112,9 @@ fn claude_tasks(tasks: Option<&Value>) -> Vec<BackgroundCommand> {
         .filter_map(|task| {
             let id = task["id"].as_str().filter(|id| identifier(id))?;
             let command = task["command"].as_str().map(one_line).filter(|command| !command.is_empty())?;
+            if !seen.insert(id.to_owned()) {
+                return None;
+            }
             Some(BackgroundCommand { id: id.into(), command, started_ms: None })
         })
         .take(MOST)
