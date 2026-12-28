@@ -24,7 +24,7 @@ private final class LeftOverCommand: @unchecked Sendable {
         let bot = Bot(name: "Oskar", backend: .herdr)
         store.bots = [bot]
         store.helperRosters[store.herdrServer(for: bot).id] = .available(unattributed: 0)
-        store.herdrHelperReads[bot.id] = .polled
+        store.herdrHelperReads[HerdrHelperParent(botID: bot.id)] = .polled
         return (store, bot)
     }
 
