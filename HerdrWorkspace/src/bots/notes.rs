@@ -252,7 +252,7 @@ pub(crate) fn standing_with_playbooks(
         note.push_str(&format!("\n- Jobs: `{cmd} bot job submit KEY -`, `bot job review -`, `bot completion inbox`, `bot completion ack JOB:ATTEMPT`, `{cmd} bot park file ID -`. Escalate at the limit."));
     }
     if bot.main {
-        note.push_str(&format!("\n- When asked directly to create a bot, run MCP `bot_create` or `{cmd} bot create NAME --instructions TEXT` immediately (no approval card) unless your instructions say to confirm."));
+        note.push_str(&format!("\n- When the person directly asks you to create a bot, create it immediately via MCP `bot_create` or `{cmd} bot create NAME --instructions TEXT` (no separate approval card), unless your instructions say to confirm first."));
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
         note.push_str(&format!("\n- Bot admin: settings (`bot_settings_show`/`bot_settings_models`/`bot_settings_set` or `{cmd} bot settings show|models|set ...`), idle renew (`bot_session_renew` / `{cmd} bot renew BOT`), integration rights for Gmail/Drive/Calendar/WhatsApp/Telegram/LINE/WeChat (`bot_rights_show`/`bot_rights_set` / `{cmd} bot rights show|set ...`)."));
         note.push_str(&format!("\n- Pending SwarmHub Inbox items (drafts, proposals, open bot cards): MCP `inbox_list`/`inbox_approve`/`inbox_dismiss` or `{cmd} bot inbox list|approve|dismiss ...`."));

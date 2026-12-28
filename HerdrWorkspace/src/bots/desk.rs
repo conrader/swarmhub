@@ -10696,7 +10696,10 @@ Started the background server.\n\
         wake_people();
         tokio::time::sleep(Duration::from_millis(200)).await;
         let texts: Vec<String> = sends.lock().unwrap().iter()
-            .map(|call| call["text"].as_str().unwrap_or_default().to_owned()).collect();
+            .map(|call| {
+                let raw = call["text"].as_str().unwrap_or_default();
+                raw.split("\n\nOpen persistent Todos").next().unwrap_or(raw).to_owned()
+            }).collect();
         assert_eq!(texts.iter().filter(|t| t.contains("Are you there?")).count(), 1, "{texts:?}");
         assert_eq!(texts.iter().filter(|t| t.contains("Second one")).count(), 1, "{texts:?}");
         lane.abort();
