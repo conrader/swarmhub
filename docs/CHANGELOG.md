@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.264 (build 296)
+
+Server 0.2.185 · iOS 0.8.264 (build 31).
+
+- Adds blind payment-card filling in Browser Box (`browser_fill_vault_card`) with server-enforced per-purchase approval cards on Mac, iPhone, and Web (bound to merchant, amount, currency, tab, origins, targets, and card revision; 10-minute single-use TTL; in-memory `card_guard` masking + screenshot/evaluate/network/console blocks; new multi-arch Browser Box image with card field masking, disabled credit-card autofill, and 20 fps capture) (#todo-7142).
+- Hardens episodic memory secret filtering (`secrets.rs`) to block `id:secret` API keys and 4–8 digit passcodes/PINs/OTPs across live ingest, startup scrub, backfill, and repair; fixes the own-words (`chunk_index = -1`) backfill stall; gates 1-hour `later_decision` lifting by shared topic overlap; expands candidate pools with dedicated user-words ranking and query-coverage lexical scoring; and adds read-only `swarmhub-herdr memory search --bot NAME_OR_ID` for live latency and recall evaluation (#todo-7230).
+- Routes messages and steers directly to upgrade-surviving holder sessions (with staged-file cleanup and `core_calls` telemetry in `GET /api/dispatch/status`) (#todo-2521).
+
 ## 0.8.263 (build 295)
 
 Server 0.2.184 · iOS 0.8.263 (build 30).

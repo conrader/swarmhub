@@ -856,7 +856,8 @@ fn the_main_bot_sets_the_mode_and_the_person_is_told() {
 #[test]
 fn layout_177_with_entries_is_upgraded_and_keeps_its_rows() {
     let (dir, history) = testing::journal(&["Main", "Sorter", "Alpha"]);
-    assert_eq!(crate::history::latest_version(), 178);
+    let latest = crate::history::latest_version();
+    assert!(latest >= 178);
     let path = dir.path().join("workspace");
     {
         // As phase 1 left it: none of the new tables, an open, a claimed and a closed entry.
@@ -875,7 +876,7 @@ fn layout_177_with_entries_is_upgraded_and_keeps_its_rows() {
     drop(history);
     let history = History::open_at(&path).unwrap();
     let version: i64 = history.db().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 178);
+    assert_eq!(version, latest);
     let trigger = inbound_trigger(&history, "Sorter", "Inbound");
     at(&history, T0, |ctx| save_mode(ctx, "main-id", Mode::Beside));
     let fleet = Fleet { _dir: dir, history, trigger };
