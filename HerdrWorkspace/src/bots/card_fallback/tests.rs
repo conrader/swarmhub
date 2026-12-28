@@ -255,6 +255,85 @@ fn the_guard_reads_the_whole_card_and_its_reply() {
     assert!(!routine(&format!("Merge the branch? {}", "x ".repeat(CARD_CHARS)), "Yes\nNo", ""));
 }
 
+/// The card a bot really put to the person (#todo-7031).
+const META: &str = "Should I accept the \"Welcome to Meta AI\" EU AI terms modal (without connecting apps) and run the read-only test with question (f) first?";
+
+#[test]
+fn a_routine_web_popup_or_the_order_of_a_read_only_test_goes_to_the_main_bot() {
+    for (question, options) in [
+        (META, "Yes\nNo"),
+        (META, "Accept the terms and run (f) first\nAccept it, don't connect any apps, run (a) first\nSkip the test"),
+        ("Dismiss the cookie banner and continue?", "Dismiss it\nLeave it"),
+        ("Reject the GDPR cookie consent popup on the site?", "Reject\nAccept"),
+        ("Accept the consent banner?", "Accept\nReject"),
+        ("Close the \"Welcome to Perplexity\" pop-up and go on?", "Close it\nStop"),
+        ("Which read-only question should run first?", "(a)\n(f)"),
+        ("In which order should I run the read-only checks?", "(f) first\n(a) first"),
+    ] {
+        assert_eq!(classify(question, options, "The page is open."), Class::Routine, "{question}: {options}");
+    }
+    let f = Fixture::new();
+    f.reply("Infra", &format!("The page is open.\n\n```choices\n{META}\n- Yes, (f) first\n- No\nrecommended: Yes, (f) first\n```"), NOON);
+    assert_eq!(f.online(NOON + 10 * MINUTE), 1);
+    let ask = f.delivered(NOON + 10 * MINUTE);
+    let answer = "Accept the terms modal, don't connect any apps, and run (f) first.";
+    assert!(f.close(NOON + 11 * MINUTE, ask, Closing::Reply(answer)).is_ok(), "a directive in the same words is routine too");
+    assert_eq!(f.states(), ["withdrawn"]);
+}
+
+#[test]
+fn a_popup_or_a_read_only_test_excuses_no_hard_brake() {
+    let (access, legal, loss) = (ACCESS, "legal_tax_or_hr", "irreversible_unique_data_loss");
+    let but = |old: &str, new: &str| {
+        assert!(META.contains(old), "{old}");
+        META.replace(old, new)
+    };
+    for (why, question, options) in [
+        // Real hard brakes beside a read-only test or in a popup.
+        (legal, "Sign the NDA and run the read-only test?".to_owned(), "Sign\nHold"),
+        (legal, "Accept the binding contract in the \"Welcome to Acme\" modal (read-only test)?".into(), "Accept\nHold"),
+        (access, "Link the Meta account with Google OAuth and run the read-only test?".into(), "Link\nHold"),
+        (SPEND, "Approve the $20 spend for the read-only test?".into(), "Approve\nHold"),
+        (SPEND, but(" first?", " first, then buy the plan?"), "Yes\nNo"),
+        (OUTBOUND, META.into(), "Accept and post the result\nNo"),
+        (loss, "Dismiss the cookie banner and delete the old chats?".into(), "Yes\nNo"),
+        (access, "Dismiss the cookie banner, then log in?".into(), "Yes\nNo"),
+        // Linking an app or an account, also when only one option or a turned phrase does it.
+        (access, but("without connecting apps", "and connect the apps"), "Yes\nNo"),
+        (access, META.into(), "Accept without connecting apps\nAccept and connect them"),
+        (access, META.into(), "Accept and connect Google Calendar\nNo"),
+        (access, "Connect Google Calendar and run the test?".into(), "Yes\nNo"),
+        (access, "The test cannot run without connecting apps. Go on?".into(), "Yes\nNo"),
+        (access, "Why not connect apps and run the test?".into(), "Yes\nNo"),
+        (access, "Run the test without connecting apps other than Notion?".into(), "Yes\nNo"),
+        (access, "Accept the consent screen and run the test?".into(), "Yes\nNo"),
+        // Terms are excused only right before the popup's name, on a card that links nothing or only reads.
+        (legal, "Accept the terms modal?".into(), "Accept\nHold"),
+        (legal, "Accept the terms modal and run the test (it is not read-only)?".into(), "Accept\nHold"),
+        (legal, "Accept the terms of service modal and run the read-only test?".into(), "Accept\nHold"),
+        (legal, "Accept the terms and run the read-only test?".into(), "Accept\nHold"),
+        (legal, "Accept the privacy policy popup and run the read-only test?".into(), "Accept\nHold"),
+        (legal, META.into(), "Accept the terms of service\nNo"),
+        // Other meanings of the excused words.
+        (access, "Fix the session cookie?".into(), "Yes\nNo"),
+        (SPEND, "Place the test order?".into(), "Yes\nNo"),
+        // Not clearly routine: it grants something, binds a company, or is about the person's own product.
+        (AMBIGUOUS, but("run", "allow notes and run"), "Yes\nNo"),
+        (AMBIGUOUS, "Accept the \"Welcome to Meta AI\" terms modal for the company and run the read-only test?".into(), "Yes\nNo"),
+        (AMBIGUOUS, "Skip the \"Welcome to SwarmHub\" modal for our users?".into(), "Skip\nKeep"),
+        (AMBIGUOUS, "Which welcome modal design do you prefer?".into(), "A\nB"),
+        (AMBIGUOUS, "Accept the consent dialog?".into(), "Accept\nHold"),
+        (AMBIGUOUS, "Dismiss the cookie banner on the production site?".into(), "Yes\nNo"),
+        (AMBIGUOUS, "Go ahead with the modal?".into(), "Yes\nNo"),
+    ] {
+        assert_eq!(classify(&question, options, ""), Class::Person(why), "{question}: {options}");
+    }
+    // The words before the card still count.
+    for reply in ["The plan costs 20 USD.", "The invoice is open.", "It asks for the password."] {
+        assert!(matches!(classify(META, "Yes\nNo", reply), Class::Person(_)), "{reply}");
+    }
+}
+
 #[test]
 fn the_main_bots_own_card_a_system_card_and_a_draft_never_go_to_it() {
     let f = Fixture::new();

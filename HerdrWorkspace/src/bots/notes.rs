@@ -22,13 +22,16 @@ pub(crate) const QUIET: &str = "NOTHING TO REPORT";
 /// Said at every check-in and mission cycle: a question the person has not answered is raised again, briefly.
 /// The same in few words, for a mission cycle typed in its shortest form.
 pub(crate) const STILL_WAITING_SHORT: &str = "Re-raise unanswered blocking cards as \"Still waiting: …\" lines.";
-pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks work is still unanswered, start your reply with one line per card, \"Still waiting: QUESTION\", not a new card.";
+pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks work is still unanswered, start your reply with one line per card, \"Still waiting: QUESTION\", not a new card. If it was yours to decide, withdraw the card and decide instead.";
 /// In the standing note: the check before merging into main (0.8.150 lost nine hours to a merge that broke the
 /// release build). Decide what is routine, leave a one-line record of it, ask only about the kinds of thing that
 /// need the person, and name a `recommended:` option on every `choices` card (a mark only; SwarmHub never
 /// auto-answers cards).
 pub(crate) const DECISION_LOG: &str = "- Decide routine ambiguities yourself; record each in one line (reply or `mission_note`): \"Decided: WHAT, because WHY; if wrong: COST\".\n";
 pub(crate) const RULINGS: &str = "- Beyond the yeses above, ask only about the irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan.\n";
+/// What a `choices` card is for, at every level: Full has no `RULINGS`, and a bot that met a site's welcome popup in a
+/// read-only test asked the person about it (#todo-7031). It ends with who decides instead (`cards`).
+const CARDS: &str = "- `choices` cards are only for what these rules leave to the person, account linking, binding contracts, legal, tax or a true product/business preference. Never for tactics (a routine web popup, read-only test order, which step first): decide";
 /// Static sender guidance. Never truncate the recipient's copy of an approval.
 const HANDOFF_TEMPLATE: &str = "delegate, reports back. <=900 chars: TASK | APPROVAL (verbatim scope, approver, ref, explicit exclusions or none) | TARGET | CONTEXT REF (workspace file or Page path, never paste raw logs/diffs) | DONE WHEN. Never infer or widen consent.";
 
@@ -122,11 +125,17 @@ pub(crate) fn approvals(level: Autonomy) -> String {
     }
 }
 
+/// `CARDS`, and who settles a tactic the bot is unsure of. `asks`: it can write to other bots and is not the main bot.
+fn cards(asks: bool) -> String {
+    let who = if asks { ", or `bot ask` the bot that gave you the work, else the main bot" } else { " yourself" };
+    format!("{CARDS}{who}.\n")
+}
+
 /// What a bot whose level the person just changed is told at once: a session keeps the notes it started with.
 pub(crate) fn autonomy_changed(policy: impl Into<EffectivePolicy>) -> String {
     let policy = policy.into();
     let level = policy.autonomy;
-    let guidance = format!("{}{}", asking(level), approvals(level));
+    let guidance = format!("{}{}{}", asking(level), approvals(level), cards(false));
     format!(
         "{SERVER_LEAD} The person changed how much you ask before you act. These replace the earlier notes about asking, from now on:\n{}{}(The person did not write this now.)",
         effective_permissions(&policy),
@@ -207,6 +216,7 @@ pub(crate) fn standing_with_playbooks(
         "{STANDING_LEAD} \"{}\"] These hold for this whole conversation.\n{permissions}{rules}{consent}{merging}",
         line(&bot.name),
     );
+    note.push_str(&cards(bot.may_message && !bot.main));
     note.push_str("- End completed tasks with a `Verified:` line: check and result.\n");
     note.push_str(&STEPS.replace("{cmd}", cmd));
     if bot.may_message {
@@ -1316,7 +1326,7 @@ mod tests {
         assert!(!note.contains("Other bots here now"));
         assert!(!note.contains("You are the main bot"));
         // Allow for compiled permissions and the playbook instructions while bounding the standing note.
-        assert!(note.len() < 6_000, "{} bytes", note.len());
+        assert!(note.len() < 6_400, "{} bytes", note.len());
         // Bots are never told to add default:/deadline: 45m or expect SwarmHub to auto-answer cards.
         assert!(note.contains("Every `choices` card names `recommended: OPTION`"));
         assert!(note.contains("SwarmHub never clicks or auto-answers a card for the person — wait for their reply."));
@@ -1538,6 +1548,7 @@ mod tests {
         for text in [&once, &often] {
             assert!(text.contains("Still waiting: QUESTION"), "{text}");
             assert!(text.contains("not a new card"), "{text}");
+            assert!(text.contains("If it was yours to decide, withdraw the card and decide instead."), "{text}");
             assert!(!text.contains("default:") && !text.contains("SwarmHub sends"), "{text}");
         }
         // A quiet recurring check-in may not hide a card that still waits.
@@ -1614,6 +1625,38 @@ mod tests {
         let quiet_full = standing(&quiet_main, "swarmhub-herdr", false, Autonomy::Full, &[]);
         assert!(!quiet_full.contains(brake), "{quiet_full}");
         assert!(quiet_full.contains("irreversible_unique_data_loss"), "{quiet_full}");
+    }
+
+    #[test]
+    fn a_choices_card_is_only_for_what_is_really_the_persons_to_decide() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Operator"]);
+        let main = testing::bot(&history, "Jarvis");
+        let worker = testing::bot(&history, "Operator");
+        let silent = Bot { may_message: false, ..worker.clone() };
+        for level in [Autonomy::Careful, Autonomy::Balanced, Autonomy::Full] {
+            for (bot, asks) in [(&main, false), (&worker, true), (&silent, false)] {
+                let note = standing(bot, "swarmhub-herdr", true, level, &[]);
+                let rule: Vec<_> = note.lines().filter(|line| line.starts_with("- `choices` cards are only for")).collect();
+                assert_eq!(rule.len(), 1, "{level:?} {}: {note}", bot.name);
+                for said in [
+                    // What stays with the person: the level's own brakes, and what no level names.
+                    "what these rules leave to the person",
+                    "account linking",
+                    "binding contracts, legal, tax",
+                    "a true product/business preference",
+                    // What never becomes a card.
+                    "Never for tactics (a routine web popup, read-only test order, which step first): decide",
+                ] {
+                    assert!(rule[0].contains(said), "{level:?} {said}");
+                }
+                assert_eq!(rule[0].contains("`bot ask` the bot that gave you the work, else the main bot."), asks, "{level:?}");
+                assert_eq!(rule[0].ends_with("decide yourself."), !asks, "{level:?}");
+                // The brakes themselves are still there.
+                assert!(note.contains("- Hard brakes requiring the person's decision: [external_outbound_send, customer_billing_or_charge, prod_secret_mutation, irreversible_unique_data_loss]."), "{level:?}");
+            }
+            // A change of level replaces the earlier notes about asking, so it says this again.
+            assert!(autonomy_changed(level).contains(CARDS), "{level:?}");
+        }
     }
 
     #[test]
@@ -1837,10 +1880,10 @@ mod tests {
             &summaries,
         );
         assert!(note.contains(&index));
-        assert!(note.len() <= 6_000 + PLAYBOOK_INDEX_MAX_BYTES, "{} bytes", note.len());
+        assert!(note.len() <= 6_400 + PLAYBOOK_INDEX_MAX_BYTES, "{} bytes", note.len());
         assert!(crate::core::validate_task(&note).is_ok());
 
-        // Stress cap: 20 playbooks with long multi-byte titles stay within <=12 items, <=600 bytes, and standing cap <= 6_600.
+        // Stress cap: 20 playbooks with long multi-byte titles stay within <=12 items, <=600 bytes, and standing cap <= 7_000.
         let many: Vec<super::super::playbooks::PlaybookSummary> = (0..20)
             .map(|i| super::super::playbooks::PlaybookSummary {
                 slug: format!("workflow-{i:02}"),
@@ -1864,7 +1907,7 @@ mod tests {
             &[],
             &many,
         );
-        assert!(capped_note.len() <= 6_000 + PLAYBOOK_INDEX_MAX_BYTES, "{} bytes", capped_note.len());
+        assert!(capped_note.len() <= 6_400 + PLAYBOOK_INDEX_MAX_BYTES, "{} bytes", capped_note.len());
         assert!(crate::core::validate_task(&capped_note).is_ok());
 
         // Short titles still cap strictly at PLAYBOOK_INDEX_MAX_ITEMS (12).
@@ -2058,7 +2101,7 @@ mod tests {
                     .count();
                 assert!(board_lines <= 2, "expected <=2 lines, got {board_lines}");
                 if check_budget {
-                    assert!(note.len() < 6_000, "{} bytes (bot={}, fleet={fleet})", note.len(), bot.name);
+                    assert!(note.len() < 6_400, "{} bytes (bot={}, fleet={fleet})", note.len(), bot.name);
                 }
             }
         }
