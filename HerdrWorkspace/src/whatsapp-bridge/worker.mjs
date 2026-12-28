@@ -6,14 +6,16 @@
  *   stdout -> Rust supervisor (one JSON object per line):
  *     {"type":"logout_result","remote_unlinked":true}
  *     {"type":"qr","qr":"..."}
+ *     {"type":"pairing_code","code":"ABCD1234","phone":"48123456789","error":null}
  *     {"type":"status","status":"pairing|connected|reconnecting|disconnected|logged_out","jid":null,"phone":null,"error":null}
  *     {"type":"chat_metadata","jid":"...","name":"...","is_group":true}
- *     {"type":"message","id":"...","chat_jid":"...","chat_name":"...","is_group":false,"sender_jid":"...","sender_name":"...","from_me":false,"body":"...","media_type":null,"timestamp_ms":0}
+ *     {"type":"message","id":"...","chat_jid":"...","chat_name":"...","is_group":false,"sender_jid":"...","sender_name":"...","from_me":false,"body":"...","media_type":null,"timestamp_ms":0,"history":false,"sender_alt_jid":null}
  *     {"type":"send_result","req_id":"...","ok":true,"msg_id":"...","error":null}
  *
  *   stdin <- Rust supervisor (one JSON object per line):
  *     {"cmd":"send","owner_jid":"...","req_id":"...","chat_jid":"...","body":"...","reply_to":"...","reply_to_sender_jid":"...","reply_to_from_me":false,"reply_to_body":"...","file_path":"...","mimetype":"...","file_name":"...","media_kind":"image|document"}
  *     {"cmd":"set_config","ingest_groups":true}
+ *     {"cmd":"pair","phone_number":"48123456789"}
  *     {"cmd":"logout"}
  *     {"cmd":"stop"}
  */
@@ -92,6 +94,74 @@ export function phoneFromJid(jid) {
   const userPart = jid.split("@")[0] || "";
   const digits = userPart.split(":")[0].replace(/\D/g, "");
   return digits ? `+${digits}` : null;
+}
+
+/** Digits of an E.164 number (country code first, no "+"), or null. */
+export function pairingDigits(raw) {
+  if (typeof raw !== "string") return null;
+  const digits = raw.trim().replace(/^\+/, "");
+  return /^[1-9]\d{7,14}$/.test(digits) ? digits : null;
+}
+
+/**
+ * A pairing code that was asked for and never typed on the phone leaves `me` in the credentials without the phone's
+ * signature (`account`). WhatsApp refuses a login with those, so they must not be used again.
+ */
+export function isUnfinishedCodePairing(creds) {
+  return Boolean(creds?.me?.id && creds?.pairingCode && !creds?.account);
+}
+
+/**
+ * Asks for pairing codes. WhatsApp takes the request only once the pairing connection is open, which the first QR
+ * shows; a request that comes earlier waits for it.
+ */
+export function createPairing({ emit, getSock, prepare = () => {} }) {
+  let ready = false;
+  let waiting = null;
+
+  async function ask(phone) {
+    try {
+      const sock = getSock();
+      if (!sock || typeof sock.requestPairingCode !== "function") {
+        throw new Error("WhatsApp pairing is not running.");
+      }
+      if (sock.authState?.creds?.account) {
+        throw new Error("This account is already linked.");
+      }
+      prepare();
+      const code = await sock.requestPairingCode(phone);
+      if (!code) throw new Error("WhatsApp gave no pairing code.");
+      emit({ type: "pairing_code", code: String(code), phone, error: null });
+    } catch (err) {
+      emit({ type: "pairing_code", code: null, phone, error: err?.message || String(err) });
+    }
+  }
+
+  return {
+    request(rawPhone) {
+      const phone = pairingDigits(rawPhone);
+      if (!phone) {
+        emit({
+          type: "pairing_code",
+          code: null,
+          phone: null,
+          error: "Enter the phone number with its country code, digits only.",
+        });
+        return Promise.resolve();
+      }
+      if (!ready) {
+        waiting = phone;
+        return Promise.resolve();
+      }
+      return ask(phone);
+    },
+    onQr() {
+      ready = true;
+      const phone = waiting;
+      waiting = null;
+      return phone ? ask(phone) : Promise.resolve();
+    },
+  };
 }
 
 function unwrapMessage(message) {
@@ -470,7 +540,7 @@ export function createBridgeController({
     }
   }
 
-  function emitMessageRecord(record, { resolveGroupSubject = false } = {}) {
+  function emitMessageRecord(record, { resolveGroupSubject = false, history = false } = {}) {
     const key = record?.key;
     if (!key?.remoteJid || !key?.id) return;
     if (key.remoteJid === "status@broadcast") return;
@@ -490,6 +560,10 @@ export function createBridgeController({
     const chatName = chatNames.get(chatJid) || (!isGroup ? pushName : "") || chatJid;
     const senderName = fromMe ? "Me" : (pushName || chatNames.get(senderJid) || senderJid);
     const timestampMs = normalizeTimestampMs(record.messageTimestamp);
+    // Newer Baileys releases name the phone number beside an "@lid" sender, and the other way round.
+    const altJid = isGroup
+      ? key.participantAlt || key.participantPn
+      : key.remoteJidAlt || key.senderPn;
 
     emit({
       type: "message",
@@ -503,6 +577,8 @@ export function createBridgeController({
       body,
       media_type: mediaType,
       timestamp_ms: timestampMs,
+      history,
+      sender_alt_jid: !fromMe && typeof altJid === "string" && altJid ? altJid : null,
     });
 
     if (resolveGroupSubject && isGroup && !chatNames.has(chatJid)) {
@@ -514,7 +590,7 @@ export function createBridgeController({
     handleContactsEvent(contacts);
     handleChatsEvent(chats);
     for (const message of messages || []) {
-      emitMessageRecord(message, { resolveGroupSubject: false });
+      emitMessageRecord(message, { resolveGroupSubject: false, history: true });
     }
   }
 
@@ -624,6 +700,17 @@ function runCli() {
     ingestGroups,
   });
 
+  // WhatsApp shows the code only for a browser it knows. Baileys reads this same array when a code is asked for, so
+  // the QR keeps "SwarmHub" and only a code request goes out as Chrome.
+  let browser = null;
+  const pairing = createPairing({
+    emit,
+    getSock: () => sock,
+    prepare: () => {
+      if (browser) browser[1] = "Chrome";
+    },
+  });
+
   async function main() {
     const [baileysModule, pinoModule] = await Promise.all([
       import("@whiskeysockets/baileys"),
@@ -638,7 +725,13 @@ function runCli() {
     } = baileysModule;
     const pino = pinoModule.default;
 
-    const { state, saveCreds } = await useMultiFileAuthState(authDir);
+    let { state, saveCreds } = await useMultiFileAuthState(authDir);
+    if (isUnfinishedCodePairing(state.creds)) {
+      for (const entry of fs.readdirSync(authDir, { withFileTypes: true })) {
+        if (entry.isFile()) fs.unlinkSync(path.join(authDir, entry.name));
+      }
+      ({ state, saveCreds } = await useMultiFileAuthState(authDir));
+    }
     let version;
     try {
       const latest = await fetchLatestBaileysVersion();
@@ -648,11 +741,12 @@ function runCli() {
     }
 
     const logger = pino({ level: "silent" });
+    browser = [...Browsers.macOS("SwarmHub")];
     sock = makeWASocket({
       version,
       auth: state,
       logger,
-      browser: Browsers.macOS("SwarmHub"),
+      browser,
       printQRInTerminal: false,
       syncFullHistory: false,
       markOnlineOnConnect: false,
@@ -671,6 +765,7 @@ function runCli() {
       if (qr) {
         emit({ type: "qr", qr });
         emitStatus("pairing");
+        void pairing.onQr();
       }
       if (connection === "open") {
         const jid = sock?.user?.id || null;
@@ -713,6 +808,8 @@ function runCli() {
       if (typeof cmd.ingest_groups === "boolean") {
         controller.setIngestGroups(cmd.ingest_groups);
       }
+    } else if (cmd.cmd === "pair") {
+      await pairing.request(cmd.phone_number);
     } else if (cmd.cmd === "logout") {
       stopping = true;
       controller.setStopping(true);

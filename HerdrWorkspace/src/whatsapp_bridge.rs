@@ -785,20 +785,8 @@ impl BridgeManager {
     /// Atomically prunes superseded unlinked pairing rows, inserts a new pairing row, and starts
     /// its supervisor under the lifecycle guard so concurrent `list` or `create` calls cannot
     /// race the window between DB insert and `connect`.
+    /// `ownership` (a bot as owner, contact rules, limits) is saved before any phone is linked.
     pub(crate) fn create_and_connect_account(
-        self: &Arc<Self>,
-        id: &str,
-        label: &str,
-        ingest_groups: bool,
-        self_chat_drafts: bool,
-        ts: i64,
-    ) -> Result<(), String> {
-        self.create_owned_and_connect(id, label, ingest_groups, self_chat_drafts, &Default::default(), ts)
-            .map_err(|(_, reason)| reason)
-    }
-
-    /// Like `create_and_connect_account`, with the account's owner and rules saved before its phone is linked.
-    pub(crate) fn create_owned_and_connect(
         self: &Arc<Self>,
         id: &str,
         label: &str,

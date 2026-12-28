@@ -6,7 +6,9 @@ import path from "node:path";
 import {
   buildSendMessageContent,
   createBridgeController,
+  createPairing,
   executeSendCommand,
+  isUnfinishedCodePairing,
   normalizeChatName,
   parseArgs,
 } from "./worker.mjs";
@@ -581,4 +583,48 @@ test("executeSendCommand sends PDF documents, images, captions, and @lid/@g.us J
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("history sync is marked, live and missed messages are not", () => {
+  const events = [];
+  const controller = createBridgeController({ emit: (event) => events.push(event), getSock: () => null });
+  const record = (id, key = {}) => ({
+    key: { remoteJid: "123@lid", id, ...key },
+    message: { conversation: "hi" },
+    messageTimestamp: 1_700_000_000,
+  });
+  controller.handleMessagingHistorySet({ messages: [record("old")] });
+  controller.handleMessagesUpsert({ type: "append", messages: [record("missed")] });
+  controller.handleMessagesUpsert({ type: "notify", messages: [record("new", { senderPn: "48111@s.whatsapp.net" })] });
+  assert.deepEqual(
+    events.map((event) => [event.id, event.history, event.sender_alt_jid]),
+    [["old", true, null], ["missed", false, null], ["new", false, "48111@s.whatsapp.net"]],
+  );
+});
+
+test("a pairing code waits for the pairing connection and takes only digits", async () => {
+  const events = [];
+  const asked = [];
+  const sock = { requestPairingCode: async (phone) => (asked.push(phone), "ABCD1234") };
+  const pairing = createPairing({ emit: (event) => events.push(event), getSock: () => sock });
+  await pairing.request("12ab");
+  await pairing.request("0048123456789");
+  assert.equal(events.filter((event) => event.error && event.code === null).length, 2);
+  await pairing.request("+48123456789");
+  assert.deepEqual(asked, []);
+  await pairing.onQr();
+  await pairing.onQr();
+  assert.deepEqual(asked, ["48123456789"]);
+  assert.deepEqual(events.at(-1), { type: "pairing_code", code: "ABCD1234", phone: "48123456789", error: null });
+  sock.requestPairingCode = async () => { throw new Error("rate-overlimit"); };
+  await pairing.request("48123456789");
+  assert.equal(events.at(-1).error, "rate-overlimit");
+});
+
+test("credentials of a code that was never typed are not used again", () => {
+  const me = { id: "48123456789@s.whatsapp.net" };
+  assert.equal(isUnfinishedCodePairing({ me, pairingCode: "ABCD1234" }), true);
+  assert.equal(isUnfinishedCodePairing({ me, pairingCode: "ABCD1234", account: {} }), false);
+  assert.equal(isUnfinishedCodePairing({ me }), false);
+  assert.equal(isUnfinishedCodePairing({}), false);
 });

@@ -1318,7 +1318,7 @@ async fn create_account_http(
 
     let bridge = manager_for(&w.history);
     if let Err((status, err)) =
-        bridge.create_owned_and_connect(&id, &label, ingest_groups, self_chat_drafts, &ownership, ts)
+        bridge.create_and_connect_account(&id, &label, ingest_groups, self_chat_drafts, &ownership, ts)
     {
         return json_error(status, err);
     }
@@ -4747,6 +4747,38 @@ mod tests {
             params![account_id, bot_name, access, if allow_groups { 1 } else { 0 }],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_bots_own_number_is_never_replaced_by_another_account() {
+        use RequiredCapability::{DirectSend, Draft, Read};
+        let (_dir, history) = test_history();
+        let db = history.db().unwrap();
+        let bot = make_bot("Leon");
+        insert_bot_row(&db, &bot);
+        for id in ["konrad", "own"] {
+            insert_account(&db, id, true, true);
+            set_grant(&db, id, "Leon", "read_send", false);
+        }
+        db.execute_batch(
+            "UPDATE whatsapp_accounts SET status='connected', jid=id||'@s.whatsapp.net';
+             UPDATE whatsapp_accounts SET purpose='bot', owner_bot_id='leon-id' WHERE id='own';",
+        )
+        .unwrap();
+        assert_eq!(resolve_bot_grant(&db, &bot, None, DirectSend).unwrap().account_id, "own");
+        for status in ["disconnected", "reconnecting", "pairing", RELINK_REQUIRED] {
+            db.execute("UPDATE whatsapp_accounts SET status=?1 WHERE id='own'", [status]).unwrap();
+            for capability in [Draft, DirectSend] {
+                let error = resolve_bot_grant(&db, &bot, None, capability).unwrap_err();
+                assert!(error.contains("own") && error.contains("No other account was used"), "{error}");
+            }
+        }
+        assert!(resolve_bot_grant(&db, &bot, None, Read).unwrap_err().contains("link it again"));
+        // Another account only by name.
+        assert_eq!(resolve_bot_grant(&db, &bot, Some("konrad"), DirectSend).unwrap().account_id, "konrad");
+        // Without its grant the own number still does not give way to the other account.
+        db.execute("DELETE FROM whatsapp_bot_grants WHERE account_id='own'", []).unwrap();
+        assert!(resolve_bot_grant(&db, &bot, None, DirectSend).is_err());
     }
 
     #[test]
