@@ -74,6 +74,7 @@ fn claude_auto_launch_registers_the_attachment_directory_read_only() {
     expect_read_only_attachments(&settings, &files);
     assert_eq!(&args[..2], ["--permission-mode", "auto"]);
     assert_eq!(settings["permissions"]["defaultMode"], "acceptEdits");
+    assert_eq!(settings["permissions"]["denyInsteadOfPrompting"], true);
     assert_eq!(settings["sandbox"]["enabled"], true);
     assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], true);
     assert_eq!(
@@ -108,6 +109,7 @@ fn claude_manual_launch_uses_the_core_session_state_directory() {
     assert_eq!(args[3], "--settings");
     assert_eq!(&args[5..], ["--permission-mode", "plan"]);
     assert!(settings["permissions"].get("defaultMode").is_none());
+    assert!(settings["permissions"].get("denyInsteadOfPrompting").is_none());
     assert!(settings["sandbox"].get("enabled").is_none());
     assert!(settings["hooks"].get("PermissionRequest").is_some());
 }
@@ -278,6 +280,33 @@ fn bot_and_helper_launches_turn_off_only_the_auto_mode_setup_offer() {
     }
 }
 
+/// A prompt in a session nobody watches holds it, so a helper's and an auto mode bot's calls are refused instead.
+#[test]
+fn only_helpers_and_auto_mode_bots_are_refused_instead_of_asked() {
+    for helper in [false, true] {
+        for auto in [false, true] {
+            for every_tool in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                journal_with_launch(root.path(), helper);
+                let mut command = claude(root.path());
+                if auto {
+                    command.env("SWARMHUB_PROJECT_AUTO", "1");
+                }
+                if every_tool {
+                    command.env("SWARMHUB_REVIEW_EVERY_TOOL", "1");
+                }
+                let (settings, _) = launch(&mut command);
+                let case = format!("helper: {helper}, auto: {auto}, every tool: {every_tool}");
+                let set = settings["permissions"].get("denyInsteadOfPrompting").and_then(Value::as_bool);
+                assert_eq!(set, (!every_tool && (helper || auto)).then_some(true), "{case}");
+                // The workspace's own approvals are still asked wherever they were before.
+                let asks = settings["hooks"].get("PermissionRequest").is_some();
+                assert_eq!(asks, !auto && !every_tool, "{case}");
+            }
+        }
+    }
+}
+
 fn review_tool(root: &Path, tool: &str, launched_with_browser: bool) -> Value {
     use std::io::Write;
     let mut command = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"));
@@ -299,6 +328,50 @@ fn review_tool(root: &Path, tool: &str, launched_with_browser: bool) -> Value {
     child.stdin.take().unwrap().write_all(hook.to_string().as_bytes()).unwrap();
     let output = child.wait_with_output().unwrap();
     serde_json::from_slice::<Value>(&output.stdout).unwrap()["hookSpecificOutput"].clone()
+}
+
+/// What the `tool-activity` hook answers to a shell call of a Claude session, or of a subagent in it.
+fn shell_call(root: &Path, command: &str, subagent: bool) -> Value {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+        .env_clear()
+        .env("HOME", root)
+        .env("SWARMHUB_JOURNAL", root.join("journal"))
+        .env("SWARMHUB_LAUNCH_KEY", KEY)
+        .env("SWARMHUB_CLAUDE_STOP_REQUESTS", "1")
+        .env("SWARMHUB_CLAUDE_CHILD_HOOKS", "1")
+        .arg("tool-activity")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut hook = json!({"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"toolu_1",
+        "session_id":"session-1","tool_input":{"command":command},"cwd":"/tmp"});
+    if subagent {
+        hook["agent_id"] = json!("agent-1");
+    }
+    child.stdin.take().unwrap().write_all(hook.to_string().as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn a_deletion_without_a_literal_path_is_sent_back_to_the_session_and_its_subagents() {
+    let root = tempfile::tempdir().unwrap();
+    journal_with_launch(root.path(), true);
+    for subagent in [false, true] {
+        let answer = shell_call(root.path(), "rm -rf \"$DIR\"", subagent);
+        let answer = &answer["hookSpecificOutput"];
+        assert_eq!(answer["hookEventName"], "PreToolUse");
+        assert_eq!(answer["permissionDecision"], "deny", "subagent: {subagent}");
+        assert_eq!(
+            answer["permissionDecisionReason"],
+            "Not run. Resolve the path, check it, then send one plain rm with the same target as a literal path."
+        );
+        // A literal path is neither allowed nor changed here: Claude Code's own check decides.
+        assert_eq!(shell_call(root.path(), "rm -rf /tmp/build", subagent), json!({}));
+    }
 }
 
 #[test]

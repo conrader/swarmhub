@@ -627,6 +627,12 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         &crate::bot_agent_settings::auto_writable_dirs(),
     );
     configure_claude_review(&mut settings, review_helper);
+    deny_instead_of_prompting(
+        &mut settings,
+        every_tool,
+        role == crate::codex_agent::LaunchRole::CodingHelper,
+        auto_mode,
+    );
     // Both deny settings interpret glob characters. Skip paths that can't be used literally in both.
     if let Some(files) = crate::service::core_files_directory()
         && let Some(path) = files.to_str()
@@ -836,6 +842,24 @@ fn configure_claude_auto(
     true
 }
 
+/// Nobody sits at the terminal of a helper or of a bot in auto mode, so a permission prompt there would hold the
+/// session until a person finds it. With this setting Claude Code refuses such a call, says why, and the turn goes
+/// on. `PermissionRequest` hooks are still asked first, so SwarmHub's own approvals work as before.
+///
+/// Claude Code reads the key since 2.1.319. Older versions ignore a key they do not know, here as in
+/// `skillOverrides`, and keep the rest of the settings (tried with 2.1.318), so no version is looked up.
+fn deny_instead_of_prompting(
+    settings: &mut serde_json::Value,
+    every_tool: bool,
+    coding_helper: bool,
+    auto_mode: bool,
+) {
+    // With per-tool review the person answers each call, and a bot without auto mode is asked about in its terminal.
+    if !every_tool && (coding_helper || auto_mode) {
+        settings["permissions"]["denyInsteadOfPrompting"] = json!(true);
+    }
+}
+
 fn configure_claude_review(settings: &mut serde_json::Value, review_helper: bool) {
     if !review_helper {
         return;
@@ -975,6 +999,27 @@ pub(crate) fn shell_quote(value: &str) -> String {
 mod auto_tests {
     use super::configure_claude_auto;
     use serde_json::json;
+
+    #[test]
+    fn only_unattended_sessions_are_refused_instead_of_asked() {
+        for (every_tool, coding_helper, auto_mode, expected) in [
+            (false, true, true, true),
+            (false, true, false, true),
+            (false, false, true, true),
+            (false, false, false, false),
+            (true, true, true, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, false),
+        ] {
+            let mut settings = json!({"permissions": {"deny": ["Edit(/x/**)"]}});
+            super::deny_instead_of_prompting(&mut settings, every_tool, coding_helper, auto_mode);
+            let case = format!("every tool: {every_tool}, helper: {coding_helper}, auto: {auto_mode}");
+            let set = settings["permissions"].get("denyInsteadOfPrompting");
+            assert_eq!(set, expected.then_some(&json!(true)), "{case}");
+            assert_eq!(settings["permissions"]["deny"], json!(["Edit(/x/**)"]), "{case}");
+        }
+    }
 
     #[test]
     fn claude_auto_mode_sets_accept_edits_and_writable_sandbox_dirs() {

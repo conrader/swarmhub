@@ -97,7 +97,7 @@ const NESTED: &str = "Helpers cannot start helpers. Do the task yourself, or say
 const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
 /// The part about deletions: in the week to 2026-12-25 every command Claude Code's check stopped was a script of
 /// several lines, chained, with variables, most of them with loops, here-documents or `ssh`.
-const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. You are stopped after your final answer (unless background tasks are still running in your session), so finish all work before giving your final answer.\nNever poll in a loop: no `manage_task(status/list)` loops, no repeated `read_file` on `task-*.log`, and no `grep`/`tail`/`ps`/`ssh ... ps` polling loops. Instead, pass `WaitMsBeforeAsync` + `NotificationTimeoutSeconds` (or run one bounded synchronous shell command) and end your turn with no tool calls to wait reactively for completion.\nBudget: aim for <80 calls and <150k context. You will be hard-stopped at 150 calls or 220k context—if approaching the limit, wrap up, save/commit your progress, and report cleanly so the parent can split follow-up work.\nWrite a deletion so that Claude Code's check can read it: look at the target first, then one plain `rm` with full literal paths, alone in its command. No variables, wildcards, command substitution, loops, here-documents or chained commands around it, and none of them inside `ssh`. When a deletion was blocked, do not try it another way: leave the file and say so.";
+const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. You are stopped after your final answer (unless background tasks are still running in your session), so finish all work before giving your final answer.\nNever poll in a loop: no `manage_task(status/list)` loops, no repeated `read_file` on `task-*.log`, and no `grep`/`tail`/`ps`/`ssh ... ps` polling loops. Instead, pass `WaitMsBeforeAsync` + `NotificationTimeoutSeconds` (or run one bounded synchronous shell command) and end your turn with no tool calls to wait reactively for completion.\nBudget: aim for <80 calls and <150k context. You will be hard-stopped at 150 calls or 220k context—if approaching the limit, wrap up, save/commit your progress, and report cleanly so the parent can split follow-up work.\nWrite a deletion so that Claude Code's check can read it: look at the target first, then one plain `rm` with full literal paths, alone in its command. No variables, wildcards, command substitution, loops, here-documents or chained commands around it, and none of them inside `ssh`. If a deletion comes back with \"Not run. Resolve the path\", do that and send the same target once more as one plain `rm` with its literal path. When a deletion was blocked for any other reason, or blocked again, do not try it another way: leave the file and say so.";
 
 /// Builds the helper prompt with static rules before `Task: {task}` and any per-helper dynamic
 /// worktree folder/branch assignment appended after `Task: {task}` so unique worktree hashes
@@ -795,6 +795,21 @@ async fn serve(w: Workspace, stream: UnixStream) {
     }
 }
 
+/// A parent bot's answer to its helper's approval request. What it may approve depends on files, so this runs on a
+/// thread that may wait for them.
+async fn decide_approval(
+    w: &Workspace,
+    launch: &str,
+    id: i64,
+    approve: bool,
+    reason: Option<String>,
+) -> Result<String, String> {
+    let (desk, history, launch) = (w.approvals.clone(), w.history.clone(), launch.to_owned());
+    tokio::task::spawn_blocking(move || desk.decide_child_helper(&history, &launch, id, approve, reason.as_deref()))
+        .await
+        .map_err(|_| STORAGE.to_owned())?
+}
+
 /// Does what `request` asks. With `defer`, a start is admitted and recorded but its launch is handed back to run
 /// later; otherwise the answer comes once the helper is running.
 async fn perform(
@@ -870,13 +885,7 @@ async fn perform(
         }
         Action::Approve { id, reason } => {
             let _ = registered(w, &request.launch).await?;
-            let text = w.approvals.decide_child_helper(
-                &w.history,
-                &request.launch,
-                id,
-                true,
-                reason.as_deref(),
-            )?;
+            let text = decide_approval(w, &request.launch, id, true, reason).await?;
             return Ok((
                 Reply {
                     text,
@@ -887,13 +896,7 @@ async fn perform(
         }
         Action::Deny { id, reason } => {
             let _ = registered(w, &request.launch).await?;
-            let text = w.approvals.decide_child_helper(
-                &w.history,
-                &request.launch,
-                id,
-                false,
-                reason.as_deref(),
-            )?;
+            let text = decide_approval(w, &request.launch, id, false, reason).await?;
             return Ok((
                 Reply {
                     text,
@@ -4594,6 +4597,15 @@ mod tests {
         assert!(BRIEF.contains("150k"));
         assert!(BRIEF.contains("150"));
         assert!(BRIEF.contains("220k"));
+    }
+
+    #[test]
+    fn helper_brief_allows_one_rewrite_only_for_the_literal_path_denial() {
+        // The words the brief quotes are the ones the hook answers with.
+        assert!(crate::tool_activity::LITERAL_PATH.starts_with("Not run. Resolve the path"));
+        assert!(BRIEF.contains("comes back with \"Not run. Resolve the path\""));
+        assert!(BRIEF.contains("the same target once more as one plain `rm` with its literal path"));
+        assert!(BRIEF.contains("blocked for any other reason, or blocked again, do not try it another way"));
     }
 
     #[test]

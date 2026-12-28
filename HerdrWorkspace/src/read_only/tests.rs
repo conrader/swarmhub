@@ -244,3 +244,29 @@ fn a_file_of_a_version_is_the_file_it_names() {
     let blob = git_says(&place.cwd, &["rev-parse", "HEAD:src/main.rs"]).unwrap();
     place.all(false, &[&format!("git show --stat {}", blob.trim()), &format!("git show -s {}", blob.trim())]);
 }
+
+#[test]
+fn a_plain_command_is_its_literal_words_with_at_most_a_folder_before_it() {
+    let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+    let plain: [(&str, Option<&str>, &[&str]); 7] = [
+        ("cargo test", None, &["cargo", "test"]),
+        (" cargo test --locked 2>&1 ", None, &["cargo", "test", "--locked"]),
+        ("cargo test 2>&1 | tail -40", None, &["cargo", "test"]),
+        ("cargo test | tail -n 40 | head", None, &["cargo", "test"]),
+        ("cd /work/a && cargo test", Some("/work/a"), &["cargo", "test"]),
+        ("cd ./a && rm 'b c' > /dev/null", Some("./a"), &["rm", "b c"]),
+        ("rm ~/a", None, &["rm", "~/a"]),
+    ];
+    for (command, folder, expected) in plain {
+        let found = Plain { folder: folder.map(str::to_owned), words: words(expected) };
+        assert_eq!(plain_command(command), Some(found), "{command}");
+    }
+    for command in [
+        "", "cd /work", "cd /work; cargo test", "cd work && cargo test", "cd /a && cd /b && cargo test", "cargo test && git push",
+        "cargo test; git push", "cargo test || git push", "cargo test\ngit push", "cargo test | sh", "cargo test | tail -f",
+        "cargo test | tail /etc/hosts", "cargo test |", "cargo test > out", "cargo test &", "cargo test $X", "cargo test $(x)",
+        "cargo test `x`", "rm a*", "rm {a,b}", "(cargo test)",
+    ] {
+        assert_eq!(plain_command(command), None, "{command:?}");
+    }
+}
