@@ -670,6 +670,7 @@ pub(crate) async fn attach(
     rows: u16,
     observe: bool,
 ) -> io::Result<(BufReader<UnixStream>, u32)> {
+    crate::core::calls().record("terminal.attach");
     let mut socket = BufReader::new(UnixStream::connect(path).await?);
     let hello = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"generation\":1,\"framed\":true}}\n";
     socket.write_all(hello).await?;

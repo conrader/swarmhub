@@ -524,6 +524,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .parse()?;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let port = listener.local_addr()?.port();
+    // The count of Core calls starts with the server, not with the first call.
+    core::calls();
     let history = History::open()?;
     let fleet_policy = fleet_policy::Authority::configured(fleet_policy::Role::Bridge);
     if let Err(error) = &fleet_policy {
@@ -3426,6 +3428,32 @@ async fn task_turn(w: &Workspace, address: &str, created: u64) -> tokio::sync::O
     terminal_gate(w, address, created, TerminalAccess::Task).write_owned().await
 }
 
+const HOLDER_UNSTRUCTURED: &str = "This session runs in the session holder without a structured turn transport, so it cannot take messages. Nothing was sent.";
+
+/// The agent that a person's message or steer is for, from the backend that runs it. A holder session is reached
+/// only through its structured turn transport. The text for any other one would go to Core, which does not know the
+/// terminal, so it is refused here, before anything is recorded or staged.
+async fn messaged_agent(w: &Workspace, id: &str, created: u64) -> Result<core::Terminal, ApiError> {
+    if !sessions::is_holder_session(&w.history, id, created).await {
+        return Ok(w.core.agent(id, created).await?);
+    }
+    let agent = tokio::time::timeout(
+        HOLDER_LOOKUP_TIMEOUT,
+        sessions::holder_for(&w.history).get(id, created),
+    )
+    .await
+    .unwrap_or(Err(Failure::Unreachable))?;
+    // Receipts and turn locks are kept by address. Under another name of the session (`holder:<launch key>`) a
+    // repeated message would not be recognized.
+    if agent.address != id {
+        return Err(Failure::Missing.into());
+    }
+    if dispatch::structured::route(&w.history, &agent, None)?.is_none() {
+        return Err(ApiError::Conflict(HOLDER_UNSTRUCTURED));
+    }
+    Ok(agent)
+}
+
 async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, text: &str, files: &[groups::Upload]) -> Result<String, ApiError> {
     const CHANGED: ApiError = ApiError::Conflict("The terminal changed during file staging.");
     let mut paths = Vec::new();
@@ -3865,14 +3893,15 @@ async fn steer_once(
     if body.expected_core != hello.core.id || (!files.is_empty() && !hello.supports("terminal.put")) {
         return Err(ApiError::Conflict("The selected workspace cannot receive this follow-up."));
     }
-    let agent = w.core.agent(&address, created).await?;
+    let agent = messaged_agent(&w, &address, created).await?;
     let key = agent.launch_key().ok_or(ApiError::Conflict("No steerable session."))?;
     validate_steer_target(&w, &agent, &hello.core.id, key, body.expected_human_task)?;
     let reviewed = bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
     let text = chat_prompt(&w, &agent, &body.text)?;
     let text = stage_message(&w, &agent, &hello.core.id, &text, &files).await?;
     core::validate_task(&text)?;
-    let is_codex = if reviewed.is_none() {
+    // A holder session has only its structured route, so what its template runs is not asked.
+    let is_codex = if reviewed.is_none() && !agent.is_holder() {
         let templates = w.core.templates().await.unwrap_or_default();
         let catalog = runtimes::Catalog::load(w.history.file());
         codex_agent::stream::has_socket(w.history.file(), key)
@@ -3905,8 +3934,8 @@ async fn steer_once(
     // Staging, runtime discovery and the gate wait can all outlive the intended turn.
     // Keep the gate through dispatch, including socket-based Codex steers.
     let _turn = task_turn(&w, &address, created).await;
-    let agent = match w.core.agent(&address, created).await {
-        Err(Failure::Missing) => return Err(ApiError::Conflict("The intended turn is no longer available.")),
+    let agent = match messaged_agent(&w, &address, created).await {
+        Err(ApiError::Core(Failure::Missing)) => return Err(ApiError::Conflict("The intended turn is no longer available.")),
         result => result?,
     };
     validate_steer_target(&w, &agent, &hello.core.id, key, body.expected_human_task)?;
@@ -4303,7 +4332,7 @@ async fn send_message_inner(
         )
         .into());
     }
-    let agent = w.core.agent(&id, created).await?;
+    let agent = messaged_agent(&w, &id, created).await?;
     agent.require_live()?;
     let quote = if let Some(target) = body.reply_to {
         if target.core != hello.core.id {
@@ -7586,6 +7615,8 @@ mod staging_tests {
         pub(super) on_holder: Terminal,
         /// The names of the files that Core was asked to stage.
         pub(super) puts: Arc<Mutex<Vec<String>>>,
+        /// Every call to Core: its method and the terminal it names.
+        pub(super) calls: Arc<Mutex<Vec<(String, String)>>>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
         _stop: watch::Sender<bool>,
         _dirs: [tempfile::TempDir; 2],
@@ -7608,11 +7639,12 @@ mod staging_tests {
         socket: &std::path::Path,
         terminal: serde_json::Value,
         puts: Arc<Mutex<Vec<String>>>,
+        calls: Arc<Mutex<Vec<(String, String)>>>,
     ) -> tokio::task::JoinHandle<()> {
         let listener = UnixListener::bind(socket).unwrap();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let (terminal, puts) = (terminal.clone(), puts.clone());
+                let (terminal, puts, calls) = (terminal.clone(), puts.clone(), calls.clone());
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
                     let mut lines = BufReader::new(reader).lines();
@@ -7620,6 +7652,10 @@ mod staging_tests {
                         let req: serde_json::Value = serde_json::from_str(&line).unwrap();
                         let params = &req["params"];
                         let known = params["terminal"] == terminal["address"];
+                        calls.lock().unwrap().push((
+                            req["method"].as_str().unwrap_or("").to_owned(),
+                            params["terminal"].as_str().unwrap_or("").to_owned(),
+                        ));
                         let result = match req["method"].as_str().unwrap_or("") {
                             "hello" => Some(json!({"generation":1,"version":"test","core":{"id":"core"},"methods":[
                                 "templates.list","terminal.get","terminal.list","terminal.run","terminal.read",
@@ -7665,8 +7701,9 @@ mod staging_tests {
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
         });
         let puts = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let socket = scratch.path().join("core.sock");
-        tasks.push(fake_core(&socket, terminal.clone(), puts.clone()));
+        tasks.push(fake_core(&socket, terminal.clone(), puts.clone(), calls.clone()));
 
         let holder = HolderBackend::new(hsock, 1, "ws-put", Some(history.clone()));
         set_holder_for_test(&history, holder.clone());
@@ -7688,13 +7725,14 @@ mod staging_tests {
             on_core: serde_json::from_value(terminal).unwrap(),
             on_holder,
             puts,
+            calls,
             tasks,
             _stop: stop,
             _dirs: [hdir, scratch],
         }
     }
 
-    fn upload(name: &str, data: &'static [u8]) -> groups::Upload {
+    pub(super) fn upload(name: &str, data: &'static [u8]) -> groups::Upload {
         groups::Upload { name: name.into(), data: Bytes::from_static(data) }
     }
 
@@ -7744,6 +7782,210 @@ mod staging_tests {
         assert!(desk.puts.lock().unwrap().is_empty(), "Core was given the file of a holder session");
         assert_eq!(attach(&desk.on_core).await, "/core/note.txt");
         assert_eq!(*desk.puts.lock().unwrap(), ["note.txt"]);
+        desk.close().await;
+    }
+}
+
+/// A person's message or steer goes to the backend that runs the session.
+#[cfg(test)]
+mod holder_message_tests {
+    use super::*;
+    use crate::{
+        dispatch::structured::{self, Protocol, Wire},
+        staging_tests::{Desk, desk, upload},
+    };
+    use serde_json::Value;
+    use tokio::sync::mpsc;
+
+    struct FakeProvider(mpsc::Sender<Value>, mpsc::Receiver<Value>);
+    impl Wire for FakeProvider {
+        async fn send(&mut self, frame: Value) -> std::io::Result<()> {
+            self.0.send(frame).await.map_err(std::io::Error::other)
+        }
+        async fn recv(&mut self) -> std::io::Result<Value> {
+            self.1.recv().await.ok_or_else(|| std::io::ErrorKind::UnexpectedEof.into())
+        }
+    }
+
+    fn message(text: &str) -> Message {
+        serde_json::from_value(json!({"text": text})).unwrap()
+    }
+
+    fn guidance(text: &str) -> Steer {
+        Steer {
+            expected_human_task: None,
+            client_message_id: None,
+            expected_core: "core".into(),
+            reference: CURRENT_TURN.into(),
+            text: text.into(),
+        }
+    }
+
+    async fn body(response: Response) -> Value {
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
+    }
+
+    /// The tasks recorded for the holder session: text and state.
+    fn recorded(desk: &Desk) -> Vec<(String, String)> {
+        let db = desk.w.history.db().unwrap();
+        let mut tasks = db
+            .prepare("SELECT text,state FROM journal WHERE address=?1 ORDER BY id")
+            .unwrap();
+        let rows = tasks
+            .query_map([&desk.on_holder.address], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows
+    }
+
+    fn staged(desk: &Desk) -> PathBuf {
+        desk.w.history.file().with_file_name("holder-staged").join(&desk.on_holder.address)
+    }
+
+    /// Core was not asked about the holder session, and nothing was typed or staged through it.
+    fn assert_core_left_alone(desk: &Desk) {
+        let calls = desk.calls.lock().unwrap();
+        assert!(calls.iter().all(|(_, terminal)| *terminal != desk.on_holder.address), "{calls:?}");
+        assert!(calls.iter().all(|(method, _)| method != "terminal.send"), "{calls:?}");
+        assert!(desk.puts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_holder_session_without_a_structured_transport_is_refused_before_anything_is_recorded() {
+        let desk = desk().await;
+        let (address, created) = (desk.on_holder.address.clone(), desk.on_holder.created_ms);
+        let files = || vec![upload("image.png", b"first")];
+
+        let sent = send_message_inner(desk.w.clone(), address.clone(), created, message("Hello"), files()).await;
+        assert!(matches!(sent, Err(ApiError::Conflict(HOLDER_UNSTRUCTURED))));
+        let steered = steer_turn(desk.w.clone(), (address, created), guidance("Hello"), files()).await;
+        assert!(matches!(steered, Err(ApiError::Conflict(HOLDER_UNSTRUCTURED))));
+
+        assert!(recorded(&desk).is_empty());
+        assert!(!staged(&desk).exists());
+        assert_core_left_alone(&desk);
+        desk.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_session_is_looked_up_by_its_exact_address_on_the_backend_that_runs_it() {
+        let desk = desk().await;
+        let (address, created) = (desk.on_holder.address.as_str(), desk.on_holder.created_ms);
+        let key = desk.on_holder.launch_key().unwrap();
+        Protocol::Codex.pin(&desk.w.history.db().unwrap(), key).unwrap();
+
+        let found = messaged_agent(&desk.w, address, created).await.unwrap();
+        assert!(found.is_holder());
+        assert_eq!(found.launch_key(), Some(key));
+        let other_name = messaged_agent(&desk.w, &format!("holder:{key}"), created).await;
+        assert!(matches!(other_name, Err(ApiError::Core(Failure::Missing))));
+        assert_core_left_alone(&desk);
+
+        let found = messaged_agent(&desk.w, "t1", 42).await.unwrap();
+        assert!(!found.is_holder());
+        assert!(messaged_agent(&desk.w, address, created + 1).await.is_err(), "another start of the session");
+        desk.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_message_and_a_steer_reach_a_structured_holder_session() {
+        let desk = desk().await;
+        let (address, created) = (desk.on_holder.address.clone(), desk.on_holder.created_ms);
+        let key = desk.on_holder.launch_key().unwrap().to_owned();
+        let history = desk.w.history.clone();
+        Protocol::Codex.pin(&history.db().unwrap(), &key).unwrap();
+
+        let (out, mut frames) = mpsc::channel(8);
+        let (replies, input) = mpsc::channel(8);
+        let provider = structured::serve(FakeProvider(out, input), Protocol::Codex, history.file(), &key, "root");
+        let person = async {
+            structured::bind(&history, &desk.on_holder, &key).await.unwrap();
+
+            let start = async {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame["method"], "turn/start");
+                replies.send(json!({"id":frame["id"],"result":{"turn":{"id":"t"}}})).await.unwrap();
+                replies
+                    .send(json!({"method":"turn/started","params":{"threadId":"root","turn":{"id":"t"}}}))
+                    .await
+                    .unwrap();
+                frame["params"]["input"][0]["text"].as_str().unwrap().to_owned()
+            };
+            let (sent, prompt) = tokio::join!(
+                send_message_inner(
+                    desk.w.clone(),
+                    address.clone(),
+                    created,
+                    message("Build it"),
+                    vec![upload("image.png", b"first")],
+                ),
+                start,
+            );
+            assert_eq!(body(sent.unwrap()).await["started"], true);
+            assert!(prompt.contains("Build it"), "{prompt}");
+            assert!(prompt.contains(staged(&desk).to_str().unwrap()), "{prompt}");
+
+            let accept = async {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame["method"], "turn/steer");
+                assert_eq!(frame["params"]["expectedTurnId"], "t");
+                replies.send(json!({"id":frame["id"],"result":{"turnId":"t"}})).await.unwrap();
+                frame["params"]["input"][0]["text"].as_str().unwrap().to_owned()
+            };
+            let (steered, prompt) = tokio::join!(
+                steer_turn(desk.w.clone(), (address.clone(), created), guidance("Use the new icon"), vec![]),
+                accept,
+            );
+            assert_eq!(body(steered.unwrap()).await["delivered"], true);
+            assert!(prompt.contains("Use the new icon"), "{prompt}");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::select! {
+                exit = provider => panic!("the provider ended first: {:?}", exit.err()),
+                () = person => {}
+            }
+        })
+        .await
+        .expect("the structured session did not answer");
+
+        assert_eq!(
+            recorded(&desk),
+            [
+                ("Build it".to_owned(), "sent".to_owned()),
+                ("Use the new icon".to_owned(), "sent".to_owned()),
+            ]
+        );
+        assert_core_left_alone(&desk);
+        assert!(staged(&desk).exists());
+        desk.close().await;
+        assert!(!staged(&desk).exists(), "the files of an ended session stay behind");
+    }
+
+    #[tokio::test]
+    async fn a_steer_for_an_acp_holder_session_waits_for_its_next_turn() {
+        let desk = desk().await;
+        let (address, created) = (desk.on_holder.address.clone(), desk.on_holder.created_ms);
+        let key = desk.on_holder.launch_key().unwrap();
+        Protocol::Acp.pin(&desk.w.history.db().unwrap(), key).unwrap();
+
+        let steered = steer_turn(desk.w.clone(), (address.clone(), created), guidance("Then the tests"), vec![]).await;
+        let answer = body(steered.unwrap()).await;
+        assert_eq!((&answer["delivered"], &answer["queued"]), (&json!(false), &json!(true)));
+        let waiting: (String, u64, i64, String) = desk
+            .w
+            .history
+            .db()
+            .unwrap()
+            .query_row("SELECT address,created_ms,task,prompt FROM person_pending", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(waiting, (address, created, answer["task_id"].as_i64().unwrap(), "Then the tests".into()));
+        assert_core_left_alone(&desk);
         desk.close().await;
     }
 }

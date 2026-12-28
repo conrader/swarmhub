@@ -33,6 +33,8 @@ use tokio::sync::RwLock;
 pub(crate) const WORKSPACE_SESSION_BACKEND_ENV: &str = "SWARMHUB_SESSION_BACKEND";
 pub(crate) const WORKSPACE_HOLDER_STRICT_ENV: &str = "SWARMHUB_HOLDER_STRICT";
 const END_SESSION_SIGTERM_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Holds the files of messages, in one folder for each holder session.
+const STAGED_FOLDER: &str = "holder-staged";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -300,6 +302,28 @@ impl HolderBackend {
             .write()
             .await
             .insert(template.into(), argv);
+    }
+
+    fn staged_root(&self) -> Option<PathBuf> {
+        let beside = self
+            .history
+            .as_ref()
+            .and_then(|h| h.file().parent())
+            .or_else(|| self.socket_path.parent())?;
+        Some(beside.join(STAGED_FOLDER))
+    }
+
+    /// Removes the files of a session that the holder no longer has. What cannot be removed stays and is logged:
+    /// the session has ended all the same.
+    async fn clear_staged(&self, session_id: &str) {
+        let Some(root) = self.staged_root() else {
+            return;
+        };
+        let id = session_id.to_owned();
+        let removed = tokio::task::spawn_blocking(move || remove_staged(&root, &id)).await;
+        if let Ok(Err(error)) = removed {
+            eprintln!("The files staged for holder session {session_id:?} were not removed: {error}");
+        }
     }
 
     async fn connect_writer(&self) -> Result<HolderClient, Failure> {
@@ -1116,13 +1140,12 @@ impl SessionBackend for HolderBackend {
         {
             return Err(Failure::Input("Invalid staged filename."));
         }
+        if !names_staged_folder(&agent.address) {
+            return Err(Failure::Input("Invalid holder session address."));
+        }
         let base_dir = self
-            .history
-            .as_ref()
-            .and_then(|h| h.file().parent().map(Path::to_path_buf))
-            .or_else(|| self.socket_path.parent().map(Path::to_path_buf))
+            .staged_root()
             .ok_or(Failure::Input("Missing holder staging directory."))?
-            .join("holder-staged")
             .join(&agent.address);
         fs::DirBuilder::new()
             .recursive(true)
@@ -1206,7 +1229,16 @@ impl SessionBackend for HolderBackend {
             .resolve_target_session_id(&agent.address, agent.created_ms)
             .await;
         let mut client = self.connect_writer().await?;
-        let info = client.get(&session_id).await.map_err(map_client_error)?;
+        let info = match client.get(&session_id).await.map_err(map_client_error) {
+            Ok(info) => info,
+            Err(failure) => {
+                // It was reaped before, for example by an end whose answer was lost.
+                if matches!(failure, Failure::Missing) {
+                    self.clear_staged(&session_id).await;
+                }
+                return Err(failure);
+            }
+        };
         if info.created_ms != agent.created_ms {
             let _ = client.detach().await;
             return Err(Failure::Missing);
@@ -1232,6 +1264,7 @@ impl SessionBackend for HolderBackend {
                 Err(ClientError::Rpc(ref err)) if err.code == "session_not_found" => {
                     let _ = client.detach().await;
                     self.registry.write().await.remove(&session_id);
+                    self.clear_staged(&session_id).await;
                     return Err(Failure::Missing);
                 }
                 Err(err) => {
@@ -1271,6 +1304,7 @@ impl SessionBackend for HolderBackend {
         };
         let _ = client.detach().await;
         self.registry.write().await.remove(&session_id);
+        self.clear_staged(&session_id).await;
 
         let mut ended_info = info;
         ended_info.state = SessionState::Exited;
@@ -1278,6 +1312,32 @@ impl SessionBackend for HolderBackend {
         ended_info.exit_signal = reaped.exit_signal;
         Ok(session_info_to_terminal(&ended_info))
     }
+}
+
+/// Whether a session id is one plain folder name, so that joining it stays directly inside the staging folder.
+fn names_staged_folder(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Deletes the folder of one session in `root`, and nothing else. `root` and the folder have to be real folders: a
+/// link in either place could lead somewhere else. Links inside the folder are deleted, never followed.
+fn remove_staged(root: &Path, session_id: &str) -> io::Result<()> {
+    if !names_staged_folder(session_id) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a holder session id"));
+    }
+    let folder = root.join(session_id);
+    for path in [root, folder.as_path()] {
+        match fs::symlink_metadata(path) {
+            Ok(found) if found.is_dir() => {}
+            Ok(_) => return Err(io::Error::other(format!("{} is not a folder", path.display()))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    fs::remove_dir_all(folder)
 }
 
 fn build_holder_env(env: &LaunchEnv<'_>, template: &str) -> BTreeMap<String, String> {
@@ -1567,6 +1627,100 @@ mod tests {
         let (_jdir, history) = crate::bots::testing::journal(&["BotA"]);
         assert!(!is_holder_session(&history, "h_unknown", 1).await);
         assert!(!holder_active_for(&history), "asking registered a backend");
+    }
+
+    #[test]
+    fn only_the_folder_of_the_session_itself_is_removed() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(STAGED_FOLDER);
+        let outside = dir.path().join("outside");
+        for folder in [root.join("h_1"), root.join("h_2"), outside.join("h_1")] {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("note.txt"), b"kept").unwrap();
+        }
+        let kept = |folder: &Path| fs::read(folder.join("note.txt")).is_ok_and(|text| text == b"kept");
+
+        // No name that leads out of the staging folder, or to the folder itself.
+        let absolute = outside.join("h_1");
+        for id in ["", ".", "..", "../outside", "../outside/h_1", "h_1/..", "h_1/", "holder:h_1", "h_1\0",
+                   absolute.to_str().unwrap()] {
+            assert!(remove_staged(&root, id).is_err(), "{id:?} was accepted");
+        }
+        assert!(kept(&root.join("h_1")) && kept(&root.join("h_2")) && kept(&outside.join("h_1")));
+
+        // A link in place of the session's folder or of the staging folder is not followed.
+        symlink(&outside, root.join("h_3")).unwrap();
+        assert!(remove_staged(&root, "h_3").is_err());
+        let linked = dir.path().join("linked");
+        symlink(&outside, &linked).unwrap();
+        assert!(remove_staged(&linked, "h_1").is_err());
+        assert!(kept(&outside.join("h_1")));
+
+        // Nor is one inside the folder.
+        symlink(outside.join("h_1"), root.join("h_1").join("elsewhere")).unwrap();
+        remove_staged(&root, "h_1").unwrap();
+        assert!(!root.join("h_1").exists());
+        assert!(kept(&root.join("h_2")) && kept(&outside.join("h_1")));
+
+        // Nothing was staged for this session, or for any.
+        remove_staged(&root, "h_1").unwrap();
+        remove_staged(&dir.path().join("absent"), "h_1").unwrap();
+    }
+
+    #[tokio::test]
+    async fn ending_a_session_removes_its_staged_files_and_no_others() {
+        let (_hdir, sock, shutdown) = start_test_holder().await;
+        let (_jdir, history) = crate::bots::testing::journal(&["Canary"]);
+        let backend = HolderBackend::new(sock, 1, "ws-staged", Some(history.clone()));
+        let mut sessions = Vec::new();
+        for key in ["lk-staged-1", "lk-staged-2"] {
+            sessions.push(
+                backend
+                    .spawn_direct(
+                        "canary".into(),
+                        key.into(),
+                        "/bin/sh".into(),
+                        vec!["-c".into(), "sleep 30".into()],
+                        None,
+                        BTreeMap::new(),
+                        SessionMode::Pipe,
+                        BTreeMap::new(),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let (first, second) = (&sessions[0], &sessions[1]);
+        let folder = |terminal: &Terminal| history.file().with_file_name(STAGED_FOLDER).join(&terminal.address);
+        backend.stage(first, "a.txt", b"a").await.unwrap();
+        backend.stage(first, "b.txt", b"b").await.unwrap();
+        let other = backend.stage(second, "a.txt", b"other").await.unwrap();
+        assert!(folder(first).is_dir());
+
+        // An address that is a path is refused, and another start of the session ends and removes nothing.
+        let mut astray = first.clone();
+        astray.address = "../astray".into();
+        assert!(matches!(backend.stage(&astray, "a.txt", b"a").await, Err(Failure::Input(_))));
+        assert!(!history.file().with_file_name("astray").exists());
+        let mut earlier = first.clone();
+        earlier.created_ms -= 1;
+        assert!(matches!(backend.end_session(&earlier).await, Err(Failure::Missing)));
+        assert!(folder(first).is_dir());
+
+        backend.end_session(first).await.unwrap();
+        assert!(!folder(first).exists());
+        assert_eq!(fs::read(&other.path).unwrap(), b"other");
+
+        // An end that finds the session gone removes what is still there.
+        backend.stage(first, "late.txt", b"late").await.unwrap();
+        assert!(matches!(backend.end_session(first).await, Err(Failure::Missing)));
+        assert!(!folder(first).exists());
+        assert_eq!(fs::read(&other.path).unwrap(), b"other");
+
+        backend.end_session(second).await.unwrap();
+        assert!(!folder(second).exists());
+        let _ = shutdown.send(true);
     }
 
     #[tokio::test]

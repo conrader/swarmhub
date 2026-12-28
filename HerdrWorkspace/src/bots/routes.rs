@@ -167,6 +167,7 @@ async fn dispatch_status(State(w): State<Workspace>) -> Response {
     };
     let holder_status = crate::sessions::holder_for(&w.history).status_snapshot().await;
     status["holder"] = holder_status;
+    status["core_calls"] = crate::core::calls().snapshot();
     Json(status).into_response()
 }
 
@@ -3471,6 +3472,9 @@ mod tests {
             .unwrap();
         let status: Value = serde_json::from_slice(&status_bytes).unwrap();
         assert_eq!(status["phase_counts"]["uncertain"], 1);
+        assert!(status["core_calls"]["since_ms"].as_i64().unwrap() > 0);
+        assert!(status["core_calls"]["total"].is_u64());
+        assert!(status["core_calls"]["by_method"].is_object());
         assert_eq!(status["unresolved"].as_array().unwrap().len(), 1);
         assert_eq!(status["unresolved"][0]["logical_delivery"], "task:501");
         assert_eq!(

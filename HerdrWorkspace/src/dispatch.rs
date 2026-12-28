@@ -131,7 +131,7 @@ pub(crate) fn status_snapshot(db: &rusqlite::Connection) -> rusqlite::Result<ser
 
 const DISPATCH_USAGE: &str = "Structured dispatch operator controls:
   swarmhub-herdr dispatch status
-      Inspect phase counts, unresolved attempts, latency percentiles, bot transports, session backends, and project transports.
+      Inspect phase counts, unresolved attempts, latency percentiles, bot transports, session backends, project transports, and the calls made to Herdr Core.
   swarmhub-herdr dispatch transport <BOT>
       Show the configured turn transport for a bot (core, codex_rpc, or agy_acp).
   swarmhub-herdr dispatch transport <BOT> <core|codex_rpc|agy_acp>

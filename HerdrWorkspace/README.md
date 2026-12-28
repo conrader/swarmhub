@@ -2001,13 +2001,23 @@ to try to make an existing terminal interactive.
 
 Core owns process lifetime and file staging, except for a bot whose session
 backend is `holder`: the holder then runs the template’s own command and
-keeps the files attached to that session. Structured wrappers keep
+keeps the files attached to that session until the session is ended. A
+message or guidance for a holder session goes through its structured
+transport. A holder session without one is refused with a conflict, and
+nothing is recorded, staged or typed. Structured wrappers keep
 provider input private. ACP guidance queues for the next turn. Codex guidance
 targets the active root turn. Existing hooks and reviewer configuration
 remain in place. Unhandled native permission requests are declined. A lost
 response must be investigated using `dispatch_attempts` and
 `dispatch_evidence`. A successful socket write does not confirm delivery.
 There is no automatic conversion to Core input or automatic session transfer.
+
+`swarmhub-herdr dispatch status` (`GET /api/dispatch/status`) reports under
+`core_calls` every call that the workspace server made to Herdr Core: `total`,
+`by_method`, `last_ms`, and `since_ms`, when the counting started. Refused and
+unanswered calls count too. The numbers are kept in memory, so a restart of the
+server starts them again: a soak of seven days without Core calls has passed
+only when `total` is 0 and `since_ms` is at least seven days ago.
 
 Keep live canaries disabled until independent installed-provider checks cover
 model and hook support, approval behavior, context, files, usage, helpers and

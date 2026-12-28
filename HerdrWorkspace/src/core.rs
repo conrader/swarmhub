@@ -347,6 +347,56 @@ struct RpcErrorData {
     kind: String,
 }
 
+/// Calls that this process made to a Herdr Core since it started. A call that was refused or not answered counts
+/// too: it still shows that something needs Core. `GET /api/dispatch/status` reports them, so that a soak can show
+/// that nothing does. They are not kept over a restart, so a soak also has to look at `since_ms`.
+pub(crate) struct Calls {
+    since_ms: i64,
+    seen: std::sync::Mutex<SeenCalls>,
+}
+
+#[derive(Default)]
+struct SeenCalls {
+    total: u64,
+    last_ms: Option<i64>,
+    by_method: BTreeMap<String, u64>,
+}
+
+static CALLS: std::sync::LazyLock<Calls> =
+    std::sync::LazyLock::new(|| Calls::since(crate::history::now()));
+
+/// The first use sets `since_ms`, so the server asks for it when it starts.
+pub(crate) fn calls() -> &'static Calls {
+    &CALLS
+}
+
+impl Calls {
+    fn since(since_ms: i64) -> Self {
+        Self { since_ms, seen: Default::default() }
+    }
+
+    pub(crate) fn record(&self, method: &str) {
+        self.record_at(method, crate::history::now());
+    }
+
+    fn record_at(&self, method: &str, at: i64) {
+        let mut seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen.total += 1;
+        seen.last_ms = Some(at);
+        *seen.by_method.entry(method.to_owned()).or_default() += 1;
+    }
+
+    pub(crate) fn snapshot(&self) -> Value {
+        let seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        json!({
+            "since_ms": self.since_ms,
+            "total": seen.total,
+            "last_ms": seen.last_ms,
+            "by_method": seen.by_method,
+        })
+    }
+}
+
 impl Core {
     async fn connect(&self) -> Result<UnixStream, Failure> {
         #[cfg(test)]
@@ -366,6 +416,7 @@ impl Core {
         seconds: u64,
         mutating: bool,
     ) -> Result<T, Failure> {
+        calls().record(method);
         let mut socket = self.connect().await?;
         let exchange = async {
             let mut request = serde_json::to_vec(
@@ -513,6 +564,7 @@ impl Core {
             method: Option<String>,
             result: Option<serde::de::IgnoredAny>,
         }
+        calls().record("events.subscribe");
         let Ok(Ok(socket)) = timeout(Duration::from_secs(2), UnixStream::connect(&self.0)).await
         else {
             return;
@@ -3258,6 +3310,40 @@ mod tests {
                 Ok(client)
             })
             .ok()
+    }
+
+    #[test]
+    fn calls_are_counted_by_method_from_a_known_start() {
+        let seen = Calls::since(1_000);
+        assert_eq!(
+            seen.snapshot(),
+            json!({"since_ms":1_000,"total":0,"last_ms":null,"by_method":{}})
+        );
+        seen.record_at("terminal.get", 1_500);
+        seen.record_at("terminal.get", 2_000);
+        seen.record_at("hello", 2_500);
+        assert_eq!(
+            seen.snapshot(),
+            json!({"since_ms":1_000,"total":3,"last_ms":2_500,"by_method":{"hello":1,"terminal.get":2}})
+        );
+    }
+
+    /// The counter is shared by all tests of this process, so only a method of this test has an exact count.
+    #[tokio::test]
+    async fn every_way_to_core_is_counted_also_when_core_does_not_answer() {
+        let scratch = tempfile::tempdir().unwrap();
+        let core = Core(scratch.path().join("absent.sock"));
+        let count = |method: &str| calls().snapshot()["by_method"][method].as_u64().unwrap_or(0);
+
+        let answer = core.rpc::<Value>("test.counted", json!({}), 1, false).await;
+        assert!(matches!(answer, Err(Failure::Unreachable)));
+        assert_eq!(count("test.counted"), 1);
+
+        let (follows, attaches) = (count("events.subscribe"), count("terminal.attach"));
+        core.follow(json!({}), &tokio::sync::Notify::new()).await;
+        assert!(count("events.subscribe") > follows);
+        assert!(crate::terminal::attach(&core.0, "t1", 42, 80, 24, true).await.is_err());
+        assert!(count("terminal.attach") > attaches);
     }
 
     const PROMPT: &str = "\n  Compare   the two receipts and summarize the differences.\nThanks.\n \n";
