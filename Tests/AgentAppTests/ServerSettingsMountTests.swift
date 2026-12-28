@@ -148,7 +148,7 @@ import Vision
     let replacement = MockHTTPProtocol.serve { _ in (200, MockHTTPProtocol.PendingResponse()) }
     fixture.store.settingsDestination = .pane(.fleetNotes)
 
-    try await withMountedBlock(SettingsView(), fixture: fixture, size: CGSize(width: 760, height: 560)) { host in
+    try await withMountedBlock(SettingsView(), fixture: fixture, size: SettingsWindowMetrics.standard) { host in
         try await waitUntil { (try? await mountedText(host))?.contains("Original note text.") == true }
         #expect(!fixture.paths.contains("/api/bots/settings"))
         let request = try #require(MockHTTPProtocol.recorded(fixture.host).first { $0.url?.path == "/api/bots/fleet-notes" })

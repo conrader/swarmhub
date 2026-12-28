@@ -1,8 +1,9 @@
 import SwiftUI
 
-// One frame for everything that opens around the chat: the places inside the main window, the sheets over it, the
-// Settings panes and the first run. A screen says its title, one sentence and its actions; the frame decides where
-// they sit, how it closes, where the search field is, and how "nothing here", "loading" and "failed" look.
+// One frame for everything that opens around the chat: the places inside the main window, the sheets over it and the
+// first run. A screen says its title, one sentence and its actions; the frame decides where they sit, how it closes,
+// where the search field is, and how "nothing here", "loading" and "failed" look. A Settings pane has its name in the
+// window's title row instead (`SettingsPageContainer`).
 //
 // Nothing here reads `AppStore`, except the button that brings a hidden sidebar back, which only a place shows.
 

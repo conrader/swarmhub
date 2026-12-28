@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// Settings: one window, its panes listed at the left as System Settings lists them (`SettingsLayout.groups`), with a
-/// search over every setting above them. It opens on General.
+/// search over every setting above them. It opens on General. The sidebar is always there: a plain column, not a
+/// `NavigationSplitView`, which would add a toolbar with a button that hides it and a divider that collapses it.
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
     @State private var pane = SettingsLayout.Pane.general
@@ -22,25 +23,21 @@ struct SettingsView: View {
             if store.isSetupPreview {
                 WorkspaceStatus(title: SimpleCopy.previewOff, symbol: "gearshape").padding().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                NavigationSplitView {
-                    VStack(spacing: 0) {
-                        FrameSearchField(prompt: L10n.tr("Search settings"), text: $query)
-                            .padding(.horizontal, 10).padding(.vertical, 8)
-                        if searching { results } else { panes }
-                    }
-                    .background(AppColor.sidebar)
-                    .navigationSplitViewColumnWidth(min: 208, ideal: 220, max: 260)
-                } detail: {
+                HStack(spacing: 0) {
+                    sidebar
                     detail
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(AppColor.panel)
-                        // The pane names itself in its header; the window says which window it is.
-                        .navigationTitle(L10n.tr("Settings"))
                 }
+                .ignoresSafeArea(.container, edges: .top)
             }
         }
-        .frame(minWidth: 760, idealWidth: 860, minHeight: 420, idealHeight: 640)
+        .frame(minWidth: SettingsWindowMetrics.minimum.width, idealWidth: SettingsWindowMetrics.standard.width, maxWidth: .infinity,
+               minHeight: SettingsWindowMetrics.minimum.height, idealHeight: SettingsWindowMetrics.standard.height, maxHeight: .infinity)
         .background(AppColor.panel)
+        // Not drawn, for the Window menu and VoiceOver: the pane names itself in the title row.
+        .navigationTitle(L10n.tr("Settings"))
+        .background(SettingsWindowSetup())
         .tint(AppTheme.accentColor(for: accent))
         .onChange(of: store.settingsDestination, initial: true) { showRequestedDestination() }
         .onChange(of: found) { _, id in
@@ -49,6 +46,24 @@ struct SettingsView: View {
         .onChange(of: query) { found = nil }
         .onChange(of: pane, initial: true) { UIInteractionLog.shared.noteSettingsPane(pane) }
         .chromeProbe("settings_root")
+    }
+
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            // The traffic lights' row.
+            Color.clear.frame(height: SettingsWindowMetrics.titleBarHeight).windowDragStrip(probe: "settings_sidebar_strip")
+            FrameSearchField(prompt: L10n.tr("Search settings"), text: $query)
+                .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 8)
+            Group {
+                if searching { results } else { panes }
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .frame(width: SettingsWindowMetrics.sidebarWidth)
+        .background(AppColor.sidebar)
+        .overlay(alignment: .trailing) {
+            Rectangle().fill(AppColor.separator).frame(width: 0.5).accessibilityHidden(true)
+        }
     }
 
     private var panes: some View {
