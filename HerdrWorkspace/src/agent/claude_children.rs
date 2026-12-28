@@ -421,6 +421,7 @@ fn apply(journal: &Path, key: &str, e: &Value) -> rusqlite::Result<()> {
                     }
                     // A foreground call returns when its sub-agent is done, even if its start and stop were lost.
                     if result["status"] == "completed" {
+                        row.take_back_inferred_end();
                         row.ended.get_or_insert_with(history::now);
                     }
                 })?;
@@ -611,9 +612,13 @@ fn ending(transcript: &str) -> Option<Ending> {
         let blocks: &[Value] = message["content"].as_array().map(Vec::as_slice).unwrap_or_default();
         end = None;
         if by_agent {
-            if let Some(call) = blocks.iter().find(|block| block["type"] == "tool_use") {
+            if blocks.iter().any(|block| block["type"] == "tool_use") {
                 report = None;
-                if call["name"] == "SubagentHandback" && let Some(id) = call["id"].as_str() {
+                if let Some(call) = blocks
+                    .iter()
+                    .find(|block| block["type"] == "tool_use" && block["name"] == "SubagentHandback")
+                    && let Some(id) = call["id"].as_str()
+                {
                     report = Some((id.to_owned(), text(&call["input"]["message"], 24_000)));
                 }
             } else if matches!(message["stop_reason"].as_str(), Some("end_turn" | "stop_sequence" | "refusal")) {
