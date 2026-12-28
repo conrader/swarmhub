@@ -106,7 +106,7 @@ async fn run<P: Page>(page: &P, session: &str, context: i64, call: Value) -> Res
     let answer = page
         .call(session, "Runtime.callFunctionOn", json!({
             "functionDeclaration": SCRIPT, "executionContextId": context,
-            "arguments": [{"value": call}], "returnByValue": true, "silent": true,
+            "arguments": [{"value": call}], "returnByValue": true, "silent": true, "userGesture": true,
         }))
         .await?;
     if answer.get("exceptionDetails").is_some() {
@@ -168,7 +168,8 @@ pub(crate) async fn open_form<P: Page>(page: &P, tab_index: Option<u64>, targets
             Some(wanted) if wanted != index => continue,
             Some(_) => {}
             None => {
-                let Some((top, _)) = documents(page, &tab.session).await?.into_iter().next() else { continue };
+                let Ok(docs) = documents(page, &tab.session).await else { continue };
+                let Some((top, _)) = docs.into_iter().next() else { continue };
                 if !look(page, &tab.session, &top, &Map::new()).await.is_ok_and(|(_, seen)| seen.shown) {
                     continue;
                 }
@@ -339,16 +340,19 @@ impl Ask {
             Some(Value::Object(targets)) => targets.clone(),
             Some(_) => return Err("Cannot fill the card: 'targets' must be an object.".into()),
         };
+        let mut bound_targets = std::collections::BTreeMap::new();
         for (field, target) in &targets {
-            if !matches!(field.as_str(), "number" | "exp" | "exp_month" | "exp_year" | "cvc" | "name")
-                || target.as_str().is_none_or(|t| t.trim().is_empty() || t.len() > 300)
-            {
+            let Some(selector) = target.as_str().map(str::trim).filter(|t| !t.is_empty() && t.len() <= 300) else {
+                return Err("Cannot fill the card: 'targets' maps number, exp, exp_month, exp_year, cvc or name to a CSS selector, id or name.".into());
+            };
+            if !matches!(field.as_str(), "number" | "exp" | "exp_month" | "exp_year" | "cvc" | "name") {
                 return Err("Cannot fill the card: 'targets' maps number, exp, exp_month, exp_year, cvc or name to a CSS selector, id or name.".into());
             }
+            bound_targets.insert(field.clone(), selector.to_owned());
         }
         Ok(Self {
             vault_name: text("vault_name")?.to_owned(),
-            order: Order::reported(text("merchant")?, &amount, text("currency")?, text("description")?)?,
+            order: Order::reported(text("merchant")?, &amount, text("currency")?, text("description")?)?.with_targets(bound_targets),
             tab_index,
             targets,
         })
@@ -375,7 +379,18 @@ pub(crate) async fn steps<P: Page>(
     let form = open_form(page, ask.tab_index, &ask.targets).await?;
     let mut loaders = form.field_loaders();
     loaders.push(form.loader.clone());
-    if card_guard::had_code(data, bot, &loaders) || form.opener && card_guard::any_code(data, bot) {
+    let all_open: Option<Vec<String>> = if card_guard::unknown_code(data, bot) {
+        open_documents(page).await.ok().and_then(|tabs| {
+            let mut all = Vec::new();
+            for (_, tab_loaders) in tabs {
+                all.extend(tab_loaders?);
+            }
+            Some(all)
+        })
+    } else {
+        None
+    };
+    if card_guard::had_code(data, bot, &loaders, all_open.as_deref()) || form.opener && card_guard::any_code(data, bot) {
         return Err(CODE_RAN.into());
     }
     let order = ask.order.seen(form.index, &form.tab.target_id, &form.origin, form.frame_origins());

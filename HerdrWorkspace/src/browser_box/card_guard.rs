@@ -56,6 +56,7 @@ struct Guarded {
 
 type Guards = HashMap<PathBuf, Vec<Guarded>>;
 static GUARDS: LazyLock<Mutex<Guards>> = LazyLock::new(Mutex::default);
+static CODE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
 
 fn marker_file(data: &Path, bot: &str) -> PathBuf {
     data.join(DIR).join(format!("{bot}.json"))
@@ -142,6 +143,10 @@ pub(crate) fn settle(data: &Path, bot: &str, tabs: &[(String, Option<Vec<String>
     with(data, bot, |list| {
         let before = list.iter().filter(|g| g.closed).count();
         for guard in list.iter_mut().filter(|g| !g.closed) {
+            if guard.marker.tab.is_empty() {
+                // Corrupt-marker sentinel: never auto-clear or unlock on tab settle.
+                continue;
+            }
             match tabs.iter().find(|(tab, _)| *tab == guard.marker.tab) {
                 None => {
                     guard.closed = true;
@@ -184,6 +189,7 @@ pub(crate) fn refusal(data: &Path, bot: &str, tool: &str, to_file: bool) -> Opti
 pub(crate) fn forget(data: &Path, bot: &str) {
     with(data, bot, |list| list.clear());
     let _ = fs::remove_file(marker_file(data, bot));
+    let _code = CODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = fs::remove_file(code_file(data, bot));
 }
 
@@ -204,35 +210,52 @@ fn code_ran(data: &Path, bot: &str) -> CodeRan {
     }
 }
 
+fn push_loaders(ran: &mut CodeRan, loaders: impl IntoIterator<Item = String>) {
+    for loader in loaders {
+        ran.loaders.retain(|old| old != &loader);
+        ran.loaders.push(loader);
+    }
+    let over = ran.loaders.len().saturating_sub(MOST_LOADERS);
+    ran.loaders.drain(..over);
+}
+
 /// The bot is about to run code in one of these documents. Which one is not known, so all of them count.
 pub(crate) fn note_code(data: &Path, bot: &str, loaders: Option<Vec<String>>) -> io::Result<()> {
+    let _code = CODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = code_ran(data, bot);
     match loaders {
         None => ran.unknown = true,
-        Some(loaders) => {
-            ran.loaders.retain(|old| !loaders.contains(old));
-            ran.loaders.extend(loaders);
-            let over = ran.loaders.len().saturating_sub(MOST_LOADERS);
-            ran.loaders.drain(..over);
-        }
+        Some(loaders) => push_loaders(&mut ran, loaders),
     }
     write(data, &code_file(data, bot), &ran)
 }
 
-/// Whether the bot's own code ran in one of these documents since they loaded. When that cannot be told, these
-/// count, and a reload clears them.
-pub(crate) fn had_code(data: &Path, bot: &str, loaders: &[String]) -> bool {
+pub(crate) fn unknown_code(data: &Path, bot: &str) -> bool {
+    let _code = CODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    code_ran(data, bot).unknown
+}
+
+/// Whether the bot's own code ran in one of these documents since they loaded. When `unknown` is set, it is
+/// only cleared once *all* currently open tabs' loaders are passed in `all_open`, so other tainted tabs stay recorded.
+pub(crate) fn had_code(data: &Path, bot: &str, loaders: &[String], all_open: Option<&[String]>) -> bool {
+    let _code = CODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = code_ran(data, bot);
     if ran.unknown {
-        ran.unknown = false;
-        ran.loaders.extend(loaders.iter().cloned());
-        let _ = write(data, &code_file(data, bot), &ran);
+        if let Some(open) = all_open {
+            ran.unknown = false;
+            push_loaders(&mut ran, open.iter().chain(loaders.iter()).cloned());
+            let _ = write(data, &code_file(data, bot), &ran);
+        } else {
+            push_loaders(&mut ran, loaders.iter().cloned());
+            let _ = write(data, &code_file(data, bot), &ran);
+        }
         return true;
     }
     loaders.iter().any(|loader| ran.loaders.contains(loader))
 }
 
 pub(crate) fn any_code(data: &Path, bot: &str) -> bool {
+    let _code = CODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ran = code_ran(data, bot);
     ran.unknown || !ran.loaders.is_empty()
 }
@@ -271,7 +294,7 @@ fn mask_number(text: &str, number: &str) -> String {
             && chars.get(end).is_none_or(|c| !c.is_alphanumeric());
         let group = alone
             && digits.len() == 4
-            && number.as_bytes().chunks(4).take(number.len().div_ceil(4) - 1).any(|g| g == digits.as_bytes());
+            && number.as_bytes().chunks(4).take(number.len().div_ceil(4).saturating_sub(1)).any(|g| g == digits.as_bytes());
         if shown || group {
             out.push_str(MASK);
         } else {
@@ -389,6 +412,9 @@ pub(crate) fn redact(data: &Path, bot: &str, line: &[u8]) -> Redacted {
     with(data, bot, |list| {
         if list.is_empty() {
             return Redacted::Clean;
+        }
+        if list.iter().any(|g| !g.closed && g.card.is_none()) {
+            return Redacted::Unreadable;
         }
         let Ok(mut message) = serde_json::from_slice::<Value>(line) else { return Redacted::Unreadable };
         let mut changed = false;

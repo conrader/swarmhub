@@ -22,6 +22,7 @@ pub(crate) struct Order {
     tab: String,
     page_origin: String,
     frame_origins: Vec<String>,
+    targets: std::collections::BTreeMap<String, String>,
 }
 
 fn plain(what: &str, text: &str, most: usize) -> Result<String, String> {
@@ -61,7 +62,13 @@ impl Order {
             tab: String::new(),
             page_origin: String::new(),
             frame_origins: Vec::new(),
+            targets: std::collections::BTreeMap::new(),
         })
+    }
+
+    pub(crate) fn with_targets(mut self, targets: std::collections::BTreeMap<String, String>) -> Self {
+        self.targets = targets;
+        self
     }
 
     pub(crate) fn seen(mut self, tab_index: u64, tab: &str, page_origin: &str, frame_origins: Vec<String>) -> Self {

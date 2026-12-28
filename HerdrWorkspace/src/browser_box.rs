@@ -1477,8 +1477,11 @@ impl Boxes {
         let runtime = configured_runtime(&program_folders(), &settings(data)).await?;
         let owner = runtime::Owner::existing(data, bot)?;
         let format = format!("{{{{index .Config.Labels \"{}\"}}}}", card_fill::CAPABILITY);
-        let label = runtime.exec(vec!["inspect".into(), "--format".into(), format.into(), owner.box_name().into()]).await;
-        card_fill_label(label.as_deref().unwrap_or_default())
+        let label = runtime
+            .exec(vec!["inspect".into(), "--format".into(), format.into(), owner.box_name().into()])
+            .await
+            .map_err(|err| format!("Browser Box is not running or could not be checked ({err}). Open the payment page first. Nothing was filled."))?;
+        card_fill_label(&label)
     }
 
     pub(crate) async fn fill_password(

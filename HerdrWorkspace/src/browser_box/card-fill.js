@@ -67,11 +67,12 @@ function (call) {
     for (const el of Object.values(state.fields).flat()) {
       if (el instanceof HTMLSelectElement) {
         el.selectedIndex = -1;
+        changed(el);
       } else {
         inputValue.set.call(el, "");
+        changed(el);
         clean &&= inputValue.get.call(el) === "";
       }
-      changed(el);
     }
     return clean;
   }

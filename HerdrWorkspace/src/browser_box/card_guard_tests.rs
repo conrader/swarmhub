@@ -86,10 +86,12 @@ fn a_restart_keeps_the_tools_shut_until_vault_gives_the_card_again() {
     assert_eq!(refusal(dir.path(), "ana", "browser_snapshot", false), None);
     assert_eq!(refusal(dir.path(), "ana", "browser_evaluate", false), Some(FILLED));
     assert_eq!(mask_text(dir.path(), "ana", "4111222233334444"), MASK);
-    // A marker that cannot be read is a card nobody can hide.
+    // A marker that cannot be read is a card nobody can hide, even after settle() runs.
     fs::write(marker_file(dir.path(), "ana"), "{").unwrap();
     restart();
+    settle(dir.path(), "ana", &[("tab-1".into(), Some(vec![]))]);
     assert_eq!(refusal(dir.path(), "ana", "browser_snapshot", false), Some(LOCKED));
+    assert!(matches!(redact(dir.path(), "ana", br#"{"id":1,"result":{"text":"hi"}}"#), Redacted::Unreadable));
 }
 
 #[test]
@@ -102,13 +104,15 @@ fn nothing_is_armed_when_the_marker_cannot_be_written() {
 #[test]
 fn code_run_by_the_bot_counts_until_the_page_loads_again() {
     let dir = tempfile::tempdir().unwrap();
-    let had = |loader: &str| had_code(dir.path(), "ana", &[loader.to_owned()]);
+    let had = |loader: &str| had_code(dir.path(), "ana", &[loader.to_owned()], None);
     assert!(!had("a") && !any_code(dir.path(), "ana"));
     note_code(dir.path(), "ana", Some(vec!["a".into(), "frame".into()])).unwrap();
     assert!(had("a") && had("frame") && !had("b") && any_code(dir.path(), "ana"));
     note_code(dir.path(), "ana", None).unwrap();
     assert!(had("b"), "code ran in a page nobody could name");
-    assert!(had("b") && !had("c"), "a reload clears it");
+    assert!(had("c"), "unknown stays set when all open loaders were not supplied");
+    assert!(had_code(dir.path(), "ana", &["b".into()], Some(&["b".into(), "other".into()])));
+    assert!(had("b") && had("other") && !had("reloaded"), "all open tabs stay tainted until reloaded");
 }
 
 #[test]

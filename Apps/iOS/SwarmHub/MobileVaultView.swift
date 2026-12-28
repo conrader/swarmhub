@@ -32,6 +32,7 @@ struct VaultRequestCardView: View {
     }
 
     private var approveTitle: String {
+        if request.purchase != nil { return "Approve purchase" }
         if request.isProposal { return "Save to Vault" }
         switch scope {
         case .once: return request.needsValue ? "Save & Allow Once" : "Allow Once"
@@ -43,10 +44,10 @@ struct VaultRequestCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: request.isProposal ? "key.fill" : "lock.shield.fill")
+                Image(systemName: request.purchase != nil ? "creditcard.fill" : request.isProposal ? "key.fill" : "lock.shield.fill")
                     .foregroundStyle(.tint)
                     .accessibilityHidden(true)
-                Text(request.isProposal ? "Vault Proposal" : "Vault Request")
+                Text(request.purchase != nil ? "Purchase Approval" : request.isProposal ? "Vault Proposal" : "Vault Request")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tint)
                 Spacer(minLength: 4)
