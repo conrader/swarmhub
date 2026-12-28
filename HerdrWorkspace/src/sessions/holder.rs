@@ -948,17 +948,41 @@ impl TemplateCommand {
         if command.contains(['~', '*', '?', '[', '{', '!']) {
             return Some(shell());
         }
-        let Some(words) = crate::runtimes::literal_words(command) else {
+        // Peel unquoted leading NAME=VALUE assignments before `literal_words`, so an assignment prefix
+        // followed by a single-quoted executable path with spaces still executes directly (and a quoted
+        // first word containing '=' is never mistaken for an assignment).
+        let mut rest = command.trim_start();
+        let mut env = BTreeMap::new();
+        while !rest.is_empty() {
+            let split = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let word = &rest[..split];
+            if word.contains(['\'', '"', '\\', '$', '`', ';', '|', '&', '<', '>', '(', ')']) {
+                break;
+            }
+            let Some((name, value)) = crate::runtimes::assignment(word) else {
+                break;
+            };
+            env.insert(name.to_owned(), value.to_owned());
+            rest = rest[split..].trim_start();
+        }
+        if rest.is_empty() {
+            return None;
+        }
+        let Some(words) = crate::runtimes::literal_words(rest) else {
             return Some(shell());
         };
-        let mut words = words.peekable();
-        let mut env = BTreeMap::new();
-        while let Some((name, value)) = words.peek().and_then(|word| crate::runtimes::assignment(word)) {
-            env.insert(name.to_owned(), value.to_owned());
-            words.next();
+        let mut words = words;
+        let program = words.next()?;
+        if matches!(
+            program,
+            "exec" | "command" | "unset" | "export" | "cd" | "eval" | "." | "source" | "set" | "trap"
+                | "builtin" | "ulimit" | "umask" | "alias" | "unalias" | "if" | "for" | "while"
+                | "until" | "case" | "time"
+        ) {
+            return Some(shell());
         }
         Some(Self {
-            program: words.next()?.to_owned(),
+            program: program.to_owned(),
             args: words.map(str::to_owned).collect(),
             env,
             command: command.to_owned(),

@@ -269,7 +269,7 @@ pub(crate) fn launch_route(
     if let Some(protocol) = configured.filter(|protocol| protocol.fits(target)) {
         return Ok(Ok(LaunchRoute { transport: Some(protocol), backend }));
     }
-    if backend.strict {
+    if backend.session_backend == crate::sessions::SessionBackendKind::Holder && backend.strict {
         return Ok(Err(if configured.is_some() { STRICT_HOLDER_UNFIT } else { STRICT_HOLDER_TYPED }));
     }
     Ok(Ok(LaunchRoute { transport: None, backend: Default::default() }))
