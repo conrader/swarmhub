@@ -1,4 +1,5 @@
 import Foundation
+import SwarmHubCore
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -37,6 +38,16 @@ enum HerdrVault {
         let id: String
         let name: String
         let revision: Int64
+        var kind: String? = nil
+        var brand: String? = nil
+        var last4: String? = nil
+        var expMonth: Int? = nil
+        var expYear: Int? = nil
+
+        var isCard: Bool { VaultEntryKind(wire: kind) == .card }
+        var card: VaultCardSummary? {
+            isCard ? VaultCardSummary(brand: brand, last4: last4, expMonth: expMonth, expYear: expYear) : nil
+        }
     }
 
     struct RevealedSecret: Decodable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
@@ -60,6 +71,11 @@ enum HerdrVault {
         let id: String
         let bot: String
         let name: String
+        var botId: String? = nil
+        var kind: String? = nil
+
+        /// Only lets the bot ask to use a payment card.
+        var isForCard: Bool { VaultEntryKind(wire: kind) == .card }
     }
 
     struct BulkRevokeResult: Equatable, Sendable {
@@ -237,6 +253,32 @@ extension HerdrClient {
 
     func vaultAdd(name: String, value: String) async throws {
         try await vaultWrite("/api/vault", ["name": name, "value": value])
+    }
+
+    func vaultAddCard(name: String, card: VaultCardInput) async throws {
+        try await vaultWrite("/api/vault/cards", ["name": name, "card": Self.vaultCardBody(card)])
+    }
+
+    /// Saves another card under the same entry, which turns off every bot's permission to ask for it.
+    func vaultReplaceCard(_ entry: HerdrVault.Entry, card: VaultCardInput) async throws {
+        let path = try HerdrVault.path(entry.id, under: "/api/vault/cards")
+        try await vaultWrite(path + "/replace", ["revision": entry.revision, "card": Self.vaultCardBody(card)])
+    }
+
+    /// Whether a bot may ask the person to use this card. It never lets the bot read the card.
+    func vaultSetCardGrant(_ entry: HerdrVault.Entry, bot: UUID, allowed: Bool) async throws {
+        let path = try HerdrVault.path(entry.id, under: "/api/vault/cards")
+        try await vaultWrite(path + "/grant", [
+            "revision": entry.revision, "bot": bot.uuidString.lowercased(), "allowed": allowed,
+        ])
+    }
+
+    private static func vaultCardBody(_ card: VaultCardInput) -> [String: Any] {
+        var body: [String: Any] = [
+            "number": card.number, "exp_month": card.expMonth, "exp_year": card.expYear, "name": card.name,
+        ]
+        if let cvc = card.cvc { body["cvc"] = cvc }
+        return body
     }
 
     func vaultRename(_ entry: HerdrVault.Entry, name: String) async throws {

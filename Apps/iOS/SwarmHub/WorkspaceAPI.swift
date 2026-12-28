@@ -400,6 +400,18 @@ struct WorkspaceAPI: Sendable {
         try await coreAPI.revealVaultSecret(name: name)
     }
 
+    func vaultCreateCard(name: String, card: VaultCardInput) async throws {
+        try await coreAPI.vaultCreateCard(name: name, card: card)
+    }
+
+    func vaultReplaceCard(id: String, revision: Int64, card: VaultCardInput) async throws {
+        try await coreAPI.vaultReplaceCard(id: id, revision: revision, card: card)
+    }
+
+    func vaultSetCardGrant(id: String, revision: Int64, botID: String, allowed: Bool) async throws {
+        try await coreAPI.vaultSetCardGrant(id: id, revision: revision, botID: botID, allowed: allowed)
+    }
+
     func vaultRequests() async throws -> [VaultRequest] {
         do {
             return try await coreAPI.vaultRequests()

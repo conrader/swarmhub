@@ -1,6 +1,6 @@
 //! SQLite is agent-writable. A standing grant needs a Vault-authenticated
 //! proof bound to the owner and the exact sealed entry, including its nonce.
-use super::{ApiError, DISABLED, StoreError, Stored, Vault, Workspace, grant_keys};
+use super::{ApiError, DISABLED, Kind, StoreError, Stored, Vault, Workspace, grant_keys};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -18,12 +18,15 @@ pub(super) struct Grant {
     pub(super) id: String,
     bot: String,
     name: String,
+    bot_id: String,
+    /// For a card a grant only lets the bot ask the person to use it.
+    kind: Kind,
 }
 
 // Every consumer verifies the exact same row, including the labels shown
 // to the operator. Require the exact stored spelling even for NOCASE lookups.
 const SELECT: &str = "SELECT g.id,g.bot,b.name,g.nonce,g.proof,
-       s.id,s.name,s.revision,s.nonce,s.ciphertext
+       s.id,s.name,s.revision,s.nonce,s.ciphertext,s.kind
     FROM vault_bot_grants g JOIN bots b ON b.id=g.bot
     JOIN vault_secrets s ON s.id=g.entry_id AND s.revision=g.revision
         AND s.name=g.name COLLATE BINARY
@@ -51,6 +54,7 @@ fn candidate(r: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
             revision: r.get(7)?,
             nonce: r.get(8)?,
             bytes: r.get(9)?,
+            kind: Kind::read(&r.get::<_, String>(10)?),
         },
     })
 }
@@ -78,7 +82,13 @@ pub(super) fn list(db: &Connection, vault: &Vault) -> Result<Vec<Grant>, StoreEr
         // A forged or malformed row must not hide unrelated valid grants.
         let Ok(item) = candidate(row) else { continue };
         if item.verify(vault)? {
-            grants.push(Grant { id: item.id, bot: item.label, name: item.entry.name });
+            grants.push(Grant {
+                id: item.id,
+                bot: item.label,
+                name: item.entry.name,
+                bot_id: item.bot,
+                kind: item.entry.kind,
+            });
         }
     }
     Ok(grants)
@@ -92,7 +102,10 @@ fn binding(
     entry: &Stored,
 ) -> Result<Vec<u8>, StoreError> {
     serde_json::to_vec(&(
-        "swarmhub-grant/v3",
+        match entry.kind {
+            Kind::Secret => "swarmhub-grant/v3",
+            Kind::Card => "swarmhub-grant/v4:card",
+        },
         id,
         nonce,
         bot,
@@ -140,6 +153,7 @@ pub(super) fn create<'a>(
     Ok(pending)
 }
 
+/// The secret a bot may read without asking. A valid grant for a payment card is not one: it only lets the bot ask.
 pub(super) fn authorized(
     db: &Connection,
     vault: &Vault,
@@ -157,6 +171,9 @@ pub(super) fn authorized(
     ).optional()? else {
         return Ok(None);
     };
+    if item.entry.kind != Kind::Secret {
+        return Ok(None);
+    }
     if item.bot != bot || !item.entry.name.eq_ignore_ascii_case(name) {
         return Ok(None);
     }
@@ -172,6 +189,13 @@ pub(super) fn remove(db: &Connection, vault: &Vault, id: &str) -> Result<(String
     grant_keys::delete(vault, &item.entry.id, &item.bot, id)?;
     db.execute("DELETE FROM vault_bot_grants WHERE id=?1", [id])?;
     Ok((item.bot, item.entry.name))
+}
+
+/// Ends one bot's grant for an entry, also one whose row was hidden or changed.
+pub(super) fn forget(db: &Connection, vault: &Vault, entry: &str, bot: &str) -> Result<(), StoreError> {
+    grant_keys::forget(vault, entry, bot)?;
+    db.execute("DELETE FROM vault_bot_grants WHERE entry_id=?1 AND bot=?2", [entry, bot])?;
+    Ok(())
 }
 
 pub(super) fn invalidate(db: &Connection, vault: &Vault, entry: &str) -> Result<(), StoreError> {

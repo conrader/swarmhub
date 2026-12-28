@@ -259,4 +259,43 @@ struct VaultAPITests {
         #expect(revealed.value == "synthetic-reveal-99")
         #expect(transport.endpoints.count == 1)
     }
+
+    @Test func paymentCardsDecodeOnlyMetadataAndUnknownKindsAreNeverSecrets() throws {
+        let id = String(repeating: "a", count: 32)
+        let json = Data(#"{"configured":true,"entries":[{"id":"\#(id)","name":"Visa","revision":2,"updated_ms":1,"kind":"card","brand":"visa","last4":"4242","exp_month":7,"exp_year":2031},{"id":"\#(id)","name":"Old","revision":1},{"id":"\#(id)","name":"New","revision":1,"kind":"later"}],"grants":[{"id":"\#(id)","bot":"Bot","name":"Visa","bot_id":"b-1","kind":"card"},{"id":"\#(id)","bot":"Bot","name":"Old"}]}"#.utf8)
+        for decoder in [SwarmHubWire.makeDecoder(), SwarmHubWire.makeSnakeCaseDecoder()] {
+            let listing = try decoder.decode(VaultListing.self, from: json)
+            #expect(listing.entries.map(\.kind) == [.card, .secret, .card])
+            #expect(listing.entries[0].card?.maskedNumber == "•••• 4242")
+            #expect(listing.entries[0].card?.expiryText == "07/31")
+            #expect(listing.entries[2].card == nil)
+            #expect(listing.secretGrants.map(\.name) == ["Old"])
+            #expect(listing.mayAsk(botID: "B-1", toUse: listing.entries[0]))
+            #expect(!listing.mayAsk(botID: "b-2", toUse: listing.entries[0]))
+        }
+    }
+
+    @Test func cardInputIsCheckedRedactedAndSentToItsOwnRoutes() throws {
+        let card = try #require(VaultCardInput(number: "4242 4242-4242 4242", expiry: "07/31", cvc: "739", name: " Ada "))
+        #expect(card.number == "4242424242424242" && card.expMonth == 7 && card.expYear == 2031 && card.name == "Ada")
+        var dumped = ""
+        dump(card, to: &dumped)
+        for text in ["\(card)", String(reflecting: card), dumped] {
+            #expect(!text.contains("4242") && !text.contains("739"))
+        }
+        #expect(VaultCardInput(number: "4242", expiry: "07/31", cvc: "", name: "Ada") == nil)
+        #expect(VaultCardInput(number: card.number, expiry: "13/31", cvc: "", name: "Ada") == nil)
+        #expect(VaultCardInput(number: card.number, expiry: "07/31", cvc: "12", name: "Ada") == nil)
+        #expect(VaultCardInput(number: card.number, expiry: "07/2031", cvc: "", name: "Ada")?.cvc == nil)
+
+        let id = String(repeating: "a", count: 32)
+        let create = try SwarmHubEndpoint.vaultCreateCard(name: "Visa", card: card)
+        #expect(create.path == "/api/vault/cards")
+        let body = try #require(try JSONSerialization.jsonObject(with: #require(create.body)) as? [String: Any])
+        let sent = try #require(body["card"] as? [String: Any])
+        #expect(Set(sent.keys) == ["number", "exp_month", "exp_year", "cvc", "name"])
+        #expect(try SwarmHubEndpoint.vaultReplaceCard(id: id, revision: 1, card: card).path == "/api/vault/cards/\(id)/replace")
+        #expect(try SwarmHubEndpoint.vaultSetCardGrant(id: id, revision: 1, botID: "B", allowed: true).path == "/api/vault/cards/\(id)/grant")
+        #expect(throws: (any Error).self) { try SwarmHubEndpoint.vaultReplaceCard(id: "../x", revision: 1, card: card) }
+    }
 }

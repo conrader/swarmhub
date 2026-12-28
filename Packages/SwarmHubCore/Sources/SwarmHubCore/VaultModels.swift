@@ -41,26 +41,170 @@ public enum VaultValidation {
     }
 }
 
+// MARK: - Payment Cards
+
+/// What a Vault entry holds. Anything this app does not know counts as a card, so that it never offers to show it.
+public enum VaultEntryKind: String, Codable, Sendable, Equatable {
+    case secret
+    case card
+
+    public init(wire: String?) {
+        self = wire == nil || wire == Self.secret.rawValue ? .secret : .card
+    }
+}
+
+/// All that the server says about a saved payment card. The number and security code never come back.
+public struct VaultCardSummary: Sendable, Equatable {
+    public let brand: String
+    public let last4: String
+    public let expMonth: Int
+    public let expYear: Int
+
+    public init(brand: String, last4: String, expMonth: Int, expYear: Int) {
+        self.brand = brand
+        self.last4 = last4
+        self.expMonth = expMonth
+        self.expYear = expYear
+    }
+
+    /// `nil` unless every part is there: the server leaves them out for a card it cannot open.
+    public init?(brand: String?, last4: String?, expMonth: Int?, expYear: Int?) {
+        guard let brand, let last4, let expMonth, let expYear else { return nil }
+        self.init(brand: brand, last4: last4, expMonth: expMonth, expYear: expYear)
+    }
+
+    /// The network's own name, or `nil` when it is not a known one.
+    public var brandTitle: String? {
+        switch brand {
+        case "visa": "Visa"
+        case "mastercard": "Mastercard"
+        case "amex": "American Express"
+        case "discover": "Discover"
+        case "diners": "Diners Club"
+        case "jcb": "JCB"
+        case "unionpay": "UnionPay"
+        case "maestro": "Maestro"
+        default: nil
+        }
+    }
+
+    public var maskedNumber: String { "•••• " + last4 }
+
+    /// `12/27`, as printed on the card.
+    public var expiryText: String {
+        let year = expYear % 100
+        return (expMonth < 10 ? "0" : "") + "\(expMonth)/" + (year < 10 ? "0" : "") + "\(year)"
+    }
+}
+
+/// A payment card on its way to the server. Redacted wherever Swift would print it.
+public struct VaultCardInput: Encodable, Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public let number: String
+    public let expMonth: Int
+    public let expYear: Int
+    public let cvc: String?
+    /// The name printed on the card.
+    public let name: String
+
+    public enum CodingKeys: String, CodingKey {
+        case number, cvc, name
+        case expMonth = "exp_month"
+        case expYear = "exp_year"
+    }
+
+    /// Builds a card from what was typed, or `nil` while it cannot be complete. The server does the real validation.
+    public init?(number: String, expiry: String, cvc: String, name: String) {
+        let digits = number.filter { $0 != " " && $0 != "-" }
+        let code = cvc.trimmingCharacters(in: .whitespacesAndNewlines)
+        let holder = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (12...19).contains(digits.utf8.count), Self.isDigits(digits),
+              code.isEmpty || ((3...4).contains(code.utf8.count) && Self.isDigits(code)),
+              !holder.isEmpty, let date = Self.expiry(expiry) else { return nil }
+        self.number = digits
+        self.expMonth = date.month
+        self.expYear = date.year
+        self.cvc = code.isEmpty ? nil : code
+        self.name = holder
+    }
+
+    /// Reads `12/27`, `12 / 2027`, `1227` or `122027`.
+    public static func expiry(_ text: String) -> (month: Int, year: Int)? {
+        let digits = text.filter { !" /-.".contains($0) }
+        guard isDigits(digits), [4, 6].contains(digits.utf8.count),
+              let month = Int(digits.prefix(2)), (1...12).contains(month),
+              let year = Int(digits.dropFirst(2)) else { return nil }
+        return (month, digits.utf8.count == 4 ? 2000 + year : year)
+    }
+
+    private static func isDigits(_ text: String) -> Bool {
+        text.utf8.allSatisfy { (48...57).contains($0) }
+    }
+
+    public var description: String { "VaultCardInput(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+/// Wire payload for `POST /api/vault/cards`.
+struct VaultCardCreateRequest: Encodable, Sendable {
+    let name: String
+    let card: VaultCardInput
+}
+
+/// Wire payload for `POST /api/vault/cards/{id}/replace`.
+struct VaultCardReplaceRequest: Encodable, Sendable {
+    let revision: Int64
+    let card: VaultCardInput
+}
+
+/// Wire payload for `POST /api/vault/cards/{id}/grant`.
+struct VaultCardGrantRequest: Encodable, Sendable {
+    let revision: Int64
+    let bot: String
+    let allowed: Bool
+}
+
+/// Response from `POST /api/vault/cards/{id}/grant`.
+public struct VaultCardGrantResponse: Decodable, Sendable, Equatable {
+    public let allowed: Bool
+}
+
 // MARK: - Vault Wire Models
 
-/// Metadata for a single stored secret returned by `GET /api/vault` and Vault entry mutations.
+/// Metadata for a single stored secret or payment card returned by `GET /api/vault` and Vault entry mutations.
 /// Never carries the plaintext secret value.
 public struct VaultEntry: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let name: String
     public let revision: Int64
     public let updatedMs: Int64?
+    public let kind: VaultEntryKind
+    /// Only for a payment card that the server could open.
+    public let card: VaultCardSummary?
+
+    public var isCard: Bool { kind == .card }
 
     public enum CodingKeys: String, CodingKey {
-        case id, name, revision
+        case id, name, revision, kind, brand, last4
         case updatedMs = "updated_ms"
+        case expMonth = "exp_month"
+        case expYear = "exp_year"
     }
 
-    public init(id: String, name: String, revision: Int64, updatedMs: Int64? = nil) {
+    public init(
+        id: String,
+        name: String,
+        revision: Int64,
+        updatedMs: Int64? = nil,
+        kind: VaultEntryKind = .secret,
+        card: VaultCardSummary? = nil
+    ) {
         self.id = id
         self.name = name
         self.revision = revision
         self.updatedMs = updatedMs
+        self.kind = kind
+        self.card = card
     }
 
     public init(from decoder: Decoder) throws {
@@ -69,6 +213,13 @@ public struct VaultEntry: Codable, Sendable, Equatable, Identifiable {
         name = try c.decodeWire(String.self, "name")
         revision = try c.decodeWire(Int64.self, "revision")
         updatedMs = try c.decodeWireIfPresent(Int64.self, "updated_ms")
+        kind = VaultEntryKind(wire: try c.decodeWireIfPresent(String.self, "kind"))
+        card = kind == .card ? VaultCardSummary(
+            brand: try c.decodeWireIfPresent(String.self, "brand"),
+            last4: try c.decodeWireIfPresent(String.self, "last4"),
+            expMonth: try c.decodeWireIfPresent(Int.self, "exp_month"),
+            expYear: try c.decodeWireIfPresent(Int.self, "exp_year")
+        ) : nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -77,6 +228,11 @@ public struct VaultEntry: Codable, Sendable, Equatable, Identifiable {
         try c.encode(name, forKey: .name)
         try c.encode(revision, forKey: .revision)
         try c.encodeIfPresent(updatedMs, forKey: .updatedMs)
+        try c.encode(kind, forKey: .kind)
+        try c.encodeIfPresent(card?.brand, forKey: .brand)
+        try c.encodeIfPresent(card?.last4, forKey: .last4)
+        try c.encodeIfPresent(card?.expMonth, forKey: .expMonth)
+        try c.encodeIfPresent(card?.expYear, forKey: .expYear)
     }
 }
 
@@ -114,16 +270,36 @@ public struct VaultBinding: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-/// Permanent per-bot grant returned in `GET /api/vault`.
+/// Permanent per-bot grant returned in `GET /api/vault`. For a secret the bot may use its value; for a payment card it
+/// may only ask the person to use the card.
 public struct VaultGrant: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let bot: String
     public let name: String
+    /// Older servers send only the bot's name.
+    public let botID: String?
+    public let kind: VaultEntryKind
 
-    public init(id: String, bot: String, name: String) {
+    public enum CodingKeys: String, CodingKey {
+        case id, bot, name, kind
+        case botID = "bot_id"
+    }
+
+    public init(id: String, bot: String, name: String, botID: String? = nil, kind: VaultEntryKind = .secret) {
         self.id = id
         self.bot = bot
         self.name = name
+        self.botID = botID
+        self.kind = kind
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: WireKey.self)
+        id = try c.decodeWire(String.self, "id")
+        bot = try c.decodeWire(String.self, "bot")
+        name = try c.decodeWire(String.self, "name")
+        botID = try c.decodeWireIfPresent(String.self, "bot_id")
+        kind = VaultEntryKind(wire: try c.decodeWireIfPresent(String.self, "kind"))
     }
 }
 
@@ -144,6 +320,15 @@ public struct VaultListing: Codable, Sendable, Equatable {
         self.entries = entries
         self.bindings = bindings
         self.grants = grants
+    }
+
+    /// Grants that let a bot use a secret, without the "may ask" switches of payment cards.
+    public var secretGrants: [VaultGrant] { grants.filter { $0.kind == .secret } }
+
+    public func mayAsk(botID: String, toUse entry: VaultEntry) -> Bool {
+        grants.contains {
+            $0.kind == .card && $0.name == entry.name && $0.botID?.lowercased() == botID.lowercased()
+        }
     }
 
     public init(from decoder: Decoder) throws {

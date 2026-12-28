@@ -470,6 +470,28 @@ public struct SwarmHubAPIClient<Transport: SwarmHubHTTPTransport>: Sendable {
         return try await send(endpoint, as: VaultSecretRevealResponse.self, allowEmptyObject: false)
     }
 
+    @discardableResult
+    public func vaultCreateCard(name: String, card: VaultCardInput, timeout: TimeInterval? = 15) async throws -> VaultEntry {
+        let endpoint = try build { try .vaultCreateCard(name: name, card: card, timeout: timeout) }
+        return try await send(endpoint, as: VaultEntry.self, allowEmptyObject: false)
+    }
+
+    /// Saves another card under the same entry, which turns off every bot's permission to ask for it.
+    @discardableResult
+    public func vaultReplaceCard(id: String, revision: Int64, card: VaultCardInput, timeout: TimeInterval? = 15) async throws -> VaultEntry {
+        let endpoint = try build { try .vaultReplaceCard(id: id, revision: revision, card: card, timeout: timeout) }
+        return try await send(endpoint, as: VaultEntry.self, allowEmptyObject: false)
+    }
+
+    /// Whether a bot may ask the person to use this card. It never lets the bot read the card.
+    @discardableResult
+    public func vaultSetCardGrant(id: String, revision: Int64, botID: String, allowed: Bool, timeout: TimeInterval? = 15) async throws -> VaultCardGrantResponse {
+        let endpoint = try build {
+            try .vaultSetCardGrant(id: id, revision: revision, botID: botID, allowed: allowed, timeout: timeout)
+        }
+        return try await send(endpoint, as: VaultCardGrantResponse.self, allowEmptyObject: false)
+    }
+
     public func vaultRequests(timeout: TimeInterval? = 8) async throws -> [VaultRequest] {
         try await send(.vaultRequests(timeout: timeout), as: [VaultRequest].self, allowEmptyObject: false)
     }

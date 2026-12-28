@@ -144,6 +144,7 @@ fn load(vault: &Vault, entry: &str) -> Result<Keys, StoreError> {
                 revision: 1,
                 nonce: nonce.to_vec(),
                 bytes: bytes.to_vec(),
+                kind: super::Kind::Secret,
             })?
         }
         #[cfg(any(target_os = "macos", test))]
@@ -196,6 +197,15 @@ pub(super) fn delete(vault: &Vault, entry: &str, bot: &str, id: &str) -> Result<
     let mut keys = load(vault, entry)?;
     keys.remove(bot).filter(|key| key.id == id).ok_or(StoreError)?;
     save(vault, entry, &keys, false)
+}
+
+/// Like `delete`, for a bot whose key may already be gone.
+pub(super) fn forget(vault: &Vault, entry: &str, bot: &str) -> Result<(), StoreError> {
+    let mut keys = load(vault, entry)?;
+    if keys.remove(bot).is_some() {
+        save(vault, entry, &keys, false)?;
+    }
+    Ok(())
 }
 
 pub(super) struct Pending<'a> {

@@ -333,6 +333,7 @@ impl Executor {
         )?;
         let entries = Connection::open_in_memory()?;
         entries.execute_batch(include_str!("../../migrate-vault.sql"))?;
+        entries.execute_batch(include_str!("../../migrate-vault-cards.sql"))?;
         let vault = Vault::fixture_with_key(random()?);
         let sealed = vault.seal(&setup.entry_id, setup.entry_revision, FIXTURE_ENTRY, value).map_err(|_| UNAVAILABLE)?;
         entries.execute(

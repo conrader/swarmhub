@@ -26,6 +26,7 @@ use std::{
 #[cfg(any(target_os = "macos", test))]
 mod keychain;
 mod requests;
+mod cards;
 mod grants;
 mod grant_keys;
 mod session_key;
@@ -204,6 +205,17 @@ impl Vault {
         name: &str,
         value: String,
     ) -> Result<Sealed, StoreError> {
+        self.seal_kind(Kind::Secret, id, revision, name, value)
+    }
+
+    fn seal_kind(
+        &self,
+        kind: Kind,
+        id: &str,
+        revision: i64,
+        name: &str,
+        value: String,
+    ) -> Result<Sealed, StoreError> {
         let mut nonce = [0; 12];
         SystemRandom::new()
             .fill(&mut nonce)
@@ -213,7 +225,7 @@ impl Vault {
                 let mut bytes = value.into_bytes();
                 key.seal_in_place_append_tag(
                     aead::Nonce::assume_unique_for_key(nonce),
-                    aead::Aad::from(scope(id, revision, name)),
+                    aead::Aad::from(scope(kind, id, revision, name)),
                     &mut bytes,
                 )
                 .map_err(|_| StoreError)?;
@@ -221,7 +233,7 @@ impl Vault {
             }
             #[cfg(any(target_os = "macos", test))]
             Backend::Keychain(keychain) => {
-                let payload = format!("{}\0{value}", scope(id, revision, name));
+                let payload = format!("{}\0{value}", scope(kind, id, revision, name));
                 let account = keychain.add(id, &nonce, &payload)?;
                 Ok(Sealed {
                     nonce,
@@ -232,7 +244,17 @@ impl Vault {
         }
     }
 
+    /// The value of a secret. Everything that hands a value out as text goes through here, so a payment card is
+    /// refused here whatever approval the caller found.
     fn open(&self, stored: &Stored) -> Result<String, StoreError> {
+        if stored.kind != Kind::Secret {
+            return Err(StoreError);
+        }
+        self.unseal(stored)
+    }
+
+    /// Decrypts an entry of any kind. Only for `open`, `cards` and sealing the same content again under a new name.
+    fn unseal(&self, stored: &Stored) -> Result<String, StoreError> {
         match &self.backend {
             Backend::File(key, _) => {
                 let mut bytes = stored.bytes.clone();
@@ -241,7 +263,7 @@ impl Vault {
                 let data = key
                     .open_in_place(
                         nonce,
-                        aead::Aad::from(scope(&stored.id, stored.revision, &stored.name)),
+                        aead::Aad::from(scope(stored.kind, &stored.id, stored.revision, &stored.name)),
                         &mut bytes,
                     )
                     .map_err(|_| StoreError)?;
@@ -253,14 +275,20 @@ impl Vault {
             Backend::Keychain(keychain) if stored.bytes == keychain::MARKER => {
                 let payload = keychain.read(&stored.id, &stored.nonce)?;
                 let (bound, value) = payload.split_once('\0').ok_or(StoreError)?;
-                if bound != scope(&stored.id, stored.revision, &stored.name) {
+                if bound != scope(stored.kind, &stored.id, stored.revision, &stored.name) {
                     return Err(StoreError);
                 }
                 Ok(value.to_owned())
             }
             #[cfg(any(target_os = "macos", test))]
             Backend::Keychain(keychain) if stored.bytes == keychain::LEGACY_MARKER => {
-                keychain.read(&stored.id, &stored.nonce)
+                // An old value was never bound to its entry and holds no control character. One that does is a newer,
+                // bound value (maybe a card) whose marker was changed to skip the check above.
+                let value = keychain.read(&stored.id, &stored.nonce)?;
+                if stored.kind != Kind::Secret || value.contains('\0') {
+                    return Err(StoreError);
+                }
+                Ok(value)
             }
             #[cfg(any(target_os = "macos", test))]
             Backend::Keychain(_) => Err(StoreError),
@@ -268,6 +296,7 @@ impl Vault {
     }
 
     fn check_exec_entry(&self, stored: &Stored) -> Result<(), ApiError> {
+        stored.require_secret()?;
         #[cfg(any(target_os = "macos", test))]
         if matches!(&self.backend, Backend::Keychain(_)) && stored.bytes == keychain::LEGACY_MARKER {
             return Err(ApiError::Conflict("Replace the value in Vault settings before allowing agent access to this entry."));
@@ -342,7 +371,10 @@ impl Vault {
         let db = history.db()?;
         self.check(&db)?;
         saved(&db, name)?
-            .map(|stored| Ok((self.open(&stored)?, stored.id, stored.revision)))
+            .map(|stored| {
+                stored.require_secret()?;
+                Ok((self.open(&stored)?, stored.id, stored.revision))
+            })
             .transpose()
     }
 
@@ -358,6 +390,9 @@ impl Vault {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
         let old = saved(&tx, name)?;
+        if let Some(old) = &old {
+            old.require_secret()?;
+        }
         let (_, sealed) = match &old {
             Some(old) => self.update(&tx, old, &old.name, value)?,
             None => self.create(&tx, name, value)?,
@@ -382,6 +417,7 @@ impl Vault {
         self.check(&tx)?;
         let old = saved(&tx, name)?;
         if let Some(old) = &old {
+            old.require_secret()?;
             grants::invalidate(&tx, self, &old.id)?;
             tx.execute("DELETE FROM vault_secrets WHERE id=?1", [&old.id])
                 .map_err(StoreError::from)?;
@@ -474,6 +510,9 @@ impl Vault {
         let Ok(old) = version(&tx, id, revision) else {
             return;
         };
+        if old.kind != Kind::Secret {
+            return;
+        }
         if tx
             .execute(
                 "DELETE FROM vault_secrets WHERE id=?1 AND revision=?2",
@@ -566,6 +605,16 @@ impl Vault {
         name: &str,
         value: String,
     ) -> Result<(Entry, Sealed), ApiError> {
+        self.create_kind(db, Kind::Secret, name, value)
+    }
+
+    fn create_kind(
+        &self,
+        db: &Connection,
+        kind: Kind,
+        name: &str,
+        value: String,
+    ) -> Result<(Entry, Sealed), ApiError> {
         self.register(db)?;
         if saved(db, name)?.is_some() {
             return Err(ApiError::Conflict("That name is already in the vault."));
@@ -573,15 +622,16 @@ impl Vault {
         let id: String = db
             .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
             .map_err(StoreError::from)?;
-        let sealed = self.seal(&id, 1, name, value)?;
+        let sealed = self.seal_kind(kind, &id, 1, name, value)?;
         let row = db.query_row(
-            "INSERT INTO vault_secrets (id,name,revision,updated_ms,nonce,ciphertext) VALUES (?1,?2,1,?3,?4,?5)
-             RETURNING id,name,revision,updated_ms",
-            params![id,name,now(),sealed.nonce.as_slice(),sealed.bytes],entry,
+            "INSERT INTO vault_secrets (id,name,revision,updated_ms,nonce,ciphertext,kind) VALUES (?1,?2,1,?3,?4,?5,?6)
+             RETURNING id,name,revision,updated_ms,kind",
+            params![id,name,now(),sealed.nonce.as_slice(),sealed.bytes,kind.column()],entry,
         ).map_err(StoreError::from)?;
         Ok((row, sealed))
     }
 
+    /// Seals new content for an entry, which keeps its kind, and revokes every grant for it.
     fn update(
         &self,
         db: &Connection,
@@ -595,10 +645,10 @@ impl Vault {
         }
         grants::invalidate(db, self, &old.id)?;
         let revision = old.revision.checked_add(1).ok_or(StoreError)?;
-        let sealed = self.seal(&old.id, revision, name, value)?;
+        let sealed = self.seal_kind(old.kind, &old.id, revision, name, value)?;
         let row = db.query_row(
             "UPDATE vault_secrets SET name=?2,revision=?3,updated_ms=?4,nonce=?5,ciphertext=?6 WHERE id=?1
-             RETURNING id,name,revision,updated_ms",
+             RETURNING id,name,revision,updated_ms,kind",
             params![old.id,name,revision,now(),sealed.nonce.as_slice(),sealed.bytes],entry,
         ).map_err(StoreError::from)?;
         Ok((row, sealed))
@@ -640,6 +690,29 @@ impl Drop for Sealed {
     }
 }
 
+/// What an entry holds. SQLite is agent-writable, so the column only says how to try to open the entry: the kind is
+/// also part of what its encryption is bound to (`scope`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Secret,
+    Card,
+}
+
+impl Kind {
+    /// Anything unknown counts as a card, the kind that no text path opens.
+    fn read(column: &str) -> Self {
+        if column == "secret" { Self::Secret } else { Self::Card }
+    }
+
+    fn column(self) -> &'static str {
+        match self {
+            Self::Secret => "secret",
+            Self::Card => "card",
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct Stored {
     id: String,
@@ -647,6 +720,17 @@ struct Stored {
     revision: i64,
     nonce: Vec<u8>,
     bytes: Vec<u8>,
+    kind: Kind,
+}
+
+impl Stored {
+    /// Says why, where `Vault::open` would only fail.
+    fn require_secret(&self) -> Result<(), ApiError> {
+        match self.kind {
+            Kind::Secret => Ok(()),
+            Kind::Card => Err(cards::REFUSED),
+        }
+    }
 }
 
 fn stored(row: &rusqlite::Row<'_>) -> rusqlite::Result<Stored> {
@@ -656,13 +740,14 @@ fn stored(row: &rusqlite::Row<'_>) -> rusqlite::Result<Stored> {
         revision: row.get(2)?,
         nonce: row.get(3)?,
         bytes: row.get(4)?,
+        kind: Kind::read(&row.get::<_, String>(5)?),
     })
 }
 
 fn saved(db: &Connection, name: &str) -> Result<Option<Stored>, StoreError> {
     Ok(db
         .query_row(
-            "SELECT id,name,revision,nonce,ciphertext FROM vault_secrets WHERE name=?1",
+            "SELECT id,name,revision,nonce,ciphertext,kind FROM vault_secrets WHERE name=?1",
             [name],
             stored,
         )
@@ -671,7 +756,7 @@ fn saved(db: &Connection, name: &str) -> Result<Option<Stored>, StoreError> {
 
 fn version(db: &Connection, id: &str, revision: i64) -> Result<Stored, ApiError> {
     db.query_row(
-        "SELECT id,name,revision,nonce,ciphertext FROM vault_secrets WHERE id=?1 AND revision=?2",
+        "SELECT id,name,revision,nonce,ciphertext,kind FROM vault_secrets WHERE id=?1 AND revision=?2",
         params![id, revision],
         stored,
     )
@@ -680,8 +765,12 @@ fn version(db: &Connection, id: &str, revision: i64) -> Result<Stored, ApiError>
     .ok_or(CHANGED)
 }
 
-fn scope(id: &str, revision: i64, name: &str) -> String {
-    format!("swarmhub-vault/v1:{id}:{revision}:{name}")
+/// What the encryption of an entry is bound to. Secrets keep the form they were always sealed with.
+fn scope(kind: Kind, id: &str, revision: i64, name: &str) -> String {
+    match kind {
+        Kind::Secret => format!("swarmhub-vault/v1:{id}:{revision}:{name}"),
+        Kind::Card => format!("swarmhub-vault/v2:card:{id}:{revision}:{name}"),
+    }
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -706,6 +795,9 @@ struct Entry {
     name: String,
     revision: i64,
     updated_ms: i64,
+    kind: Kind,
+    #[serde(flatten)]
+    card: Option<cards::Summary>,
 }
 
 #[derive(Serialize)]
@@ -721,6 +813,8 @@ fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         name: row.get(1)?,
         revision: row.get(2)?,
         updated_ms: row.get(3)?,
+        kind: Kind::read(&row.get::<_, String>(4)?),
+        card: None,
     })
 }
 
@@ -768,6 +862,7 @@ pub fn routes() -> Router<Workspace> {
         .route("/api/vault/{id}/rename", post(rename))
         .route("/api/vault/{id}/remove", post(remove))
         .merge(requests::routes())
+        .merge(cards::routes())
         .merge(grants::routes())
         .layer(DefaultBodyLimit::max(32 * 1024))
 }
@@ -832,13 +927,16 @@ async fn list(State(w): State<Workspace>) -> Result<Json<serde_json::Value>, Api
     vault.finish_retirements(&db);
     let mut rows = db
         .prepare(
-            "SELECT id,name,revision,updated_ms FROM vault_secrets ORDER BY name COLLATE NOCASE",
+            "SELECT id,name,revision,updated_ms,kind FROM vault_secrets ORDER BY name COLLATE NOCASE",
         )
         .map_err(StoreError::from)?;
-    let values = rows
+    let mut values = rows
         .query_map([], entry)
         .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
         .map_err(StoreError::from)?;
+    for entry in &mut values {
+        vault.describe_card(&db, entry);
+    }
     let mut bindings: Vec<Binding> = Vec::new();
     for (name, consumer) in [
         (
@@ -964,15 +1062,24 @@ fn change(
     vault.check(&tx)?;
     let old = version(&tx, id, revision)?;
     let value = match value {
-        Some(value) => value,
-        None => vault.open(&old)?,
+        Some(value) => {
+            old.require_secret()?;
+            value
+        }
+        None => {
+            if old.kind == Kind::Card {
+                cards::label(name.unwrap_or(&old.name))?;
+            }
+            vault.unseal(&old)?
+        }
     };
-    let (row, sealed) = vault.update(&tx, &old, name.unwrap_or(&old.name), value)?;
+    let (mut row, sealed) = vault.update(&tx, &old, name.unwrap_or(&old.name), value)?;
     vault.schedule_retirement(&tx, &old)?;
     tx.commit().map_err(StoreError::from)?;
     sealed.commit();
     vault.requests.invalidate(&old);
     vault.finish_retirements(&db);
+    vault.describe_card(&db, &mut row);
     Ok(row)
 }
 
@@ -1013,6 +1120,7 @@ async fn reveal(
     let db = w.history.db()?;
     vault.check(&db)?;
     let stored = saved(&db, &name)?.ok_or(ApiError::NotFound)?;
+    stored.require_secret()?;
     let value = vault.open(&stored)?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],

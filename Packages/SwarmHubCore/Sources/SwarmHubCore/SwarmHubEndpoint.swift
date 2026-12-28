@@ -560,6 +560,25 @@ public struct SwarmHubEndpoint: Sendable, Equatable {
         return SwarmHubEndpoint(method: .post, path: "/api/vault/secrets/\(encodedName)/reveal", body: Data("{}".utf8), timeout: timeout)
     }
 
+    public static func vaultCreateCard(name: String, card: VaultCardInput, timeout: TimeInterval? = 15) throws -> SwarmHubEndpoint {
+        let data = try SwarmHubWire.makeEncoder().encode(VaultCardCreateRequest(name: name, card: card))
+        return SwarmHubEndpoint(method: .post, path: "/api/vault/cards", body: data, timeout: timeout)
+    }
+
+    public static func vaultReplaceCard(id: String, revision: Int64, card: VaultCardInput, timeout: TimeInterval? = 15) throws -> SwarmHubEndpoint {
+        let validID = try SwarmHubWire.validatedVaultID(id)
+        let data = try SwarmHubWire.makeEncoder().encode(VaultCardReplaceRequest(revision: revision, card: card))
+        return SwarmHubEndpoint(method: .post, path: "/api/vault/cards/\(validID)/replace", body: data, timeout: timeout)
+    }
+
+    public static func vaultSetCardGrant(id: String, revision: Int64, botID: String, allowed: Bool, timeout: TimeInterval? = 15) throws -> SwarmHubEndpoint {
+        let validID = try SwarmHubWire.validatedVaultID(id)
+        let data = try SwarmHubWire.makeEncoder().encode(
+            VaultCardGrantRequest(revision: revision, bot: botID.lowercased(), allowed: allowed)
+        )
+        return SwarmHubEndpoint(method: .post, path: "/api/vault/cards/\(validID)/grant", body: data, timeout: timeout)
+    }
+
     public static func vaultRequests(timeout: TimeInterval? = 8) -> SwarmHubEndpoint {
         SwarmHubEndpoint(method: .get, path: "/api/vault/requests", timeout: timeout)
     }

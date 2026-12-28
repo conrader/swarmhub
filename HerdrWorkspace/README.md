@@ -1196,6 +1196,8 @@ When starting another session, review the saved text and uncheck **Include saved
 
 Use **Settings → Vault** on Mac or **Vault** in the browser to list names, add, rename or delete a secret. The browser also supports replacing values and shows configured connector bindings. Enter single-line values of up to 4096 bytes in a Vault password field. Saved entries show their names. The bridge has no HTTP endpoint for reading values.
 
+**Payment cards** are a separate kind of entry. Add, replace, rename or delete one in Vault on Mac or iPhone; the browser lists, renames and deletes them. The bridge checks the number, expiry and security code, seals them, and afterwards returns only brand, last four digits and expiry. No route or command reads a card: reveal, copy, `vault exec`, page fills, connectors, requests and proposals all refuse it. The switch “Bots that may ask to use this card” lets a bot ask you, nothing more, and replacing or renaming a card turns it off for every bot.
+
 A Claude Code, Codex or OpenCode session launched by SwarmHub can request a credential with its installed bridge binary. Use `"$SWARMHUB_PUBLISHER"` if `swarmhub-herdr` is outside the session’s PATH.
 
 ```sh

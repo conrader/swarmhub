@@ -20,6 +20,17 @@
     revealed.clear();
   }
 
+  // Only a plain secret has a value that can be shown. Servers from before payment cards send no kind.
+  const isSecret = (entry) => (entry.kind ?? "secret") === "secret";
+  const CARD_BRANDS = {visa:"Visa", mastercard:"Mastercard", amex:"American Express", discover:"Discover",
+    diners:"Diners Club", jcb:"JCB", unionpay:"UnionPay", maestro:"Maestro"};
+
+  function cardSummary(entry) {
+    if (!entry.last4) return "Payment card · cannot be opened";
+    const expiry = String(entry.exp_month).padStart(2, "0") + "/" + String(entry.exp_year).slice(-2);
+    return (CARD_BRANDS[entry.brand] || "Payment card") + " •••• " + entry.last4 + " · Expires " + expiry;
+  }
+
   async function list(message = "") {
     clearRevealed();
     const requested = ++revision;
@@ -110,8 +121,9 @@
           }
         });
 
-        actions.append(revealBtn, copyBtn);
-        for (const [label, action] of [["Replace value", () => edit(entry)], ["Rename", () => edit(entry, "", true)], ["Remove", () => remove(entry, usedBy)]]) {
+        const secret = isSecret(entry);
+        if (secret) actions.append(revealBtn, copyBtn);
+        for (const [label, action] of [...(secret ? [["Replace value", () => edit(entry)]] : []), ["Rename", () => edit(entry, "", true)], ["Remove", () => remove(entry, usedBy)]]) {
           const button = document.createElement("button");
           button.type = "button";
           button.textContent = label;
@@ -120,12 +132,18 @@
           actions.append(button);
         }
         row.append(name);
+        if (!secret) {
+          const card = document.createElement("small");
+          card.textContent = cardSummary(entry);
+          row.append(card);
+        }
         if (usedBy.length) {
           const usage = document.createElement("small");
           usage.textContent = "Used by " + usedBy.join(" and ");
           row.append(usage);
         }
-        row.append(actions, revealBox);
+        row.append(actions);
+        if (secret) row.append(revealBox);
         return row;
       }));
       const missing = bindings.filter((binding) => !binding.present);
@@ -153,7 +171,7 @@
     ++revision;
     editing = entry;
     renaming = rename;
-    $("vault-heading").textContent = rename ? "Rename secret" : entry ? "Replace secret" : "Add secret";
+    $("vault-heading").textContent = rename ? (isSecret(entry) ? "Rename secret" : "Rename card") : entry ? "Replace secret" : "Add secret";
     $("vault-name").value = entry?.name || binding;
     $("vault-name").readOnly = !rename && Boolean(entry || binding);
     $("vault-value").value = "";
@@ -167,14 +185,14 @@
   }
 
   async function remove(entry, usedBy) {
-    const impact = usedBy.length ? " This will stop " + usedBy.join(" and ") + " from using the secret." : "";
+    const impact = usedBy.length ? " This will stop " + usedBy.join(" and ") + " from using it." : "";
     if (busy || !confirm("Remove “" + entry.name + "” from the vault?" + impact)) return;
     clearRevealed();
     const requested = revision;
     busy = true;
     try {
       await api("/api/vault/" + entry.id + "/remove", {revision:entry.revision});
-      if (current(requested)) await list("Secret removed.");
+      if (current(requested)) await list(isSecret(entry) ? "Secret removed." : "Card removed.");
     } catch (error) {
       if (current(requested)) show("vault-status", error.message);
     } finally { busy = false; }
@@ -194,7 +212,7 @@
     show("vault-status", "Saving secret…");
     try {
       await api(entry ? "/api/vault/" + entry.id + "/" + operation : "/api/vault", body);
-      if (current(requested)) await list(renaming ? "Secret renamed." : "Secret saved.");
+      if (current(requested)) await list(renaming ? (isSecret(entry) ? "Secret renamed." : "Card renamed.") : "Secret saved.");
     } catch (error) {
       if (current(requested)) { show("vault-status", error.message); $(renaming ? "vault-name" : "vault-value").focus(); }
     } finally {
