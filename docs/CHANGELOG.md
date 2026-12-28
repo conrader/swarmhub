@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The main bot suggests a starter team in its chat, with no extra step in the setup window. While it still holds the Browser Box itself, it offers a separate **Operator** bot for browser tasks, logins and web workflows; you can also give the Browser Box to another bot, or skip. Only once Gmail, WhatsApp, Telegram, LINE, WeChat or Messenger is connected does it offer a **Comms** bot that posts incoming messages to the Message Board and routes them. It asks about each at most once, on a card, and creates nothing without your yes (#todo-7177, #todo-7183, #todo-5960).
+
 ## 0.8.262 (build 294)
 
 Server 0.2.183 · iOS 0.8.262 (build 29).

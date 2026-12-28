@@ -215,7 +215,8 @@ pub(crate) fn first_outbox_message(task: &str, instructions: &str, hints: &[&str
 
 /// Composes a first-turn prompt with static `instructions` + `hints` untouched, appending volatile
 /// per-launch context (`[SwarmHub current state]`) cleanly at the tail of Turn 1. If appending
-/// would exceed the task byte budget, falls back to the prompt without the dynamic block.
+/// would exceed the task byte budget, leaves out the starter offers first (`bots::starter`), then falls back to
+/// the prompt without the dynamic block.
 pub(crate) fn first_message_with_dynamic(
     task: &str,
     instructions: &str,
@@ -233,20 +234,20 @@ pub(crate) fn first_message_with_dynamic(
     let Some(dynamic) = dynamic.filter(|d| !d.is_empty()) else {
         return build(task);
     };
+    let smaller = |base: String| match crate::bots::starter::without_offers(dynamic) {
+        Some(less) => first_message_with_dynamic(task, instructions, hints, Some(&less), outbox),
+        None => Ok(base),
+    };
     if instructions.is_empty() {
         let base = build(task)?;
         let combined = crate::bots::notes::append_dynamic(&base, dynamic);
-        return Ok(if core::validate_task(&combined).is_ok() {
-            combined
-        } else {
-            base
-        });
+        return if core::validate_task(&combined).is_ok() { Ok(combined) } else { smaller(base) };
     }
     let base = build(task)?;
     let tailed = crate::bots::notes::append_dynamic(task, dynamic);
     match build(&tailed) {
         Ok(message) if !base.contains(NOTE_LEAD) || message.contains(NOTE_LEAD) => Ok(message),
-        _ => Ok(base),
+        _ => smaller(base),
     }
 }
 

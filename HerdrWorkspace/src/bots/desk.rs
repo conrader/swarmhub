@@ -1097,6 +1097,7 @@ async fn tick(
             rules::given_back_waiting(ctx)?;
             super::board::escalate_overdue(ctx)?;
             super::board::inbound::tick(ctx);
+            super::card_life::isolated(ctx, "starter_offers", "offer a Comms bot", || super::starter::tick(ctx));
             plans::note_main(ctx)?;
             super::todos::advance(ctx)?;
             let wa_drafts = crate::whatsapp_integration::ready_approved_draft_ids(ctx.db)?;
@@ -4144,12 +4145,15 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         } else {
             dynamic
         };
-        if !dynamic.is_empty() {
+        // A full task leaves out the starter offers before the rest of the current state.
+        let lean = super::starter::without_offers(dynamic);
+        for dynamic in std::iter::once(dynamic).chain(lean.as_deref()).filter(|dynamic| !dynamic.is_empty()) {
             let candidate = notes::append_dynamic(&text, dynamic);
             if crate::core::validate_task(&candidate).is_ok()
                 && warm::task_fits(&w.history, &key, &candidate).unwrap_or(false)
             {
                 text = candidate;
+                break;
             }
         }
     }
