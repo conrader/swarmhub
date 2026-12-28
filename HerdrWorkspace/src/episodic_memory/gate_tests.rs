@@ -218,7 +218,9 @@ fn a_bot_without_memory_can_measure_another_ones_and_leaves_no_trace() {
     let before = state();
     let ask = |key: &str, bot: Option<&str>| {
         let mut args = vec!["--query", "gummies"];
-        args.extend(bot.iter().flat_map(|bot| ["--bot", bot]));
+        if let Some(bot) = bot {
+            args.extend(["--bot", bot]);
+        }
         let cmd = parse_search_cli_args(args.into_iter().map(Into::into)).unwrap();
         rt.block_on(bot_command_async_with_embedder(&history, key, cmd, None))
     };
