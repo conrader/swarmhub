@@ -17,6 +17,7 @@ mod app_layout;
 mod appearance;
 mod approval_rules;
 mod command_reviewer;
+mod command_summary;
 mod quick_ack;
 mod fast_desk;
 mod project_command_rules;
@@ -5452,7 +5453,7 @@ mod steer_turn_tests {
         let hello = serde_json::from_value(json!({
             "generation": 1, "version": "test", "core": {"id": "core"}, "methods": []
         })).unwrap();
-        background_commands::claude_started(&history.db().unwrap(), agents[0].launch_key().unwrap(), "b1", "npm run dev", 7).unwrap();
+        background_commands::claude_started(&history.db().unwrap(), agents[0].launch_key().unwrap(), "b1", "npm run dev", None, 7).unwrap();
         let w = test_workspace(root.path().join("core.sock"), history);
         let only = OnlyBackground::from([("t1".to_owned(), 42)]);
         let Json(roster) = workspace_roster(&w, hello, agents, &only, vec![], WorkspaceQuery::default()).unwrap();
@@ -5460,7 +5461,9 @@ mod steer_turn_tests {
         assert_eq!(roster["agents"][0]["status"]["state"], "working", "Core's own word stays as it is");
         assert!(roster["agents"][1].get("background_only").is_none());
         // #todo-6702: that command is listed on its own bot, apart from the bot's state and its helpers.
-        assert_eq!(roster["agents"][0]["background_commands"], json!([{"id": "b1", "command": "npm run dev", "started_ms": 7}]));
+        assert_eq!(roster["agents"][0]["background_commands"], json!([
+            {"id": "b1", "command": "npm run dev", "summary": "Running npm run dev", "started_ms": 7}
+        ]));
         assert!(roster["agents"][1].get("background_commands").is_none());
     }
 

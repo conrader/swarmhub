@@ -1,4 +1,5 @@
 import Foundation
+import SwarmHubCore
 
 /// Helper agents. A bot's agent can hand a task to another agent with `swarmhub-herdr helper start` in its own
 /// shell; the bridge starts it on the runtime and model its policy gives that difficulty, and ends it with the agent
@@ -91,12 +92,17 @@ extension HerdrClient {
     /// bot with a dot; it has no face, no conversation and no part in whether the bot works.
     struct BackgroundCommand: Decodable, Sendable, Hashable, Identifiable {
         let id: String
-        /// Empty when the bot's program says only that something runs.
+        /// The shell command itself. Empty when the bot's program says only that something runs.
         let command: String
         /// Nil when nobody saw it start.
         var startedMs: Int64? = nil
+        /// What it does, in the bot's words or the server's (#todo-7026). An older server sends none.
+        var summary: String? = nil
 
-        var label: String { command.isEmpty ? L10n.tr("Background command") : command }
+        /// What a person reads. The command itself is for the tooltip.
+        var label: String { CommandSummary.label(summary, command: command) ?? L10n.tr("Background command") }
+        /// The whole label, which the row can cut, and the command as it runs.
+        var tooltip: String { command.isEmpty || command == label ? label : label + "\n\n" + command }
 
         func elapsed(at now: Date) -> TimeInterval? {
             startedMs.map { max(0, now.timeIntervalSince1970 - Double($0) / 1000) }

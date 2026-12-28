@@ -118,8 +118,9 @@ struct SidebarBotSessions<ParentRow: View>: View {
     }
 }
 
-/// A shell command that the bot left running, under its helpers: a dot where a helper has its face, the command, and
-/// how long it has run. It has no conversation, so it opens nothing.
+/// A shell command that the bot left running, under its helpers: a dot where a helper has its face, what the command
+/// does in up to two lines, and how long it has run. The dot and the time stand on the first line. The command itself is
+/// in the tooltip (#todo-7026). It has no conversation, so it opens nothing.
 struct SidebarCommandRow: View {
     static let height: CGFloat = 26
     let command: HerdrClient.BackgroundCommand
@@ -128,18 +129,20 @@ struct SidebarCommandRow: View {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
             Image(systemName: "circle.dotted").font(.system(size: 11, weight: .semibold)).foregroundStyle(Color.accentColor)
                 .frame(width: SidebarMetrics.helperMark)
-            Text(verbatim: command.label).font(.system(size: 11, design: command.command.isEmpty ? .default : .monospaced))
-                .foregroundStyle(AppColor.secondaryText).lineLimit(1).truncationMode(.tail)
+            Text(verbatim: command.label).font(.system(size: 11))
+                .foregroundStyle(AppColor.secondaryText).lineLimit(2).truncationMode(.tail).multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if command.startedMs != nil {
                 LiveDurationText(font: .monospacedSystemFont(ofSize: 10, weight: .regular), alignment: .right) { now in
                     command.elapsed(at: now).map { ActivityCopy.duration($0, compact: true) }
                 }.fixedSize()
             }
-        }.padding(.leading, 5).padding(.trailing, 3).frame(minHeight: Self.height)
-            .contentShape(Rectangle()).help(command.label)
+        }.padding(.leading, 5).padding(.trailing, 3).padding(.vertical, 4).frame(minHeight: Self.height)
+            .contentShape(Rectangle()).help(command.tooltip)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(L10n.tr("Runs in the background: %@", command.label))
+            .accessibilityHint(Text(verbatim: command.command))
     }
 }
 

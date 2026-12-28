@@ -442,17 +442,18 @@ struct HelperTime: View {
     }
 }
 
-/// A shell command that the bot left running (the Mac's `SidebarCommandRow`): a dot where a helper has its face, the
-/// command, and how long it has run.
+/// A shell command that the bot left running (the Mac's `SidebarCommandRow`): a dot where a helper has its face, what
+/// the command does in up to two lines, and how long it has run. The dot and the time stand on the first line.
 struct CommandRowView: View {
     let command: Agent.BackgroundCommand
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: "circle.dotted").font(.caption.weight(.semibold)).foregroundStyle(.tint).frame(width: 18)
-            Text(verbatim: command.label).font(command.command.isEmpty ? .caption : .caption.monospaced())
-                .foregroundStyle(.secondary).lineLimit(1)
-            Spacer(minLength: 4)
+            Text(verbatim: command.label).font(.caption)
+                .foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
             if let started = command.startedMs {
                 Text(Date(timeIntervalSince1970: Double(started) / 1000), style: .relative)
                     .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()
@@ -461,6 +462,7 @@ struct CommandRowView: View {
         .padding(.leading, 52)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Runs in the background: \(command.label)")
+        .accessibilityHint(Text(verbatim: command.command))
     }
 }
 

@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import AgentApp
 
@@ -124,7 +125,7 @@ private final class LeftOverCommand: @unchecked Sendable {
             guard request.url?.path == "/api/workspace" else { return (404, [:]) }
             var agent: [String: Any] = ["address": "t1", "created_ms": 1, "name": name, "state": "live", "ready": true,
                                         "status": ["state": "working"], "background_only": true]
-            if scripts.runs { agent["background_commands"] = [["id": "b1", "command": "npm run dev", "started_ms": 1_000], ["id": "b2", "command": ""]] }
+            if scripts.runs { agent["background_commands"] = [["id": "b1", "command": "npm run dev", "summary": "Dev server", "started_ms": 1_000], ["id": "b2", "command": ""]] }
             return (200, ["core": "c", "templates": [], "agents": [agent], "helper_session_parents": [], "archived_helper_parents": []])
         }
         let server = HerdrServer(id: store.herdrServer(for: bot).id, name: "Test", kind: .address, address: "http://\(http.host)")
@@ -137,6 +138,7 @@ private final class LeftOverCommand: @unchecked Sendable {
             await store.refreshHerdrHelpers(on: server.id)
             let commands = store.backgroundCommands(of: bot)
             #expect(commands.map(\.command) == (runs ? ["npm run dev", ""] : []))
+            #expect(commands.map(\.label) == (runs ? ["Dev server", L10n.tr("Background command")] : []))
             #expect(store.herdrPolling.botBox(for: bot.id).presenceRevision != before, "the sidebar draws the change")
             #expect(!store.hasWorkingHelper(bot) && !store.isWorking(bot) && !store.canStop(in: bot))
             #expect(details(of: bot, in: store).rows.isEmpty && store.sidebarRoots(for: bot).isEmpty)
@@ -144,6 +146,32 @@ private final class LeftOverCommand: @unchecked Sendable {
             #expect(commands.first?.elapsed(at: Date(timeIntervalSince1970: 61)) == (runs ? 60 : nil))
             #expect(commands.last?.elapsed(at: Date()) == nil, "nobody saw it start")
         }
+    }
+
+    /// #todo-7026: a row says what the script does, and the tooltip keeps the command. An older server sends no summary.
+    @Test func aBackgroundCommandReadsAsWhatItDoes() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let commands = try decoder.decode([HerdrClient.BackgroundCommand].self, from: Data(#"""
+            [{"id":"b1","command":"ssh -o BatchMode=yes mini-m4 ./release-preflight.sh","summary":"Check the release on the Mac mini"},
+             {"id":"b2","command":"ssh -o BatchMode=yes mini-m4 ./release-preflight.sh","started_ms":7},
+             {"id":"b3","command":""}]
+            """#.utf8))
+        let command = "ssh -o BatchMode=yes mini-m4 ./release-preflight.sh", unknown = L10n.tr("Background command")
+        #expect(commands.map(\.label) == ["Check the release on the Mac mini", "Running release-preflight.sh on mini-m4", unknown])
+        #expect(commands.map(\.tooltip) == ["Check the release on the Mac mini\n\n" + command,
+                                            "Running release-preflight.sh on mini-m4\n\n" + command, unknown])
+    }
+
+    @Test func aBackgroundCommandTakesUpToTwoLines() {
+        func height(_ summary: String) -> CGFloat {
+            let command = HerdrClient.BackgroundCommand(id: "b1", command: "make", startedMs: 1_000, summary: summary)
+            return NSHostingView(rootView: SidebarCommandRow(command: command).frame(width: 236)).fittingSize.height
+        }
+        let sentence = "Check the release on the Mac mini before it goes out"
+        let one = height("Dev server"), two = height(sentence)
+        #expect(abs(one - SidebarCommandRow.height) < 2 && two > one + 6, "\(one) \(two)")
+        #expect(height(Array(repeating: sentence, count: 6).joined(separator: ", ")) == two, "never a third line")
     }
 
     @Test func foldedRowsAreCountedByWhatTheyAre() {

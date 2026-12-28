@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import SwarmHub
 import BotAvatarsKit
@@ -149,14 +150,28 @@ private func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000
 @MainActor @Test func backgroundCommandsAreListedUnderAnIdleBot() throws {
     let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(#"""
         {"core":"c","templates":[],"agents":[{"address":"t1","created_ms":1,"name":"oskar-o","state":"live","status":{"state":"working"},"background_only":true,
-          "background_commands":[{"id":"b1","command":"npm run dev","started_ms":7},{"id":"b2","command":""}]}]}
+          "background_commands":[{"id":"b1","command":"npm run dev","started_ms":7},{"id":"b2","command":""},
+                                 {"id":"b3","command":"cd web && npm test","summary":"Test the web app"}]}]}
         """#.utf8))
     let snapshot = BotListModel.snapshot(bots: [bot("o", "Oskar")], mainBot: nil, browserBot: nil, missions: [:], layout: nil, folds: [:],
                                          workspace: workspace, helperLists: [:], approvals: [], failedSendBots: [],
                                          avatarProvider: { BotListModel.avatar(nil, botID: $0.id) })
-    #expect(snapshot.commandsByBot["o"]?.map(\.label) == ["npm run dev", "Background command"])
-    #expect(snapshot.commandsByBot["o"]?.map(\.startedMs) == [7, nil])
+    #expect(snapshot.commandsByBot["o"]?.map(\.label) == ["Running npm run dev", "Background command", "Test the web app"],
+            "#todo-7026: what it does, also from a server that sends the command alone")
+    #expect(snapshot.commandsByBot["o"]?.map(\.command) == ["npm run dev", "", "cd web && npm test"])
+    #expect(snapshot.commandsByBot["o"]?.map(\.startedMs) == [7, nil, nil])
     #expect(snapshot.helperRowsByBot["o"] == nil && snapshot.activitiesByBot["o"] == .idle)
+}
+
+@MainActor @Test func aBackgroundCommandTakesUpToTwoLines() {
+    func height(_ summary: String) -> CGFloat {
+        let command = Agent.BackgroundCommand(id: "b1", command: "make", startedMs: 1_000, summary: summary)
+        return UIHostingController(rootView: CommandRowView(command: command)).sizeThatFits(in: CGSize(width: 340, height: 1_000)).height
+    }
+    let sentence = "Check the release on the Mac mini before it goes out to everyone"
+    let one = height("Dev server"), two = height(sentence)
+    #expect(two > one + 6, "\(one) \(two)")
+    #expect(height(Array(repeating: sentence, count: 6).joined(separator: ", ")) == two, "never a third line")
 }
 
 @Test func helpersShowWhileRunningAndForFiveMinutesAfterTheyFinish() throws {

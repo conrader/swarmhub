@@ -855,12 +855,15 @@ struct Agent: Decodable, Sendable, Equatable {
     var backgroundCommands: [BackgroundCommand]? = nil
     struct BackgroundCommand: Decodable, Sendable, Equatable, Identifiable {
         let id: String
-        /// Empty when the bot's program says only that something runs.
+        /// The shell command itself. Empty when the bot's program says only that something runs.
         let command: String
         /// Nil when nobody saw it start.
         var startedMs: Int64? = nil
+        /// What it does, in the bot's words or the server's (#todo-7026). An older server sends none.
+        var summary: String? = nil
 
-        var label: String { command.isEmpty ? "Background command" : command }
+        /// What a person reads.
+        var label: String { CommandSummary.label(summary, command: command) ?? "Background command" }
     }
     struct Parent: Decodable, Sendable, Equatable {
         var address: String? = nil
