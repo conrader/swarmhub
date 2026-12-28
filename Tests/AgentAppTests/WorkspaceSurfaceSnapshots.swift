@@ -64,7 +64,7 @@ func workspaceSurfaceSnapshots() async throws {
             return (200, ["notes": [["key": "garden", "text": "Label the seedlings.", "author": "person", "updated_ms": 42]]])
         }
         settings.store.settingsDestination = .pane(.fleetNotes)
-        let png = try await capture("settings", SettingsView(), 760, 560, store: settings.store)
+        let png = try await capture("settings", SettingsView(), SettingsWindowMetrics.minimum.width, SettingsWindowMetrics.minimum.height, store: settings.store)
         let recognition = VNRecognizeTextRequest()
         recognition.recognitionLanguages = ["en-US"]
         try VNImageRequestHandler(data: png).perform([recognition])

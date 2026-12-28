@@ -11,22 +11,33 @@ enum SettingsMetrics {
     static let rowPadY: CGFloat = 11
 }
 
-/// Every Settings pane: the shared header with the pane's name and, where it helps, one sentence; the groups scroll under it.
+/// Every Settings pane: its name in the window's title row, and under it, scrolling, one sentence where it helps and the groups.
 struct SettingsPageContainer<Content: View>: View {
     let title: String
     var subtitle: String? = nil
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        AppFrame(title: title, subtitle: subtitle, actions: { EmptyView() }) {
+        VStack(spacing: 0) {
+            SettingsTitleBar(title: title)
             ScrollView {
-                VStack(alignment: .leading, spacing: SettingsMetrics.sectionSpacing, content: content)
-                    .padding(SettingsMetrics.pagePadding)
-                    .frame(maxWidth: SettingsMetrics.maxContentWidth, alignment: .leading)
-                    .frame(maxWidth: .infinity, alignment: .center)
+                VStack(alignment: .leading, spacing: SettingsMetrics.sectionSpacing) {
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.callout)
+                            .foregroundStyle(AppColor.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 2)
+                    }
+                    content()
+                }
+                .padding(SettingsMetrics.pagePadding)
+                .frame(maxWidth: SettingsMetrics.maxContentWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .center)
             }
-            .background(AppColor.panel)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .background(AppColor.panel)
         .environment(\.framePresentation, .page)
     }
 }

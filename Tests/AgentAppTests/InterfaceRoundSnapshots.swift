@@ -91,7 +91,7 @@ private let roundPrefix = ProcessInfo.processInfo.environment["SWARMHUB_ROUND_PR
         let fixture = Self.fixture()
         let store = fixture.store
         try await Self.write("settings-search", SettingsView(query: "model"), NSSize(width: 860, height: 700), store: store)
-        try await Self.write("settings-smallest", SettingsView(query: "server"), NSSize(width: 760, height: 420), store: store, schemes: [.light])
+        try await Self.write("settings-smallest", SettingsView(query: "server"), SettingsWindowMetrics.minimum, store: store, schemes: [.light])
         store.open(store.bots[0])
         let folder = URL(fileURLWithPath: roundDirectory, isDirectory: true)
         for place in WorkspacePlace.allCases {

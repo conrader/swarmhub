@@ -107,6 +107,9 @@ import SwiftUI
                 .defaultAppStorage(store.defaults)
                 .preferredColorScheme(AppTheme.colorScheme(for: appearance))
         }
+            .defaultSize(SettingsWindowMetrics.standard)
+            .windowStyle(.hiddenTitleBar)
+            .windowResizability(.contentMinSize)
         MenuBarExtra(isInserted: .constant(enableMenuBarExtra)) {
             MenuBarMenuView()
                 .environmentObject(store)

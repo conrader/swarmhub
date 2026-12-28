@@ -203,7 +203,7 @@ SwarmHub's macOS interface is partitioned into **six non-overlapping spatial zon
 ### Zone 6 — Settings Window & macOS Menu Bar Extra
 
 * **Owns:**
-  * **`SettingsView` (`⌘,`):** All global, cross-workspace configuration organized into System Settings–style panes (`General`, `Servers`, `Integrations` [future], `Fleet Notes`, `Vault`, `Software Update`, `What's New`, `About`).
+  * **`SettingsView` (`⌘,`):** All global, cross-workspace configuration organized into System Settings–style panes (`General`, `Servers`, `Integrations` [future], `Fleet Notes`, `Vault`, `Software Update`, `What's New`, `About`). The pane's name sits in the window's title row, level with the traffic lights; there is no toolbar and no second header, and the sidebar is a fixed `220pt` column that cannot be hidden (`SettingsWindow.swift`).
   * **macOS Main Menu (`AppCommands`):** Authoritative registry of keyboard shortcuts and discoverable global commands (including `View → Live Terminals…` `⌥⌘T` and `File → Record Meeting…`).
   * **macOS Menu Bar Extra (`MenuBarExtraView`):** Background/out-of-window status, quick meeting recording start/stop/options, Needs Attention jump list, Dock icon mode, and `Settings…`.
 * **Strictly FORBIDDEN:**
@@ -294,6 +294,7 @@ All workspace chrome MUST use SwarmHub's unified control system in `AppleStyle.s
 | **Sidebar Top Utility Row (Zone 1)** | **`36pt`** (centers `28pt` controls cleanly across macOS `28pt` traffic-light strip) | Leading `ChromeMetrics.lightsClearance` (`81pt`), trailing `12pt`, `spacing: 6` | None (flows into Search) |
 | **All Main Pane Headers (Zone 2)** | **`54pt`** (`ChatView`, `GroupChatView`, `HerdrHelperView`, `NativeSessionView`, `WorkspaceActivityView(attentionOnly: true)`) | `20pt` (`ChromeMetrics.headerPadding`), `spacing: 8` between trailing controls | `0.5pt` `AppColor.separator` |
 | **Inspector Header (Zone 4 & Docked Terminal)** | **`54pt`** (exact horizontal divider alignment with Zone 2!) | Leading `10pt`, trailing `10pt`, `spacing: 6` | `0.5pt` `AppColor.separator` |
+| **Settings Title Row (Zone 6)** | **`28pt`** (`SettingsWindowMetrics.titleBarHeight`, the macOS title zone) | `20pt` (`FrameMetrics.padX`) | `0.5pt` `AppColor.separator` |
 | **Sidebar Footer Bar (Zone 1)** | **`48pt`** | `12pt` (`SidebarMetrics.listInset`), `spacing: 6` | `0.5pt` `AppColor.separator.opacity(0.6)` above status strip |
 | **Inspector Footer (Zone 4)** | **Removed (`0pt`)** | N/A | N/A |
 
