@@ -858,6 +858,30 @@ async fn calls_reach_the_box_and_answers_come_back() {
 }
 
 #[tokio::test]
+async fn only_a_call_let_through_marks_the_launch_as_using_the_browser() {
+    const LAUNCH: &str = "00112233445566778899aabbccddeeff";
+    let r = rig("relay-marks").await;
+    let mut c = r.open().await;
+    c.start().await;
+    // Opening the session and listing the tools is not browser work: every session does it.
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    assert_eq!(c.recv().await["id"], 2);
+    assert!(!r.boxes.browser_used_since(LAUNCH, 0));
+    // Refused while the person has control.
+    crate::desktop::set_controlled_for_test("box:relay-marks", true);
+    c.send(call(3, "browser_click", "x")).await;
+    assert_eq!(c.recv().await["id"], 3);
+    crate::desktop::set_controlled_for_test("box:relay-marks", false);
+    assert!(!r.boxes.browser_used_since(LAUNCH, 0));
+
+    let before = crate::history::now();
+    c.send(call(4, "browser_click", "next")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "next");
+    assert!(r.boxes.browser_used_since(LAUNCH, before));
+    assert!(!r.boxes.browser_used_since("another-launch", 0));
+}
+
+#[tokio::test]
 async fn a_call_while_a_person_has_control_is_answered_with_the_wait_text() {
     let r = rig("relay-pause").await;
     let mut c = r.open().await;

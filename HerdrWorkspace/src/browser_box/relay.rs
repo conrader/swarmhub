@@ -2996,6 +2996,8 @@ impl Relay {
             if let Some(answer) = answer {
                 return self.to_client(&answer(id)).await;
             }
+            // Before the call runs: the first one can wait for the box to start.
+            self.boxes.mark_browser_call(&self.launch, crate::history::now());
             if mode == Mode::Box && tool == HAND_TO_PERSON {
                 let reply = self.handle_hand_to_person(id, &message).await;
                 return self.to_client(&reply).await;
