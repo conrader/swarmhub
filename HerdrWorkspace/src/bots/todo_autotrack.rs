@@ -1699,8 +1699,9 @@ pub(crate) fn requeue_uncovered_steers_on_ready(
         // Wait a short settle window while idle, so we never double-deliver a steer that was just accepted
         // milliseconds ago. After a reply that ended before the steer, the window starts at that reply: the
         // agent may take the message it holds as its next turn right then.
-        let quiet_since = pre_steer_reply_at.unwrap_or(at_ms);
-        let settling = ctx.now.saturating_sub(quiet_since) < STEER_SETTLE_GRACE_MS
+        let quiet_since = pre_steer_reply_at.map_or(at_ms, |at| at.max(at_ms));
+        let settling = index >= moved
+            && ctx.now.saturating_sub(quiet_since) < STEER_SETTLE_GRACE_MS
             && (pre_steer_reply_at.is_none() || quiet_since <= ctx.now);
         if settling {
             continue;

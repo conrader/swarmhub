@@ -296,9 +296,10 @@ fn asked_drafts(text: &str) -> Vec<AskedDraft> {
     found
 }
 
-/// Words that do not change what a card or an option asks.
-const FILLER: [&str; 9] =
-    ["a", "an", "the", "please", "recommended", "proszę", "zalecane", "polecane", "rekomendowane"];
+/// Words that do not change what a card or an option asks. Single-letter "a" is intentionally
+/// kept because it can distinguish identifiers ("cluster A" vs "cluster B", "Option A" vs "Option B").
+const FILLER: [&str; 8] =
+    ["an", "the", "please", "recommended", "proszę", "zalecane", "polecane", "rekomendowane"];
 /// How a question can start without asking anything else. Only a question loses these: "I do it" and "You do it" are
 /// two options.
 const ASKING: [&[&str]; 9] = [
@@ -353,7 +354,10 @@ fn near_words(one: &[String], other: &[String]) -> bool {
     for word in long {
         if waiting.peek().is_some_and(|next| *next == word) {
             waiting.next();
-        } else if word.chars().any(|c| c.is_ascii_digit()) || NEGATION.contains(&word.as_str()) {
+        } else if word.chars().count() == 1
+            || word.chars().any(|c| c.is_ascii_digit())
+            || NEGATION.contains(&word.as_str())
+        {
             return false;
         }
     }
@@ -368,15 +372,28 @@ fn near_identical(question: &str, options: &str, older_question: &str, older_opt
     if mine != theirs && !near_words(&words(&mine, true), &words(&theirs, true)) {
         return false;
     }
-    let split = |options: &str| options.lines().map(|option| words(option, false)).collect::<Vec<_>>();
+    let split = |options: &str| {
+        options
+            .lines()
+            .map(|option| {
+                let normalized = words(option, false);
+                if normalized.is_empty() {
+                    let raw = option.trim();
+                    if raw.is_empty() { Vec::new() } else { vec![raw.to_owned()] }
+                } else {
+                    normalized
+                }
+            })
+            .collect::<Vec<_>>()
+    };
     let (mine, mut theirs) = (split(options), split(older_options));
-    if mine.len() != theirs.len() {
+    if mine.len() != theirs.len() || mine.iter().any(Vec::is_empty) || theirs.iter().any(Vec::is_empty) {
         return false;
     }
     // The exact counterparts first, so an option close to two others does not take the wrong one.
     let mut left = Vec::new();
     for option in mine {
-        match theirs.iter().position(|other| *other == option) {
+        match theirs.iter().position(|other| !option.is_empty() && *other == option) {
             Some(at) => drop(theirs.swap_remove(at)),
             None => left.push(option),
         }
@@ -1688,6 +1705,8 @@ mod tests {
             ("Raise the ad budget by 50% this week?", "Raise the ad budget by 50 this week?"),
             ("Delete the staging database?", "Delete the staging and production database backups?"),
             ("Send the offer to Anna and Piotr?", "Send the offer to Piotr and Anna?"),
+            ("Deploy build to cluster A now?", "Deploy build to cluster B now?"),
+            ("Deploy build to cluster A now?", "Deploy build to cluster now?"),
         ] {
             assert!(!near_identical(newer, opts, older, opts), "{newer} / {older}");
             assert!(!near_identical(older, opts, newer, opts), "{older} / {newer}");
@@ -1698,9 +1717,11 @@ mod tests {
             ("Merge #50\nHold", "don't merge #50\nHold"),
             ("I do it\nWait", "You do it\nWait"),
             ("Keep it\nReplace it\nSell it", "Keep it\nReplace it"),
+            ("👍\n👎", "✅\n❌"),
         ] {
             assert!(!near_identical(question, newer, question, older), "{newer} / {older}");
         }
+        assert!(near_identical(question, "👍\n👎", question, "👎\n👍"));
         assert!(near_identical("???", opts, "???", opts), "the same text is the same question");
         // Another bot's card is never touched.
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);

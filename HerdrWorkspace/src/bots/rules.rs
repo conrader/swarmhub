@@ -1074,12 +1074,12 @@ const RESUME_SETTLED: &str = "The hand-off was settled before it was given back.
 /// the session ended before the report. When the hand-off is closed (`closed`), its sender's quiet note that it is
 /// still open goes too.
 fn drop_settled_resume(ctx: &Ctx<'_>, id: i64, closed: bool) -> rusqlite::Result<()> {
-    let dropped = ctx.db.execute(
+    ctx.db.execute(
         "UPDATE bot_outbox SET state='dropped',detail=?2
          WHERE id IN (SELECT outbox FROM bot_handoff_resume WHERE message=?1) AND state IN ('pending','deferred')",
         params![id, RESUME_SETTLED],
     )?;
-    if dropped == 0 || !closed {
+    if !closed {
         return Ok(());
     }
     if let Some(about) = message(ctx.db, id)? {
