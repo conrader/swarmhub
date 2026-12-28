@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.259 (build 291)
+
+Server 0.2.179.
+
+- Fixes the sidebar helper row overlap where the first expanded helper drew on top of its parent bot row.
+- Restores continuous hopping for working bot avatars on Mac and iPhone, and restores the completion hop on iPhone.
+- Replaces helper row status dots with a 16 pt micro avatar of the parent bot with a rotating dotted work ring or corner status badge on Mac and iPhone.
+- Puts the main bot back at the top of the sidebar with its large 52 pt avatar, separates sleeping bots into their own Sleeping section (Mac and iPhone), and makes Working, Finished, Resting, and Sleeping collapsible with saved folds.
+- Fixes conflicting "Its helpers are working" status across sidebar, chat footer, and Details: unifies all surfaces on live working helpers, labels a bot's own busy turn as "Working", and reports `background_only` from the server so leftover background commands no longer hold a bot in Working.
+- Hardens message board privacy and mixed-chat routing: server-ingested inbound messages default to private unless explicitly opened by a confirmed route, tightens sensitive-content and OTP/magic-link filtering, blocks `wait_register` from opening private entries, evaluates confirmed routes before thread stickiness, and supports `a|b|c` alternatives in `contains`.
+- Fresh-user onboarding and setup: AI wizard download progress/resume, visible sign-in retry errors, OpenCode readiness, local Codex browser sign-in, notifications prompt after first reply, Move to Applications offer, Node.js/Git checks, honest Xcode build-from-source iPhone copy with one-way ntfy alerts fallback, Linux server Vault key auto-setup, and removal of built-in personal names across meetings and defaults.
+- Server and reliability improvements: queues short read bursts instead of returning 503, lighter check-in and goal queries, check-ins wait out busy long turns, trigger owner limit adjustments and event retention while paused, `mission_set` wake schedule controls in MCP/CLI, Browser Box active-tab saved-login targeting, lower ranking for archived/outdated notes in `note_context_pack`, and sidebar markers for bots held at a terminal window for over an hour.
+
 ## 0.8.258 (build 290)
 
 Server 0.2.178.

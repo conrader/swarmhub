@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.258`)
+## At a Glance (`v0.8.259`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,14 +76,14 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.258](docs/releases/v0.8.258.md) *(build 290)*
-- A new look for the whole Mac app, in 12 languages. The list of bots is sorted by who needs you: Needs you, Working, Finished and Resting. Todos, Message board, Integrations and Activity open beside the list instead of over your chats.
-- Your bot stands on the message box and says what it is doing. A bot's plan shows as a card with its steps, and stays with the answer when the work is done.
-- Settings are sorted anew: one subject per tab, a pane of their own for Appearance and Notifications, and a search over every setting.
-- Setup takes two steps: this Mac, or a server of yours, and then one AI. Most AI sign-ins no longer show a terminal.
-- Calm movement: a sent message travels into the chat and the selection slides. With Reduce Motion on, there is only a short fade.
+### [SwarmHub 0.8.259](docs/releases/v0.8.259.md) *(build 291)*
+- Fixes the sidebar helper list so expanded helpers sit cleanly under their bot row instead of overlapping it.
+- Restores continuous hopping on working bot avatars (Mac and iPhone) while keeping idle, waiting, sleeping, and Reduce Motion avatars still.
+- Replaces helper row dots with a micro avatar of the parent bot plus a rotating work ring or status badge (Mac and iPhone).
+- Sidebar organisation: pins the main bot back at the top with its large avatar, adds a separate Sleeping section, and makes Working, Finished, Resting, and Sleeping collapsible with saved folds.
+- Fixes conflicting "Its helpers are working" status: sidebar, chat footer, and Details now share one rule, a bot busy on its own turn says "Working", and bots with only a leftover background command no longer stay stuck in Working.
 
-[Everything in 0.8.258](docs/releases/v0.8.258.md)
+[Everything in 0.8.259](docs/releases/v0.8.259.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)
