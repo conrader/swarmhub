@@ -221,7 +221,7 @@ import Testing
                 above = under
             }
 
-            func press(_ place: ListPlace) throws {
+            @MainActor func press(_ place: ListPlace) throws {
                 let header = try #require(element(title(place), in: host))
                 if header.accessibilityPerformPress?() != true { try clickMountedButton(place.title, in: host) }
             }
