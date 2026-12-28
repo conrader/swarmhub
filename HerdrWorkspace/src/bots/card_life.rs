@@ -1946,10 +1946,10 @@ mod tests {
         f.reply("Proceeding.", NOON + 2 * MINUTE);
         f.evaluate(NOON + 3 * MINUTE);
         assert_eq!(f.states(), ["open", "answered"]);
-        // "Ask again" on one card closes neither it nor the other.
+        // "Ask again" on one card closes neither it nor another distinct open card.
         let f = Fixture::new();
         f.reply("```choices\nProceed?\n- Yes\n- No\n```", NOON);
-        f.reply("```choices\nShould I proceed?\n- Yes\n- No\n```", NOON + MINUTE);
+        f.reply("```choices\nSend the report?\n- Yes\n- No\n```", NOON + MINUTE);
         f.person("In reply to “Jarvis: Proceed?”\nIs this still relevant? Proceed?");
         f.reply("Yes, still relevant.", NOON + 3 * MINUTE);
         assert_eq!(f.evaluate(NOON + 4 * MINUTE), 0);

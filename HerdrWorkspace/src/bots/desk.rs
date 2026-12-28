@@ -13942,7 +13942,7 @@ Done — finished background check-in.\n\
                 other.agent_name.clone(),
                 "lk-other-bot-ok".into(),
                 "/bin/sh".into(),
-                vec!["-c".into(), "sleep 60".into()],
+                vec!["-c".into(), "sleep 180".into()],
                 None,
                 BTreeMap::new(),
                 SessionMode::Pipe,
@@ -14132,7 +14132,7 @@ Done — finished background check-in.\n\
         // Fake provider spawns a SIGTERM-ignoring grandchild and stays alive, while publishing
         // a dead/missing endpoint socket so `bind` succeeds and `Direct::call` fails before claim.
         let fake_script = format!(
-            "sh -c \"trap '' TERM; echo \\$\\$ >> '{}'; sleep 60\" & trap '' TERM; while true; do sleep 1; done",
+            "sh -c \"trap '' TERM; echo \\$\\$ >> '{}'; sleep 180\" & trap '' TERM; while true; do sleep 1; done",
             pid_log.display(),
         );
         backend
@@ -14148,7 +14148,7 @@ Done — finished background check-in.\n\
                 other.agent_name.clone(),
                 "lk-other-bot-fail".into(),
                 "/bin/sh".into(),
-                vec!["-c".into(), "sleep 60".into()],
+                vec!["-c".into(), "sleep 180".into()],
                 None,
                 BTreeMap::new(),
                 SessionMode::Pipe,
@@ -14344,7 +14344,7 @@ Done — finished background check-in.\n\
                 other.agent_name.clone(),
                 "lk-other-aband".into(),
                 "/bin/sh".into(),
-                vec!["-c".into(), "sleep 60".into()],
+                vec!["-c".into(), "sleep 180".into()],
                 None,
                 BTreeMap::new(),
                 SessionMode::Pipe,
@@ -14357,7 +14357,7 @@ Done — finished background check-in.\n\
                 bot_a.agent_name.clone(),
                 "lk-aband-old".into(),
                 "/bin/sh".into(),
-                vec!["-c".into(), "sleep 60".into()],
+                vec!["-c".into(), "sleep 180".into()],
                 None,
                 BTreeMap::new(),
                 SessionMode::Pipe,

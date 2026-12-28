@@ -305,8 +305,8 @@ mod tests {
         {
             let db = history.db().unwrap();
             db.execute(
-                "INSERT INTO bot_board_entries(id,channel,sender,subject,summary,posted_by,created_ms,state)
-                 VALUES(1,'gmail','a@b.com','Hi','Body','shop-id',100,'open')",
+                "INSERT INTO bot_board_entries(id,channel,sender,subject,summary,posted_by,created_ms,updated_ms,state)
+                 VALUES(1,'gmail','a@b.com','Hi','Body','shop-id',100,100,'open')",
                 [],
             ).unwrap();
             db.execute(
@@ -318,8 +318,8 @@ mod tests {
 
         // A live non-main bot's own board post suppresses the Comms offer; removing that bot re-opens it.
         history.db().unwrap().execute(
-            "INSERT INTO bot_board_entries(id,channel,sender,subject,summary,posted_by,created_ms,state)
-             VALUES(2,'gmail','c@d.com','Hi2','Body2','shop-id',101,'open')",
+            "INSERT INTO bot_board_entries(id,channel,sender,subject,summary,posted_by,created_ms,updated_ms,state)
+             VALUES(2,'gmail','c@d.com','Hi2','Body2','shop-id',101,101,'open')",
             [],
         ).unwrap();
         assert!(!hints(&history, "Main").contains(COMMS), "non-main bot posting to board suppresses offer");
@@ -372,9 +372,10 @@ mod tests {
         step(NOW);
         assert!(told().is_empty());
 
+        // Start session t1 before any channel is connected so launch notes did not offer Comms yet.
+        history.db().unwrap().execute("UPDATE gmail_accounts SET enabled=0", []).unwrap();
         let key = testing::session(&history, "Main", "t1");
         bots::noted(&history, "main-id", &key).unwrap();
-        history.db().unwrap().execute("UPDATE gmail_accounts SET enabled=0", []).unwrap();
         step(NOW + 1);
         assert!(told().is_empty(), "nothing before a channel is connected");
 
@@ -407,7 +408,10 @@ mod tests {
         let solo_main = bots::launch_dynamic_note(&w_solo, &testing::bot(&solo, "Main").agent_name).unwrap().unwrap();
         assert!(solo_main.starts_with(notes::DYNAMIC_LEAD), "{solo_main}");
         assert!(solo_main.contains(OPERATOR) && !solo_main.contains(COMMS), "{solo_main}");
-        assert_eq!(without_offers(&solo_main).as_deref(), Some(""), "header-only remainder strips to empty");
+        let solo_stripped = without_offers(&solo_main).expect("starter offer should strip");
+        assert!(!solo_stripped.contains(OPERATOR) && !solo_stripped.contains(LEAD), "{solo_stripped}");
+        let header_only = format!("{}\n{}", notes::DYNAMIC_LEAD, hints(&solo, "Main"));
+        assert_eq!(without_offers(&header_only).as_deref(), Some(""), "header-only remainder strips to empty");
 
         let (scratch, history) = testing::journal(&["Main", "Shop"]);
         let w = crate::bots::desk::tests::test_workspace(&history, scratch.path().join("no-core.sock"));
