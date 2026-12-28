@@ -1050,4 +1050,221 @@ import Testing
             #expect(!text.contains("4 accounts"), "Must not double-count Antigravity quota groups, got: \(text)")
         }
     }
+
+    // MARK: Who works, beside the server load (#todo-6821)
+
+    private func setTurn(_ state: String, backgroundOnly: Bool? = nil, of bot: Bot, in store: AppStore) {
+        let agent = HerdrClient.Agent(address: "agent-\(bot.name)", name: bot.herdrAgentName, state: "live", createdMs: 1, template: nil,
+                                      status: .init(state: state), backgroundOnly: backgroundOnly)
+        store.herdrAgentPresence[bot.id] = HerdrAgentPresence(server: store.herdrServer(for: bot), agent: agent)
+    }
+
+    private func helper(_ id: String, _ status: String = "working", state: String = "live", openTask: Bool? = nil,
+                        answered: Bool? = false) -> HerdrClient.Helper {
+        .init(address: id, createdMs: 2, name: id, openTask: openTask, state: state, status: .init(state: status), answered: answered)
+    }
+
+    private func setHelpers(_ helpers: [HerdrClient.Helper], threads: [HerdrClient.NativeThread]? = nil, of bot: Bot, in store: AppStore) {
+        let parent = HerdrClient.AgentRef(address: "agent-\(bot.name)", createdMs: 1)
+        store.herdrHelpers[HerdrHelperParent(botID: bot.id)] = .init(core: "c", parent: parent, helpers: helpers, claudeThreads: threads)
+    }
+
+    @Test func workingAgentsAreBotsAtATurnAndHelpersAtATask() throws {
+        let (store, server) = makeStore()
+        #expect(store.workingAgents(on: server) == nil, "a server that was not read is not one where nobody works")
+
+        let atTurn = Bot(name: "Turn", backend: .herdr), alsoAtTurn = Bot(name: "Running", backend: .herdr)
+        let script = Bot(name: "Script", backend: .herdr), idle = Bot(name: "Idle", backend: .herdr)
+        let waiting = Bot(name: "Waiting", backend: .herdr), elsewhere = Bot(name: "Elsewhere", backend: .herdr)
+        store.bots = [atTurn, alsoAtTurn, script, idle, waiting, elsewhere]
+        let other = HerdrServer(id: "other", name: "Studio", kind: .address, address: "http://studio.test")
+        store.saveHerdrServers([server, other])
+        store.setHerdrServer(other.id, for: elsewhere)
+
+        store.helperRosters[server.id] = .available(unattributed: 0)
+        #expect(store.workingAgents(on: server) == WorkingAgentCounts(bots: 0, helpers: 0))
+
+        setTurn("working", of: atTurn, in: store)
+        setTurn("running", of: alsoAtTurn, in: store)
+        setTurn("working", backgroundOnly: true, of: script, in: store)
+        setTurn("idle", of: idle, in: store)
+        setTurn("blocked", of: waiting, in: store)
+        setTurn("working", of: elsewhere, in: store)
+        #expect(store.workingAgents(on: server) == WorkingAgentCounts(bots: 2, helpers: 0))
+
+        // The helpers of an idle bot count, the bot does not. Answered, failed, waiting and closed ones do not count.
+        setHelpers([
+            helper("a"), helper("b", openTask: true),
+            helper("answered", "working", answered: true), helper("failed", "error"), helper("blocked", "blocked"),
+            helper("done", "done"), helper("released", "idle", openTask: false),
+            helper("stopped", "working", state: "finished"), helper("gone", "working", state: "gone"),
+        ], threads: ["working", "answered", "stopped", "error"].map {
+            HerdrClient.NativeThread(id: "thread-\($0)", parent: "root", runtime: .claude, name: "Review", model: nil, createdMs: 2, state: $0, task: "", reply: "")
+        }, of: idle, in: store)
+        setHelpers([helper("c")], of: atTurn, in: store)
+        setHelpers([helper("d")], of: elsewhere, in: store)
+        let counts = try #require(store.workingAgents(on: server))
+        #expect(counts == WorkingAgentCounts(bots: 2, helpers: 4), "a, b, c and the working thread")
+        #expect(counts.total == counts.bots + counts.helpers)
+        #expect(store.workingAgents(on: other) == WorkingAgentCounts(bots: 1, helpers: 1))
+
+        // Details lists the same helpers.
+        let listed = [atTurn, alsoAtTurn, script, idle, waiting].map {
+            HerdrActiveHelpersSection.scopedOverview(store.herdrHelperOverview, for: $0, on: server)
+        }
+        #expect(listed.reduce(0) { $0 + $1.rows.count + $1.nativeRows.count } == counts.helpers)
+
+        // The same helper under a second parent is still one helper.
+        store.herdrHelpers[HerdrHelperParent(botID: atTurn.id, groupRuntime: "group-x")] =
+            .init(core: "c", parent: .init(address: "group", createdMs: 1), helpers: [helper("c")])
+        #expect(store.workingAgents(on: server) == counts)
+    }
+
+    @Test func aWorkspaceReadCountsATurnInAGroupButNoLeftOverScript() async throws {
+        let bot = Bot(name: "Composer", backend: .herdr)
+        let directName = bot.herdrAgentName
+        let groupName = LockedValue(""), groupState = LockedValue("working")
+        let fixture = ServerFixture { request in
+            guard request.url?.path == "/api/workspace" else { return (404, [:]) }
+            let agents: [[String: Any]] = [
+                ["address": "t1", "created_ms": 1, "name": directName, "state": "live", "ready": true,
+                 "status": ["state": "working"], "background_only": true],
+                ["address": "t2", "created_ms": 2, "name": groupName.current, "state": "live", "ready": true,
+                 "status": ["state": groupState.current]],
+            ]
+            return (200, ["core": "c", "templates": [], "agents": agents, "helper_session_parents": [], "archived_helper_parents": []])
+        }
+        let store = fixture.store
+        store.launchWorkEnabled = false
+        let group = GroupChat(name: "Group", memberIDs: [bot.id])
+        store.bots = [bot]
+        store.groups = [group]
+        let session = try #require(HerdrBackend.groupRuntimeName(sessionID: store.turnSessionID(in: group, bot: bot), botID: bot.id))
+        _ = groupName.swap(session)
+
+        await store.refreshHerdrHelpers(on: fixture.server.id)
+        #expect(store.workingAgents(on: fixture.server) == WorkingAgentCounts(bots: 1, helpers: 0))
+        _ = groupState.swap("done")
+        await store.refreshHerdrHelpers(on: fixture.server.id)
+        #expect(store.workingAgents(on: fixture.server) == WorkingAgentCounts(bots: 0, helpers: 0))
+    }
+
+    @Test func workingAgentTextsFitTheirPlaceAndLanguage() {
+        let counts = WorkingAgentCounts(bots: 2, helpers: 4)
+        #expect(counts.wideText(locale: "en") == "6 (2b · 4h)")
+        #expect(counts.wideText(locale: "pl") == "6 (2b · 4p)")
+        #expect(counts.narrowText == "6")
+        #expect(counts.breakdown(locale: "en") == "Bots: 2 · Helpers: 4 · Total: 6")
+        #expect(counts.breakdown(locale: "de") == "Bots: 2 · Helfer: 4 · Gesamt: 6")
+
+        let nobody = WorkingAgentCounts(bots: 0, helpers: 0)
+        #expect(nobody.wideText(locale: "en") == "0" && nobody.narrowText == "0")
+        #expect(nobody.breakdown(locale: "en") == "Bots: 0 · Helpers: 0 · Total: 0")
+
+        // The tooltip and VoiceOver.
+        #expect(counts.summary(locale: "en") == "Working now: 2 bots, 4 helpers, 6 total")
+        #expect(counts.summary(locale: "pl") == "Teraz pracują – boty: 2, pomocnicy: 4, razem: 6")
+        #expect(nobody.summary(locale: "en") == "Working now: 0 bots, 0 helpers, 0 total")
+        #expect(WorkingAgentCounts(bots: 1, helpers: 3).summary(locale: "en") == "Working now: 1 bot, 3 helpers, 4 total")
+        #expect(WorkingAgentCounts(bots: 2, helpers: 1).summary(locale: "en") == "Working now: 2 bots, 1 helper, 3 total")
+        #expect(WorkingAgentCounts(bots: 1, helpers: 1).summary(locale: "en") == "Working now: 1 bot, 1 helper, 2 total")
+
+        for locale in L10n.supportedLocales where locale != "en" {
+            #expect(counts.summary(locale: locale) != counts.summary(locale: "en"), "\(locale)")
+            #expect(counts.wideText(locale: locale).hasPrefix("6 ("), "\(locale)")
+        }
+    }
+
+    @Test func workingAgentsStandBesideTheLoadAndFollowTheStore() async throws {
+        let fixture = ServerFixture { _ in (404, [:]) }
+        let store = fixture.store
+        store.launchWorkEnabled = false
+        let server = store.theHerdrServer
+        let template = makeTemplate(name: "swarmhub-antigravity", harness: "Antigravity CLI", displayName: "Gemini", modelAgent: "Antigravity",
+                                    models: [.init(id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)")])
+        let bot = Bot(name: "Composer", backend: .herdr), other = Bot(name: "Second", backend: .herdr)
+        store.bots = [bot, other]
+        store.setHerdrTemplate(template.name, for: bot)
+        store.setHerdrModel("gemini-4-neon-high", for: bot)
+        var reading = HerdrAgentReading(templates: [template], ownTemplate: template.name, sharedTemplate: nil,
+                                        ownModel: "gemini-4-neon-high", offered: template.models ?? [])
+        reading.catalogServer = server
+        store.herdrAgentReadings[bot.id] = reading
+        store.herdrAIQuotas[server.id] = AIQuota.rows([
+            AIQuota(provider: "Antigravity Gemini", secondary: .init(usedPercent: 36, windowMins: 10_080), updatedMs: 100),
+        ], server: server, core: "core")
+        store.herdrPolling.serverLoad(for: server).record(.init(oneMinuteLoadAverage: 2.5))
+        store.helperRosters[server.id] = .available(unattributed: 0)
+
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let originalEnhanced = app.accessibilityAttributeValue(enhanced)
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(originalEnhanced ?? false, forAttribute: enhanced) }
+
+        let view = ComposerView(
+            text: .constant(""), attachments: .constant([]), isStreaming: false, send: {}, stop: {},
+            statusBar: AnyView(ComposerModelQuotaBar(store: store, bot: bot))
+        ).environment(\.locale, Locale(identifier: "en_US"))
+        for width in [320.0, 520.0] {
+            setTurn("idle", of: bot, in: store)
+            setTurn("working", backgroundOnly: true, of: other, in: store)
+            setHelpers([], of: bot, in: store)
+            try await withMountedBlock(view, fixture: fixture, size: .init(width: width, height: 220)) { host in
+                @MainActor func shownWidth(_ counts: WorkingAgentCounts) async throws -> CGFloat {
+                    _ = try await mountedText(host) // Lets the layout settle.
+                    let element = try #require(accessibilityElement("composer.workingAgents", in: host), "No count at \(width)")
+                    #expect((element.accessibilityLabel?() as String?) == counts.summary())
+                    let frames = probeFrames(in: host)
+                    let bar = try #require(frames["composer_status_bar"])
+                    let model = try #require(frames["composer_model"])
+                    let load = try #require(frames["composer_server_load"])
+                    let working = try #require(frames["composer_working_agents"])
+                    let quota = try #require(frames["composer_quota"])
+                    #expect(model.maxX < load.minX && load.maxX < working.minX && working.maxX < quota.minX)
+                    #expect(bar.contains(working) && bar.contains(quota))
+                    #expect(abs(bar.height - ComposerMetrics.statusBarHeight) < 1.0)
+                    return working.width
+                }
+
+                let nobody = try await shownWidth(.init(bots: 0, helpers: 0))
+                setTurn("working", of: bot, in: store)
+                setTurn("working", of: other, in: store)
+                setHelpers(["a", "b", "c", "d"].map { helper($0) }, of: bot, in: store)
+                let busy = try await shownWidth(.init(bots: 2, helpers: 4))
+                // One digit takes the place of another; the bots and helpers need much more room than that.
+                #expect(width < 400 ? abs(busy - nobody) < 4 : busy > nobody + 20, "\(nobody) then \(busy) at \(width)")
+
+                setTurn("working", backgroundOnly: true, of: other, in: store)
+                setHelpers([helper("a", answered: true), helper("b")], of: bot, in: store)
+                _ = try await shownWidth(.init(bots: 1, helpers: 1))
+            }
+        }
+    }
+
+    @Test func quotaPopoverSaysWhoWorksInPlaceOfTheServersCount() async throws {
+        let counts = WorkingAgentCounts(bots: 2, helpers: 4)
+        let snapshot = ServerLoadSnapshot(oneMinuteLoadAverage: 1.5, activeBots: 3, activeHelpers: 2)
+        let display = ServerLoadDisplay.project(snapshot: snapshot, fallbackServerName: "Studio", working: counts)
+        #expect(display.workingLine == counts.breakdown() && display.activityLine == nil)
+        let withoutApp = ServerLoadDisplay.project(snapshot: snapshot, fallbackServerName: "Studio")
+        #expect(withoutApp.workingLine == nil && withoutApp.activityLine == "3 bots · 2 helpers")
+
+        let fixture = ServerFixture { _ in (404, [:]) }
+        let server = fixture.store.theHerdrServer
+        let rows = AIQuota.rows([
+            AIQuota(provider: "Codex", secondary: .init(usedPercent: 52, windowMins: 10_080), updatedMs: 300),
+        ], server: server, core: "core")
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let originalEnhanced = app.accessibilityAttributeValue(enhanced)
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(originalEnhanced ?? false, forAttribute: enhanced) }
+        let details = AIQuotaDetails(quotas: rows, serverName: server.name, initialServerLoad: snapshot, workingAgents: { counts })
+        try await withMountedBlock(details, fixture: fixture, size: .init(width: 360, height: 360)) { host in
+            _ = try await mountedText(host) // Lets the layout settle.
+            let row = try #require(accessibilityElement("quota.popover.workingAgents", in: host))
+            #expect((row.accessibilityValue?() as String?) == counts.breakdown())
+        }
+    }
 }

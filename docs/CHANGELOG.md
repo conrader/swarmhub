@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Shows how many agents work beside the server load in the message box on the Mac: the total, then the bots and helpers in it, such as 6 (2b · 4h). A narrow window shows the total alone. The AI usage limits list the same count in words. A script that a finished turn left running and a helper that answered or stopped do not count (#todo-6821).
 - Brings the AI quota and the server's one-minute load back to the message box on the Mac, beside the model picker. Clicking the quota opens all AI usage limits and the server load (#todo-6698).
 - Lists the shell commands a bot left running in the background under it in the sidebar (Mac and iPhone), with a dot, the command and its running time. Helpers keep the bot's small face, and a running command does not make the bot look busy (#todo-6702).
 

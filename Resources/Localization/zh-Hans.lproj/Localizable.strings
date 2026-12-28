@@ -662,3 +662,9 @@
 "Log how I use the interface" = "记录我如何使用界面";
 "Local only — never leaves this Mac. Off by default. Logs clicks, navigation, scroll bursts, and dead clicks with zero typed text. Entries are deleted after 30 days." = "仅限本地 — 绝不会离开这台 Mac。默认关闭。记录点按、导航、连续滚动和无响应的点按，完全不记录输入的文字。记录会在 30 天后删除。";
 "Reveal Interaction Log" = "显示交互日志";
+"%lld (%lldb · %lldh)" = "%lld (机器人 %lld · 助手 %lld)";
+"Working now: %lld bots, %lld helpers, %lld total" = "正在工作：%lld 个机器人，%lld 个助手，共 %lld 个";
+"Working now: 1 bot, %lld helpers, %lld total" = "正在工作：1 个机器人，%lld 个助手，共 %lld 个";
+"Working now: %lld bots, 1 helper, %lld total" = "正在工作：%lld 个机器人，1 个助手，共 %lld 个";
+"Working now: 1 bot, 1 helper, 2 total" = "正在工作：1 个机器人，1 个助手，共 2 个";
+"Bots: %lld · Helpers: %lld · Total: %lld" = "机器人：%lld · 助手：%lld · 总计：%lld";

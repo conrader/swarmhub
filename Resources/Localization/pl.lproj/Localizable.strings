@@ -662,3 +662,9 @@
 "Log how I use the interface" = "Zapisuj, jak korzystam z interfejsu";
 "Local only — never leaves this Mac. Off by default. Logs clicks, navigation, scroll bursts, and dead clicks with zero typed text. Entries are deleted after 30 days." = "Tylko lokalnie — nigdy nie opuszcza tego Maca. Domyślnie wyłączone. Zapisuje kliknięcia, nawigację, serie przewijania i kliknięcia bez efektu, bez żadnego wpisywanego tekstu. Wpisy są usuwane po 30 dniach.";
 "Reveal Interaction Log" = "Pokaż dziennik interakcji";
+"%lld (%lldb · %lldh)" = "%lld (%lldb · %lldp)";
+"Working now: %lld bots, %lld helpers, %lld total" = "Teraz pracują – boty: %lld, pomocnicy: %lld, razem: %lld";
+"Working now: 1 bot, %lld helpers, %lld total" = "Teraz pracują – boty: 1, pomocnicy: %lld, razem: %lld";
+"Working now: %lld bots, 1 helper, %lld total" = "Teraz pracują – boty: %lld, pomocnicy: 1, razem: %lld";
+"Working now: 1 bot, 1 helper, 2 total" = "Teraz pracują – boty: 1, pomocnicy: 1, razem: 2";
+"Bots: %lld · Helpers: %lld · Total: %lld" = "Boty: %lld · Pomocnicy: %lld · Razem: %lld";
