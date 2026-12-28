@@ -210,12 +210,13 @@ If SwarmHub cannot open `store.json`, it moves the complete file aside as `store
 | `Resources/` | Info.plist, entitlements, the app icon, avatars. |
 | `scripts/` | Build, run, packaging and release scripts for the app and the bridge; the Grok Bot export tools; the icon's drawing script. |
 | `docs/diagrams` | These drawings and the script that writes them (`generate.py`). |
-| `Apps/iOS-seed` | Starting material for a possible iPhone app. Not an app; nothing builds it. |
+| `Apps/iOS` | The native iPhone app (`SwarmHub.xcodeproj`, SwiftUI), its tests and [its manual](../Apps/iOS/README.md). It uses the bridge's API through Tailscale. |
 
 ## Not built, or not checked
 
 - A ready-made server: planned, not built. There is no billing and no provisioning.
 - Most of [How bots communicate](bot-communication.md) and of [Approvals](approvals.md): see the tables above.
-- The iPhone companion uses Safari or a Home Screen web app. A phone needs a trusted route to the loopback workspace. A standalone native app remains future work.
+- The native [iPhone app](../Apps/iOS/README.md) has no App Store or public TestFlight link yet; you [build it with Xcode](../Apps/iOS/README.md#install-it-on-your-iphone). Without Xcode, an iPhone can still get alerts through the ntfy app ([Alerts to an address](../HerdrWorkspace/README.md#alerts-to-an-address)). They go one way, so you answer on the Mac.
+- The browser workspace does not open on an iPhone through Tailscale: the bridge listens on loopback and answers browsers only at its own `localhost` address. A browser at the Tailscale address gets an empty 403 ([Remote native clients](../HerdrWorkspace/README.md#remote-native-clients)).
 - The Mac app sets up this Mac only. On a server, Herdr Core and the first bridge are installed by hand ([Updates](updates.md#first-install-on-a-server)). It installs no agent program anywhere.
 - This document was checked against the source. It was not checked by running every path on a live system; the measured numbers it repeats (start times, limits in seconds) come from the code and from [the bridge's manual](../HerdrWorkspace/README.md).
