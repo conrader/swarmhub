@@ -18,6 +18,7 @@ use std::{
 pub(crate) mod claude_preview;
 pub(crate) mod claude_children;
 pub(crate) mod claude_control;
+mod claude_missed;
 pub(crate) mod child_output;
 pub(crate) mod process_guard;
 
@@ -37,6 +38,7 @@ struct ClaudeEvent {
     hook_event_name: String,
     last_assistant_message: Option<String>,
     session_id: Option<String>,
+    transcript_path: Option<PathBuf>,
     /// What still runs in the background. Any shape: an unexpected one must not cost the reply.
     background_tasks: Option<serde_json::Value>,
 }
@@ -939,7 +941,10 @@ fn capture_claude() -> Result<(), Box<dyn std::error::Error>> {
         let result = payload
             .last_assistant_message
             .as_deref()
-            .map_or(Ok(()), |text| publish("Claude Code", text));
+            .map_or(Ok(()), |text| {
+                let event = claude_missed::event_key(payload.session_id.as_deref(), payload.prompt_id.as_deref(), text);
+                publish_keyed("Claude Code", text, event.as_deref())
+            });
         // The reply is saved first; what still runs in the background is an extra.
         if let Ok((journal, key)) = session()
             && let Ok(db) = history::connection(&journal)
@@ -952,6 +957,14 @@ fn capture_claude() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(session_id) = payload.session_id {
             claude_preview::clear(session_id);
+        }
+        // Only after this turn's own reply is safe: replies of earlier turns whose hook could not save them.
+        if result.is_ok()
+            && let Some(transcript) = payload.transcript_path.as_deref()
+            && let Ok((journal, key)) = session()
+            && let Err(error) = claude_missed::recover(&journal, &key, transcript)
+        {
+            eprintln!("Claude reply recovery will retry after the next turn: {error}");
         }
         result?;
     }
@@ -971,6 +984,36 @@ pub(crate) fn session() -> Result<(PathBuf, String), Box<dyn std::error::Error>>
 }
 
 fn publish(source: &str, text: &str) -> Result<(), Box<dyn std::error::Error>> {
+    publish_keyed(source, text, None)
+}
+
+/// A second try may start only this early: one try can wait 20 s and the hook ends after `REPLY_HOOK_SECONDS`.
+const PUBLISH_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Saves a reply. With an event key a failed save is tried again: the key keeps a save that did commit from
+/// being stored twice. Without one, a second try could duplicate the reply.
+fn publish_with_retry(
+    path: &Path,
+    key: &str,
+    source: &str,
+    text: &str,
+    event: Option<&str>,
+    window: std::time::Duration,
+) -> Result<bool, history::StoreError> {
+    let started = std::time::Instant::now();
+    let mut attempt = 0;
+    loop {
+        match history::publish_reply(path, key, source, text, event) {
+            Err(_) if event.is_some() && started.elapsed() < window => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis((100 * attempt).min(1_000)));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn publish_keyed(source: &str, text: &str, event: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     if text.trim().is_empty() {
         return Ok(());
     }
@@ -978,7 +1021,7 @@ fn publish(source: &str, text: &str) -> Result<(), Box<dyn std::error::Error>> {
         return Err("The reply exceeds 128 KiB and remains available in the agent.".into());
     }
     let (path, key) = session()?;
-    if !history::publish_reply(&path, &key, source, text, None)
+    if !publish_with_retry(&path, &key, source, text, event, PUBLISH_RETRY_WINDOW)
         .map_err(|_| "Could not save the agent reply.")?
     {
         return Err("This agent launch is no longer registered in the workspace.".into());

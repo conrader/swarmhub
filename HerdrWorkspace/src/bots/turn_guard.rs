@@ -1199,6 +1199,7 @@ pub(crate) async fn tick_and_steer(
             // Internal only. Even a read, non-notifying bot_history notice appears in chat.
             if matches!(crate::dispatch::structured::route(&w.history, current, None), Ok(None))
                 && fresh.is_some_and(|current_obs| steer.still_applicable(&current_obs, &w.drafts))
+                && !crate::antigravity_agent::reply_finished(&w.history, current)
                 && w.core.send_if_working(current, &steer.message).await
                     .is_ok_and(|sent| sent.delivery.started != Some(false))
             {
@@ -1441,7 +1442,10 @@ pub(crate) async fn preempt_antigravity_background_turn(
     let precheck_ok = w.history.reader().is_ok_and(|db| {
         matches!(interruptible_agy_turn(&db, core_id, bot_id, &current), Ok(Some(_)))
     });
-    if !precheck_ok || !super::desk::effectively_working(w, &current).await {
+    if !precheck_ok
+        || crate::antigravity_agent::reply_finished(&w.history, &current)
+        || !super::desk::effectively_working(w, &current).await
+    {
         return;
     }
     let (turn_id, message, waiting_since) = {
@@ -1556,6 +1560,7 @@ async fn preempt_background_turn(
     if current.launch_key() != agent.launch_key() || current.turn() != agent.turn()
         || !current.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
         || !super::desk::effectively_working(w, &current).await
+        || crate::antigravity_agent::reply_finished(&w.history, &current)
     {
         return false;
     }
@@ -1632,6 +1637,7 @@ pub(crate) async fn nudge_human_turn_if_working(
         || !approval_clear(w, &current)
         || !current.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
         || !super::desk::effectively_working(w, &current).await
+        || crate::antigravity_agent::reply_finished(&w.history, &current)
     {
         return false;
     }
