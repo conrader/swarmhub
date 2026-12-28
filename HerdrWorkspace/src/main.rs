@@ -6510,6 +6510,7 @@ Started background server.\n\
                                 ]
                             }),
                             "terminal.get" => agent.clone(),
+                            "terminal.list" => json!({"terminals": [agent.clone()]}),
                             "terminal.read" => json!({"text": "> ", "complete": true}),
                             "templates.list" => json!({"templates": [{"name": "fixture", "description": "test"}]}),
                             "terminal.send" => {
@@ -6737,6 +6738,7 @@ Started background server.\n\
                                 ]
                             }),
                             "terminal.get" => agent.clone(),
+                            "terminal.list" => json!({"terminals": [agent.clone()]}),
                             "terminal.read" => json!({"text": "> ", "complete": true}),
                             "templates.list" => json!({"templates": [{"name": "fixture", "description": "test"}]}),
                             "terminal.send" => {
