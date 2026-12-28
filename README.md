@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.262`)
+## At a Glance (`v0.8.263`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,14 +76,14 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.262](docs/releases/v0.8.262.md) *(build 294)*
-- Moves SQLite WAL checkpointing off the write mutex (`wal_autocheckpoint = 0` with a non-blocking background `PASSIVE` checkpointer) to eliminate multi-second freezes on busy workspace servers, and stops showing misleading "Connecting to workspace…" banners over an already-connected tunnel.
-- Improves chat delivery reliability with a dedicated person fast-lane queue (`serve_people`), automatic zero-loss steer-to-queue fallback with shared client message IDs across server, Mac, and iPhone, and quieter routine bot-to-bot wait notices.
-- Brings iPhone companion UI parity with desktop (header status pill, unified work summary, live agent counts, inline checklists, refreshed bot editor & chat layout) and adds `@` bot mentions with autocomplete on iOS.
-- Fixes dropped Antigravity replies and Claude Stop-hook reply races, reconciles orphaned sub-agent statuses across sidebar and server, exempts active Browser Box turns from premature human-turn guardrails, and lets bots handle routine website/consent popups without interrupting you.
-- Redesigns the macOS Settings window with a compact 28 pt title bar, fixed 220 pt sidebar, and taller default frame, and shows human-readable two-line descriptions for running background scripts on Mac and iPhone.
+### [SwarmHub 0.8.263](docs/releases/v0.8.263.md) *(build 295)*
+- Adds built-in per-bot WhatsApp numbers (text & files/media) with Mac and iPhone setup via QR or phone pairing code, approved-contacts policy, inbound wake toggle, and full incoming/outgoing WhatsApp file & voice-note reading/drafting/sending (`whatsapp_read`, `whatsapp_media`, `whatsapp_draft`, `whatsapp_send`).
+- Adds structured payment cards in SwarmHub Vault on Mac, iPhone, Web, and server (cryptographically isolated from text secrets, redacted in memory/logs, and refused on all reveal/copy/exec/password-fill paths) with per-bot permission controls.
+- Improves `memory_search` recall and latency: stores preceding bot context for every short steer, adds a separate user-words embedding vector beside long replies, lifts `later_decision` only for retrieved candidates, moves search telemetry off the timed path, and captures unconfirmed steers.
+- Fixes macOS sidebar ghost/double bot avatars when rows move or leave, adds Main-bot first-chat starter team suggestions (Operator for Browser Box; Comms + Message Board once a communication channel is connected), replaces near-identical duplicate `choices` cards, coalesces consecutive queued user messages into one ordered turn, and eliminates stale "after your session ended" give-backs.
+- Keeps Docker responsive on small hosts while Browser Box runs (host-scaled CPU headroom, 20 fps capture, `/_ping` probe diagnostics + retry, and 30 s MCP warm-start wait).
 
-[Everything in 0.8.262](docs/releases/v0.8.262.md)
+[Everything in 0.8.263](docs/releases/v0.8.263.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)

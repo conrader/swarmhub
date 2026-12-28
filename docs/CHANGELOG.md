@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.8.263 (build 295)
+
+Server 0.2.184 · iOS 0.8.263 (build 30).
+
+- Adds built-in per-bot WhatsApp numbers (text and files/media; no voice calls yet) across server, Mac, and iPhone: pick an owning bot, pair via QR code or phone pairing code, choose Approved contacts only vs Anyone, toggle inbound wake, and manage approved/pending/blocked contacts (#todo-7045).
+- Adds structured payment cards in SwarmHub Vault (server, Mac, iPhone, and Web): cryptographically isolated (`v2:card`), refused on all reveal/copy/exec/password-fill paths, with per-bot "may ask" permissions (#todo-7142, PR 1).
+- Fixes macOS sidebar ghost/double bot avatars peeking out when rows move or leave (#todo-7178).
 
 - The main bot suggests a starter team in its chat, with no extra step in the setup window. While it still holds the Browser Box itself, it offers a separate **Operator** bot for browser tasks, logins and web workflows; you can also give the Browser Box to another bot, or skip. Only once Gmail, WhatsApp, Telegram, LINE, WeChat or Messenger is connected does it offer a **Comms** bot that posts incoming messages to the Message Board and routes them. It asks about each at most once, on a card, and creates nothing without your yes (#todo-7177, #todo-7183, #todo-5960).
 - Keeps Docker responsive on small servers while Browser Box runs: leaves CPU headroom for Docker (1.5 CPUs on a 2-CPU VM, scaling up to 4 on larger hosts; `SWARMHUB_BROWSER_CPUS` overrides it), and captures H.264 video at 20 fps instead of 60. The frame rate needs a new Browser Box image; the CPU limit takes effect immediately (#todo-14230).
