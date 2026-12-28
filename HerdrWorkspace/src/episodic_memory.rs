@@ -47,14 +47,17 @@ pub(crate) const DEFAULT_BACKFILL_DAYS: i64 = 14;
 ///
 /// `bot_episodes_search_meta` holds what decides whether an episode may be shown and who it is from;
 /// queries in `search` name it. The two others hold the sizes that every stored reply adds up, under
-/// the writer lock. Created at every start and not by a numbered migration, so an older server can
+/// the writer lock. `journal_steers_by_agent` serves the look for steers that no episode holds, every ten
+/// minutes. Created at every start and not by a numbered migration, so an older server can
 /// still open the database.
 pub(crate) const INDEXES: &str =
     "CREATE INDEX IF NOT EXISTS bot_episodes_search_meta
          ON bot_episodes(id, bot_id, archived_ms, embed_state, kind, created_ms, task_origin, source_task_id);
      CREATE INDEX IF NOT EXISTS bot_episodes_sizes
          ON bot_episodes(bot_id, length(CAST(title AS BLOB)) + length(CAST(body AS BLOB)));
-     CREATE INDEX IF NOT EXISTS bot_episode_chunks_sizes ON bot_episode_chunks(bot_id, length(vector));";
+     CREATE INDEX IF NOT EXISTS bot_episode_chunks_sizes ON bot_episode_chunks(bot_id, length(vector));
+     CREATE INDEX IF NOT EXISTS journal_steers_by_agent ON journal(agent, at_ms, state)
+         WHERE kind='task' AND detail='steer';";
 
 /// Conflict-precedence rule surfaced in every `memory_search` response and pilot prompt note.
 pub(crate) const CONFLICT_RULE: &str = "Episodic memory reflects past session turns and rotation digests for this bot only. If an episodic hit conflicts with a Canonical Second Brain note (`note_context_pack`) or live system state, Canonical SB and live state ALWAYS win.";
@@ -69,6 +72,9 @@ const ENV_PILOT_BOTS: &str = "SWARMHUB_EPISODIC_PILOT_BOTS";
 pub(crate) const ENV_EMBED_URL: &str = "SWARMHUB_EPISODIC_EMBED_URL";
 pub(crate) const ENV_EMBED_MODEL: &str = "SWARMHUB_EPISODIC_EMBED_MODEL";
 pub(crate) const ENV_EMBED_QUERY_TIMEOUT_MS: &str = "SWARMHUB_EPISODIC_EMBED_QUERY_TIMEOUT_MS";
+
+/// A search that took this long says in the server's log which step the time went to.
+const SLOW_SEARCH_MS: u64 = 2_000;
 
 const STORAGE_ERR: &str = "The workspace could not use its saved history. Nothing was changed.";
 const UNKNOWN_BOT_ERR: &str = "Episodic memory is only available to a registered SwarmHub bot launch.";
@@ -435,7 +441,7 @@ pub(crate) async fn bot_command_async_with_embedder(
 
     let history_clone = history.clone();
     let key_owned = key.to_owned();
-    let (bot_id, role, context) = tokio::task::spawn_blocking(move || {
+    let (bot_id, role) = tokio::task::spawn_blocking(move || {
         history_clone.read_snapshot(|db| {
             let (bot, role) = match resolve_caller_bot(db, &key_owned)? {
                 Ok(b) => b,
@@ -444,32 +450,36 @@ pub(crate) async fn bot_command_async_with_embedder(
             if !is_pilot_bot(&bot) {
                 return Ok(Err(NOT_PILOT_ERR.to_owned()));
             }
-            let context = telemetry::context(db, &key_owned, &bot.id, ts_ms).ok();
-            Ok(Ok((bot.id, role, context)))
+            Ok(Ok((bot.id, role)))
         })
     })
     .await
     .map_err(|_| STORAGE_ERR.to_owned())?
     .map_err(|_| STORAGE_ERR.to_owned())??;
 
+    let resolve_ms = started.elapsed().as_millis() as u64;
     let mut response = search::search_for_bot(history, &bot_id, &command, emb, ts_ms).await?;
     let (text, response_chars) = response.serialize_bounded(&command)?;
+    let total_latency_ms = started.elapsed().as_millis() as u64;
+    if total_latency_ms >= SLOW_SEARCH_MS {
+        eprintln!("SwarmHub episodic memory: slow search total={total_latency_ms}ms resolve={resolve_ms}ms {}", response.meta.stages);
+    }
     telemetry::record(
-        history.clone(),
+        history,
+        key.to_owned(),
         telemetry::Event {
             ts_ms,
             bot_id,
             role,
-            context,
             mcp: command.mcp_frame_chars.is_some(),
-            total_latency_ms: started.elapsed().as_millis() as u64,
+            total_latency_ms,
             embed_latency_ms: response.meta.embed_latency_ms,
             warm: response.meta.warm,
             hit_ids: response.hits.iter().map(|hit| hit.episode_id).collect(),
             response_chars,
             fallback_reason: response.meta.degraded.first().copied(),
         },
-    ).await;
+    );
     Ok(text)
 }
 
@@ -484,6 +494,11 @@ pub(crate) fn task_delivered(db: &Connection, task: i64, detail: Option<&str>, s
     if state != "not_sent" && matches!(pilot_of_task(db, task), Ok(Some(_))) {
         embed::note_activity();
     }
+}
+
+/// A steer whose delivery a restart cut off. Whether it reached the bot is unknown, as with any unconfirmed one.
+pub(crate) fn steer_recovered(db: &Connection, task: i64) {
+    let _ = steers::sync(db, task, "unconfirmed");
 }
 
 /// The pilot bot a delivered task went to, for its own session or one of its helpers.
@@ -627,7 +642,8 @@ fn repair_cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         return Err(format!("There is no backup at {}.", backup_path.display()).into());
     }
     let mut backup = repair::open_backup(&backup_path)?;
-    let mut db = history::connection(&path)?;
+    // The server writes to the same journal all the time: wait for a turn, do not give up after one refusal.
+    let mut db = history::queued_writer(&path)?;
     if undo {
         let (restored, removed) = repair::undo(&mut db, &backup, &opts)?;
         println!("{}", json!({"restored": restored, "steers_removed": removed}));

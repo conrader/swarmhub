@@ -1,13 +1,14 @@
 //! `memory repair`: stores the person's messages of recent days that are in no turn (steers, and those
 //! that got no reply) and takes SwarmHub's launch notes out of stored episodes, reading what was said
-//! from the journal again. A short decision stored alone gets the words it answers.
+//! from the journal again. A short message stored alone gets the words it answers. The server's embedder then
+//! gives every changed episode its vectors again, the one of the person's own words included.
 //!
 //! Work goes in small batches. Every row is compared with what it should be, so a stopped run
 //! continues where it was and a finished one changes nothing. The original rows and vectors are
 //! kept in a separate file first; `--undo` puts them back.
 
 use super::{DEFAULT_MAX_BOT_STORAGE_BYTES, ingest, is_pilot_bot, steers};
-use crate::{bots, project_notes::chunker};
+use crate::{bots, history, project_notes::chunker};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path, time::{Duration, Instant}};
@@ -25,8 +26,8 @@ pub(super) struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            days: super::DEFAULT_BACKFILL_DAYS, dry_run: false, batch: 20,
-            pause: Duration::from_millis(500), max_pending: 60, patience: Duration::from_secs(20 * 60),
+            days: super::DEFAULT_BACKFILL_DAYS, dry_run: false, batch: 5,
+            pause: Duration::from_millis(250), max_pending: 60, patience: Duration::from_secs(20 * 60),
         }
     }
 }
@@ -43,7 +44,7 @@ pub(super) struct Counts {
     /// Nothing but launch notes was stored; the row is archived.
     pub(super) emptied: usize,
     pub(super) still_with_launch_notes: usize,
-    /// Short decisions that now say what they answer.
+    /// Short messages that now say what they answer.
     pub(super) context_added: usize,
     pub(super) chunks_to_embed: usize,
 }
@@ -55,6 +56,20 @@ pub(super) struct Report {
     pub(super) bots: BTreeMap<String, Counts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) stopped: Option<&'static str>,
+}
+
+const BUSY: &str = "The workspace stayed busy with other work. Run the same command again later.";
+
+/// The connection already waits for its turn (`history::queued_writer`); this tries a few turns. `None`: every
+/// one was refused.
+fn patiently<T>(pause: Duration, mut work: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<Option<T>> {
+    for _ in 0..4 {
+        match work() {
+            Err(error) if history::is_busy_or_locked(&error) => std::thread::sleep(pause),
+            done => return done.map(Some),
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
@@ -201,6 +216,27 @@ fn wait_for_embedder(db: &Connection, opts: &Options) -> rusqlite::Result<bool> 
     Ok(true)
 }
 
+/// An episode and its new kind, title and body. `None`: nothing was said in it.
+type Change = (i64, Option<(String, String, String)>);
+
+/// One short transaction for a few rows.
+fn apply(db: &mut Connection, changes: &[Change], now_ms: i64) -> rusqlite::Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for (id, change) in changes {
+        match change {
+            Some((kind, title, body)) => {
+                write_text(&tx, *id, title, body, &ingest::episode_body_hash(kind, title, body), "pending")?;
+            }
+            None => {
+                tx.execute("UPDATE bot_episodes SET archived_ms=?2 WHERE id=?1", params![id, now_ms])?;
+                // The backup holds its vectors; left here they count as searchable.
+                tx.execute("DELETE FROM bot_episode_chunks WHERE episode_id=?1", [id])?;
+            }
+        }
+    }
+    tx.commit()
+}
+
 pub(super) fn run(
     db: &mut Connection, mut backup: Option<&mut Connection>, now_ms: i64, opts: &Options,
 ) -> Result<Report, Box<dyn std::error::Error>> {
@@ -225,9 +261,14 @@ pub(super) fn run(
             let Some(counts) = report.bots.get_mut(&bot.name).filter(|_| is_pilot_bot(&bot)) else { continue };
             if let Some(backup) = backup.as_deref_mut().filter(|_| !opts.dry_run) {
                 backup.execute("INSERT OR IGNORE INTO steers VALUES(?1)", [id])?;
-                if steers::store(db, id, DEFAULT_MAX_BOT_STORAGE_BYTES)?.is_none() {
+                let stored = patiently(opts.pause, || steers::store(db, id, DEFAULT_MAX_BOT_STORAGE_BYTES));
+                if !matches!(stored, Ok(Some(Some(_)))) {
                     // Not stored by this command, so an undo must not remove what the server stores later.
                     backup.execute("DELETE FROM steers WHERE journal_id=?1", [id])?;
+                    if stored?.is_none() {
+                        report.stopped = Some(BUSY);
+                        return Ok(report);
+                    }
                     continue;
                 }
                 changed = true;
@@ -264,7 +305,7 @@ pub(super) fn run(
             after = last.id;
             let counts = report.bots.get_mut(&bot.name).expect("pilot");
             counts.episodes_checked += part.len();
-            let mut changes = Vec::new();
+            let mut changes: Vec<Change> = Vec::new();
             for ep in &part {
                 let has_notes = noted(&ep.title, &ep.body);
                 if !has_notes && !(ep.own && steers::lacks_context(&ep.body)) {
@@ -294,20 +335,10 @@ pub(super) fn run(
             }
             let Some(backup) = backup.as_deref_mut().filter(|_| !opts.dry_run && !changes.is_empty()) else { continue };
             keep_original(db, backup, &changes.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            for (id, change) in &changes {
-                match change {
-                    Some((kind, title, body)) => {
-                        write_text(&tx, *id, title, body, &ingest::episode_body_hash(kind, title, body), "pending")?;
-                    }
-                    None => {
-                        tx.execute("UPDATE bot_episodes SET archived_ms=?2 WHERE id=?1", params![id, now_ms])?;
-                        // The backup holds its vectors; left here they count as searchable.
-                        tx.execute("DELETE FROM bot_episode_chunks WHERE episode_id=?1", [id])?;
-                    }
-                }
+            if patiently(opts.pause, || apply(db, &changes, now_ms))?.is_none() {
+                report.stopped = Some(BUSY);
+                return Ok(report);
             }
-            tx.commit()?;
             std::thread::sleep(opts.pause);
             if !wait_for_embedder(db, opts)? {
                 report.stopped = Some("The embedder is not working through its queue. Run the same command again later.");

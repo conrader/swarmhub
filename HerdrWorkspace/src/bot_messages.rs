@@ -174,6 +174,9 @@ impl SteerClaim {
             )?;
         }
         tx.commit()?;
+        if changed == 1 {
+            crate::episodic_memory::task_delivered(&db, self.task, Some("steer"), "not_sent");
+        }
         Ok(())
     }
 
@@ -257,6 +260,9 @@ impl SteerClaim {
             self.show(&tx, raw)?;
         }
         tx.commit()?;
+        if changed == 1 {
+            crate::episodic_memory::task_delivered(&db, self.task, Some("steer"), "start_not_observed");
+        }
         drop(db);
         if changed == 1 {
             crate::fast_desk::steer_accepted(history, self.task);

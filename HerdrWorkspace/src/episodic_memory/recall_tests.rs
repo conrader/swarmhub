@@ -1,7 +1,7 @@
 //! What `memory_search` puts first, the person's messages that got no reply, and what a search reads.
-use super::tests::{insert_bot, insert_launch, insert_reply, temp_history};
+use super::tests::{embed_test_lock, insert_bot, insert_launch, insert_reply, temp_history, wait_for_events};
 use super::*;
-use crate::project_notes::embedder::encode_f16_le;
+use crate::project_notes::embedder::{EmbedFuture, Embedder, encode_f16_le};
 use rusqlite::params;
 
 const T0: i64 = 1_798_000_000_000;
@@ -91,7 +91,7 @@ fn a_short_message_from_the_person_passes_long_reports_and_check_ins() {
 }
 
 #[test]
-fn what_the_person_decided_right_after_an_answer_comes_before_it() {
+fn a_decision_right_after_an_answer_moves_up_only_when_the_search_found_it() {
     let (_dir, history) = temp_history();
     let db = history.db().unwrap();
     let (bot, agent) = ("recall-after", "leon-after");
@@ -100,12 +100,19 @@ fn what_the_person_decided_right_after_an_answer_comes_before_it() {
     let answer = turn(&db, bot, "user", "How do WhatsApp messages reach me while I work?",
         "WhatsApp messages wait in the queue until your turn ends.", T0, [1.0, 0.0]);
     steer(&db, bot, agent, "The invoice is in the folder.", T0 + 2 * MIN, away);
-    // The search finds neither its words nor its meaning.
     let decision = steer(&db, bot, agent, "No, always as steer.", T0 + 9 * MIN, away);
+    // Within the hour, short and full of decision words, but about something else.
+    steer(&db, bot, agent, "Stop, not on the old printer!", T0 + 20 * MIN, away);
     steer(&db, bot, agent, "Never before nine in the morning.", T0 + 300 * MIN, away);
-    let hits = find(&db, bot, "Do WhatsApp messages interrupt my work or wait in the queue?", T0 + 2 * DAY);
+    let query = "Do WhatsApp messages interrupt my work or wait in the queue?";
+    let hits = find(&db, bot, query, T0 + 2 * DAY);
+    assert_eq!(ids(&hits), [answer], "neither words nor meaning lead to the others, so they stay out");
+
+    // The search finds the decision itself, below the answer: now it goes above it.
+    db.execute("UPDATE bot_episode_chunks SET vector=?2 WHERE episode_id=?1", params![decision, encode_f16_le(&[0.6, 0.8])]).unwrap();
+    let hits = find(&db, bot, query, T0 + 2 * DAY);
     assert_eq!(ids(&hits), [decision, answer], "the decision, the answer it changed, and nothing else");
-    assert_eq!((hits[0].evidence, hits[1].evidence), ("later_decision", "hybrid"));
+    assert_eq!((hits[0].evidence, hits[1].evidence), ("semantic", "hybrid"));
     assert!(hits[0].score > hits[1].score);
 
     // The filter for digests asks for no messages.
@@ -237,6 +244,12 @@ fn stored_replies_and_the_look_for_unanswered_messages_read_no_whole_table() {
     assert!(sizes.contains("USING COVERING INDEX bot_episode_chunks_sizes (bot_id=?)"), "{sizes}");
     let unanswered = plan(steers::UNANSWERED_SQL, &[&"a", &0_i64, &1_i64]);
     assert!(unanswered.contains("INDEX todo_person_activity (agent=? AND at_ms>? AND at_ms<?)"), "{unanswered}");
+    let steers = plan(steers::STEERS_SQL, &[&"a", &0_i64, &1_i64]);
+    assert!(steers.contains("INDEX journal_steers_by_agent (agent=? AND at_ms>?)"), "{steers}");
+    let own_words = plan(search::WITHOUT_OWN_WORDS_SQL, &[&9_i64, &embed::OWN_WORDS_CHUNK, &40_i64]);
+    assert!(own_words.contains("USING COVERING INDEX bot_episodes_search_meta (id<?)") && !own_words.contains("TEMP B-TREE"), "{own_words}");
+    let turns = plan(telemetry::CONTEXT_SQL, &[&"key", &"b", &1_i64]);
+    assert!(turns.contains("journal_session_task_times (core_id=? AND address=? AND created_ms=? AND at_ms>? AND at_ms<?)"), "{turns}");
     // An older database gets the indexes at the next start, without a new version.
     db.execute_batch("DROP INDEX bot_episodes_search_meta; DROP INDEX bot_episodes_sizes; DROP INDEX bot_episode_chunks_sizes;").unwrap();
     history::migrate(&db, None).unwrap();
@@ -252,4 +265,136 @@ fn the_pilot_stays_with_its_five_bots() {
     for name in ["Jarvis", "Infra", "Admin", "Comms"] {
         assert!(!is_pilot_bot_with_config("id", name, "agent-1", None), "{name}");
     }
+}
+
+#[test]
+fn every_short_message_is_stored_with_what_it_answers() {
+    let (_dir, history) = temp_history();
+    let db = history.db().unwrap();
+    let (bot, agent) = ("recall-short-steer", "leon-short-steer");
+    insert_bot(&db, bot, "Leon", agent);
+    let asked = insert_launch(&db, "brochure", "c", "a", 1, agent, "Prepare the brochure.", T0);
+    let said = "The brochure is laid out. I still need photographs for the cover.";
+    insert_reply(&db, "brochure", "c", "a", 1, agent, said, T0 + MIN, Some(asked));
+    let store = |text: &str, at_ms: i64| {
+        let journal = task(&db, "a", agent, Some("steer"), text, at_ms);
+        task_delivered(&db, journal, Some("steer"), "sent");
+        own_episode(&db, journal).expect("stored")
+    };
+    // None of these holds a decision word.
+    for (n, text) in ["Take the ones from the summer folder", "Weź te z folderu letniego", "the blue one"].into_iter().enumerate() {
+        assert!(!ranking::is_decision(text), "{text}");
+        let id = store(text, T0 + (2 + n as i64) * MIN);
+        assert_eq!(body(&db, id), format!("Request:\n{text}\n\nAnswering:\n{said}"));
+    }
+    let long = "The delivery to the warehouse has to be planned again. ".repeat(6);
+    let id = store(long.trim(), T0 + 9 * MIN);
+    assert_eq!(body(&db, id), format!("Request:\n{}", long.trim()), "a longer message explains itself");
+
+    // Its own words do not name the subject; what it answers does.
+    let cmd = SearchCommand::parse_mcp(&json!({"query": "photographs for the brochure cover"})).unwrap();
+    let hits = search::search_sync_on_db(&db, bot, &cmd, None, T0 + DAY).unwrap();
+    assert!(hits.iter().any(|hit| hit.snippet.contains("summer folder")), "{hits:?}");
+}
+
+/// A text means `[1, 0]` as far as its words are about the harbour, so a long text dilutes it.
+struct Harbour;
+
+impl Embedder for Harbour {
+    fn model(&self) -> &str { "harbour" }
+
+    fn embed_batch<'a>(&'a self, texts: &'a [String], _: bool) -> EmbedFuture<'a> {
+        Box::pin(async move {
+            Ok(texts.iter().map(|text| {
+                let all = text.split_whitespace().count().max(1) as f32;
+                let share = text.matches("harbour").count() as f32 / all;
+                vec![share, (1.0 - share * share).max(0.0).sqrt()]
+            }).collect())
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_persons_own_words_have_a_vector_beside_a_long_reply() {
+    let _serial = embed_test_lock().lock().await;
+    let (_dir, history) = temp_history();
+    let bot = "recall-own-words";
+    let request = "Meet at the harbour, harbour gate";
+    let (turn, report, whole) = {
+        let db = history.db().unwrap();
+        insert_bot(&db, bot, "Leon", "leon-own-words");
+        let add = |origin: &str, body: &str, at_ms: i64| ingest::insert_episode(&db, bot, "turn_pair", None, None, Some(origin),
+            at_ms, None, "Meeting", body, CAP).unwrap().unwrap();
+        let reply = "Some unrelated sentence of a report. ".repeat(60);
+        (add("user", &format!("Request:\n{request}\n\nReply:\n{reply}"), T0),
+            add("system", &format!("Request:\n{request} again\n\nReply:\n{reply}"), T0 + 1),
+            add("user", "Lunch is at noon today.", T0 + 2))
+    };
+    while embed::drain_one_batch(&history, &Harbour, 6, CAP).await.unwrap().has_more {}
+    let own = |id: i64| -> Option<(i64, i64)> {
+        history.db().unwrap().query_row("SELECT max(byte_start), max(byte_end) FROM bot_episode_chunks WHERE episode_id=?1 AND chunk_index=?2",
+            params![id, embed::OWN_WORDS_CHUNK], |r| Ok(r.get::<_, Option<i64>>(0)?.zip(r.get::<_, Option<i64>>(1)?))).unwrap()
+    };
+    let (start, end) = own(turn).expect("a vector of the request");
+    assert_eq!(&body(&history.db().unwrap(), turn)[start as usize..end as usize], request);
+    assert_eq!((own(report), own(whole)), (None, None), "not for a report, and not twice for the same text");
+
+    let cmd = SearchCommand::parse_mcp(&json!({"query": "where shall we see each other"})).unwrap();
+    let look = || ids(&search::search_sync_on_db(&history.db().unwrap(), bot, &cmd, Some(&[1.0, 0.0]), T0 + DAY).unwrap());
+    assert_eq!(look(), [turn]);
+
+    // As an earlier version left it: the long reply hides the request.
+    let vectors = || -> Vec<(i64, Vec<u8>)> {
+        history.db().unwrap().prepare("SELECT chunk_index, vector FROM bot_episode_chunks WHERE episode_id=?1 ORDER BY chunk_index")
+            .unwrap().query_map([turn], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let complete = vectors();
+    history.db().unwrap().execute("DELETE FROM bot_episode_chunks WHERE chunk_index=?1", [embed::OWN_WORDS_CHUNK]).unwrap();
+    search::invalidate_bot_cache(bot);
+    assert!(look().is_empty());
+
+    // No room: the vector is left out, and no episode goes for it.
+    let used = ingest::bot_storage_bytes(&history.db().unwrap(), bot).unwrap();
+    let (stats, _) = embed::drain_own_words(&history, &Harbour, i64::MAX, 4, used).await.unwrap();
+    assert_eq!((stats.chunks_embedded, own(turn)), (0, None));
+    let (stats, next) = embed::drain_own_words(&history, &Harbour, i64::MAX, 4, CAP).await.unwrap();
+    assert_eq!(stats.chunks_embedded, 1);
+    assert_eq!(vectors(), complete, "beside the others, which stay");
+    assert_eq!(look(), [turn], "in the resident index too");
+    let (stats, next) = embed::drain_own_words(&history, &Harbour, next.expect("looked at some"), 4, CAP).await.unwrap();
+    assert_eq!((stats.chunks_embedded, next), (0, None), "done");
+    let left: i64 = history.db().unwrap().query_row("SELECT count(*) FROM bot_episodes WHERE embed_state='embedded'", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 3);
+}
+
+#[test]
+fn a_search_answers_while_the_writer_is_held() {
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let _serial = runtime.block_on(embed_test_lock().lock());
+    let (_dir, history) = temp_history();
+    let id = {
+        let db = history.db().unwrap();
+        insert_bot(&db, "recall-writer", "Leon", "leon-writer");
+        insert_launch(&db, "writer", "c", "a", 1, "leon-writer", "hi", history::now() - MIN);
+        turn(&db, "recall-writer", "user", "Where is the ladder?", "The ladder is in the shed.", history::now() - MIN, [1.0, 0.0])
+    };
+    let cmd = SearchCommand::parse_mcp(&json!({"query": "ladder"})).unwrap();
+    // Both locks at once: the mutex of the server's writer and SQLite's own.
+    let writer = history.db().unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    let answer = runtime.block_on(bot_command_async_with_embedder(&history, "writer", cmd, Some(&Harbour))).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(answer.contains("in the shed"));
+    let count = || -> i64 {
+        history.read_snapshot(|db| db.query_row("SELECT count(*) FROM bot_episode_search_events", [], |r| r.get(0))).unwrap()
+    };
+    assert_eq!(count(), 0, "the log waits, the bot does not");
+    writer.execute_batch("COMMIT").unwrap();
+    drop(writer);
+    wait_for_events(&history, 1);
+    let (turns, seen): (i64, i64) = history.read_snapshot(|db| db.query_row(
+        "SELECT (SELECT turn FROM bot_episode_search_events), (SELECT last_accessed_ms > created_ms FROM bot_episodes WHERE id=?1)",
+        [id], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
+    assert_eq!((turns, seen), (1, 1));
 }

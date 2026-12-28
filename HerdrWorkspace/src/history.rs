@@ -358,11 +358,11 @@ impl History {
              )",
             [],
         )?;
-        tx.execute(
+        let interrupted: Vec<(i64, bool)> = tx.prepare(
             "UPDATE journal SET state = 'unconfirmed' WHERE state = 'pending'
-               AND NOT EXISTS (SELECT 1 FROM person_pending WHERE task = journal.id AND state = 'pending')",
-            [],
-        )?;
+               AND NOT EXISTS (SELECT 1 FROM person_pending WHERE task = journal.id AND state = 'pending')
+             RETURNING id, kind = 'task' AND detail IS 'steer'",
+        )?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         tx.execute(
             "UPDATE person_pending SET state=CASE WHEN EXISTS (
                  SELECT 1 FROM journal WHERE id=person_pending.task AND state='sent'
@@ -372,6 +372,10 @@ impl History {
         )?;
         reconcile_stale_active_tasks(&tx)?;
         tx.commit()?;
+        // These steers get no `finish_state` any more, so this is where memory hears of them.
+        for (id, _) in interrupted.into_iter().filter(|(_, steer)| *steer) {
+            crate::episodic_memory::steer_recovered(&db, id);
+        }
         db.execute(
             "UPDATE group_deliveries SET state = 'unconfirmed' WHERE state = 'pending'",
             [],
@@ -1893,7 +1897,7 @@ pub(crate) fn queued_writer(path: &Path) -> rusqlite::Result<Connection> {
 
 const PUBLISH_ARTIFACT_RETRY_BUDGET: Duration = Duration::from_secs(20);
 
-fn is_busy_or_locked(err: &rusqlite::Error) -> bool {
+pub(crate) fn is_busy_or_locked(err: &rusqlite::Error) -> bool {
     matches!(
         err.sqlite_error_code(),
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)

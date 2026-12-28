@@ -149,7 +149,8 @@ fn repair_cleans_old_rows_backfills_steers_continues_and_can_be_undone() {
         assert_eq!((old.0, old.1, old.2), (new.0, new.1, new.2), "who and when stay");
         assert!(new.3.contains("about the garden.") && !new.3.contains("obsolete") && new.4 == "pending");
     }
-    assert_eq!((found(&db, "obsolete"), found(&db, "garden"), found(&db, "roses")), (0, 3, 1));
+    // The short steer now says what it answers, which was about the garden too.
+    assert_eq!((found(&db, "obsolete"), found(&db, "garden"), found(&db, "roses")), (0, 4, 1));
 
     let none = repair::run(&mut db, Some(&mut backup), now, &options(false)).unwrap();
     assert_eq!((none.bots["Leon"].steers_stored, none.bots["Leon"].cleaned), (0, 0));
@@ -290,4 +291,119 @@ fn the_model_is_loaded_ahead_but_not_hammered() {
 #[ignore = "takes a minute"]
 async fn mem1_search_latency_beside_indexing() {
     super::bench::run().await;
+}
+
+#[test]
+fn a_steer_cut_off_by_a_restart_is_stored_and_stays_one_episode() {
+    let (dir, history) = setup();
+    let id = {
+        let db = history.db().unwrap();
+        insert_launch(&db, "r1", "c", "a", 1, "leon-1", "Prepare the weekly plan.", T0);
+        // Written to the journal, and then the server stopped before it knew whether the bot got it.
+        steer(&db, "a", "leon-1", "Bring the new layout to the tablet app as well", "pending", T0 + 10)
+    };
+    drop(history);
+    let history = History::open_at(&dir.path().join("data")).unwrap();
+    let db = history.db().unwrap();
+    let state: String = db.query_row("SELECT state FROM journal WHERE id=?1", [id], |r| r.get(0)).unwrap();
+    assert_eq!(state, "unconfirmed");
+    let rows = episodes(&db);
+    assert_eq!((rows.len(), rows[0].1, rows[0].2), (1, Some(id), T0 + 10));
+
+    // Confirmed later, by whatever way: still one.
+    for state in ["start_not_observed", "sent"] {
+        db.execute("UPDATE journal SET state=?2 WHERE id=?1", params![id, state]).unwrap();
+        task_delivered(&db, id, Some("steer"), state);
+        assert_eq!(episodes(&db), rows);
+    }
+    let reply = insert_reply(&db, "r1", "c", "a", 1, "leon-1", "The tablet app has the new layout now.", T0 + 70, Some(id));
+    ingest::ingest_journal_reply_by_id(&db, reply).unwrap();
+    let rows = episodes(&db);
+    assert!(rows.len() == 1 && rows[0].1 == Some(reply) && rows[0].3.contains("Bring the new layout"), "{rows:?}");
+}
+
+#[test]
+fn the_regular_look_finds_steers_in_every_state_but_not_sent() {
+    let (_dir, history) = setup();
+    let now = history::now();
+    let min = 60_000;
+    let (expected, late) = {
+        let db = history.db().unwrap();
+        insert_launch(&db, "s1", "c", "a", 1, "leon-1", "Prepare the weekly plan.", now - 90 * min);
+        // Its state was changed without `task_delivered`.
+        let add = |text: &str, state: &str, age: i64| steer(&db, "a", "leon-1", text, state, now - age * min);
+        let expected = vec![add("Add the tablet pages", "unconfirmed", 80), add("Add the phone pages", "start_not_observed", 70),
+            add("Add the watch pages", "sent", 60), add("Add the desktop pages", "pending", 50)];
+        add("Never arrived there", "not_sent", 40);
+        let late = add("Still on its way there", "pending", 1);
+        steer(&db, "b", "other-1", "To a bot outside the pilot", "unconfirmed", now - 30 * min);
+        assert_eq!(steers::missed(&db, now, 2).unwrap(), expected);
+        assert!(steers::unanswered(&db, now, 2).unwrap().iter().all(|id| !expected.contains(id)));
+        (expected, late)
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for _ in 0..2 {
+        runtime.block_on(embed::store_missed(&history, 2));
+        let db = history.db().unwrap();
+        let stored: Vec<i64> = episodes(&db).iter().filter_map(|row| row.1).filter(|id| expected.contains(id) || *id == late).collect();
+        assert_eq!(stored, expected, "each one once");
+        assert!(steers::missed(&db, now, 2).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn repair_gives_every_short_message_what_it_answers() {
+    let (dir, history) = setup();
+    let mut db = history.db().unwrap();
+    let answer = "The tent for the summer party can be white or green.";
+    let task = insert_launch(&db, "p1", "c", "p1", 1, "leon-1", "Find a tent for the party.", T0);
+    insert_reply(&db, "p1", "c", "p1", 1, "leon-1", answer, T0 + 10, Some(task));
+    let short = steer(&db, "p1", "leon-1", "take the green tent", "sent", T0 + 20);
+    // As the earlier version stored it: no decision word, so no context.
+    ingest::insert_message(&db, "bot-leon", Some(short), short, T0 + 20, Some("p1"), "take the green tent",
+        "Request:\ntake the green tent", 1 << 20, false).unwrap().unwrap();
+    let before = episodes(&db);
+    let mut backup = repair::open_backup(&dir.path().join("backup.sqlite3")).unwrap();
+    let now = T0 + 60_000;
+    let mut run = |db: &mut Connection| repair::run(db, Some(&mut backup), now, &options(false)).unwrap().bots["Leon"].context_added;
+    assert_eq!(run(&mut *db), 1);
+    let after = episodes(&db);
+    assert_eq!(after[0].3, format!("Request:\ntake the green tent\n\nAnswering:\n{answer}"));
+    assert_eq!((after[0].0, after[0].1, after[0].4.as_str()), (before[0].0, Some(short), "pending"), "the same row, to be embedded again");
+    assert_eq!(run(&mut *db), 0, "a second run changes nothing");
+    assert_eq!(repair::undo(&mut db, &backup, &options(false)).unwrap(), (1, 0));
+    assert_eq!(episodes(&db), before);
+}
+
+#[test]
+fn repair_stops_cleanly_while_another_process_writes() {
+    let (dir, history) = setup();
+    let id = steer(&history.db().unwrap(), "a", "leon-1", "Water the roses first.", "unconfirmed", T0);
+    let mut own = history::connect(history.file(), Duration::from_millis(1)).unwrap();
+    let mut backup = repair::open_backup(&dir.path().join("backup.sqlite3")).unwrap();
+    let marked = |backup: &Connection| -> i64 { backup.query_row("SELECT count(*) FROM steers", [], |r| r.get(0)).unwrap() };
+    let writer = history.db().unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let report = repair::run(&mut own, Some(&mut backup), T0 + 60_000, &options(false)).unwrap();
+    assert!(report.stopped.is_some());
+    assert_eq!((report.bots["Leon"].steers_stored, marked(&backup)), (0, 0), "an undo must not take what it did not store");
+    writer.execute_batch("COMMIT").unwrap();
+    let report = repair::run(&mut own, Some(&mut backup), T0 + 60_000, &options(false)).unwrap();
+    assert_eq!((report.stopped, report.bots["Leon"].steers_stored, marked(&backup)), (None, 1, 1));
+    assert_eq!(episodes(&writer)[0].1, Some(id));
+}
+
+#[test]
+fn the_backfill_of_the_running_server_stores_what_is_missing_once() {
+    let (_dir, history) = setup();
+    {
+        let db = history.db().unwrap();
+        for n in 0..20 {
+            let task = insert_launch(&db, &format!("b{n}"), "c", &format!("b{n}"), 1, "leon-1", &format!("Question {n}?"), T0 + n);
+            insert_reply(&db, &format!("b{n}"), "c", &format!("b{n}"), 1, "leon-1", &format!("The answer to question {n} is long enough."), T0 + 50 + n, Some(task));
+        }
+        insert_reply(&db, "o1", "c", "o", 1, "other-1", "A bot outside the pilot answers this.", T0 + 99, None);
+    }
+    assert_eq!(ingest::backfill_beside_requests(&history, T0 + 1000, 14).unwrap(), 20);
+    assert_eq!(ingest::backfill_beside_requests(&history, T0 + 1000, 14).unwrap(), 0);
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Makes `memory_search` find short instructions and buried decisions. Every short message is stored with what the bot said before it, not only one with a word such as "yes" or "no", and the person's own words get a vector of their own beside a long reply. A later decision moves above an answer only when the search itself found it. The server adds the new vectors to older episodes by itself; `memory repair` adds the missing context to older short messages (#todo-7192).
+- Takes the search log out of the time a bot waits for `memory_search`. Counting the turns of a session read more of the database than the search did. A search that still takes over 2 seconds says in the server's log which step the time went to. The backfill at a start and `memory repair` now write in small steps, and repair waits for its turn instead of ending with an error (#todo-7192).
+- Stores messages sent into a running turn whose delivery was never confirmed, such as one cut off by a server restart. The look for missed messages every ten minutes now covers them (#todo-7192).
+
 ## 0.8.262 (build 294)
 
 Server 0.2.183 · iOS 0.8.262 (build 29).

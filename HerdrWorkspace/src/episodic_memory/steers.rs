@@ -4,9 +4,10 @@
 //! gets its own episode (keyed by its journal id, dated when it was sent) unless a stored turn already
 //! holds it.
 //!
-//! "Yes, buy it" says nothing alone. A short decision is stored with what the bot said before it.
+//! "Yes, buy it" says nothing alone, and neither does "use the ones from the scenes". Every short message is
+//! stored with what the bot said before it.
 
-use super::{DEFAULT_MAX_BOT_STORAGE_BYTES, ingest, is_feature_enabled, is_pilot_bot, ranking, search};
+use super::{DEFAULT_MAX_BOT_STORAGE_BYTES, ingest, is_feature_enabled, is_pilot_bot, ranking::{self, Voice}, search};
 use crate::bots::{self, Bot, Who};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -19,6 +20,8 @@ const CONTEXT_MAX_AGE_MS: i64 = 24 * 60 * 60_000;
 /// How long an ordinary message waits for its reply before it is stored alone. A reply that comes
 /// later takes its place (`drop_covered`).
 pub(super) const REPLY_WAIT_MS: i64 = 30 * 60_000;
+/// A steer whose delivery is still open after this long gets no answer about it any more.
+const DELIVERY_WAIT_MS: i64 = 10 * 60_000;
 /// So much of an ordinary message proves that a turn holds it: turns clip long requests.
 const PROOF_CHARS: usize = 200;
 const CONTEXT_LEAD: &str = "\n\nAnswering:\n";
@@ -89,8 +92,8 @@ fn covered(db: &Connection, id: i64, message: &Message) -> rusqlite::Result<bool
     Ok(false)
 }
 
-/// What a message answers: the words the person quoted, or for a decision what the bot last said.
-fn answered(db: &Connection, id: i64, decision: bool) -> rusqlite::Result<Option<String>> {
+/// What a message answers: the words the person quoted, or for a short one what the bot last said.
+fn answered(db: &Connection, id: i64, short: bool) -> rusqlite::Result<Option<String>> {
     let row: Option<(String, i64, Option<String>)> = db.query_row(
         "SELECT agent, at_ms, nullif(reply_excerpt,'') FROM journal WHERE id=?1",
         [id],
@@ -98,7 +101,7 @@ fn answered(db: &Connection, id: i64, decision: bool) -> rusqlite::Result<Option
     ).optional()?;
     let Some((agent, at_ms, quoted)) = row else { return Ok(None) };
     let mut said = quoted;
-    if said.is_none() && decision {
+    if said.is_none() && short {
         // By agent and not by session: an approval often opens a new session, hours after the question.
         // The first condition on `kind` is the one of the index `journal_conversation_by_agent`.
         let mut stmt = db.prepare_cached(
@@ -120,15 +123,17 @@ fn answered(db: &Connection, id: i64, decision: bool) -> rusqlite::Result<Option
 /// Title and body of the episode of one message whose cleaned text is `text`.
 pub(super) fn episode(db: &Connection, id: i64, text: &str) -> rusqlite::Result<(String, String)> {
     let mut body = format!("Request:\n{text}");
-    if let Some(context) = answered(db, id, is_short_decision(text))? {
+    if let Some(context) = answered(db, id, is_short(text))? {
         body.push_str(CONTEXT_LEAD);
         body.push_str(&context);
     }
     Ok((ingest::extract_title(text, ""), body))
 }
 
-fn is_short_decision(text: &str) -> bool {
-    text.chars().count() <= SHORT_CHARS && ranking::is_decision(text)
+/// Whether a message is too short to name its subject. The words in it do not matter: an instruction needs
+/// no "yes" or "no" to depend on what was said before.
+fn is_short(text: &str) -> bool {
+    !text.is_empty() && text.chars().count() <= SHORT_CHARS
 }
 
 /// What the person said in a stored episode, without the reply and without what it answers.
@@ -141,9 +146,18 @@ pub(super) fn said(body: &str) -> &str {
     said.split_once(CONTEXT_LEAD).map_or(said, |(said, _)| said).trim()
 }
 
-/// Whether a stored message is a short decision that should say what it answers, and does not.
+/// Whether a stored message is a short one that should say what it answers, and does not.
 pub(super) fn lacks_context(body: &str) -> bool {
-    !body.contains(CONTEXT_LEAD) && is_short_decision(said(body))
+    !body.contains(CONTEXT_LEAD) && is_short(said(body))
+}
+
+/// The person's own words in an episode that holds more than them: a reply, or what they answer. They get a
+/// vector of their own, because two sentences do not show in the vector of a long reply. `None`: not from
+/// the person, too short to mean anything alone, or the episode is nothing but these words.
+pub(super) fn own_words(voice: Voice, body: &str) -> Option<&str> {
+    let said = said(body);
+    let all = body.strip_prefix("Request:\n").unwrap_or(body).trim();
+    (voice.is_person() && said != all && said.chars().count() >= MIN_ALONE_CHARS).then_some(said)
 }
 
 fn has_own_episode(db: &Connection, id: i64) -> rusqlite::Result<bool> {
@@ -180,10 +194,10 @@ fn unstored(db: &Connection, id: i64) -> rusqlite::Result<Option<(Message, Strin
         return Ok(None);
     }
     let (title, body) = episode(db, id, &message.text)?;
-    // "ok" to nothing we know of. A steer is kept whatever it says.
-    if !message.steer
-        && ((!body.contains(CONTEXT_LEAD) && message.text.chars().count() < MIN_ALONE_CHARS)
-            || ingest::is_stored_text(db, &message.bot.id, &title, &body)?)
+    // "thanks", or "ok" to nothing we know of. A steer is kept whatever it says.
+    let says_enough = message.text.chars().count() >= MIN_ALONE_CHARS
+        || (body.contains(CONTEXT_LEAD) && ranking::is_decision(&message.text));
+    if !message.steer && (!says_enough || ingest::is_stored_text(db, &message.bot.id, &title, &body)?)
     {
         return Ok(None);
     }
@@ -221,6 +235,30 @@ pub(super) fn unanswered(db: &Connection, now_ms: i64, days: i64) -> rusqlite::R
     }
     Ok(found)
 }
+
+/// Steers to pilot bots from the last `days` that are in no episode. The server learns of most deliveries as they
+/// happen (`sync`); this finds those whose state changed another way, such as at a restart.
+pub(super) fn missed(db: &Connection, now_ms: i64, days: i64) -> rusqlite::Result<Vec<i64>> {
+    let mut found = Vec::new();
+    for bot in bots::all(db)?.iter().filter(|bot| is_pilot_bot(bot)) {
+        let sent: Vec<i64> = db.prepare_cached(STEERS_SQL)?
+            .query_map(params![bot.agent_name, now_ms.saturating_sub(days.saturating_mul(86_400_000)), now_ms - DELIVERY_WAIT_MS],
+                |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for id in sent {
+            if missing(db, id)?.is_some() {
+                found.push(id);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether a steer reached the bot is often never confirmed, so every state but `not_sent` counts. Served by the
+/// index `journal_steers_by_agent` (`super::INDEXES`).
+pub(super) const STEERS_SQL: &str = "SELECT id FROM journal
+  WHERE agent=?1 AND kind='task' AND detail='steer' AND at_ms>=?2
+    AND state!='not_sent' AND (state!='pending' OR at_ms<?3)
+  ORDER BY at_ms";
 
 /// Served by the index `todo_person_activity`: the journal holds every bot's tasks and replies.
 pub(super) const UNANSWERED_SQL: &str = "SELECT id FROM journal

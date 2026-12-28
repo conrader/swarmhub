@@ -12,7 +12,7 @@
 use super::{
     DEFAULT_BACKFILL_DAYS, DEFAULT_MAX_BOT_STORAGE_BYTES, DEFAULT_RETENTION_DAYS, ENV_EMBED_MODEL,
     ENV_EMBED_QUERY_TIMEOUT_MS, ENV_EMBED_URL, ingest, is_allowed_local_or_tailscale_url,
-    is_feature_enabled, search, steers,
+    is_feature_enabled, ranking::Voice, search, steers,
 };
 use crate::{
     history::{self, History},
@@ -49,6 +49,12 @@ pub(crate) const DEFAULT_BATCH_CHUNKS: usize = 4;
 pub(crate) const MAX_BATCH_CHUNKS: usize = 6;
 pub(crate) const MAX_BATCH_CHARS: usize = 6_000;
 pub(crate) const MIN_WARM_FLUSH_CHUNKS: usize = 12;
+/// `chunk_index` of the vector of the person's own words (`steers::own_words`). It stands beside the vectors of
+/// the whole episode, and the best of them counts. A row and not a column: whatever deletes, backs up, caps or
+/// loads the vectors of an episode covers it, and an older server can read it.
+pub(crate) const OWN_WORDS_CHUNK: i64 = -1;
+/// How many older episodes without such a vector are looked at for one batch.
+const OWN_WORDS_LOOK: i64 = 40;
 pub(crate) const EPISODIC_INDEX_EMBED_TIMEOUT: Duration = Duration::from_secs(20);
 /// Enforce the per-bot `<= 32 MiB` storage cap every N committed embed batches per bot (and at
 /// drain completion) rather than scanning all episodes inside every 4-chunk write transaction.
@@ -309,7 +315,7 @@ pub(crate) fn configured_embedder() -> Option<&'static HttpEmbedder> {
 struct PreparedChunk {
     episode_id: i64,
     bot_id: String,
-    chunk_index: usize,
+    chunk_index: i64,
     byte_start: usize,
     byte_end: usize,
     embed_text: String,
@@ -327,6 +333,41 @@ pub(crate) struct DrainStats {
     pub(crate) embed_error: Option<EmbedError>,
 }
 
+/// The chunk of the person's own words, when the episode holds more than them.
+fn own_words_chunk(episode_id: i64, bot_id: &str, voice: Voice, body: &str, model: &str) -> Option<PreparedChunk> {
+    let said = steers::own_words(voice, body)?;
+    let byte_start = said.as_ptr() as usize - body.as_ptr() as usize;
+    Some(PreparedChunk {
+        episode_id,
+        bot_id: bot_id.to_owned(),
+        chunk_index: OWN_WORDS_CHUNK,
+        byte_start,
+        byte_end: byte_start + said.len(),
+        embed_text: said.to_owned(),
+        input_hash: chunker::chunk_input_hash(model, said),
+    })
+}
+
+fn store_chunk(db: &Connection, chunk: &PreparedChunk, model: &str, vector: &[f32]) -> rusqlite::Result<usize> {
+    db.execute(
+        "INSERT OR REPLACE INTO bot_episode_chunks (
+            episode_id, bot_id, chunk_index, byte_start, byte_end,
+            input_hash, model, dim, vector
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            chunk.episode_id,
+            chunk.bot_id,
+            chunk.chunk_index,
+            chunk.byte_start as i64,
+            chunk.byte_end as i64,
+            chunk.input_hash,
+            model,
+            vector.len() as i64,
+            encode_f16_le(vector),
+        ],
+    )
+}
+
 /// Selects up to `batch_chunks` pending chunks across pending episodes, performing a final
 /// fail-closed secret re-check on every chunk before returning them for HTTP embedding.
 fn prepare_pending_batch(
@@ -336,13 +377,15 @@ fn prepare_pending_batch(
 ) -> rusqlite::Result<(Vec<PreparedChunk>, Vec<i64>, Vec<i64>)> {
     let max_chunks = batch_chunks.clamp(1, MAX_BATCH_CHUNKS);
     let mut stmt = db.prepare_cached(
-        "SELECT id, bot_id, kind, title, body
+        "SELECT id, bot_id, kind, title, body, task_origin, source_task_id IS NOT NULL,
+                source_task_id IS NOT NULL AND source_task_id IS source_journal_id
          FROM bot_episodes
          WHERE embed_state = 'pending' AND archived_ms IS NULL
          ORDER BY created_ms ASC, id ASC
          LIMIT ?1",
     )?;
-    let candidates: Vec<(i64, String, String, String, String)> = stmt
+    type Candidate = (i64, String, String, String, String, Option<String>, bool, bool);
+    let candidates: Vec<Candidate> = stmt
         .query_map([max_chunks as i64], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -350,6 +393,9 @@ fn prepare_pending_batch(
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -359,7 +405,7 @@ fn prepare_pending_batch(
     let mut ready_episode_ids = Vec::new();
     let mut secret_episode_ids = Vec::new();
 
-    for (ep_id, bot_id, kind, title, body) in candidates {
+    for (ep_id, bot_id, kind, title, body, origin, paired, own) in candidates {
         // Re-check secret invariants on BOTH title and body before ever touching the embedder.
         if !secret_scan::find(&title).is_empty()
             || secret_mask::mask(&title) != title
@@ -397,7 +443,7 @@ fn prepare_pending_batch(
             ep_chunks.push(PreparedChunk {
                 episode_id: ep_id,
                 bot_id: bot_id.clone(),
-                chunk_index: idx,
+                chunk_index: idx as i64,
                 byte_start: rc.byte_start,
                 byte_end: rc.byte_end,
                 embed_text,
@@ -407,6 +453,11 @@ fn prepare_pending_batch(
         if ep_has_secret {
             secret_episode_ids.push(ep_id);
             continue;
+        }
+        let voice = Voice::of(&kind, origin.as_deref(), own, paired, &title);
+        if let Some(chunk) = own_words_chunk(ep_id, &bot_id, voice, &body, model) {
+            ep_chars += chunk.embed_text.chars().count();
+            ep_chunks.push(chunk);
         }
         if !chunks.is_empty()
             && !ep_chunks.is_empty()
@@ -583,26 +634,7 @@ pub(crate) async fn drain_one_batch(
                 if !active_episodes.contains(&chunk.episode_id) {
                     continue;
                 }
-                let dim = vec.len() as i64;
-                let blob = encode_f16_le(vec);
-                tx.execute(
-                    "INSERT OR REPLACE INTO bot_episode_chunks (
-                        episode_id, bot_id, chunk_index, byte_start, byte_end,
-                        input_hash, model, dim, vector
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        chunk.episode_id,
-                        chunk.bot_id,
-                        chunk.chunk_index as i64,
-                        chunk.byte_start as i64,
-                        chunk.byte_end as i64,
-                        chunk.input_hash,
-                        model_commit,
-                        dim,
-                        blob,
-                    ],
-                )
-                .map_err(|e| format!("Failed to store episodic chunk vector: {e}"))?;
+                store_chunk(&tx, chunk, &model_commit, vec).map_err(|e| format!("Failed to store episodic chunk vector: {e}"))?;
                 touched_bots.insert(chunk.bot_id.clone());
                 committed_chunks += 1;
             }
@@ -670,6 +702,115 @@ pub(crate) async fn drain_one_batch(
     Ok(stats)
 }
 
+/// Gives episodes that were embedded by an earlier version the vector of the person's own words, newest first and
+/// below the id `before`. Returns where to go on, or `None` when none is left. Their other vectors stay as they
+/// are and searchable meanwhile, and no episode is evicted to make room for one of these.
+pub(crate) async fn drain_own_words(
+    history: &History,
+    embedder: &dyn Embedder,
+    before: i64,
+    batch_chunks: usize,
+    max_bot_bytes: usize,
+) -> Result<(DrainStats, Option<i64>), String> {
+    let _guard = worker_lock().lock().await;
+    let mut stats = DrainStats::default();
+    if foreground_query_active() {
+        stats.yielded_to_foreground = true;
+        return Ok((stats, Some(before)));
+    }
+    let model = embedder.model().to_owned();
+    let (history_read, model_read) = (history.clone(), model.clone());
+    let max_chunks = batch_chunks.clamp(1, MAX_BATCH_CHUNKS);
+    let (chunks, next) = tokio::task::spawn_blocking(move || {
+        history_read.read_snapshot(|db| prepare_own_words(db, &model_read, before, max_chunks))
+    })
+    .await
+    .map_err(|_| "Preparing the person's own words failed.".to_owned())?
+    .map_err(|e| format!("Failed to read episodes without a vector of the person's own words: {e}"))?;
+    stats.has_more = next.is_some();
+    if chunks.is_empty() {
+        return Ok((stats, next));
+    }
+    let texts: Vec<String> = chunks.iter().map(|(chunk, _)| chunk.embed_text.clone()).collect();
+    let vectors = match embed_chunks(embedder, &texts).await {
+        Ok(vectors) if vectors.len() == chunks.len() => vectors,
+        Ok(_) => {
+            stats.embed_error = Some(EmbedError::Unavailable("embedder vector count mismatch".to_owned()));
+            return Ok((stats, Some(before)));
+        }
+        Err(err) => {
+            stats.embed_error = Some(err);
+            return Ok((stats, Some(before)));
+        }
+    };
+    let history = history.clone();
+    stats.chunks_embedded = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let failed = |e: rusqlite::Error| format!("Failed to store vectors of the person's own words: {e}");
+        let mut db = history.db().map_err(|_| "Could not open SQLite for the person's own words.".to_owned())?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(failed)?;
+        let mut added: std::collections::HashMap<String, Vec<(i64, Vec<u8>)>> = std::collections::HashMap::new();
+        for ((chunk, body_hash), vector) in chunks.iter().zip(&vectors) {
+            // The episode may have been changed, archived or evicted while its words were embedded.
+            let same: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_episodes
+                  WHERE id = ?1 AND body_hash = ?2 AND embed_state = 'embedded' AND archived_ms IS NULL)",
+                params![chunk.episode_id, body_hash], |r| r.get(0),
+            ).map_err(failed)?;
+            let size = vector.len() * 2 + ingest::CHUNK_ROW_OVERHEAD_BYTES;
+            if !same || ingest::bot_storage_bytes(&tx, &chunk.bot_id).map_err(failed)? + size > max_bot_bytes {
+                continue;
+            }
+            store_chunk(&tx, chunk, &model, vector).map_err(failed)?;
+            added.entry(chunk.bot_id.clone()).or_default().push((chunk.episode_id, encode_f16_le(vector)));
+        }
+        tx.commit().map_err(failed)?;
+        for (bot_id, rows) in &added {
+            search::extend_bot_cache(bot_id, rows);
+        }
+        Ok(added.values().map(Vec::len).sum())
+    })
+    .await
+    .map_err(|_| "Storing the person's own words panicked.".to_owned())??;
+    Ok((stats, next))
+}
+
+/// The next chunks with the hash of the text they come from, and the id to go on below.
+#[allow(clippy::type_complexity)]
+fn prepare_own_words(
+    db: &Connection,
+    model: &str,
+    before: i64,
+    max_chunks: usize,
+) -> rusqlite::Result<(Vec<(PreparedChunk, String)>, Option<i64>)> {
+    let ids: Vec<i64> = db.prepare_cached(search::WITHOUT_OWN_WORDS_SQL)?
+        .query_map(params![before, OWN_WORDS_CHUNK, OWN_WORDS_LOOK], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut row = db.prepare_cached(
+        "SELECT bot_id, kind, task_origin, source_task_id IS NOT NULL,
+                source_task_id IS NOT NULL AND source_task_id IS source_journal_id, title, body, body_hash
+         FROM bot_episodes WHERE id = ?1",
+    )?;
+    let mut chunks = Vec::new();
+    let mut next = None;
+    for id in ids {
+        next = Some(id);
+        let (chunk, body_hash) = row.query_row([id], |r| {
+            let (bot_id, kind, origin): (String, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let (paired, own, title, body): (bool, bool, String, String) = (r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?);
+            let voice = Voice::of(&kind, origin.as_deref(), own, paired, &title);
+            Ok((own_words_chunk(id, &bot_id, voice, &body, model), r.get::<_, String>(7)?))
+        })?;
+        // The same last check as for a new episode, before any text goes to the embedder.
+        if let Some(chunk) = chunk.filter(|c| secret_scan::find(&c.embed_text).is_empty() && secret_mask::mask(&c.embed_text) == c.embed_text) {
+            chunks.push((chunk, body_hash));
+            if chunks.len() == max_chunks {
+                break;
+            }
+        }
+    }
+    Ok((chunks, next))
+}
+
 fn has_pending_episodes(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_episodes WHERE embed_state = 'pending' AND archived_ms IS NULL)",
@@ -726,12 +867,17 @@ pub(crate) fn plan_worker_wait(
     }
 }
 
-/// Stores the person's messages that got no reply. Finding them only reads; each one is a short write of
-/// its own, so a delivery never waits for the whole round.
-async fn store_unanswered(history: &History, days: i64) {
+/// Stores the person's messages that are in no episode: steers the server did not hear of again, and messages that
+/// got no reply. Finding them only reads; each one is a short write of its own, so a delivery never waits for the
+/// whole round.
+pub(super) async fn store_missed(history: &History, days: i64) {
     let history = history.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        let found = history.read_snapshot(|db| steers::unanswered(db, history::now(), days));
+        let found = history.read_snapshot(|db| {
+            let mut found = steers::missed(db, history::now(), days)?;
+            found.extend(steers::unanswered(db, history::now(), days)?);
+            Ok(found)
+        });
         for id in found.unwrap_or_default() {
             if let Ok(db) = history.db() {
                 let _ = steers::store(&db, id, DEFAULT_MAX_BOT_STORAGE_BYTES);
@@ -756,20 +902,11 @@ pub(crate) fn start_background_worker(history: History) {
         // One-time idempotent 14-day startup backfill for pilot bots.
         let h_bf = history.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(db) = h_bf.db() {
-                let _ = ingest::backfill_recent_days(
-                    &db,
-                    history::now(),
-                    DEFAULT_BACKFILL_DAYS,
-                    None,
-                    false,
-                    DEFAULT_MAX_BOT_STORAGE_BYTES,
-                );
-            }
+            let _ = ingest::backfill_beside_requests(&h_bf, history::now(), DEFAULT_BACKFILL_DAYS);
         })
         .await;
 
-        store_unanswered(&history, DEFAULT_BACKFILL_DAYS).await;
+        store_missed(&history, DEFAULT_BACKFILL_DAYS).await;
         let mut last_unanswered = tokio::time::Instant::now();
 
         let mut consecutive_failures: u32 = 0;
@@ -781,11 +918,14 @@ pub(crate) fn start_background_worker(history: History) {
         .unwrap_or(0);
         let mut draining_backlog = initial_pending >= MIN_WARM_FLUSH_CHUNKS;
         let mut yielded_recently = false;
+        // Episodes of an earlier version without a vector of the person's own words, from this id down.
+        let mut own_words_before = Some(i64::MAX);
+        let mut catching_up = false;
         let mut last_flush = tokio::time::Instant::now();
         let mut last_prune = tokio::time::Instant::now();
 
         loop {
-            match plan_worker_wait(consecutive_failures, draining_backlog, yielded_recently) {
+            match plan_worker_wait(consecutive_failures, draining_backlog || catching_up, yielded_recently) {
                 WorkerWait::Backoff(dur) => {
                     tokio::time::sleep(dur).await;
                 }
@@ -804,6 +944,7 @@ pub(crate) fn start_background_worker(history: History) {
                 }
             }
 
+            let was_catching_up = std::mem::take(&mut catching_up);
             if !is_feature_enabled() {
                 draining_backlog = false;
                 continue;
@@ -829,7 +970,7 @@ pub(crate) fn start_background_worker(history: History) {
             }
 
             if last_unanswered.elapsed() >= UNANSWERED_INTERVAL {
-                store_unanswered(&history, UNANSWERED_DAYS).await;
+                store_missed(&history, UNANSWERED_DAYS).await;
                 last_unanswered = tokio::time::Instant::now();
             }
 
@@ -847,14 +988,24 @@ pub(crate) fn start_background_worker(history: History) {
             })
             .await
             .unwrap_or(0);
-            if pending == 0 {
-                draining_backlog = false;
-                continue;
-            }
-            if !draining_backlog
+            let small = !draining_backlog
+                && !was_catching_up
                 && pending < MIN_WARM_FLUSH_CHUNKS
-                && last_flush.elapsed() < MAX_SMALL_QUEUE_WAIT
-            {
+                && last_flush.elapsed() < MAX_SMALL_QUEUE_WAIT;
+            if pending == 0 || small {
+                draining_backlog = false;
+                // New episodes go first; the older ones get the rest of the embedder's time.
+                if let Some(before) = own_words_before {
+                    match drain_own_words(&history, emb, before, DEFAULT_BATCH_CHUNKS, DEFAULT_MAX_BOT_STORAGE_BYTES).await {
+                        Ok((stats, next)) if stats.embed_error.is_none() => {
+                            consecutive_failures = 0;
+                            own_words_before = next;
+                            catching_up = next.is_some();
+                            yielded_recently = stats.yielded_to_foreground;
+                        }
+                        _ => consecutive_failures = consecutive_failures.saturating_add(1),
+                    }
+                }
                 continue;
             }
 
