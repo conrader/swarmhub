@@ -19,6 +19,7 @@ const SWEEP_HELPER_BATCH: &str = "sweep_48h_helper_in_review";
 /// A failed helper Todo nobody changed for this long is closed, except a failed review.
 const FAILED_HELPER_KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 const SWEEP_FAILED_HELPER_BATCH: &str = "sweep_7d_failed_helper";
+const SWEEP_FINDINGS_BATCH: &str = "sweep_24h_review_findings";
 const ROLLUP_DETAIL_SUFFIX: &str =
     "; start with security, payments and production; reopen what is still broken";
 const CLEANUP_SETTLE_MS: i64 = 60_000;
@@ -2812,7 +2813,8 @@ fn apply_helper_in_review_rows(
 ///
 /// Results the parent never answered within 48 h go into one passive queued Todo per bot
 /// (`sweep_leftovers`); with a `CONCERNS` or `FAIL` verdict they stay `in_review`.
-/// Failed helper Todos close after 7 days (`sweep_failed_helpers`).
+/// Failed helper Todos close after 7 days (`sweep_failed_helpers`), and review findings nobody worked on for a day
+/// move to a Todo of the bot itself (`move_idle_review_findings`).
 /// Records audit/undo metadata in `bot_todo_status_cleanups` via `INSERT OR IGNORE` so a second
 /// run never overwrites saved old values.
 pub(crate) fn sweep_stale_helper_in_review(
@@ -2837,7 +2839,8 @@ pub(crate) fn sweep_stale_helper_in_review(
     db.execute_batch("SAVEPOINT helper_sweep")?;
     let swept = apply_helper_in_review_rows(db, &rows, SWEEP_HELPER_BATCH, now_ms, true)
         .and_then(|(changed, _)| Ok(changed + sweep_leftovers(db, rows, cutoff, now_ms)?))
-        .and_then(|changed| Ok(changed + sweep_failed_helpers(db, now_ms)?));
+        .and_then(|changed| Ok(changed + sweep_failed_helpers(db, now_ms)?))
+        .and_then(|changed| Ok(changed + move_idle_review_findings(db, now_ms)?));
     if swept.is_err() {
         db.execute_batch("ROLLBACK TO helper_sweep")?;
     }
@@ -2899,6 +2902,78 @@ fn sweep_failed_helpers(db: &Connection, now_ms: i64) -> rusqlite::Result<usize>
     }
     // Old failures are no news: they do not wake the bot.
     Ok(apply_helper_in_review_rows(db, &rows, SWEEP_FAILED_HELPER_BATCH, now_ms, false)?.0)
+}
+
+/// Gives the owning bot a Todo of its own for review findings that nobody worked on for `STALE_IN_PROGRESS_MS`, and
+/// closes the helper Todo in favour of it. A review with `CONCERNS` or `FAIL` opens the helper Todo again, but wakes
+/// skip helper Todos, so nothing would remind the bot of it.
+///
+/// A helper that has not answered its newest task, or whose chained review still runs, keeps its Todo.
+fn move_idle_review_findings(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+    let candidates = db
+        .prepare_cached(
+            "SELECT t.id, t.bot, t.title, t.helper_launch, coalesce(t.helper_name, '?'), t.detail, t.updated_ms,
+                    (SELECT c.review_name FROM helper_review_chains c
+                     WHERE c.source_launch = t.helper_launch AND c.state = 'completed')
+             FROM bot_todos t JOIN journal j ON j.id = t.helper_launch
+             WHERE t.source = 'helper' AND t.status = 'in_progress' AND t.updated_ms <= ?1
+               AND NOT EXISTS (SELECT 1 FROM helper_review_chains c
+                               WHERE c.source_launch = t.helper_launch AND c.state IN ('pending', 'running'))
+               AND NOT EXISTS (SELECT 1 FROM bot_todo_deps d JOIN bot_todos w ON w.id = d.todo_id
+                               WHERE d.depends_on_id = t.id AND w.status NOT IN ('done', 'dismissed'))
+               AND EXISTS (SELECT 1 FROM helper_replies r WHERE r.reply_for = j.launch_key AND r.id > j.id
+                           AND r.boundary >= coalesce((SELECT max(s.id) FROM journal s
+                               WHERE s.core_id = j.core_id AND s.address = j.address AND s.created_ms = j.created_ms
+                                 AND s.kind = 'task' AND s.state != 'not_sent'), j.id))
+             ORDER BY t.id",
+        )?
+        .query_map([now_ms.saturating_sub(STALE_IN_PROGRESS_MS)], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut moved = 0;
+    for (id, bot, title, launch, helper, detail, updated_ms, review) in candidates {
+        let Some(verdict @ (ReviewVerdict::Concerns | ReviewVerdict::Fail)) =
+            stored_helper_review_verdict(db, launch, detail.as_deref())?
+        else {
+            continue;
+        };
+        let findings = reopen_detail_for_verdict(verdict, detail.as_deref());
+        let item = PlanItem {
+            title: collapse_line(&format!("Settle the review findings: {title}"), TITLE_MAX_CHARS),
+            detail: Some(format!(
+                "From helper {helper} (#todo-{id}). Read them with `swarmhub-herdr helper read {}`; fix and verify, or dismiss with the reason. {findings}",
+                review.as_deref().unwrap_or(&helper)
+            )),
+            ..PlanItem::default()
+        };
+        // A bot that was removed gets no Todo, and the helper Todo stays as it is.
+        let Ok(added) = create_one(db, &bot, item, "bot", now_ms, None)? else {
+            continue;
+        };
+        // An earlier cleanup may track this row already. Its saved old values stay.
+        db.execute(
+            "INSERT OR IGNORE INTO bot_todo_status_cleanups (
+                 todo_id, batch, prev_status, new_status, prev_detail,
+                 prev_updated_ms, prev_completed_ms, reason, cleaned_ms
+             ) VALUES (?1, ?2, 'in_progress', 'dismissed', ?3, ?4, NULL, ?5, ?6)",
+            params![id, SWEEP_FINDINGS_BATCH, detail, updated_ms, format!("moved to #todo-{}", added.id), now_ms],
+        )?;
+        moved += db.execute(
+            "UPDATE bot_todos SET status = 'dismissed', detail = ?2, updated_ms = ?3 WHERE id = ?1",
+            params![id, format!("Review findings moved to #todo-{}", added.id), now_ms],
+        )?;
+    }
+    Ok(moved)
 }
 
 /// Dry-run classification for the standalone one-time cleanup command (read-only).
@@ -11024,6 +11099,83 @@ mod tests {
         let undone = cleanup_helper_in_review_undo(&db, SWEEP_FAILED_HELPER_BATCH).unwrap();
         assert_eq!(undone, HelperCleanupUndoResult { restored: 2, removed_added: 0, kept_added: 0 });
         assert_eq!(todo_state(&db, 901), ("failed".into(), Some(why.into()), old));
+    }
+
+    #[test]
+    fn idle_review_findings_move_to_a_todo_that_wakes_the_bot() {
+        let (_dir, history) = setup();
+        let old = LEFTOVER_NOW - STALE_IN_PROGRESS_MS;
+        {
+            let db = history.db().unwrap();
+            // From before the start mark of the in_review sweep, as the oldest live ones are.
+            db.execute("UPDATE bot_todo_sweep_start SET after_todo_id = 10000", []).unwrap();
+            for id in 921..=928 {
+                seed_leftover(&db, id, "alpha", old);
+                seed_answer(&db, id, "Codex", "Finished.");
+            }
+            // The verdict is only in the answer of the chained review.
+            seed_helper_review_case(
+                &db, 929, 929, 10_929, "alpha", "Chained work", "", old, old, Some("FAIL\nBroken."),
+            );
+            seed_answer(&db, 929, "Codex", "Finished.");
+            db.execute("UPDATE bot_todos SET status = 'in_progress', detail = ?1", [REVIEW_CONCERNS_DETAIL]).unwrap();
+            for sql in [
+                "UPDATE bot_todos SET detail = NULL WHERE id IN (922, 929)".to_owned(),
+                format!("UPDATE bot_todos SET updated_ms = {} WHERE id = 923", old + 1),
+                "DELETE FROM journal WHERE reply_for = 'h-924'".to_owned(),
+                // A newer task of the same helper has no answer yet.
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 SELECT core_id,address,created_ms,agent,'task','sent','Fix it',at_ms FROM journal WHERE id = 925".to_owned(),
+                "INSERT INTO helper_review_chains(source_launch,source_task,bot,base,source_name,source_summary,instruction,state,created_ms)
+                 VALUES(926,926,'alpha','main','s','sum','','running',1)".to_owned(),
+                "UPDATE bot_todos SET bot = 'gone' WHERE id = 927".to_owned(),
+                // An earlier sweep opened this one again and keeps its undo.
+                format!("INSERT INTO bot_todo_status_cleanups
+                         VALUES(928,'{SWEEP_HELPER_BATCH}','in_review','in_progress',NULL,1,NULL,'reopened',{old})"),
+            ] {
+                assert!(db.execute(&sql, []).unwrap() > 0, "{sql}");
+            }
+        }
+
+        assert_eq!(tick(&history, LEFTOVER_NOW), 0, "924 and 925 are still at work and hold the bot");
+        let db = history.db().unwrap();
+        for (id, stays) in [
+            (922, "no findings"), (923, "changed less than a day ago"), (924, "the helper never answered"),
+            (925, "the helper has a newer task"), (926, "its review still runs"), (927, "the bot was removed"),
+        ] {
+            assert_eq!(todo_state(&db, id).0, "in_progress", "{stays}");
+        }
+        let added = open_local(&db, "alpha", 200).unwrap();
+        assert_eq!(added.len(), 3);
+        for (todo, (from, read, verdict)) in added.iter().zip([
+            (921, "w921", REVIEW_CONCERNS_DETAIL), (928, "w928", REVIEW_CONCERNS_DETAIL), (929, "r", REVIEW_FAIL_DETAIL),
+        ]) {
+            assert_eq!((todo.status.as_str(), todo.source.as_str()), ("queued", "bot"));
+            assert!(todo.title.starts_with("Settle the review findings: "), "{}", todo.title);
+            let detail = todo.detail.as_deref().unwrap();
+            assert!(detail.contains(&format!("(#todo-{from})")) && detail.ends_with(verdict), "{detail}");
+            assert!(detail.contains(&format!("helper read {read}`")), "{detail}");
+            assert_eq!(
+                todo_state(&db, from),
+                ("dismissed".into(), Some(format!("Review findings moved to #todo-{}", todo.id)), LEFTOVER_NOW)
+            );
+        }
+        // Every finding moves once, and the undo of the earlier sweep keeps what it saved.
+        assert_eq!(sweep_stale_helper_in_review(&db, LEFTOVER_NOW).unwrap(), 0);
+        let batch: String = db
+            .query_row("SELECT batch FROM bot_todo_status_cleanups WHERE todo_id = 928", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(batch, SWEEP_HELPER_BATCH);
+
+        db.execute("UPDATE bot_todos SET status = 'done' WHERE id IN (924, 925)", []).unwrap();
+        drop(db);
+        assert_eq!(tick(&history, LEFTOVER_NOW + 1_000), 1, "the bot is woken for the first of them");
+        let text: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT text FROM bot_outbox WHERE state = 'pending'", [], |r| r.get(0))
+            .unwrap();
+        assert!(text.contains(&format!("#todo-{} [queued] Settle the review findings", added[0].id)), "{text}");
     }
 
     #[test]
