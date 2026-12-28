@@ -16,11 +16,37 @@ const STALE_HELPER_SWEEP_STATE_KEY: &str = "sweep:stale_helper_in_review_ms";
 pub(crate) const ABSORBED_BY_PARENT_REASON: &str = "absorbed by parent";
 pub(crate) const CLEANUP_HELPER_BATCH: &str = "cleanup_helper_in_review_v1";
 const SWEEP_HELPER_BATCH: &str = "sweep_48h_helper_in_review";
+/// A failed helper Todo nobody changed for this long is closed, except a failed review.
+const FAILED_HELPER_KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+const SWEEP_FAILED_HELPER_BATCH: &str = "sweep_7d_failed_helper";
+const SWEEP_FINDINGS_BATCH: &str = "sweep_24h_review_findings";
 const ROLLUP_DETAIL_SUFFIX: &str =
     "; start with security, payments and production; reopen what is still broken";
 const CLEANUP_SETTLE_MS: i64 = 60_000;
 const CLEANUP_TODO_ID: i64 = 0;
+/// An `in_progress` Todo without any change for this long is flagged in every list its bot reads.
+pub(crate) const STALE_IN_PROGRESS_MS: i64 = 24 * 60 * 60 * 1_000;
+/// Marks the release check in `bot_todo_nudges`, as `CLEANUP_TODO_ID` marks the daily cleanup.
+const RELEASE_TODO_ID: i64 = -1;
+const RELEASE_VERSION_KEY: &str = "todo_release_version";
+const RELEASE_SHOWN: usize = 12;
 const CLEANUP_LEAD: &str = "Daily Todo cleanup:";
+/// So many wakes a bot gets about one version of a Todo. Then the next one in the queue has its turn.
+const WAKES_PER_TODO: i64 = 3;
+/// So many wakes in a row a bot gets while nothing comes of them (`wakes_spent`).
+const WAKES_WITHOUT_PROGRESS: i64 = 6;
+/// The time from a wake that led to nothing to one about another Todo.
+const NO_PROGRESS_PAUSE_MS: i64 = 15 * 60_000;
+/// An open card holds the wakes of its bot for this long: the person may be about to answer.
+const CARD_HOLD_MS: i64 = 15 * 60_000;
+/// A command in the background holds them for this long after the bot's last activity: most often it ends by then
+/// and the bot goes on by itself.
+const BACKGROUND_HOLD_MS: i64 = 30 * 60_000;
+const BACKGROUND_LEAD: &str = "\nStill running in the background: ";
+const BACKGROUND_SHOWN: usize = 3;
+/// How long an unanswered helper without an open Todo holds the wakes of its bot. Some live helpers have no Todo, but
+/// a launch that never got an answer must not hold them forever.
+const HELPER_HOLD_MS: i64 = 24 * 60 * 60 * 1_000;
 const CLEANUP_PROMPT: &str = "[From SwarmHub] Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state). Mark completed or shipped items todo_done, todo_dismiss superseded, duplicate, or obsolete items with a reason, todo_wait items that wait for a person, a date, another Todo or an event, resolve any legacy in_review items that waited on person approval (verify and todo_done, todo_start to rework, or todo_review naming another bot, Jarvis, or a review helper), and keep only genuinely active work.";
 pub(crate) const DONE_PER_BOT_LIMIT: i64 = 50;
 const FLEET_LIMIT: i64 = 1000;
@@ -1117,6 +1143,8 @@ fn open_filtered(
            )
            AND t.status IN ('failed', 'in_review', 'in_progress', 'queued')
          ORDER BY
+           -- What the person asked for stays inside the row limit of the bot's own lists.
+           CASE WHEN NOT ?3 AND t.source = 'bot' AND t.external_ref LIKE 'journal:%' THEN 0 ELSE 1 END,
            CASE t.status
              WHEN 'failed' THEN 0
              WHEN 'in_review' THEN 1
@@ -1135,6 +1163,58 @@ fn open_filtered(
     hydrate_many(db, &mut todos)?;
     todos.sort_by_key(|todo| todo.waiting.is_some());
     Ok(todos)
+}
+
+/// How a request of the person stands that its bot must see before its other work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PersonRequest {
+    /// A reply is recorded for exactly this message. A later reply that only may cover it does not count.
+    pub answered: bool,
+    /// The message is known to have reached the bot.
+    pub delivered: bool,
+}
+
+/// The open Todos made from the person's own messages (`journal:<task>`) that have no recorded answer or
+/// changed in the last day, and those another message of the person was added to in the last day.
+pub(super) fn person_requests(
+    db: &Connection,
+    bot: &str,
+    now_ms: i64,
+) -> rusqlite::Result<HashMap<i64, PersonRequest>> {
+    let recent = now_ms.saturating_sub(STALE_IN_PROGRESS_MS);
+    db.prepare_cached(
+        "WITH own AS (
+             SELECT t.id, t.updated_ms, CAST(substr(t.external_ref, 9) AS INTEGER) AS task
+             FROM bot_todos t
+             WHERE t.bot = ?1 AND t.source = 'bot' AND t.external_ref LIKE 'journal:%'
+               AND t.status NOT IN ('done', 'dismissed')
+         ), asked AS (
+             SELECT own.id, own.updated_ms,
+                    EXISTS (SELECT 1 FROM journal_reply_links l WHERE l.task_id = own.task)
+                    OR EXISTS (SELECT 1 FROM task_reply_receipts r WHERE r.task = own.task)
+                    OR EXISTS (SELECT 1 FROM journal a WHERE a.answers_task = own.task
+                                 AND a.kind = 'reply' AND a.state = 'received') AS answered,
+                    coalesce((SELECT j.state = 'sent' FROM journal j WHERE j.id = own.task), 0) AS delivered
+             FROM own
+         )
+         SELECT id, answered, delivered FROM asked WHERE NOT answered OR updated_ms > ?2
+         UNION ALL
+         SELECT t.id, 1, 1 FROM bot_todos t
+         WHERE t.bot = ?1 AND t.source IN ('user', 'bot') AND t.status NOT IN ('done', 'dismissed')
+           AND t.updated_ms > ?2 AND instr(coalesce(t.detail, ''), 'Follow-up [journal:') > 0
+           AND t.id NOT IN (SELECT id FROM own)",
+    )?
+    .query_map(params![bot, recent], |r| {
+        Ok((r.get(0)?, PersonRequest { answered: r.get(1)?, delivered: r.get(2)? }))
+    })?
+    .collect()
+}
+
+/// Why an `in_progress` Todo is flagged: nobody changed it for `STALE_IN_PROGRESS_MS`.
+pub(super) fn stale_note(todo: &BotTodo, now_ms: i64) -> Option<String> {
+    (todo.status == "in_progress" && now_ms.saturating_sub(todo.updated_ms) >= STALE_IN_PROGRESS_MS).then(|| {
+        format!("[untouched {}]", super::todo_autotrack::format_age(now_ms, todo.updated_ms))
+    })
 }
 
 /// Includes open todos, their visible plan context, and recent completions up to the fleet limit.
@@ -1229,6 +1309,7 @@ fn grouped_todos(
 
 /// Formats open user, bot, and passive external mirrored tasks for the CLI and MCP.
 pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> {
+    let now_ms = crate::history::now();
     let mut items = grouped_todos(db, Some(&bot.id), None, LIST_TEXT_LIMIT + 1)?;
     let truncated = items.len() > LIST_TEXT_LIMIT as usize;
     items.truncate(LIST_TEXT_LIMIT as usize);
@@ -1238,7 +1319,7 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         after.push(format!("Waiting ({}), not open work:", waiting.len()));
         after.extend(waiting.iter().map(|todo| format!("  {}", super::todo_waits::line(todo, &todo.title))));
     }
-    let dismissed = super::todo_waits::dismissed_lines(db, &bot.id, crate::history::now())?;
+    let dismissed = super::todo_waits::dismissed_lines(db, &bot.id, now_ms)?;
     if !dismissed.is_empty() {
         after.push("Dismissed in the last 24 h:".into());
         after.extend(dismissed);
@@ -1271,6 +1352,7 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         children: &BTreeMap<Option<i64>, Vec<&BotTodo>>,
         progress: &BTreeMap<i64, (usize, usize)>,
         legacy_review_ids: &HashSet<i64>,
+        now_ms: i64,
         lines: &mut Vec<String>,
     ) {
         let status = match todo.status.as_str() {
@@ -1318,9 +1400,14 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         {
             line.push_str(&format!(" ({url})"));
         }
+        if todo.source != "external"
+            && let Some(note) = stale_note(todo, now_ms)
+        {
+            line.push_str(&format!(" {note}"));
+        }
         lines.push(line);
         for child in nested {
-            render(child, depth + 1, children, progress, legacy_review_ids, lines);
+            render(child, depth + 1, children, progress, legacy_review_ids, now_ms, lines);
         }
     }
     let mut legacy_review_ids = HashSet::new();
@@ -1338,7 +1425,16 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         }
     }
     for todo in children.get(&None).into_iter().flatten() {
-        render(todo, 0, &children, &progress, &legacy_review_ids, &mut lines);
+        render(todo, 0, &children, &progress, &legacy_review_ids, now_ms, &mut lines);
+    }
+    let stale = items
+        .iter()
+        .filter(|todo| todo.source != "external" && stale_note(todo, now_ms).is_some())
+        .count();
+    if stale > 0 {
+        lines.push(format!(
+            "{stale} in_progress for over 24 h without a change (marked [untouched]): check each against the real state, then todo_done, todo_wait, todo_dismiss or continue it."
+        ));
     }
     lines.extend(after);
     if truncated {
@@ -2689,8 +2785,8 @@ fn apply_helper_in_review_rows(
             db.execute(
                 "UPDATE bot_todos
                  SET status = ?2, detail = ?3, updated_ms = ?4
-                 WHERE id = ?1 AND status = 'in_review' AND updated_ms = ?5",
-                params![row.id, new_status, new_detail, now_ms, row.updated_ms],
+                 WHERE id = ?1 AND status = ?6 AND updated_ms = ?5",
+                params![row.id, new_status, new_detail, now_ms, row.updated_ms, row.status],
             )?
         };
         if updated > 0 {
@@ -2717,6 +2813,8 @@ fn apply_helper_in_review_rows(
 ///
 /// Results the parent never answered within 48 h go into one passive queued Todo per bot
 /// (`sweep_leftovers`); with a `CONCERNS` or `FAIL` verdict they stay `in_review`.
+/// Failed helper Todos close after 7 days (`sweep_failed_helpers`), and review findings nobody worked on for a day
+/// move to a Todo of the bot itself (`move_idle_review_findings`).
 /// Records audit/undo metadata in `bot_todo_status_cleanups` via `INSERT OR IGNORE` so a second
 /// run never overwrites saved old values.
 pub(crate) fn sweep_stale_helper_in_review(
@@ -2740,12 +2838,147 @@ pub(crate) fn sweep_stale_helper_in_review(
     // All or nothing, also when the caller has no transaction open.
     db.execute_batch("SAVEPOINT helper_sweep")?;
     let swept = apply_helper_in_review_rows(db, &rows, SWEEP_HELPER_BATCH, now_ms, true)
-        .and_then(|(changed, _)| Ok(changed + sweep_leftovers(db, rows, cutoff, now_ms)?));
+        .and_then(|(changed, _)| Ok(changed + sweep_leftovers(db, rows, cutoff, now_ms)?))
+        .and_then(|changed| Ok(changed + sweep_failed_helpers(db, now_ms)?))
+        .and_then(|changed| Ok(changed + move_idle_review_findings(db, now_ms)?));
     if swept.is_err() {
         db.execute_batch("ROLLBACK TO helper_sweep")?;
     }
     db.execute_batch("RELEASE helper_sweep")?;
     swept
+}
+
+/// Dismisses failed helper Todos that nobody changed for `FAILED_HELPER_KEEP_MS` and keeps why they failed in the
+/// detail. Nothing else closes them. These stay:
+/// - a failed review, because its findings are still open;
+/// - one that another open Todo waits for, because dismissing it would start that Todo;
+/// - one that another cleanup batch tracks, because its saved old values belong to that batch's undo.
+///
+/// Unlike the `in_review` sweep this also takes Todos from before `bot_todo_sweep_start`: they have no result to lose.
+fn sweep_failed_helpers(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+    let candidates = db
+        .prepare_cached(
+            "SELECT t.id, t.bot, t.helper_launch, t.detail, t.updated_ms, t.completed_ms, t.parent_id
+             FROM bot_todos t
+             WHERE t.source = 'helper' AND t.status = 'failed' AND t.updated_ms <= ?1
+               AND NOT EXISTS (SELECT 1 FROM bot_todo_status_cleanups c WHERE c.todo_id = t.id)
+               AND NOT EXISTS (SELECT 1 FROM bot_todo_deps d JOIN bot_todos w ON w.id = d.todo_id
+                               WHERE d.depends_on_id = t.id AND w.status NOT IN ('done', 'dismissed'))
+             ORDER BY t.id",
+        )?
+        .query_map([now_ms.saturating_sub(FAILED_HELPER_KEEP_MS)], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows = Vec::new();
+    for (id, bot, launch, detail, updated_ms, completed_ms, parent_id) in candidates {
+        // 0 is no launch, so only the detail counts then.
+        let verdict = stored_helper_review_verdict(db, launch.unwrap_or(0), detail.as_deref())?;
+        if matches!(verdict, Some(ReviewVerdict::Concerns | ReviewVerdict::Fail)) {
+            continue;
+        }
+        let why = detail.as_deref().map(str::trim).filter(|why| !why.is_empty()).unwrap_or("no reason recorded");
+        let closed = collapse_line(&format!("Failed, closed by age after 7 days: {why}"), DETAIL_MAX_CHARS);
+        rows.push(HelperInReviewRow {
+            id,
+            bot,
+            status: "failed".to_owned(),
+            detail,
+            updated_ms,
+            completed_ms,
+            parent_id,
+            delivered_ms: None,
+            verdict,
+            outcome: HelperInReviewOutcome::DismissByAge { reason: "failed_helper", detail: closed },
+        });
+    }
+    // Old failures are no news: they do not wake the bot.
+    Ok(apply_helper_in_review_rows(db, &rows, SWEEP_FAILED_HELPER_BATCH, now_ms, false)?.0)
+}
+
+/// Gives the owning bot a Todo of its own for review findings that nobody worked on for `STALE_IN_PROGRESS_MS`, and
+/// closes the helper Todo in favour of it. A review with `CONCERNS` or `FAIL` opens the helper Todo again, but wakes
+/// skip helper Todos, so nothing would remind the bot of it.
+///
+/// A helper that has not answered its newest task, or whose chained review still runs, keeps its Todo.
+fn move_idle_review_findings(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+    let candidates = db
+        .prepare_cached(
+            "SELECT t.id, t.bot, t.title, t.helper_launch, coalesce(t.helper_name, '?'), t.detail, t.updated_ms, t.completed_ms,
+                    (SELECT c.review_name FROM helper_review_chains c
+                     WHERE c.source_launch = t.helper_launch AND c.state = 'completed'
+                     ORDER BY c.created_ms DESC LIMIT 1)
+             FROM bot_todos t JOIN journal j ON j.id = t.helper_launch
+             WHERE t.source = 'helper' AND t.status = 'in_progress' AND t.updated_ms <= ?1
+               AND NOT EXISTS (SELECT 1 FROM helper_review_chains c
+                               WHERE c.source_launch = t.helper_launch AND c.state IN ('pending', 'running'))
+               AND NOT EXISTS (SELECT 1 FROM bot_todo_deps d JOIN bot_todos w ON w.id = d.todo_id
+                               WHERE d.depends_on_id = t.id AND w.status NOT IN ('done', 'dismissed'))
+               AND EXISTS (SELECT 1 FROM helper_replies r WHERE r.reply_for = j.launch_key AND r.id > j.id
+                           AND r.boundary >= coalesce((SELECT max(s.id) FROM journal s
+                               WHERE s.core_id = j.core_id AND s.address = j.address AND s.created_ms = j.created_ms
+                                 AND s.kind = 'task' AND s.state != 'not_sent'), j.id))
+             ORDER BY t.id",
+        )?
+        .query_map([now_ms.saturating_sub(STALE_IN_PROGRESS_MS)], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut moved = 0;
+    for (id, bot, title, launch, helper, detail, updated_ms, completed_ms, review) in candidates {
+        let Some(verdict @ (ReviewVerdict::Concerns | ReviewVerdict::Fail)) =
+            stored_helper_review_verdict(db, launch, detail.as_deref())?
+        else {
+            continue;
+        };
+        let findings = reopen_detail_for_verdict(verdict, detail.as_deref());
+        let item = PlanItem {
+            title: collapse_line(&format!("Settle the review findings: {title}"), TITLE_MAX_CHARS),
+            detail: Some(collapse_line(
+                &format!(
+                    "From helper {helper} (#todo-{id}). Read them with `swarmhub-herdr helper read {}`; fix and verify, or dismiss with the reason. {findings}",
+                    review.as_deref().unwrap_or(&helper)
+                ),
+                DETAIL_MAX_CHARS,
+            )),
+            ..PlanItem::default()
+        };
+        // A bot that was removed gets no Todo, and the helper Todo stays as it is.
+        let Ok(added) = create_one(db, &bot, item, "bot", now_ms, None)? else {
+            continue;
+        };
+        // An earlier cleanup may track this row already. Its saved old values stay.
+        db.execute(
+            "INSERT OR IGNORE INTO bot_todo_status_cleanups (
+                 todo_id, batch, prev_status, new_status, prev_detail,
+                 prev_updated_ms, prev_completed_ms, reason, cleaned_ms
+             ) VALUES (?1, ?2, 'in_progress', 'dismissed', ?3, ?4, ?5, ?6, ?7)",
+            params![id, SWEEP_FINDINGS_BATCH, detail, updated_ms, completed_ms, format!("moved to #todo-{}", added.id), now_ms],
+        )?;
+        moved += db.execute(
+            "UPDATE bot_todos SET status = 'dismissed', detail = ?2, updated_ms = ?3 WHERE id = ?1",
+            params![id, format!("Review findings moved to #todo-{}", added.id), now_ms],
+        )?;
+    }
+    Ok(moved)
 }
 
 /// Dry-run classification for the standalone one-time cleanup command (read-only).
@@ -4410,7 +4643,7 @@ pub(crate) fn reconcile_gone_helpers(
 }
 
 /// Candidate actionable leaf ids in priority order: `in_progress` first, then unblocked `queued`,
-/// each ordered by `sort_order, id`. Open children still own the work.
+/// the person's own requests first, then by `sort_order, id`. Open children still own the work.
 /// Only local (`user` / `bot`) todos are dispatchable; `helper` and passive `external` mirrors are excluded.
 fn actionable_candidates(db: &Connection, bot: &str) -> rusqlite::Result<Vec<(i64, String)>> {
     db.prepare_cached(
@@ -4431,7 +4664,10 @@ fn actionable_candidates(db: &Connection, bot: &str) -> rusqlite::Result<Vec<(i6
                WHERE d.todo_id=t.id AND p.status NOT IN ('done','dismissed')))
            AND NOT EXISTS (SELECT 1 FROM bot_todos c WHERE c.bot=t.bot AND c.parent_id=t.id
                AND c.source IN ('user','bot') AND c.status NOT IN ('done','dismissed'))
-         ORDER BY t.status='queued',t.sort_order,t.id",
+         ORDER BY t.status='queued',
+           -- The first one is the only one a bot is woken for, so an old untouched Todo must not hide these.
+           CASE WHEN t.source='bot' AND t.external_ref LIKE 'journal:%' THEN 0 ELSE 1 END,
+           t.sort_order,t.id",
     )?
     .query_map([bot], |r| Ok((r.get(0)?, r.get(1)?)))?
     .collect()
@@ -4729,7 +4965,14 @@ fn head_any(db: &Connection, bot: &str) -> rusqlite::Result<Option<i64>> {
 /// Select across the whole queue, including plans beyond the UI page limit, skipping
 /// `in_progress` items actively waiting on a future check-in, future ETA, or outgoing handoff/ask.
 fn head_at(db: &Connection, bot: &str, now: i64) -> rusqlite::Result<Option<i64>> {
+    head_without(db, bot, now, &HashSet::new())
+}
+
+fn head_without(db: &Connection, bot: &str, now: i64, skipped: &HashSet<i64>) -> rusqlite::Result<Option<i64>> {
     for (id, status) in actionable_candidates(db, bot)? {
+        if skipped.contains(&id) {
+            continue;
+        }
         if status != "in_progress" {
             return Ok(Some(id));
         }
@@ -4742,21 +4985,41 @@ fn head_at(db: &Connection, bot: &str, now: i64) -> rusqlite::Result<Option<i64>
     Ok(None)
 }
 
-/// Non-waiting ready todos always win; an explicit human wake (`requested == true`) falls
-/// back to the top actionable todo only when every actionable item is currently waiting.
+/// The Todos whose wakes are used up: the bot was told about them `WAKES_PER_TODO` times and they did not change since.
+fn used_up(db: &Connection, bot: &str) -> rusqlite::Result<HashSet<i64>> {
+    db.prepare_cached(
+        "SELECT n.todo_id FROM bot_todo_nudges n JOIN bot_outbox o ON o.id=n.outbox JOIN bot_todos t ON t.id=n.todo_id
+         WHERE n.bot=?1 AND n.nudge_count>=?2 AND n.seen_updated_ms=t.updated_ms AND o.state='typed'",
+    )?
+    .query_map(params![bot, WAKES_PER_TODO], |r| r.get(0))?
+    .collect()
+}
+
+/// The Todo that a wake is about. `advance` and `delivery_ready_at` both ask here, so a wake that was just queued is
+/// not dropped at the next look.
+///
+/// One whose wakes are used up is passed over. One that only waits for its next wake is not: it keeps its place, and
+/// nothing behind it is taken meanwhile. An explicit human wake (`requested == true`) always finds one: with nothing
+/// fresh left it falls back to the first that is used up, and to one that is waiting when every actionable item is.
 fn select_head(
     db: &Connection,
     bot: &str,
     now: i64,
     requested: bool,
 ) -> rusqlite::Result<Option<i64>> {
-    if let Some(id) = head_at(db, bot, now)? {
+    let used_up = used_up(db, bot)?;
+    if let Some(id) = head_without(db, bot, now, &used_up)? {
         return Ok(Some(id));
     }
-    if requested {
-        return head_any(db, bot);
+    if !requested {
+        return Ok(None);
     }
-    Ok(None)
+    if !used_up.is_empty()
+        && let Some(id) = head_at(db, bot, now)?
+    {
+        return Ok(Some(id));
+    }
+    head_any(db, bot)
 }
 
 #[cfg(test)]
@@ -4784,14 +5047,15 @@ pub(super) fn actionable(todo: &BotTodo) -> bool {
 
 // The session target survives replies. Only an unanswered current dispatch
 // blocks a new turn. During warm delivery the target may already be our own.
-fn available(db: &Connection, bot: &str, own: Option<i64>) -> rusqlite::Result<bool> {
-    db.prepare_cached(
+// A command in the background does not hold what a person asked for (`requested`).
+fn available(db: &Connection, bot: &str, own: Option<i64>, now: i64, requested: bool) -> rusqlite::Result<bool> {
+    let free: bool = db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM bots b WHERE b.id=?1 AND b.removed_ms IS NULL
            AND NOT b.sleeping AND b.takes_initiative AND b.takes_messages
            AND NOT EXISTS (SELECT 1 FROM bot_outbox WHERE bot=b.id AND id IS NOT ?2
                AND state IN ('pending','typing'))
            AND NOT EXISTS (SELECT 1 FROM person_pending WHERE bot=b.id AND state IN ('pending','delivering'))
-           AND NOT EXISTS (SELECT 1 FROM bot_cards WHERE bot=b.id AND state='open')
+           AND NOT EXISTS (SELECT 1 FROM bot_cards WHERE bot=b.id AND state='open' AND posted_ms>?3)
            AND NOT EXISTS (SELECT 1 FROM bot_goals WHERE bot=b.id AND state='running')
            AND NOT EXISTS (SELECT 1 FROM bot_missions WHERE bot=b.id AND attempt IS NOT NULL)
            AND NOT EXISTS (
@@ -4809,12 +5073,71 @@ fn available(db: &Connection, bot: &str, own: Option<i64>) -> rusqlite::Result<b
                WHERE p.agent=b.agent_name AND p.launch_key IS NOT NULL AND j.state!='not_sent'
                  AND NOT EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=j.id
                      AND m.status IN ('done','dismissed','failed','in_review'))
+                 AND (coalesce((SELECT max(s.at_ms) FROM journal s
+                         WHERE s.core_id=j.core_id AND s.address=j.address AND s.created_ms=j.created_ms
+                           AND s.kind='task' AND s.state!='not_sent'),j.at_ms)>?4
+                     OR EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=j.id
+                         AND m.status IN ('queued','in_progress')))
                  AND NOT EXISTS (SELECT 1 FROM helper_replies r WHERE r.reply_for=j.launch_key
                      AND r.id>j.id AND r.boundary>=coalesce((SELECT max(s.id) FROM journal s
                          WHERE s.core_id=j.core_id AND s.address=j.address AND s.created_ms=j.created_ms
                            AND s.kind='task' AND s.state!='not_sent'),j.id))))",
     )?
-    .query_row(params![bot, own], |r| r.get(0))
+    .query_row(params![bot, own, now - CARD_HOLD_MS, now - HELPER_HOLD_MS], |r| r.get(0))?;
+    Ok(free && (requested || !held_by_background(db, bot, own, now)?))
+}
+
+/// Whether the bot left a command running and was active a short time ago. The delivery of the wake itself (`own`) is
+/// in the journal before it is typed and does not count.
+fn held_by_background(db: &Connection, bot: &str, own: Option<i64>, now: i64) -> rusqlite::Result<bool> {
+    if crate::background_commands::of_bot(db, bot)?.is_empty() {
+        return Ok(false);
+    }
+    let last: Option<i64> = db
+        .prepare_cached(
+            "SELECT at_ms FROM journal WHERE agent=(SELECT agent_name FROM bots WHERE id=?1) AND kind IN ('task','reply')
+               AND id IS NOT (SELECT task FROM bot_outbox WHERE id=?2)
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row(params![bot, own], |r| r.get(0))
+        .optional()?;
+    Ok(last.is_some_and(|at| now - at < BACKGROUND_HOLD_MS))
+}
+
+/// The text of a wake, with a line about what the bot still has running in the background.
+fn with_background(ctx: &super::Ctx<'_>, bot: &str, mut text: String) -> rusqlite::Result<String> {
+    let running = crate::background_commands::of_bot(ctx.db, bot)?;
+    if running.is_empty() {
+        return Ok(text);
+    }
+    let mut shown: Vec<String> = running
+        .iter()
+        .filter(|running| !running.command.is_empty())
+        .take(BACKGROUND_SHOWN)
+        .map(|running| {
+            let command: String = running.command.chars().filter(|c| !c.is_control()).take(120).collect();
+            match running.started_ms {
+                Some(at) => format!("`{command}` (for {})", super::card_life::ago(ctx.now - at)),
+                None => format!("`{command}`"),
+            }
+        })
+        .collect();
+    match (running.len() - shown.len(), shown.is_empty()) {
+        (0, _) => {}
+        (rest, true) => shown.push(format!("{rest} command(s) whose text is not known")),
+        (rest, false) => shown.push(format!("{rest} more")),
+    }
+    text.push_str(&format!(
+        "{BACKGROUND_LEAD}{}. Look at how far it is before you start the same again.",
+        shown.join(", ")
+    ));
+    Ok(text)
+}
+
+/// Whether a queued wake still says `text`. The line about the background is left out of it: commands come and go
+/// while the wake waits, and that must not drop it.
+fn still_says(queued: &str, text: &str) -> bool {
+    queued.strip_prefix(text).is_some_and(|rest| rest.is_empty() || rest.starts_with(BACKGROUND_LEAD))
 }
 
 /// Core may still be running a helper after a reply was recorded (e.g. background tools).
@@ -4906,6 +5229,125 @@ fn prompt(db: &Connection, todo: &BotTodo, include_cleanup: bool) -> rusqlite::R
     Ok(text)
 }
 
+fn release_check_key(bot: &str) -> String {
+    format!("todo_release_check:{bot}")
+}
+
+fn saved_state(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    db.prepare_cached("SELECT value FROM bot_state WHERE key=?1")?
+        .query_row([key], |r| r.get(0))
+        .optional()
+}
+
+/// Whether a text speaks of a release, an upgrade or a version, in English or Polish.
+fn mentions_release(text: &str) -> bool {
+    const WORDS: [&str; 10] = [
+        "release", "upgrade", "deploy", "rollout", "roll out", "next version", "wydani", "aktualizacj", "wdroż", "wdroz",
+    ];
+    let lower = text.to_lowercase();
+    WORDS.iter().any(|word| lower.contains(word))
+        || lower.split(|c: char| !(c.is_ascii_digit() || c == '.')).any(|part| {
+            let numbers: Vec<&str> = part.trim_matches('.').split('.').collect();
+            numbers.len() == 3 && numbers.iter().all(|n| (1..=3).contains(&n.len()))
+        })
+}
+
+/// The Todos a new server version may have settled: work that speaks of a release or was not changed for a
+/// day, and those that wait for a release.
+fn release_todos(db: &Connection, bot: &str, now_ms: i64) -> rusqlite::Result<Vec<BotTodo>> {
+    let mut todos = open_local(db, bot, LIST_TEXT_LIMIT)?;
+    todos.retain(|todo| match &todo.waiting {
+        Some(wait) => mentions_release(&wait.what),
+        None => {
+            todo.status == "in_progress"
+                && matches!(todo.source.as_str(), "user" | "bot")
+                && (stale_note(todo, now_ms).is_some()
+                    || mentions_release(&todo.title)
+                    || todo.detail.as_deref().is_some_and(mentions_release))
+        }
+    });
+    Ok(todos)
+}
+
+fn release_prompt(from: &str, version: &str, todos: &[BotTodo]) -> String {
+    let mut text = format!(
+        "{} Release check: the SwarmHub server was upgraded from {from} to {version}. These open Todos speak of a release or had no change for over 24 h:",
+        super::notes::SERVER_LEAD
+    );
+    for todo in todos.iter().take(RELEASE_SHOWN) {
+        text.push_str(&format!(
+            "\n- #todo-{} [{}] {}",
+            todo.id,
+            todo.status,
+            super::rotation::clip_bytes(&collapse_line(&todo.title, TITLE_MAX_CHARS), 120)
+        ));
+    }
+    if todos.len() > RELEASE_SHOWN {
+        text.push_str(&format!("\n- {} more in todo_list", todos.len() - RELEASE_SHOWN));
+    }
+    text.push_str(
+        "\nCheck each against the running version and the real state (commits, live behavior). Shipped and verified: \
+        todo_done. Still waiting: todo_wait with what for and the next check date. Obsolete: todo_dismiss with a \
+        reason. Otherwise continue it.",
+    );
+    text
+}
+
+/// Notices a newer server version once and leaves a release check for every bot with Todos it may have settled.
+/// The first version seen is only noted. An older one never counts, so going back and forth wakes nobody.
+fn note_release(ctx: &super::Ctx<'_>, version: &str) -> rusqlite::Result<usize> {
+    let known = saved_state(ctx.db, RELEASE_VERSION_KEY)?;
+    if known.as_deref().is_some_and(|known| !crate::update::newer(version, known)) {
+        return Ok(0);
+    }
+    ctx.db.execute(
+        "INSERT INTO bot_state(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![RELEASE_VERSION_KEY, version],
+    )?;
+    let Some(known) = known else {
+        return Ok(0);
+    };
+    let bots = ctx
+        .db
+        .prepare_cached("SELECT id FROM bots WHERE removed_ms IS NULL")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut noted = 0;
+    for bot in bots {
+        if release_todos(ctx.db, &bot, ctx.now)?.is_empty() {
+            continue;
+        }
+        // One that still waits for an earlier check hears of both upgrades at once.
+        noted += ctx.db.execute(
+            "INSERT OR IGNORE INTO bot_state(key, value) VALUES (?1, ?2)",
+            params![release_check_key(&bot), known],
+        )?;
+    }
+    Ok(noted)
+}
+
+/// Takes back the Todo of a person's message that ended as not sent: the bot never saw it, and the person is
+/// told so and sends it again. Queued messages can end this way long after their Todo was made.
+fn drop_unsent_person_todos(db: &Connection) -> rusqlite::Result<usize> {
+    let unsent = db
+        .prepare_cached(
+            "SELECT t.bot, j.id FROM bot_todos t
+             JOIN journal j ON j.id = CAST(substr(t.external_ref, 9) AS INTEGER)
+             WHERE t.status = 'in_progress' AND t.source = 'bot' AND t.external_ref LIKE 'journal:%'
+               AND t.created_ms = t.updated_ms AND j.kind = 'task' AND j.state = 'not_sent'
+               AND NOT EXISTS (SELECT 1 FROM person_pending p
+                               WHERE p.task = j.id AND p.state IN ('pending', 'delivering'))",
+        )?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut dropped = 0;
+    for (bot, task) in unsent {
+        dropped += super::todo_autotrack::rollback_person_task(db, &bot, task)?;
+    }
+    Ok(dropped)
+}
+
 /// A queued prompt may become obsolete while a terminal starts.
 pub(crate) fn delivery_ready(db: &Connection, outbox: i64) -> rusqlite::Result<bool> {
     delivery_ready_at(db, outbox, crate::history::now())
@@ -4924,17 +5366,25 @@ pub(crate) fn delivery_ready_at(db: &Connection, outbox: i64, now: i64) -> rusql
     let Some((bot, id, seen, queued_ms, queued)) = receipt else {
         return Ok(true);
     };
-    if !available(db, &bot, Some(outbox))? {
-        return Ok(false);
-    }
     let user_wake: bool = db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM bot_todo_wakes WHERE bot=?1)")?
         .query_row([&bot], |r| r.get(0))?;
+    if !available(db, &bot, Some(outbox), now, user_wake)? {
+        return Ok(false);
+    }
     if id == CLEANUP_TODO_ID {
         return Ok(!user_wake
             && has_open_non_helper_todos(db, &bot)?
             && last_cleanup_ms(db, &bot)? == seen
-            && queued == CLEANUP_PROMPT);
+            && still_says(&queued, CLEANUP_PROMPT));
+    }
+    if id == RELEASE_TODO_ID {
+        let Some(from) = saved_state(db, &release_check_key(&bot))? else {
+            return Ok(false);
+        };
+        let version = saved_state(db, RELEASE_VERSION_KEY)?.unwrap_or_default();
+        let todos = release_todos(db, &bot, now)?;
+        return Ok(!user_wake && !todos.is_empty() && still_says(&queued, &release_prompt(&from, &version, &todos)));
     }
     if select_head(db, &bot, now, user_wake)? != Some(id) {
         return Ok(false);
@@ -4947,7 +5397,7 @@ pub(crate) fn delivery_ready_at(db: &Connection, outbox: i64, now: i64) -> rusql
         return Ok(false);
     }
     // Renaming the parent changes the prompt without touching the child's timestamp.
-    Ok(todo.updated_ms == seen && prompt(db, &todo, with_cleanup)? == queued)
+    Ok(todo.updated_ms == seen && still_says(&queued, &prompt(db, &todo, with_cleanup)?))
 }
 
 /// Commit the reservation at the outbox's first confirmed delivery time.
@@ -4963,7 +5413,9 @@ pub(super) fn delivered(db: &Connection, outbox: i64) -> rusqlite::Result<()> {
         })
         .optional()?
     {
-        if todo_id != CLEANUP_TODO_ID {
+        if todo_id == RELEASE_TODO_ID {
+            db.execute("DELETE FROM bot_state WHERE key=?1", [release_check_key(&bot)])?;
+        } else if todo_id != CLEANUP_TODO_ID {
             db.execute(
                 "DELETE FROM bot_todo_wakes WHERE bot=?1 AND user_wake_ms<=?2",
                 params![bot, at],
@@ -4996,6 +5448,38 @@ pub(crate) const BOT_PROGRESS: &str =
                         AND p.launch_key IS NOT NULL AND j.launch_key IS NOT NULL AND j.state!='not_sent'),0))
              FROM bots b WHERE b.id=?1";
 
+/// When the bot last changed a Todo or started a helper.
+fn progress(db: &Connection, bot: &str) -> rusqlite::Result<i64> {
+    db.prepare_cached(BOT_PROGRESS)?.query_row([bot], |r| r.get(0))
+}
+
+/// Whether nothing came of the last `WAKES_WITHOUT_PROGRESS` wakes: since the first of them no Todo changed, no helper
+/// was started and the person asked for nothing. Any of these lets the bot be woken again.
+fn wakes_spent(db: &Connection, bot: &str) -> rusqlite::Result<bool> {
+    let first: Option<i64> = db
+        .prepare_cached(
+            "SELECT coalesce(o.typed_ms, n.last_nudged_ms)
+             FROM bot_todo_nudges n JOIN bot_outbox o ON o.id=n.outbox
+             WHERE n.bot=?1 AND n.todo_id>0 AND o.state='typed'
+             ORDER BY n.outbox DESC LIMIT 1 OFFSET ?2",
+        )?
+        .query_row(params![bot, WAKES_WITHOUT_PROGRESS - 1], |r| r.get(0))
+        .optional()?;
+    let Some(first) = first else {
+        return Ok(false);
+    };
+    if progress(db, bot)? >= first {
+        return Ok(false);
+    }
+    let asked: Option<i64> = db
+        .prepare_cached(
+            "SELECT max(at_ms) FROM journal
+             WHERE agent=(SELECT agent_name FROM bots WHERE id=?1) AND task_origin='user' AND state='sent'",
+        )?
+        .query_row([bot], |r| r.get(0))?;
+    Ok(asked.is_none_or(|at| at < first))
+}
+
 fn next_count(
     ctx: &super::Ctx<'_>,
     todo: &BotTodo,
@@ -5022,6 +5506,10 @@ fn next_count(
         return Ok(Some(prior + 1));
     }
 
+    if wakes_spent(ctx.db, &todo.bot_id)? {
+        return Ok(None);
+    }
+
     if let Some((count, last)) = same_version {
         let retry = match count {
             1 => 15 * 60_000,
@@ -5035,8 +5523,9 @@ fn next_count(
     }
 
     // Never nudged yet for this (bot, todo_id, seen_updated_ms): start at 1.
-    // Shorten settle to 5s only when the bot just made todo/helper progress or moved
-    // from a previous todo; otherwise respect the 60s idle settle window.
+    // Shorten settle to 5s only when the bot made todo/helper progress since its last wake;
+    // otherwise respect the 60s idle settle window. A bot that did nothing about the last Todo
+    // is not chased through the rest of its queue: the wake about another one waits longer.
     let previous: Option<(i64, i64, i64)> = ctx
         .db
         .prepare_cached(
@@ -5047,15 +5536,12 @@ fn next_count(
         )?
         .query_row([&todo.bot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
-    let progress: i64 = ctx
-        .db
-        .prepare_cached(
-            BOT_PROGRESS,
-        )?
-        .query_row([&todo.bot_id], |r| r.get(0))?;
+    let progress = progress(ctx.db, &todo.bot_id)?;
     let settle = if let Some((prev_id, prev_seen, prev_last)) = previous {
-        if prev_id != todo.id || todo.updated_ms > prev_seen || progress > prev_last {
+        if progress > prev_last || (prev_id == todo.id && todo.updated_ms > prev_seen) {
             5_000
+        } else if prev_id != todo.id && ctx.now < prev_last + NO_PROGRESS_PAUSE_MS {
+            return Ok(None);
         } else {
             60_000
         }
@@ -5079,8 +5565,14 @@ fn next_count(
 /// Called last in the desk's immediate transaction. The outbox check and
 /// receipt commit together, including across simultaneous desk ticks.
 pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
+    advance_as(ctx, crate::update::VERSION)
+}
+
+fn advance_as(ctx: &super::Ctx<'_>, version: &str) -> rusqlite::Result<usize> {
     let db = ctx.db;
     super::todo_waits::bring_back(ctx)?;
+    drop_unsent_person_todos(db)?;
+    note_release(ctx, version)?;
     let last_sweep: i64 = db
         .prepare_cached("SELECT value FROM bot_state WHERE key = ?1")?
         .query_row([STALE_HELPER_SWEEP_STATE_KEY], |r| r.get::<_, String>(0))
@@ -5126,7 +5618,8 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
                     ORDER BY id DESC LIMIT 1),0) AS activity
          FROM bots b LEFT JOIN bot_todo_wakes w ON w.bot=b.id
          WHERE b.removed_ms IS NULL AND NOT b.sleeping AND b.takes_initiative AND b.takes_messages
-           AND (w.bot IS NOT NULL OR EXISTS (SELECT 1 FROM bot_todos WHERE bot=b.id
+           AND (w.bot IS NOT NULL OR EXISTS (SELECT 1 FROM bot_state s WHERE s.key='todo_release_check:'||b.id)
+             OR EXISTS (SELECT 1 FROM bot_todos WHERE bot=b.id
                 AND status IN ('queued','in_progress','in_review','failed') AND source IN ('user','bot')
                 AND NOT EXISTS (
                     SELECT 1 FROM bot_todo_cleanup_added a
@@ -5137,21 +5630,51 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
     )?;
     let mut posted = 0;
     for row in candidates.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))? {
-        let (bot, requested, activity) = row?;
+        let (bot, requested, activity): (String, bool, i64) = row?;
         let last_cleanup = last_cleanup_ms(db, &bot)?;
         let due_cleanup = ctx.now.saturating_sub(last_cleanup) >= CLEANUP_INTERVAL_MS;
+        if !requested && let Some(from) = saved_state(db, &release_check_key(&bot))? {
+            let todos = release_todos(db, &bot, ctx.now)?;
+            if todos.is_empty() {
+                db.execute("DELETE FROM bot_state WHERE key=?1", [release_check_key(&bot)])?;
+            } else if (activity == 0 || ctx.now - activity >= CLEANUP_SETTLE_MS)
+                && available(db, &bot, None, ctx.now, false)?
+            {
+                // An older server that runs again for a while does not change what is told.
+                let version = saved_state(db, RELEASE_VERSION_KEY)?.unwrap_or_default();
+                let outbox = super::rules::post(
+                    ctx,
+                    super::rules::Post {
+                        bot: &bot,
+                        text: &with_background(ctx, &bot, release_prompt(&from, &version, &todos))?,
+                        cause: "notice",
+                        ..Default::default()
+                    },
+                )?;
+                db.execute(
+                    "INSERT INTO bot_todo_nudges(outbox,bot,todo_id,seen_updated_ms,last_nudged_ms,nudge_count)
+                     VALUES (?1,?2,?3,0,?4,0)",
+                    params![outbox, bot, RELEASE_TODO_ID, ctx.now],
+                )?;
+                posted += 1;
+                if posted + recent == 2 {
+                    break;
+                }
+                continue;
+            }
+        }
         if let Some(id) = select_head(db, &bot, ctx.now, requested)? {
             if let Some(todo) = one(db, &bot, id)?
                 && let Some(count) = next_count(ctx, &todo, activity, requested)?
             {
-                if !available(db, &bot, None)? {
+                if !available(db, &bot, None, ctx.now, requested)? {
                     continue;
                 }
                 let outbox = super::rules::post(
                     ctx,
                     super::rules::Post {
                         bot: &bot,
-                        text: &prompt(db, &todo, due_cleanup)?,
+                        text: &with_background(ctx, &bot, prompt(db, &todo, due_cleanup)?)?,
                         cause: "notice",
                         ..Default::default()
                     },
@@ -5173,13 +5696,13 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
         if due_cleanup
             && (activity == 0 || ctx.now - activity >= CLEANUP_SETTLE_MS)
             && has_open_non_helper_todos(db, &bot)?
-            && available(db, &bot, None)?
+            && available(db, &bot, None, ctx.now, false)?
         {
             let outbox = super::rules::post(
                 ctx,
                 super::rules::Post {
                     bot: &bot,
-                    text: CLEANUP_PROMPT,
+                    text: &with_background(ctx, &bot, CLEANUP_PROMPT.into())?,
                     cause: "notice",
                     ..Default::default()
                 },
@@ -5477,6 +6000,104 @@ mod tests {
         assert_eq!(tick(&history, 100_000), 1);
     }
 
+    /// A helper of Alpha that never answered, launched at `at`.
+    fn unanswered_helper(db: &Connection, at: i64) {
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                (1,'key','c','t1',1,'alpha-1','task','sent','work',1),
+                (2,'h','c','t2',2,'helper','task','sent','help',{at});
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES(2,'key','H','easy','code','small');"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn a_dead_helper_launch_holds_neither_todo_wakes_nor_the_daily_cleanup() {
+        const NOW: i64 = 1_800_000_000_000;
+        // A Todo to go on with gets a wake of its own; with only a review left the standalone cleanup is sent.
+        for (status, standalone) in [("queued", false), ("in_review", true)] {
+            let (_dir, history) = setup();
+            {
+                let db = history.db().unwrap();
+                db.execute(
+                    "INSERT INTO bot_todos(bot,title,status,source,created_ms,updated_ms) VALUES('alpha','Ready',?1,'bot',1,1)",
+                    [status],
+                )
+                .unwrap();
+                unanswered_helper(&db, NOW - HELPER_HOLD_MS);
+                assert!(available(&db, "alpha", None, NOW, false).unwrap());
+            }
+            assert_eq!(tick(&history, NOW), 1, "{status}");
+            {
+                let db = history.db().unwrap();
+                let (outbox, todo, text): (i64, i64, String) = db
+                    .query_row(
+                        "SELECT o.id,n.todo_id,o.text FROM bot_outbox o JOIN bot_todo_nudges n ON n.outbox=o.id",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap();
+                assert_eq!(todo == CLEANUP_TODO_ID, standalone, "{status}");
+                assert!(is_cleanup_prompt(&text), "{text}");
+                // The same check runs again before the wake is typed.
+                assert!(delivery_ready_at(&db, outbox, NOW + 1).unwrap());
+            }
+            deliver_pending(&history, NOW + 1_000);
+            assert_eq!(last_cleanup_ms(&history.db().unwrap(), "alpha").unwrap(), NOW + 1_000);
+        }
+    }
+
+    #[test]
+    fn an_unanswered_helper_holds_wakes_for_a_day_or_while_its_todo_is_open() {
+        const NOW: i64 = 1_800_000_000_000;
+        let old = NOW - 30 * HELPER_HOLD_MS;
+        for (at, todo, held) in [
+            (NOW, None, true),
+            (NOW - HELPER_HOLD_MS + 1, None, true),
+            (NOW - HELPER_HOLD_MS, None, false),
+            (old, None, false),
+            (old, Some("queued"), true),
+            (old, Some("in_progress"), true),
+            (old, Some("in_review"), false),
+            (old, Some("failed"), false),
+            (old, Some("dismissed"), false),
+            (NOW, Some("in_progress"), true),
+            (NOW, Some("done"), false),
+        ] {
+            let (_dir, history) = setup();
+            {
+                let db = history.db().unwrap();
+                plan(&db, serde_json::json!([{"title":"Ready"}])).unwrap();
+                unanswered_helper(&db, at);
+                if let Some(status) = todo {
+                    db.execute(
+                        "INSERT INTO bot_todos(bot,title,status,source,helper_launch,helper_name,created_ms,updated_ms)
+                         VALUES('alpha','Help',?1,'helper',2,'H',?2,?2)",
+                        params![status, at],
+                    )
+                    .unwrap();
+                }
+                for requested in [false, true] {
+                    assert_eq!(available(&db, "alpha", None, NOW, requested).unwrap(), !held, "{at} {todo:?}");
+                }
+            }
+            assert_eq!(tick(&history, NOW), usize::from(!held), "{at} {todo:?}");
+        }
+
+        // An answer frees the bot at once, as before.
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        unanswered_helper(&db, NOW);
+        assert!(!available(&db, "alpha", None, NOW, false).unwrap());
+        db.execute(
+            "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES('h','c','t2',2,'helper','reply','received','ok',?1)",
+            [NOW],
+        )
+        .unwrap();
+        assert!(available(&db, "alpha", None, NOW, false).unwrap());
+    }
+
     #[test]
     fn follower_retries_from_delivery_after_long_wait() {
         let (_dir, history) = setup();
@@ -5736,6 +6357,206 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(counts, [1, 2, 3, 4]);
+    }
+
+    const MINUTE: i64 = 60_000;
+
+    /// The Todos the bot was woken for, in order, and which wake about each it was.
+    fn woken(history: &History) -> Vec<(i64, i64)> {
+        let db = history.db().unwrap();
+        let mut rows = db.prepare("SELECT todo_id, nudge_count FROM bot_todo_nudges ORDER BY outbox").unwrap();
+        rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    fn pending_wake(history: &History) -> (i64, String) {
+        history
+            .db()
+            .unwrap()
+            .query_row("SELECT id, text FROM bot_outbox WHERE state='pending'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    }
+
+    #[test]
+    fn follower_passes_a_used_up_todo_over_for_the_next_in_the_queue() {
+        let (_dir, history) = setup();
+        let ids = plan(
+            &history.db().unwrap(),
+            serde_json::json!([{"key":"first","title":"First"}, {"key":"second","title":"Second"}]),
+        )
+        .unwrap()
+        .keys;
+        let (first, second) = (ids["first"], ids["second"]);
+        assert_eq!(tick(&history, 100_000), 1);
+        deliver_pending(&history, 100_000);
+        // Between its wakes the first one keeps its place: the second is not taken meanwhile.
+        for at in [1_000_000, 4_600_000] {
+            assert_eq!(tick(&history, at - 1), 0);
+            assert_eq!(tick(&history, at), 1);
+            deliver_pending(&history, at);
+        }
+        assert_eq!(woken(&history), [(first, 1), (first, 2), (first, 3)]);
+
+        // Nothing came of the last wake, so the next Todo waits a quarter of an hour, not five seconds.
+        let turn = 4_600_000 + 15 * MINUTE;
+        assert_eq!(tick(&history, 4_606_000), 0);
+        assert_eq!(tick(&history, turn - 1), 0);
+        assert_eq!(tick(&history, turn), 1);
+        // The next look chooses the same Todo and keeps the wake.
+        let (outbox, text) = pending_wake(&history);
+        assert!(text.contains(&format!("Continue #todo-{second} ")), "{text}");
+        assert!(delivery_ready_at(&history.db().unwrap(), outbox, turn + 2_000).unwrap());
+        assert_eq!(tick(&history, turn + 2_000), 0);
+        assert_eq!(pending_wake(&history).0, outbox);
+        deliver_pending(&history, turn + 3_000);
+
+        // A change gives the first one its turn again, and at once.
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE bot_todos SET updated_ms=?1 WHERE id=?2", params![turn + 10_000, first])
+            .unwrap();
+        assert_eq!(tick(&history, turn + 60_000), 1);
+        assert_eq!(woken(&history)[3..], [(second, 1), (first, 1)]);
+    }
+
+    #[test]
+    fn follower_leaves_a_bot_alone_after_six_wakes_without_progress() {
+        const DAY: i64 = 24 * 60 * MINUTE;
+        let (_dir, history) = setup();
+        let ids: Vec<i64> = {
+            let db = history.db().unwrap();
+            // The daily cleanup prompt is not what this test looks at.
+            db.execute(
+                "INSERT INTO bot_state(key, value) VALUES('todo_cleanup_ms:alpha', ?1)",
+                [(1_000 * DAY).to_string()],
+            )
+            .unwrap();
+            (0..10)
+                .map(|n| create(&db, "alpha", &format!("Ignored {n}"), "queued", "bot", None, 1_000).unwrap().unwrap().id)
+                .collect()
+        };
+        // Two days in which the bot answers every wake with nothing.
+        let ignored_from = |from: i64| -> Vec<i64> {
+            (0..2 * 24 * 4)
+                .map(|step| from + step * 15 * MINUTE)
+                .filter(|at| tick(&history, *at) == 1 && deliver_pending(&history, *at) > 0)
+                .collect()
+        };
+        let wakes = ignored_from(100_000);
+        assert_eq!(wakes.len(), 6, "{wakes:?}");
+        assert!(wakes.windows(2).all(|pair| pair[1] - pair[0] >= 15 * MINUTE), "{wakes:?}");
+        assert_eq!(
+            woken(&history),
+            [(ids[0], 1), (ids[0], 2), (ids[0], 3), (ids[1], 1), (ids[1], 2), (ids[1], 3)]
+        );
+
+        // A message of the person, a helper it started, and a change to a Todo each let it be woken again.
+        for (day, news) in [
+            (3, "INSERT INTO journal(core_id,agent,kind,state,text,at_ms,task_origin)
+                 VALUES('c','alpha-1','task','sent','hi',{at},'user')"),
+            (6, "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES
+                 (901,'key','c','alpha-1','task','sent','work',{at}),(902,'h','c','helper','task','sent','help',{at});
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                 VALUES(902,'key','H','easy','code','small');
+                 INSERT INTO bot_todos(bot,title,status,source,helper_launch,created_ms,updated_ms)
+                 VALUES('alpha','H','done','helper',902,1,1)"),
+            (9, "UPDATE bot_todos SET updated_ms={at} WHERE title='Ignored 9'"),
+        ] {
+            let at = day * DAY;
+            assert_eq!(tick(&history, at), 0, "{news}");
+            history.db().unwrap().execute_batch(&news.replace("{at}", &at.to_string())).unwrap();
+            let wakes = ignored_from(at + 2 * MINUTE);
+            assert_eq!(wakes.len(), 6, "{news}: {wakes:?}");
+        }
+    }
+
+    #[test]
+    fn follower_waits_a_quarter_of_an_hour_for_an_open_card() {
+        let (_dir, history) = setup();
+        let posted = 10_000_000_i64;
+        {
+            let db = history.db().unwrap();
+            plan(&db, serde_json::json!([{"title":"Ready"}])).unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms)
+                 VALUES(1,'key','c','alpha-1','task','sent','work',1);
+                 INSERT INTO bot_cards(bot,launch_key,reply,card,question,posted_ms,state,created_ms)
+                 VALUES('alpha','key',1,1,'?',{posted},'open',{posted})"
+            ))
+            .unwrap();
+        }
+        assert_eq!(tick(&history, posted + 14 * MINUTE), 0);
+        assert_eq!(tick(&history, posted + 16 * MINUTE), 1);
+        let (outbox, _) = pending_wake(&history);
+        assert!(delivery_ready_at(&history.db().unwrap(), outbox, posted + 16 * MINUTE).unwrap());
+    }
+
+    #[test]
+    fn follower_waits_half_an_hour_for_a_command_in_the_background() {
+        let (_dir, history) = setup();
+        let active = 10_000_000_i64;
+        {
+            let db = history.db().unwrap();
+            plan(&db, serde_json::json!([{"title":"Ready"}])).unwrap();
+            db.execute(
+                "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms)
+                 VALUES(1,'key','c','alpha-1','task','sent','work',?1)",
+                [active],
+            )
+            .unwrap();
+            crate::background_commands::claude_started(&db, "key", "b1", "cargo test --workspace", active - 5 * MINUTE)
+                .unwrap();
+        }
+        assert_eq!(tick(&history, active + 29 * MINUTE), 0);
+        let due = active + 31 * MINUTE;
+        assert_eq!(tick(&history, due), 1);
+        let (outbox, text) = pending_wake(&history);
+        assert!(
+            text.contains("\nStill running in the background: `cargo test --workspace` (for 36 min). "),
+            "{text}"
+        );
+        assert!(crate::core::validate_task(&text).is_ok());
+
+        // The delivery itself is in the journal before it is typed. It is no activity that holds its own wake.
+        history
+            .db()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO journal(id,core_id,agent,kind,state,text,at_ms)
+                 VALUES(2,'c','alpha-1','task','pending','wake',{due});
+                 UPDATE bot_outbox SET state='typing',task=2 WHERE id={outbox}"
+            ))
+            .unwrap();
+        assert!(delivery_ready_at(&history.db().unwrap(), outbox, due + 1_000).unwrap());
+        // Nor does it drop the wake that the command ends just then.
+        crate::background_commands::claude_stopped(&history.db().unwrap(), "key", Some(&serde_json::json!([]))).unwrap();
+        assert!(delivery_ready_at(&history.db().unwrap(), outbox, due + 1_000).unwrap());
+    }
+
+    #[test]
+    fn follower_does_not_hold_a_persons_request_for_a_command_in_the_background() {
+        let (_dir, history) = setup();
+        let active = 10_000_000_i64;
+        {
+            let db = history.db().unwrap();
+            plan(&db, serde_json::json!([{"title":"Ready"}])).unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms)
+                 VALUES(1,'key','c','alpha-1','task','sent','work',{active});
+                 INSERT INTO background_commands(launch,id,command) VALUES(1,'b1','npm run dev'),(1,'b2','')"
+            ))
+            .unwrap();
+        }
+        assert_eq!(tick(&history, active + 2 * MINUTE), 0);
+        history
+            .db()
+            .unwrap()
+            .execute("INSERT INTO bot_todo_wakes VALUES('alpha',?1)", [active + 2 * MINUTE])
+            .unwrap();
+        assert_eq!(tick(&history, active + 2 * MINUTE), 1);
+        let (outbox, text) = pending_wake(&history);
+        assert!(text.contains("background: `npm run dev`, 1 more. "), "{text}");
+        assert!(delivery_ready_at(&history.db().unwrap(), outbox, active + 2 * MINUTE).unwrap());
     }
 
     #[test]
@@ -6715,12 +7536,14 @@ mod tests {
             "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms) VALUES('alpha','notice','x','typing',1,9999999999999)",
             "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms) VALUES('alpha','c','t',1,1,'p',1)",
             "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms,state) VALUES('alpha','c','t',1,1,'p',1,'delivering')",
-            "INSERT INTO bot_cards(bot,launch_key,reply,card,question,posted_ms,state,created_ms) VALUES('alpha','key',1,1,'?',1,'open',1)",
+            // Asked at `now`.
+            "INSERT INTO bot_cards(bot,launch_key,reply,card,question,posted_ms,state,created_ms) VALUES('alpha','key',1,1,'?',1800000000000,'open',1)",
             "INSERT INTO bot_goals(bot,objective,state,step_limit,created_ms,updated_ms) VALUES('alpha','g','running',1,1,1)",
             "INSERT INTO bot_missions(bot,objective,interval_seconds,next_ms,attempt,report_due_ms,created_ms,updated_ms)
                 VALUES('alpha','m',1,2,'attempt',3,1,1)",
             "INSERT INTO session_active_task VALUES('key',1,0,1)",
-            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES(2,'h','c','helper','task','sent','help',2);
+            // Launched at `now`.
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES(2,'h','c','helper','task','sent','help',1800000000000);
              INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES(2,'key','H','easy','code','small')",
         ] {
             crate::bots::testing::at(&history, now, &crate::bots::Settings::default(), |ctx| {
@@ -6871,6 +7694,122 @@ mod tests {
                    DONE_PER_BOT_LIMIT + 1);
         assert_eq!(fleet.iter().filter(|todo| todo.title == "Standalone").count() as i64,
                    DONE_PER_BOT_LIMIT);
+    }
+
+    #[test]
+    fn todo_list_flags_in_progress_work_nobody_touched_for_a_day() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let now = crate::history::now();
+        let day_old = now - STALE_IN_PROGRESS_MS - 60_000;
+        let add = |title: &str, status: &str, at: i64| {
+            create(&db, "alpha", title, status, "bot", None, at).unwrap().unwrap().id
+        };
+        let fresh = add("Fresh work", "in_progress", now);
+        let old = add("Old work", "in_progress", day_old);
+        let planned = add("Old plan", "queued", day_old);
+        let bot = super::super::one(&db, "alpha").unwrap().unwrap();
+        let list = list_text(&db, &bot).unwrap();
+        let lines: Vec<&str> = list.lines().collect();
+        assert!(lines.contains(&format!("#todo-{fresh} [in_progress] Fresh work").as_str()), "{list}");
+        assert!(lines.contains(&format!("#todo-{old} [in_progress] Old work [untouched 1d]").as_str()), "{list}");
+        assert!(lines.contains(&format!("#todo-{planned} [ready] Old plan").as_str()), "{list}");
+        assert!(list.contains("1 in_progress for over 24 h without a change"), "{list}");
+    }
+
+    #[test]
+    fn a_request_of_the_person_is_nudged_before_an_older_untouched_todo() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let old = create(&db, "alpha", "Old backlog", "in_progress", "bot", None, 1000).unwrap().unwrap();
+        db.execute(
+            "INSERT INTO bot_todos(bot, title, status, source, created_ms, updated_ms, sort_order, external_ref)
+             VALUES ('alpha', 'Fix the login', 'in_progress', 'bot', 2000, 2000, 99, 'journal:7')",
+            [],
+        )
+        .unwrap();
+        let asked = db.last_insert_rowid();
+        assert_eq!(head(&db, "alpha").unwrap(), Some(asked));
+        transition(&db, "alpha", asked, "done", None, None, 3000).unwrap().unwrap().unwrap();
+        assert_eq!(head(&db, "alpha").unwrap(), Some(old.id));
+    }
+
+    #[test]
+    fn the_todo_of_a_message_that_was_never_sent_is_taken_back() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let ask = |text: &str, state: &str| -> i64 {
+            let task: i64 = db
+                .query_row(
+                    "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, at_ms)
+                     VALUES ('core', 't1', 42, 'alpha-1', 'task', ?1, ?2, 1000) RETURNING id",
+                    params![state, text],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            super::super::todo_autotrack::track_person_task(&db, "alpha", task, text, 1000).unwrap().unwrap().0
+        };
+        let expired = ask("Fix the login button in the Mac app", "not_sent");
+        let waiting = ask("Send the invoice report to the accountant", "pending");
+        let unsure = ask("Rename the beta channel", "start_not_observed");
+        assert_eq!(drop_unsent_person_todos(&db).unwrap(), 1);
+        assert!(one(&db, "alpha", expired).unwrap().is_none());
+        for kept in [waiting, unsure] {
+            assert_eq!(one(&db, "alpha", kept).unwrap().unwrap().status, "in_progress");
+        }
+        assert_eq!(drop_unsent_person_todos(&db).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_new_server_version_wakes_once_the_bots_whose_todos_it_may_settle() {
+        const AT: i64 = 10 * 24 * 60 * 60 * 1_000;
+        let (_dir, history) = setup();
+        let set = crate::bots::Settings::default();
+        let add = |bot: &str, title: &str| {
+            create(&history.db().unwrap(), bot, title, "in_progress", "bot", None, AT).unwrap().unwrap().id
+        };
+        let shipped = add("alpha", "Footer fix is merged, waits for release 0.2.180");
+        add("beta", "Write the minutes");
+        let note = |version: &str| {
+            crate::bots::testing::at(&history, AT, &set, |ctx| note_release(ctx, version))
+        };
+        assert_eq!(note("0.2.179"), 0, "the first version seen is only noted");
+        assert_eq!(note("0.2.178"), 0, "an older server is no upgrade");
+        let run = |now: i64| crate::bots::testing::at(&history, now, &set, |ctx| advance_as(ctx, "0.2.180"));
+        let checks = || -> Vec<(i64, String, String)> {
+            history
+                .db()
+                .unwrap()
+                .prepare("SELECT id, bot, text FROM bot_outbox WHERE text LIKE '%Release check:%'")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        run(AT + 1_000);
+        let told = checks();
+        assert_eq!(told.len(), 1, "{told:?}");
+        let (outbox, bot, text) = &told[0];
+        assert_eq!(bot, "alpha");
+        assert!(text.contains("upgraded from 0.2.179 to 0.2.180"), "{text}");
+        assert!(text.contains(&format!("#todo-{shipped} [in_progress] Footer fix")), "{text}");
+        assert!(delivery_ready_at(&history.db().unwrap(), *outbox, AT + 2_000).unwrap());
+
+        crate::bots::testing::at(&history, AT + 3_000, &set, |ctx| crate::bots::rules::typed(ctx, *outbox));
+        assert_eq!(saved_state(&history.db().unwrap(), &release_check_key("alpha")).unwrap(), None);
+        run(AT + 10 * 60_000);
+        assert_eq!(checks().len(), 1, "one check per upgrade");
+    }
+
+    #[test]
+    fn release_words_and_versions_are_recognized_in_both_languages() {
+        for text in ["Waits for the next release", "Czeka na wydanie", "Po wdrożeniu sprawdzić", "Shipped in 0.2.179?"] {
+            assert!(mentions_release(text), "{text}");
+        }
+        for text in ["Write the minutes", "Call 192.168.1.20", "Meeting on 28.12.2026", "Version one"] {
+            assert!(!mentions_release(text), "{text}");
+        }
     }
 
     #[test]
@@ -10107,6 +11046,144 @@ mod tests {
         assert_eq!(sweep_stale_helper_in_review(&db, LEFTOVER_NOW).unwrap(), 2);
         let detail = open_local(&db, "alpha", 9).unwrap()[0].detail.clone().unwrap();
         assert!(detail.ends_with("NAME`: easy-1 (older one, #todo-701), easy-1"), "{detail}");
+    }
+
+    #[test]
+    fn sweep_dismisses_failed_helper_todos_after_seven_days_but_never_a_failed_review() {
+        let (_dir, history) = setup();
+        let old = LEFTOVER_NOW - FAILED_HELPER_KEEP_MS;
+        {
+            let db = history.db().unwrap();
+            // The start mark of the in_review sweep does not hold these back.
+            db.execute("UPDATE bot_todo_sweep_start SET after_todo_id = 10000", []).unwrap();
+            for id in 901..=907 {
+                seed_leftover(&db, id, "alpha", old);
+            }
+            // Its review said FAIL, and the reason it failed for later does not repeat that.
+            seed_helper_review_case(
+                &db, 908, 908, 10_908, "alpha", "Failed by its review", "Timed out after 30m without answering",
+                old, old, Some("FAIL\nBroken."),
+            );
+            db.execute("UPDATE bot_todos SET status = 'failed', detail = 'Timed out after 30m without answering'", [])
+                .unwrap();
+            for sql in [
+                "UPDATE bot_todos SET detail = NULL WHERE id = 902".to_owned(),
+                format!("UPDATE bot_todos SET detail = '{REVIEW_FAIL_DETAIL}' WHERE id = 903"),
+                format!("UPDATE bot_todos SET updated_ms = {} WHERE id = 904", old + 1),
+                "UPDATE bot_todos SET source = 'bot', helper_launch = NULL WHERE id = 905".to_owned(),
+                "INSERT INTO bot_todos(id,bot,title,status,source,created_ms,updated_ms)
+                 VALUES(950,'alpha','Waits for 906','queued','bot',1,1)".to_owned(),
+                "INSERT INTO bot_todo_deps(todo_id,depends_on_id) VALUES(950,906)".to_owned(),
+                "INSERT INTO bot_todo_status_cleanups VALUES(907,'other','in_review','in_progress',NULL,1,NULL,'r',2)".to_owned(),
+            ] {
+                assert_eq!(db.execute(&sql, []).unwrap(), 1, "{sql}");
+            }
+        }
+        let progress_before = progress(&history.db().unwrap(), "alpha").unwrap();
+        let _ = tick(&history, LEFTOVER_NOW);
+        let db = history.db().unwrap();
+        let why = "Timed out after 30m without answering";
+        assert_eq!(
+            todo_state(&db, 901),
+            ("dismissed".into(), Some(format!("Failed, closed by age after 7 days: {why}")), LEFTOVER_NOW)
+        );
+        assert_eq!(
+            todo_state(&db, 902).1.as_deref(),
+            Some("Failed, closed by age after 7 days: no reason recorded")
+        );
+        for (id, stays) in [
+            (903, "a failed review"), (904, "younger than 7 days"), (905, "a Todo of the bot itself"),
+            (906, "another Todo waits for it"), (907, "tracked by another batch"), (908, "a failed chained review"),
+        ] {
+            assert_eq!(todo_state(&db, id).0, "failed", "{stays}");
+        }
+        assert_eq!(progress(&db, "alpha").unwrap(), progress_before, "closing by age is no progress of the bot");
+        let reason: String = db
+            .query_row("SELECT reason FROM bot_todo_status_cleanups WHERE todo_id = 901", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reason, "dismissed by age (failed_helper)");
+
+        assert_eq!(sweep_stale_helper_in_review(&db, LEFTOVER_NOW).unwrap(), 0, "a second run changes nothing");
+        let undone = cleanup_helper_in_review_undo(&db, SWEEP_FAILED_HELPER_BATCH).unwrap();
+        assert_eq!(undone, HelperCleanupUndoResult { restored: 2, removed_added: 0, kept_added: 0 });
+        assert_eq!(todo_state(&db, 901), ("failed".into(), Some(why.into()), old));
+    }
+
+    #[test]
+    fn idle_review_findings_move_to_a_todo_that_wakes_the_bot() {
+        let (_dir, history) = setup();
+        let old = LEFTOVER_NOW - STALE_IN_PROGRESS_MS;
+        {
+            let db = history.db().unwrap();
+            // From before the start mark of the in_review sweep, as the oldest live ones are.
+            db.execute("UPDATE bot_todo_sweep_start SET after_todo_id = 10000", []).unwrap();
+            for id in 921..=928 {
+                seed_leftover(&db, id, "alpha", old);
+                seed_answer(&db, id, "Codex", "Finished.");
+            }
+            // The verdict is only in the answer of the chained review.
+            seed_helper_review_case(
+                &db, 929, 929, 10_929, "alpha", "Chained work", "", old, old, Some("FAIL\nBroken."),
+            );
+            seed_answer(&db, 929, "Codex", "Finished.");
+            db.execute("UPDATE bot_todos SET status = 'in_progress', detail = ?1", [REVIEW_CONCERNS_DETAIL]).unwrap();
+            for sql in [
+                "UPDATE bot_todos SET detail = NULL WHERE id IN (922, 929)".to_owned(),
+                format!("UPDATE bot_todos SET updated_ms = {} WHERE id = 923", old + 1),
+                "DELETE FROM journal WHERE reply_for = 'h-924'".to_owned(),
+                // A newer task of the same helper has no answer yet.
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 SELECT core_id,address,created_ms,agent,'task','sent','Fix it',at_ms FROM journal WHERE id = 925".to_owned(),
+                "INSERT INTO helper_review_chains(source_launch,source_task,bot,base,source_name,source_summary,instruction,state,created_ms)
+                 VALUES(926,926,'alpha','main','s','sum','','running',1)".to_owned(),
+                "UPDATE bot_todos SET bot = 'gone' WHERE id = 927".to_owned(),
+                // An earlier sweep opened this one again and keeps its undo.
+                format!("INSERT INTO bot_todo_status_cleanups
+                         VALUES(928,'{SWEEP_HELPER_BATCH}','in_review','in_progress',NULL,1,NULL,'reopened',{old})"),
+            ] {
+                assert!(db.execute(&sql, []).unwrap() > 0, "{sql}");
+            }
+        }
+
+        assert_eq!(tick(&history, LEFTOVER_NOW), 0, "924 and 925 are still at work and hold the bot");
+        let db = history.db().unwrap();
+        for (id, stays) in [
+            (922, "no findings"), (923, "changed less than a day ago"), (924, "the helper never answered"),
+            (925, "the helper has a newer task"), (926, "its review still runs"), (927, "the bot was removed"),
+        ] {
+            assert_eq!(todo_state(&db, id).0, "in_progress", "{stays}");
+        }
+        let added = open_local(&db, "alpha", 200).unwrap();
+        assert_eq!(added.len(), 3);
+        for (todo, (from, read, verdict)) in added.iter().zip([
+            (921, "w921", REVIEW_CONCERNS_DETAIL), (928, "w928", REVIEW_CONCERNS_DETAIL), (929, "r", REVIEW_FAIL_DETAIL),
+        ]) {
+            assert_eq!((todo.status.as_str(), todo.source.as_str()), ("queued", "bot"));
+            assert!(todo.title.starts_with("Settle the review findings: "), "{}", todo.title);
+            let detail = todo.detail.as_deref().unwrap();
+            assert!(detail.contains(&format!("(#todo-{from})")) && detail.ends_with(verdict), "{detail}");
+            assert!(detail.contains(&format!("helper read {read}`")), "{detail}");
+            assert_eq!(
+                todo_state(&db, from),
+                ("dismissed".into(), Some(format!("Review findings moved to #todo-{}", todo.id)), LEFTOVER_NOW)
+            );
+        }
+        // Every finding moves once, and the undo of the earlier sweep keeps what it saved.
+        assert_eq!(sweep_stale_helper_in_review(&db, LEFTOVER_NOW).unwrap(), 0);
+        let batch: String = db
+            .query_row("SELECT batch FROM bot_todo_status_cleanups WHERE todo_id = 928", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(batch, SWEEP_HELPER_BATCH);
+
+        db.execute("UPDATE bot_todos SET status = 'done' WHERE id IN (924, 925)", []).unwrap();
+        drop(db);
+        assert_eq!(tick(&history, LEFTOVER_NOW + 1_000), 1, "the bot is woken for the first of them");
+        let text: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT text FROM bot_outbox WHERE state = 'pending'", [], |r| r.get(0))
+            .unwrap();
+        assert!(text.contains(&format!("#todo-{} [queued] Settle the review findings", added[0].id)), "{text}");
     }
 
     #[test]

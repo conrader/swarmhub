@@ -610,11 +610,11 @@ async fn attach(
     if !hello.supports("terminal.put") {
         return Err(Failure::Input("This Herdr Core does not support file staging.").into());
     }
-    w.core.agent(&id, created).await?.require_live()?;
+    w.agent(&id, created).await?.require_live()?;
     let data = connection.read(&path).await?;
     if w.core.identify().await?.core.id != hello.core.id {
         return Err(Failure::Input("Herdr Core changed before the file could be attached.").into());
     }
-    let terminal = w.core.agent(&id, created).await?;
+    let terminal = w.agent(&id, created).await?;
     stage_attachment(w, terminal, hello.core.id, name, data.into()).await
 }

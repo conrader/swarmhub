@@ -131,4 +131,67 @@ import Testing
         #expect(try await beside(.working) > 1)
         #expect(try await beside(.answered) == 0)
     }
+
+    /// The unbroken bands of grey ink between two columns, top to bottom, in points: one for each line of text there.
+    private static func lines(_ image: NSBitmapImageRep, _ columns: Range<CGFloat>, scale: CGFloat) -> [ClosedRange<CGFloat>] {
+        var bands: [ClosedRange<Int>] = []
+        for y in 0..<image.pixelsHigh {
+            let inked = (Int(columns.lowerBound * scale)..<Int(columns.upperBound * scale)).contains { x in
+                guard let colour = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                return colour.brightnessComponent > 0.35 && colour.saturationComponent < 0.3
+            }
+            guard inked else { continue }
+            if let last = bands.last, last.upperBound == y { bands[bands.count - 1] = last.lowerBound...(y + 1) } else { bands.append(y...(y + 1)) }
+        }
+        return bands.map { CGFloat($0.lowerBound) / scale...CGFloat($0.upperBound) / scale }
+    }
+
+    /// #todo-6765: a running time hung a line below the name and pushed the state another line down.
+    @Test func nameTimeAndTerminalShareOneLineAndTheStateFollowsDirectly() async throws {
+        let started = UInt64((Date().timeIntervalSince1970 - 748) * 1000)
+        let working = HerdrClient.Helper(address: "t9", createdMs: started, name: "fix-ci", modelLabel: "Opus 5.6", sidebarSummary: "Read · flame.png",
+                                         state: "live", status: .init(state: "working"))
+        let parent = bot(.blue), image = try await row(working, of: parent)
+        let left = Self.lines(image, Self.column..<62, scale: 2), time = Self.lines(image, 160..<207, scale: 2), button = Self.lines(image, 213..<233, scale: 2)
+        try #require(left.count == 2 && time.count == 1 && button.count == 1, "\(left) \(time) \(button)")
+        #expect(abs(time[0].upperBound - left[0].upperBound) <= 0.5, "the name and the time stand on one baseline")
+        let middle = { (line: ClosedRange<CGFloat>) in (line.lowerBound + line.upperBound) / 2 }
+        #expect(abs(middle(button[0]) - middle(time[0])) <= 1.5, "the terminal button is on the same line")
+        #expect(left[1].lowerBound - left[0].upperBound < 10, "no empty line between the name and the state")
+        #expect(HerdrHelperRow.height - left[1].upperBound < 10, "nor under the state")
+    }
+
+    /// #todo-6702: a helper has its bot's face, a script under the same bot has a dot.
+    @Test func aHelperHasAFaceAndAScriptHasADot() async throws {
+        let parent = bot(.orange), orange = try Self.hue(AvatarColour.orange.hex)
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        store.bots = [parent]
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let agent = try decoder.decode(HerdrClient.Agent.self, from: Data(#"""
+            {"address":"t1","created_ms":1,"name":"a","state":"live","status":{"state":"working"},"background_only":true,
+             "background_commands":[{"id":"b1","command":"npm run dev"}]}
+            """#.utf8))
+        store.herdrAgentPresence[parent.id] = HerdrAgentPresence(server: store.herdrServer(for: parent), agent: agent)
+        try #require(store.backgroundCommands(of: parent).count == 1)
+        func under(expanded: Bool) async throws -> NSBitmapImageRep {
+            store.setSessionsExpanded(expanded, for: parent)
+            let view = VStack(spacing: 0) { SidebarBotSessions(bot: parent, groups: []) { _ in Color.clear.frame(height: 30) } }
+                .environmentObject(store).frame(width: 236, height: 70, alignment: .top).background(AppColor.sidebar)
+            let data = try #require(await SnapshotRenderer.png(view, size: NSSize(width: 236, height: 70), scale: 2, scheme: .dark))
+            return try #require(NSBitmapImageRep(data: data))
+        }
+        /// Bright pixels below the bot's own row.
+        func ink(_ image: NSBitmapImageRep) -> Int {
+            var count = 0
+            for x in 60..<image.pixelsWide {
+                for y in 62..<image.pixelsHigh where (image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?.brightnessComponent ?? 0) > 0.4 { count += 1 }
+            }
+            return count
+        }
+        let open = try await under(expanded: true), folded = try await under(expanded: false)
+        #expect(ink(open) > 60 && ink(folded) == 0, "the script stands under the bot and folds with its helpers")
+        #expect(Self.ink(open, hue: orange, width: 236, scale: 2) < 3, "a script has no face")
+        #expect(Self.ink(try await row(helper(), of: parent), hue: orange, width: Self.column, scale: 2) > 80, "a helper keeps its face")
+    }
 }

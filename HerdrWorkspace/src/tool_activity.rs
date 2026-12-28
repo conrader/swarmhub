@@ -4,7 +4,10 @@
 //! describe the call on standard input (`tool_name`, `tool_input`, `tool_use_id`); Gemini CLI's hook
 //! (`gemini_agent`) reports its BeforeTool and AfterTool the same way. The hook sends one line to the
 //! workspace's live socket; the workspace keeps the newest calls of each launch in memory only. A Claude
-//! prompt sent by the helper stop control also uses PreToolUse to restrict its tools to the selected helper run.
+//! prompt sent by the helper stop control also uses PreToolUse to restrict its tools to the selected helper run,
+//! and a deletion that does not name its target literally is sent back there (`deletions`).
+
+mod deletions;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +28,11 @@ const CALLS: usize = 32;
 const COMMAND_LIMIT: usize = 16 * 1024;
 const SESSIONS: usize = 256;
 const KEEP: Duration = Duration::from_secs(30 * 60);
+
+/// What Claude reads in place of a deletion that names its target by a variable, a command or a pattern. The
+/// helper brief and the bot notes quote its first words: this refusal may be answered with one rewrite.
+pub(crate) const LITERAL_PATH: &str =
+    "Not run. Resolve the path, check it, then send one plain rm with the same target as a literal path.";
 
 #[derive(Deserialize)]
 struct AntigravityToolCall {
@@ -511,6 +519,14 @@ fn report(decision: &mut Option<&'static str>) {
         *decision = Some("This SwarmHub stop request applies only to the selected helper run.");
         return;
     }
+    // Before the part for Claude's own subagents, whose deletions are held to the same.
+    if phase == Phase::Started
+        && std::env::var_os(crate::agent::claude_control::ENABLED).is_some()
+        && needs_literal_path(&tool, input)
+    {
+        *decision = Some(LITERAL_PATH);
+        return;
+    }
     if let (Some(child), Some(session)) = (&hook.agent_id, &hook.session_id)
         && std::env::var_os("SWARMHUB_CLAUDE_CHILD_HOOKS").is_some()
     {
@@ -532,6 +548,14 @@ fn report(decision: &mut Option<&'static str>) {
         .filter(|_| phase == Phase::Finished)
         .and_then(|input| crate::turn_steps::NativeTask::read(&tool, input, made));
     send_with_task(&journal, key, phase, &tool, input, call_id, task);
+}
+
+/// Whether this call is a deletion to be sent again with a literal path. Nothing is ever allowed or rewritten here.
+fn needs_literal_path(tool: &str, input: Option<&Value>) -> bool {
+    tool == "Bash"
+        && input
+            .and_then(|input| input.get("command")?.as_str())
+            .is_some_and(|command| command.len() <= COMMAND_LIMIT && deletions::unresolved(command))
 }
 
 /// Tells the running workspace that a tool call of launch `key` started or ended. Gives up at once when the
@@ -777,6 +801,18 @@ mod tests {
         let long = detail("Bash", &json!({"command":"x".repeat(500)})).unwrap();
         assert!(long.chars().count() == DETAIL_CHARS && long.ends_with('…'));
         assert_eq!(clean("a\u{1b}[0m\tb", 20), "a [0m b");
+    }
+
+    #[test]
+    fn only_a_shell_call_can_need_a_literal_path() {
+        let input = json!({"command": "rm -rf \"$DIR\"", "description": "Clean"});
+        assert!(needs_literal_path("Bash", Some(&input)));
+        assert!(!needs_literal_path("Read", Some(&input)));
+        assert!(!needs_literal_path("Bash", None));
+        assert!(!needs_literal_path("Bash", Some(&json!({"command": ["rm", "$DIR"]}))));
+        assert!(!needs_literal_path("Bash", Some(&json!({"command": "rm -rf /tmp/build"}))));
+        let long = format!("rm $DIR {}", "x".repeat(COMMAND_LIMIT));
+        assert!(!needs_literal_path("Bash", Some(&json!({"command": long}))));
     }
 
     #[test]

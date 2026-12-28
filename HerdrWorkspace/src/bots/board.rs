@@ -35,6 +35,8 @@ pub(crate) const MAX_BOT_NAME_CHARS: usize = 64;
 pub(crate) const MAX_REASON_CHARS: usize = 240;
 pub(crate) const MAX_WAIT_TOPIC_CHARS: usize = 200;
 
+const CODE_REFUSED: &str = "Board content rejected: it looks like a login code, a sign-in link or a password reset. These never go on the board, whatever its mode, and nothing was stored. Pass it directly to its owner. If it is none of these, describe it without the number or the link.";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PostRequest {
@@ -585,7 +587,8 @@ fn validate_field(
     Ok(trimmed)
 }
 
-/// Inserts a new board entry and its initial `posted` history item.
+/// Inserts a new board entry and its initial `posted` history item. A code or a sign-in link is refused and a private
+/// matter is hidden in every mode: `off` only means that the board takes no inbound messages and matches nobody.
 pub(crate) fn post_entry(
     ctx: &Ctx<'_>,
     bot: &Bot,
@@ -656,6 +659,9 @@ pub(crate) fn post_entry(
         link,
         ..classify::Message::default()
     };
+    if message.may_be_code() {
+        return Ok(Err(CODE_REFUSED.to_owned()));
+    }
     // Only an entry the board delivers makes a second post pointless; beside the present delivery both stay.
     if !message.message_ref.is_empty() {
         let posted: Option<i64> = ctx
@@ -678,7 +684,9 @@ pub(crate) fn post_entry(
     record_history(ctx.db, id, "posted", &bot.id, &bot.name, urgency, ctx.now)?;
     let entry = view(ctx.db, id, Viewer::Person)?.expect("inserted board entry exists");
     let matches = find_matching_waits(ctx.db, &entry, ctx.now)?;
-    if mode != inbound::Mode::Off {
+    if mode == inbound::Mode::Off {
+        inbound::protect(ctx, id, &message, false)?;
+    } else {
         inbound::settle(ctx, id, &message, None, false)?;
     }
     let entry = view(ctx.db, id, Viewer::Bot(&bot.id))?.expect("inserted board entry exists");
@@ -735,6 +743,61 @@ pub(crate) fn get_entry_with_history(
         }
     }
     Ok(Some(BoardEntryDetail { entry, history }))
+}
+
+/// How much is on the board for the chief of staff's heartbeat. Private entries are only counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Totals {
+    pub open: usize,
+    /// Of the open ones that are not private: how urgent a private one is stays private too.
+    pub urgent: usize,
+    pub private: usize,
+    pub claimed: usize,
+}
+
+/// What the server posted beside the present delivery is only compared: nobody has to act on it.
+const COMPARED: &str =
+    "EXISTS (SELECT 1 FROM bot_board_meta c WHERE c.entry = e.id AND c.origin = 'server' AND c.live = 0)";
+const PRIVATE: &str = "EXISTS (SELECT 1 FROM bot_board_meta p WHERE p.entry = e.id AND p.private = 1)";
+
+pub(crate) fn totals(db: &Connection) -> rusqlite::Result<Totals> {
+    db.prepare_cached(&format!(
+        "SELECT coalesce(sum(e.state = 'open'), 0),
+                coalesce(sum(e.state = 'open' AND e.urgency = 'urgent' AND NOT {PRIVATE}), 0),
+                coalesce(sum(e.state = 'open' AND {PRIVATE}), 0),
+                coalesce(sum(e.state = 'claimed'), 0)
+         FROM bot_board_entries e WHERE e.state IN ('open', 'claimed') AND NOT {COMPARED}"
+    ))?
+    .query_row([], |row| {
+        let count = |index: usize| row.get::<_, i64>(index).map(|n| n.max(0) as usize);
+        Ok(Totals { open: count(0)?, urgent: count(1)?, private: count(2)?, claimed: count(3)? })
+    })
+}
+
+/// The open and claimed entries that may be named beside a bot. A private one never is: even when `reader` may read
+/// it, whose it is stays out.
+pub(crate) fn nameable(db: &Connection, reader: &str) -> rusqlite::Result<Vec<BoardEntry>> {
+    let mut out = Vec::new();
+    for state in ["open", "claimed"] {
+        let filter = ListFilter { state: Some(state.to_owned()), limit: Some(MAX_LIST_LIMIT), ..ListFilter::default() };
+        for entry in list_entries(db, &filter, "open", Viewer::Bot(reader))?.unwrap_or_default() {
+            let compared = entry.origin == "server" && !inbound::is_live(db, entry.id)?;
+            if !entry.private && !entry.redacted && !compared {
+                out.push(entry);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether an urgent entry that nobody took arrived after `since_ms`.
+pub(crate) fn has_urgent_since(db: &Connection, since_ms: i64) -> rusqlite::Result<bool> {
+    db.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM bot_board_entries e
+                       WHERE e.state = 'open' AND e.urgency = 'urgent' AND e.created_ms > ?1
+                         AND NOT {PRIVATE} AND NOT {COMPARED})"
+    ))?
+    .query_row([since_ms], |row| row.get(0))
 }
 
 pub(crate) fn counts(db: &Connection) -> rusqlite::Result<BoardCounts> {

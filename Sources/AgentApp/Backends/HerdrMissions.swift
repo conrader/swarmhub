@@ -23,6 +23,16 @@ extension HerdrClient {
         )
     }
 
+    /// Turns the bot's own timer on or off, or changes its rhythm. The mission's direction stays.
+    func setHeartbeat(on: Bool, intervalSeconds: Int, for bot: UUID) async throws -> ServerMission? {
+        try await snakeCaseCoreAPI.setMission(
+            botID: bot.uuidString.lowercased(),
+            objective: nil,
+            intervalSeconds: on ? intervalSeconds : nil,
+            wakeMode: on ? "self_timer" : "main_directed"
+        )
+    }
+
     func plantChiefMission(_ objective: String, chief: UUID, reason: String, for bot: UUID) async throws -> ServerMission? {
         try await snakeCaseCoreAPI.plantMission(
             botID: bot.uuidString.lowercased(),

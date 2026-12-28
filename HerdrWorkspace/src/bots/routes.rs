@@ -40,8 +40,15 @@ const PAGE: usize = 200;
 pub(crate) struct BotsCache {
     agents: std::sync::Mutex<Option<(i64, Arc<HashMap<String, Vec<String>>>)>>,
     fleet: tokio::sync::Mutex<Option<Arc<FleetDbSnapshot>>>,
+    presence: super::card_fallback::Presence,
     #[cfg(test)]
     fleet_recomputes: std::sync::atomic::AtomicU64,
+}
+
+impl BotsCache {
+    pub(crate) fn presence(&self) -> &super::card_fallback::Presence {
+        &self.presence
+    }
 }
 
 pub(crate) fn routes() -> Router<Workspace> {
@@ -1479,7 +1486,9 @@ async fn resume_goal(State(w): State<Workspace>, Path(id): Path<String>) -> Resp
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewMission {
-    objective: String,
+    /// Left out, only the settings below change (the Heartbeat switch); empty, the mission is cleared.
+    #[serde(default)]
+    objective: Option<String>,
     #[serde(default)]
     interval_seconds: Option<i64>,
     #[serde(default)]
@@ -1511,23 +1520,22 @@ async fn mission(State(w): State<Workspace>, Path(id): Path<String>, Query(query
     })())
 }
 
-/// Sets the bot's mission, changes the one it has, or clears/stops it when `objective` is empty.
+/// Sets the bot's mission, changes the one it has, or clears/stops it when `objective` is empty. Without an
+/// `objective` only the rhythm, wake mode and budget change.
 async fn set_mission(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
     answered((|| {
-        let wanted: NewMission = body(&bytes, "Send the objective in words (or empty to clear the mission), and optionally interval_seconds, daily_budget_usd, no_budget or wake_mode.")?;
+        let wanted: NewMission = body(&bytes, "Send the objective in words (empty clears the mission; left out, only the settings change), and optionally interval_seconds, daily_budget_usd, no_budget or wake_mode.")?;
         let set = for_bot(&w, &id, |ctx, bot| {
-            missions::save_or_clear(
-                ctx,
-                bot,
-                &wanted.objective,
-                &missions::Options {
-                    interval_seconds: wanted.interval_seconds,
-                    daily_budget_usd: wanted.daily_budget_usd,
-                    no_budget: wanted.no_budget,
-                    wake_mode: wanted.wake_mode,
-                },
-                missions::Author::Person,
-            )
+            let options = missions::Options {
+                interval_seconds: wanted.interval_seconds,
+                daily_budget_usd: wanted.daily_budget_usd,
+                no_budget: wanted.no_budget,
+                wake_mode: wanted.wake_mode,
+            };
+            match wanted.objective.as_deref() {
+                Some(objective) => missions::save_or_clear(ctx, bot, objective, &options, missions::Author::Person),
+                None => missions::save_settings(ctx, bot, &options),
+            }
         })?
         .map_err(|why| invalid(&why))?;
         desk::kick();
@@ -1598,7 +1606,7 @@ struct MissionNote {
 async fn note_mission(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
     answered((|| {
         let wanted: MissionNote = body(&bytes, "Send the note as text.")?;
-        for_bot(&w, &id, |ctx, bot| missions::note(ctx, bot, &wanted.text))?.map_err(|why| invalid(&why))?;
+        for_bot(&w, &id, |ctx, bot| missions::note_by_person(ctx, bot, &wanted.text))?.map_err(|why| invalid(&why))?;
         Ok(Json(json!({"kept":true})).into_response())
     })())
 }
@@ -1962,6 +1970,7 @@ fn bounds() -> Value {
         super::BOUNDS
             .iter()
             .chain(crate::triggers::QUIET_BOUNDS.iter())
+            .chain(super::card_fallback::BOUNDS.iter())
             .map(|(name, low, high)| ((*name).to_owned(), json!([low, high])))
             .collect(),
     )
@@ -1985,13 +1994,15 @@ async fn set_settings(State(w): State<Workspace>, bytes: Bytes) -> Response {
     })())
 }
 
-/// The settings as the app reads them: the fleet settings with the trigger quiet period beside them (kept under
-/// its own key, see `triggers::Quiet`), the bounds, and who last changed the quiet period.
+/// The settings as the app reads them: the fleet settings with the trigger quiet period and the card fallback beside
+/// them (each kept under its own key, see `triggers::Quiet` and `card_fallback::Config`), the bounds, and who last
+/// changed the quiet period.
 fn settings_answer(db: &rusqlite::Connection, set: &Settings) -> rusqlite::Result<Value> {
     let quiet = crate::triggers::Quiet::load(db)?;
     let mut shown = serde_json::to_value(set).unwrap_or(Value::Null);
     shown["trigger_quiet_seconds"] = json!(quiet.seconds);
     shown["trigger_quiet_max_seconds"] = json!(quiet.max_seconds);
+    super::card_fallback::Config::load(db)?.show(&mut shown);
     Ok(json!({"settings":shown,"bounds":bounds(),"trigger_quiet_changed":crate::triggers::quiet_changed(db)?}))
 }
 
@@ -2001,11 +2012,15 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
     let Some(wanted) = wanted.as_object() else {
         return Err(invalid(SHAPE));
     };
-    // The quiet period has its own key; the rest are fleet settings.
+    // The quiet period and the card fallback have their own keys; the rest are fleet settings.
     let mut wanted = wanted.clone();
     let quiet_wanted: serde_json::Map<String, Value> = crate::triggers::QUIET_BOUNDS
         .iter()
         .filter_map(|(name, _, _)| wanted.remove(*name).map(|value| ((*name).to_owned(), value)))
+        .collect();
+    let fallback_wanted: serde_json::Map<String, Value> = super::card_fallback::NAMES
+        .iter()
+        .filter_map(|name| wanted.remove(*name).map(|value| ((*name).to_owned(), value)))
         .collect();
     super::attempt(history, |ctx| {
         let mut merged = serde_json::to_value(ctx.set).unwrap_or(Value::Null);
@@ -2026,6 +2041,10 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
         if let Some(problem) = quiet.problem() {
             return Ok(Err(problem));
         }
+        let fallback = match super::card_fallback::Config::load(ctx.db)?.with(&fallback_wanted) {
+            Ok(fallback) => fallback,
+            Err(why) => return Ok(Err(why)),
+        };
         if set.fallback_models != ctx.set.fallback_models {
             for fallback in &set.fallback_models {
                 if !crate::ai_accounts::template_registered(ctx.db, &fallback.template)? {
@@ -2034,6 +2053,9 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
             }
         }
         set.save(ctx.db)?;
+        if !fallback_wanted.is_empty() {
+            fallback.save(ctx.db)?;
+        }
         if quiet != before {
             quiet.save(ctx.db)?;
             crate::triggers::record_quiet_change(ctx.db, "person", None, ctx.now, &quiet)?;
@@ -2896,6 +2918,33 @@ mod tests {
         assert_eq!((changed["by"].as_str(), changed["bot"].is_null(), changed["seconds"].as_u64()), (Some("person"), true, Some(90)));
         assert!(save_settings(&history, br#"{"trigger_quiet_seconds":300,"trigger_quiet_max_seconds":200}"#).is_err());
         assert_eq!(crate::triggers::Quiet::load(&crate::history::connection(history.file()).unwrap()).unwrap().seconds, 90);
+    }
+
+    #[test]
+    fn the_card_fallback_is_saved_beside_the_fleet_settings() {
+        use crate::bots::card_fallback::Config;
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = || crate::history::connection(history.file()).unwrap();
+        let shown = || settings_answer(&db(), &Settings::load(&db()).unwrap()).unwrap();
+        assert_eq!(shown()["settings"]["card_jarvis_fallback_minutes"], 10);
+        assert_eq!(shown()["settings"]["card_jarvis_offline_immediate"], true);
+        assert_eq!(shown()["settings"]["person_offline_grace_minutes"], 5);
+        assert_eq!(shown()["bounds"]["card_jarvis_fallback_minutes"], json!([0, 1440]));
+        save_settings(&history, br#"{"card_jarvis_fallback_minutes":0,"card_jarvis_offline_immediate":false}"#).unwrap();
+        let saved = Config { card_jarvis_fallback_minutes: 0, card_jarvis_offline_immediate: false, person_offline_grace_minutes: 5 };
+        assert_eq!(Config::load(&db()).unwrap(), saved);
+        for bad in [
+            r#"{"card_jarvis_fallback_minutes":-1}"#,
+            r#"{"card_jarvis_fallback_minutes":1441}"#,
+            r#"{"card_jarvis_offline_immediate":1}"#,
+            r#"{"person_offline_grace_minutes":0}"#,
+        ] {
+            assert!(save_settings(&history, bad.as_bytes()).is_err(), "{bad}");
+        }
+        assert_eq!(Config::load(&db()).unwrap(), saved, "a refused change saves nothing");
+        // The fleet settings an older server reads carry none of it.
+        save_settings(&history, br#"{"ask_seconds":700}"#).unwrap();
+        assert!(!Settings::saved(&db()).unwrap().unwrap().contains("card_jarvis"));
     }
 
     #[test]
@@ -4048,6 +4097,21 @@ mod tests {
         assert_eq!(paused_json["kind"], "mission_pause_disabled");
         assert!(paused_json["error"].as_str().unwrap().contains("cannot be paused"));
         assert_eq!(missions::latest(&history.db().unwrap(), &bot_id, 0).unwrap().unwrap().state, "active");
+
+        // Without an objective only the settings change. This is the main bot, so its timer cannot be taken away.
+        let rhythm = send_json(reqwest::Method::PUT, endpoint.clone(), json!({"interval_seconds": 1800, "wake_mode": "self_timer"}))
+            .await
+            .unwrap();
+        assert_eq!(rhythm.status(), StatusCode::OK);
+        let rhythm_json = json_of(rhythm).await;
+        assert_eq!(rhythm_json["mission"]["objective"], "Grow weekly signups");
+        assert_eq!(rhythm_json["mission"]["interval_seconds"], 1800);
+        for refused in [json!({"wake_mode": "main_directed"}), json!({"objective": "Rest", "wake_mode": "main_directed"}), json!({})] {
+            let answer = send_json(reqwest::Method::PUT, endpoint.clone(), refused.clone()).await.unwrap();
+            assert!(answer.status().is_client_error(), "{refused}");
+        }
+        let kept = missions::latest(&history.db().unwrap(), &bot_id, 0).unwrap().unwrap();
+        assert_eq!((kept.objective.as_str(), kept.wake_mode, kept.state.as_str()), ("Grow weekly signups", missions::WakeMode::SelfTimer, "active"));
 
         // PUT /mission with whitespace objective clears/stops the active mission cleanly.
         let cleared = send_json(

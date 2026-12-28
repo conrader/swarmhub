@@ -47,6 +47,8 @@ struct SettingsView: View {
             if let id, let entry = SettingsLayout.entries.first(where: { $0.id == id }) { show(entry.destination) }
         }
         .onChange(of: query) { found = nil }
+        .onChange(of: pane, initial: true) { UIInteractionLog.shared.noteSettingsPane(pane) }
+        .chromeProbe("settings_root")
     }
 
     private var panes: some View {

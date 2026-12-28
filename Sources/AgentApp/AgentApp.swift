@@ -56,6 +56,7 @@ import SwiftUI
             UIClickDiagnostics.shared.attach(store: appStore)
             UIClickDiagnostics.shared.recordSessionStart()
             UIClickDiagnostics.shared.installClickAudit()
+            UIInteractionLog.shared.start(store: appStore)
         }
         SoftwareUpdateModel.shared.startDailyChecks(store: appStore)
         AnonymousUsageStats.sendIfEnabled(store: appStore)

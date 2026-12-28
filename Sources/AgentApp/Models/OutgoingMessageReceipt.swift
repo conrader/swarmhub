@@ -455,7 +455,9 @@ enum ComposerSendCoordinator {
     ) -> Bool {
         clear()
         let accepted = dispatch(text, attachments)
-        if !accepted {
+        if accepted {
+            UIInteractionLog.shared.noteComposerSent()
+        } else {
             restore(text, attachments)
         }
         return accepted

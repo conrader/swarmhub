@@ -46,16 +46,19 @@ struct ServerLoadDisplay: Equatable, Sendable {
     let cpuLine: String?
     let memoryLine: String?
     let activityLine: String?
+    /// The app's own count of who works. It takes the place of `activityLine`, the server's count of busy sessions.
+    let workingLine: String?
 
     var isVisible: Bool {
-        cpuLine != nil || memoryLine != nil || activityLine != nil
+        cpuLine != nil || memoryLine != nil || activityLine != nil || workingLine != nil
     }
 
     static func project(
         snapshot: ServerLoadSnapshot?,
         fallbackServerName: String?,
         fallbackActiveBots: Int? = nil,
-        fallbackActiveHelpers: Int? = nil
+        fallbackActiveHelpers: Int? = nil,
+        working: WorkingAgentCounts? = nil
     ) -> ServerLoadDisplay {
         let host: String? = {
             if let raw = snapshot?.hostname?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
@@ -104,6 +107,7 @@ struct ServerLoadDisplay: Equatable, Sendable {
         let bots = snapshot?.activeBots ?? fallbackActiveBots
         let helpers = snapshot?.activeHelpers ?? fallbackActiveHelpers
         let activityLine: String? = {
+            guard working == nil else { return nil }
             var parts: [String] = []
             if let bots {
                 parts.append("\(bots) \(bots == 1 ? "bot" : "bots")")
@@ -118,7 +122,8 @@ struct ServerLoadDisplay: Equatable, Sendable {
             hostLabel: host,
             cpuLine: cpuLine,
             memoryLine: memoryLine,
-            activityLine: activityLine
+            activityLine: activityLine,
+            workingLine: working?.breakdown()
         )
     }
 

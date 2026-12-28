@@ -30,6 +30,9 @@ use serde::{Deserialize, Serialize};
 
 const OBJECTIVE_CHARS: usize = 2_000;
 const TEXT_CHARS: usize = 800;
+/// The direction of a mission that only the Heartbeat switch started (#todo-6729).
+pub(crate) const DEFAULT_OBJECTIVE: &str = "Continue your open Todos and ongoing responsibilities cleanly.";
+const MAIN_KEEPS_TIMER: &str = "The main bot's mission stays on `self_timer`: no other bot can wake it.";
 /// A cycle every four hours when nobody chose a rhythm.
 pub(crate) const DEFAULT_INTERVAL: i64 = 4 * 3_600;
 const MIN_INTERVAL: i64 = 900;
@@ -56,9 +59,14 @@ const JOURNAL_RECENT: i64 = 10;
 const JOURNAL_CHARS: usize = 6_000;
 const BOARD_CHARS: usize = 4_000;
 /// Deterministic auto-backoff progression on consecutive low-value (`blocked` / `no_op`) cycles: 12h -> 24h -> 72h.
+/// For `main_directed` missions; a `self_timer` mission backs off by its own rhythm (`timer_backoff_ms`).
 pub(crate) const BACKOFF_1_MS: i64 = 12 * 3_600_000;
 pub(crate) const BACKOFF_2_MS: i64 = 24 * 3_600_000;
 pub(crate) const BACKOFF_3_MS: i64 = 72 * 3_600_000;
+/// A `self_timer` mission waits at most this many of its intervals after low-value cycles in a row...
+const TIMER_BACKOFF_INTERVALS: i64 = 4;
+/// ...and never longer than a day, or than one interval when the person chose a longer one.
+const TIMER_BACKOFF_MAX_SECONDS: i64 = 86_400;
 /// Stalling-Todo cleanup thresholds (#45429):
 /// queued/in_progress untouched >24h, or in_progress untouched >6h with no active helper/handoff.
 pub(crate) const STALE_TODO_MS: i64 = 24 * 3_600_000;
@@ -76,6 +84,20 @@ const WAKING_START_HOUR: u32 = 7;
 const WAKING_END_HOUR: u32 = 23;
 /// Pre-computed SQLite Fleet Mission Digest budget: strictly < 3 KB (3,072 bytes) so all awake bots render.
 pub(crate) const FLEET_DIGEST_MAX_BYTES: usize = 3_000;
+/// The chief of staff's "Waiting on bots" block, beside the digest and never at its expense (#todo-6729).
+const WAITING_MAX_BYTES: usize = 1_200;
+/// At least this much for one bot's line, so that a line names something even with many bots waiting.
+const WAITING_LINE_BYTES: usize = 120;
+/// Room for "(+NN more bots)".
+const WAITING_MORE_BYTES: usize = 24;
+const WAITING_HEADER: &str = "Waiting on bots (ids only; to wake a bot for one, give its id in `about` of `mission_wake`, once in 24 h):";
+/// A plain message that never reached its bot (it slept) is no news after a week.
+const WAITING_TELL_MS: i64 = 7 * 86_400_000;
+/// The same bot is not woken for the same thing twice within this time.
+const ABOUT_COOLDOWN_MS: i64 = 24 * 3_600_000;
+const MAX_ABOUT: usize = 8;
+/// Marks what the person kept in a mission's journal. The bot's own notes cannot start with it.
+const PERSON_NOTE: &str = "From the person: ";
 /// Per-bot digest line character cap so every awake worker bot renders compactly without truncation.
 pub(crate) const FLEET_DIGEST_LINE_MAX_CHARS: usize = 160;
 /// A cycle is typed as one task: Core takes at most 16 KB.
@@ -150,6 +172,16 @@ pub(crate) fn backoff_duration_ms(consecutive_low_value: i64) -> i64 {
         2 => BACKOFF_2_MS,
         _ => BACKOFF_3_MS,
     }
+}
+
+/// The person chose the rhythm of a `self_timer` mission, so its backoff stretches that: 2x, 3x, then 4x the interval.
+pub(crate) fn timer_backoff_ms(interval_seconds: i64, consecutive_low_value: i64) -> i64 {
+    if consecutive_low_value <= 0 {
+        return 0;
+    }
+    let intervals = consecutive_low_value.saturating_add(1).min(TIMER_BACKOFF_INTERVALS);
+    let longest = interval_seconds.max(TIMER_BACKOFF_MAX_SECONDS);
+    interval_seconds.saturating_mul(intervals).min(longest).saturating_mul(1_000)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -295,7 +327,7 @@ pub(crate) struct Mission {
     /// Value reported by the most recent cycle: `productive`, `blocked` or `no_op`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_cycle_value: Option<CycleValue>,
-    /// Consecutive `blocked` / `no_op` cycles driving deterministic auto-backoff (12h -> 24h -> 72h).
+    /// Consecutive `blocked` / `no_op` cycles driving deterministic auto-backoff (`Mission::low_value_backoff_ms`).
     pub consecutive_low_value: i64,
     /// Backoff expiry timestamp (ms since epoch), cleared instantly on human/card/trigger/todo events.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -525,6 +557,11 @@ fn log(ctx: &Ctx<'_>, mission: &Mission, kind: &str, text: &str) -> rusqlite::Re
     let Some(text) = clean(text, TEXT_CHARS) else {
         return Ok(());
     };
+    log_whole(ctx, mission, kind, &text)
+}
+
+/// Journals `text` as it is; the caller has cleaned and measured it.
+fn log_whole(ctx: &Ctx<'_>, mission: &Mission, kind: &str, text: &str) -> rusqlite::Result<()> {
     ctx.db.execute(
         "INSERT INTO bot_mission_log (mission,cycle,kind,text,at_ms) VALUES (?1,?2,?3,?4,?5)",
         params![mission.id, mission.cycle, kind, text, ctx.now],
@@ -596,6 +633,12 @@ pub(crate) struct Options {
     pub wake_mode: Option<WakeMode>,
 }
 
+impl Options {
+    fn is_empty(&self) -> bool {
+        self.interval_seconds.is_none() && self.daily_budget_usd.is_none() && !self.no_budget && self.wake_mode.is_none()
+    }
+}
+
 /// What the chief of staff sets on a mission besides its direction (`mission_set`, `bot mission set`).
 /// The daily budget is not among them: money stays with the person.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -644,13 +687,11 @@ impl WakeSettings {
         let mut changed = Vec::new();
         if let Some(interval) = self.interval_seconds.filter(|interval| *interval != mission.interval_seconds) {
             changed.push(format!("a cycle every {} (was {})", every(interval), every(mission.interval_seconds)));
-            // A shorter rhythm brings the next cycle forward.
-            mission.next_ms = mission.next_ms.min(now + interval * 1_000);
-            mission.interval_seconds = interval;
+            mission.set_interval(interval, now);
         }
         if let Some(wake_mode) = self.wake_mode.filter(|wake_mode| *wake_mode != mission.wake_mode) {
             changed.push(format!("wake mode {} (was {})", wake_mode.as_str(), mission.wake_mode.as_str()));
-            mission.wake_mode = wake_mode;
+            mission.set_wake_mode(wake_mode, now);
         }
         for (what, wanted, count) in [
             ("open", self.wake_open_todos, &mut mission.wake_open_todos),
@@ -982,6 +1023,20 @@ fn last_cycle_ms(db: &rusqlite::Connection, mission_id: i64) -> rusqlite::Result
     .map(Option::flatten)
 }
 
+/// When the mission's newest cycle was started: its prompt shows everything until then, so what came later is new,
+/// also while that cycle still ran.
+fn last_cycle_start_ms(db: &rusqlite::Connection, mission: &Mission) -> rusqlite::Result<Option<i64>> {
+    let started: Option<i64> = db
+        .prepare_cached(
+            "SELECT max(created_ms) FROM bot_outbox WHERE mission=?1 AND state IN ('typed','typing','pending')",
+        )?
+        .query_row([mission.id], |r| r.get(0))?;
+    match started {
+        Some(at) => Ok(Some(at)),
+        None => last_wake_ms(db, mission),
+    }
+}
+
 fn last_rate_ms(db: &rusqlite::Connection, mission_id: i64) -> rusqlite::Result<Option<i64>> {
     db.prepare_cached(
         "SELECT max(at_ms) FROM bot_mission_log WHERE mission=?1 AND kind='rate'",
@@ -1146,27 +1201,15 @@ fn transitioned_non_helper_todos_since(
     .query_row(params![bot_id, since_ms], |r| r.get(0))
 }
 
-fn has_active_helper_or_handoff(
+/// The bot's helpers that were started and have not brought their result: launch key, and whether the launch is still
+/// being made. One whose terminal ended without a reply is among them.
+fn unanswered_helpers(
     db: &rusqlite::Connection,
     bot_id: &str,
     agent_name: &str,
-) -> rusqlite::Result<bool> {
-    let active_handoff: bool = db
-        .prepare_cached(
-            "SELECT EXISTS(
-                 SELECT 1 FROM bot_messages
-                 WHERE (sender = ?1 OR receiver = ?1)
-                   AND kind = 'handoff'
-                   AND state IN ('open', 'accepted')
-             )",
-        )?
-        .query_row([bot_id], |r| r.get(0))?;
-    if active_handoff {
-        return Ok(true);
-    }
+) -> rusqlite::Result<Vec<(Option<String>, bool)>> {
     db.prepare_cached(
-        "SELECT EXISTS(
-             SELECT 1 FROM helpers h
+        "SELECT j.launch_key, j.state = 'pending' FROM helpers h
              JOIN journal j ON j.id = h.launch
              JOIN journal p ON p.launch_key = h.parent_key
              WHERE (p.agent = ?2 OR j.parent_bot_id = ?1)
@@ -1188,10 +1231,63 @@ fn has_active_helper_or_handoff(
                            AND s.kind = 'task'
                            AND s.state != 'not_sent'
                      ), j.id)
-               )
-         )",
+               )",
     )?
-    .query_row(params![bot_id, agent_name], |r| r.get(0))
+    .query_map(params![bot_id, agent_name], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .collect()
+}
+
+fn has_active_helper_or_handoff(
+    db: &rusqlite::Connection,
+    bot_id: &str,
+    agent_name: &str,
+) -> rusqlite::Result<bool> {
+    let active_handoff: bool = db
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM bot_messages
+                 WHERE (sender = ?1 OR receiver = ?1)
+                   AND kind = 'handoff'
+                   AND state IN ('open', 'accepted')
+             )",
+        )?
+        .query_row([bot_id], |r| r.get(0))?;
+    Ok(active_handoff || !unanswered_helpers(db, bot_id, agent_name)?.is_empty())
+}
+
+/// Whether a worker's own heartbeat has nothing to add now, checked without waking it: a message of the person is on
+/// its way, it waits for the person's answer with nothing else to do, or it or one of its helpers is at work.
+/// `agents` is this look's sample of the terminals; without one only the saved state counts.
+fn heartbeat_can_wait(
+    db: &rusqlite::Connection,
+    bot: &Bot,
+    agents: Option<&[crate::core::Terminal]>,
+) -> rusqlite::Result<bool> {
+    if crate::history::History::has_person_pending_for_bot(db, &bot.id)? {
+        return Ok(true);
+    }
+    let asks_person: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM bot_cards WHERE bot = ?1 AND state = 'open')")?
+        .query_row([&bot.id], |r| r.get(0))?;
+    if asks_person && ready_todos_for_bot(db, &bot.id)?.0 == 0 {
+        return Ok(true);
+    }
+    let live: Vec<&crate::core::Terminal> =
+        agents.unwrap_or_default().iter().filter(|agent| agent.state == "live").collect();
+    let working = live.iter().any(|agent| {
+        agent.name.as_deref().is_some_and(|name| super::turn_guard::matches_bot_agent(bot, name))
+            && agent.status.as_ref().is_some_and(|status| matches!(status.state.as_str(), "working" | "running"))
+            // A command that a finished turn left behind also keeps Core at `working` (#todo-6682).
+            && !agent.launch_key().is_some_and(|key| super::desk::latest_turn_replied(db, key))
+    });
+    if working {
+        return Ok(true);
+    }
+    // A helper whose terminal ended without a reply must not hold the heartbeat for good.
+    let helpers = unanswered_helpers(db, &bot.id, &bot.agent_name)?;
+    Ok(helpers.iter().any(|(key, starting)| {
+        *starting || key.as_deref().is_some_and(|key| live.iter().any(|agent| agent.launch_key() == Some(key)))
+    }))
 }
 
 fn stale_todos_for_bot(
@@ -1637,6 +1733,197 @@ pub(crate) fn fleet_digest(
     })
 }
 
+/// Something that waits for one bot. The chief of staff gets its id and where it came from, never what it says.
+struct WaitingItem {
+    /// `msg:812`, `board:41` or `note:77`, as `mission_wake` takes it in `about`.
+    reference: String,
+    what: String,
+    at_ms: i64,
+    /// Its bot had a cycle since it came.
+    raised: bool,
+    /// Its arrival alone is a reason for the chief of staff's next heartbeat.
+    news: bool,
+}
+
+/// What waits for each awake bot, and how much is on the message board.
+struct WaitingOnBots {
+    bots: Vec<(String, Vec<WaitingItem>)>,
+    board: super::board::Totals,
+}
+
+fn short_age(ms: i64) -> String {
+    let minutes = ms.max(0) / 60_000;
+    match minutes {
+        0..=59 => format!("{minutes}m"),
+        60..=2_879 => format!("{}h", minutes / 60),
+        _ => format!("{}d", minutes / 1_440),
+    }
+}
+
+/// Read apart from `NewDelta`, so what is old stays in sight and yet never ends a backoff.
+fn waiting_on_bots(db: &rusqlite::Connection, main: &Bot, now: i64) -> rusqlite::Result<WaitingOnBots> {
+    let awake: Vec<Bot> =
+        super::all(db)?.into_iter().filter(|bot| !bot.main && bot.id != main.id && !bot.sleeping).collect();
+    let mut found: Vec<Vec<WaitingItem>> = awake.iter().map(|_| Vec::new()).collect();
+    let mut missions = Vec::with_capacity(awake.len());
+    for bot in &awake {
+        missions.push(match live(db, &bot.id)? {
+            Some(mission) => Some((mission.id, last_cycle_start_ms(db, &mission)?)),
+            None => None,
+        });
+    }
+    let raised = |index: usize, at_ms: i64| {
+        missions[index].as_ref().and_then(|(_, started)| *started).is_some_and(|started| at_ms <= started)
+    };
+
+    let messages: Vec<(i64, String, String, String, i64, bool)> = db
+        .prepare_cached(
+            // An informational message is `deferred` on purpose: it goes along with the bot's next turn.
+            "SELECT m.id,m.kind,m.sender,m.receiver,m.sent_ms,m.delivered_ms IS NULL FROM bot_messages m
+             WHERE (m.state IN ('open','accepted') AND m.kind IN ('ask','handoff'))
+                OR (m.state='sent' AND m.kind='tell' AND m.delivered_ms IS NULL AND m.sent_ms>?1
+                    AND NOT EXISTS(SELECT 1 FROM bot_outbox o WHERE o.message=m.id AND o.state='deferred'))",
+        )?
+        .query_map([now - WAITING_TELL_MS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, kind, sender, receiver, at_ms, undelivered) in messages {
+        let Some(index) = awake.iter().position(|bot| bot.id == receiver) else { continue };
+        let from = plans::one_line(&notes::line(&super::name_of(db, &sender)), 40);
+        found[index].push(WaitingItem {
+            reference: format!("msg:{id}"),
+            what: format!("{kind} from {from}{}", if undelivered { ", undelivered" } else { "" }),
+            at_ms,
+            raised: raised(index, at_ms),
+            news: sender != main.id,
+        });
+    }
+
+    // A note of the person is in the prompt of its bot's next cycle, so only one that no cycle has read waits.
+    for (index, mission) in missions.iter().enumerate() {
+        let Some((mission, started)) = mission else { continue };
+        let kept: Vec<(i64, i64)> = db
+            .prepare_cached(
+                "SELECT id,at_ms FROM bot_mission_log
+                 WHERE mission=?1 AND kind='note' AND at_ms>?2 AND substr(text,1,length(?3))=?3",
+            )?
+            .query_map(params![mission, started.unwrap_or(0), PERSON_NOTE], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        found[index].extend(kept.into_iter().map(|(id, at_ms)| WaitingItem {
+            reference: format!("note:{id}"),
+            what: "note from the person".into(),
+            at_ms,
+            raised: false,
+            news: true,
+        }));
+    }
+
+    for entry in super::board::nameable(db, &main.id)? {
+        let claimed = entry.state == "claimed";
+        for (index, bot) in awake.iter().enumerate() {
+            let owner = if claimed { &entry.claimed_by } else { &entry.reserved_by };
+            let (how, at_ms) = match owner {
+                Some(owner) if *owner != bot.id => continue,
+                Some(_) if claimed => ("claimed", entry.claimed_ms),
+                Some(_) => ("reserved", entry.reserved_ms),
+                None if !claimed && entry.suggested_bots.iter().any(|name| name.eq_ignore_ascii_case(&bot.name)) => ("suggested", None),
+                None => continue,
+            };
+            let at_ms = at_ms.unwrap_or(entry.created_ms);
+            found[index].push(WaitingItem {
+                reference: format!("board:{}", entry.id),
+                what: format!("{how}{}", if entry.urgency == "urgent" { ", urgent" } else { "" }),
+                at_ms,
+                raised: raised(index, at_ms),
+                news: !claimed && entry.posted_by != main.id,
+            });
+        }
+    }
+
+    let mut bots: Vec<(String, Vec<WaitingItem>)> = awake
+        .iter()
+        .zip(found)
+        .filter(|(_, items)| !items.is_empty())
+        .map(|(bot, mut items)| {
+            items.sort_by_key(|item| (item.raised, std::cmp::Reverse(item.at_ms)));
+            (plans::one_line(&notes::line(&bot.name), 40), items)
+        })
+        .collect();
+    bots.sort_by_key(|(_, items)| (items[0].raised, std::cmp::Reverse(items[0].at_ms)));
+    Ok(WaitingOnBots { bots, board: super::board::totals(db)? })
+}
+
+impl WaitingOnBots {
+    fn has_news_since(&self, since_ms: i64) -> bool {
+        self.bots.iter().flat_map(|(_, items)| items).any(|item| item.news && item.at_ms > since_ms)
+    }
+
+    /// At most `limit` bytes; `None` when nothing waits or not even the totals fit.
+    fn text(&self, now: i64, limit: usize) -> Option<String> {
+        let board = self.board;
+        if self.bots.is_empty() && board.open == 0 && board.claimed == 0 {
+            return None;
+        }
+        let totals = format!(
+            "Message board: open {} ({} urgent, {} private), claimed {}",
+            board.open, board.urgent, board.private, board.claimed
+        );
+        if totals.len() > limit {
+            return None;
+        }
+        let kept = WAITING_HEADER.len() + WAITING_MORE_BYTES + 1 + totals.len();
+        let mut room = limit.saturating_sub(kept);
+        let mut text = String::new();
+        let mut omitted = 0;
+        for (index, (name, items)) in self.bots.iter().enumerate() {
+            let share = (room / (self.bots.len() - index)).max(WAITING_LINE_BYTES).min(room);
+            match waiting_line(name, items, now, share) {
+                Some(line) => {
+                    room -= line.len();
+                    text.push_str(&line);
+                }
+                None => omitted += 1,
+            }
+        }
+        if text.is_empty() {
+            return Some(totals);
+        }
+        if omitted > 0 {
+            text.push_str(&format!("\n(+{omitted} more bots)"));
+        }
+        Some(format!("{WAITING_HEADER}{text}\n{totals}"))
+    }
+}
+
+/// One bot's line of at most `room` bytes, its line break included; `None` when not even one item fits.
+fn waiting_line(name: &str, items: &[WaitingItem], now: i64, room: usize) -> Option<String> {
+    let mut line = format!("\n- {name}:");
+    let mut shown = 0;
+    for item in items {
+        let part = format!(
+            "{} {} {}, {}{}",
+            if shown == 0 { "" } else { ";" },
+            item.reference,
+            item.what,
+            short_age(now - item.at_ms),
+            if item.raised { ", already raised" } else { "" }
+        );
+        let left = items.len() - shown - 1;
+        let rest = if left == 0 { 0 } else { format!("; +{left}").len() };
+        if line.len() + part.len() + rest > room {
+            break;
+        }
+        line.push_str(&part);
+        shown += 1;
+    }
+    if shown == 0 {
+        return None;
+    }
+    if shown < items.len() {
+        line.push_str(&format!("; +{}", items.len() - shown));
+    }
+    Some(line)
+}
+
 /// Who sets or changes a mission.
 pub(crate) enum Author<'a> {
     Person,
@@ -1655,6 +1942,59 @@ impl Mission {
             0.0
         };
         self.daily_budget_usd.is_some_and(|budget| spent_today >= budget)
+    }
+
+    /// How long the mission rests after its low-value cycles in a row.
+    fn low_value_backoff_ms(&self) -> i64 {
+        match self.wake_mode {
+            WakeMode::MainDirected => backoff_duration_ms(self.consecutive_low_value),
+            WakeMode::SelfTimer => timer_backoff_ms(self.interval_seconds, self.consecutive_low_value),
+        }
+    }
+
+    fn set_interval(&mut self, interval: i64, now: i64) {
+        // A shorter rhythm brings the next cycle forward.
+        self.next_ms = self.next_ms.min(now + interval * 1_000);
+        self.interval_seconds = interval;
+        if self.wake_mode == WakeMode::SelfTimer {
+            let rest = now + self.low_value_backoff_ms();
+            self.backoff_until_ms = self.backoff_until_ms.map(|until| until.min(rest));
+        }
+    }
+
+    /// Turned on, the timer counts from now: neither an old due time nor the longer backoff of a `main_directed`
+    /// mission decides when the first cycle comes.
+    fn set_wake_mode(&mut self, wake_mode: WakeMode, now: i64) {
+        if wake_mode == WakeMode::SelfTimer && self.wake_mode != wake_mode {
+            self.next_ms = now + self.interval_seconds * 1_000;
+            self.consecutive_low_value = 0;
+            self.backoff_until_ms = None;
+        }
+        self.wake_mode = wake_mode;
+    }
+
+    /// Takes the person's rhythm, wake mode and budget.
+    fn take_options(&mut self, options: &Options, now: i64) {
+        let today = day(now);
+        let was_over_budget = self.is_over_budget(&today);
+        if let Some(interval) = options.interval_seconds {
+            self.set_interval(interval, now);
+        }
+        if let Some(wake_mode) = options.wake_mode {
+            self.set_wake_mode(wake_mode, now);
+        }
+        if options.no_budget {
+            self.daily_budget_usd = None;
+        } else if options.daily_budget_usd.is_some() {
+            self.daily_budget_usd = options.daily_budget_usd;
+        }
+        if self.state == "paused" {
+            self.state = "active".into();
+            self.pause = None;
+        }
+        if was_over_budget && !self.is_over_budget(&today) {
+            self.next_ms = self.next_ms.min(now);
+        }
     }
 
     /// Whether the newest wake was for a Todo cleanup: its report is measured against the Todos counted then.
@@ -1840,6 +2180,11 @@ impl Mission {
             if text.len() + digest_block.len() + CHIEF_CONTEXT_RESERVE_BYTES <= budget {
                 text.push_str(&digest_block);
             }
+            // Measured by itself, after the digest: when little room is left, this block shrinks or goes.
+            let room = budget.saturating_sub(text.len() + CHIEF_CONTEXT_RESERVE_BYTES + 2).min(WAITING_MAX_BYTES);
+            if let Some(waiting) = waiting_on_bots(db, bot, ctx.now)?.text(ctx.now, room) {
+                text.push_str(&format!("\n{waiting}\n"));
+            }
         }
         // The journal and the board share what the fixed part leaves of one task.
         let room = budget - text.len();
@@ -1973,7 +2318,7 @@ impl Mission {
                 }
                 CycleValue::Blocked | CycleValue::NoOp => {
                     self.consecutive_low_value += 1;
-                    self.backoff_until_ms = Some(ctx.now + backoff_duration_ms(self.consecutive_low_value));
+                    self.backoff_until_ms = Some(ctx.now + self.low_value_backoff_ms());
                 }
             }
         }
@@ -2064,6 +2409,11 @@ fn checked(objective: &str, options: &Options) -> Result<String, String> {
     if objective.is_empty() || objective.chars().count() > OBJECTIVE_CHARS || objective.chars().any(|c| c.is_control() && c != '\n') {
         return Err(format!("Give the mission in plain text of at most {OBJECTIVE_CHARS} characters."));
     }
+    checked_options(options)?;
+    Ok(objective.to_owned())
+}
+
+fn checked_options(options: &Options) -> Result<(), String> {
     if let Some(interval) = options.interval_seconds
         && !(MIN_INTERVAL..=MAX_INTERVAL).contains(&interval)
     {
@@ -2074,7 +2424,7 @@ fn checked(objective: &str, options: &Options) -> Result<String, String> {
     {
         return Err(format!("Set a daily budget above $0 and at most ${MAX_BUDGET_USD:.0}."));
     }
-    Ok(objective.to_owned())
+    Ok(())
 }
 
 /// Why this author may not change the bot's mission now. The person always may.
@@ -2105,6 +2455,9 @@ pub(crate) fn set(
         Ok(objective) => objective,
         Err(why) => return Ok(Err(why)),
     };
+    if bot.main && options.wake_mode == Some(WakeMode::MainDirected) {
+        return Ok(Err(MAIN_KEEPS_TIMER.into()));
+    }
     let name = notes::line(&bot.name);
     if let Some(why) = barred(bot, &author) {
         return Ok(Err(why.into()));
@@ -2137,28 +2490,7 @@ pub(crate) fn set(
                 }
             }
             if matches!(author, Author::Person) {
-                let today = day(ctx.now);
-                let was_over_budget = mission.is_over_budget(&today);
-                if let Some(interval) = options.interval_seconds {
-                    // A shorter rhythm brings the next cycle forward.
-                    mission.next_ms = mission.next_ms.min(ctx.now + interval * 1_000);
-                    mission.interval_seconds = interval;
-                }
-                if let Some(wake_mode) = options.wake_mode {
-                    mission.wake_mode = wake_mode;
-                }
-                if options.no_budget {
-                    mission.daily_budget_usd = None;
-                } else if options.daily_budget_usd.is_some() {
-                    mission.daily_budget_usd = options.daily_budget_usd;
-                }
-                if mission.state == "paused" {
-                    mission.state = "active".into();
-                    mission.pause = None;
-                }
-                if was_over_budget && !mission.is_over_budget(&today) {
-                    mission.next_ms = mission.next_ms.min(ctx.now);
-                }
+                mission.take_options(options, ctx.now);
             }
             save(ctx, &mission)?;
             if let Some(who) = &by
@@ -2274,6 +2606,39 @@ pub(crate) fn save_or_clear(
     Ok(Ok(stopped))
 }
 
+/// The person changes only when the mission wakes its bot (the Heartbeat switch) or its budget: the direction, the
+/// journal and the numbers stay. A bot without a live mission gets one when its timer is turned on.
+pub(crate) fn save_settings(ctx: &Ctx<'_>, bot: &Bot, options: &Options) -> rusqlite::Result<Result<Option<Mission>, String>> {
+    if options.is_empty() {
+        return Ok(Err("Give the mission in `objective` (empty clears it), or a setting to change.".into()));
+    }
+    if let Err(why) = checked_options(options) {
+        return Ok(Err(why));
+    }
+    if bot.main && options.wake_mode == Some(WakeMode::MainDirected) {
+        return Ok(Err(MAIN_KEEPS_TIMER.into()));
+    }
+    if let Some(mut mission) = live(ctx.db, &bot.id)? {
+        mission.take_options(options, ctx.now);
+        save(ctx, &mission)?;
+        return Ok(Ok(one(ctx.db, mission.id)?));
+    }
+    match options.wake_mode {
+        Some(WakeMode::SelfTimer) => {}
+        // Its heartbeat is off already.
+        Some(WakeMode::MainDirected) => return Ok(Ok(None)),
+        None => return Ok(Err("This bot has no mission. Turn on its heartbeat, or give the mission in `objective`.".into())),
+    }
+    let mut mission = match set(ctx, bot, DEFAULT_OBJECTIVE, options, Author::Person)? {
+        Ok(mission) => mission,
+        Err(why) => return Ok(Err(why)),
+    };
+    // A switch is not a task: the first cycle comes one interval from now.
+    mission.next_ms = ctx.now + mission.interval_seconds * 1_000;
+    save(ctx, &mission)?;
+    Ok(Ok(one(ctx.db, mission.id)?))
+}
+
 /// The app registers the new bot before delivering its main bot's creation decision.
 pub(super) fn plant(ctx: &Ctx<'_>, bot: &Bot, chief_id: &str, objective: &str, reason: &str) -> rusqlite::Result<Result<Mission, String>> {
     let Some(chief) = super::main_bot(ctx.db)?.filter(|c| c.id == chief_id && c.id != bot.id) else {
@@ -2360,17 +2725,66 @@ pub(crate) fn stop(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Mission>
     one(ctx.db, mission.id)
 }
 
-/// Main-bot-only targeted dispatch (`mission_wake` MCP / `bot mission wake NAME [--focus TEXT] [--cleanup]`):
+/// The ids in `about`, each once and in one spelling.
+fn checked_about(about: &[String]) -> Result<Vec<String>, String> {
+    let mut refs: Vec<String> = Vec::new();
+    for raw in about {
+        let wanted = raw.trim().to_ascii_lowercase();
+        let reference = wanted
+            .split_once(':')
+            .filter(|(kind, _)| matches!(*kind, "msg" | "board" | "note"))
+            .and_then(|(kind, id)| id.parse::<i64>().ok().filter(|id| *id > 0).map(|id| format!("{kind}:{id}")));
+        let Some(reference) = reference else {
+            return Err("Give `about` as ids from \"Waiting on bots\", such as msg:812, board:41 or note:77.".into());
+        };
+        if !refs.contains(&reference) {
+            refs.push(reference);
+        }
+    }
+    if refs.len() > MAX_ABOUT {
+        return Err(format!("Give at most {MAX_ABOUT} ids in `about`."));
+    }
+    Ok(refs)
+}
+
+/// How a wake's `signal` entry starts when it was about something. It stands first, so neither a long focus cuts it
+/// off nor a focus that quotes one counts.
+fn about_mark(refs: &[String]) -> String {
+    if refs.is_empty() { String::new() } else { format!("[about {}] ", refs.join(" ")) }
+}
+
+/// When the bot was last woken about one of these within the cooldown, and about which.
+fn woken_about(db: &rusqlite::Connection, bot: &str, refs: &[String], now: i64) -> rusqlite::Result<Option<(String, i64)>> {
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    let wakes: Vec<(String, i64)> = db
+        .prepare_cached(
+            "SELECT l.text,l.at_ms FROM bot_mission_log l JOIN bot_missions m ON m.id=l.mission
+             WHERE m.bot=?1 AND l.kind='signal' AND l.at_ms>?2 ORDER BY l.id DESC",
+        )?
+        .query_map(params![bot, now - ABOUT_COOLDOWN_MS], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(wakes.into_iter().find_map(|(text, at_ms)| {
+        let (marked, _) = text.strip_prefix("[about ")?.split_once(']')?;
+        let again = marked.split(' ').find(|known| refs.iter().any(|wanted| wanted == known))?;
+        Some((again.to_owned(), at_ms))
+    }))
+}
+
+/// Main-bot-only targeted dispatch (`mission_wake` MCP / `bot mission wake NAME [--focus TEXT] [--about IDS] [--cleanup]`):
 /// starts one tracked mission cycle on the chosen worker bot with optional focus (`cycle++`,
 /// tracked attempt token so `mission_report(value=...)` updates auto-backoff). When `cleanup` is true,
 /// enforces the 24h per-bot `last_cleanup_nudge_ms` cooldown, stamps `last_cleanup_nudge_ms = now`,
-/// and directs the worker to audit stalling Todos (#45199/#45429).
+/// and directs the worker to audit stalling Todos (#45199/#45429). `about` names what waits for the bot; the same
+/// thing does not wake it twice within 24 hours.
 pub(crate) fn wake_by_chief(
     ctx: &Ctx<'_>,
     caller: &Bot,
     target_name: &str,
     focus: Option<&str>,
     cleanup: bool,
+    about: &[String],
 ) -> rusqlite::Result<Result<String, String>> {
     if !caller.main {
         return Ok(Err(
@@ -2402,6 +2816,10 @@ pub(crate) fn wake_by_chief(
             "{name} has takes_initiative off and cannot run autonomous mission cycles."
         )));
     }
+    let about = match checked_about(about) {
+        Ok(refs) => refs,
+        Err(why) => return Ok(Err(why)),
+    };
     let cleaned_focus = match focus {
         Some(raw) if !raw.trim().is_empty() => match clean(raw, TEXT_CHARS) {
             Some(cleaned) => Some(cleaned),
@@ -2437,6 +2855,12 @@ pub(crate) fn wake_by_chief(
             notes::clock(last_nudge + CLEANUP_NUDGE_COOLDOWN_MS, ctx.zone)
         )));
     }
+    if let Some((again, at_ms)) = woken_about(ctx.db, &target.id, &about, ctx.now)? {
+        return Ok(Err(format!(
+            "{name} was already woken about {again} within the last 24 hours (cooldown until {}).",
+            notes::clock(at_ms + ABOUT_COOLDOWN_MS, ctx.zone)
+        )));
+    }
     let today = day(ctx.now);
     if mission.spend_day.as_deref() != Some(&today) {
         mission.spend_day = Some(today);
@@ -2457,6 +2881,15 @@ pub(crate) fn wake_by_chief(
         })
     } else {
         cleaned_focus.clone()
+    };
+    let effective_focus = if about.is_empty() {
+        effective_focus
+    } else {
+        let settle = format!(
+            "Settle what waits for you: {} (msg: a bot's message to you, board: the message board, note: the person's note in your journal).",
+            about.join(", ")
+        );
+        Some(effective_focus.map_or_else(|| settle.clone(), |focus| format!("{focus} — {settle}")))
     };
     let attempt = token();
     let open_snapshot = open_non_helper_todos_count(ctx.db, &target.id)?;
@@ -2500,7 +2933,7 @@ pub(crate) fn wake_by_chief(
         (false, Some(f)) => format!("Woken by {} (chief of staff): {f}", notes::line(&caller.name)),
         (false, None) => format!("Woken by {} (chief of staff).", notes::line(&caller.name)),
     };
-    log(ctx, &mission, "signal", &signal)?;
+    log(ctx, &mission, "signal", &format!("{}{signal}", about_mark(&about)))?;
     let focus_suffix = cleaned_focus
         .as_deref()
         .map_or(String::new(), |f| format!(" Focus: {f}"));
@@ -2516,7 +2949,7 @@ pub(crate) fn wake_by_chief(
 }
 
 /// Main-bot-only previous-nudge value rating (`mission_rate` MCP / `bot mission rate NAME VALUE [--reason TEXT]`):
-/// updates `last_cycle_value`, adjusts `consecutive_low_value` and `backoff_until_ms` (`12h -> 24h -> 72h`),
+/// updates `last_cycle_value`, adjusts `consecutive_low_value` and `backoff_until_ms` (`Mission::low_value_backoff_ms`),
 /// and records a `rate` journal entry without waking the worker bot (0 worker tokens).
 pub(crate) fn rate_by_chief(
     ctx: &Ctx<'_>,
@@ -2571,7 +3004,7 @@ pub(crate) fn rate_by_chief(
         }
         CycleValue::Blocked | CycleValue::NoOp => {
             mission.consecutive_low_value += 1;
-            mission.backoff_until_ms = Some(ctx.now + backoff_duration_ms(mission.consecutive_low_value));
+            mission.backoff_until_ms = Some(ctx.now + mission.low_value_backoff_ms());
         }
     }
     mission.updated_ms = ctx.now;
@@ -2758,7 +3191,10 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
         if bot.main && mission.wake_mode == WakeMode::SelfTimer && !mission.wake_pending {
             let person_zone = crate::person_profile::zone(ctx.db, ctx.zone)?;
             let jarvis_last_cycle = last_cycle_ms(ctx.db, mission.id)?.unwrap_or(0);
-            let urgent_overnight = has_urgent_work_since(ctx.db, Some(jarvis_last_cycle))?;
+            // What came after its newest cycle was started was not in that cycle's prompt.
+            let shown_until = last_cycle_start_ms(ctx.db, &mission)?.unwrap_or(0);
+            let urgent_overnight = has_urgent_work_since(ctx.db, Some(jarvis_last_cycle))?
+                || super::board::has_urgent_since(ctx.db, shown_until)?;
             if !in_waking_hours(ctx.now, person_zone) && !urgent_overnight {
                 let next_wake = next_waking_ms(ctx.now, person_zone);
                 log(
@@ -2783,6 +3219,7 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
                     && digest.cleanup_due_count == 0
                     && digest.main_ready_todos == 0
                     && digest.main_stale_todos == 0
+                    && !waiting_on_bots(ctx.db, &bot, ctx.now)?.has_news_since(shown_until)
                 {
                     log(
                         ctx,
@@ -2798,6 +3235,17 @@ pub(super) fn advance(ctx: &Ctx<'_>, agents: Option<&[crate::core::Terminal]>, o
                     continue;
                 }
             }
+        }
+        // A worker on its own timer: day and night, but not when a cycle would only cost tokens. The person's own
+        // "Run a cycle now" (`wake_pending`) always runs.
+        if !bot.main
+            && mission.wake_mode == WakeMode::SelfTimer
+            && !mission.wake_pending
+            && heartbeat_can_wait(ctx.db, &bot, sample)?
+        {
+            mission.next_ms = ctx.now + mission.interval_seconds * 1_000;
+            save(ctx, &mission)?;
+            continue;
         }
         let Some(agents) = sample.take() else { continue };
         if under_pressure(ctx.db, agents, overloaded)? {
@@ -2940,11 +3388,26 @@ pub(crate) fn note(ctx: &Ctx<'_>, bot: &Bot, text: &str) -> rusqlite::Result<Res
     let Some(mission) = live(ctx.db, &bot.id)? else {
         return Ok(Err("This bot has no mission to keep a note for.".into()));
     };
-    if clean(text, TEXT_CHARS).is_none() {
+    let Some(text) = clean(text, TEXT_CHARS) else {
         return Ok(Err(format!("Give the note in plain text of at most {TEXT_CHARS} characters.")));
-    }
-    log(ctx, &mission, "note", text)?;
+    };
+    // Only the person's own notes carry their mark.
+    let quoted = text.trim_start().to_lowercase().starts_with(PERSON_NOTE.trim_end().to_lowercase().as_str());
+    log(ctx, &mission, "note", &if quoted { format!("Noted by the bot: {text}") } else { text })?;
     Ok(Ok("Kept in the mission journal. Every later cycle reads it.".into()))
+}
+
+/// The person keeps a fact or decision (`Keep` in the apps): marked as theirs, and new work for a bot that backed off.
+pub(crate) fn note_by_person(ctx: &Ctx<'_>, bot: &Bot, text: &str) -> rusqlite::Result<Result<(), String>> {
+    let Some(mission) = live(ctx.db, &bot.id)? else {
+        return Ok(Err("This bot has no mission to keep a note for.".into()));
+    };
+    let Some(text) = clean(text, TEXT_CHARS) else {
+        return Ok(Err(format!("Give the note in plain text of at most {TEXT_CHARS} characters.")));
+    };
+    log_whole(ctx, &mission, "note", &format!("{PERSON_NOTE}{text}"))?;
+    reset_backoff(ctx.db, &bot.id, ctx.now)?;
+    Ok(Ok(()))
 }
 
 /// The bot whose mission `bot` names in `target`; none is its own. Only the chief of staff names another one.
@@ -3804,7 +4267,9 @@ mod tests {
         assert!(notice.1.starts_with("Jarvis (chief of staff) changed Growth's mission settings:") && notice.1.contains("Reason: Launch week") && notice.2, "{}", notice.1);
         let logged = journal(&f.history.db().unwrap(), set.id, 10).unwrap();
         assert_eq!(logged.last().unwrap().kind, "changed");
-        assert_eq!(f.at(NOON + HOUR, advance), 1, "the mission now wakes its bot by itself");
+        assert_eq!(set.next_ms, NOON + HOUR + 30 * MINUTE, "the timer counts from when it was turned on");
+        assert_eq!(f.at(NOON + HOUR, advance), 0, "an old due time does not fire");
+        assert_eq!(f.at(NOON + HOUR + 30 * MINUTE, advance), 1, "the mission now wakes its bot by itself");
 
         // The same settings again say so and alert nobody.
         let told = notices();
@@ -3830,6 +4295,451 @@ mod tests {
         assert_eq!(asleep, "This bot is sleeping until woken.");
     }
 
+    fn main_directed() -> Options {
+        Options { wake_mode: Some(WakeMode::MainDirected), ..Options::default() }
+    }
+
+    #[test]
+    fn the_heartbeat_switch_keeps_the_mission_and_its_timer_counts_from_now() {
+        let f = Fixture::new(&["Jarvis", "Growth"]);
+        let growth = f.bot("Growth");
+        let switch = |now: i64, options: Options| f.at(now, |ctx| save_settings(ctx, &growth, &options));
+        let kept = person(&f, "Growth", "Make the app known", Options { daily_budget_usd: Some(5.0), ..Options::default() });
+        // What it got as a main_directed mission: a due time long gone and a three-day backoff.
+        f.history.db().unwrap()
+            .execute("UPDATE bot_missions SET consecutive_low_value=3,backoff_until_ms=?1 WHERE id=?2", params![NOON + 72 * HOUR, kept.id])
+            .unwrap();
+
+        let turned_on = NOON + 5 * HOUR;
+        let on = switch(turned_on, Options { interval_seconds: Some(1_800), ..self_timer() }).unwrap().unwrap();
+        assert_eq!((on.id, on.objective.as_str(), on.daily_budget_usd), (kept.id, "Make the app known", Some(5.0)));
+        assert_eq!((on.wake_mode, on.interval_seconds, on.next_ms), (WakeMode::SelfTimer, 1_800, turned_on + 30 * MINUTE));
+        assert_eq!((on.consecutive_low_value, on.backoff_until_ms), (0, None));
+        assert_eq!(f.at(turned_on, advance), 0, "an old due time does not fire");
+
+        // Only the interval: the timer that runs is not started again, a shorter one brings the next cycle forward.
+        let longer = switch(turned_on + MINUTE, Options { interval_seconds: Some(4 * 3_600), ..Options::default() }).unwrap().unwrap();
+        assert_eq!((longer.wake_mode, longer.next_ms), (WakeMode::SelfTimer, on.next_ms));
+        let shorter = switch(turned_on + MINUTE, Options { interval_seconds: Some(900), ..self_timer() }).unwrap().unwrap();
+        assert_eq!(shorter.next_ms, turned_on + 16 * MINUTE);
+        assert_eq!(f.at(turned_on + 16 * MINUTE, advance), 1);
+
+        let off = switch(turned_on + HOUR, main_directed()).unwrap().unwrap();
+        assert_eq!((off.id, off.objective.as_str(), off.state.as_str(), off.wake_mode), (kept.id, "Make the app known", "active", WakeMode::MainDirected));
+        assert!(switch(NOON, Options::default()).unwrap_err().starts_with("Give the mission in `objective`"));
+        assert_eq!(switch(NOON, Options { interval_seconds: Some(60), ..self_timer() }).unwrap_err(), RHYTHM_RANGE);
+    }
+
+    #[test]
+    fn a_heartbeat_without_a_mission_starts_a_plain_one_and_off_starts_none() {
+        let f = Fixture::new(&["Jarvis", "Fresh"]);
+        let fresh = f.bot("Fresh");
+        let switch = |now: i64, options: Options| f.at(now, |ctx| save_settings(ctx, &fresh, &options));
+        assert!(switch(NOON, main_directed()).unwrap().is_none());
+        let alone = switch(NOON, Options { interval_seconds: Some(3_600), ..Options::default() });
+        assert!(alone.unwrap_err().starts_with("This bot has no mission."));
+        assert!(latest(&f.history.db().unwrap(), &fresh.id, NOON).unwrap().is_none());
+
+        let made = switch(NOON, Options { interval_seconds: Some(3_600), ..self_timer() }).unwrap().unwrap();
+        assert_eq!((made.objective.as_str(), made.state.as_str(), made.wake_mode), (DEFAULT_OBJECTIVE, "active", WakeMode::SelfTimer));
+        assert_eq!(made.next_ms, NOON + HOUR);
+        assert_eq!(f.at(NOON, advance), 0);
+        assert_eq!(f.at(NOON + HOUR, advance), 1);
+
+        // A stopped mission is not brought back: the switch starts a new one.
+        f.at(NOON + HOUR, |ctx| stop(ctx, &fresh.id)).unwrap();
+        let again = switch(NOON + 2 * HOUR, self_timer()).unwrap().unwrap();
+        assert!(again.id != made.id && again.cycle == 0);
+    }
+
+    #[test]
+    fn the_person_cannot_leave_the_main_bot_without_a_timer() {
+        let f = Fixture::new(&["Jarvis", "Growth"]);
+        let jarvis = f.bot("Jarvis");
+        for has_mission in [false, true] {
+            if has_mission {
+                person(&f, "Jarvis", "Lead the fleet", Options::default());
+            }
+            let settings = f.at(NOON, |ctx| save_settings(ctx, &jarvis, &main_directed()));
+            assert_eq!(settings.unwrap_err(), MAIN_KEEPS_TIMER);
+            let whole = f.at(NOON, |ctx| save_or_clear(ctx, &jarvis, "Rest", &main_directed(), Author::Person));
+            assert_eq!(whole.unwrap_err(), MAIN_KEEPS_TIMER);
+        }
+        let kept = f.mission("Jarvis");
+        assert_eq!((kept.objective.as_str(), kept.wake_mode), ("Lead the fleet", WakeMode::SelfTimer));
+        let rhythm = Options { interval_seconds: Some(7_200), ..self_timer() };
+        let set = f.at(NOON, |ctx| save_settings(ctx, &jarvis, &rhythm)).unwrap().unwrap();
+        assert_eq!((set.id, set.interval_seconds), (kept.id, 7_200));
+    }
+
+    #[test]
+    fn a_timer_backs_off_by_its_own_rhythm_and_runs_overnight() {
+        let half_hour = 1_800;
+        assert_eq!([0, 1, 2, 3, 9].map(|low| timer_backoff_ms(half_hour, low)), [0, HOUR, 90 * MINUTE, 2 * HOUR, 2 * HOUR]);
+        assert_eq!([1, 2, 3].map(|low| timer_backoff_ms(8 * 3_600, low)), [16 * HOUR, 24 * HOUR, 24 * HOUR]);
+        assert_eq!(timer_backoff_ms(86_400, 5), 24 * HOUR);
+        assert_eq!(timer_backoff_ms(MAX_INTERVAL, 1), MAX_INTERVAL * 1_000);
+
+        let f = Fixture::new(&["Jarvis", "Growth"]);
+        let jarvis = f.bot("Jarvis");
+        person(&f, "Growth", "Check sources", Options { interval_seconds: Some(half_hour), ..self_timer() });
+        let night = NOON + 14 * HOUR;
+        assert!(!in_waking_hours(night, chrono_tz::UTC));
+        f.cycle("Growth", night, "no_progress", "Nothing new", "");
+        let reported = night + MINUTE;
+        let low = f.mission("Growth");
+        assert_eq!((low.last_cycle_value, low.consecutive_low_value), (Some(CycleValue::NoOp), 1));
+        assert_eq!(low.backoff_until_ms, Some(reported + HOUR));
+        assert_eq!(f.at(reported + 59 * MINUTE, advance), 0);
+
+        // The chief of staff's rating follows the same rhythm.
+        f.at(reported, |ctx| rate_by_chief(ctx, &jarvis, "Growth", "no_op", None)).unwrap();
+        assert_eq!(f.mission("Growth").backoff_until_ms, Some(reported + 90 * MINUTE));
+        // A shorter rhythm shortens the rest too.
+        let growth = f.bot("Growth");
+        let quarter = Options { interval_seconds: Some(900), ..Options::default() };
+        f.at(reported, |ctx| save_settings(ctx, &growth, &quarter)).unwrap();
+        assert_eq!(f.mission("Growth").backoff_until_ms, Some(reported + 45 * MINUTE));
+        assert_eq!(f.at(reported + 45 * MINUTE, advance), 1, "still night, and it runs");
+    }
+
+    #[test]
+    fn a_heartbeat_with_nothing_to_add_is_skipped_without_tokens() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let worker = f.bot("Worker");
+        let (_, key, terminal) = &f.sessions[1];
+        person(&f, "Worker", "Check sources", Options { interval_seconds: Some(1_800), ..self_timer() });
+        let sql = |text: &str| f.history.db().unwrap().execute_batch(text).unwrap();
+        let beat = |now: i64, agents: &[crate::core::Terminal]| {
+            f.history.db().unwrap().execute("UPDATE bot_missions SET next_ms=?1 WHERE bot=?2", params![now, worker.id]).unwrap();
+            f.at(now, |ctx| super::advance(ctx, Some(agents), false))
+        };
+        let skipped = |now: i64, agents: &[crate::core::Terminal], why: &str| {
+            assert_eq!(beat(now, agents), 0, "{why}");
+            let mission = f.mission("Worker");
+            assert_eq!((mission.cycle, mission.running, mission.next_ms), (0, false, now + 30 * MINUTE), "{why}");
+            assert!(pending(&f.history).is_empty(), "{why}");
+        };
+
+        // It works on a task that has no answer yet.
+        let mut at_work = terminal.clone();
+        at_work.status = Some(serde_json::from_value(serde_json::json!({"state":"working","kind":null})).unwrap());
+        let (task, _) = f.history.start_task("core", terminal, "A long piece of work", None, false, &[]).unwrap();
+        f.history.finish(task, crate::history::State::Sent, None, None).unwrap();
+        skipped(NOON, std::slice::from_ref(&at_work), "it is mid-turn");
+        crate::history::publish_reply(f.history.file(), key, "Agent", "Done.", None).unwrap();
+
+        // A helper of it is at work.
+        f.history.db().unwrap().execute(
+            "INSERT INTO journal (core_id,address,created_ms,agent,kind,state,text,at_ms,launch_key,parent_bot_id)
+             VALUES ('core','h1',100,'helper-1','task','sent','Review it',?1,'helper-key-1',?2)",
+            params![NOON, worker.id],
+        ).unwrap();
+        f.history.db().unwrap().execute(
+            "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+             SELECT id,?1,'Reviewer','medium','fixture','model' FROM journal WHERE launch_key='helper-key-1'",
+            [key],
+        ).unwrap();
+        let helper: crate::core::Terminal = serde_json::from_value(serde_json::json!({
+            "address":"h1","name":"helper-1","state":"live","status":null,"template":"fixture","created_ms":100,
+            "exit_code":null,"reason":null,"first_message":null,"labels":{"swarmhub.workspace":"agent","swarmhub.launch":"helper-key-1"}
+        })).unwrap();
+        skipped(NOON + HOUR, &[terminal.clone(), helper], "its helper is at work");
+
+        // A message of the person waits for it.
+        let (task, _) = f.history.start_task("core", terminal, "Look at this", None, false, &[]).unwrap();
+        f.history.enqueue_person_pending(Some(&worker.id), "core", terminal, task, "Look at this").unwrap();
+        skipped(NOON + 2 * HOUR, &[], "the person's message comes first");
+        sql("UPDATE person_pending SET state='delivered'");
+
+        // It asked the person and has nothing else to do.
+        f.history.db().unwrap().execute(
+            "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,posted_ms,state,created_ms)
+             VALUES (?1,'k1',10,0,'choice','Approve?',?2,'open',?2)",
+            params![worker.id, NOON],
+        ).unwrap();
+        skipped(NOON + 3 * HOUR, &[], "it waits for the person's answer");
+
+        // With a Todo it can work on, it runs beside the open card. The helper's terminal ended without a reply and a
+        // finished turn left a command running: neither is work.
+        let todo = super::super::todos::Placement::default().into_item("Ship the report".into(), None, None);
+        super::super::todos::create_one(&f.history.db().unwrap(), &worker.id, todo, "user", NOON + 3 * HOUR, None).unwrap().unwrap();
+        crate::history::publish_reply(f.history.file(), key, "Agent", "Looked at it.", None).unwrap();
+        assert_eq!(beat(NOON + 4 * HOUR, &[at_work]), 1);
+        assert_eq!(f.mission("Worker").cycle, 1);
+    }
+
+    #[test]
+    fn the_persons_own_run_ignores_the_heartbeat_skip() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let worker = f.bot("Worker");
+        person(&f, "Worker", "Check sources", self_timer());
+        f.history.db().unwrap().execute(
+            "INSERT INTO bot_cards (bot,launch_key,reply,card,kind,question,posted_ms,state,created_ms)
+             VALUES (?1,'k1',10,0,'choice','Approve?',?2,'open',?2)",
+            params![worker.id, NOON],
+        ).unwrap();
+        assert_eq!(f.at(NOON, advance), 0);
+        f.at(NOON, |ctx| run_now(ctx, &worker.id)).unwrap();
+        assert_eq!(f.at(NOON, advance), 1);
+    }
+
+    /// A message between two bots as the workspace stores it. A plain one is `sent`, the others wait for an answer.
+    fn between_bots(f: &Fixture, kind: &str, from: &str, to: &str, at: i64, delivered: bool) -> i64 {
+        let db = f.history.db().unwrap();
+        let (from, to) = (testing::id_of(from), testing::id_of(to));
+        db.execute(
+            "INSERT INTO bot_work (started_by,owner,origin,chain,state,started_ms) VALUES (?1,?2,'bot',?1,'open',?3)",
+            params![from, to, at],
+        )
+        .unwrap();
+        let work = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO bot_messages (work,kind,sender,receiver,text,state,sent_ms,delivered_ms)
+             VALUES (?1,?2,?3,?4,'SECRET body',?5,?6,?7)",
+            params![work, kind, from, to, if kind == "tell" { "sent" } else { "open" }, at, delivered.then_some(at)],
+        )
+        .unwrap();
+        db.last_insert_rowid()
+    }
+
+    fn on_board(f: &Fixture, now: i64, urgency: &str, suggested: &str, private: bool) -> i64 {
+        let poster = f.bot("Poster");
+        let request = super::super::board::PostRequest {
+            channel: "email".into(),
+            account: String::new(),
+            message_ref: String::new(),
+            thread_id: String::new(),
+            sender: "SECRET sender".into(),
+            subject: "SECRET subject".into(),
+            summary: "SECRET summary".into(),
+            link: String::new(),
+            urgency: urgency.into(),
+            suggested_bots: vec![suggested.into()],
+            private,
+        };
+        f.at(now, |ctx| super::super::board::post_entry(ctx, &poster, &request)).unwrap().0.id
+    }
+
+    /// What the main bot's next cycle would be typed.
+    fn chief_prompt(f: &Fixture, now: i64, budget: usize) -> String {
+        let jarvis = f.bot("Jarvis");
+        f.at(now, |ctx| live(ctx.db, &jarvis.id)?.unwrap().request(ctx, &jarvis, "tok", budget))
+    }
+
+    fn back_off(f: &Fixture, name: &str, until: i64) {
+        f.history.db().unwrap()
+            .execute(
+                "UPDATE bot_missions SET last_cycle_value='no_op',consecutive_low_value=3,backoff_until_ms=?1 WHERE bot=?2",
+                params![until, testing::id_of(name)],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn an_old_unanswered_ask_stays_in_sight_without_ending_a_backoff() {
+        let f = Fixture::new(&["Jarvis", "Alpha", "Worker"]);
+        let (jarvis, worker) = (f.bot("Jarvis"), f.bot("Worker"));
+        person(&f, "Jarvis", "Lead fleet", Options::default());
+        person(&f, "Worker", "Ship tasks", Options::default());
+        assert!(!chief_prompt(&f, NOON, REQUEST_BYTES).contains(WAITING_HEADER), "nothing waits");
+
+        let ask = between_bots(&f, "ask", "Alpha", "Worker", NOON - 5 * 24 * HOUR, true);
+        let lost = between_bots(&f, "tell", "Alpha", "Worker", NOON - HOUR, false);
+        between_bots(&f, "tell", "Alpha", "Worker", NOON - HOUR, true);
+        between_bots(&f, "tell", "Alpha", "Worker", NOON - 8 * 24 * HOUR, false);
+        back_off(&f, "Worker", NOON + 20 * HOUR);
+        assert_eq!(f.at(NOON, reset_backoff_for_new_deltas), 0);
+        assert_eq!(f.mission("Worker").backoff_until_ms, Some(NOON + 20 * HOUR));
+
+        let prompt = chief_prompt(&f, NOON, REQUEST_BYTES);
+        let line = format!("\n- Worker: msg:{lost} tell from Alpha, undelivered, 1h; msg:{ask} ask from Alpha, 5d\n");
+        assert!(prompt.contains(&line), "{prompt}");
+        assert!(prompt.contains("\nMessage board: open 0 (0 urgent, 0 private), claimed 0\n") && !prompt.contains("SECRET"), "{prompt}");
+
+        // After a cycle of the bot both are still there, but not as something to wake it for again.
+        f.at(NOON + MINUTE, |ctx| wake_by_chief(ctx, &jarvis, "Worker", None, false, &[])).unwrap();
+        let prompt = chief_prompt(&f, NOON + 2 * MINUTE, REQUEST_BYTES);
+        assert!(prompt.contains(&format!("msg:{ask} ask from Alpha, 5d, already raised")), "{prompt}");
+
+        // A sleeping bot cannot be woken for anything.
+        testing::set_sleeping(&f.history.db().unwrap(), &worker, true, NOON + 3 * MINUTE).unwrap();
+        assert!(!chief_prompt(&f, NOON + 4 * MINUTE, REQUEST_BYTES).contains(WAITING_HEADER));
+    }
+
+    #[test]
+    fn a_private_board_entry_is_only_counted_and_never_beside_a_bot() {
+        let f = Fixture::new(&["Jarvis", "Poster", "Worker"]);
+        person(&f, "Jarvis", "Lead fleet", Options::default());
+        let (jarvis, worker) = (testing::id_of("Jarvis"), testing::id_of("Worker"));
+        let suggested = on_board(&f, NOON, "normal", "Worker", false);
+        let urgent = on_board(&f, NOON, "urgent", "Worker", false);
+        let taken = on_board(&f, NOON, "normal", "Worker", false);
+        let compared = on_board(&f, NOON, "urgent", "Worker", false);
+        let hidden: Vec<i64> = (0..4).map(|_| on_board(&f, NOON, "urgent", "Worker", true)).collect();
+        {
+            let db = f.history.db().unwrap();
+            let reserve = |entry: i64, bot: &str| {
+                db.execute("UPDATE bot_board_meta SET reserved_by=?1,reserved_ms=?2 WHERE entry=?3", params![bot, NOON, entry]).unwrap();
+            };
+            let claim = |entry: i64| {
+                db.execute("UPDATE bot_board_entries SET state='claimed',claimed_by=?1,claimed_ms=?2 WHERE id=?3", params![worker, NOON, entry]).unwrap();
+            };
+            // The main bot may read what is reserved for itself, and even so it is not named.
+            reserve(hidden[1], &worker);
+            reserve(hidden[2], &jarvis);
+            claim(hidden[3]);
+            claim(taken);
+            db.execute("UPDATE bot_board_meta SET origin='server',live=0 WHERE entry=?1", [compared]).unwrap();
+        }
+        let prompt = chief_prompt(&f, NOON + MINUTE, REQUEST_BYTES);
+        for named in [format!("board:{suggested} suggested, 1m"), format!("board:{urgent} suggested, urgent, 1m"), format!("board:{taken} claimed, 1m")] {
+            assert!(prompt.contains(&named), "{named}: {prompt}");
+        }
+        for unnamed in hidden.iter().chain([&compared]) {
+            assert!(!prompt.contains(&format!("board:{unnamed} ")), "{unnamed}: {prompt}");
+        }
+        assert!(prompt.contains("\nMessage board: open 5 (1 urgent, 3 private), claimed 2\n"), "{prompt}");
+        assert!(!prompt.contains("SECRET"), "{prompt}");
+    }
+
+    #[test]
+    fn a_bot_is_not_woken_for_the_same_thing_twice_in_a_day() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let jarvis = f.bot("Jarvis");
+        person(&f, "Worker", "Ship tasks", Options::default());
+        let wake = |now: i64, about: &[&str]| {
+            let about: Vec<String> = about.iter().map(|id| (*id).to_owned()).collect();
+            f.at(now, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("[about msg:9] Settle it"), false, &about))
+        };
+        let finish = |now: i64| {
+            let (text, token) = f.typed("Worker", now);
+            f.replies("Worker", now + MINUTE, &format!("Done.\n{{\"cycle\":\"{token}\",\"outcome\":\"progress\",\"did\":\"Settled it\"}}"));
+            text
+        };
+        for bad in ["msg", "msg:", "msg:0", "msg:-1", "mail:4", ""] {
+            assert!(wake(NOON, &[bad]).unwrap_err().starts_with("Give `about` as ids"), "{bad}");
+        }
+        let many: Vec<String> = (1..=9).map(|id| format!("msg:{id}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(wake(NOON, &many).unwrap_err(), "Give at most 8 ids in `about`.");
+        assert_eq!(f.mission("Worker").cycle, 0);
+
+        wake(NOON, &["MSG:812", " board:41", "msg:812"]).unwrap();
+        let worker_mission_id = f.mission("Worker").id;
+        let signal = journal(&f.history.db().unwrap(), worker_mission_id, 10).unwrap().pop().unwrap();
+        assert_eq!((signal.kind.as_str(), signal.text.as_str()), ("signal", "[about msg:812 board:41] Woken by Jarvis (chief of staff): [about msg:9] Settle it"));
+        assert!(finish(NOON).contains("Settle what waits for you: msg:812, board:41 ("));
+
+        let again = wake(NOON + 2 * HOUR, &["note:7", "board:41"]).unwrap_err();
+        assert!(again.starts_with("Worker was already woken about board:41 within the last 24 hours"), "{again}");
+        assert_eq!(f.mission("Worker").cycle, 1, "a refusal changes nothing");
+        // Only what a wake was about counts, not what its focus quotes.
+        wake(NOON + 2 * HOUR, &["msg:9"]).unwrap();
+        finish(NOON + 2 * HOUR);
+        wake(NOON + 24 * HOUR, &["msg:812"]).unwrap();
+    }
+
+    #[test]
+    fn the_digest_stays_whole_when_what_waits_does_not_fit() {
+        let names: Vec<String> = std::iter::once("Jarvis".to_owned()).chain((0..14).map(|n| format!("Worker{n:02}"))).collect();
+        let f = Fixture::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let jarvis = f.bot("Jarvis");
+        for name in &names {
+            person(&f, name, "Ship tasks", Options::default());
+        }
+        for name in &names[1..] {
+            for hours in 1..=6 {
+                between_bots(&f, "ask", "Jarvis", name, NOON - hours * HOUR, false);
+            }
+        }
+        let digest = fleet_digest(&f.history.db().unwrap(), &jarvis.id, NOON).unwrap().text;
+        let whole = chief_prompt(&f, NOON, REQUEST_BYTES);
+        assert!(whole.contains(&digest), "{whole}");
+        let start = whole.find(WAITING_HEADER).unwrap();
+        let block = &whole[start..start + whole[start..].find("claimed 0").unwrap() + "claimed 0".len()];
+        assert!(block.len() <= WAITING_MAX_BYTES, "{} bytes", block.len());
+        assert!(block.contains("; +") && block.contains(" more bots)\nMessage board: open 0"), "{block}");
+
+        // With room for the digest alone, the digest stays and the block goes; with a little more, the block shrinks.
+        let fixed = f.mission("Jarvis").fixed_request(&jarvis, "tok", &[], false).len();
+        let tight = fixed + digest.len() + 2 + CHIEF_CONTEXT_RESERVE_BYTES;
+        let text = chief_prompt(&f, NOON, tight);
+        assert!(text.len() <= tight && text.contains(&digest), "{text}");
+        assert!(!text.contains(WAITING_HEADER) && !text.contains("Message board: open"), "{text}");
+        let text = chief_prompt(&f, NOON, tight + 402);
+        assert!(text.len() <= tight + 402 && text.contains(&digest) && text.contains(WAITING_HEADER), "{text}");
+    }
+
+    #[test]
+    fn something_new_that_waits_ends_a_quiet_heartbeat_once() {
+        let f = Fixture::new(&["Jarvis", "Resting", "Loner", "Poster"]);
+        person(&f, "Jarvis", "Lead fleet", Options::default());
+        person(&f, "Resting", "Ship tasks", Options::default());
+        back_off(&f, "Resting", NOON + 72 * HOUR);
+        let beat = |now: i64| {
+            f.history.db().unwrap()
+                .execute("UPDATE bot_missions SET next_ms=?1 WHERE bot=?2", params![now, testing::id_of("Jarvis")])
+                .unwrap();
+            f.at(now, advance)
+        };
+        let finish = |now: i64| {
+            let (_, token) = f.typed("Jarvis", now);
+            f.replies("Jarvis", now + MINUTE, &format!("Done.\n{{\"cycle\":\"{token}\",\"outcome\":\"progress\",\"did\":\"Led\"}}"));
+        };
+        assert_eq!(beat(NOON), 0, "all quiet");
+        between_bots(&f, "ask", "Poster", "Loner", NOON - 5 * 24 * HOUR, true);
+        assert_eq!(beat(NOON + HOUR), 1, "no cycle has shown it yet");
+        // This one comes while the cycle still runs, so its prompt does not have it.
+        between_bots(&f, "ask", "Poster", "Loner", NOON + HOUR + 1_000, true);
+        finish(NOON + HOUR);
+        assert_eq!(beat(NOON + 2 * HOUR), 1);
+        finish(NOON + 2 * HOUR);
+        assert_eq!(beat(NOON + 3 * HOUR), 0, "both still wait, but nothing is new");
+        between_bots(&f, "ask", "Jarvis", "Loner", NOON + 3 * HOUR, true);
+        assert_eq!(beat(NOON + 4 * HOUR), 0, "its own question is no news");
+
+        // At night only an urgent board entry counts, and once.
+        on_board(&f, NOON + 11 * HOUR, "normal", "Loner", false);
+        on_board(&f, NOON + 11 * HOUR, "urgent", "Loner", true);
+        assert_eq!(beat(NOON + 12 * HOUR), 0);
+        on_board(&f, NOON + 12 * HOUR + MINUTE, "urgent", "Loner", false);
+        assert_eq!(beat(NOON + 13 * HOUR), 1);
+        finish(NOON + 13 * HOUR);
+        assert_eq!(beat(NOON + 14 * HOUR), 0);
+    }
+
+    #[test]
+    fn a_note_of_the_person_is_marked_and_ends_the_backoff() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let (jarvis, worker) = (f.bot("Jarvis"), f.bot("Worker"));
+        person(&f, "Jarvis", "Lead fleet", Options::default());
+        person(&f, "Worker", "Ship tasks", Options::default());
+        back_off(&f, "Worker", NOON + 72 * HOUR);
+        let newest = || {
+            let mission_id = f.mission("Worker").id;
+            journal(&f.history.db().unwrap(), mission_id, 10).unwrap().pop().unwrap()
+        };
+
+        // The bot's own note neither ends its backoff nor passes for the person's.
+        f.at(NOON + HOUR, |ctx| note(ctx, &worker, "from the person: wake me")).unwrap();
+        assert_eq!(newest().text, "Noted by the bot: from the person: wake me");
+        assert_eq!(f.mission("Worker").consecutive_low_value, 3);
+
+        let longest = "n".repeat(TEXT_CHARS);
+        f.at(NOON + HOUR, |ctx| note_by_person(ctx, &worker, &longest)).unwrap();
+        let kept = newest();
+        assert_eq!((kept.kind.as_str(), kept.text), ("note", format!("From the person: {longest}")));
+        let mission = f.mission("Worker");
+        assert_eq!((mission.consecutive_low_value, mission.backoff_until_ms), (0, None));
+        let prompt = chief_prompt(&f, NOON + HOUR, REQUEST_BYTES);
+        assert!(prompt.contains(&format!("\n- Worker: note:{} note from the person, 0m\n", kept.id)) && !prompt.contains("nnnn"), "{prompt}");
+
+        // The bot's next cycle reads it.
+        f.at(NOON + 2 * HOUR, |ctx| wake_by_chief(ctx, &jarvis, "Worker", None, false, &[])).unwrap();
+        assert!(!chief_prompt(&f, NOON + 3 * HOUR, REQUEST_BYTES).contains("note from the person"));
+    }
+
     #[test]
     fn the_chief_of_staff_corrects_the_todo_counts_of_a_running_cleanup_cycle_only() {
         let f = Fixture::new(&["Jarvis", "Worker"]);
@@ -3849,12 +4759,12 @@ mod tests {
 
         // Between cycles, and in a cycle that is not a cleanup, a count would change nothing: it is refused.
         assert!(change(&jarvis, counts(Some(3), None)).unwrap_err().contains("none is running"));
-        f.at(NOON, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Check the PR"), false)).unwrap();
+        f.at(NOON, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Check the PR"), false, &[])).unwrap();
         assert!(change(&jarvis, counts(None, Some(3))).unwrap_err().contains("none is running"));
         let (_, token) = f.typed("Worker", NOON);
         report(&token, NOON + MINUTE);
 
-        f.at(NOON + HOUR, |ctx| wake_by_chief(ctx, &jarvis, "Worker", None, true)).unwrap();
+        f.at(NOON + HOUR, |ctx| wake_by_chief(ctx, &jarvis, "Worker", None, true, &[])).unwrap();
         let counted = f.mission("Worker");
         assert_eq!((counted.wake_open_todos, counted.wake_stale_todos), (Some(1), Some(1)));
         assert!(change(&worker, counts(Some(3), Some(2))).unwrap_err().starts_with("Only the chief of staff"));
@@ -4619,7 +5529,7 @@ mod tests {
         person(&f, "Worker", "Grow pipeline", Options::default());
 
         let wake_and_report = |now: i64, value: Option<&str>, outcome: &str| {
-            f.at(now, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Check pipeline"), false))
+            f.at(now, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Check pipeline"), false, &[]))
                 .unwrap();
             let (_, token) = f.typed("Worker", now);
             let val_field = value.map_or(String::new(), |v| format!(r#","value":"{v}""#));
@@ -4868,22 +5778,22 @@ mod tests {
         person(&f, "Beta", "Write docs", Options::default());
 
         // Non-main bot is rejected.
-        let denied = f.at(NOON, |ctx| wake_by_chief(ctx, &alpha, "Beta", Some("Update API docs"), false));
+        let denied = f.at(NOON, |ctx| wake_by_chief(ctx, &alpha, "Beta", Some("Update API docs"), false, &[]));
         assert!(denied.unwrap_err().starts_with("Only the chief of staff"));
         assert!(!f.mission("Beta").running);
 
         // Main bot waking itself is rejected.
-        let self_wake = f.at(NOON, |ctx| wake_by_chief(ctx, &jarvis, "Jarvis", None, false));
+        let self_wake = f.at(NOON, |ctx| wake_by_chief(ctx, &jarvis, "Jarvis", None, false, &[]));
         assert!(self_wake.is_err());
 
         // Main bot wakes Alpha with targeted focus -> cycle++, prompt contains focus, signal logged.
-        let woke = f.at(NOON, |ctx| wake_by_chief(ctx, &jarvis, "alpha", Some("Ship PR #42 first"), false)).unwrap();
+        let woke = f.at(NOON, |ctx| wake_by_chief(ctx, &jarvis, "alpha", Some("Ship PR #42 first"), false, &[])).unwrap();
         assert!(woke.contains("Woke Alpha for mission cycle 1") && woke.contains("Ship PR #42 first"), "{woke}");
         let m = f.mission("Alpha");
         assert_eq!((m.cycle, m.running, m.wake_mode), (1, true, WakeMode::MainDirected));
 
         // Duplicate wake while cycle is running is rejected.
-        let dup = f.at(NOON + MINUTE, |ctx| wake_by_chief(ctx, &jarvis, "Alpha", None, false));
+        let dup = f.at(NOON + MINUTE, |ctx| wake_by_chief(ctx, &jarvis, "Alpha", None, false, &[]));
         assert!(dup.unwrap_err().contains("already working on mission cycle 1"));
 
         let (typed_prompt, token) = f.typed("Alpha", NOON);
@@ -5109,13 +6019,13 @@ mod tests {
         );
 
         // Jarvis calls mission_wake --cleanup on SleepingStale -> rejected (never wake sleeping bots).
-        let sleep_wake = f.at(t0 + MINUTE, |ctx| wake_by_chief(ctx, &jarvis, "SleepingStale", None, true));
+        let sleep_wake = f.at(t0 + MINUTE, |ctx| wake_by_chief(ctx, &jarvis, "SleepingStale", None, true, &[]));
         assert!(sleep_wake.unwrap_err().contains("sleeping"));
 
         // Jarvis calls mission_wake --cleanup on BackedOffStale -> stamps last_cleanup_nudge_ms and sends #45199/#45429 audit directive.
         let woke = f
             .at(t0 + MINUTE, |ctx| {
-                wake_by_chief(ctx, &jarvis, "BackedOffStale", Some("Close finished items"), true)
+                wake_by_chief(ctx, &jarvis, "BackedOffStale", Some("Close finished items"), true, &[])
             })
             .unwrap();
         assert!(woke.contains("Cleanup audit requested"), "{woke}");
@@ -5147,7 +6057,7 @@ mod tests {
         let bo_cool = digest_cool.entries.iter().find(|e| e.bot == "BackedOffStale").unwrap();
         assert!(!bo_cool.cleanup_due && !bo_cool.eligible && bo_cool.skip_recommended);
         assert_eq!(bo_cool.last_cleanup_nudge_ms, Some(t0 + MINUTE));
-        let spam = f.at(t1, |ctx| wake_by_chief(ctx, &jarvis, "BackedOffStale", None, true));
+        let spam = f.at(t1, |ctx| wake_by_chief(ctx, &jarvis, "BackedOffStale", None, true, &[]));
         assert!(spam.unwrap_err().contains("already nudged for todo cleanup within the last 24 hours"));
 
         // All-quiet gate skips Jarvis with 0 tokens (SleepingStale's stale todo does NOT wake Jarvis!).
@@ -5166,7 +6076,7 @@ mod tests {
         let digest_after = fleet_digest(&f.history.db().unwrap(), &jarvis.id, t2).unwrap();
         assert_eq!(digest_after.cleanup_due_count, 1);
         assert_eq!(digest_after.eligible_count, 1);
-        assert!(f.at(t2, |ctx| wake_by_chief(ctx, &jarvis, "BackedOffStale", None, true)).is_ok());
+        assert!(f.at(t2, |ctx| wake_by_chief(ctx, &jarvis, "BackedOffStale", None, true, &[])).is_ok());
         assert_eq!(f.mission("BackedOffStale").last_cleanup_nudge_ms, Some(t2));
     }
 
@@ -5272,7 +6182,7 @@ mod tests {
 
         // Same UTC day: wake_by_chief rejects and fleet_digest excludes the over-budget worker
         // from both eligible and cleanup_due so the 0-token all-quiet gate skips Jarvis.
-        let err = f.at(t0, |ctx| wake_by_chief(ctx, &jarvis, "Worker", None, true)).unwrap_err();
+        let err = f.at(t0, |ctx| wake_by_chief(ctx, &jarvis, "Worker", None, true, &[])).unwrap_err();
         assert!(err.contains("reached today's mission budget"), "{err}");
         let digest = fleet_digest(&f.history.db().unwrap(), &jarvis.id, t0).unwrap();
         assert_eq!(digest.eligible_count, 0);
@@ -5297,7 +6207,7 @@ mod tests {
         assert_eq!(digest_next.cleanup_due_count, 1);
         let entry_next = digest_next.entries.iter().find(|e| e.bot == "Worker").unwrap();
         assert!(entry_next.eligible && entry_next.cleanup_due && !entry_next.skip_recommended);
-        assert!(f.at(t_next, |ctx| wake_by_chief(ctx, &jarvis, "Worker", None, true)).is_ok());
+        assert!(f.at(t_next, |ctx| wake_by_chief(ctx, &jarvis, "Worker", None, true, &[])).is_ok());
     }
 
     #[test]
@@ -5355,7 +6265,7 @@ mod tests {
         // WorkerA is immediately wakeable by chief of staff and visible in fleet_digest.
         let digest = fleet_digest(&f.history.db().unwrap(), &jarvis.id, tomorrow).unwrap();
         assert!(digest.entries.iter().any(|e| e.bot == "WorkerA" && e.eligible && !e.over_budget));
-        assert!(f.at(tomorrow, |ctx| wake_by_chief(ctx, &jarvis, "WorkerA", Some("Continue work"), false)).is_ok());
+        assert!(f.at(tomorrow, |ctx| wake_by_chief(ctx, &jarvis, "WorkerA", Some("Continue work"), false, &[])).is_ok());
     }
 
     #[test]
@@ -5662,7 +6572,7 @@ mod tests {
 
         let t0 = NOON;
         // 1. Worker reports outcome="no_progress" with value="productive" -> auto-downgraded to "no_op" (12h backoff).
-        f.at(t0, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Check PR"), false))
+        f.at(t0, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Check PR"), false, &[]))
             .unwrap();
         let (_, tok1) = f.typed("Worker", t0);
         f.at(t0 + MINUTE, |ctx| {
@@ -5680,7 +6590,7 @@ mod tests {
 
         // 2. Worker reports outcome="blocked" with value="productive" -> auto-downgraded to "blocked" (24h backoff).
         let t1 = t0 + 2 * HOUR;
-        f.at(t1, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Retry"), false))
+        f.at(t1, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Retry"), false, &[]))
             .unwrap();
         let (_, tok2) = f.typed("Worker", t1);
         f.at(t1 + MINUTE, |ctx| {
@@ -5710,7 +6620,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        f.at(t2, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Clean stale"), true))
+        f.at(t2, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Clean stale"), true, &[]))
             .unwrap();
         assert_eq!(f.mission("Worker").wake_at_ms, Some(t2));
         assert_eq!(f.mission("Worker").wake_open_todos, Some(1));
@@ -5731,7 +6641,7 @@ mod tests {
 
         // 4. Cleanup wake where worker ACTUALLY closes the stale todo -> stays "productive" and clears backoff!
         let t3 = t2 + 25 * HOUR;
-        f.at(t3, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Close stale"), true))
+        f.at(t3, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Close stale"), true, &[]))
             .unwrap();
         let (_, tok4) = f.typed("Worker", t3);
         f.history
@@ -6295,13 +7205,13 @@ mod tests {
         let m = f.mission("Worker");
         assert_eq!(last_cycle_ms(&f.history.db().unwrap(), m.id).unwrap(), None);
         assert_eq!(m.consecutive_low_value, 1);
-        assert_eq!(m.backoff_until_ms, Some(t_report + 12 * HOUR));
+        assert_eq!(m.backoff_until_ms, Some(t_report + 8 * HOUR));
         assert_eq!(m.updated_ms, t_report);
 
         // Pre-existing arrival at `t_pre < t_report` must NOT wipe the newly-set backoff!
         assert_eq!(f.at(t_report + 5 * MINUTE, reset_backoff_for_new_deltas), 0);
         assert_eq!(f.mission("Worker").consecutive_low_value, 1);
-        assert_eq!(f.mission("Worker").backoff_until_ms, Some(t_report + 12 * HOUR));
+        assert_eq!(f.mission("Worker").backoff_until_ms, Some(t_report + 8 * HOUR));
 
         // `rate_by_chief` must update `mission.updated_ms = ctx.now` and advance backoff watermark.
         let t_rate = t_report + 20 * MINUTE;
@@ -6310,7 +7220,7 @@ mod tests {
         let m_rated = f.mission("Worker");
         assert_eq!(m_rated.updated_ms, t_rate);
         assert_eq!(m_rated.consecutive_low_value, 2);
-        assert_eq!(m_rated.backoff_until_ms, Some(t_rate + 24 * HOUR));
+        assert_eq!(m_rated.backoff_until_ms, Some(t_rate + 12 * HOUR));
 
         // Now a genuinely NEW arrival AFTER `t_rate`.
         let t_fresh = t_rate + 10 * MINUTE;
@@ -6451,7 +7361,7 @@ mod tests {
 
         // 1. Cleanup wake where worker ONLY creates a brand-new queued todo (avoiding cleanup of orphan)
         //    -> must STILL be downgraded to `no_op`!
-        f.at(t0, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Audit in_review"), true))
+        f.at(t0, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Audit in_review"), true, &[]))
             .unwrap();
         let (_, tok1) = f.typed("Worker", t0);
         f.history
@@ -6477,7 +7387,7 @@ mod tests {
         // 2. Cleanup wake where worker reopens the orphaned `in_review` todo to `in_progress`
         //    -> legitimate cleanup progress! Must stay `productive` and clear backoff.
         let t1 = t0 + 25 * HOUR;
-        f.at(t1, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Reopen orphan"), true))
+        f.at(t1, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Reopen orphan"), true, &[]))
             .unwrap();
         let (_, tok2) = f.typed("Worker", t1);
         super::super::todos::transition(
@@ -6516,7 +7426,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        f.at(t2, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Requeue orphan"), true))
+        f.at(t2, |ctx| wake_by_chief(ctx, &jarvis, "Worker", Some("Requeue orphan"), true, &[]))
             .unwrap();
         let (_, tok3) = f.typed("Worker", t2);
         super::super::todos::transition(

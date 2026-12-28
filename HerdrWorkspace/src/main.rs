@@ -22,6 +22,7 @@ mod fast_desk;
 mod project_command_rules;
 mod approvals;
 mod attention;
+mod background_commands;
 mod bot_agent_settings;
 mod bot_messages;
 mod bots;
@@ -242,6 +243,22 @@ impl Workspace {
             .unwrap_or(Err(Failure::Unreachable))
         } else {
             self.core.agent(&agent.address, agent.created_ms).await
+        }
+    }
+
+    /// Stages a file for a terminal on its owning backend (Holder or Core). Core knows no holder session.
+    pub(crate) async fn stage_file(
+        &self,
+        agent: &core::Terminal,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<core::StagedFile, Failure> {
+        if agent.is_holder()
+            || sessions::is_holder_session(&self.history, &agent.address, agent.created_ms).await
+        {
+            sessions::holder_for(&self.history).stage(agent, name, bytes).await
+        } else {
+            self.core.stage(agent, name, bytes).await
         }
     }
 
@@ -1092,6 +1109,9 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     }
     if !extension {
         update::seen(request.headers());
+    }
+    if authorized {
+        state.history.bots_cache().presence().seen(request.headers(), history::now());
     }
     let pdf_worker = request.uri().path() == "/vendor/pdfjs/pdf.worker.min.mjs";
     let page_viewer = request.uri().path() == "/view/page";
@@ -2182,6 +2202,10 @@ struct AgentView<'a> {
     /// and the event stream set it, so a client does not show such an agent as busy.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     background_only: bool,
+    /// Set for a bot's own agent: the shell commands it has running in the background, during a turn too. They are
+    /// no helpers and no work of the bot.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    background_commands: Vec<background_commands::BackgroundCommand>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     codex_health: Vec<codex_agent::stream::health::Health>,
     /// Set for a helper: the agent that started it (`helpers`).
@@ -2212,6 +2236,10 @@ impl<'a> AgentView<'a> {
         parent: Option<helpers::ParentRef>,
     ) -> Self {
         let history = &w.history;
+        let bot = terminal.launch_key().and_then(|key| match bots::of_launch(&*history.reader().ok()?, key) {
+            Ok(bots::Who::Bot(bot)) => Some(bot.id),
+            _ => None,
+        });
         Self {
             terminal,
             vault_session_stale: match &w.vault {
@@ -2241,11 +2269,13 @@ impl<'a> AgentView<'a> {
                 (task > 0 && kind == bots::turn_guard::ActiveTurnKind::Human).then_some(task)
             }),
             background_only: false,
+            background_commands: terminal
+                .launch_key()
+                .filter(|_| terminal.state == "live" && bot.is_some())
+                .and_then(|key| background_commands::of(&*history.reader().ok()?, key).ok())
+                .unwrap_or_default(),
             codex_health: terminal.launch_key().map(|key| w.drafts.codex_health(key)).unwrap_or_default(),
-            bot: terminal.launch_key().and_then(|key| match bots::of_launch(&*history.reader().ok()?, key) {
-                Ok(bots::Who::Bot(bot)) => Some(bot.id),
-                _ => None,
-            }),
+            bot,
             parent,
             reply_arrives_whole: terminal
                 .launch_key()
@@ -2372,6 +2402,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
         if background_only(&w, agent).await {
             only_background.insert((agent.address.clone(), agent.created_ms));
         }
+        background_commands::refresh(&w, agent).await;
     }
     tokio::task::spawn_blocking(move || workspace_roster(&w, hello, agents, &only_background, templates, query))
         .await.map_err(|_| StoreError)?
@@ -3036,6 +3067,7 @@ async fn launch_agent(
         }
         gemini_agent::startup::watch(&w.core, w.history.file(), &key, &template);
         let session_backend_policy = route.backend;
+        let template_command = template.command.clone();
         let launch_source = if let Some(role) = reviewed.clone() {
             core::LaunchSource::Reviewed { role, task: (!body.warm).then_some(message) }
         } else if api_first_task {
@@ -3072,6 +3104,7 @@ async fn launch_agent(
                     owner.as_deref(),
                     body.name,
                     launch_source,
+                    &template_command,
                     launch_env,
                 )
                 .await
@@ -3401,8 +3434,7 @@ async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, tex
             return Err(CHANGED);
         }
         let staged = w
-            .core
-            .stage(agent, &file.name, &file.data)
+            .stage_file(agent, &file.name, &file.data)
             .await
             .map_err(|_| STAGING)?;
         if staged.bytes != file.data.len()
@@ -3419,7 +3451,7 @@ async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, tex
         if w.core.identify().await?.core.id != core_id {
             return Err(CHANGED);
         }
-        let current = w.core.agent(&agent.address, agent.created_ms).await?;
+        let current = w.refresh_agent(agent).await?;
         current.require_live()?;
         if current.launch_key() != agent.launch_key() {
             return Err(CHANGED);
@@ -5041,7 +5073,7 @@ async fn attach_file(
     if !hello.supports("terminal.put") {
         return Err(Failure::Input("This Herdr Core does not support file staging.").into());
     }
-    let terminal = w.core.agent(&id, created).await?;
+    let terminal = w.agent(&id, created).await?;
     stage_attachment(w, terminal, hello.core.id, query.name, body).await
 }
 
@@ -5053,7 +5085,7 @@ async fn stage_attachment(
     body: Bytes,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let transfer = tokio::spawn(async move {
-        let file = w.core.stage_file(&terminal, &name, &body).await?;
+        let file = w.stage_file(&terminal, &name, &body).await?;
         let recorded = w
             .history
             .record_attachment(&core_id, &terminal, &name, &file.path)
@@ -5420,12 +5452,16 @@ mod steer_turn_tests {
         let hello = serde_json::from_value(json!({
             "generation": 1, "version": "test", "core": {"id": "core"}, "methods": []
         })).unwrap();
+        background_commands::claude_started(&history.db().unwrap(), agents[0].launch_key().unwrap(), "b1", "npm run dev", 7).unwrap();
         let w = test_workspace(root.path().join("core.sock"), history);
         let only = OnlyBackground::from([("t1".to_owned(), 42)]);
         let Json(roster) = workspace_roster(&w, hello, agents, &only, vec![], WorkspaceQuery::default()).unwrap();
         assert_eq!(roster["agents"][0]["background_only"], true);
         assert_eq!(roster["agents"][0]["status"]["state"], "working", "Core's own word stays as it is");
         assert!(roster["agents"][1].get("background_only").is_none());
+        // #todo-6702: that command is listed on its own bot, apart from the bot's state and its helpers.
+        assert_eq!(roster["agents"][0]["background_commands"], json!([{"id": "b1", "command": "npm run dev", "started_ms": 7}]));
+        assert!(roster["agents"][1].get("background_commands").is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7281,5 +7317,197 @@ Started background server.\n\
         );
 
         server.abort();
+    }
+}
+
+/// Files go to the backend that runs the session.
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+    use crate::{
+        core::Terminal,
+        holder::{
+            auth::bind_private_socket,
+            protocol::SessionMode,
+            server::{HolderConfig, HolderServer},
+        },
+        sessions::holder::{HolderBackend, set_holder_for_test},
+    };
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+        sync::watch,
+    };
+
+    /// A Core that runs `on_core`, and a holder that runs `on_holder`, which this Core does not know.
+    pub(super) struct Desk {
+        pub(super) w: Workspace,
+        pub(super) on_core: Terminal,
+        pub(super) on_holder: Terminal,
+        /// The names of the files that Core was asked to stage.
+        pub(super) puts: Arc<Mutex<Vec<String>>>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+        _stop: watch::Sender<bool>,
+        _dirs: [tempfile::TempDir; 2],
+    }
+
+    impl Desk {
+        /// Ends the holder's program, which would outlive the test.
+        pub(super) async fn close(&self) {
+            let _ = self.w.end_agent(&self.on_holder).await;
+        }
+    }
+
+    impl Drop for Desk {
+        fn drop(&mut self) {
+            self.tasks.iter().for_each(|task| task.abort());
+        }
+    }
+
+    fn fake_core(
+        socket: &std::path::Path,
+        terminal: serde_json::Value,
+        puts: Arc<Mutex<Vec<String>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (terminal, puts) = (terminal.clone(), puts.clone());
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let params = &req["params"];
+                        let known = params["terminal"] == terminal["address"];
+                        let result = match req["method"].as_str().unwrap_or("") {
+                            "hello" => Some(json!({"generation":1,"version":"test","core":{"id":"core"},"methods":[
+                                "templates.list","terminal.get","terminal.list","terminal.run","terminal.read",
+                                "terminal.send","terminal.interrupt","terminal.kill","terminal.put"]})),
+                            "terminal.get" if known => Some(terminal.clone()),
+                            "terminal.put" if known => {
+                                let name = params["name"].as_str().unwrap().to_owned();
+                                let path = format!("/core/{name}");
+                                puts.lock().unwrap().push(name);
+                                // Every file in these tests has five bytes.
+                                Some(json!({"path": path, "bytes": 5}))
+                            }
+                            _ => None,
+                        };
+                        let reply = match result {
+                            Some(result) => json!({"jsonrpc":"2.0","id":req["id"],"result":result}),
+                            None => json!({"jsonrpc":"2.0","id":req["id"],"error":{
+                                "code":-32000,"message":"terminal not found","data":{"kind":"not_found"}}}),
+                        };
+                        let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
+                    }
+                });
+            }
+        })
+    }
+
+    pub(super) async fn desk() -> Desk {
+        // A socket path has to be short.
+        let hdir = tempfile::Builder::new().prefix("shld-put-").tempdir_in("/tmp").unwrap();
+        let hsock = hdir.path().join("st").join("h.sock");
+        let hlistener = bind_private_socket(&hsock).unwrap();
+        let server = HolderServer::new(HolderConfig::default()).unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let mut tasks = vec![tokio::spawn(async move {
+            let _ = server.serve(hlistener, stopped).await;
+        })];
+
+        let (scratch, history) = bots::testing::journal(&["Builder"]);
+        let key = bots::testing::session(&history, "Builder", "t1");
+        let terminal = json!({
+            "address": "t1", "created_ms": 42, "name": bots::testing::bot(&history, "Builder").agent_name,
+            "state": "live", "template": "fixture", "status": {"state": "idle"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let puts = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("core.sock");
+        tasks.push(fake_core(&socket, terminal.clone(), puts.clone()));
+
+        let holder = HolderBackend::new(hsock, 1, "ws-put", Some(history.clone()));
+        set_holder_for_test(&history, holder.clone());
+        let on_holder = holder
+            .spawn_direct(
+                "kept".into(),
+                "lk-put".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), "sleep 60".into()],
+                None,
+                BTreeMap::new(),
+                SessionMode::Pipe,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        Desk {
+            w: super::steer_turn_tests::test_workspace(socket, history),
+            on_core: serde_json::from_value(terminal).unwrap(),
+            on_holder,
+            puts,
+            tasks,
+            _stop: stop,
+            _dirs: [hdir, scratch],
+        }
+    }
+
+    fn upload(name: &str, data: &'static [u8]) -> groups::Upload {
+        groups::Upload { name: name.into(), data: Bytes::from_static(data) }
+    }
+
+    /// The paths that a message gives the agent.
+    fn paths(message: &str) -> Vec<String> {
+        let files: Vec<serde_json::Value> = serde_json::from_str(message.lines().last().unwrap()).unwrap();
+        files.iter().map(|file| file["path"].as_str().unwrap().to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_message_are_staged_where_its_session_runs() {
+        let desk = desk().await;
+        let files = [upload("image.png", b"first"), upload("image.png", b"other")];
+
+        let message = stage_message(&desk.w, &desk.on_holder, "core", "Look at these.", &files).await.unwrap();
+        let staged: Vec<_> = paths(&message).iter().map(|path| std::fs::read(path).unwrap()).collect();
+        assert_eq!(staged, [b"first".to_vec(), b"other".to_vec()], "each file keeps its own path");
+        assert!(desk.puts.lock().unwrap().is_empty(), "Core was given the files of a holder session");
+
+        let message = stage_message(&desk.w, &desk.on_core, "core", "Look at this.", &files[..1]).await.unwrap();
+        assert_eq!(paths(&message), ["/core/image.png"]);
+        assert_eq!(*desk.puts.lock().unwrap(), ["image.png"]);
+        desk.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_staged_where_its_session_runs() {
+        let desk = desk().await;
+        let attach = async |agent: &Terminal| {
+            let reply = attach_file(
+                State(desk.w.clone()),
+                Path((agent.address.clone(), agent.created_ms)),
+                Query(AttachmentQuery { name: "note.txt".into() }),
+                Bytes::from_static(b"hello"),
+            )
+            .await
+            .unwrap()
+            .into_response();
+            assert_eq!(reply.status(), StatusCode::CREATED);
+            let body = axum::body::to_bytes(reply.into_body(), 64 * 1024).await.unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(saved["bytes"], 5);
+            saved["path"].as_str().unwrap().to_owned()
+        };
+
+        assert_eq!(std::fs::read(attach(&desk.on_holder).await).unwrap(), b"hello");
+        assert!(desk.puts.lock().unwrap().is_empty(), "Core was given the file of a holder session");
+        assert_eq!(attach(&desk.on_core).await, "/core/note.txt");
+        assert_eq!(*desk.puts.lock().unwrap(), ["note.txt"]);
+        desk.close().await;
     }
 }

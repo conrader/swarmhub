@@ -497,6 +497,10 @@ extension AppStore {
             herdrAgentName: member.agentName
         )
         bot.documentReadOnly = member.documentReadOnly == true
+        // The phone already shows the mark derived from the id, so it stays unless another bot has it. A look the
+        // server's layout has for this bot comes first, at the next layout sync.
+        bot.avatarMark = unusedAvatar(seed: bot.avatarSeed, preferred: GrokDefaultLook.mark(for: bot.avatarSeed))
+        unsettledAvatars.insert(uuid)
         bots.append(bot)
         setHerdrServer(server.id, for: bot)
         setHerdrTemplate(member.template, for: bot)

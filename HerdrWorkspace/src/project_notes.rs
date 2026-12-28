@@ -13,7 +13,7 @@ mod web;
 pub(crate) use embedder::{VectorCache, compact_legacy_f32_vectors};
 #[cfg(test)]
 pub(crate) use embedder::prepare_revision_for_embed;
-pub(crate) use retrieval::prepare_search;
+pub(crate) use retrieval::{is_stopword, prepare_search};
 pub(crate) use web::routes;
 
 use crate::{Workspace, bots::Bot, history, projects};

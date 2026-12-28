@@ -254,6 +254,15 @@ impl State {
     }
 }
 
+/// A one-off handover summarizer: `handoff-` and twelve hex digits of a UUID (`HerdrClient.compactorName` in the
+/// app). A bot's own agent ends in six digits and a group agent in twenty-four, so neither is taken for one.
+/// The app writes every message to it, so none of them is the person's.
+pub(crate) fn is_handoff_summarizer(agent: &str) -> bool {
+    agent.strip_prefix("handoff-").is_some_and(|id| {
+        id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// Called at bridge startup after acquiring workspace.lock. Preserve the claimed
 /// attempt and any partial evidence for reconciliation, without touching the effect.
 fn recover_interrupted_parks(db: &Connection) -> Result<(), rusqlite::Error> {
@@ -592,7 +601,7 @@ impl History {
     ) -> Result<(i64, Option<String>), StoreError> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Ok(Self::insert_task(tx, core_id, agent, task, quote, allow_thread_answer, files, "system", None)?)
+        Ok(Self::insert_task(tx, core_id, agent, task, quote, allow_thread_answer, files, Some("system"), None)?)
     }
 
     /// Starts or reuses the journal task row for an outbox delivery inside an active write
@@ -733,8 +742,10 @@ impl History {
                     {
                         return Ok(Some(MessageAdmission::Existing(receipt)));
                     }
+                    // A summarizer's later chunks take this route too. Like its launch row, they have no origin.
+                    let origin = (!is_handoff_summarizer(agent.display_name())).then_some("user");
                     let (id, token) = Self::insert_task(
-                        tx, core_id, agent, task, quote, allow_thread_answer, files, "user", client_message_id,
+                        tx, core_id, agent, task, quote, allow_thread_answer, files, origin, client_message_id,
                     )?;
                     return Ok(Some(MessageAdmission::New(id, token)));
                 }
@@ -752,7 +763,7 @@ impl History {
         quote: Option<&ReplyQuote>,
         allow_thread_answer: bool,
         files: &[crate::groups::Upload],
-        origin: &str,
+        origin: Option<&str>,
         client_message_id: Option<&str>,
     ) -> rusqlite::Result<(i64, Option<String>)> {
         // The first message to an agent that was started ahead of it is that agent's launch row (`warm`).
@@ -769,7 +780,7 @@ impl History {
                     params![id, file.name, file.data.as_ref()],
                 )?;
             }
-            if origin == "user" {
+            if origin == Some("user") {
                 crate::fast_desk::TaskStatus::legacy(&tx, agent, id, false)?;
             }
             tx.commit()?;
@@ -800,7 +811,7 @@ impl History {
                 params![id, file.name, file.data.as_ref()],
             )?;
         }
-        if origin == "user" {
+        if origin == Some("user") {
             crate::fast_desk::TaskStatus::legacy(&tx, agent, id, false)?;
         }
         tx.commit()?;
@@ -2390,7 +2401,9 @@ pub(crate) fn migrate(
     metadata.execute_batch(include_str!("migrate-dialogs.sql"))?;
     metadata.execute_batch(include_str!("migrate-trigger-refusals.sql"))?;
     metadata.execute_batch(include_str!("migrate-quiet-turns.sql"))?;
+    metadata.execute_batch(include_str!("migrate-background-commands.sql"))?;
     metadata.execute_batch(include_str!("migrate-bot-board-inbound.sql"))?;
+    metadata.execute_batch(include_str!("migrate-card-fallback.sql"))?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;
     // Idempotent burst membership schema and hot-path indexes.
@@ -2437,6 +2450,7 @@ pub(crate) fn migrate(
          CREATE INDEX IF NOT EXISTS bot_outbox_by_message ON bot_outbox(message, id) WHERE message IS NOT NULL;",
     )?;
     db.execute_batch(POLL_INDEXES)?;
+    db.execute_batch(crate::episodic_memory::INDEXES)?;
     Ok(())
 }
 
@@ -3000,8 +3014,8 @@ fn stamp_reply_links(
             db.execute(
                 "INSERT OR IGNORE INTO task_reply_receipts(task, reply)
                  SELECT id, ?2 FROM journal
-                 WHERE id = ?1 AND kind = 'task' AND task_origin = 'user'",
-                params![first, reply_id],
+                 WHERE id = ?1 AND kind = 'task' AND (task_origin = 'user' OR ?3)",
+                params![first, reply_id, is_summary_chunk(db, first)?],
             )?;
         }
         for task in tasks {
@@ -3016,6 +3030,19 @@ enum ReplyLinks {
     #[cfg(test)]
     Interim,
     Captured { tasks: Vec<i64>, after: i64, captured_ns: Option<i64> },
+}
+
+/// A message the app sent to a handover summarizer. The app waits for the answer to exactly this one.
+fn is_summary_chunk(db: &Connection, task: i64) -> rusqlite::Result<bool> {
+    let agent: Option<String> = db
+        .query_row(
+            "SELECT agent FROM journal
+             WHERE id = ?1 AND kind = 'task' AND task_origin IS NULL AND state != 'not_sent'",
+            [task],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(agent.is_some_and(|agent| is_handoff_summarizer(&agent)))
 }
 
 fn implicit_reply_task(
@@ -3049,6 +3076,9 @@ fn implicit_reply_task(
             }
         }
         if is_user == 0 && task_id < reply_id && quota_replay_original(db, launch_key, task_id)?.is_some() {
+            return Ok(Some(task_id));
+        }
+        if is_user == 0 && task_id < reply_id && is_summary_chunk(db, task_id)? {
             return Ok(Some(task_id));
         }
         // When is_user == 0 (helper wakeup / desk task), intentionally leave reply_to_id = NULL
@@ -4247,6 +4277,80 @@ mod tests {
             "SELECT task_origin FROM journal WHERE id=?1", [id], |r| r.get(0),
         ).unwrap();
         assert_eq!(origin, "system");
+    }
+
+    #[tokio::test]
+    async fn handover_chunks_are_never_the_persons_and_keep_their_answers() {
+        for name in ["handoff-fa6a20e50ab8", "handoff-000000000000"] {
+            assert!(is_handoff_summarizer(name), "{name}");
+        }
+        // A bot called Handoff, a group agent, and names the app never makes.
+        for name in [
+            "handoff-fa6a20", "handoff-fa6a20e50ab8fa6a20e50ab8", "handoff-FA6A20E50AB8",
+            "handoff-reader-one", "my-handoff-fa6a20e50ab8", "handoff-", "handoff", "admin-10d17c",
+        ] {
+            assert!(!is_handoff_summarizer(name), "{name}");
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("journal")).unwrap();
+        let session = |name: &str, address: &str| {
+            let (launch, key) = history
+                .start_launch("core", name, "You are preparing a handover.", None, "{}", "")
+                .unwrap()
+                .unwrap();
+            let agent: Terminal = serde_json::from_value(serde_json::json!({
+                "state":"live", "address":address, "created_ms":42, "name":name,
+            }))
+            .unwrap();
+            history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
+            (launch, key, agent)
+        };
+        let saved = |task: i64| -> (Option<String>, bool) {
+            history.db().unwrap().query_row(
+                "SELECT task_origin, EXISTS(SELECT 1 FROM task_status WHERE task=?1) FROM journal WHERE id=?1",
+                [task],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap()
+        };
+
+        let (launch, key, summarizer) = session("handoff-fa6a20e50ab8", "t1");
+        assert_eq!(saved(launch), (None, false));
+        assert!(publish_reply(history.file(), &key, "Claude Code", "Summary 1", Some("r1")).unwrap());
+        for part in 2..=4 {
+            let text = format!("The attached files continue the same conversation (message {part} of 4).");
+            let id = format!("chunk-{part}");
+            // With and without the ID that an app which can retry sends.
+            let id = (part != 3).then_some(id.as_str());
+            let MessageAdmission::New(chunk, _) = history
+                .start_message("core", &summarizer, &text, None, false, &[], id)
+                .await
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected a new message");
+            };
+            assert_eq!(saved(chunk), (None, false), "chunk {part} has the origin of the first");
+            history.set_active_task_from_journal(&key, chunk).unwrap();
+            history.finish(chunk, State::Sent, None, None).unwrap();
+            let (answer, event) = (format!("Summary {part}"), format!("r{part}"));
+            assert!(publish_reply(history.file(), &key, "Claude Code", &answer, Some(&event)).unwrap());
+            let page = history.page("core", "t1", 42, None).unwrap();
+            let reply = page.items.iter().find(|item| item.text == answer).unwrap();
+            assert_eq!(reply.reply_to_id, Some(chunk), "the app finds the answer to chunk {part}");
+        }
+        assert!(unanswered_user_questions(&history.db().unwrap(), &key).unwrap().is_empty());
+
+        let (_, _, bot) = session("handoff-fa6a20", "t2");
+        let MessageAdmission::New(asked, _) = history
+            .start_message("core", &bot, "What is left to do?", None, false, &[], None)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected a new message");
+        };
+        assert_eq!(saved(asked), (Some("user".into()), true), "a bot called Handoff still hears the person");
     }
 
     #[test]

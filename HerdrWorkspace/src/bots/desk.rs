@@ -517,8 +517,8 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
         Ask::MissionSet { objective, reason, bot: target, settings } => {
             super::missions::change_by_bot(ctx, &bot, objective.as_deref(), &settings, &reason, target.as_deref())?
         }
-        Ask::MissionWake { bot: target, focus, cleanup } => {
-            super::missions::wake_by_chief(ctx, &bot, &target, focus.as_deref(), cleanup)?
+        Ask::MissionWake { bot: target, focus, cleanup, about } => {
+            super::missions::wake_by_chief(ctx, &bot, &target, focus.as_deref(), cleanup, &about)?
         }
         Ask::MissionRate { bot: target, value, reason } => {
             super::missions::rate_by_chief(ctx, &bot, &target, &value, reason.as_deref())?
@@ -1050,6 +1050,8 @@ async fn tick(
             // Cards that no longer hold close first, so their defaults are not sent.
             super::card_life::tick(ctx)?;
             super::card_defaults::tick(ctx)?;
+            // Then what still waits and is routine goes to the main bot.
+            super::card_fallback::tick(ctx, w.history.bots_cache().presence().last_ms())?;
             plans::unanswered(ctx)?;
             plans::raise_due(ctx)?;
             super::stalls::notice(ctx)?;
@@ -1737,7 +1739,7 @@ pub(crate) fn busy_front_desk_turn(w: &Workspace, core_id: &str, agent: &Termina
 }
 
 /// The agent's whole screen, or `None` when it cannot be read now.
-async fn screen(w: &Workspace, agent: &Terminal) -> Option<String> {
+pub(crate) async fn screen(w: &Workspace, agent: &Terminal) -> Option<String> {
     match tokio::time::timeout(std::time::Duration::from_secs(2), w.core.output(agent)).await {
         Ok(Ok(output)) if output.is_complete() => Some(output.text),
         _ => None,
@@ -4115,10 +4117,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             }
         }
     }
-    let with_todos = super::with_live_todos_for_session(
+    let with_todos = super::with_live_todos_for_task(
         &w.history,
         &bot.agent_name,
-        Some((&agent.address, agent.created_ms)),
         None,
         text.clone(),
     );
@@ -4659,6 +4660,8 @@ pub(super) struct Seen {
     missing_helpers: BTreeMap<i64, u32>,
     /// Main-turn auto-steer watchdog state.
     turn_guard: super::turn_guard::TurnGuard,
+    /// The last reading of what runs in the background (`refresh_background`).
+    background: Option<tokio::task::JoinHandle<()>>,
     round: u32,
 }
 
@@ -4750,11 +4753,17 @@ const LOOK_AGAIN_MAX_MS: i64 = 15_000;
 const SILENT: &str = "silent";
 const BLOCKED_WINDOW_STATE_PREFIX: &str = "blocked_window:";
 const BLOCKED_WINDOW_BOT_PREFIX: &str = "blocked_window_bot:";
+/// When a look last pressed Escape on Claude Code's auto mode offer, by launch and turn.
 const AUTO_MODE_ESC_PREFIX: &str = "auto_mode_esc:";
+/// The pause before Escape is pressed again on an offer that did not close.
+const AUTO_MODE_ESC_AGAIN_MS: i64 = 30_000;
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct BlockedWindowRecord {
     signature: String,
+    /// What the window of `signature` asks, in its own words. Empty where that was not recognised.
+    #[serde(default)]
+    question: String,
     notice_id: i64,
     person_tasks: Vec<i64>,
     bot_outbox: Vec<i64>,
@@ -4805,6 +4814,7 @@ impl BlockedWindowRecord {
             }
             if !same || !signature.is_empty() {
                 signature.clone_into(&mut self.signature);
+                window.question().unwrap_or_default().clone_into(&mut self.question);
             }
             (self.dark_ms, self.dark_looks, self.next_look_ms) = (0, 0, 0);
             return;
@@ -4894,12 +4904,39 @@ pub(super) fn tell_helper_owner(ctx: &super::Ctx<'_>, launch: &str, flag: &str, 
     let Some(owner) = helper_owner(ctx.db, launch).filter(|bot| !bot.main) else {
         return Ok(());
     };
-    let id = rules::post(ctx, rules::Post { bot: &owner.id, text, cause: "notice", ..rules::Post::default() })?;
+    note_bot(ctx, &owner, flag, text)
+}
+
+/// Writes to a bot in a way that `take_back` can undo while nobody has read it.
+fn note_bot(ctx: &super::Ctx<'_>, bot: &Bot, flag: &str, text: &str) -> rusqlite::Result<()> {
+    let id = rules::post(ctx, rules::Post { bot: &bot.id, text, cause: "notice", ..rules::Post::default() })?;
     ctx.db.execute(
         "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,?2)",
         params![format!("{PROMPT_NOTE_PREFIX}{flag}"), id],
     )?;
     Ok(())
+}
+
+fn approval_flag(id: i64) -> String {
+    format!("approval:{id}")
+}
+
+/// Tells a bot that its helper waits for its answer. The main bot too is written to at once: a flag for its next
+/// note would come after the request has ended.
+pub(crate) fn note_approval(ctx: &super::Ctx<'_>, owner: &Bot, id: i64, text: &str) -> rusqlite::Result<()> {
+    note_bot(ctx, owner, &approval_flag(id), text)
+}
+
+/// The request has ended: takes back what its helper's bot has not read about it yet.
+pub(crate) fn approval_closed(history: &crate::History, id: i64) {
+    let flag = approval_flag(id);
+    let noted = history.reader().is_ok_and(|db| {
+        db.query_row("SELECT EXISTS(SELECT 1 FROM bot_state WHERE key=?1)", [format!("{PROMPT_NOTE_PREFIX}{flag}")], |r| r.get(0))
+            .unwrap_or(false)
+    });
+    if noted {
+        let _ = super::write(history, |ctx| take_back(ctx, &flag, "The approval request has ended."));
+    }
 }
 
 /// Takes back what was noted about prompts that are gone and that nobody has read yet.
@@ -5007,9 +5044,13 @@ fn hold_notice(bot: &Bot, address: &str, record: &BlockedWindowRecord) -> String
     } else {
         "Open the terminal to answer or close it, then resend your message."
     };
-    format!(
-        "{subject} could not be delivered because a window is waiting in {name}'s session ({address}). {action}"
-    )
+    // Words from its screen: quoted, so that nobody takes them for ours.
+    let window = match notes::line(&record.question) {
+        asks if asks.is_empty() => "a window is waiting".to_owned(),
+        asks if asks.ends_with('?') => format!("a window that asks \"{asks}\" is open"),
+        title => format!("the window \"{title}\" is open"),
+    };
+    format!("{subject} could not be delivered because {window} in {name}'s session ({address}). {action}")
 }
 
 /// Marks the notice about a hold as settled: it says so, and it is not unread any more.
@@ -5271,8 +5312,56 @@ pub(crate) fn join_hold(history: &crate::History, launch_key: &str, task: i64) -
     .unwrap_or(QUEUE_WAIT)
 }
 
+/// Closes Claude Code's auto mode offer in a resting session that messages are held for, with Escape and nothing
+/// else. `None`: the message box is back. Otherwise the window that is still there.
+///
+/// `gated`: whether the caller holds the terminal's task gate. Without it nothing is pressed while somebody else
+/// has it, because an Escape that meets a message on its way would stop the turn that message starts.
+async fn close_auto_mode_offer(
+    w: &Workspace,
+    agent: &Terminal,
+    launch_key: &str,
+    gated: bool,
+    at: i64,
+) -> Option<crate::core::BlockedWindow> {
+    const OFFER: crate::core::BlockedWindow = crate::core::BlockedWindow::ClaudeAutoModeSetup;
+    if !agent.at_rest() {
+        return Some(OFFER);
+    }
+    let _turn = if gated {
+        None
+    } else {
+        let gate = crate::terminal_gate(w, &agent.address, agent.created_ms, crate::TerminalAccess::Task);
+        let Ok(turn) = gate.try_write_owned() else { return Some(OFFER) };
+        Some(turn)
+    };
+    let may_press = super::write(&w.history, |ctx| {
+        let key = format!("{AUTO_MODE_ESC_PREFIX}{launch_key}:{}", agent.turn());
+        let last: Option<i64> = ctx
+            .db
+            .query_row("SELECT CAST(value AS INTEGER) FROM bot_state WHERE key=?1", [&key], |r| r.get(0))
+            .optional()?;
+        if last.is_some_and(|last| at - last < AUTO_MODE_ESC_AGAIN_MS) {
+            return Ok(false);
+        }
+        ctx.db.execute("INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,?2)", params![key, at])?;
+        Ok(true)
+    })
+    .unwrap_or(false);
+    if !may_press {
+        return Some(OFFER);
+    }
+    match w.core.dismiss_auto_mode_setup(agent).await {
+        Ok(Some(_)) => None,
+        // The session went on in the meantime: the next look says what it shows.
+        Ok(None) => Some(OFFER),
+        Err(still) => Some(still),
+    }
+}
+
 /// One look at a session that messages are held for. `None`: nothing is held any more, its message box is back.
 /// Otherwise why they still wait. A screen that told nothing is left alone for a moment before the next look.
+/// A caller with a person's message (`person_task`) holds the terminal's task gate.
 async fn still_held(
     w: &Workspace,
     agent: &Terminal,
@@ -5289,6 +5378,13 @@ async fn still_held(
         Ok(None) => {
             clear_blocked_window(&w.history, launch_key);
             return None;
+        }
+        Ok(Some(crate::core::BlockedWindow::ClaudeAutoModeSetup)) => {
+            let Some(window) = close_auto_mode_offer(w, agent, launch_key, person_task.is_some(), at).await else {
+                clear_blocked_window(&w.history, launch_key);
+                return None;
+            };
+            window
         }
         Ok(Some(window)) => window,
         Err(()) => crate::core::BlockedWindow::Unreadable,
@@ -5542,6 +5638,16 @@ fn due_people(db: &rusqlite::Connection, at: i64) -> rusqlite::Result<std::colle
     )?.query_map([at], |row| row.get(0))?.collect()
 }
 
+/// Reads what the agents left running in the background. It goes on beside the watch, one reading at a time: a screen
+/// that answers late holds up nothing.
+fn refresh_background(w: &Workspace, agents: &[Terminal], reading: &mut Option<tokio::task::JoinHandle<()>>) {
+    if reading.as_ref().is_some_and(|task| !task.is_finished()) {
+        return;
+    }
+    let (w, agents) = (w.clone(), agents.to_vec());
+    *reading = Some(tokio::spawn(async move { crate::background_commands::refresh_all(&w, &agents).await }));
+}
+
 pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     seen.round = seen.round.wrapping_add(1);
     let mut recovered_any =
@@ -5626,6 +5732,9 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
             recovered_any = true;
             kick();
         }
+    }
+    if seen.round.is_multiple_of(3) {
+        refresh_background(w, &agents, &mut seen.background);
     }
     let person_waiting_bots = w.history.db().ok()
         .and_then(|db| due_people(&db, at).ok()).unwrap_or_default();
@@ -10183,6 +10292,46 @@ Started the background server.\n\
     }
 
     #[tokio::test]
+    async fn the_watch_keeps_background_commands_current_without_an_app() {
+        use crate::background_commands::{claude_started, of};
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Main", "Resting", "Gone"]);
+        let started = |name: &str, address: &str, state: &str| {
+            let key = testing::session(&history, name, address);
+            claude_started(&history.db().unwrap(), &key, "c1", "npm run dev", 1_000).unwrap();
+            let terminal = serde_json::json!({
+                "address": address,
+                "created_ms": 42,
+                "name": testing::bot(&history, name).agent_name,
+                "state": state,
+                "template": "antigravity",
+                "status": {"state": "idle", "app": "antigravity"},
+                "turn": 0,
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+            });
+            (key, terminal)
+        };
+        let (resting, at_rest) = started("Resting", "t1", "live");
+        let (gone, ended) = started("Gone", "t2", "ended");
+        let terminals = Arc::new(Mutex::new(vec![at_rest, ended]));
+        let socket = scratch.path().join("desk-background.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, Arc::default(), Arc::default());
+        let w = test_workspace(&history, socket);
+        let listed = |key: &str| of(&history.db().unwrap(), key).unwrap().len();
+        assert_eq!((listed(&resting), listed(&gone)), (1, 1));
+
+        let mut seen = Seen::default();
+        for look in 0..3 {
+            watch_at(&w, &mut seen, 1_000_000 + look * 5_000).await;
+        }
+        seen.background.take().expect("every third look reads them").await.unwrap();
+        assert_eq!((listed(&resting), listed(&gone)), (0, 0));
+
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn agy_transient_startup_auth_probe_is_suppressed() {
         use std::sync::{Arc, Mutex};
 
@@ -14006,6 +14155,7 @@ Done — finished background check-in.\n\
     #[tokio::test]
     async fn launch_agent_reaps_abandoned_session_or_blocks_until_gone() {
         use crate::{
+            dispatch::structured,
             holder::{
                 auth::bind_private_socket,
                 protocol::SessionMode,
@@ -14038,6 +14188,7 @@ Done — finished background check-in.\n\
             )
             .unwrap();
             set_bot_session_backend(&db, &bot_a.id, SessionBackendKind::Holder, true).unwrap();
+            structured::set_bot_transport(&db, &bot_a.id, "agy_acp").unwrap();
         }
         let bot_a = testing::bot(&history, "BotA");
 
@@ -14080,6 +14231,21 @@ Done — finished background check-in.\n\
         let core_sock = scratch.path().join("core.sock");
         let core_srv = spawn_holder_test_core(core_sock.clone());
         let w = test_workspace(&history, core_sock);
+        // The wrapper of each new session reports where it listens. Nothing is sent to it here.
+        let hist_pub = history.clone();
+        let endpoint = scratch.path().join("provider.sock");
+        let pub_task = tokio::spawn(async move {
+            loop {
+                if let Ok(db) = hist_pub.db() {
+                    let _ = db.execute(
+                        "UPDATE structured_launches SET endpoint=?1, provider_session='sess'
+                         WHERE endpoint IS NULL",
+                        params![endpoint.to_string_lossy().as_ref()],
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
 
         // 1. Live abandoned session is ended before launch, entry cleared, OtherBot preserved.
         let payload = serde_json::json!({
@@ -14179,6 +14345,7 @@ Done — finished background check-in.\n\
             .unwrap();
         assert_eq!(still_there.as_deref(), Some(stuck_payload.as_str()));
 
+        pub_task.abort();
         let _ = backend.end_session(&other_term).await;
         core_srv.abort();
         let _ = htx.send(true);
@@ -15226,7 +15393,7 @@ Done — finished background check-in.\n\
     #[test]
     fn a_window_is_due_after_a_second_look_and_a_silent_session_after_minutes() {
         use crate::core::BlockedWindow::{Other, Unreadable, Unrecognised};
-        let window = |signature: &str| Other { signature: signature.into() };
+        let window = |signature: &str| Other { signature: signature.into(), question: None };
         let mut record = BlockedWindowRecord::default();
 
         // One look is not enough. A look that failed in between neither ends nor restarts it.
@@ -15329,7 +15496,11 @@ Done — finished background check-in.\n\
         watch_at(&chat.w, &mut seen, start + SECOND_LOOK_MS).await;
         let told = chat.notices();
         assert!(told.len() == 1 && told[0].0 == "session_blocked" && told[0].2, "{told:?}");
-        assert!(told[0].1.contains("because a window is waiting in Operator's session"), "{}", told[0].1);
+        assert!(
+            told[0].1.contains("because a window that asks \"Do you want to proceed?\" is open in Operator's session (t1)."),
+            "{}",
+            told[0].1
+        );
 
         // Read by the person. Another message, more looks and a look that failed make no second alarm of it.
         chat.history.db().unwrap().execute("UPDATE bot_history SET unread=0", []).unwrap();
@@ -15352,6 +15523,127 @@ Done — finished background check-in.\n\
         let typed = chat.deliver_all().await;
         assert_eq!((typed.matches("Write the summary.").count(), typed.matches("Add the table.").count()), (1, 1), "{typed}");
         assert!(typed.find("Write the summary.") < typed.find("Add the table."), "{typed}");
+    }
+
+    #[test]
+    fn a_notice_names_the_window_where_its_question_is_known() {
+        use crate::core::BlockedWindow::{ClaudeAutoModeSetup, Other};
+        let (_scratch, history) = testing::journal(&["Main", "Operator"]);
+        let bot = testing::bot(&history, "Operator");
+        let words = |window: &crate::core::BlockedWindow| {
+            let mut record =
+                BlockedWindowRecord { person_tasks: vec![1], queued_person: true, ..Default::default() };
+            record.looked(window, 1_000);
+            hold_notice(&bot, "t1", &record)
+        };
+        let other = |question: Option<&str>| Other { signature: "s".into(), question: question.map(str::to_owned) };
+        for (window, says) in [
+            (ClaudeAutoModeSetup, "because a window that asks \"Teach auto mode about your environment?\" is open in Operator's session (t1)."),
+            (other(Some("Which \"database\"?")), "because a window that asks \"Which 'database'?\" is open in Operator's session (t1)."),
+            (other(Some("Select login method")), "because the window \"Select login method\" is open in Operator's session (t1)."),
+            (other(None), "because a window is waiting in Operator's session (t1)."),
+        ] {
+            let text = words(&window);
+            assert!(text.contains(says), "{text}");
+            assert!(text.starts_with("Your message could not be delivered") && text.contains("Open the terminal"), "{text}");
+        }
+
+        // The words belong to the window that is seen now, and a record of an earlier version has none.
+        let mut record: BlockedWindowRecord =
+            serde_json::from_str(r#"{"signature":"a","notice_id":0,"person_tasks":[1],"bot_outbox":[]}"#).unwrap();
+        assert!(record.question.is_empty());
+        record.looked(&ClaudeAutoModeSetup, 1_000);
+        // A report that does not say which window it was keeps them.
+        record.looked(&Other { signature: String::new(), question: None }, 2_000);
+        assert_eq!(record.question, "Teach auto mode about your environment?");
+        record.looked(&other(None), 3_000);
+        assert!(record.question.is_empty());
+    }
+
+    /// Claude Code's offer as it stands at the end of a turn, with its footer.
+    const FULL_OFFER: &str = "● Done.\n\n────────────────\n  Teach auto mode about your environment?\n\n  ❯ 1. Yes\n    2. Not now\n    3. Don't show again\n\n  Enter to confirm · Esc to cancel\n";
+    const SUGGESTION_BOX: &str = "────────────────\n❯ run the tests and commit\n────────────────\n  ? for shortcuts\n";
+
+    /// A session of an earlier version stands at the offer, with messages held for it.
+    async fn held_at_the_offer(after_key: Option<&str>) -> Chat {
+        let chat = Chat::new(MENU);
+        for text in ["Write the summary.", "Add the table."] {
+            assert_eq!(chat.say(text).await, axum::http::StatusCode::ACCEPTED);
+        }
+        chat.set("status", serde_json::json!({"state": "done"}));
+        chat.set("test_screen", serde_json::json!(FULL_OFFER));
+        if let Some(screen) = after_key {
+            chat.set("test_after_key", serde_json::json!(screen));
+        }
+        assert!(has_blocked_window(&chat.history, &chat.key) && chat.sends.lock().unwrap().is_empty());
+        chat
+    }
+
+    fn keys(chat: &Chat) -> serde_json::Value {
+        chat.terminals.lock().unwrap()[0]["test_keys"].clone()
+    }
+
+    #[tokio::test]
+    async fn a_session_held_at_the_auto_mode_offer_recovers_by_itself_with_one_escape() {
+        for after in [EMPTY_BOX, SUGGESTION_BOX] {
+            let chat = held_at_the_offer(Some(after)).await;
+            watch_at(&chat.w, &mut Seen::default(), now() + SECOND_LOOK_MS).await;
+            assert_eq!(keys(&chat), serde_json::json!(["esc"]), "Escape, never an option");
+            assert!(!has_blocked_window(&chat.history, &chat.key));
+            assert!(chat.notices().is_empty(), "{:?}", chat.notices());
+            let typed = chat.deliver_all().await;
+            assert_eq!((typed.matches("Write the summary.").count(), typed.matches("Add the table.").count()), (1, 1), "{typed}");
+            assert!(typed.find("Write the summary.") < typed.find("Add the table."), "{typed}");
+            assert_eq!(keys(&chat), serde_json::json!(["esc"]));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_offer_that_does_not_close_gets_no_escape_with_every_look() {
+        let chat = held_at_the_offer(None).await;
+        let start = now();
+        let mut seen = Seen::default();
+        for later in [1_000, 2_000 + SECOND_LOOK_MS, AUTO_MODE_ESC_AGAIN_MS] {
+            watch_at(&chat.w, &mut seen, start + later).await;
+            assert_eq!(keys(&chat), serde_json::json!(["esc"]), "{later}");
+        }
+        let told = chat.notices();
+        assert!(told.len() == 1 && told[0].1.contains("asks \"Teach auto mode about your environment?\""), "{told:?}");
+        watch_at(&chat.w, &mut seen, start + 1_000 + AUTO_MODE_ESC_AGAIN_MS).await;
+        assert_eq!(keys(&chat), serde_json::json!(["esc", "esc"]));
+        assert!(has_blocked_window(&chat.history, &chat.key) && chat.sends.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_pressed_in_a_working_session_during_a_delivery_or_on_another_window() {
+        // Core says that the session works.
+        let chat = held_at_the_offer(Some(EMPTY_BOX)).await;
+        chat.set("status", serde_json::json!({"state": "working"}));
+        watch_at(&chat.w, &mut Seen::default(), now() + SECOND_LOOK_MS).await;
+        assert!(keys(&chat).is_null());
+
+        // A message is on its way to the terminal.
+        chat.set("status", serde_json::json!({"state": "done"}));
+        let turn = crate::task_turn(&chat.w, "t1", 42).await;
+        watch_at(&chat.w, &mut Seen::default(), now() + 2 * SECOND_LOOK_MS).await;
+        assert!(keys(&chat).is_null());
+        assert!(has_blocked_window(&chat.history, &chat.key));
+        drop(turn);
+
+        // A permission prompt, the question about trust, a sign-in, and an offer with other options.
+        let other = FULL_OFFER.replace("2. Not now", "2. Ask me later");
+        for screen in [
+            MENU,
+            "────────────────\n  Do you trust the files in this folder?\n  ❯ 1. Yes, proceed\n    2. No, exit\n  Enter to confirm · Esc to cancel\n",
+            "────────────────\n  Select login method\n  ❯ 1. Claude account\n    2. API key\n  Enter to confirm · Esc to cancel\n",
+            other.as_str(),
+        ] {
+            chat.set("test_screen", serde_json::json!(screen));
+            watch_at(&chat.w, &mut Seen::default(), now() + 3 * SECOND_LOOK_MS).await;
+            assert!(keys(&chat).is_null(), "{screen}");
+            assert!(has_blocked_window(&chat.history, &chat.key), "{screen}");
+        }
+        assert!(chat.sends.lock().unwrap().is_empty());
     }
 
     fn ready_outbox_ignoring_person(db: &rusqlite::Connection, bot: &str) -> Vec<Waiting> {

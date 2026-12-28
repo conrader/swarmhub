@@ -131,7 +131,8 @@ struct HerdrBotRequest: Codable, Equatable, Sendable {
     }
 
     /// What a server's main bot is told, after its standing instructions and again when the person asks a running
-    /// agent for a bot. `shapes` and `colours` are the avatar words the app can draw. `asksFirst`: the person chose to
+    /// agent for a bot. `shapes` and `colours` are the avatar words the app can draw. The example has none: a bot copies
+    /// its example, and without words the app picks an avatar no other bot has. `asksFirst`: the person chose to
     /// confirm every bot, so the main bot is told that nothing is created before they accept.
     static func note(shapes: [String], colours: [String], asksFirst: Bool = false) -> String {
         let decision = asksFirst
@@ -141,11 +142,11 @@ struct HerdrBotRequest: Codable, Equatable, Sendable {
         You are the main bot here. Only you can ask SwarmHub to create a bot. If a new role serves a specific need, end your reply with a block like:
 
         ```swarmhub
-        {"op":"create_bot","decision":"\(decidedWord)","name":"Research","instructions":"Find and cite primary sources.","mission":"Keep decisions backed by primary sources.","avatar":{"shape":"\(shapes.first ?? "star")","colour":"\(colours.first ?? "blue")"}}
+        {"op":"create_bot","decision":"\(decidedWord)","name":"Research","instructions":"Find and cite primary sources.","mission":"Keep decisions backed by primary sources."}
         ```
 
         \(decision) For payments, credentials, access grants or production changes, always add "review_reason" explaining the sensitive responsibility, even when the person requested the role. A flagged bot is only proposed until the person chooses Create. Omit this field for routine roles. \
-        Limit the name to \(nameLimit) characters. Address the standing instructions to the new bot. Always add "mission": the lasting direction the bot works on around the clock. For a decided role, add "mission_reason" explaining why this direction is needed. Optional avatar shapes: \(shapes.joined(separator: ", ")). Colours: \(colours.joined(separator: ", ")). \
+        Limit the name to \(nameLimit) characters. Address the standing instructions to the new bot. Always add "mission": the lasting direction the bot works on around the clock. For a decided role, add "mission_reason" explaining why this direction is needed. Only if the person asks for a look: "avatar":{"shape":"","colour":""}. Shapes: \(shapes.joined(separator: ", ")). Colours: \(colours.joined(separator: ", ")). \
         For read-only document review, set "document_read_only":true and "runtime":"OpenCode". The workspace limits model tools to reading files. This can be combined with spend_cap_usd.
         Optional "runtime" names an agent program such as Claude, Codex, Antigravity or OpenCode; default is yours. Set "model" only for an explicitly requested model ID; otherwise use Recommended. For a capped OpenCode role include "spend_cap_usd" in USD. Put multiple proposals in one JSON array. The app hides the block. \
         Other bots cannot create bots and ask you instead. Such a request reaches you as a message that starts with \

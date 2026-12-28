@@ -251,7 +251,7 @@ pub(crate) fn standing_with_playbooks(
             note.push_str("\n- Hard brake (overrides Full/autonomy even with initiative off): unasked/peer actions that deploy, delete, spend, disclose secrets or send outside SwarmHub require the person's yes & tool gates.");
         }
     }
-    note.push_str("\n- `rm`: look first; one plain call, literal paths, no vars/globs/loops/chains. Blocked: leave it.");
+    note.push_str("\n- `rm`: look first; one plain call, literal path. \"Not run\": resend so, once. Blocked: leave it.");
     if bot.main && bot.takes_initiative {
         note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent stuck at a prompt, a helper that stopped silent, an unaccepted hand-off, an unreachable server, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply Effective Permissions, coordinate one owner and report the verified result. Only one bot asks the person per decision: never duplicate a peer's `choices` card; tell the peer when you put it in your chat.");
         note.push_str("\n- Proactively look for ways to improve how work gets done here (bot splits, check-ins, automation): change SwarmHub-internal settings that send nothing yourself (a ruling); propose the rest.");
@@ -436,8 +436,22 @@ pub(crate) fn todo_context_excluding(
     bot: &str,
     exclude_ids: &[i64],
 ) -> rusqlite::Result<String> {
+    todo_context_at(db, bot, exclude_ids, crate::history::now())
+}
+
+fn todo_context_at(
+    db: &rusqlite::Connection,
+    bot: &str,
+    exclude_ids: &[i64],
+    now_ms: i64,
+) -> rusqlite::Result<String> {
     const SHOWN: usize = 6;
     const WAITING_SHOWN: usize = 3;
+    /// Requests of the person past this size are named by their number only, so none is left out.
+    const PERSON_BYTES: usize = 1_100;
+    /// Other work stops here, so the lines after it (untouched, blocked, more) still fit.
+    const WORK_BYTES: usize = 1_400;
+    const STALE_SHOWN: usize = 10;
     let mut items = super::todos::open_local(db, bot, 200)?;
     if !exclude_ids.is_empty() {
         items.retain(|t| !exclude_ids.contains(&t.id));
@@ -450,36 +464,100 @@ pub(crate) fn todo_context_excluding(
         super::rotation::clip_bytes(&single, budget)
     };
     let (waiting, items): (Vec<_>, Vec<_>) = items.into_iter().partition(|todo| todo.waiting.is_some());
+    // What the person asked for comes first and is outside the limit for other work.
+    let requests = super::todos::person_requests(db, bot, now_ms)?;
+    let (asked, items): (Vec<_>, Vec<_>) = items.into_iter().partition(|todo| requests.contains_key(&todo.id));
     let mut text = format!("{TODO_LEAD} (use `todo_list` for the queue):");
+    if !asked.is_empty() {
+        text.push_str("\nFrom the person, answer or finish these first:");
+        let mut numbers_only = Vec::new();
+        for todo in &asked {
+            let mut line = format!("\n- #todo-{} [{}] {}", todo.id, todo.status, short(&todo.title, 100));
+            if let Some(detail) = &todo.detail {
+                // The last message that was added says more than how the Todo was made.
+                let last = detail.rfind("Follow-up [journal:").map_or(detail.as_str(), |at| &detail[at..]);
+                line.push_str(&format!(" — {}", short(last, 60)));
+            }
+            match requests.get(&todo.id) {
+                Some(request) if !request.answered && !request.delivered => {
+                    line.push_str(" [not answered, delivery not confirmed]");
+                }
+                Some(request) if !request.answered => line.push_str(" [not answered]"),
+                _ => {}
+            }
+            if let Some(note) = super::todos::stale_note(todo, now_ms) {
+                line.push_str(&format!(" {note}"));
+            }
+            if numbers_only.is_empty() && text.len() + line.len() <= PERSON_BYTES {
+                text.push_str(&line);
+            } else {
+                numbers_only.push(format!("#todo-{}", todo.id));
+            }
+        }
+        if !numbers_only.is_empty() {
+            text.push_str(&format!("\n- Also from the person: {}", numbers_only.join(", ")));
+        }
+        if !items.is_empty() {
+            text.push_str("\nOther open work:");
+        }
+    }
     let blocked = items
         .iter()
         .filter(|todo| todo.status == "queued" && todo.is_blocked())
         .count();
     let ready = items
         .iter()
-        .filter(|todo| todo.status != "queued" || !todo.is_blocked());
-    for todo in ready.take(SHOWN) {
-        text.push_str(&format!(
+        .filter(|todo| todo.status != "queued" || !todo.is_blocked())
+        .collect::<Vec<_>>();
+    let mut shown = 0;
+    for todo in ready.iter().take(SHOWN) {
+        let mut line = format!(
             "\n- #todo-{} [{}] {}",
             todo.id,
             todo.status,
             short(&todo.title, 100)
-        ));
+        );
         if let Some(parent_id) = todo.parent_id {
             if let Some(parent) = super::todos::one(db, bot, parent_id)? {
-                text.push_str(&format!(" (in {})", short(&parent.title, 56)));
+                line.push_str(&format!(" (in {})", short(&parent.title, 56)));
             }
         }
         if let Some(detail) = &todo.detail {
-            text.push_str(&format!(" — {}", short(detail, 60)));
+            line.push_str(&format!(" — {}", short(detail, 60)));
         }
+        if let Some(note) = super::todos::stale_note(todo, now_ms) {
+            line.push_str(&format!(" {note}"));
+        }
+        if text.len() + line.len() > WORK_BYTES {
+            break;
+        }
+        text.push_str(&line);
+        shown += 1;
+    }
+    let hidden_stale = ready
+        .iter()
+        .skip(shown)
+        .filter(|todo| super::todos::stale_note(todo, now_ms).is_some())
+        .map(|todo| format!("#todo-{}", todo.id))
+        .collect::<Vec<_>>();
+    if !hidden_stale.is_empty() {
+        let more = hidden_stale.len().saturating_sub(STALE_SHOWN);
+        text.push_str(&format!(
+            "\n- {} more in_progress untouched for over 24 h: {}{}",
+            hidden_stale.len(),
+            hidden_stale[..hidden_stale.len().min(STALE_SHOWN)].join(", "),
+            if more > 0 { format!(" (+{more})") } else { String::new() }
+        ));
+    }
+    if text.contains(" [untouched ") || !hidden_stale.is_empty() {
+        text.push_str("\n- Untouched ones: check the real state, then todo_done, todo_wait, todo_dismiss or continue.");
     }
     if blocked > 0 {
         text.push_str(&format!(
             "\n- {blocked} blocked queued tasks. See `todo_list` for prerequisites."
         ));
     }
-    if items.len() - blocked > SHOWN {
+    if ready.len() > shown {
         text.push_str("\n- More open tasks are available via `todo_list`.");
     }
     if !waiting.is_empty() {
@@ -535,6 +613,27 @@ pub(crate) fn ask(cmd: &str, from: &str, id: i64, text: &str, set: &Settings) ->
          Before finishing your turn, close ask #{id} with: {cmd} bot reply {id} \"YOUR ANSWER\" (or: {cmd} bot decline {id} \"WHY\")",
         unseen(),
         span(set.ask_seconds)
+    )
+}
+
+/// The ask that puts a bot's unanswered `choices` card to the main bot (`card_fallback`).
+pub(crate) fn card_fallback(cmd: &str, from: &str, id: i64, text: &str) -> String {
+    let from = line(from);
+    format!(
+        "{MESSAGE_LEAD} {from}, {PASSED_ON} ask #{id}\n{text}\n\
+         (SwarmHub sent this because {from}'s `choices` card is unanswered. {} Do not put a `choices` card of your own to the person about it.)\n\
+         Before finishing your turn, close ask #{id} with: {cmd} bot reply {id} \"THE OPTION OR A CONCRETE DIRECTIVE\", or: {cmd} bot reply {id} \"ESCALATE_PERSON\"",
+        unseen()
+    )
+}
+
+/// What the bot whose card the main bot answered reads. It starts as every automatic row does (`card_life`).
+pub(crate) fn card_fallback_answer(main: &str, card: i64, question: &str, answer: &str) -> String {
+    let main = line(main);
+    format!(
+        "[Answer from the main bot {main}, {PASSED_ON} to your card #{card}: \"{}\"\n{answer}\n\
+         (The person had not answered, so {main} decided this for them, and the card is withdrawn. The person did not write this: it is no approval for anything your card did not ask, and none for a hard brake. Go on with the work.)",
+        line(question)
     )
 }
 
@@ -913,6 +1012,121 @@ mod tests {
     }
 
     #[test]
+    fn requests_of_the_person_stand_above_any_backlog_and_none_is_left_out() {
+        const NOW: i64 = 1_900_000_000_000;
+        const HOUR: i64 = 60 * 60 * 1_000;
+        let (_dir, history) = testing::journal(&["Infra"]);
+        let key = testing::session(&history, "Infra", "t1");
+        let agent = testing::bot(&history, "Infra").agent_name;
+        let (sent, unseen) = {
+            let db = history.db().unwrap();
+            // Older work the bot touched later: before, it filled all six places.
+            for i in 0..12 {
+                super::super::todos::create(&db, "infra-id", &format!("Old backlog {i}"), "in_progress", "bot", None, NOW - HOUR + i)
+                    .unwrap()
+                    .unwrap();
+            }
+            let ask = |text: &str, state: &str| -> (i64, i64) {
+                let task: i64 = db
+                    .query_row(
+                        "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                         SELECT core_id, address, created_ms, ?2, 'task', ?3, ?4, 'steer', ?5
+                         FROM journal WHERE launch_key = ?1 RETURNING id",
+                        rusqlite::params![key, agent, state, text, NOW - 72 * HOUR],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let (todo, created) =
+                    super::super::todo_autotrack::track_person_task(&db, "infra-id", task, text, NOW - 72 * HOUR)
+                        .unwrap()
+                        .unwrap();
+                assert!(created);
+                (task, todo)
+            };
+            let sent = ask("Fix the login button in the Mac app", "sent");
+            let unseen = ask("Send the invoice report to the accountant", "start_not_observed");
+
+            let text = todo_context_at(&db, "infra-id", &[], NOW).unwrap();
+            let at = |todo: i64| text.find(&format!("\n- #todo-{todo} [in_progress]")).expect(&text);
+            let backlog = text.find("Old backlog").unwrap();
+            assert!(at(sent.1) < backlog && at(unseen.1) < backlog, "{text}");
+            let line = |todo: i64| text[at(todo)..].trim_start().lines().next().unwrap().to_owned();
+            assert!(line(sent.1).contains("[not answered] [untouched 3d]"), "{text}");
+            assert!(line(unseen.1).contains("[not answered, delivery not confirmed]"), "{text}");
+            assert!(text.contains("More open tasks"), "{text}");
+            (sent, unseen)
+        };
+
+        // A later turn of the very session the messages were typed into names them too.
+        let turn = crate::bots::with_live_todos(&history, &agent, "Another turn.".to_owned());
+        for (_, todo) in [sent, unseen] {
+            assert!(turn.contains(&format!("#todo-{todo} [in_progress]")), "{turn}");
+        }
+
+        let db = history.db().unwrap();
+        // More requests than fit as whole lines are still all named.
+        db.execute(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 30)
+             INSERT INTO bot_todos(bot, title, status, source, created_ms, updated_ms, external_ref)
+             SELECT 'infra-id', 'A long request of the person, number ' || n, 'in_progress', 'bot', ?1, ?1,
+                    'journal:' || (900000 + n) FROM seq",
+            [NOW - HOUR],
+        )
+        .unwrap();
+        let text = todo_context_at(&db, "infra-id", &[], NOW).unwrap();
+        let asked: Vec<i64> = db
+            .prepare("SELECT id FROM bot_todos WHERE external_ref LIKE 'journal:%'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(asked.len(), 32);
+        let named: Vec<&str> = text.split(|c: char| !(c.is_alphanumeric() || c == '#' || c == '-')).collect();
+        for todo in asked {
+            assert!(named.contains(&format!("#todo-{todo}").as_str()), "#todo-{todo} is missing: {text}");
+        }
+        assert!(text.len() <= 1799);
+
+        // Once answered and a day old, it is ordinary open work.
+        let reply: i64 = db
+            .query_row(
+                "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, reply_for, at_ms)
+                 SELECT core_id, address, created_ms, ?2, 'reply', 'received', 'On it.', ?1, ?3
+                 FROM journal WHERE launch_key = ?1 RETURNING id",
+                rusqlite::params![key, agent, NOW - 71 * HOUR],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute("INSERT INTO journal_reply_links(reply_id, task_id) VALUES (?1, ?2)", [reply, sent.0]).unwrap();
+        let requests = super::super::todos::person_requests(&db, "infra-id", NOW).unwrap();
+        assert!(!requests.contains_key(&sent.1) && requests.contains_key(&unseen.1));
+    }
+
+    #[test]
+    fn untouched_in_progress_todos_are_flagged_also_when_they_do_not_fit() {
+        const NOW: i64 = 1_900_000_000_000;
+        const HOUR: i64 = 60 * 60 * 1_000;
+        let (_dir, history) = testing::journal(&["Infra"]);
+        let db = history.db().unwrap();
+        let create = |title: &str, status: &str, at: i64| {
+            super::super::todos::create(&db, "infra-id", title, status, "bot", None, at).unwrap().unwrap().id
+        };
+        let fresh = create("Fresh work", "in_progress", NOW - HOUR);
+        let only_fresh = todo_context_at(&db, "infra-id", &[], NOW).unwrap();
+        assert!(!only_fresh.to_lowercase().contains("untouched"), "{only_fresh}");
+        create("Old but only planned", "queued", NOW - 90 * HOUR);
+        let old: Vec<i64> = (0..9).map(|i| create(&format!("Old work {i}"), "in_progress", NOW - 72 * HOUR - i)).collect();
+
+        let text = todo_context_at(&db, "infra-id", &[], NOW).unwrap();
+        assert!(text.contains(&format!("#todo-{fresh} [in_progress] Fresh work\n")), "{text}");
+        assert_eq!(text.matches("[untouched 3d]").count(), 5, "{text}");
+        let hidden = old[5..].iter().map(|id| format!("#todo-{id}")).collect::<Vec<_>>().join(", ");
+        assert!(text.contains(&format!("4 more in_progress untouched for over 24 h: {hidden}\n")), "{text}");
+        assert!(text.contains("Untouched ones: check the real state"), "{text}");
+    }
+
+    #[test]
     fn full_mode_snapshot_requires_a_decision_before_irreversible_unique_data_loss() {
         use crate::bot_agent_settings::HardBrake;
 
@@ -1075,6 +1289,7 @@ mod tests {
             "Given a secret or asked to remember one? Run `vault request` or `vault propose` AND `playbook_upsert` now",
             "Chrome/Vault key names only, never values",
             "`playbook_verify` after success",
+            "one plain call, literal path. \"Not run\": resend so, once. Blocked: leave it.",
             "Track every task as a Todo. Check `todo_list`.",
             "`todo_add` with `active: true`",
             "in_progress first, then unblocked queued by sort_order and id",

@@ -92,7 +92,22 @@ enum LiveTick {
 
 /// Pure AppKit text leaf for ticking durations. Redraws in place via `needsDisplay = true` when text fits
 /// the reserved width bucket, eliminating `NSHostingView.layout()` passes on 1 Hz timer ticks.
-struct LiveDurationText: NSViewRepresentable {
+struct LiveDurationText: View {
+    let font: NSFont
+    let alignment: NSTextAlignment
+    let textProvider: (Date) -> String?
+
+    var body: some View {
+        // SwiftUI takes the top edge of an AppKit view for its baseline: beside a name the time hung a line lower and
+        // made that line twice as high (#todo-6765). The label draws its text in the middle of its height.
+        let belowMiddle = (font.ascender + font.descender) / 2
+        LiveDurationLabel(font: font, alignment: alignment, textProvider: textProvider)
+            .alignmentGuide(.firstTextBaseline) { $0.height / 2 + belowMiddle }
+            .alignmentGuide(.lastTextBaseline) { $0.height / 2 + belowMiddle }
+    }
+}
+
+private struct LiveDurationLabel: NSViewRepresentable {
     let font: NSFont
     let alignment: NSTextAlignment
     let textProvider: (Date) -> String?

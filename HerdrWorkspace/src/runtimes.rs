@@ -1020,7 +1020,7 @@ pub(crate) fn literal_words(command: &str) -> Option<impl Iterator<Item = &str>>
     Some(program.into_iter().chain(rest.split_ascii_whitespace()))
 }
 
-fn assignment(word: &str) -> Option<(&str, &str)> {
+pub(crate) fn assignment(word: &str) -> Option<(&str, &str)> {
     word.split_once('=').filter(|(name, _)| {
         !name.is_empty()
             && name

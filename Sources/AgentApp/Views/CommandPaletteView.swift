@@ -33,7 +33,7 @@ struct CommandPaletteView: View {
         VStack(spacing: 0) {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search chats, helpers, messages, Pages and actions", text: $query).textFieldStyle(.plain).font(.title3).focused($searchFocused)
+                TextField("Search chats, helpers, messages, Pages and actions", text: $query).textFieldStyle(.plain).font(.title3).focused($searchFocused).logsSearchTyping(query)
                     .onKeyPress(.downArrow) { move(1, proxy: proxy); return .handled }
                     .onKeyPress(.upArrow) { move(-1, proxy: proxy); return .handled }
                     .onSubmit { if let item = model.selection { perform(item) } }

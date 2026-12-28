@@ -154,6 +154,7 @@ struct BotListView: View {
                     HelperRowView(helper: helper, botID: bot.id, avatar: avatar).equatable()
                 }
             }
+            ForEach(snapshot.commandsByBot[bot.id] ?? []) { CommandRowView(command: $0) }
         }
     }
 }
@@ -348,6 +349,28 @@ struct HelperRowView: View, Equatable {
         .padding(.leading, 52 + CGFloat(helper.depth) * 14)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Helper \(helper.name), \(helper.state)\(helper.model.isEmpty ? "" : ", \(helper.model)")")
+    }
+}
+
+/// A shell command that the bot left running (the Mac's `SidebarCommandRow`): a dot where a helper has its face, the
+/// command, and how long it has run.
+struct CommandRowView: View {
+    let command: Agent.BackgroundCommand
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "circle.dotted").font(.caption.weight(.semibold)).foregroundStyle(.tint).frame(width: 18)
+            Text(verbatim: command.label).font(command.command.isEmpty ? .caption : .caption.monospaced())
+                .foregroundStyle(.secondary).lineLimit(1)
+            Spacer(minLength: 4)
+            if let started = command.startedMs {
+                Text(Date(timeIntervalSince1970: Double(started) / 1000), style: .relative)
+                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+            }
+        }
+        .padding(.leading, 52)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Runs in the background: \(command.label)")
     }
 }
 

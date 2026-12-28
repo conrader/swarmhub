@@ -98,6 +98,7 @@ extension AppStore {
         notice.metadata[PromotedHelper.noticeKey] = "1"
         let bot = Bot(name: name, title: "Helper from \(parent.name)", backend: .herdr, messages: history + [notice])
         bot.promotedHelper = origin
+        bot.avatarMark = unusedAvatar(seed: bot.avatarSeed)
         setHerdrServer(origin.serverID, for: bot)
         setHerdrTemplate(template, for: bot)
         setHerdrModel(model ?? HerdrModelChoice.recommended, for: bot)

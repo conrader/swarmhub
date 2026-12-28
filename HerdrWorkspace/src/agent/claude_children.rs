@@ -327,7 +327,13 @@ pub(super) fn shell() -> Result<(), Box<dyn std::error::Error>> {
     #[derive(Deserialize)]
     struct Input { command: String }
     #[derive(Deserialize)]
-    struct Output { stdout: Option<String>, stderr: Option<String> }
+    struct Output {
+        stdout: Option<String>,
+        stderr: Option<String>,
+        /// Set when the command was left running in the background.
+        #[serde(rename = "backgroundTaskId")]
+        background: Option<String>,
+    }
     #[derive(Deserialize)]
     struct Event {
         agent_id: Option<String>,
@@ -337,7 +343,17 @@ pub(super) fn shell() -> Result<(), Box<dyn std::error::Error>> {
         error: Option<String>,
     }
     let Ok(event) = serde_json::from_reader::<_, Event>(std::io::stdin().lock().take(64 * 1024 * 1024)) else { return Ok(()) };
-    let Some(child) = event.agent_id else { return Ok(()) };
+    let Some(child) = event.agent_id else {
+        if let Some(id) = event.tool_response.and_then(|response| response.background) {
+            // The list is an extra: a hook that fails would show in the bot's terminal.
+            if let Ok((journal, key)) = super::session()
+                && let Ok(db) = history::connection(&journal)
+            {
+                let _ = crate::background_commands::claude_started(&db, &key, &id, &event.tool_input.command, history::now());
+            }
+        }
+        return Ok(());
+    };
     let output = match event.tool_response {
         Some(response) => [response.stdout, response.stderr].into_iter().flatten()
             .filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n"),

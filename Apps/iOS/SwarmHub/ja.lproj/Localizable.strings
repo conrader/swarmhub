@@ -232,3 +232,10 @@
 "Voice recording stopped when SwarmHub moved to the background." = "SwarmHub がバックグラウンドに移ったため音声録音を停止しました。";
 "Voice recording stopped when you started recording in another chat." = "別のチャットで録音を開始したため音声録音を停止しました。";
 "Recovered an unsent voice recording." = "未送信の音声録音を復元しました。";
+"Heartbeat" = "ハートビート";
+"Interval" = "間隔";
+"The bot wakes itself and goes on with its work, day and night." = "ボットは昼も夜も自分で起動し、作業を続けます。";
+"Off: the main bot wakes this bot when there is work." = "オフ：作業があるときにメインボットがこのボットを起動します。";
+"Always on for the main bot. It looks after the other bots." = "メインボットでは常にオンです。ほかのボットの面倒を見ます。";
+"The heartbeat waits while this bot sleeps." = "このボットがスリープしている間、ハートビートは待機します。";
+"Turn on “Takes initiative” to use the heartbeat." = "ハートビートを使うには「Takes initiative」をオンにしてください。";

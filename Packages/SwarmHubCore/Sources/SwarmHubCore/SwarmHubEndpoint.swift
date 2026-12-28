@@ -145,9 +145,10 @@ public enum MissionAction: String, Sendable, Equatable, CaseIterable {
     case wake
 }
 
-/// Request body for `POST /api/bots/{bot_id}/mission`.
+/// Request body for `POST /api/bots/{bot_id}/mission`. Without an `objective` only the settings change; an empty one
+/// clears the mission.
 public struct MissionSetRequest: Codable, Sendable, Equatable {
-    public let objective: String
+    public let objective: String?
     public var intervalSeconds: Int?
     public var dailyBudgetUSD: Double?
     public var noBudget: Bool?
@@ -162,7 +163,7 @@ public struct MissionSetRequest: Codable, Sendable, Equatable {
     }
 
     public init(
-        objective: String,
+        objective: String? = nil,
         intervalSeconds: Int? = nil,
         dailyBudgetUSD: Double? = nil,
         noBudget: Bool = false,

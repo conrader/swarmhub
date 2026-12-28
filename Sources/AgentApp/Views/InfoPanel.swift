@@ -168,6 +168,9 @@ struct PooledInfoPanel: View {
             if let mission = store.liveMission(for: bot) {
                 MissionStatusView(bot: bot, mission: mission)
             }
+            if store.offersMissions(bot) {
+                BotHeartbeatCard(bot: bot)
+            }
             let instructions = bot.outboundPersona.trimmingCharacters(in: .whitespacesAndNewlines)
             if !instructions.isEmpty, instructions != Bot.defaultPersona {
                 BotInstructions(text: instructions)

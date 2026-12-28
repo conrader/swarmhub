@@ -412,17 +412,20 @@ struct ComposerModelQuotaBar: View {
     @Environment(\.pooledHostActive) private var envHostActive
     @Environment(\.pooledHostActiveBox) private var activeBox
     @State private var modelFailure: String?
+    @State private var showingQuotaDetails = false
 
     private var isHostActive: Bool { activeBox?.isActive ?? envHostActive }
 
     var body: some View {
         let server = store.herdrServer(for: bot)
-        let serverQuotas: [AIQuota.Row]? = {
-            guard isHostActive else { return nil }
+        let (serverQuotas, allQuotas): ([AIQuota.Row]?, [AIQuota.Row]) = {
+            guard isHostActive else { return (nil, []) }
             let _ = store.herdrPolling.quotas.serverRevision
             let box = store.herdrPolling.botBox(for: bot.id)
             let _ = (box.presenceRevision, box.reading)
-            return store.herdrPolling.quotas.quotasByServer[server.id]
+            let quotasByServer = store.herdrPolling.quotas.quotasByServer
+            let all = store.herdrServers.flatMap { quotasByServer[$0.id] ?? [] }
+            return (quotasByServer[server.id], all)
         }()
 
         let projection = ComposerModelQuotaProjection.resolve(
@@ -430,15 +433,44 @@ struct ComposerModelQuotaBar: View {
             bot: bot,
             serverQuotas: serverQuotas
         )
+        let popoverQuotas = ComposerModelQuotaProjection.orderedPopoverQuotas(
+            selected: projection.matchedRow,
+            all: allQuotas
+        )
+
         HStack(spacing: 6) {
             modelControl(projection.model)
                 .chromeProbe("composer_model")
                 .layoutPriority(2)
             Spacer(minLength: 0)
+            if isHostActive, bot.backend == .herdr, !bot.isDemo, !bot.isReadOnlyArchive {
+                ComposerServerLoad(server: server, load: store.herdrPolling.serverLoad(for: server))
+                    .foregroundStyle(.secondary)
+                    .chromeProbe("composer_server_load")
+                    .layoutPriority(0.25)
+                // As room runs out the load shortens first, then this count falls back to its total, then the quota.
+                ComposerWorkingAgents(store: store, server: server)
+                    .layoutPriority(0.5)
+            }
+            quotaControl(
+                projection.quota,
+                popoverQuotas: popoverQuotas,
+                activeRowID: projection.matchedRow?.id,
+                server: server
+            )
+                .chromeProbe("composer_quota")
+                .layoutPriority(1)
         }
         .font(.caption)
         .padding(.horizontal, 10)
         .frame(height: ComposerMetrics.statusBarHeight)
+        .onChange(of: server) { showingQuotaDetails = false }
+        .onChange(of: isHostActive) { _, active in
+            if !active { showingQuotaDetails = false }
+        }
+        .onChange(of: popoverQuotas.isEmpty) { _, isEmpty in
+            if isEmpty { showingQuotaDetails = false }
+        }
         .alert("Couldn’t switch model", isPresented: Binding(get: { modelFailure != nil }, set: { if !$0 { modelFailure = nil } })) {
             Button("OK") { modelFailure = nil }
         } message: {
@@ -550,6 +582,153 @@ struct ComposerModelQuotaBar: View {
                     .foregroundStyle(hovered ? .secondary : .tertiary)
                     .accessibilityHidden(true)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func quotaControl(
+        _ state: ComposerModelQuotaProjection.QuotaState,
+        popoverQuotas: [AIQuota.Row],
+        activeRowID: AIQuota.Row.ID?,
+        server: HerdrServer
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        let helpText = state.tooltip(hasOtherQuotas: !popoverQuotas.isEmpty)
+
+        if !popoverQuotas.isEmpty {
+            HoverButtonSurface { hovered in
+                Button {
+                    showingQuotaDetails.toggle()
+                } label: {
+                    quotaLabelView(state, hovered: hovered)
+                        .padding(.horizontal, 5)
+                        .frame(height: 20)
+                        .background(hovered ? Color.primary.opacity(0.055) : Color.clear, in: shape)
+                        .contentShape(shape)
+                }
+                .buttonStyle(.plain)
+                .help(helpText)
+                .accessibilityLabel("AI usage limit")
+                .accessibilityValue(state.accessibilityValue)
+                .accessibilityIdentifier("composer.quota")
+                .popover(isPresented: $showingQuotaDetails, arrowEdge: .top) {
+                    AIQuotaDetails(
+                        quotas: popoverQuotas,
+                        activeRowID: activeRowID,
+                        serverName: server.name,
+                        initialServerLoad: store.herdrPolling.serverLoad(for: server).snapshot,
+                        fallbackActivity: store.herdrPolling.rosters.rostersByServer[server.id]?.activity(for: server),
+                        workingAgents: { [store, server] in store.workingAgents(on: server) },
+                        refreshServerLoad: { [store, server] in
+                            guard let client = await MainActor.run(body: { try? store.herdrClient(for: server) }) else { return nil }
+                            return try? await client.serverLoad()
+                        }
+                    )
+                }
+            }
+        } else {
+            quotaLabelView(state, hovered: false)
+                .padding(.horizontal, 5)
+                .frame(height: 20)
+                .help(helpText)
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isStaticText)
+                .accessibilityLabel("AI usage limit")
+                .accessibilityValue(state.accessibilityValue)
+                .accessibilityIdentifier("composer.quota")
+        }
+    }
+
+    @ViewBuilder
+    private func quotaLabelView(_ state: ComposerModelQuotaProjection.QuotaState, hovered: Bool) -> some View {
+        switch state {
+        case .available(let reading):
+            let tint: Color = (hovered && reading.severity == .normal) ? .primary : reading.textColor
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 5) {
+                    if reading.showsWarningIcon {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(reading.textColor)
+                            .accessibilityHidden(true)
+                    }
+                    Text(verbatim: reading.windowName)
+                        .foregroundStyle(hovered ? .secondary : .tertiary)
+                        .fixedSize()
+                    AIQuotaMeter(percent: reading.usedPercent)
+                        .frame(width: 34)
+                        .fixedSize()
+                    Text(verbatim: reading.widePercentText)
+                        .monospacedDigit()
+                        .fontWeight(reading.isElevated ? .medium : .regular)
+                        .foregroundStyle(tint)
+                        .fixedSize()
+                }
+                HStack(spacing: 4) {
+                    if reading.showsWarningIcon {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(reading.textColor)
+                            .accessibilityHidden(true)
+                    }
+                    AIQuotaMeter(percent: reading.usedPercent)
+                        .frame(width: 26)
+                        .fixedSize()
+                    Text(verbatim: reading.compactPercentText)
+                        .monospacedDigit()
+                        .fontWeight(reading.isElevated ? .medium : .regular)
+                        .foregroundStyle(tint)
+                        .fixedSize()
+                }
+                HStack(spacing: 3) {
+                    if reading.showsWarningIcon {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(reading.textColor)
+                            .accessibilityHidden(true)
+                    }
+                    Text(verbatim: reading.compactPercentText)
+                        .monospacedDigit()
+                        .fontWeight(reading.isElevated ? .medium : .regular)
+                        .foregroundStyle(tint)
+                        .fixedSize()
+                }
+            }
+        case .loading, .unavailable:
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    Text(verbatim: state.placeholderText)
+                        .foregroundStyle(hovered ? .secondary : .tertiary)
+                        .fixedSize()
+                }
+                Text(verbatim: state.compactPlaceholderText)
+                    .foregroundStyle(hovered ? .secondary : .tertiary)
+                    .fixedSize()
+            }
+        }
+    }
+}
+
+private struct ComposerServerLoad: View {
+    let server: HerdrServer
+    let load: HerdrPollingState.ServerLoadBox
+
+    var body: some View {
+        ServerLoadLabel(server: server, average: load.average, isLoading: load.isLoading)
+            .accessibilityIdentifier("composer.serverLoad")
+    }
+}
+
+/// Follows every bot and helper on the server by itself, so that their changes do not draw the whole bar again.
+private struct ComposerWorkingAgents: View {
+    let store: AppStore
+    let server: HerdrServer
+
+    var body: some View {
+        if let counts = store.workingAgents(on: server) {
+            WorkingAgentsLabel(counts: counts)
+                .accessibilityIdentifier("composer.workingAgents")
+                .chromeProbe("composer_working_agents")
         }
     }
 }

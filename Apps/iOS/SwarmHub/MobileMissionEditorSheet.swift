@@ -129,9 +129,10 @@ struct MobileMissionForm: Equatable, Sendable {
 // MARK: - WorkspaceAPI Extensions (Mission Editing & Goals)
 
 extension WorkspaceAPI {
+    /// `objective: nil` changes only the settings and keeps the mission's direction.
     func saveMission(
         bot: String,
-        objective: String,
+        objective: String?,
         intervalSeconds: Int?,
         dailyBudgetUSD: Double?,
         noBudget: Bool = false,
@@ -234,6 +235,27 @@ extension MobileStore {
                 dailyBudgetUSD: parsedBudget,
                 noBudget: parsedBudget == nil && form.baseline?.dailyBudgetUsd != nil,
                 wakeMode: form.wakeMode
+            )
+            if let updated, connection == connectionID {
+                missions[bot.id] = updated
+                rebuildListSnapshot()
+            }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// Changes only when the bot wakes itself: its mission's direction stays.
+    func saveHeartbeat(on: Bool, intervalSeconds: Int, for bot: Bot, in connection: UUID) async -> String? {
+        guard connection == connectionID, let api else { return "Not connected to server." }
+        do {
+            let updated = try await api.saveMission(
+                bot: bot.id,
+                objective: nil,
+                intervalSeconds: on ? intervalSeconds : nil,
+                dailyBudgetUSD: nil,
+                wakeMode: on ? "self_timer" : "main_directed"
             )
             if let updated, connection == connectionID {
                 missions[bot.id] = updated

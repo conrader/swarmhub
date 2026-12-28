@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     fs, io,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -545,9 +545,11 @@ impl HolderBackend {
         }
     }
 
+    /// `command` is the command of the source's template as Core lists it.
     async fn resolve_command(
         &self,
         source: &LaunchSource,
+        command: &str,
         env: &LaunchEnv<'_>,
     ) -> Result<PreparedLaunch, Failure> {
         let current_exe = std::env::current_exe()
@@ -589,30 +591,26 @@ impl HolderBackend {
             LaunchSource::Template(template, task)
             | LaunchSource::CodexHelper(template, task) => {
                 crate::person_profile::validate_prompt(task)?;
-                let (prog, args) = self
-                    .resolve_template_argv(template, &current_exe)
-                    .await?;
+                let resolved = self.resolve_template_argv(template, command).await?;
                 Ok(PreparedLaunch {
                     template: template.clone(),
-                    program: prog,
-                    args,
+                    program: resolved.program,
+                    args: resolved.args,
                     task: Some(task.clone()),
                     extra_labels: BTreeMap::new(),
-                    extra_env: BTreeMap::new(),
+                    extra_env: resolved.env,
                     publisher_override: None,
                 })
             }
             LaunchSource::Warm(template) => {
-                let (prog, args) = self
-                    .resolve_template_argv(template, &current_exe)
-                    .await?;
+                let resolved = self.resolve_template_argv(template, command).await?;
                 Ok(PreparedLaunch {
                     template: template.clone(),
-                    program: prog,
-                    args,
+                    program: resolved.program,
+                    args: resolved.args,
                     task: None,
                     extra_labels: BTreeMap::new(),
-                    extra_env: BTreeMap::new(),
+                    extra_env: resolved.env,
                     publisher_override: None,
                 })
             }
@@ -631,21 +629,12 @@ impl HolderBackend {
                 if let Some(t) = task.as_deref() {
                     crate::person_profile::validate_prompt(t)?;
                 }
-                let (prog, mut args) = self
-                    .resolve_template_argv(&role.template, &current_exe)
-                    .await?;
-                // Ensure built-in wrapper commands run with workspace approvals enabled for Reviewed roles.
-                if prog == current_exe
-                    && let Some(sub) = args.first().map(String::as_str)
-                    && wrapper_program_for_subcommand(sub).is_some()
-                    && !args.iter().any(|a| a == "--workspace-approvals")
-                {
-                    args.push("--workspace-approvals".into());
-                }
+                let resolved = self.resolve_template_argv(&role.template, command).await?;
                 // Verify resolved executable/program and command digest match `role` BEFORE
                 // stamping REVIEWED_LABEL (fail closed on any mismatch).
-                if prog == current_exe {
-                    let resolved_program = args
+                if same_executable(&resolved.program, &current_exe) {
+                    let resolved_program = resolved
+                        .args
                         .first()
                         .map(String::as_str)
                         .and_then(wrapper_program_for_subcommand);
@@ -658,6 +647,13 @@ impl HolderBackend {
                             ),
                         ));
                     }
+                    // Adding the flag here would run a command that nobody approved for this role.
+                    if !resolved.args.iter().any(|a| a == "--workspace-approvals") {
+                        return Err(Failure::Rejected(
+                            "reviewed_command_mismatch".into(),
+                            "Reviewed role must run its wrapper with workspace approvals.".into(),
+                        ));
+                    }
                 } else if cfg!(not(test)) {
                     return Err(Failure::Rejected(
                         "reviewed_command_mismatch".into(),
@@ -665,9 +661,8 @@ impl HolderBackend {
                             .into(),
                     ));
                 }
-                let resolved_command = format_argv_command(&prog, &args);
                 let actual_sha256 =
-                    crate::bot_agent_settings::ReviewedRole::command_digest(&resolved_command);
+                    crate::bot_agent_settings::ReviewedRole::command_digest(&resolved.command);
                 if actual_sha256 != role.command_sha256 {
                     return Err(Failure::Rejected(
                         "reviewed_command_mismatch".into(),
@@ -683,7 +678,7 @@ impl HolderBackend {
                 labels.insert("swarmhub.reviewed-bot".into(), role.bot.clone());
                 labels.insert("swarmhub.reviewed-program".into(), role.program.clone());
 
-                let mut extra_env = BTreeMap::new();
+                let mut extra_env = resolved.env;
                 extra_env.insert("SWARMHUB_REVIEWED_CORE".into(), role.core.clone());
                 extra_env.insert("SWARMHUB_REVIEWED_BOT".into(), role.bot.clone());
                 extra_env.insert("SWARMHUB_REVIEWED_PROGRAM".into(), role.program.clone());
@@ -691,8 +686,8 @@ impl HolderBackend {
 
                 Ok(PreparedLaunch {
                     template: role.template.clone(),
-                    program: prog,
-                    args,
+                    program: resolved.program,
+                    args: resolved.args,
                     task: task.clone(),
                     extra_labels: labels,
                     extra_env,
@@ -702,36 +697,26 @@ impl HolderBackend {
         }
     }
 
+    /// The holder starts what the template says, with its own flags. A template's name says nothing about them:
+    /// a session started without `--workspace-approvals` would never ask the workspace for permission.
     async fn resolve_template_argv(
         &self,
         template: &str,
-        current_exe: &str,
-    ) -> Result<(String, Vec<String>), Failure> {
+        command: &str,
+    ) -> Result<TemplateCommand, Failure> {
         if let Some(custom) = self.template_commands.read().await.get(template).cloned()
             && let Some((prog, rest)) = custom.split_first()
         {
-            return Ok((prog.clone(), rest.to_vec()));
+            return Ok(TemplateCommand {
+                command: format_argv_command(prog, rest),
+                program: prog.clone(),
+                args: rest.to_vec(),
+                env: BTreeMap::new(),
+            });
         }
-        let lower = template.to_ascii_lowercase();
-        let sub = if lower.contains("claude") {
-            Some("run-claude")
-        } else if lower.contains("codex") {
-            Some("run-codex")
-        } else if lower.contains("antigravity") || lower == "agy" {
-            Some("run-antigravity")
-        } else if lower.contains("opencode") {
-            Some("run-opencode")
-        } else if lower.contains("gemini") {
-            Some("run-gemini")
-        } else {
-            None
-        };
-        if let Some(sub) = sub {
-            return Ok((current_exe.to_owned(), vec![sub.to_owned()]));
-        }
-        Err(Failure::Rejected(
+        TemplateCommand::parse(command).ok_or_else(|| Failure::Rejected(
             "holder_template_unresolved".into(),
-            format!("Holder backend cannot resolve template '{template}' command without an explicit mapping."),
+            format!("Holder backend cannot start template '{template}': Core lists no command for it."),
         ))
     }
 
@@ -878,7 +863,8 @@ impl HolderBackend {
     /// Launch via `HolderBackend` when canary-selected, falling back cleanly to `Core`
     /// with an explicit diagnostic warning when the holder socket is unavailable (or a
     /// launch option is unsupported by holder) and `policy.strict == false`, or returning
-    /// a structured error when `policy.strict == true`.
+    /// a structured error when `policy.strict == true`. `command` is what Core lists for the template.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn launch_with_canary(
         &self,
         core: &Core,
@@ -886,6 +872,7 @@ impl HolderBackend {
         bot: Option<&str>,
         name: String,
         source: LaunchSource,
+        command: &str,
         env: LaunchEnv<'_>,
     ) -> Result<Terminal, Failure> {
         if policy.session_backend == SessionBackendKind::Core {
@@ -893,7 +880,7 @@ impl HolderBackend {
         }
         let launch_key = env.key.to_owned();
         let mode = self.resolve_mode(&source, &launch_key);
-        let prepared = match self.resolve_command(&source, &env).await {
+        let prepared = match self.resolve_command(&source, command, &env).await {
             Ok(resolved) => resolved,
             Err(Failure::Rejected(code, msg))
                 if !policy.strict
@@ -930,6 +917,76 @@ impl HolderBackend {
             )),
             Err(other) => Err(other),
         }
+    }
+}
+
+/// A template's command, ready to start without Core.
+#[derive(Debug, PartialEq)]
+struct TemplateCommand {
+    program: String,
+    args: Vec<String>,
+    /// Assignments in front of the program, such as the credential folder of a managed AI account.
+    env: BTreeMap<String, String>,
+    /// The command as the template has it. A reviewed role is approved for exactly this text.
+    command: String,
+}
+
+impl TemplateCommand {
+    /// Plain words start directly, so that the session is the program itself. A command that needs a shell
+    /// (quotes, expansions, pipes) goes to one unchanged. `None` when the template names no program.
+    fn parse(command: &str) -> Option<Self> {
+        let shell = || Self {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), command.to_owned()],
+            env: BTreeMap::new(),
+            command: command.to_owned(),
+        };
+        if command.trim().is_empty() {
+            return None;
+        }
+        // `literal_words` refuses everything else that a shell would change.
+        if command.contains(['~', '*', '?', '[', '{', '!']) {
+            return Some(shell());
+        }
+        // Peel unquoted leading NAME=VALUE assignments before `literal_words`, so an assignment prefix
+        // followed by a single-quoted executable path with spaces still executes directly (and a quoted
+        // first word containing '=' is never mistaken for an assignment).
+        let mut rest = command.trim_start();
+        let mut env = BTreeMap::new();
+        while !rest.is_empty() {
+            let split = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let word = &rest[..split];
+            if word.contains(['\'', '"', '\\', '$', '`', ';', '|', '&', '<', '>', '(', ')']) {
+                break;
+            }
+            let Some((name, value)) = crate::runtimes::assignment(word) else {
+                break;
+            };
+            env.insert(name.to_owned(), value.to_owned());
+            rest = rest[split..].trim_start();
+        }
+        if rest.is_empty() {
+            return None;
+        }
+        let Some(words) = crate::runtimes::literal_words(rest) else {
+            return Some(shell());
+        };
+        let mut words = words;
+        let program = words.next()?;
+        if matches!(
+            program,
+            "exec" | "command" | "unset" | "export" | "cd" | "eval" | "." | "source" | "set" | "trap"
+                | "builtin" | "ulimit" | "umask" | "alias" | "unalias" | "if" | "for" | "while"
+                | "until" | "case" | "time"
+        ) {
+            return Some(shell());
+        }
+        Some(Self {
+            program: program.to_owned(),
+            args: words.map(str::to_owned).collect(),
+            env,
+            command: command.to_owned(),
+        })
     }
 }
 
@@ -978,7 +1035,8 @@ impl SessionBackend for HolderBackend {
         env: LaunchEnv<'_>,
     ) -> Result<Terminal, Failure> {
         let mode = self.resolve_mode(&source, env.key);
-        let prepared = self.resolve_command(&source, &env).await?;
+        // This path has no template list, so only sources with a command of their own resolve.
+        let prepared = self.resolve_command(&source, "", &env).await?;
         self.spawn_prepared(name, prepared, &env, mode).await
     }
 
@@ -1071,15 +1129,21 @@ impl SessionBackend for HolderBackend {
             .mode(0o700)
             .create(&base_dir)
             .map_err(|_| Failure::Uncertain)?;
-        let path = base_dir.join(name);
+        // A folder for each file. Pasted screenshots often share one name, and the agent may still have to read
+        // the earlier one from the path it was given.
+        let folder = tempfile::Builder::new()
+            .prefix("file-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(&base_dir)
+            .map_err(|_| Failure::Uncertain)?;
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
-            .open(&path)
+            .open(folder.path().join(name))
             .map_err(|_| Failure::Uncertain)?;
         io::Write::write_all(&mut file, bytes).map_err(|_| Failure::Uncertain)?;
+        let path = folder.keep().join(name);
         Ok(StagedFile {
             path: path.to_string_lossy().into_owned(),
             bytes: bytes.len(),
@@ -1326,6 +1390,16 @@ fn wrapper_program_for_subcommand(sub: &str) -> Option<&'static str> {
         "run-gemini" => Some("gemini"),
         _ => None,
     }
+}
+
+/// Whether `program` is the running workspace executable, also through a link to it.
+fn same_executable(program: &str, current_exe: &str) -> bool {
+    program == current_exe
+        || (Path::new(program).is_absolute()
+            && fs::canonicalize(program)
+                .ok()
+                .zip(fs::canonicalize(current_exe).ok())
+                .is_some_and(|(program, exe)| program == exe))
 }
 
 fn format_argv_command(program: &str, args: &[String]) -> String {
@@ -1614,6 +1688,11 @@ mod tests {
         let staged = backend2.stage(&pty_term, "note.txt", b"staged-ok").await.unwrap();
         assert_eq!(staged.bytes, 9);
         assert_eq!(fs::read(&staged.path).unwrap(), b"staged-ok");
+        // Another file of that name does not replace the first.
+        let second = backend2.stage(&pty_term, "note.txt", b"another").await.unwrap();
+        assert!(second.path.ends_with("/note.txt"));
+        assert_eq!(fs::read(&second.path).unwrap(), b"another");
+        assert_eq!(fs::read(&staged.path).unwrap(), b"staged-ok");
 
         let ended_pty = backend2.end_session(&pty_term).await.unwrap();
         assert_eq!(ended_pty.state, "exited");
@@ -1663,6 +1742,7 @@ mod tests {
                 Some("bot-a"),
                 "bot-a".into(),
                 LaunchSource::Warm("test-tpl".into()),
+                "",
                 env(),
             )
             .await;
@@ -1684,11 +1764,116 @@ mod tests {
                 Some("bot-a"),
                 "bot-a".into(),
                 LaunchSource::Warm("test-tpl".into()),
+                "",
                 env(),
             )
             .await;
         assert!(matches!(fallback_res, Err(Failure::Unreachable)));
         assert_eq!(backend.fallback_count(), 1);
+    }
+
+    #[test]
+    fn a_template_command_keeps_its_program_flags_and_assignments() {
+        let words = |list: &[&str]| list.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+        let parsed = |command: &str| {
+            let parsed = TemplateCommand::parse(command).unwrap();
+            assert_eq!(parsed.command, command, "a reviewed role is approved for the text as it stands");
+            parsed
+        };
+
+        let stock = parsed("/opt/bin/swarmhub-herdr run-claude --workspace-approvals --workspace-preview");
+        assert_eq!(stock.program, "/opt/bin/swarmhub-herdr");
+        assert_eq!(stock.args, words(&["run-claude", "--workspace-approvals", "--workspace-preview"]));
+        assert!(stock.env.is_empty());
+
+        let account = parsed(
+            "SWARMHUB_MANAGED_CODEX_HOME=L2E SWARMHUB_AI_ACCOUNT_TEMPLATE=swarmhub-codex-a1 /opt/bin/swarmhub-herdr run-codex --workspace-approvals",
+        );
+        assert_eq!(account.program, "/opt/bin/swarmhub-herdr");
+        assert_eq!(account.args, words(&["run-codex", "--workspace-approvals"]));
+        assert_eq!(
+            account.env,
+            BTreeMap::from([
+                ("SWARMHUB_MANAGED_CODEX_HOME".to_owned(), "L2E".to_owned()),
+                ("SWARMHUB_AI_ACCOUNT_TEMPLATE".to_owned(), "swarmhub-codex-a1".to_owned()),
+            ])
+        );
+
+        let spaced = parsed("'/Users/Ada L/bin/swarmhub-herdr' run-codex --workspace-approvals");
+        assert_eq!(spaced.program, "/Users/Ada L/bin/swarmhub-herdr");
+        assert_eq!(spaced.args, words(&["run-codex", "--workspace-approvals"]));
+
+        for shell in ["codex --config 'a b'", "~/bin/agent run", "agent *.md", "agent \"$HOME\" | tee log"] {
+            let parsed = parsed(shell);
+            assert_eq!((parsed.program.as_str(), parsed.args), ("/bin/sh", words(&["-c", shell])));
+        }
+        for nothing in ["", "  ", "ONLY=assignment"] {
+            assert_eq!(TemplateCommand::parse(nothing), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_holder_starts_the_command_of_the_template_and_does_not_guess_from_its_name() {
+        let (hdir, sock, shutdown) = start_test_holder().await;
+        let (_jdir, history) = crate::bots::testing::journal(&["RealCommand"]);
+        let backend = HolderBackend::new(sock, 1, "ws-command", Some(history.clone()));
+        let core = Core(hdir.path().join("missing-core.sock"));
+        let launch = async |key: &str, command: &str, strict: bool| {
+            backend
+                .launch_with_canary(
+                    &core,
+                    BotSessionBackend { session_backend: SessionBackendKind::Holder, strict },
+                    Some("bot-real"),
+                    "real-command".into(),
+                    LaunchSource::Warm("swarmhub-codex".into()),
+                    command,
+                    LaunchEnv {
+                        auto_mode: false,
+                        review_every_tool: false,
+                        key,
+                        journal: history.file().to_str().unwrap(),
+                        approval_socket: "",
+                        vault_session: None,
+                        model: None,
+                        effort: None,
+                        results: None,
+                        opencode_first_task: None,
+                        helper: None,
+                        workspace: None,
+                    },
+                )
+                .await
+        };
+
+        for (key, command, shown) in [
+            ("lk-cmd-flags", "/bin/echo run-codex --workspace-approvals", "run-codex --workspace-approvals"),
+            ("lk-cmd-env", "SWARMHUB_TEST_MARK=kept /usr/bin/printenv SWARMHUB_TEST_MARK", "kept"),
+            ("lk-cmd-shell", "/bin/echo \"two words\" | /usr/bin/tr a-z A-Z", "TWO WORDS"),
+        ] {
+            let terminal = launch(key, command, true).await.unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let output = backend.observe(&terminal).await.unwrap();
+                if output.text.contains(shown) {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{command} showed: {}", output.text);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let _ = backend.end_session(&terminal).await;
+        }
+
+        // Core lists no command. The name says "codex", but not which flags the session needs.
+        let refused = launch("lk-cmd-none", "", true).await;
+        assert!(
+            matches!(refused, Err(Failure::Rejected(ref code, _)) if code == "holder_template_unresolved"),
+            "expected holder_template_unresolved, got {:?}",
+            refused.err()
+        );
+        assert_eq!(backend.fallback_count(), 0);
+        assert!(matches!(launch("lk-cmd-core", "", false).await, Err(Failure::Unreachable)));
+        assert_eq!(backend.fallback_count(), 1, "a bot that is not strict goes to Core");
+        let _ = shutdown.send(true);
     }
 
     #[test]
@@ -2208,6 +2393,7 @@ mod tests {
                     role: gemini_role.clone(),
                     task: Some("check gemini".into()),
                 },
+                &gemini_cmd,
                 &env,
             )
             .await
@@ -2236,6 +2422,7 @@ mod tests {
                     role: bad_sha_role,
                     task: None,
                 },
+                &gemini_cmd,
                 &env,
             )
             .await;
@@ -2254,9 +2441,10 @@ mod tests {
         let stale_res = backend
             .resolve_command(
                 &LaunchSource::Reviewed {
-                    role: stale_role,
+                    role: stale_role.clone(),
                     task: None,
                 },
+                &gemini_cmd,
                 &env,
             )
             .await;
@@ -2264,6 +2452,24 @@ mod tests {
             matches!(stale_res, Err(Failure::Rejected(ref code, _)) if code == "reviewed_command_mismatch"),
             "expected reviewed_command_mismatch for digest missing --workspace-approvals, got {:?}",
             stale_res.err()
+        );
+
+        // The template itself lost the flag. Its digest matches, but the flag is not added behind the
+        // reviewer's back and the role does not start without it.
+        let unguarded_res = backend
+            .resolve_command(
+                &LaunchSource::Reviewed {
+                    role: stale_role,
+                    task: None,
+                },
+                &format!("{current_exe} run-gemini"),
+                &env,
+            )
+            .await;
+        assert!(
+            matches!(unguarded_res, Err(Failure::Rejected(ref code, _)) if code == "reviewed_command_mismatch"),
+            "expected reviewed_command_mismatch for a template without --workspace-approvals, got {:?}",
+            unguarded_res.err()
         );
 
         // 4. Program mismatch (template resolves to run-gemini, role.program says claude) must fail closed.
@@ -2277,6 +2483,7 @@ mod tests {
                     role: bad_prog_role,
                     task: None,
                 },
+                &gemini_cmd,
                 &env,
             )
             .await;
@@ -2403,6 +2610,7 @@ mod tests {
                 Some("perm-bot"),
                 "perm-bot".into(),
                 LaunchSource::Warm("perm-tpl".into()),
+                "",
                 LaunchEnv {
                     auto_mode: false,
                     review_every_tool: false,

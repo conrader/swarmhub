@@ -1,6 +1,6 @@
 use super::{
     current_turn_files::{BOUNDARY, multipart},
-    job_delivery::{AUTH, FakeCore, ORIGIN, TestApi, session, workspace},
+    job_delivery::{AUTH, FakeCore, ORIGIN, TestApi, session, terminal, workspace},
 };
 use crate::{Workspace, bots::testing, history};
 use axum::http::{StatusCode, header};
@@ -469,5 +469,76 @@ async fn busy_reads_offer_backoff_but_storage_faults_report_failure() {
                 .unwrap()
                 .contains("Check the workspace server")
         );
+    }
+}
+
+fn summary_chunk(api: &TestApi, part: usize) -> reqwest::RequestBuilder {
+    let message = json!({
+        "text":format!("The attached files continue the same conversation (message {part} of 4)."),
+        "expected_core":"core", "client_message_id":format!("chunk-{part}"),
+    });
+    api.client.post(format!("{ORIGIN}/api/agents/t1/1/message/with-files"))
+        .bearer_auth(AUTH)
+        .header("origin", ORIGIN)
+        .header("content-type", format!("multipart/form-data; boundary={BOUNDARY}"))
+        .body(multipart(&message, &[("older-part.md", b"part".to_vec())]))
+}
+
+/// On a loaded machine the app stopped waiting for the second of four chunks while Core was still typing it. The
+/// task was left unconfirmed and the last two chunks were never sent.
+#[tokio::test]
+async fn a_handover_goes_on_after_the_app_loses_the_answer_to_a_chunk() {
+    let (root, history) = testing::journal(&["Jarvis"]);
+    let w = workspace(root.path(), history);
+    let core = FakeCore::start(&w.core.0);
+    core.stages_files();
+    let api = TestApi::start(root.path(), &w);
+    let name = "handoff-fa6a20e50ab8";
+    let (launch, key) = w.history
+        .start_launch("core", name, "You are preparing a handover.", None, "{}", "")
+        .unwrap().unwrap();
+    let idle = terminal(name, &key, "t1", 1, "idle");
+    w.history.finish(launch, history::State::Sent, None,
+        Some(&serde_json::from_value(idle.clone()).unwrap())).unwrap();
+
+    for part in 2..=4 {
+        core.agents(vec![idle.clone()]);
+        let response = if part == 2 {
+            let hold = core.hold_next_send();
+            let lost = tokio::spawn(summary_chunk(&api, part).send());
+            timeout(Duration::from_secs(5), core.wait_for_send()).await.unwrap();
+            lost.abort();
+            assert!(lost.await.unwrap_err().is_cancelled());
+            // The same chunk again waits for the first delivery and gets its receipt.
+            let mut again = tokio::spawn(summary_chunk(&api, part).send());
+            assert!(timeout(Duration::from_millis(150), &mut again).await.is_err());
+            hold.notify_one();
+            again.await.unwrap().unwrap()
+        } else {
+            summary_chunk(&api, part).send().await.unwrap()
+        };
+        assert_eq!(response.status(), StatusCode::OK, "chunk {part}");
+        let receipt = body(response).await;
+        assert_eq!(receipt["deduplicated"] == true, part == 2, "chunk {part}");
+        let task = receipt["task_id"].as_i64().unwrap();
+
+        let db = w.history.db().unwrap();
+        let saved: (String, Option<String>) = db.query_row(
+            "SELECT state,task_origin FROM journal WHERE id=?1", [task],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(saved, ("sent".into(), None), "chunk {part}");
+        assert!(history::publish_reply_on(&db, &key, "Claude Code", &format!("Summary {part}"), None).unwrap());
+        let answered: Option<i64> = db.query_row(
+            "SELECT reply_to_id FROM journal WHERE kind='reply' ORDER BY id DESC LIMIT 1", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(answered, Some(task), "chunk {part}");
+    }
+
+    let typed: Vec<String> = core.writes().iter()
+        .filter_map(|write| write["text"].as_str().map(str::to_owned)).collect();
+    assert_eq!(typed.len(), 3, "each chunk is typed once: {typed:?}");
+    for (text, part) in typed.iter().zip(2..=4) {
+        assert!(text.contains(&format!("message {part} of 4")) && text.contains("/staged/older-part.md"));
     }
 }

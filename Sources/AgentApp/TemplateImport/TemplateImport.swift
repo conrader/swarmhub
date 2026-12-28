@@ -56,7 +56,9 @@ struct ImportedTemplateManifest: Equatable {
 struct TemplateImportPlan {
     let manifest: ImportedTemplateManifest
     let report: [TemplateImportReportItem]
-    let avatarName: BotAvatarName
+    /// The template's own avatar when this app has it; else the bot gets one no other bot has, chosen by `avatarSeed`.
+    let avatarName: BotAvatarName?
+    let avatarSeed = UUID().uuidString.lowercased()
 }
 
 enum TemplateImportError: LocalizedError {
@@ -177,10 +179,10 @@ enum TemplateImportMapper {
             metadataRow("Persona", provided: manifest.instructionsWereProvided, mappedReason: "Given to the bot's Herdr agent as its standing instructions when it starts."),
             .init(category: "Runtime", name: "Herdr agent", status: .mapped, reason: "Runs as an agent on your Herdr server; choose its agent program and model in the bot's settings.")
         ]
-        var avatar: BotAvatarName = .faceCoral
+        var avatar: BotAvatarName?
         if let sourceAvatar = manifest.avatar {
             if let exact = BotAvatarName(rawValue: sourceAvatar) { avatar = exact; report.append(.init(category: "Bot", name: "Avatar", status: .mapped, reason: "Matched a \(AppConstants.name) avatar.")) }
-            else { report.append(.init(category: "Bot", name: "Avatar", status: .converted, reason: "External avatar data is not copied; the default \(AppConstants.name) avatar will be used.")) }
+            else { report.append(.init(category: "Bot", name: "Avatar", status: .converted, reason: "External avatar data is not copied; the bot gets an avatar no other bot has.")) }
         }
         let notCarried = "Not carried over: a Herdr agent takes its instructions only."
         for memory in manifest.memories { report.append(.init(category: "Memory", name: memory.name, status: .skipped, reason: notCarried)) }

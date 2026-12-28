@@ -68,6 +68,12 @@ final class HandoffBridge: @unchecked Sendable {
     var lateReply: String? = nil
     /// Like the real server, a read of a session's rows returns only its newest `pageSize`; nil returns them all.
     var pageSize: Int? = nil
+    /// The server knows a message by its `client_message_id`: the same one again gets the receipt of the first.
+    var messageIdempotency = false
+    /// How many answers to messages with files are lost on the way, after the server took the message.
+    var lostMessageAnswers = 0
+    /// The saved state of a message whose answer is lost: `unconfirmed` when the server could not tell either.
+    var lostMessageState = "sent"
     /// The server refuses every request that carries files (422).
     var refusesFiles = false
     /// The tasks an agent takes but does not answer until `release`.
@@ -269,6 +275,7 @@ final class HandoffBridge: @unchecked Sendable {
                 var workspace: [String: Any] = ["core": coreID, "version": "1", "attachments": attachments, "launch_attachments": launchAttachments,
                                                 "codex_turn_steer": codexSteer, "bot_workspaces": true, "relaunch_preserves_handoffs": true, "agents": agents, "templates": [template]]
                 if advertiseEndIfIdle { workspace["end_if_idle"] = true }
+                if messageIdempotency { workspace["message_idempotency"] = true }
                 if let taskStatuses { workspace["task_statuses"] = taskStatuses }
                 if let hook { lock.unlock(); hook(); lock.lock() }
                 return (200, workspace)
@@ -347,7 +354,13 @@ final class HandoffBridge: @unchecked Sendable {
                     agents.removeAll { Self.key($0) == key }
                     return (200, [String: Any]())
                 }
-                if action == "messages" || action == "messages/with-files" {
+                let messageID = messageIdempotency ? Self.parts(request).message["client_message_id"] as? String : nil
+                if messageID != nil, ["message", "message/with-files", "messages", "messages/with-files"].contains(action),
+                   let saved = rows[key]?.first(where: { $0["client_message_id"] as? String == messageID }) {
+                    if lostMessageAnswers > 0 { lostMessageAnswers -= 1; return (0, URLError(.timedOut)) }
+                    return (200, ["delivered": true, "task_id": saved["id"] ?? 0, "queued": false, "deduplicated": true] as [String: Any])
+                }
+                if action == "messages" || action == "messages/with-files" || (messageID != nil && action.hasPrefix("message")) {
                     if let target = agents.first(where: { Self.key($0) == key }),
                        (target["status"] as? [String: String])?["state"] == "working" {
                         return (409, ["error": "The session still has an active turn."])
@@ -355,8 +368,17 @@ final class HandoffBridge: @unchecked Sendable {
                     let (message, files) = Self.parts(request)
                     let text = message["text"] as? String ?? ""
                     posts.append(Sent(route: files.isEmpty ? "message" : "message-with-files", agent: agent, text: text, files: files))
+                    let task = rows[key]?.count ?? 0
                     take(text, in: key)
-                    return (200, ["queued": false])
+                    if let messageID { rows[key]?[task]["client_message_id"] = messageID }
+                    if !files.isEmpty, lostMessageAnswers > 0 {
+                        lostMessageAnswers -= 1
+                        rows[key]?[task]["state"] = lostMessageState
+                        return (0, URLError(.timedOut))
+                    }
+                    var receipt: [String: Any] = ["queued": false]
+                    if messageID != nil { receipt["task_id"] = task + 1 }
+                    return (200, receipt)
                 }
             }
             return (404, ["error": "no route"])

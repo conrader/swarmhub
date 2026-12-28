@@ -7,6 +7,7 @@
 pub(crate) mod embed;
 mod handoff;
 pub(crate) mod ingest;
+mod ranking;
 mod repair;
 mod response;
 pub(crate) mod search;
@@ -40,6 +41,20 @@ pub(crate) const DEFAULT_RETENTION_DAYS: i64 = 90;
 
 /// Default Phase 0 backfill lookback window (`14 days`).
 pub(crate) const DEFAULT_BACKFILL_DAYS: i64 = 14;
+
+/// Indexes that keep `memory_search` and the storage cap off the episode rows. A row is up to 6 KB of
+/// text with its flags behind it, so a query that looked at a flag read the whole text.
+///
+/// `bot_episodes_search_meta` holds what decides whether an episode may be shown and who it is from;
+/// queries in `search` name it. The two others hold the sizes that every stored reply adds up, under
+/// the writer lock. Created at every start and not by a numbered migration, so an older server can
+/// still open the database.
+pub(crate) const INDEXES: &str =
+    "CREATE INDEX IF NOT EXISTS bot_episodes_search_meta
+         ON bot_episodes(id, bot_id, archived_ms, embed_state, kind, created_ms, task_origin, source_task_id);
+     CREATE INDEX IF NOT EXISTS bot_episodes_sizes
+         ON bot_episodes(bot_id, length(CAST(title AS BLOB)) + length(CAST(body AS BLOB)));
+     CREATE INDEX IF NOT EXISTS bot_episode_chunks_sizes ON bot_episode_chunks(bot_id, length(vector));";
 
 /// Conflict-precedence rule surfaced in every `memory_search` response and pilot prompt note.
 pub(crate) const CONFLICT_RULE: &str = "Episodic memory reflects past session turns and rotation digests for this bot only. If an episodic hit conflicts with a Canonical Second Brain note (`note_context_pack`) or live system state, Canonical SB and live state ALWAYS win.";
@@ -722,6 +737,8 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod recall_tests;
 #[cfg(test)]
 mod repair_tests;
 #[cfg(test)]

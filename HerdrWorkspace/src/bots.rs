@@ -25,6 +25,7 @@ pub(crate) mod admin;
 pub(crate) mod board;
 pub(crate) mod browser;
 pub(crate) mod card_defaults;
+pub(crate) mod card_fallback;
 pub(crate) mod card_life;
 mod stalls;
 pub(crate) mod quiet_turns;
@@ -1340,16 +1341,15 @@ pub(crate) fn launch_dynamic_note_excluding(
 
 /// Adds the current Todo queue to a later turn when the message has space.
 pub(crate) fn with_live_todos(history: &crate::history::History, agent: &str, task: String) -> String {
-    with_live_todos_for_session(history, agent, None, None, task)
+    with_live_todos_for_task(history, agent, None, task)
 }
 
 /// Same as [`with_live_todos`], omitting todos already tracked for this prompt (tagged `#todo-<id>`
-/// or `current_task_id`) and auto-tracked person messages (`external_ref='journal:<id>'`) already
-/// delivered in the same live terminal session.
-pub(crate) fn with_live_todos_for_session(
+/// or `current_task_id`). A person's earlier message stays in the list for as long as its Todo is open:
+/// that it was typed into the same session does not show that the bot took it up.
+pub(crate) fn with_live_todos_for_task(
     history: &crate::history::History,
     agent: &str,
-    session: Option<(&str, u64)>,
     current_task_id: Option<i64>,
     task: String,
 ) -> String {
@@ -1373,26 +1373,6 @@ pub(crate) fn with_live_todos_for_session(
             && !exclude_ids.contains(&id)
         {
             exclude_ids.push(id);
-        }
-        if let Some((address, created_ms)) = session {
-            let mut stmt = db.prepare_cached(
-                "SELECT t.id FROM bot_todos t
-                 WHERE t.bot = ?1 AND t.source = 'bot' AND t.external_ref LIKE 'journal:%'
-                   AND EXISTS (
-                     SELECT 1 FROM journal j
-                     WHERE j.id = CAST(substr(t.external_ref, 9) AS INTEGER)
-                       AND j.address = ?2 AND j.created_ms = ?3
-                   )",
-            )?;
-            let rows = stmt.query_map(params![bot.id, address, created_ms as i64], |r| {
-                r.get::<_, i64>(0)
-            })?;
-            for row in rows {
-                let id = row?;
-                if !exclude_ids.contains(&id) {
-                    exclude_ids.push(id);
-                }
-            }
         }
         Ok(notes::todo_context_excluding(&db, &bot.id, &exclude_ids)?)
     };

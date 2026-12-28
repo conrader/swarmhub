@@ -186,6 +186,95 @@ fn an_entry_with_nothing_but_launch_notes_leaves_no_vectors_and_comes_back_with_
     assert_eq!(vectors(&db), 1);
 }
 
+/// The app's note on asking for a bot (`HerdrBotRelay.note`), as it stands in a launch.
+const BOT_NOTE: &str = r#"You cannot create bots yourself: only the main bot, Jarvis, can. End your reply with one fenced block like this:
+
+```swarmhub
+{"op":"request_bot","name":"Research","purpose":"What the new bot is for and why it is needed."}
+```
+
+SwarmHub hides the block, passes your request on, and later sends you a message that starts with "[Answer" with the outcome."#;
+/// The app's note on helpers (`HerdrHelpers.text`), shortened inside its lines.
+const HELPER_NOTE: &str = r#"Delegate a self-contained task in your shell (human msgs: reply <20s):
+/opt/bin/swarmhub-herdr helper start --difficulty easy|medium|hard [--name NAME] [--dir PATH|--here] "TASK"
+
+After a background helper starts, its result appears in chat. Pass `--after "NEXT STEP"` on `helper start`.
+Choose easy for small mechanical edits, medium for normal features and fixes, hard for design-heavy or risky work.
+If an optional helper is unavailable, continue authorized work directly. Ask for a decision only when it blocks."#;
+
+#[test]
+fn the_bot_request_and_helper_notes_leave_nothing_behind() {
+    let clean = |raw: &str| {
+        let text = ingest::distill_task_text(raw);
+        assert!(!ingest::has_launch_notes(&text), "{text}");
+        assert_eq!(ingest::distill_task_text(&text), text, "cleaning twice changes nothing");
+        text
+    };
+    assert_eq!(clean(&format!("{BOT_NOTE}\n\n{HELPER_NOTE}\n\nBook the quiet room.")), "Book the quiet room.");
+    assert_eq!(clean(&format!("Book the quiet room.\n\n{HELPER_NOTE}\n\n{BOT_NOTE}")), "Book the quiet room.");
+    // What an earlier version left, clipped in the middle of a line.
+    for left in ["```swarmhub\n{\"op\":\"request_bot\",\"name\":\"Research\",\"purpose\":\"What the n…",
+        "SwarmHub hides the block, passes y…", "After a background helper starts, its result…"] {
+        assert!(ingest::has_launch_notes(left), "{left}");
+        assert_eq!(ingest::clean_launch(&format!("Book the quiet room.\n\n{left}")), "Book the quiet room.");
+        assert_eq!(ingest::clean_launch(left), "");
+    }
+    // Requests somebody really made, and talk about these commands, stay as they are.
+    for said in ["Ask for it.\n\n```swarmhub\n{\"op\":\"request_bot\",\"name\":\"Invoices\",\"purpose\":\"Books every invoice.\"}\n```",
+        "swarmhub-herdr helper start --difficulty hard \"Fix the queue\"",
+        "Why does it say that SwarmHub hides the block, passes your request on?",
+        "SwarmHub hides…"] {
+        assert_eq!(clean(said), said);
+    }
+}
+
+#[test]
+fn repair_strips_left_over_notes_stores_approvals_and_says_what_they_approve() {
+    let (dir, history) = setup();
+    let mut db = history.db().unwrap();
+    let raw = format!("{BOT_NOTE}\n\n{HELPER_NOTE}\n\nBook the quiet room.");
+    let answer = "The quiet room is booked for Monday.";
+    let task = insert_launch(&db, "n1", "c", "n1", 1, "leon-1", &raw, T0);
+    let reply = insert_reply(&db, "n1", "c", "n1", 1, "leon-1", answer, T0 + 10, Some(task));
+    // As the earlier version stored it: only the first line of each note is gone.
+    let left = raw.lines().filter(|line| !line.starts_with("You cannot create") && !line.starts_with("Delegate a "))
+        .collect::<Vec<_>>().join("\n");
+    ingest::insert_episode(&db, "bot-leon", "turn_pair", Some(reply), Some(task), Some("user"), T0 + 10, Some("n1"),
+        "```swarmhub", &format!("Request:\n{}\n\nReply:\n{answer}", left.trim()), 1 << 20).unwrap().unwrap();
+    ingest::insert_episode(&db, "bot-leon", "rotation_summary", None, None, Some("system"), T0 + 20, None,
+        "Session rotation 2026-12-26", &format!("We booked a room.\n\n{HELPER_NOTE}"), 1 << 20).unwrap().unwrap();
+    let agreed = steer(&db, "n1", "leon-1", "Yes, that one.", "sent", T0 + 30);
+    ingest::insert_message(&db, "bot-leon", Some(agreed), agreed, T0 + 30, Some("n1"), "Yes, that one.",
+        "Request:\nYes, that one.", 1 << 20, false).unwrap().unwrap();
+    let order = insert_launch(&db, "n2", "c", "n2", 1, "leon-1", "Confirm and purchase", T0 + 40);
+    insert_launch(&db, "o1", "c", "o1", 1, "other-1", "Confirm and delete the old rows", T0 + 40);
+    let before = episodes(&db);
+    let now = T0 + 86_400_000;
+
+    let mut backup = repair::open_backup(&dir.path().join("backup.sqlite3")).unwrap();
+    let done = repair::run(&mut db, Some(&mut backup), now, &options(false)).unwrap();
+    let counts = done.bots["Leon"].clone();
+    assert_eq!((counts.steers_checked, counts.steers_stored, counts.unanswered_stored), (1, 0, 1));
+    assert_eq!((counts.with_launch_notes, counts.cleaned, counts.still_with_launch_notes, counts.context_added), (2, 2, 0, 1));
+    assert_eq!(done.bots.len(), 1, "pilot bots only");
+    let after = episodes(&db);
+    let bodies: Vec<&str> = after.iter().map(|row| row.3.as_str()).collect();
+    assert_eq!(bodies, [
+        format!("Request:\nBook the quiet room.\n\nReply:\n{answer}"),
+        "We booked a room.".to_owned(),
+        format!("Request:\nYes, that one.\n\nAnswering:\n{answer}"),
+        format!("Request:\nConfirm and purchase\n\nAnswering:\n{answer}"),
+    ]);
+    assert_eq!((after[3].1, after[3].2), (Some(order), T0 + 40));
+    assert_eq!((found(&db, "hides"), found(&db, "mechanical"), found(&db, "purchase")), (0, 0, 1));
+
+    let none = repair::run(&mut db, Some(&mut backup), now, &options(false)).unwrap().bots["Leon"].clone();
+    assert_eq!((none.unanswered_stored, none.cleaned, none.context_added), (0, 0, 0));
+    assert_eq!(episodes(&db), after, "a second run changes nothing");
+    assert_eq!(repair::undo(&mut db, &backup, &options(false)).unwrap(), (3, 1));
+    assert_eq!(episodes(&db), before);
+}
+
 #[test]
 fn the_model_is_loaded_ahead_but_not_hammered() {
     let min = 60_000;

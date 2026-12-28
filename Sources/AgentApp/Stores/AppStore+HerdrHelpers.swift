@@ -142,11 +142,14 @@ struct HerdrAgentPresence: Equatable {
     let session: HerdrClient.AgentRef?
     let vaultSessionStale: Bool?
     let isActive: Bool
+    /// At a turn in its own session or in a group's. Unlike `isActive`, not while it starts or waits at a prompt.
+    var isInTurn: Bool
     var steerableSession: WorkspaceSteerTarget? = nil
     let usage: HerdrClient.SessionUsage?
     let template: String?
     let program: String?
     let nextTemplate: String?
+    let backgroundCommands: [HerdrClient.BackgroundCommand]
 
     init(server: HerdrServer, agent: HerdrClient.Agent?, program: String? = nil, nextTemplate: String? = nil) {
         self.server = server
@@ -156,6 +159,9 @@ struct HerdrAgentPresence: Equatable {
         template = agent?.template
         self.program = program
         self.nextTemplate = nextTemplate
+        // Apart from `isActive`: a command that runs on is not the bot's work.
+        backgroundCommands = agent?.isLive == true ? agent?.backgroundCommands ?? [] : []
+        isInTurn = agent?.isInTurn == true
         isActive = agent?.isStarting == true || agent?.isInTurn == true || agent?.status?.state == "blocked"
     }
 
@@ -165,9 +171,11 @@ struct HerdrAgentPresence: Equatable {
             && vaultSessionStale == other.vaultSessionStale
             && steerableSession == other.steerableSession
             && isActive == other.isActive
+            && isInTurn == other.isInTurn
             && template == other.template
             && program == other.program
             && nextTemplate == other.nextTemplate
+            && backgroundCommands == other.backgroundCommands
     }
 
     /// True when two presence snapshots are identical except possibly for `server` auto-populating `directAddress`.
@@ -233,12 +241,37 @@ extension AppStore {
         return (helpersWorking, unansweredDirect)
     }
 
+    /// The bots and helpers that work on `server` now. A bot counts for a turn of its own, not for a script it left
+    /// running or for its helpers. The helpers are the ones Details lists, each once. Nil until the server was read:
+    /// that is not the same as nobody working. A view that asks is drawn again when the answer may have changed.
+    func workingAgents(on server: HerdrServer) -> WorkingAgentCounts? {
+        let _ = (herdrPolling.fleet.presenceRevision, herdrPolling.fleet.helpersRevision, herdrPolling.quotas.serverRevision)
+        let roster = helperRosters[server.id]
+        let bots = herdrBots(on: server).filter { !$0.isReadOnlyArchive }
+        let botIDs = Set(bots.map(\.id))
+        var helpers: Set<LiveTerminal.Source> = []
+        for (parent, listing) in herdrHelpers where botIDs.contains(parent.botID) {
+            let working = workingHelpers(of: parent)
+            helpers.formUnion(working.helpers.map { LiveTerminal.Source.agent($0.ref) })
+            helpers.formUnion(working.threads.map { LiveTerminal(thread: $0, owner: listing.parent, core: listing.core).id })
+        }
+        let counts = WorkingAgentCounts(bots: bots.count(where: { herdrPresence(for: $0)?.isInTurn == true }), helpers: helpers.count)
+        return counts.total > 0 || (roster != nil && roster != .unavailable) ? counts : nil
+    }
+
     func activeCodingBotIDs() -> Set<UUID> { activeCodingBotSets().helpersWorking }
 
     /// A helper of the bot works now, as Details lists it. Its own agent does not count: that is the bot itself.
     func hasWorkingHelper(_ bot: Bot) -> Bool {
         guard bot.backend == .herdr, !bot.isReadOnlyArchive else { return false }
         return activeCodingBotSets().helpersWorking.contains(bot.id)
+    }
+
+    /// The shell commands the bot has running in the background, for its rows in the sidebar only: neither
+    /// `hasWorkingHelper` nor `hasActiveCodingAgent` counts them.
+    func backgroundCommands(of bot: Bot) -> [HerdrClient.BackgroundCommand] {
+        guard bot.backend == .herdr, !bot.isReadOnlyArchive else { return [] }
+        return herdrPresence(for: bot)?.backgroundCommands ?? []
     }
 
     /// The bot's own agent or a helper of it works, with or without an answer that runs in this app.
@@ -668,6 +701,7 @@ extension AppStore {
                 )
             }
             let direct = workspace.flatMap { client?.liveAgent(named: bot.herdrAgentName, in: $0) }
+            let names = groupHelperParents(of: bot)
             if let workspace, HerdrAgentPresence.matchesAfterAutoPopulate(previousPresence[bot.id], herdrAgentPresence[bot.id]) {
                 let nextTemplate = herdrTemplate(for: bot)
                 let template: HerdrClient.Template?
@@ -677,6 +711,10 @@ extension AppStore {
                     template = HerdrAgentReading.template(own: nextTemplate, shared: nil, in: usableTemplates).template
                 }
                 presence[bot.id] = HerdrAgentPresence(server: activeServer, agent: direct, program: template?.programName, nextTemplate: nextTemplate)
+                let groupSessions = Set(names.keys.compactMap(\.groupRuntime))
+                if workspace.agents.contains(where: { $0.isLive && $0.parent == nil && $0.isInTurn && groupSessions.contains($0.name) }) {
+                    presence[bot.id]?.isInTurn = true
+                }
                 if workspace.currentTurnSteer == true, workspace.taskStatuses != nil, let direct, direct.isLive, direct.opencodeApi != true {
                     if let task = direct.activeHumanTask {
                         presence[bot.id]?.steerableSession = WorkspaceSteerTarget(session: direct.ref, task: task)
@@ -692,7 +730,6 @@ extension AppStore {
                 }
                 readiness[bot.id] = .some(HerdrAgentReadiness(direct, in: workspace))
             }
-            let names = groupHelperParents(of: bot)
             groupNames.merge(names) { _, new in new }
             for parent in [HerdrHelperParent(botID: bot.id)] + Array(names.keys) {
                 if let name = parent.groupRuntime {
