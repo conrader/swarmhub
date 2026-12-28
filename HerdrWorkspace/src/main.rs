@@ -3433,10 +3433,7 @@ const HOLDER_UNSTRUCTURED: &str = "This session runs in the session holder witho
 /// The agent that a person's message or steer is for, from the backend that runs it. A holder session is reached
 /// only through its structured turn transport. The text for any other one would go to Core, which does not know the
 /// terminal, so it is refused here, before anything is recorded or staged.
-async fn messaged_agent(w: &Workspace, id: &str, created: u64) -> Result<core::Terminal, ApiError> {
-    if !sessions::is_holder_session(&w.history, id, created).await {
-        return Ok(w.core.agent(id, created).await?);
-    }
+async fn holder_messaged_agent(w: &Workspace, id: &str, created: u64) -> Result<core::Terminal, ApiError> {
     let agent = tokio::time::timeout(
         HOLDER_LOOKUP_TIMEOUT,
         sessions::holder_for(&w.history).get(id, created),
@@ -3452,6 +3449,13 @@ async fn messaged_agent(w: &Workspace, id: &str, created: u64) -> Result<core::T
         return Err(ApiError::Conflict(HOLDER_UNSTRUCTURED));
     }
     Ok(agent)
+}
+
+async fn messaged_agent(w: &Workspace, id: &str, created: u64) -> Result<core::Terminal, ApiError> {
+    if !sessions::is_holder_session(&w.history, id, created).await {
+        return Ok(w.core.agent(id, created).await?);
+    }
+    holder_messaged_agent(w, id, created).await
 }
 
 async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, text: &str, files: &[groups::Upload]) -> Result<String, ApiError> {
@@ -3894,6 +3898,7 @@ async fn steer_once(
         return Err(ApiError::Conflict("The selected workspace cannot receive this follow-up."));
     }
     let agent = messaged_agent(&w, &address, created).await?;
+    let was_holder = agent.is_holder();
     let key = agent.launch_key().ok_or(ApiError::Conflict("No steerable session."))?;
     validate_steer_target(&w, &agent, &hello.core.id, key, body.expected_human_task)?;
     let reviewed = bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
@@ -3934,7 +3939,12 @@ async fn steer_once(
     // Staging, runtime discovery and the gate wait can all outlive the intended turn.
     // Keep the gate through dispatch, including socket-based Codex steers.
     let _turn = task_turn(&w, &address, created).await;
-    let agent = match messaged_agent(&w, &address, created).await {
+    let refreshed = if was_holder {
+        holder_messaged_agent(&w, &address, created).await
+    } else {
+        messaged_agent(&w, &address, created).await
+    };
+    let agent = match refreshed {
         Err(ApiError::Core(Failure::Missing)) => return Err(ApiError::Conflict("The intended turn is no longer available.")),
         result => result?,
     };
