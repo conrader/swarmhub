@@ -3,7 +3,7 @@
 //! delivers (`only`), tells that one bot. In `beside` the present delivery is untouched and nobody is told.
 
 use super::classify::{
-    self, Message, family, has_any_phrase, has_phrase, may_be_code, phrases, sender_is, shared_address, tidy,
+    self, Message, family, has_any_phrase, has_phrase, phrases, sender_is, shared_address, tidy,
 };
 use super::*;
 use crate::bots::rules::{About, Post, entry as notice, post};
@@ -205,7 +205,7 @@ fn post_message(
             params![event, item, entry, disposition],
         )
     };
-    if may_be_code(&message.text) || classify::sign_in_link(&message.link) {
+    if message.may_be_code() {
         record(None, "code")?;
         return Ok(false);
     }
@@ -684,6 +684,22 @@ fn wait_fits(wait: &BoardWait, message: &Message, shared: bool) -> bool {
         && (wait.topic.is_empty() || has_phrase(&message.text, &wait.topic))
 }
 
+/// Hides the entry when its message is private. Every entry goes through this, also one that a bot posted by hand
+/// while the board is off. `inbound`: the server took the message in.
+pub(super) fn protect(ctx: &Ctx<'_>, entry: i64, message: &Message, inbound: bool) -> rusqlite::Result<()> {
+    if is_private(message, &note_fits(ctx, entry, message)?, inbound) {
+        hide(ctx, entry)?;
+    }
+    if detect_disallowed_content(&message.text).is_some() {
+        // A card or account number: even its owner reads it in the original, not here.
+        ctx.db.execute(
+            "UPDATE bot_board_meta SET subject='',summary='Withheld: it contains a card or bank account number.' WHERE entry=?1",
+            [entry],
+        )?;
+    }
+    Ok(())
+}
+
 /// Reserves the entry for its match, or names one to three bots that may know it, and says so when it is live.
 /// `owner` has the trigger that brought the message; `None` for an entry a bot posted by hand.
 pub(super) fn settle(
@@ -693,18 +709,9 @@ pub(super) fn settle(
     owner: Option<&str>,
     quiet: bool,
 ) -> rusqlite::Result<()> {
-    if is_private(message, &note_fits(ctx, entry, message)?, owner.is_some()) {
-        hide(ctx, entry)?;
-    }
+    protect(ctx, entry, message, owner.is_some())?;
     // After that: who may have a private entry depends on it.
     let matched = find_match(ctx, entry, message)?;
-    if detect_disallowed_content(&message.text).is_some() {
-        // A card or account number: even its owner reads it in the original, not here.
-        ctx.db.execute(
-            "UPDATE bot_board_meta SET subject='',summary='Withheld: it contains a card or bank account number.' WHERE entry=?1",
-            [entry],
-        )?;
-    }
     if apply(ctx, entry, &matched, quiet)? {
         return Ok(());
     }

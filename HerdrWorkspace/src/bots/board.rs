@@ -35,6 +35,8 @@ pub(crate) const MAX_BOT_NAME_CHARS: usize = 64;
 pub(crate) const MAX_REASON_CHARS: usize = 240;
 pub(crate) const MAX_WAIT_TOPIC_CHARS: usize = 200;
 
+const CODE_REFUSED: &str = "Board content rejected: it looks like a login code, a sign-in link or a password reset. These never go on the board, whatever its mode, and nothing was stored. Pass it directly to its owner. If it is none of these, describe it without the number or the link.";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PostRequest {
@@ -585,7 +587,8 @@ fn validate_field(
     Ok(trimmed)
 }
 
-/// Inserts a new board entry and its initial `posted` history item.
+/// Inserts a new board entry and its initial `posted` history item. A code or a sign-in link is refused and a private
+/// matter is hidden in every mode: `off` only means that the board takes no inbound messages and matches nobody.
 pub(crate) fn post_entry(
     ctx: &Ctx<'_>,
     bot: &Bot,
@@ -656,6 +659,9 @@ pub(crate) fn post_entry(
         link,
         ..classify::Message::default()
     };
+    if message.may_be_code() {
+        return Ok(Err(CODE_REFUSED.to_owned()));
+    }
     // Only an entry the board delivers makes a second post pointless; beside the present delivery both stay.
     if !message.message_ref.is_empty() {
         let posted: Option<i64> = ctx
@@ -678,7 +684,9 @@ pub(crate) fn post_entry(
     record_history(ctx.db, id, "posted", &bot.id, &bot.name, urgency, ctx.now)?;
     let entry = view(ctx.db, id, Viewer::Person)?.expect("inserted board entry exists");
     let matches = find_matching_waits(ctx.db, &entry, ctx.now)?;
-    if mode != inbound::Mode::Off {
+    if mode == inbound::Mode::Off {
+        inbound::protect(ctx, id, &message, false)?;
+    } else {
         inbound::settle(ctx, id, &message, None, false)?;
     }
     let entry = view(ctx.db, id, Viewer::Bot(&bot.id))?.expect("inserted board entry exists");

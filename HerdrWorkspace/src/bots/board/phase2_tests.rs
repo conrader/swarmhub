@@ -1489,3 +1489,119 @@ fn an_entry_that_turns_out_private_leaves_a_bot_that_may_not_read_it() {
     closed_to_others(&fleet, &entry, "Monday");
     assert!(fleet.outbox("Alpha").iter().all(|row| row.1 == "dropped"));
 }
+
+// ---- What a bot posts by hand.
+
+fn by_hand(subject: &str, summary: &str, link: &str) -> PostRequest {
+    PostRequest {
+        channel: "email".into(), account: "ops@example.test".into(), message_ref: "hand-1".into(), thread_id: "hand-thread".into(),
+        sender: "Ana <ana@shop.test>".into(), subject: subject.into(), summary: summary.into(), link: link.into(),
+        urgency: "normal".into(), suggested_bots: vec!["Alpha".into()], private: false,
+    }
+}
+
+impl Fleet {
+    /// Sorter posts it; the entry as the person sees it.
+    fn post_by_hand(&self, now: i64, request: &PostRequest) -> Result<BoardEntry, String> {
+        let sorter = testing::bot(&self.history, "Sorter");
+        let id = at(&self.history, now, |ctx| post_entry(ctx, &sorter, request))?.0.id;
+        Ok(view(&self.history.db().unwrap(), id, Viewer::Person).unwrap().unwrap())
+    }
+}
+
+#[test]
+fn a_code_or_sign_in_link_posted_by_hand_is_refused_in_every_mode() {
+    for wanted in [Mode::Off, Mode::Beside, Mode::Only] {
+        let fleet = fleet(wanted);
+        assert_eq!(mode(&fleet.history.db().unwrap()).unwrap(), wanted);
+        for (subject, summary, link) in [
+            // In the summary.
+            ("Hello", "Your verification code is 482913", ""), ("Hello", "Use 482913 to continue", ""), ("", "482 913", ""),
+            ("Hello", "Kod weryfikacyjny: 1234", ""), ("Hello", "482913 - nie podawaj nikomu", ""), ("Hello", "Hasło jednorazowe 5521", ""),
+            // In the subject, or only the two together say it.
+            ("Use 482913 to continue", "A mail from the shop", ""), ("Your login code", "482913", ""), ("Sign in", "Number 482913", ""),
+            // A link that signs in, in the text or beside it.
+            ("Hello", "Your magic link: https://app.test/m/b", ""), ("Hello", "Finish logging in: https://app.test/a/b", ""),
+            ("Reset your password", "https://app.test/r/b", ""), ("Hello", "Your page is ready", "https://app.test/enter?token=abcdef123"),
+            ("Hello", "Your page is ready", "https://app.test/magic-link/abcdef123"),
+        ] {
+            let why = fleet.post_by_hand(T0, &by_hand(subject, summary, link)).unwrap_err();
+            assert!(why.contains("Board content rejected"), "{wanted:?} {subject} {summary} {link}: {why}");
+            for secret in ["482913", "482 913", "1234", "5521", "app.test"] {
+                assert!(!why.contains(secret), "{why}");
+            }
+            for table in ["entries", "meta", "history", "marks", "refs", "fits", "sources", "inbound", "notices"] {
+                assert_eq!(fleet.count(&format!("SELECT count(*) FROM bot_board_{table}")), 0, "{wanted:?} {table}: {summary}");
+            }
+            assert_eq!(fleet.count("SELECT count(*) FROM bot_outbox"), 0, "{wanted:?}: {summary}");
+        }
+        // Ordinary work with a number and a link goes on.
+        let entry = fleet.post_by_hand(T0 + 1, &by_hand("Shipped", "Order AB-10020 shipped", "https://shop.test/orders/10020")).unwrap();
+        assert_eq!((entry.summary.as_str(), entry.private), ("Order AB-10020 shipped", false), "{wanted:?}");
+    }
+}
+
+#[test]
+fn a_private_matter_posted_by_hand_is_hidden_from_other_bots_in_every_mode() {
+    for wanted in [Mode::Off, Mode::Beside, Mode::Only] {
+        let fleet = fleet(wanted);
+        for (index, text) in [
+            "Moja babcia jest w szpitalu", "Your salary is late", "Zaległe alimenty za marzec", "Spisał testament",
+            "Kasia jest na L4 do piątku", "Przysłał zwolnienie lekarskie", "Rozwód w maju", "Rozwod w maju",
+        ].into_iter().enumerate() {
+            let now = T0 + 10 * index as i64;
+            // Sorter did not say that it is private. In the summary, then in the subject.
+            for (subject, summary) in [("Hello", text), (text, "Please read")] {
+                let entry = fleet.post_by_hand(now, &by_hand(subject, summary, "")).unwrap();
+                assert_eq!((entry.subject.as_str(), entry.summary.as_str()), (subject, summary), "{wanted:?}");
+                closed_to_others(&fleet, &entry, text);
+                // To suggest Alpha is no permission, and nothing about it is typed to anybody.
+                assert!(["Alpha", "Beta"].iter().all(|bot| fleet.outbox(bot).iter().all(|row| !row.2.contains(text))), "{wanted:?} {text}");
+                // The bot that posted it may take it, and then reads it.
+                let claimed = fleet.claim(T0 + HOUR, "Sorter", entry.id).unwrap();
+                assert_eq!((claimed.redacted, claimed.summary.as_str()), (false, summary), "{wanted:?}");
+                closed_to_others_once_claimed(&fleet, entry.id, text);
+            }
+        }
+        // Work stays open to all.
+        let work = fleet.post_by_hand(T0 + 500, &by_hand("Samples", "Who has the lamp samples?", "")).unwrap();
+        assert!(!work.private, "{wanted:?}");
+        let seen = view(&fleet.history.db().unwrap(), work.id, Viewer::Bot("beta-id")).unwrap().unwrap();
+        assert_eq!((seen.redacted, seen.summary.as_str()), (false, "Who has the lamp samples?"), "{wanted:?}");
+        // A route that calls the conversation private counts too, whatever the text says.
+        fleet.route(RouteRequest { thread_id: "hand-thread".into(), bot: "Alpha".into(), private: Some(true), ..Default::default() }).unwrap();
+        let routed = fleet.post_by_hand(T0 + 501, &by_hand("Samples", "Who has the lamp samples?", "")).unwrap();
+        assert!(routed.private, "{wanted:?}");
+        assert!(view(&fleet.history.db().unwrap(), routed.id, Viewer::Bot("beta-id")).unwrap().unwrap().redacted, "{wanted:?}");
+    }
+}
+
+fn closed_to_others_once_claimed(fleet: &Fleet, id: i64, text: &str) {
+    for bot in ["alpha-id", "beta-id"] {
+        let detail = get_entry_with_history(&fleet.history.db().unwrap(), id, Viewer::Bot(bot)).unwrap().unwrap();
+        assert!(detail.entry.redacted && !serde_json::to_string(&detail).unwrap().contains(text), "{bot}: {text}");
+    }
+}
+
+#[test]
+fn alimony_wills_sick_leave_and_divorce_are_private_in_polish_and_their_lookalikes_are_work() {
+    for text in [
+        "Zaległe alimenty", "Pozew o podwyższenie alimentów", "Nie płaci alimentow", "Sprawa alimentacyjna w toku",
+        "Testament do podpisu", "Spisał testament", "Testament to ważna sprawa", "Odczytanie testamentu w piątek", "Zapis testamentowy",
+        "Kasia jest na L4 do piątku", "Ania ma L4", "Jan idzie na długim L4", "na l4 od wczoraj", "Wzięła L4", "L4 od poniedziałku",
+        "L4 do 14.03", "L4 do 3 marca", "L4 na 5 dni", "Trzeci tydzień L4", "Nieobecność: L4", "Jest na\nL4",
+        "Przysłał zwolnienie lekarskie", "ZWOLNIENIE LEKARSKIE", "Rozwód w maju", "Rozwod w maju", "ROZWÓD", "Sprawa rozwodowa",
+        "Są po rozwodzie", "Rozwiedli się w maju", "Jest rozwiedziona", "Chcą się rozwieść",
+    ] {
+        assert!(classify::looks_private(text), "{text}");
+    }
+    for text in [
+        "L4 load balancer is down", "The NVIDIA L4 card is out of stock", "Regał L4 w magazynie", "Model L4-200 is ready",
+        "Lampy L4 i L5 gotowe do wysyłki", "Moduł L4 od dostawcy", "Element L4 do 200 kg",
+        "This launch is a testament to the team's work", "A real testament to good engineering", "It's testament to our quality",
+        "Alimentation 12V pour la lampe", "Alimentación LED 24V", "Rozwieźć paczki jutro", "Rozwiązanie problemu z dostawą",
+        "Rozwój produktu idzie dobrze", "Rozwijamy nową lampę", "Testy lampy zakończone",
+    ] {
+        assert!(!classify::looks_private(text), "{text}");
+    }
+}
