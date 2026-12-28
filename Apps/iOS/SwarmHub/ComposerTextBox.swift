@@ -31,7 +31,16 @@ struct ComposerTextBox: UIViewRepresentable {
         context.coordinator.box = box
         box.view = view
         view.prompt = placeholder
-        if view.isEditable != context.environment.isEnabled { view.isEditable = context.environment.isEnabled }
+        if view.isEditable != context.environment.isEnabled {
+            let disabling = !context.environment.isEnabled
+            context.coordinator.inViewUpdate = true
+            view.isEditable = context.environment.isEnabled
+            context.coordinator.inViewUpdate = false
+            if disabling {
+                let target = box
+                Task { @MainActor in target.endMention() }
+            }
+        }
         // Only a change made outside the box is written to it. Writing on every pass would break a composition.
         if text != view.shown { view.show(text) }
     }
@@ -44,23 +53,33 @@ struct ComposerTextBox: UIViewRepresentable {
     @MainActor final class Coordinator: NSObject, UITextViewDelegate {
         var text: Binding<String>?
         var box: ComposerBox?
+        var inViewUpdate = false
 
         func textViewDidChange(_ textView: UITextView) {
             guard let view = textView as? ComposerTextView else { return }
             if view.acceptChange(), text?.wrappedValue != view.shown { text?.wrappedValue = view.shown }
-            box?.readMention()
+            if !inViewUpdate { box?.readMention() }
         }
 
-        func textViewDidChangeSelection(_ textView: UITextView) { box?.readMention() }
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            if !inViewUpdate { box?.readMention() }
+        }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
             #if DEBUG
             (textView as? ComposerTextView)?.openCompositionForUITest()
             #endif
-            box?.readMention()
+            if !inViewUpdate { box?.readMention() }
         }
 
-        func textViewDidEndEditing(_ textView: UITextView) { box?.endMention() }
+        func textViewDidEndEditing(_ textView: UITextView) {
+            if inViewUpdate {
+                let target = box
+                Task { @MainActor in target?.endMention() }
+            } else {
+                box?.endMention()
+            }
+        }
     }
 }
 
@@ -84,7 +103,7 @@ struct ComposerTextBox: UIViewRepresentable {
 
     /// Writes `@name ` in place of the mention being typed. The keyboard stays open.
     func completeMention(with name: String) {
-        guard let view, let typed = view.typedMention else { return }
+        guard let view, view.isEditable, let typed = view.typedMention else { return }
         view.complete(typed, with: name)
         // A longer name can begin with the chosen one. The choice is made, so nothing more is offered for it.
         endMention()
@@ -92,6 +111,10 @@ struct ComposerTextBox: UIViewRepresentable {
 
     fileprivate func readMention() {
         guard let view, !view.writing else { return }
+        guard view.isFirstResponder, view.isEditable else {
+            endMention()
+            return
+        }
         let typed = view.typedMention
         if mention != typed { mention = typed }
     }
