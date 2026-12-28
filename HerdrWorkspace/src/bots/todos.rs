@@ -2882,7 +2882,7 @@ fn sweep_failed_helpers(db: &Connection, now_ms: i64) -> rusqlite::Result<usize>
     for (id, bot, launch, detail, updated_ms, completed_ms, parent_id) in candidates {
         // 0 is no launch, so only the detail counts then.
         let verdict = stored_helper_review_verdict(db, launch.unwrap_or(0), detail.as_deref())?;
-        if verdict == Some(ReviewVerdict::Fail) {
+        if matches!(verdict, Some(ReviewVerdict::Concerns | ReviewVerdict::Fail)) {
             continue;
         }
         let why = detail.as_deref().map(str::trim).filter(|why| !why.is_empty()).unwrap_or("no reason recorded");
@@ -2912,9 +2912,10 @@ fn sweep_failed_helpers(db: &Connection, now_ms: i64) -> rusqlite::Result<usize>
 fn move_idle_review_findings(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
     let candidates = db
         .prepare_cached(
-            "SELECT t.id, t.bot, t.title, t.helper_launch, coalesce(t.helper_name, '?'), t.detail, t.updated_ms,
+            "SELECT t.id, t.bot, t.title, t.helper_launch, coalesce(t.helper_name, '?'), t.detail, t.updated_ms, t.completed_ms,
                     (SELECT c.review_name FROM helper_review_chains c
-                     WHERE c.source_launch = t.helper_launch AND c.state = 'completed')
+                     WHERE c.source_launch = t.helper_launch AND c.state = 'completed'
+                     ORDER BY c.id DESC LIMIT 1)
              FROM bot_todos t JOIN journal j ON j.id = t.helper_launch
              WHERE t.source = 'helper' AND t.status = 'in_progress' AND t.updated_ms <= ?1
                AND NOT EXISTS (SELECT 1 FROM helper_review_chains c
@@ -2936,12 +2937,13 @@ fn move_idle_review_findings(db: &Connection, now_ms: i64) -> rusqlite::Result<u
                 r.get::<_, String>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, i64>(6)?,
-                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut moved = 0;
-    for (id, bot, title, launch, helper, detail, updated_ms, review) in candidates {
+    for (id, bot, title, launch, helper, detail, updated_ms, completed_ms, review) in candidates {
         let Some(verdict @ (ReviewVerdict::Concerns | ReviewVerdict::Fail)) =
             stored_helper_review_verdict(db, launch, detail.as_deref())?
         else {
@@ -2950,9 +2952,12 @@ fn move_idle_review_findings(db: &Connection, now_ms: i64) -> rusqlite::Result<u
         let findings = reopen_detail_for_verdict(verdict, detail.as_deref());
         let item = PlanItem {
             title: collapse_line(&format!("Settle the review findings: {title}"), TITLE_MAX_CHARS),
-            detail: Some(format!(
-                "From helper {helper} (#todo-{id}). Read them with `swarmhub-herdr helper read {}`; fix and verify, or dismiss with the reason. {findings}",
-                review.as_deref().unwrap_or(&helper)
+            detail: Some(collapse_line(
+                &format!(
+                    "From helper {helper} (#todo-{id}). Read them with `swarmhub-herdr helper read {}`; fix and verify, or dismiss with the reason. {findings}",
+                    review.as_deref().unwrap_or(&helper)
+                ),
+                DETAIL_MAX_CHARS,
             )),
             ..PlanItem::default()
         };
@@ -2965,8 +2970,8 @@ fn move_idle_review_findings(db: &Connection, now_ms: i64) -> rusqlite::Result<u
             "INSERT OR IGNORE INTO bot_todo_status_cleanups (
                  todo_id, batch, prev_status, new_status, prev_detail,
                  prev_updated_ms, prev_completed_ms, reason, cleaned_ms
-             ) VALUES (?1, ?2, 'in_progress', 'dismissed', ?3, ?4, NULL, ?5, ?6)",
-            params![id, SWEEP_FINDINGS_BATCH, detail, updated_ms, format!("moved to #todo-{}", added.id), now_ms],
+             ) VALUES (?1, ?2, 'in_progress', 'dismissed', ?3, ?4, ?5, ?6, ?7)",
+            params![id, SWEEP_FINDINGS_BATCH, detail, updated_ms, completed_ms, format!("moved to #todo-{}", added.id), now_ms],
         )?;
         moved += db.execute(
             "UPDATE bot_todos SET status = 'dismissed', detail = ?2, updated_ms = ?3 WHERE id = ?1",
@@ -5068,8 +5073,11 @@ fn available(db: &Connection, bot: &str, own: Option<i64>, now: i64, requested: 
                WHERE p.agent=b.agent_name AND p.launch_key IS NOT NULL AND j.state!='not_sent'
                  AND NOT EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=j.id
                      AND m.status IN ('done','dismissed','failed','in_review'))
-                 AND (j.at_ms>?4 OR EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=j.id
-                     AND m.status IN ('queued','in_progress')))
+                 AND (coalesce((SELECT max(s.at_ms) FROM journal s
+                         WHERE s.core_id=j.core_id AND s.address=j.address AND s.created_ms=j.created_ms
+                           AND s.kind='task' AND s.state!='not_sent'),j.at_ms)>?4
+                     OR EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=j.id
+                         AND m.status IN ('queued','in_progress')))
                  AND NOT EXISTS (SELECT 1 FROM helper_replies r WHERE r.reply_for=j.launch_key
                      AND r.id>j.id AND r.boundary>=coalesce((SELECT max(s.id) FROM journal s
                          WHERE s.core_id=j.core_id AND s.address=j.address AND s.created_ms=j.created_ms
