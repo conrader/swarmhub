@@ -97,6 +97,42 @@ import Testing
     #expect(withDisclosure == whole)
 }
 
+/// A bot with helpers is its own row and one row for each helper under it. In 0.8.258 the first helper stood on the
+/// bot's row, and the line beside the helpers ran through the bot's face (#todo-6659).
+@MainActor @Test func helpersStandUnderTheirBotAndNeverOnIt() async throws {
+    let fixture = ServerFixture { _ in (404, [:]) }, store = fixture.store
+    store.launchWorkEnabled = false
+    let research = Bot(name: "Research", backend: .herdr), hub = Bot(name: "Hub", backend: .herdr)
+    store.bots = [research, hub]
+    store.selectedBot = nil
+    func helpers(_ names: [String], parent: String) -> HerdrClient.Helpers {
+        .init(core: "c", parent: .init(address: parent, createdMs: 1), helpers: names.enumerated().map { index, name in
+            .init(address: "\(parent)-\(index)", createdMs: UInt64(index + 2), name: name, state: "live", status: .init(state: "working"))
+        })
+    }
+    store.herdrHelpers[research.id] = helpers(["grants", "treasury", "policy"], parent: "t1")
+    store.herdrHelpers[hub.id] = helpers(["audit"], parent: "t2")
+    let size = CGSize(width: SidebarMetrics.width.ideal, height: 900)
+    let view = SidebarView(selection: .constant(nil)).frame(width: size.width, height: size.height)
+    try await withAccessibleBlock(view, fixture: fixture, size: size) { host in
+        @MainActor func frame(_ name: String) throws -> CGRect { try #require(element(name, in: host)?.accessibilityFrame?(), "\(name)") }
+        try await waitUntil(timeout: .seconds(5)) { element("Helper audit, Working", in: host) != nil && element("Helper policy, Working", in: host) != nil }
+        for (bot, names) in [("Research", ["grants", "treasury", "policy"]), ("Hub", ["audit"])] {
+            var above = try frame("sidebar.bot." + bot)
+            // The frames are those of whole rows, not of their letters.
+            #expect(above.height >= SidebarMetrics.rowHeight - 0.5)
+            for name in names {
+                let row = try frame("Helper \(name), Working")
+                // Screen coordinates: up is larger.
+                #expect(row.maxY <= above.minY + 0.5, "\(name) \(row) stands under \(above)")
+                #expect(above.minY - row.maxY < 8, "\(name) follows directly")
+                #expect(row.height >= HerdrHelperRow.height - 0.5)
+                above = row
+            }
+        }
+    }
+}
+
 /// The sidebar with nothing organised, then with pins, two sections and a fold, rendered offscreen for review and
 /// written to `$TMPDIR/AgentAppSnapshots-sidebar/`. Synthetic bots only.
 @MainActor @Test func theOrganisedSidebarRenders() async throws {

@@ -137,7 +137,10 @@ struct RowTravel: ViewModifier {
     func body(content: Content) -> some View {
         // Hidden chats stand in no place and stay where they are.
         if place == nil { content } else {
-            content.matchedGeometryEffect(id: Self.key(id, place: place, reduceMotion: reduceMotion), in: namespace, properties: .position, anchor: .top)
+            // A bot with helpers is two views, its row and the helpers under it. Without a stack each of them would get
+            // the effect, and with one id both would stand at the same top: the helpers over the bot's own row.
+            VStack(alignment: .leading, spacing: 0) { content }
+                .matchedGeometryEffect(id: Self.key(id, place: place, reduceMotion: reduceMotion), in: namespace, properties: .position, anchor: .top)
                 .transition(reduceMotion ? AnyTransition.opacity.animation(Motion.fade.animation) : AnyTransition.opacity)
         }
     }
