@@ -1,11 +1,5 @@
 import Foundation
-#if canImport(AppKit)
-import AppKit
-#endif
-#if canImport(CoreImage)
-import CoreImage
-import CoreImage.CIFilterBuiltins
-#endif
+import SwarmHubCore
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -91,6 +85,8 @@ enum HerdrWhatsApp {
         var isPairing: Bool { status == "pairing" }
         var isConnected: Bool { status == "connected" }
         var isReconnecting: Bool { status == "reconnecting" }
+        /// The phone unlinked a bot's own number. Its history and contacts wait for a new link.
+        var needsRelink: Bool { status == WhatsAppAccount.relinkRequiredStatus }
         var isUnlinked: Bool { jid == nil && phoneNumber == nil }
         var canPause: Bool { isConnected || isReconnecting || isPairing }
 
@@ -99,6 +95,7 @@ enum HerdrWhatsApp {
             case "connected": "Connected"
             case "pairing": "Scan QR"
             case "reconnecting": "Reconnecting"
+            case WhatsAppAccount.relinkRequiredStatus: L10n.tr("Link again needed")
             case "logged_out": lastError == nil ? "Unlinked" : "Retired"
             default: "Disconnected"
             }
@@ -135,46 +132,23 @@ enum HerdrWhatsApp {
         let remoteUnlinked: Bool?
         let lastError: String?
     }
-
-    #if canImport(AppKit) && canImport(CoreImage)
-    /// Generates a crisp nearest-neighbor QR code NSImage from a WhatsApp pairing payload.
-    static func qrImage(from payload: String, scale: CGFloat = 10) -> NSImage? {
-        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(trimmed.utf8)
-        filter.correctionLevel = "M"
-        guard let base = filter.outputImage else { return nil }
-        let scaled = base.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let context = CIContext(options: [.useSoftwareRenderer: false])
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return NSImage(
-            cgImage: cgImage,
-            size: NSSize(width: scaled.extent.width / 2, height: scaled.extent.height / 2)
-        )
-    }
-    #endif
 }
 
 extension HerdrClient {
-    func whatsappAccounts() async throws -> HerdrWhatsApp.AccountsListing {
-        try await get("/api/integrations/whatsapp/accounts", timeout: 10)
+    /// WhatsApp numbers, linking and contacts through the client shared with the iPhone app.
+    var whatsappNumbers: SwarmHubIntegrationsClient<HerdrClient> {
+        SwarmHubIntegrationsClient(transport: self)
     }
 
-    func whatsappCreateAccount(
-        label: String,
-        ingestGroups: Bool = true,
-        selfChatDrafts: Bool = true
-    ) async throws -> HerdrWhatsApp.Account {
-        try await post(
-            "/api/integrations/whatsapp/accounts",
-            [
-                "label": label,
-                "ingest_groups": ingestGroups,
-                "self_chat_drafts": selfChatDrafts,
-            ],
-            timeout: 15
-        )
+    /// The accounts, and beside each the owner, policy and contacts that the shared views show. One answer, read
+    /// twice: the shared models name their keys themselves, so they must not go through `convertFromSnakeCase`.
+    func whatsappAccounts() async throws -> (listing: HerdrWhatsApp.AccountsListing, numbers: [String: WhatsAppAccount]) {
+        let response = try await execute(SwarmHubEndpoint(path: "/api/integrations/whatsapp/accounts", timeout: 10))
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let listing = try decoder.decode(HerdrWhatsApp.AccountsListing.self, from: response.data)
+        let numbers = try JSONDecoder().decode(WhatsAppAccountListing.self, from: response.data)
+        return (listing, Dictionary(numbers.accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }))
     }
 
     func whatsappQR(accountId: String) async throws -> HerdrWhatsApp.QrStatus {

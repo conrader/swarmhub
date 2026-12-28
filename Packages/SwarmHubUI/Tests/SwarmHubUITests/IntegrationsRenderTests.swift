@@ -15,8 +15,12 @@ private struct SampleTransport: SwarmHubHTTPTransport {
             {"id":"a1","email":"person@example.com","can_send":true,"last_error":"Google sign-in expired.","grants":[\(grants)]},
             {"id":"a2","email":"team@example.com","can_send":false,"enabled":false,"grants":[]}]}
             """
+        case let path where path.hasSuffix("/contacts"):
+            #"{"contacts":[{"id":"c1","phone":"48555666777","label":"Sample","may_wake":true,"may_send":true,"status":"request"},{"id":"c2","phone":"48555666778","label":"Second","may_wake":true,"may_send":false,"status":"approved"}]}"#
+        case let path where path.hasSuffix("/qr"):
+            #"{"account_id":"w1","status":"pairing","qr":"sample"}"#
         case let path where path.contains("/whatsapp/"):
-            #"{"bridge_ready":true,"bots":["Bot 1"],"accounts":[{"id":"w1","label":"Office","status":"connected","jid":"1","chat_count":4,"message_count":90,"grants":[]}]}"#
+            #"{"bridge_ready":true,"bots":["Bot 1"],"accounts":[{"id":"w1","label":"Office","status":"connected","jid":"1","chat_count":4,"message_count":90,"purpose":"bot","owner_bot_name":"Bot 1","contact_policy":"approved_only","contact_requests":1,"grants":[]}]}"#
         default:
             #"{"oauth_mode":"broker","vault_configured":true,"bots":[],"accounts":[]}"#
         }
@@ -48,6 +52,11 @@ private struct SampleTransport: SwarmHubHTTPTransport {
         }
     }
 
+    @Test func qrCodeNeedsAPayload() {
+        #expect((WhatsAppLinkView.qrImage("sample")?.width ?? 0) > 100)
+        #expect(WhatsAppLinkView.qrImage("  \n ") == nil)
+    }
+
     @Test func listDetailAndBotAccessRender() async throws {
         let model = IntegrationsViewModel(
             backend: SwarmHubIntegrationsClient(transport: SampleTransport()),
@@ -64,6 +73,19 @@ private struct SampleTransport: SwarmHubHTTPTransport {
                 MobileIntegrationDetailContent(
                     viewModel: model, provider: .gmail, accountID: "a1",
                     onReconnectGoogle: { _, _ in }, onManageBotAccess: { _ in })
+            }
+            try render("whatsapp-number-\(suffix)", height: 1700, dark: dark) {
+                MobileIntegrationDetailContent(
+                    viewModel: model, provider: .whatsapp, accountID: "w1",
+                    onReconnectGoogle: { _, _ in }, onManageBotAccess: { _ in })
+            }
+            try render("whatsapp-add-and-link-\(suffix)", height: 1100, dark: dark) {
+                VStack {
+                    WhatsAppAddNumberForm(
+                        bots: ["Bot 1", "Bot 2"], numbers: model.accounts(for: .whatsapp).compactMap(\.whatsApp),
+                        onCancel: {}, create: { _ in })
+                    WhatsAppLinkView(backend: SwarmHubIntegrationsClient(transport: SampleTransport()), accountID: "w1")
+                }
             }
             try render("integrations-bots-\(suffix)", height: 800, dark: dark) {
                 MobileBotAccessContent(viewModel: model, provider: .gmail, accountID: "a1")

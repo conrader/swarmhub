@@ -1,3 +1,5 @@
+import SwarmHubCore
+import SwarmHubUI
 import SwiftUI
 
 struct IntegrationsHubView: View {
@@ -14,6 +16,7 @@ struct IntegrationsHubView: View {
         if account?.line != nil { return "Remove LINE account?" }
         if account?.wechat != nil { return "Remove WeChat account?" }
         if account?.messenger != nil { return "Remove Messenger account?" }
+        if account?.whatsappNumber?.isBotOwned == true { return L10n.tr("Disconnect this bot’s WhatsApp number?") }
         guard let whatsapp = account?.whatsapp else { return "Disconnect account?" }
         return whatsapp.canPause ? "Disconnect account?" : "Log out WhatsApp account?"
     }
@@ -97,6 +100,7 @@ private struct IntegrationsHubContent: View {
     @State private var busy = false
     @State private var flow: ConnectFlow?
     @State private var showOAuthSetup = false
+    @State private var showWhatsAppConnect = false
     @State private var showTelegramConnect = false
     @State private var showLineConnect = false
     @State private var showWeChatConnect = false
@@ -330,6 +334,26 @@ private struct IntegrationsHubContent: View {
                 )
             }
         }
+        .sheet(isPresented: $showWhatsAppConnect) {
+            WhatsAppAddNumberForm(
+                bots: listings[.whatsapp]?.bots ?? [],
+                numbers: listings[.whatsapp]?.whatsappNumbers ?? [],
+                onCancel: { showWhatsAppConnect = false },
+                create: { request in
+                    let api = try client()
+                    let created = try await api.whatsappNumbers.createWhatsAppAccount(request)
+                    // The number exists now: a failed refresh must not offer to create it again.
+                    let refreshed = try? await api.integrationAccounts(.whatsapp)
+                    guard isCurrentServer else { return }
+                    if let refreshed { record(refreshed, for: .whatsapp) }
+                    notices[.whatsapp] = nil
+                    selected = .whatsapp
+                    flow = .pairing(accountID: created.id)
+                    showWhatsAppConnect = false
+                }
+            )
+            .frame(width: 480, height: 520)
+        }
         .sheet(isPresented: $showTelegramConnect) {
             let listing = listings[.telegram]
             TelegramConnectSheet(
@@ -457,8 +481,15 @@ private struct IntegrationsHubContent: View {
                         }
                     }
                 }
-                Button("Log Out & Remove", role: .destructive) {
-                    logoutWhatsApp(account.id)
+                if account.whatsappNumber?.isBotOwned == true {
+                    if !whatsapp.needsRelink {
+                        Button(L10n.tr("Unlink, keep history")) { logoutWhatsApp(account.id) }
+                    }
+                    Button(L10n.tr("Delete number and history"), role: .destructive) { deleteWhatsApp(account.id) }
+                } else {
+                    Button("Log Out & Remove", role: .destructive) {
+                        logoutWhatsApp(account.id)
+                    }
                 }
             } else {
                 Button("Disconnect", role: .destructive) {
@@ -478,6 +509,8 @@ private struct IntegrationsHubContent: View {
                 Text("Bots will lose access to \(account.name), and its stored credentials and synced messages will be removed from SwarmHub.")
             } else if account.messenger != nil {
                 Text("Bots will lose access to \(account.name), and its stored credentials and synced messages will be removed from SwarmHub.")
+            } else if account.whatsappNumber?.isBotOwned == true {
+                Text(L10n.tr("Unlinking keeps the history, contacts and settings, so you can link the number again. Deleting removes them for good."))
             } else if let whatsapp = account.whatsapp {
                 if whatsapp.canPause {
                     Text("Pause disconnects temporarily while keeping the linked session so you can reconnect without scanning a QR code. Log Out & Remove unlinks this device, deletes local credentials, and removes the session from SwarmHub.")
@@ -705,6 +738,13 @@ private struct IntegrationsHubContent: View {
                                 .padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(.primary.opacity(0.07), in: Capsule())
                         }
+                        if let owner = account.whatsappNumber?.ownerBotName {
+                            Label(L10n.tr("Belongs to %@", owner), systemImage: "person.crop.circle.badge.checkmark")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(AppColor.sky.opacity(0.12), in: Capsule())
+                                .foregroundStyle(AppColor.sky)
+                        }
                         if let scopeBadge = account.scopeBadge, !scopeBadge.isEmpty {
                             Text(scopeBadge)
                                 .font(.caption.weight(.semibold))
@@ -880,7 +920,7 @@ private struct IntegrationsHubContent: View {
                                 .textSelection(.enabled)
                         }
                     } else if let whatsapp = account.whatsapp {
-                        status(whatsapp.statusLabel, color: whatsapp.isConnected ? .green : .secondary)
+                        status(whatsapp.statusLabel, color: whatsapp.isConnected ? .green : (whatsapp.needsRelink ? .orange : .secondary))
                         if let error = whatsapp.lastError {
                             Text(error).font(.callout).foregroundStyle(.orange)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -942,6 +982,11 @@ private struct IntegrationsHubContent: View {
             if let whatsapp = account.whatsapp, !whatsapp.isLoggedOut {
                 whatsappSettings(whatsapp)
                     .disabled(working)
+                if let number = account.whatsappNumber, number.isBotOwned {
+                    botNumberSettings(number)
+                } else {
+                    WhatsAppCoverageNote()
+                }
             }
 
             if let telegram = account.telegram {
@@ -1277,7 +1322,11 @@ private struct IntegrationsHubContent: View {
                         }
                     }
                 } else if let whatsapp = account.whatsapp, !whatsapp.isConnected {
-                    Button(whatsapp.isUnlinked ? "Pair device" : "Reconnect") { connect(provider, reusing: whatsapp) }
+                    if whatsapp.needsRelink {
+                        Button(L10n.tr("Link again")) { connect(provider, reusing: whatsapp) }
+                    } else {
+                        Button(whatsapp.isUnlinked ? "Pair device" : "Reconnect") { connect(provider, reusing: whatsapp) }
+                    }
                 } else {
                     Button("Test") {
                         perform(provider) { client in
@@ -1311,6 +1360,8 @@ private struct IntegrationsHubContent: View {
                             Button("Remove", role: .destructive) {
                                 removeUnlinkedWhatsApp(whatsapp.id)
                             }
+                        } else if whatsapp.needsRelink {
+                            Button("Remove", role: .destructive) { disconnectCandidate = account }
                         } else if !whatsapp.canPause {
                             Button("Log Out", role: .destructive) { disconnectCandidate = account }
                         } else {
@@ -1406,6 +1457,30 @@ private struct IntegrationsHubContent: View {
                     _ = try await $0.whatsappUpdateAccount(accountId: account.id, selfChatDrafts: enabled)
                 }
             }))
+        }
+    }
+
+    /// Who the number belongs to, who may write to that bot, and the people it knows.
+    @ViewBuilder private func botNumberSettings(_ number: WhatsAppAccount) -> some View {
+        let listing = listings[.whatsapp]
+        WhatsAppNumberSettings(
+            account: number,
+            bots: listing?.bots ?? [],
+            numbers: listing?.whatsappNumbers ?? [],
+            save: { change in
+                perform(.whatsapp) { _ = try await $0.whatsappNumbers.updateWhatsAppAccount(id: number.id, change) }
+            }
+        )
+        .disabled(working)
+        if let backend = try? client() {
+            Divider()
+            WhatsAppContactsView(
+                backend: backend.whatsappNumbers,
+                accountID: number.id,
+                requests: number.contactRequests,
+                onChanged: { Task { await reloadWhatsApp() } }
+            )
+            .id(number.id)
         }
     }
 
@@ -1569,18 +1644,19 @@ private struct IntegrationsHubContent: View {
 
     private func pairingPanel(_ account: HerdrWhatsApp.Account) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Scan with WhatsApp").font(.headline)
-            Text("On your phone, open WhatsApp → Linked devices → Link a device.")
-                .font(.callout).foregroundStyle(.secondary)
-            if let qr = account.qr, let image = HerdrWhatsApp.qrImage(from: qr) {
-                Image(nsImage: image)
-                    .interpolation(.none)
-                    .resizable().scaledToFit()
-                    .frame(width: 176, height: 176)
-                    .padding(14).background(.white, in: RoundedRectangle(cornerRadius: 8))
-                    .accessibilityLabel("WhatsApp pairing QR code")
-            } else {
-                ProgressView(listings[.whatsapp]?.bridgeHint ?? "Preparing QR code…").controlSize(.small)
+            Text(L10n.tr("Link WhatsApp")).font(.headline)
+            if let backend = try? client() {
+                WhatsAppLinkView(
+                    backend: backend.whatsappNumbers,
+                    accountID: account.id,
+                    phoneNumber: account.phoneNumber,
+                    preparingHint: listings[.whatsapp]?.bridgeHint,
+                    onLinked: {
+                        flow = nil
+                        Task { await reloadWhatsApp() }
+                    }
+                )
+                .id(account.id)
             }
             Button(account.isUnlinked ? "Cancel pairing" : "Stop waiting") {
                 cancelPairing(account)
@@ -1751,17 +1827,30 @@ private struct IntegrationsHubContent: View {
                     return
                 }
                 if provider == .whatsapp {
+                    // A new number first needs to know whom it is for.
+                    guard let reusing else {
+                        showWhatsAppConnect = true
+                        return
+                    }
                     let account: HerdrWhatsApp.Account
-                    if let reusing, reusing.isPairing {
+                    if reusing.isPairing {
                         account = reusing
-                    } else if let reusing {
-                        account = try await client.whatsappConnect(accountId: reusing.id)
+                    } else if reusing.needsRelink {
+                        _ = try await client.whatsappNumbers.relinkWhatsAppAccount(id: reusing.id, phoneNumber: nil)
+                        let refreshed = try await client.integrationAccounts(.whatsapp)
+                        guard isCurrentServer else { return }
+                        record(refreshed, for: provider)
+                        selected = .whatsapp
+                        flow = .pairing(accountID: reusing.id)
+                        return
                     } else {
-                        account = try await client.whatsappCreateAccount(label: "WhatsApp")
+                        account = try await client.whatsappConnect(accountId: reusing.id)
                     }
                     guard isCurrentServer else { return }
+                    var entry = IntegrationAccount(whatsapp: account)
+                    entry.whatsappNumber = listing.accounts.first { $0.id == account.id }?.whatsappNumber
                     listing.accounts.removeAll { $0.id == account.id }
-                    listing.accounts.insert(IntegrationAccount(whatsapp: account), at: 0)
+                    listing.accounts.insert(entry, at: 0)
                     record(listing, for: provider)
                     selected = .whatsapp
                     flow = .pairing(accountID: account.id)
@@ -1820,7 +1909,8 @@ private struct IntegrationsHubContent: View {
             return
         }
         // Keep retrying brief network failures while the browser or linked device is completing.
-        let deadline = ContinuousClock.now + .seconds(180)
+        // Typing a code on the phone, or asking for a second one, takes longer than scanning.
+        let deadline = ContinuousClock.now + .seconds(provider == .whatsapp ? 600 : 180)
         while ContinuousClock.now < deadline {
             guard !Task.isCancelled, isCurrentServer, attempt == flow else { return }
             if let listing = try? await client.integrationAccounts(provider) {
@@ -1900,6 +1990,25 @@ private struct IntegrationsHubContent: View {
                 notices[.whatsapp] = warning
             }
         }
+    }
+
+    /// Deletes a bot's number with its history. Logging out alone would keep both.
+    private func deleteWhatsApp(_ accountID: String) {
+        if flow == .pairing(accountID: accountID) {
+            flow = nil
+        }
+        perform(.whatsapp) { client in
+            let result = try await client.whatsappDeleteAccount(accountId: accountID)
+            accountFeedback[accountID] = nil
+            if result.remoteUnlinked == false, let warning = result.lastError, !warning.isEmpty {
+                notices[.whatsapp] = warning
+            }
+        }
+    }
+
+    private func reloadWhatsApp() async {
+        guard let listing = try? await client().integrationAccounts(.whatsapp), isCurrentServer else { return }
+        record(listing, for: .whatsapp)
     }
 
     private func decideDraft(_ draftID: String, action: HerdrWhatsApp.DraftAction) {

@@ -62,10 +62,8 @@ public enum MobileIntegrationProvider: String, CaseIterable, Identifiable, Codab
     /// Plain-language explanation shown on iPhone for actions that require SwarmHub for Mac.
     public var macOnlyConnectReasonKey: String? {
         switch self {
-        case .gmail, .drive, .calendar:
+        case .gmail, .drive, .calendar, .whatsapp:
             return nil
-        case .whatsapp:
-            return "To add WhatsApp, use SwarmHub for Mac: it shows a QR code that this phone has to scan."
         case .telegram:
             return "To add a Telegram account, use SwarmHub for Mac: it needs a bot token or a sign-in code entered there."
         case .line:
@@ -248,6 +246,8 @@ public struct MobileIntegrationAccount: Identifiable, Equatable, Sendable {
     public let takeControlHint: String?
     public let chatCount: Int64?
     public let messageCount: Int64?
+    /// Owner, policy and linking of a WhatsApp number.
+    public let whatsApp: WhatsAppAccount?
 
     public init(
         id: String,
@@ -274,7 +274,8 @@ public struct MobileIntegrationAccount: Identifiable, Equatable, Sendable {
         requiresTakeControl: Bool = false,
         takeControlHint: String? = nil,
         chatCount: Int64? = nil,
-        messageCount: Int64? = nil
+        messageCount: Int64? = nil,
+        whatsApp: WhatsAppAccount? = nil
     ) {
         self.id = id
         self.provider = provider
@@ -301,6 +302,7 @@ public struct MobileIntegrationAccount: Identifiable, Equatable, Sendable {
         self.takeControlHint = takeControlHint
         self.chatCount = chatCount
         self.messageCount = messageCount
+        self.whatsApp = whatsApp
     }
 
     public var isGoogle: Bool { provider.isGoogle }
@@ -312,6 +314,9 @@ public struct MobileIntegrationAccount: Identifiable, Equatable, Sendable {
     }
 
     public var state: MobileIntegrationAccountState {
+        if whatsApp?.needsRelink == true {
+            return .needsReconnect(trimmedError)
+        }
         if !enabled {
             return .off
         }
@@ -350,7 +355,8 @@ public struct MobileIntegrationAccount: Identifiable, Equatable, Sendable {
         if requiresTakeControl {
             return "Sign in again in SwarmHub for Mac: it opens the service's own sign-in page there."
         }
-        if isLoggedOut || isUnlinked {
+        // The phone links WhatsApp itself. Only a retired account is past that.
+        if isLoggedOut || (isUnlinked && provider != .whatsapp) {
             return "Link this account again in SwarmHub for Mac: it shows a code to scan with the phone."
         }
         return nil
@@ -637,6 +643,10 @@ public enum MobileIntegrationWireDecoder {
 
         case .whatsapp:
             let wire = try decoder.decode(WhatsAppListingWire.self, from: data)
+            let numbers = Dictionary(
+                try decoder.decode(WhatsAppAccountListing.self, from: data).accounts.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
             return MobileIntegrationListing(
                 provider: .whatsapp,
                 ready: wire.bridgeReady ?? false,
@@ -670,7 +680,8 @@ public enum MobileIntegrationWireDecoder {
                         isLoggedOut: status == "logged_out",
                         isUnlinked: unlinked,
                         chatCount: a.chatCount,
-                        messageCount: a.messageCount
+                        messageCount: a.messageCount,
+                        whatsApp: numbers[a.id]
                     )
                 }
             )

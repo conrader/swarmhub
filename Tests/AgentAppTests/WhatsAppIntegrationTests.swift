@@ -87,14 +87,28 @@ struct WhatsAppIntegrationTests {
         #expect(acct.pendingDrafts[0].body == "See you at 10am!")
     }
 
-    @Test("Renders CoreImage QR code for valid payload and rejects empty payload")
-    func rendersQrImage() {
-        #if canImport(AppKit) && canImport(CoreImage)
-        let image = HerdrWhatsApp.qrImage(from: "2@WA_PAIRING_PAYLOAD_EXAMPLE", scale: 8)
-        #expect(image != nil)
-        #expect((image?.size.width ?? 0) > 40)
-        #expect(HerdrWhatsApp.qrImage(from: "   ") == nil)
-        #endif
+    @Test("Reads owner and contact requests of a bot's number beside the account")
+    func readsBotOwnedNumber() async throws {
+        let fixture = MockHTTPProtocol.serve { _ in
+            (200, ["accounts": [[
+                "id": "bot1", "label": "Front desk", "status": "relink_required", "enabled": true,
+                "phone_number": "+48111222333", "jid": "48111222333@s.whatsapp.net",
+                "last_error": "Link it again to go on.", "ingest_groups": true, "self_chat_drafts": false,
+                "created_ms": 1, "updated_ms": 2, "chat_count": 1, "message_count": 3,
+                "purpose": "bot", "owner_bot_id": "b-1", "owner_bot_name": "Reception",
+                "contact_policy": "approved_only", "inbound_wake_enabled": true, "rate_limit_account_10m": 60,
+                "needs_relink": true, "contact_requests": 2, "grants": [], "pending_drafts": [],
+            ] as [String: Any]], "bots": ["Reception"], "bridge_ready": true, "bridge_dir": "/fixture"])
+        }
+        let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
+        let listing = try await client.integrationAccounts(.whatsapp)
+        let account = try #require(listing.accounts.first)
+        #expect(account.whatsapp?.needsRelink == true)
+        #expect(account.connectionIssue == "Link it again to go on.")
+        #expect(account.whatsappNumber?.ownerBotName == "Reception")
+        #expect(account.whatsappNumber?.rateLimitAccount10m == 60)
+        #expect(listing.whatsappNumbers.map(\.contactRequests) == [2])
+        #expect(listing.resumableWhatsAppAccount?.id == "bot1")
     }
 
     @Test("Decodes logout and delete responses including remoteUnlinked and deleted flags")
