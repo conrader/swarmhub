@@ -123,23 +123,59 @@ pub(crate) fn offers(
 /// `dynamic` without the offers, or `None` when it holds none: in a first task that is too full they go before
 /// the rest of the current state does, and come back with the next session.
 pub(crate) fn without_offers(dynamic: &str) -> Option<String> {
-    dynamic.lines().any(|line| line.starts_with(LEAD)).then(|| {
-        dynamic.lines().filter(|line| !line.starts_with(LEAD)).collect::<Vec<_>>().join("\n")
-    })
+    if !dynamic.lines().any(|line| line.starts_with(LEAD)) {
+        return None;
+    }
+    let kept: Vec<&str> = dynamic.lines().filter(|line| !line.starts_with(LEAD)).collect();
+    if kept.iter().all(|line| line.trim().is_empty() || *line == notes::DYNAMIC_LEAD) {
+        Some(String::new())
+    } else {
+        Some(kept.join("\n"))
+    }
+}
+
+/// Record that the current launch already received the Comms offer in its launch notes so `tick`
+/// does not enqueue a duplicate deferred notice while Turn 1 is still running.
+pub(crate) fn note_launch_offers(db: &Connection, bot_id: &str, launch_key: &str) -> rusqlite::Result<()> {
+    let Some(bot) = super::one(db, bot_id)? else {
+        return Ok(());
+    };
+    if !bot.main {
+        return Ok(());
+    }
+    if comms_open(db, &bot, &super::all(db)?)? {
+        db.execute(
+            "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,?2)",
+            params![COMMS_TOLD, launch_key],
+        )?;
+    }
+    Ok(())
 }
 
 /// A main bot whose session already runs read its notes before the channel was connected: it is told once, with its
-/// next task. A main bot without a session reads the offer in its launch notes.
+/// next task. A main bot without a session reads the offer in its launch notes. If workspace state changes before
+/// a deferred notice is delivered (channel disconnected, Comms bot created, board enabled), withdraw it.
 pub(crate) fn tick(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
+    let Some(main) = super::main_bot(ctx.db)? else {
+        return Ok(());
+    };
+    let open = !main.sleeping && comms_open(ctx.db, &main, &super::all(ctx.db)?)?;
+    if !open {
+        let withdrawn = ctx.db.execute(
+            "DELETE FROM bot_outbox WHERE bot=?1 AND state='deferred' AND cause='notice' AND text LIKE ?2",
+            params![main.id, format!("%{LEAD}%{}%", COMMS_CARD[0])],
+        )?;
+        if withdrawn > 0 {
+            ctx.db.execute("DELETE FROM bot_state WHERE key=?1", [COMMS_TOLD])?;
+        }
+        return Ok(());
+    }
+    if main.noted_launch.is_none() {
+        return Ok(());
+    }
     let told: bool =
         ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM bot_state WHERE key=?1)", [COMMS_TOLD], |row| row.get(0))?;
     if told {
-        return Ok(());
-    }
-    let Some(main) = super::main_bot(ctx.db)?.filter(|bot| !bot.sleeping && bot.noted_launch.is_some()) else {
-        return Ok(());
-    };
-    if !comms_open(ctx.db, &main, &super::all(ctx.db)?)? {
         return Ok(());
     }
     let text = format!(
@@ -262,6 +298,33 @@ mod tests {
 
         bots::write(&history, |ctx| crate::bots::board::inbound::save_mode(ctx, "main-id", crate::bots::board::inbound::Mode::Beside)).unwrap();
         assert!(!hints(&history, "Main").contains(COMMS));
+        bots::write(&history, |ctx| crate::bots::board::inbound::save_mode(ctx, "main-id", crate::bots::board::inbound::Mode::Off)).unwrap();
+        assert!(hints(&history, "Main").contains(COMMS));
+
+        // Server-originated entries and posts by removed bots do not suppress the Comms offer.
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO bot_board_entries(id,channel,sender,subject,summary,posted_by,created_ms,state)
+                 VALUES(1,'gmail','a@b.com','Hi','Body','shop-id',100,'open')",
+                [],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO bot_board_meta(entry,origin,private,updated_ms) VALUES(1,'server',0,100)",
+                [],
+            ).unwrap();
+        }
+        assert!(hints(&history, "Main").contains(COMMS), "server-originated entry must not suppress offer");
+
+        // A live non-main bot's own board post suppresses the Comms offer; removing that bot re-opens it.
+        history.db().unwrap().execute(
+            "INSERT INTO bot_board_entries(id,channel,sender,subject,summary,posted_by,created_ms,state)
+             VALUES(2,'gmail','c@d.com','Hi2','Body2','shop-id',101,'open')",
+            [],
+        ).unwrap();
+        assert!(!hints(&history, "Main").contains(COMMS), "non-main bot posting to board suppresses offer");
+        history.db().unwrap().execute("UPDATE bots SET removed_ms=200 WHERE id='shop-id'", []).unwrap();
+        assert!(hints(&history, "Main").contains(COMMS), "removed bot's post must not suppress offer");
     }
 
     #[test]
@@ -322,10 +385,30 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "deferred", "it does not start a turn of its own");
         assert!(rows[0].1.starts_with(notes::SERVER_LEAD) && rows[0].1.contains(COMMS), "{}", rows[0].1);
+
+        // If the channel is disconnected before delivery, withdraw the stale deferred notice.
+        history.db().unwrap().execute("UPDATE gmail_accounts SET enabled=0", []).unwrap();
+        step(NOW + 4);
+        assert!(told().is_empty(), "stale deferred Comms notice must be withdrawn when channel disconnects");
+
+        // If a channel is already connected when a session starts (noted), tick must not double-enqueue.
+        history.db().unwrap().execute("UPDATE gmail_accounts SET enabled=1", []).unwrap();
+        let key2 = testing::session(&history, "Main", "t2");
+        bots::noted(&history, "main-id", &key2).unwrap();
+        step(NOW + 5);
+        assert!(told().is_empty(), "channel connected before launch must not trigger duplicate deferred notice");
     }
 
     #[tokio::test]
     async fn the_launch_notes_carry_the_offers_and_the_standing_notes_do_not() {
+        // Fresh single-bot workspace: launch dynamic note includes DYNAMIC_LEAD header and strips cleanly.
+        let (scratch_solo, solo) = testing::journal(&["Main"]);
+        let w_solo = crate::bots::desk::tests::test_workspace(&solo, scratch_solo.path().join("no-core.sock"));
+        let solo_main = bots::launch_dynamic_note(&w_solo, &testing::bot(&solo, "Main").agent_name).unwrap().unwrap();
+        assert!(solo_main.starts_with(notes::DYNAMIC_LEAD), "{solo_main}");
+        assert!(solo_main.contains(OPERATOR) && !solo_main.contains(COMMS), "{solo_main}");
+        assert_eq!(without_offers(&solo_main).as_deref(), Some(""), "header-only remainder strips to empty");
+
         let (scratch, history) = testing::journal(&["Main", "Shop"]);
         let w = crate::bots::desk::tests::test_workspace(&history, scratch.path().join("no-core.sock"));
         let agent = |name: &str| testing::bot(&history, name).agent_name;

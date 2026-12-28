@@ -235,8 +235,8 @@ pub(crate) fn first_message_with_dynamic(
         return build(task);
     };
     let smaller = |base: String| match crate::bots::starter::without_offers(dynamic) {
-        Some(less) => first_message_with_dynamic(task, instructions, hints, Some(&less), outbox),
-        None => Ok(base),
+        Some(less) if !less.is_empty() => first_message_with_dynamic(task, instructions, hints, Some(&less), outbox),
+        _ => Ok(base),
     };
     if instructions.is_empty() {
         let base = build(task)?;
