@@ -11,13 +11,16 @@
 //!    - On unattended background turns (no human waiting or queued): >=20 tool calls (no early
 //!      20s-45s human-chat elapsed soft nudge), >=180k context tokens, or >=6 consecutive pure-poll
 //!      calls;
+//!    - On turns in which the bot itself drives Browser Box, while no human is waiting or queued:
+//!      >=25 tool calls, or >=180s on a human turn, instead of the call and elapsed limits above.
+//!      A form cannot be filled in from a check-in minutes later, so it is not cut off per click;
 //! 3. A human-initiated turn is running while a new human message is waiting behind it — sends an
 //!    urgent wrap-up steer immediately (0s) for normal non-`queue_only` messages (and after 5s for
 //!    explicit `queue_only` follow-ups), regardless of active helpers or running tools;
 //! 4. The main bot runs a background outbox turn for more than 5 seconds while a direct person
 //!    message is waiting; or
 //! 5. The main bot runs heavy inline tools on a human turn for more than 45 seconds with 0 active
-//!    helpers.
+//!    helpers (never on a turn that drives Browser Box).
 
 #![allow(dead_code)]
 
@@ -49,6 +52,10 @@ pub(crate) const MAIN_SOFT_TOOL_CALLS: u32 = 8;
 /// Soft tool-call limit for unattended background turns (no human waiting or queued) so multi-step
 /// background work (such as Browser Box peer handoffs) is not interrupted prematurely.
 pub(crate) const BACKGROUND_SOFT_TOOL_CALLS: u32 = 20;
+/// Soft tool-call limit for a turn in which the bot itself drives Browser Box and no human waits.
+pub(crate) const BROWSER_SOFT_TOOL_CALLS: u32 = 25;
+/// Soft age limit (180 seconds) for a human turn in which the bot itself drives Browser Box.
+pub(crate) const BROWSER_SOFT_AGE_MS: i64 = 180_000;
 /// Soft main-chat context threshold (tokens) before nudging the bot to wrap up & offload.
 pub(crate) const MAIN_SOFT_CONTEXT_TOKENS: i64 = 180_000;
 const LARGE_WINDOW_SOFT_CONTEXT_TOKENS: i64 = 400_000;
@@ -277,6 +284,23 @@ fn format_background_ceiling_nudge(reasons: &str) -> String {
     )
 }
 
+/// Added to the human soft nudge while no human waits: a bot can get it before its first browser call.
+const BROWSER_STEPS_GO_ON: &str = " This does not apply to steps in your own Browser Box: go on with those in this turn, without a check-in between pages.";
+
+/// Soft nudge for a turn that drives Browser Box. It never asks for a reply, a helper or a check-in
+/// in the middle of a form.
+fn format_browser_soft_nudge(reasons: &str) -> String {
+    format!(
+        "{MARATHON_STEER_PREFIX}: {reasons}. You are in the middle of Browser Box steps: finish the page sequence you were asked to do (click Next, fill the fields, continue) in this turn, up to the real boundary (payment confirmation, 2FA or CAPTCHA), then reply. Do not put a check-in between pages, do not pass the open form to a helper, and start no other work in this turn."
+    )
+}
+
+fn format_browser_ceiling_nudge(reasons: &str) -> String {
+    format!(
+        "{MARATHON_STEER_PREFIX} ceiling reached: {reasons}. Finish only the Browser Box page you are on, then stop and reply with where the form stands and what is left. There is no automatic next turn: if steps remain, schedule one check-in for right away to do all of them from the open tab, never one check-in per page."
+    )
+}
+
 /// Whether a sidebar tool label from `tool_activity::HelperActivity` represents inline work
 /// (shell commands, file edits, reads, searches, generic tool calls) rather than subagent delegation.
 pub(crate) fn is_heavy_inline_tool(label: &str) -> bool {
@@ -330,6 +354,9 @@ pub(crate) struct Observation {
     pub active_native_children: bool,
     /// Trailing consecutive pure-poll tool calls in the current turn.
     pub consecutive_polls: u32,
+    /// Whether this session itself had a Browser Box call let through in the current turn
+    /// (`mark_browser_turns`). Holding the browser, or a helper that uses it, is not enough.
+    pub browser_active: bool,
 }
 
 impl Observation {
@@ -355,6 +382,11 @@ impl Observation {
     fn any_person_waiting(&self) -> bool {
         self.person_waiting || self.person_queued
     }
+
+    /// Whether the turn gets the Browser Box budget: it ends the moment a human message waits.
+    fn browser_turn(&self) -> bool {
+        self.browser_active && !self.any_person_waiting()
+    }
 }
 
 /// Why the watchdog decided to steer a bot's active main-chat turn.
@@ -378,6 +410,8 @@ pub(crate) struct Steer {
     pub reason: NudgeReason,
     pub reasons_summary: Option<String>,
     pub message: String,
+    /// Whether the limits and the wording were those of a Browser Box turn.
+    pub browser_turn: bool,
 }
 
 impl Steer {
@@ -395,12 +429,17 @@ impl Steer {
                         && obs.any_person_waiting()
                 }
                 NudgeReason::MarathonCeiling => obs.tool_running(drafts),
-                NudgeReason::HeavyInlineTools => obs.tool_running(drafts) && obs.can_offload(),
+                NudgeReason::HeavyInlineTools => {
+                    obs.tool_running(drafts) && obs.can_offload() && !obs.browser_active
+                }
                 NudgeReason::MarathonSoftWarn => {
                     obs.tool_running(drafts)
+                        // The first browser call, or a human message, can land after the tick looked.
+                        && self.browser_turn == obs.browser_turn()
+                        && (!self.message.contains(BROWSER_STEPS_GO_ON) || !obs.any_person_waiting())
                         && ((!self.message.contains("helper start")
                             && !self.message.contains("start a helper"))
-                            || obs.can_offload())
+                            || (obs.can_offload() && !obs.browser_active))
                 }
             }
     }
@@ -575,6 +614,7 @@ impl TurnGuard {
                         launch_key: obs.launch_key.clone(),
                         turn_id: obs.turn_id,
                         started_ms,
+                        browser_turn: obs.browser_turn(),
                         reason: NudgeReason::HumanPreemptBackground,
                         reasons_summary: None,
                         message: message.to_owned(),
@@ -593,6 +633,7 @@ impl TurnGuard {
                     launch_key: obs.launch_key.clone(),
                     turn_id: obs.turn_id,
                     started_ms,
+                    browser_turn: obs.browser_turn(),
                     reason: NudgeReason::BackgroundPersonWaiting,
                     reasons_summary: None,
                     message: PERSON_WAITING_NUDGE.to_owned(),
@@ -611,6 +652,7 @@ impl TurnGuard {
                     launch_key: obs.launch_key.clone(),
                     turn_id: obs.turn_id,
                     started_ms,
+                    browser_turn: obs.browser_turn(),
                     reason: NudgeReason::HumanWaitingOnHumanTurn,
                     reasons_summary: None,
                     message: HUMAN_WAITING_ON_HUMAN_TURN_STEER.to_owned(),
@@ -637,6 +679,7 @@ impl TurnGuard {
             let is_human_turn =
                 !obs.background_outbox && !obs.turn_kind.is_background_outbox();
             let background_unattended = !is_human_turn && !obs.any_person_waiting();
+            let browser_turn = obs.browser_turn();
 
             if !entry.marathon_ceiling_hit {
                 let reasons = ceiling_reasons(
@@ -647,7 +690,9 @@ impl TurnGuard {
                 );
                 if !reasons.is_empty() {
                     let summary = reasons.join(", ");
-                    let message = if is_human_turn {
+                    let message = if browser_turn {
+                        format_browser_ceiling_nudge(&summary)
+                    } else if is_human_turn {
                         format_marathon_ceiling_nudge(&summary)
                     } else {
                         format_background_ceiling_nudge(&summary)
@@ -657,6 +702,7 @@ impl TurnGuard {
                         launch_key: obs.launch_key.clone(),
                         turn_id: obs.turn_id,
                         started_ms,
+                        browser_turn: obs.browser_turn(),
                         reason: NudgeReason::MarathonCeiling,
                         message,
                         reasons_summary: Some(summary),
@@ -673,7 +719,9 @@ impl TurnGuard {
                 } else {
                     context_tokens
                 };
-                let soft_tool_calls = if background_unattended {
+                let soft_tool_calls = if browser_turn {
+                    BROWSER_SOFT_TOOL_CALLS
+                } else if background_unattended {
                     BACKGROUND_SOFT_TOOL_CALLS
                 } else {
                     MAIN_SOFT_TOOL_CALLS
@@ -686,7 +734,13 @@ impl TurnGuard {
                     context_soft,
                     context_ceiling,
                 );
-                if is_human_turn && obs.active_helpers == 0 {
+                if browser_turn {
+                    if is_human_turn && turn_tool_calls >= 1 && age_ms >= BROWSER_SOFT_AGE_MS {
+                        reasons.push(format!(
+                            "{turn_tool_calls} tool calls after 180 seconds in Browser Box"
+                        ));
+                    }
+                } else if is_human_turn && obs.active_helpers == 0 {
                     if turn_tool_calls >= 2 && age_ms >= HUMAN_SOFT_TOOL_AGE_MS {
                         reasons.push(format!(
                             "{turn_tool_calls} tool calls after 20 seconds on a human turn"
@@ -701,7 +755,13 @@ impl TurnGuard {
                 }
                 if !reasons.is_empty() {
                     let summary = reasons.join(", ");
-                    let message = match (is_human_turn, obs.can_offload()) {
+                    // An open form is not work for a helper, not even while a human message waits.
+                    let can_offload = obs.can_offload() && !obs.browser_active;
+                    let message = match (is_human_turn, can_offload) {
+                        _ if browser_turn => format_browser_soft_nudge(&summary),
+                        (true, true) if !obs.any_person_waiting() => {
+                            format_human_soft_nudge(&summary) + BROWSER_STEPS_GO_ON
+                        }
                         (true, true) => format_human_soft_nudge(&summary),
                         (true, false) => format_marathon_soft_wrapup_nudge(&summary),
                         (false, true) => format_background_soft_nudge(&summary),
@@ -712,6 +772,7 @@ impl TurnGuard {
                         launch_key: obs.launch_key.clone(),
                         turn_id: obs.turn_id,
                         started_ms,
+                        browser_turn: obs.browser_turn(),
                         reason: NudgeReason::MarathonSoftWarn,
                         message,
                         reasons_summary: Some(summary),
@@ -721,7 +782,8 @@ impl TurnGuard {
             }
 
             // Heavy inline tool nudge specifically asks the main bot to spawn a helper on a human turn.
-            if !is_human_turn || !obs.can_offload() || !obs.is_main_bot || entry.inline_or_waiting_nudged {
+            // A browser call shows as a plain "Tool call", and an open form is not work for a helper.
+            if obs.browser_active || !is_human_turn || !obs.can_offload() || !obs.is_main_bot || entry.inline_or_waiting_nudged {
                 continue;
             }
             if !entry.marathon_soft_warned && age_ms >= HEAVY_INLINE_MS
@@ -737,6 +799,7 @@ impl TurnGuard {
                         launch_key: obs.launch_key.clone(),
                         turn_id: obs.turn_id,
                         started_ms,
+                        browser_turn: obs.browser_turn(),
                         reason: NudgeReason::HeavyInlineTools,
                         reasons_summary: None,
                         message: HEAVY_INLINE_NUDGE.to_owned(),
@@ -1024,9 +1087,19 @@ fn observe_bots(
             large_window,
             active_native_children,
             consecutive_polls,
+            browser_active: false, // `mark_browser_turns`: the calls are kept in memory, not in the journal.
         });
     }
     Ok(out)
+}
+
+/// Sets `browser_active` from the browser calls the relay let through. It sees the calls of every
+/// provider, and only those of the bot's own session: a helper calls with its own launch key.
+fn mark_browser_turns(observations: &mut [Observation], boxes: &crate::browser_box::Boxes) {
+    for obs in observations {
+        obs.browser_active =
+            obs.started_ms > 0 && boxes.browser_used_since(&obs.launch_key, obs.started_ms);
+    }
 }
 
 /// Builds `Observation`s for every live bot's main-chat session from SQLite state, live Core
@@ -1066,7 +1139,7 @@ pub(crate) async fn tick_and_steer(
     person_waiting_bots: &HashSet<String>,
 ) -> Vec<Steer> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let observations = w
+    let mut observations = w
         .history
         .db()
         .ok()
@@ -1074,6 +1147,7 @@ pub(crate) async fn tick_and_steer(
             observe_bot_turns(&db, core_id, agents, person_waiting_bots, home.as_deref()).ok()
         })
         .unwrap_or_default();
+    mark_browser_turns(&mut observations, &w.browser_boxes);
     let mut agy_preemptions = HashSet::new();
     for obs in &observations {
         if obs.working && obs.person_waiting
@@ -1116,8 +1190,11 @@ pub(crate) async fn tick_and_steer(
             }
             let fresh = w.history.db().ok().and_then(|db| {
                 let bot = super::one(&db, &steer.bot_id).ok()??;
-                observe_bots(&db, core_id, &[bot], &live, person_waiting_bots, home.as_deref())
-                    .ok()?.pop()
+                let mut rows =
+                    observe_bots(&db, core_id, &[bot], &live, person_waiting_bots, home.as_deref())
+                        .ok()?;
+                mark_browser_turns(&mut rows, &w.browser_boxes);
+                rows.pop()
             });
             // Internal only. Even a read, non-notifying bot_history notice appears in chat.
             if matches!(crate::dispatch::structured::route(&w.history, current, None), Ok(None))
@@ -1618,6 +1695,7 @@ mod tests {
             large_window: false,
             active_native_children: false,
             consecutive_polls: 0,
+            browser_active: false,
         }
     }
 
@@ -1930,6 +2008,194 @@ mod tests {
                 "queued human on kind={kind:?} requires >=3 tool calls at 45s"
             );
         }
+    }
+
+    /// Operator on a direct human order, `calls` tool calls in, with Browser Box calls among them.
+    fn browser_obs(calls: u32) -> Observation {
+        Observation {
+            bot_id: "operator".into(),
+            is_main_bot: false,
+            turn_tool_calls: calls,
+            browser_active: true,
+            ..base_obs(1_000)
+        }
+    }
+
+    #[test]
+    fn a_browser_box_turn_is_not_cut_off_between_checkout_pages() {
+        let drafts = Drafts::default();
+
+        // The same turn without the browser gets the 20s guardrail, as before.
+        let plain = Observation { browser_active: false, ..browser_obs(2) };
+        let steers = TurnGuard::new().tick(&[plain], &drafts, 21_000);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::MarathonSoftWarn);
+        assert!(!steers[0].browser_turn);
+        assert!(steers[0].message.contains("2 tool calls after 20 seconds on a human turn"));
+        // It can reach a bot before its first browser call, so it says what it does not mean.
+        assert!(steers[0].message.ends_with(BROWSER_STEPS_GO_ON));
+
+        // One guard follows the whole checkout: past 20s/2 calls, 25s/1 call, 45s/3 calls and 8 calls.
+        let mut guard = TurnGuard::new();
+        for (calls, now) in [
+            (1, 26_000),
+            (2, 30_000),
+            (3, 46_000),
+            (MAIN_SOFT_TOOL_CALLS, 70_000),
+            (15, 120_000),
+            (BROWSER_SOFT_TOOL_CALLS - 1, 1_000 + BROWSER_SOFT_AGE_MS - 1),
+        ] {
+            assert!(
+                guard.tick(&[browser_obs(calls)], &drafts, now).is_empty(),
+                "{calls} calls at {now} ms"
+            );
+        }
+        // A running helper of its own does not bring the 45s rule back.
+        let with_helper = Observation { active_helpers: 1, ..browser_obs(5) };
+        assert!(TurnGuard::new().tick(&[with_helper], &drafts, 60_000).is_empty());
+    }
+
+    #[test]
+    fn the_main_bot_is_not_told_to_offload_a_running_browser_call() {
+        let drafts = Drafts::default();
+        let now = crate::history::now();
+        // A browser call shows as a plain "Tool call", which counts as heavy inline work.
+        drafts.apply_tool(tool_frame(MAIN_KEY, "mcp__swarmhub_browser__browser_click", "c1"));
+        let plain = base_obs(now - HEAVY_INLINE_MS);
+        let steers = TurnGuard::new().tick(&[plain.clone()], &drafts, now);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::HeavyInlineTools);
+
+        let browser = Observation { browser_active: true, ..plain };
+        assert!(TurnGuard::new().tick(&[browser.clone()], &drafts, now).is_empty());
+        // The first browser call can land between the tick and the send.
+        assert!(!steers[0].still_applicable(&browser, &drafts));
+    }
+
+    #[test]
+    fn a_browser_box_turn_still_has_a_safety_cap_with_its_own_wording() {
+        let drafts = Drafts::default();
+        let no_deferral = |message: &str| {
+            assert!(message.starts_with(MARATHON_STEER_PREFIX), "{message}");
+            assert!(!message.contains("helper start"), "{message}");
+            assert!(!message.contains("reply to the person right now"), "{message}");
+            assert!(!message.contains("schedule a check-in"), "{message}");
+        };
+
+        // By calls, whatever the age, on human and on background turns.
+        let mut handoff = browser_obs(BROWSER_SOFT_TOOL_CALLS);
+        handoff.background_outbox = true;
+        handoff.turn_kind = ActiveTurnKind::OtherBackground;
+        for obs in [browser_obs(BROWSER_SOFT_TOOL_CALLS), handoff.clone()] {
+            let below = Observation { turn_tool_calls: BROWSER_SOFT_TOOL_CALLS - 1, ..obs.clone() };
+            let mut guard = TurnGuard::new();
+            assert!(guard.tick(&[below], &drafts, 60_000).is_empty());
+            let soft = guard.tick(&[obs.clone()], &drafts, 61_000);
+            assert_eq!(soft.len(), 1);
+            assert_eq!(soft[0].reason, NudgeReason::MarathonSoftWarn);
+            assert!(soft[0].browser_turn);
+            assert!(soft[0].message.contains("25 tool calls in this turn (ceiling 28)"));
+            assert!(soft[0].message.contains("payment confirmation, 2FA or CAPTCHA"));
+            assert!(soft[0].message.contains("Do not put a check-in between pages"));
+            no_deferral(&soft[0].message);
+            assert!(soft[0].still_applicable(&obs, &drafts));
+            // Once per turn, then the ceiling of every turn.
+            assert!(guard.tick(&[obs.clone()], &drafts, 62_000).is_empty());
+            let ceiling = Observation { turn_tool_calls: MAIN_CEILING_TOOL_CALLS, ..obs };
+            let hit = guard.tick(&[ceiling], &drafts, 63_000);
+            assert_eq!(hit.len(), 1);
+            assert_eq!(hit[0].reason, NudgeReason::MarathonCeiling);
+            assert!(hit[0].message.contains("never one check-in per page"));
+            no_deferral(&hit[0].message);
+        }
+
+        // By age on a human turn; an unattended background turn has no age limit, as before.
+        let late = 1_000 + BROWSER_SOFT_AGE_MS;
+        let aged = TurnGuard::new().tick(&[browser_obs(12)], &drafts, late);
+        assert_eq!(aged.len(), 1);
+        assert_eq!(aged[0].reason, NudgeReason::MarathonSoftWarn);
+        assert!(aged[0].message.contains("12 tool calls after 180 seconds in Browser Box"));
+        no_deferral(&aged[0].message);
+        handoff.turn_tool_calls = 12;
+        assert!(TurnGuard::new().tick(&[handoff], &drafts, late).is_empty());
+    }
+
+    #[test]
+    fn a_new_human_message_interrupts_a_browser_box_turn_at_once() {
+        let drafts = Drafts::default();
+        // Under every limit, and even between two tool calls.
+        let mut waiting = browser_obs(1);
+        waiting.person_waiting = true;
+        waiting.transcript_running = Some(false);
+        let mut guard = TurnGuard::new();
+        let steers = guard.tick(&[waiting.clone()], &drafts, 1_500);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::HumanWaitingOnHumanTurn);
+        assert_eq!(steers[0].message, HUMAN_WAITING_ON_HUMAN_TURN_STEER);
+        assert!(steers[0].still_applicable(&waiting, &drafts));
+
+        // A bot that clicks on regardless is back under the ordinary limits, without the helper advice.
+        waiting.already_human_nudged = true;
+        waiting.transcript_running = Some(true);
+        waiting.turn_tool_calls = 2;
+        let again = guard.tick(&[waiting.clone()], &drafts, 21_000);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].reason, NudgeReason::MarathonSoftWarn);
+        assert!(again[0].message.contains("2 tool calls after 20 seconds on a human turn"));
+        assert!(!again[0].message.contains("helper start"));
+        assert!(!again[0].message.contains("go on with those"));
+
+        // An explicit follow-up waits its 5 seconds, then interrupts too.
+        let mut queued = browser_obs(1);
+        queued.person_queued = true;
+        let mut guard = TurnGuard::new();
+        assert!(guard.tick(&[queued.clone()], &drafts, 1_000 + HUMAN_WAITING_ON_HUMAN_TURN_MS - 1).is_empty());
+        let steers = guard.tick(&[queued], &drafts, 1_000 + HUMAN_WAITING_ON_HUMAN_TURN_MS);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::HumanWaitingOnHumanTurn);
+
+        // A browser turn from a peer's hand-off yields to the person as well.
+        let mut handoff = browser_obs(4);
+        handoff.background_outbox = true;
+        handoff.turn_kind = ActiveTurnKind::OtherBackground;
+        handoff.person_waiting = true;
+        let steers = TurnGuard::new().tick(&[handoff], &drafts, 1_500);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::HumanPreemptBackground);
+    }
+
+    #[test]
+    fn a_soft_nudge_is_dropped_when_the_turn_became_a_browser_turn_or_a_person_wrote() {
+        let drafts = Drafts::default();
+        let browser = browser_obs(BROWSER_SOFT_TOOL_CALLS);
+        let plain = Observation { browser_active: false, ..browser.clone() };
+        let waiting = Observation { person_waiting: true, ..browser.clone() };
+        let ordinary = TurnGuard::new().tick(&[plain.clone()], &drafts, 21_000).remove(0);
+        assert!(ordinary.still_applicable(&plain, &drafts));
+        assert!(!ordinary.still_applicable(&browser, &drafts));
+        let capped = TurnGuard::new().tick(&[browser.clone()], &drafts, 21_000).remove(0);
+        assert!(capped.still_applicable(&browser, &drafts));
+        assert!(!capped.still_applicable(&waiting, &drafts), "the urgent steer goes first");
+    }
+
+    #[test]
+    fn only_a_browser_call_of_the_same_session_in_this_turn_makes_a_browser_turn() {
+        let boxes = crate::browser_box::Boxes::default();
+        let active = |boxes: &crate::browser_box::Boxes, started_ms| {
+            let mut rows = [base_obs(started_ms)];
+            mark_browser_turns(&mut rows, boxes);
+            rows[0].browser_active
+        };
+        assert!(!active(&boxes, 5_000));
+        // A helper drives the browser with its own launch key.
+        boxes.mark_browser_call("ffffffffffffffffffffffffffffffff", 6_000);
+        assert!(!active(&boxes, 5_000));
+        // A call of the turn before.
+        boxes.mark_browser_call(MAIN_KEY, 4_999);
+        assert!(!active(&boxes, 5_000));
+        boxes.mark_browser_call(MAIN_KEY, 5_000);
+        assert!(active(&boxes, 5_000));
+        assert!(!active(&boxes, 0), "a turn without a known start is never one");
     }
 
     #[test]
@@ -2466,6 +2732,8 @@ mod tests {
         let soft_wrapup_msg = format_marathon_soft_wrapup_nudge("8 tool calls in this turn (ceiling 28)");
         let ceiling_msg = format_marathon_ceiling_nudge("28/28 tool calls in this turn");
         let bg_ceiling_msg = format_background_ceiling_nudge("28/28 tool calls in this turn");
+        let browser_soft_msg = format_browser_soft_nudge("25 tool calls in this turn (ceiling 28)");
+        let browser_ceiling_msg = format_browser_ceiling_nudge("28/28 tool calls in this turn");
         for prompt in [
             HEAVY_INLINE_NUDGE,
             PERSON_WAITING_NUDGE,
@@ -2476,6 +2744,8 @@ mod tests {
             soft_wrapup_msg.as_str(),
             ceiling_msg.as_str(),
             bg_ceiling_msg.as_str(),
+            browser_soft_msg.as_str(),
+            browser_ceiling_msg.as_str(),
         ] {
             assert!(crate::core::validate_task(prompt).is_ok(), "{prompt}");
             assert!(
@@ -2490,6 +2760,8 @@ mod tests {
             soft_wrapup_msg.as_str(),
             ceiling_msg.as_str(),
             bg_ceiling_msg.as_str(),
+            browser_soft_msg.as_str(),
+            browser_ceiling_msg.as_str(),
         ] {
             assert!(marathon.starts_with(MARATHON_STEER_PREFIX), "{marathon}");
         }
@@ -3009,6 +3281,51 @@ mod tests {
         assert!(tick_and_steer(&w, &mut delayed, "core", &agents, &HashSet::new()).await.is_empty());
         assert_eq!(count(), before);
         assert_eq!(sends.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_browser_turn_runs_on_until_a_person_writes_through_the_real_tick() {
+        let (scratch, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let bot = crate::bots::testing::bot(&history, "Jarvis");
+        let terminal = json!({
+            "address":"t1", "state":"live", "created_ms":100, "turn":1, "name":bot.agent_name,
+            "template":"codex", "status":{"state":"working","app":"codex"},
+            "labels":{"swarmhub.workspace":"agent","swarmhub.launch":MAIN_KEY}
+        });
+        let (w, sends, _escapes, server) = mock_workspace(scratch.path(), &history, terminal.clone());
+        let agents = [serde_json::from_value(terminal).unwrap()];
+        let started = crate::history::now() - 30_000;
+        history.db().unwrap().execute(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES(1,?1,'core','t1',100,?2,'task','sent','Order the tickets',?3)",
+            params![MAIN_KEY, bot.agent_name, started],
+        ).unwrap();
+        for i in 0..3 {
+            w.drafts.apply_tool(tool_frame(MAIN_KEY, "mcp__swarmhub_browser__browser_click", &format!("call-{i}")));
+        }
+        let nobody = HashSet::new();
+
+        // 30s and 3 calls in, without a browser call: the 20s guardrail goes out.
+        let steers = tick_and_steer(&w, &mut TurnGuard::new(), "core", &agents, &nobody).await;
+        assert_eq!(steers.len(), 1);
+        assert!(steers[0].message.contains("3 tool calls after 20 seconds on a human turn"));
+        assert_eq!(sends.lock().unwrap().len(), 1);
+
+        // The same turn once the relay let a browser call through: nothing is sent.
+        w.browser_boxes.mark_browser_call(MAIN_KEY, started + 5_000);
+        let mut guard = TurnGuard::new();
+        assert!(tick_and_steer(&w, &mut guard, "core", &agents, &nobody).await.is_empty());
+        assert_eq!(sends.lock().unwrap().len(), 1);
+
+        // The person writes: the urgent steer goes out on the next tick.
+        let waiting = HashSet::from([bot.id.clone()]);
+        let steers = tick_and_steer(&w, &mut guard, "core", &agents, &waiting).await;
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].reason, NudgeReason::HumanWaitingOnHumanTurn);
+        let sent = sends.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1]["text"], HUMAN_WAITING_ON_HUMAN_TURN_STEER);
         server.abort();
     }
 

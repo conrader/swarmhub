@@ -538,6 +538,9 @@ pub(crate) struct Boxes {
     chrome_tools: Mutex<HashMap<String, (u64, Option<String>)>>,
     /// Launch keys whose `mcp-browser` relay session has answered `tools/list`.
     mcp_tools_listed: Mutex<std::collections::HashSet<String>>,
+    /// When each launch last had a browser tool call let through (epoch ms), so the turn watchdog
+    /// (`bots::turn_guard`) can tell a turn that drives the browser from any other.
+    browser_calls: Mutex<HashMap<String, i64>>,
     /// Live CDP WebAuthn authenticator supervisors per running Browser Box (`bot` -> handle).
     webauthn: Mutex<HashMap<String, keys::AuthenticatorHandle>>,
     /// On-demand 2FA / page-change watchers per Browser Box (`bot` -> handle). Empty when idle.
@@ -587,6 +590,7 @@ impl Default for Boxes {
             workspace_of: std::sync::OnceLock::new(),
             chrome_tools: Mutex::default(),
             mcp_tools_listed: Mutex::default(),
+            browser_calls: Mutex::default(),
             webauthn: Mutex::default(),
             page_watches: Mutex::default(),
             watch_ids: AtomicU64::new(0),
@@ -895,6 +899,29 @@ impl Boxes {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(launch_key)
+    }
+
+    /// Notes that `launch_key` had a browser tool call let through at `at_ms` (epoch ms).
+    pub(crate) fn mark_browser_call(&self, launch_key: &str, at_ms: i64) {
+        let mut calls = self.browser_calls.lock().unwrap_or_else(|e| e.into_inner());
+        if calls.len() >= 256 && !calls.contains_key(launch_key) {
+            // Only the launches that used the browser lately can still be in such a turn.
+            if let Some(oldest) = calls.iter().min_by_key(|(_, at)| **at).map(|(key, _)| key.clone()) {
+                calls.remove(&oldest);
+            }
+        }
+        let last = calls.entry(launch_key.to_owned()).or_insert(at_ms);
+        *last = (*last).max(at_ms);
+    }
+
+    /// Whether `launch_key` itself had a browser tool call let through at or after `since_ms`.
+    /// A bot's helper has its own launch key, so its calls never count for the bot.
+    pub(crate) fn browser_used_since(&self, launch_key: &str, since_ms: i64) -> bool {
+        self.browser_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(launch_key)
+            .is_some_and(|at| *at >= since_ms)
     }
 
     /// The box's zone and languages: the server's (unset or unreadable: UTC).
@@ -4317,6 +4344,26 @@ exec python3 -S '{fixture}' "$@"
         let _new = f.boxes.viewer("ana");
         drop(old);
         assert_eq!(f.boxes.viewers_for_test("ana"), 1);
+    }
+
+    #[test]
+    fn browser_calls_are_kept_per_launch_and_bounded() {
+        let boxes = Boxes::default();
+        assert!(!boxes.browser_used_since("bot", 0));
+        boxes.mark_browser_call("bot", 1_000);
+        assert!(boxes.browser_used_since("bot", 1_000));
+        assert!(!boxes.browser_used_since("bot", 1_001), "a call of an earlier turn does not count");
+        assert!(!boxes.browser_used_since("helper", 0), "each launch counts for itself");
+        // A late older mark never moves the time back.
+        boxes.mark_browser_call("bot", 500);
+        assert!(boxes.browser_used_since("bot", 1_000));
+        // The oldest launch makes room; the ones that used the browser lately stay.
+        for i in 0..300 {
+            boxes.mark_browser_call(&format!("launch-{i}"), 2_000 + i);
+        }
+        assert_eq!(boxes.browser_calls.lock().unwrap().len(), 256);
+        assert!(!boxes.browser_used_since("bot", 0));
+        assert!(boxes.browser_used_since("launch-299", 0));
     }
 
     #[tokio::test]
