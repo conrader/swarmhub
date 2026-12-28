@@ -40,6 +40,9 @@ const CARD_HOLD_MS: i64 = 15 * 60_000;
 const BACKGROUND_HOLD_MS: i64 = 30 * 60_000;
 const BACKGROUND_LEAD: &str = "\nStill running in the background: ";
 const BACKGROUND_SHOWN: usize = 3;
+/// How long an unanswered helper without an open Todo holds the wakes of its bot. Some live helpers have no Todo, but
+/// a launch that never got an answer must not hold them forever.
+const HELPER_HOLD_MS: i64 = 24 * 60 * 60 * 1_000;
 const CLEANUP_PROMPT: &str = "[From SwarmHub] Daily Todo cleanup: audit todo_list against verified reality (repo, commits, live state). Mark completed or shipped items todo_done, todo_dismiss superseded, duplicate, or obsolete items with a reason, todo_wait items that wait for a person, a date, another Todo or an event, resolve any legacy in_review items that waited on person approval (verify and todo_done, todo_start to rework, or todo_review naming another bot, Jarvis, or a review helper), and keep only genuinely active work.";
 pub(crate) const DONE_PER_BOT_LIMIT: i64 = 50;
 const FLEET_LIMIT: i64 = 1000;
@@ -4929,12 +4932,14 @@ fn available(db: &Connection, bot: &str, own: Option<i64>, now: i64, requested: 
                WHERE p.agent=b.agent_name AND p.launch_key IS NOT NULL AND j.state!='not_sent'
                  AND NOT EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=j.id
                      AND m.status IN ('done','dismissed','failed','in_review'))
+                 AND (j.at_ms>?4 OR EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=j.id
+                     AND m.status IN ('queued','in_progress')))
                  AND NOT EXISTS (SELECT 1 FROM helper_replies r WHERE r.reply_for=j.launch_key
                      AND r.id>j.id AND r.boundary>=coalesce((SELECT max(s.id) FROM journal s
                          WHERE s.core_id=j.core_id AND s.address=j.address AND s.created_ms=j.created_ms
                            AND s.kind='task' AND s.state!='not_sent'),j.id))))",
     )?
-    .query_row(params![bot, own, now - CARD_HOLD_MS], |r| r.get(0))?;
+    .query_row(params![bot, own, now - CARD_HOLD_MS, now - HELPER_HOLD_MS], |r| r.get(0))?;
     Ok(free && (requested || !held_by_background(db, bot, own, now)?))
 }
 
@@ -5849,6 +5854,104 @@ mod tests {
             });
         }
         assert_eq!(tick(&history, 100_000), 1);
+    }
+
+    /// A helper of Alpha that never answered, launched at `at`.
+    fn unanswered_helper(db: &Connection, at: i64) {
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                (1,'key','c','t1',1,'alpha-1','task','sent','work',1),
+                (2,'h','c','t2',2,'helper','task','sent','help',{at});
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES(2,'key','H','easy','code','small');"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn a_dead_helper_launch_holds_neither_todo_wakes_nor_the_daily_cleanup() {
+        const NOW: i64 = 1_800_000_000_000;
+        // A Todo to go on with gets a wake of its own; with only a review left the standalone cleanup is sent.
+        for (status, standalone) in [("queued", false), ("in_review", true)] {
+            let (_dir, history) = setup();
+            {
+                let db = history.db().unwrap();
+                db.execute(
+                    "INSERT INTO bot_todos(bot,title,status,source,created_ms,updated_ms) VALUES('alpha','Ready',?1,'bot',1,1)",
+                    [status],
+                )
+                .unwrap();
+                unanswered_helper(&db, NOW - HELPER_HOLD_MS);
+                assert!(available(&db, "alpha", None, NOW, false).unwrap());
+            }
+            assert_eq!(tick(&history, NOW), 1, "{status}");
+            {
+                let db = history.db().unwrap();
+                let (outbox, todo, text): (i64, i64, String) = db
+                    .query_row(
+                        "SELECT o.id,n.todo_id,o.text FROM bot_outbox o JOIN bot_todo_nudges n ON n.outbox=o.id",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap();
+                assert_eq!(todo == CLEANUP_TODO_ID, standalone, "{status}");
+                assert!(is_cleanup_prompt(&text), "{text}");
+                // The same check runs again before the wake is typed.
+                assert!(delivery_ready_at(&db, outbox, NOW + 1).unwrap());
+            }
+            deliver_pending(&history, NOW + 1_000);
+            assert_eq!(last_cleanup_ms(&history.db().unwrap(), "alpha").unwrap(), NOW + 1_000);
+        }
+    }
+
+    #[test]
+    fn an_unanswered_helper_holds_wakes_for_a_day_or_while_its_todo_is_open() {
+        const NOW: i64 = 1_800_000_000_000;
+        let old = NOW - 30 * HELPER_HOLD_MS;
+        for (at, todo, held) in [
+            (NOW, None, true),
+            (NOW - HELPER_HOLD_MS + 1, None, true),
+            (NOW - HELPER_HOLD_MS, None, false),
+            (old, None, false),
+            (old, Some("queued"), true),
+            (old, Some("in_progress"), true),
+            (old, Some("in_review"), false),
+            (old, Some("failed"), false),
+            (old, Some("dismissed"), false),
+            (NOW, Some("in_progress"), true),
+            (NOW, Some("done"), false),
+        ] {
+            let (_dir, history) = setup();
+            {
+                let db = history.db().unwrap();
+                plan(&db, serde_json::json!([{"title":"Ready"}])).unwrap();
+                unanswered_helper(&db, at);
+                if let Some(status) = todo {
+                    db.execute(
+                        "INSERT INTO bot_todos(bot,title,status,source,helper_launch,helper_name,created_ms,updated_ms)
+                         VALUES('alpha','Help',?1,'helper',2,'H',?2,?2)",
+                        params![status, at],
+                    )
+                    .unwrap();
+                }
+                for requested in [false, true] {
+                    assert_eq!(available(&db, "alpha", None, NOW, requested).unwrap(), !held, "{at} {todo:?}");
+                }
+            }
+            assert_eq!(tick(&history, NOW), usize::from(!held), "{at} {todo:?}");
+        }
+
+        // An answer frees the bot at once, as before.
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        unanswered_helper(&db, NOW);
+        assert!(!available(&db, "alpha", None, NOW, false).unwrap());
+        db.execute(
+            "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES('h','c','t2',2,'helper','reply','received','ok',?1)",
+            [NOW],
+        )
+        .unwrap();
+        assert!(available(&db, "alpha", None, NOW, false).unwrap());
     }
 
     #[test]
@@ -7295,7 +7398,8 @@ mod tests {
             "INSERT INTO bot_missions(bot,objective,interval_seconds,next_ms,attempt,report_due_ms,created_ms,updated_ms)
                 VALUES('alpha','m',1,2,'attempt',3,1,1)",
             "INSERT INTO session_active_task VALUES('key',1,0,1)",
-            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES(2,'h','c','helper','task','sent','help',2);
+            // Launched at `now`.
+            "INSERT INTO journal(id,launch_key,core_id,agent,kind,state,text,at_ms) VALUES(2,'h','c','helper','task','sent','help',1800000000000);
              INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES(2,'key','H','easy','code','small')",
         ] {
             crate::bots::testing::at(&history, now, &crate::bots::Settings::default(), |ctx| {
