@@ -1268,7 +1268,11 @@ struct HerdrClient: Sendable {
 
     func steer(_ turn: Turn, text: String, files: [TaskFile]) async throws {
         guard let reference = turn.steerReference else { throw BackendError.unavailable("This session cannot receive a live follow-up.") }
-        struct Receipt: Decodable { let delivered: Bool }
+        struct Receipt: Decodable {
+            let delivered: Bool
+            let queued: Bool?
+            let task_id: Int64?
+        }
         let value = text.isEmpty && !files.isEmpty ? "Read the attached files." : text
         try Self.validateMessage(value)
         try TaskFile.validate(files)
@@ -1279,7 +1283,7 @@ struct HerdrClient: Sendable {
             let receipt: Receipt
             if files.isEmpty { receipt = try await post(path, body) }
             else { receipt = try await postFileTask(path + "/with-files", body, files: files) }
-            guard receipt.delivered else { throw Failure.unconfirmedDelivery }
+            guard receipt.delivered || receipt.queued == true else { throw Failure.unconfirmedDelivery }
         } catch Failure.http(let code, _) where code >= 500 { throw Failure.unconfirmedDelivery }
     }
 

@@ -3812,21 +3812,39 @@ fn steer_not_typed(error: &ApiError) -> bool {
     }
 }
 
+fn is_input_error(error: &ApiError) -> bool {
+    match error {
+        ApiError::Recorded(inner, _) => is_input_error(inner),
+        ApiError::Core(Failure::Input(_)) => true,
+        _ => false,
+    }
+}
+
 fn keep_failed_steer(
     w: &Workspace, claim: &bot_messages::SteerClaim, raw: &str, error: ApiError,
 ) -> Result<Response, ApiError> {
-    if matches!(error, ApiError::Core(Failure::Input(_))) {
+    if is_input_error(&error) {
         claim.release(&w.history)?;
         return Err(error);
     }
-    if steer_not_typed(&error)
-        && let Ok(Some(task)) = claim.queue(w, raw)
-    {
-        return Ok(steer_kept(task));
+    if steer_not_typed(&error) {
+        match claim.queue(w, raw) {
+            Ok(Some(task)) => return Ok(steer_kept(task)),
+            Ok(None) => {
+                // Steer stayed `pending` (error before state transition): release key so fallback cannot be eaten.
+                let _ = claim.release_if_pending(&w.history);
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = claim.release_if_pending(&w.history);
+                return Err(error);
+            }
+        }
     }
     if claim.watch(&w.history, raw).unwrap_or(false) {
         return Ok(steer_kept(claim.task));
     }
+    let _ = claim.release_if_pending(&w.history);
     Err(error)
 }
 

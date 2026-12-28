@@ -1971,7 +1971,7 @@ pub(crate) async fn observe_turns(
                         // The end of a turn wakes the person messages behind it too, not only the clock.
                         let changed = Notify::new();
                         tokio::select! {
-                            () = core.follow(filter, &changed) => {}
+                            () = core.follow(filter, &changed) => { kick(); }
                             () = async { loop { changed.notified().await; kick(); } } => {}
                         }
                     }));

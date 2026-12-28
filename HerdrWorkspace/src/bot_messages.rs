@@ -158,6 +158,25 @@ impl SteerClaim {
         Ok(())
     }
 
+    /// Releases the key if the steer row is still `'pending'` (errored before a delivery attempt),
+    /// so a subsequent client fallback with the same `client_id` is never silently deduplicated against a dead row.
+    pub(crate) fn release_if_pending(&self, history: &History) -> Result<(), StoreError> {
+        let mut db = history.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE journal SET state='not_sent' WHERE id=?1 AND kind='task' AND state='pending' AND detail='steer'",
+            [self.task],
+        )?;
+        if changed == 1 {
+            tx.execute(
+                "DELETE FROM legacy_message_keys WHERE task=?1 AND bot=?2 AND client_id=?3",
+                params![self.task, self.bot, self.client],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Puts a steer that was certainly not typed into the bot's queue, under the same task and client ID.
     /// Returns the task that carries the message now, `None` when the steer is not in that state.
     pub(crate) fn queue(&self, w: &Workspace, raw: &str) -> Result<Option<i64>, ApiError> {
@@ -222,15 +241,22 @@ impl SteerClaim {
     /// Hands a steer that may have been typed to the desk. When the bot is ready again and nothing it said
     /// covers the message, the desk types it once more (`todo_autotrack::requeue_uncovered_steers_on_ready`).
     pub(crate) fn watch(&self, history: &History, raw: &str) -> Result<bool, StoreError> {
-        let db = history.db()?;
-        let changed = db.execute(
+        let mut db = history.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(other) = known_task(&tx, &self.bot, &self.client)?
+            && other != self.task
+        {
+            return Ok(false);
+        }
+        let changed = tx.execute(
             "UPDATE journal SET state='start_not_observed' WHERE id=?1 AND kind='task' AND detail='steer'
-               AND state IN ('not_sent','unconfirmed','start_not_observed')",
+               AND state IN ('unconfirmed','start_not_observed')",
             [self.task],
         )?;
         if changed == 1 {
-            self.show(&db, raw)?;
+            self.show(&tx, raw)?;
         }
+        tx.commit()?;
         drop(db);
         if changed == 1 {
             crate::fast_desk::steer_accepted(history, self.task);

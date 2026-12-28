@@ -351,6 +351,7 @@ extension AppStore {
             message.workspaceLine = line
             return false
         }
+        message.discardQuickAcknowledgement()
         armWorkspaceReceipt(message, bot: bot)
         return true
     }

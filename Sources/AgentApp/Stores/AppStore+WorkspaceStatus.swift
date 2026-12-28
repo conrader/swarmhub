@@ -208,17 +208,18 @@ extension AppStore {
                     user.projectWorkspaceStatus(result.taskStatus, task: task, bot: bot.id, server: server.id, started: started)
                 }
             } catch {
-                for key in turns.steers.keys {
-                    turns.steers[key]?.bubbles.removeAll { $0 === user }
-                    if turns.steers[key]?.bubbles.isEmpty == true { turns.steers[key] = nil }
-                }
                 // The roster can confirm the steer although its own answer was lost.
                 if let status = user.workspaceStatus, status.state == "steer_accepted", !user.workspaceRetired,
-                   user.metadata[Self.herdrTaskIDKey] == nil, herdrServer(for: bot) == server {
+                   user.metadata[Self.herdrTaskIDKey] == nil, herdrServer(for: bot) == server,
+                   bots.contains(where: { $0 === bot }), bot.messages.contains(where: { $0 === user }) {
                     user.confirmWorkspaceTask(status.taskId, server: server.id)
                     user.metadata[SteerKey.steer] = "server"
                     save()
                     return
+                }
+                for key in turns.steers.keys {
+                    turns.steers[key]?.bubbles.removeAll { $0 === user }
+                    if turns.steers[key]?.bubbles.isEmpty == true { turns.steers[key] = nil }
                 }
                 if queueIsSafe || !steerDeliveryIsUncertain(error),
                    queueFailedSteer(user, bot: bot, server: server, error: error) {
