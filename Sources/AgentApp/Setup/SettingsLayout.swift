@@ -122,6 +122,7 @@ enum SettingsLayout {
         Entry(id: "about.checkUpdates", title: "Check for Updates", home: .about),
         Entry(id: "about.build", title: "Build", home: .about),
         Entry(id: "about.diagnostics", title: "Diagnostics log", home: .about),
+        Entry(id: "about.interactionLog", title: "Log how I use the interface", home: .about),
         Entry(id: "about.acknowledgements", title: "Acknowledgements", home: .about),
     ]
 

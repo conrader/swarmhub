@@ -6,6 +6,7 @@ import SwiftUI
 struct SettingsAboutPane: View {
     private let info = AppBuildInfo.current()
     @State private var copiedDiagnosticsPath = false
+    @AppStorage(UIInteractionLog.enabledKey) private var logsInteractions = false
 
     var body: some View {
         SettingsSectionCard(title: "Build") {
@@ -52,6 +53,27 @@ struct SettingsAboutPane: View {
                     .buttonStyle(.appleSecondary)
                     .controlSize(.small)
                     .accessibilityIdentifier("settings.diagnostics.copyPath")
+                }
+                SettingsRowDivider()
+                SettingsControlRow(
+                    title: "Log how I use the interface",
+                    detail: "Local only — never leaves this Mac. Off by default. Logs clicks, navigation, scroll bursts, and dead clicks with zero typed text. Entries are deleted after 30 days.",
+                    alignment: .top
+                ) {
+                    Toggle(L10n.tr("Log how I use the interface"), isOn: $logsInteractions)
+                        .labelsHidden()
+                        .toggleStyle(.appleSwitch)
+                        .accessibilityLabel(L10n.tr("Log how I use the interface"))
+                        .accessibilityIdentifier("settings.diagnostics.interactionLog")
+                        .onChange(of: logsInteractions) { _, enabled in UIInteractionLog.shared.setEnabled(enabled) }
+                }
+                if logsInteractions {
+                    Button(L10n.tr("Reveal Interaction Log"), systemImage: "folder") {
+                        UIInteractionLog.shared.revealInFinder()
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("settings.diagnostics.revealInteractionLog")
                 }
             }
         }

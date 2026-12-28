@@ -659,3 +659,6 @@
 "Always on for the main bot. It looks after the other bots." = "Für den Hauptbot immer an. Er kümmert sich um die anderen Bots.";
 "The heartbeat waits while this bot sleeps." = "Der Heartbeat wartet, solange dieser Bot schläft.";
 "Turn on “Takes initiative” to use the heartbeat." = "Schalte „Takes initiative“ ein, um den Heartbeat zu nutzen.";
+"Log how I use the interface" = "Protokollieren, wie ich die Oberfläche nutze";
+"Local only — never leaves this Mac. Off by default. Logs clicks, navigation, scroll bursts, and dead clicks with zero typed text. Entries are deleted after 30 days." = "Nur lokal – verlässt diesen Mac nie. Standardmäßig aus. Protokolliert Klicks, Navigation, Scrollphasen und wirkungslose Klicks, aber keinerlei eingegebenen Text. Einträge werden nach 30 Tagen gelöscht.";
+"Reveal Interaction Log" = "Interaktionsprotokoll anzeigen";

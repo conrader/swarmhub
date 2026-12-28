@@ -659,3 +659,6 @@
 "Always on for the main bot. It looks after the other bots." = "メインボットでは常にオンです。ほかのボットの面倒を見ます。";
 "The heartbeat waits while this bot sleeps." = "このボットがスリープしている間、ハートビートは待機します。";
 "Turn on “Takes initiative” to use the heartbeat." = "ハートビートを使うには「Takes initiative」をオンにしてください。";
+"Log how I use the interface" = "インターフェイスの使い方を記録";
+"Local only — never leaves this Mac. Off by default. Logs clicks, navigation, scroll bursts, and dead clicks with zero typed text. Entries are deleted after 30 days." = "ローカルのみ — この Mac の外に出ることはありません。デフォルトではオフです。クリック、画面の移動、まとまったスクロール、反応のないクリックを記録し、入力した文字は一切記録しません。記録は 30 日後に削除されます。";
+"Reveal Interaction Log" = "操作ログを表示";
