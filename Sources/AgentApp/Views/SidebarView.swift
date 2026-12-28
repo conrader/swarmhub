@@ -260,6 +260,7 @@ private struct SidebarQuotaFooter: View {
                     fallbackActivity: { [store, server] in
                         store.herdrPolling.rosters.rostersByServer[server.id]?.activity(for: server)
                     },
+                    workingAgents: { [store, server] in store.workingAgents(on: server) },
                     refreshServerLoad: { [store, server] in
                         guard let client = await MainActor.run(body: { try? store.herdrClient(for: server) }) else { return nil }
                         return try? await client.serverLoad()

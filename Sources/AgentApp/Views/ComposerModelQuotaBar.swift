@@ -447,6 +447,10 @@ struct ComposerModelQuotaBar: View {
                 ComposerServerLoad(server: server, load: store.herdrPolling.serverLoad(for: server))
                     .foregroundStyle(.secondary)
                     .chromeProbe("composer_server_load")
+                    .layoutPriority(0.25)
+                // As room runs out the load shortens first, then this count falls back to its total, then the quota.
+                ComposerWorkingAgents(store: store, server: server)
+                    .layoutPriority(0.5)
             }
             quotaControl(
                 projection.quota,
@@ -614,6 +618,7 @@ struct ComposerModelQuotaBar: View {
                         serverName: server.name,
                         initialServerLoad: store.herdrPolling.serverLoad(for: server).snapshot,
                         fallbackActivity: store.herdrPolling.rosters.rostersByServer[server.id]?.activity(for: server),
+                        workingAgents: { [store, server] in store.workingAgents(on: server) },
                         refreshServerLoad: { [store, server] in
                             guard let client = await MainActor.run(body: { try? store.herdrClient(for: server) }) else { return nil }
                             return try? await client.serverLoad()
@@ -711,5 +716,19 @@ private struct ComposerServerLoad: View {
     var body: some View {
         ServerLoadLabel(server: server, average: load.average, isLoading: load.isLoading)
             .accessibilityIdentifier("composer.serverLoad")
+    }
+}
+
+/// Follows every bot and helper on the server by itself, so that their changes do not draw the whole bar again.
+private struct ComposerWorkingAgents: View {
+    let store: AppStore
+    let server: HerdrServer
+
+    var body: some View {
+        if let counts = store.workingAgents(on: server) {
+            WorkingAgentsLabel(counts: counts)
+                .accessibilityIdentifier("composer.workingAgents")
+                .chromeProbe("composer_working_agents")
+        }
     }
 }

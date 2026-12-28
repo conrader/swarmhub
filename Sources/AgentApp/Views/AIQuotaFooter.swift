@@ -21,6 +21,27 @@ struct ServerLoadLabel: View {
     }
 }
 
+/// Who works on the server, beside its load: the total, and how many of them are bots and helpers where that fits.
+struct WorkingAgentsLabel: View {
+    let counts: WorkingAgentCounts
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Text(verbatim: "·").foregroundStyle(.tertiary)
+            ViewThatFits(in: .horizontal) {
+                Text(verbatim: counts.wideText()).fixedSize()
+                Text(verbatim: counts.narrowText).fixedSize()
+            }
+            .monospacedDigit()
+            .foregroundStyle(counts.total == 0 ? .tertiary : .secondary)
+        }
+        .help(counts.summary())
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isStaticText)
+        .accessibilityLabel(counts.summary())
+    }
+}
+
 struct QuotaServerLoad: View {
     @EnvironmentObject private var store: AppStore
     @State private var load: Double?
@@ -66,6 +87,7 @@ struct AIQuotaFooter: View {
     var serverName: String? = nil
     var initialServerLoad: (@MainActor () -> ServerLoadSnapshot?)? = nil
     var fallbackActivity: (@MainActor () -> ServerActivity?)? = nil
+    var workingAgents: (@MainActor () -> WorkingAgentCounts?)? = nil
     var refreshServerLoad: (@Sendable () async -> ServerLoadSnapshot?)? = nil
     @State private var showing = false
 
@@ -143,6 +165,7 @@ struct AIQuotaFooter: View {
                 serverName: serverName,
                 initialServerLoad: initialServerLoad?(),
                 fallbackActivity: fallbackActivity?(),
+                workingAgents: workingAgents,
                 refreshServerLoad: refreshServerLoad
             )
         }
@@ -155,6 +178,8 @@ struct AIQuotaDetails: View {
     var serverName: String? = nil
     var initialServerLoad: ServerLoadSnapshot? = nil
     var fallbackActivity: ServerActivity? = nil
+    /// Asked while the popover is drawn, so its count follows the bots while it is open.
+    var workingAgents: (@MainActor () -> WorkingAgentCounts?)? = nil
     var refreshServerLoad: (@Sendable () async -> ServerLoadSnapshot?)? = nil
 
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
@@ -188,7 +213,8 @@ struct AIQuotaDetails: View {
             snapshot: liveServerLoad ?? initialServerLoad,
             fallbackServerName: serverName,
             fallbackActiveBots: fallbackActivity?.agents,
-            fallbackActiveHelpers: fallbackActivity?.helpers
+            fallbackActiveHelpers: fallbackActivity?.helpers,
+            working: workingAgents?()
         )
 
         VStack(alignment: .leading, spacing: 12) {
@@ -348,6 +374,14 @@ struct AIQuotaDetails: View {
             if let activity = display.activityLine {
                 serverLoadMetric(label: "Active", value: activity)
             }
+            if let working = display.workingLine {
+                serverLoadMetric(label: L10n.tr("Working"), value: working)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityAddTraits(.isStaticText)
+                    .accessibilityLabel(L10n.tr("Working"))
+                    .accessibilityValue(working)
+                    .accessibilityIdentifier("quota.popover.workingAgents")
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("quota.popover.serverLoad")
@@ -358,7 +392,8 @@ struct AIQuotaDetails: View {
             Text(label)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(width: 50, alignment: .leading)
+                .fixedSize()
+                .frame(minWidth: 50, alignment: .leading)
             Text(value)
                 .font(.caption)
                 .monospacedDigit()
