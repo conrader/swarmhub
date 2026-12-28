@@ -351,6 +351,38 @@ fn optional_str(args: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The file arguments of `whatsapp_draft` and `whatsapp_send`.
+struct WhatsappFile {
+    path: Option<String>,
+    name: Option<String>,
+    as_voice_note: bool,
+}
+
+fn whatsapp_file(args: &Value) -> Result<WhatsappFile, String> {
+    let text = |key: &str| -> Result<Option<String>, String> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.clone())),
+            Some(Value::String(_)) => Err(format!("Argument `{key}` must not be empty.")),
+            Some(_) => Err(format!("Argument `{key}` must be a string.")),
+        }
+    };
+    let path = text("file_path")?;
+    let name = match text("file_name")? {
+        Some(name) => Some(name),
+        None => text("filename")?,
+    };
+    let as_voice_note = match args.get("as_voice_note") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err("Argument `as_voice_note` must be a boolean.".to_owned()),
+    };
+    if path.is_none() && (name.is_some() || as_voice_note) {
+        return Err("Arguments `file_name`, `filename` and `as_voice_note` require `file_path`.".to_owned());
+    }
+    Ok(WhatsappFile { path, name, as_voice_note })
+}
+
 fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
     match name {
         "helper_start" => {
@@ -1431,16 +1463,36 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                     .and_then(|n| usize::try_from(n).ok()),
             },
         },
-        "whatsapp_draft" => cli::Ask::Whatsapp {
-            command: crate::whatsapp_integration::Command::Draft {
+        "whatsapp_media" => cli::Ask::Whatsapp {
+            command: crate::whatsapp_integration::Command::Media {
                 account_id: optional_str(args, "account_id"),
                 chat_jid: required_str(args, "chat_jid")?.to_owned(),
-                recipient_name: optional_str(args, "recipient_name"),
-                body: required_str(args, "body")?.to_owned(),
-                reply_to: optional_str(args, "reply_to"),
-                mode: optional_str(args, "mode"),
+                message_id: required_str(args, "message_id")?.to_owned(),
             },
         },
+        "whatsapp_draft" => {
+            let chat_jid = required_str(args, "chat_jid")?.to_owned();
+            let file = whatsapp_file(args)?;
+            let body = match (&file.path, args.get("body")) {
+                (Some(_), None | Some(Value::Null)) => String::new(),
+                (Some(_), Some(Value::String(text))) => text.clone(),
+                (Some(_), Some(_)) => return Err("Argument `body` must be a string.".to_owned()),
+                (None, _) => required_str(args, "body")?.to_owned(),
+            };
+            cli::Ask::Whatsapp {
+                command: crate::whatsapp_integration::Command::Draft {
+                    account_id: optional_str(args, "account_id"),
+                    chat_jid,
+                    recipient_name: optional_str(args, "recipient_name"),
+                    body,
+                    reply_to: optional_str(args, "reply_to"),
+                    mode: optional_str(args, "mode"),
+                    file_path: file.path,
+                    filename: file.name,
+                    as_voice_note: file.as_voice_note,
+                },
+            }
+        }
         "whatsapp_send" => {
             let chat_jid = required_str(args, "chat_jid")?.to_owned();
             let body = match args.get("body") {
@@ -1448,27 +1500,9 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 Some(Value::String(text)) => text.clone(),
                 Some(_) => return Err("Argument `body` must be a string.".to_owned()),
             };
-            let file_path = match args.get("file_path") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(path)) if !path.trim().is_empty() => Some(path.clone()),
-                Some(Value::String(_)) => {
-                    return Err("Argument `file_path` must be a non-empty file path.".to_owned());
-                }
-                Some(_) => return Err("Argument `file_path` must be a string.".to_owned()),
-            };
-            let filename = match args.get("filename") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(name)) if !name.trim().is_empty() => Some(name.clone()),
-                Some(Value::String(_)) => {
-                    return Err("Argument `filename` must be a non-empty string.".to_owned());
-                }
-                Some(_) => return Err("Argument `filename` must be a string.".to_owned()),
-            };
-            if body.trim().is_empty() && file_path.is_none() {
+            let file = whatsapp_file(args)?;
+            if body.trim().is_empty() && file.path.is_none() {
                 return Err("whatsapp_send requires `body`, `file_path`, or both.".to_owned());
-            }
-            if filename.is_some() && file_path.is_none() {
-                return Err("Argument `filename` requires `file_path`.".to_owned());
             }
             cli::Ask::Whatsapp {
                 command: crate::whatsapp_integration::Command::Send {
@@ -1477,8 +1511,9 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                     recipient_name: optional_str(args, "recipient_name"),
                     body,
                     reply_to: optional_str(args, "reply_to"),
-                    file_path,
-                    filename,
+                    file_path: file.path,
+                    filename: file.name,
+                    as_voice_note: file.as_voice_note,
                 },
             }
         }
@@ -3170,7 +3205,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 136);
+        assert_eq!(tools.len(), 137);
 
         let listed_none = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
@@ -3187,7 +3222,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(none_names.len(), 130);
+        assert_eq!(none_names.len(), 131);
         for omitted in [
             "gmail_search",
             "gmail_read",
@@ -3214,7 +3249,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 131);
+        assert_eq!(draft_names.len(), 132);
         assert!(draft_names.contains(&"gmail_draft"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
@@ -3235,7 +3270,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 132);
+        assert_eq!(send_only_names.len(), 133);
         assert!(send_only_names.contains(&"gmail_draft"));
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
@@ -3273,6 +3308,7 @@ mod tests {
             "whatsapp_chats",
             "whatsapp_search",
             "whatsapp_read",
+            "whatsapp_media",
             "whatsapp_draft",
             "whatsapp_send",
             "telegram_chats",
@@ -3996,6 +4032,51 @@ mod tests {
             .is_err(),
             "filename without file_path must fail"
         );
+        let media = parse_tool_call(
+            "whatsapp_media",
+            &json!({"chat_jid": "1555@s.whatsapp.net", "message_id": "3EB0IMG"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            media,
+            Action::Bot(cli::Ask::Whatsapp {
+                command: crate::whatsapp_integration::Command::Media { ref message_id, .. }
+            }) if message_id == "3EB0IMG"
+        ));
+        assert!(parse_tool_call("whatsapp_media", &json!({"chat_jid": "1555@s.whatsapp.net"})).is_err());
+        let voice = parse_tool_call(
+            "whatsapp_draft",
+            &json!({
+                "chat_jid": "1555@s.whatsapp.net",
+                "file_path": "/tmp/hello.ogg",
+                "file_name": "hello.ogg",
+                "as_voice_note": true
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            voice,
+            Action::Bot(cli::Ask::Whatsapp {
+                command: crate::whatsapp_integration::Command::Draft {
+                    ref body,
+                    ref file_path,
+                    ref filename,
+                    as_voice_note: true,
+                    ..
+                }
+            }) if body.is_empty()
+                && file_path.as_deref() == Some("/tmp/hello.ogg")
+                && filename.as_deref() == Some("hello.ogg")
+        ));
+        // Without a file, a draft still needs its text, and file arguments are refused.
+        for bad in [
+            json!({"chat_jid": "1555@s.whatsapp.net"}),
+            json!({"chat_jid": "1555@s.whatsapp.net", "body": "Hi", "file_name": "x.pdf"}),
+            json!({"chat_jid": "1555@s.whatsapp.net", "body": "Hi", "as_voice_note": true}),
+            json!({"chat_jid": "1555@s.whatsapp.net", "file_path": "/tmp/x.ogg", "as_voice_note": "yes"}),
+        ] {
+            assert!(parse_tool_call("whatsapp_draft", &bad).is_err(), "{bad}");
+        }
         let wa_defs = crate::whatsapp_integration::mcp_definitions();
         let send_def = wa_defs.iter().find(|d| d["name"] == "whatsapp_send").unwrap();
         assert_eq!(send_def["inputSchema"]["required"], json!(["chat_jid"]));

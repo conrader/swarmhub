@@ -9,18 +9,24 @@
  *     {"type":"status","status":"pairing|connected|reconnecting|disconnected|logged_out","jid":null,"phone":null,"error":null}
  *     {"type":"chat_metadata","jid":"...","name":"...","is_group":true}
  *     {"type":"message","id":"...","chat_jid":"...","chat_name":"...","is_group":false,"sender_jid":"...","sender_name":"...","from_me":false,"body":"...","media_type":null,"timestamp_ms":0}
+ *     {"type":"media","message_id":"...","chat_jid":"...","sender_jid":"...","from_me":false,"timestamp_ms":0,"media":{"kind":"image|video|audio|voice|document|sticker","mimetype":"...","file_name":null,"file_size":0,"is_voice":false,"descriptor":{...}|null}}
+ *     {"type":"media_result","req_id":"...","message_id":"...","ok":true,"file_size":0,"descriptor":null,"error":null}
  *     {"type":"send_result","req_id":"...","ok":true,"msg_id":"...","error":null}
  *
  *   stdin <- Rust supervisor (one JSON object per line):
- *     {"cmd":"send","owner_jid":"...","req_id":"...","chat_jid":"...","body":"...","reply_to":"...","reply_to_sender_jid":"...","reply_to_from_me":false,"reply_to_body":"...","file_path":"...","mimetype":"...","file_name":"...","media_kind":"image|document"}
+ *     {"cmd":"send","owner_jid":"...","req_id":"...","chat_jid":"...","body":"...","reply_to":"...","reply_to_sender_jid":"...","reply_to_from_me":false,"reply_to_body":"...","file_path":"...","mimetype":"...","file_name":"...","media_kind":"image|video|audio|voice|document"}
+ *     {"cmd":"download_media","req_id":"...","chat_jid":"...","message_id":"...","from_me":false,"participant":null,"descriptor":{...},"dest_path":"/abs/path","max_bytes":0,"urgent":false}
  *     {"cmd":"set_config","ingest_groups":true}
  *     {"cmd":"logout"}
  *     {"cmd":"stop"}
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_GROUP_LOOKUP_BACKOFF_MS = 60_000;
@@ -33,6 +39,28 @@ export const IMAGE_MIMETYPES = new Set([
   "image/png",
   "image/webp",
 ]);
+export const VIDEO_MIMETYPES = new Set(["video/mp4", "video/3gpp"]);
+export const AUDIO_MIMETYPES = new Set([
+  "audio/mpeg",
+  "audio/mp4",
+  "audio/ogg",
+  "audio/aac",
+  "audio/amr",
+]);
+const MEDIA_HOST_PREFIX = "https://mmg.whatsapp.net/";
+const MEDIA_DOWNLOAD_TIMEOUT_MS = 90_000;
+const MEDIA_REFRESH_TIMEOUT_MS = 30_000;
+const MAX_CONCURRENT_DOWNLOADS = 3;
+// WhatsApp answers these when the stored link expired; the phone can upload the file again.
+const MEDIA_REFRESH_STATUS = new Set([403, 404, 410]);
+const MEDIA_MESSAGE_KINDS = {
+  imageMessage: "image",
+  videoMessage: "video",
+  ptvMessage: "video",
+  audioMessage: "audio",
+  documentMessage: "document",
+  stickerMessage: "sticker",
+};
 
 export function parseBoolFlag(raw, defaultValue = true) {
   if (raw == null || raw === "") return defaultValue;
@@ -96,24 +124,28 @@ export function phoneFromJid(jid) {
 
 function unwrapMessage(message) {
   let current = message;
+  let viewOnce = false;
   for (let depth = 0; depth < 6 && current; depth += 1) {
+    const once =
+      current.viewOnceMessage?.message ||
+      current.viewOnceMessageV2?.message ||
+      current.viewOnceMessageV2Extension?.message;
     if (current.ephemeralMessage?.message) {
       current = current.ephemeralMessage.message;
-    } else if (current.viewOnceMessage?.message) {
-      current = current.viewOnceMessage.message;
-    } else if (current.viewOnceMessageV2?.message) {
-      current = current.viewOnceMessageV2.message;
+    } else if (once) {
+      viewOnce = true;
+      current = once;
     } else if (current.documentWithCaptionMessage?.message) {
       current = current.documentWithCaptionMessage.message;
     } else {
       break;
     }
   }
-  return current;
+  return { msg: current, viewOnce };
 }
 
 export function extractBodyAndMedia(rawMessage) {
-  const msg = unwrapMessage(rawMessage);
+  const { msg } = unwrapMessage(rawMessage);
   if (!msg) return { body: "", mediaType: null };
 
   if (typeof msg.conversation === "string") {
@@ -127,6 +159,9 @@ export function extractBodyAndMedia(rawMessage) {
   }
   if (msg.videoMessage) {
     return { body: msg.videoMessage.caption || "", mediaType: "video" };
+  }
+  if (msg.ptvMessage) {
+    return { body: msg.ptvMessage.caption || "", mediaType: "video" };
   }
   if (msg.audioMessage) {
     return { body: "", mediaType: msg.audioMessage.ptt ? "voice" : "audio" };
@@ -151,6 +186,274 @@ export function extractBodyAndMedia(rawMessage) {
     return { body: msg.contactMessage.displayName || "", mediaType: "contact" };
   }
   return { body: "", mediaType: null };
+}
+
+function toBase64(value) {
+  if (value == null) return null;
+  if (typeof value === "string") {
+    const text = value.replace(/^data:;base64,/, "");
+    return /^[A-Za-z0-9+/]+={0,2}$/.test(text) ? text : null;
+  }
+  if (value instanceof Uint8Array) {
+    return value.length > 0 ? Buffer.from(value).toString("base64") : null;
+  }
+  if (Array.isArray(value?.data)) {
+    return value.data.length > 0 ? Buffer.from(value.data).toString("base64") : null;
+  }
+  return null;
+}
+
+function toByteCount(value) {
+  if (value == null) return null;
+  const numeric = typeof value === "object" && typeof value.toNumber === "function"
+    ? value.toNumber()
+    : Number(value);
+  return Number.isSafeInteger(numeric) && numeric >= 0 ? numeric : null;
+}
+
+function cleanText(value, maxChars) {
+  if (typeof value !== "string") return null;
+  // eslint-disable-next-line no-control-regex
+  const text = value.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, maxChars);
+  return text || null;
+}
+
+/**
+ * The least that is needed to download the file later. The sender chooses `url` and `directPath`,
+ * so only WhatsApp's own media host is kept.
+ */
+export function buildMediaDescriptor(messageType, media) {
+  const mediaKey = toBase64(media?.mediaKey);
+  const url =
+    typeof media?.url === "string" && media.url.startsWith(MEDIA_HOST_PREFIX) ? media.url : null;
+  const directPath =
+    typeof media?.directPath === "string" && media.directPath.startsWith("/")
+      ? media.directPath
+      : null;
+  if (!mediaKey || (!url && !directPath)) return null;
+  return {
+    message_type: messageType === "ptvMessage" ? "videoMessage" : messageType,
+    url,
+    direct_path: directPath,
+    media_key: mediaKey,
+    file_sha256: toBase64(media.fileSha256),
+    file_enc_sha256: toBase64(media.fileEncSha256),
+    file_length: toByteCount(media.fileLength),
+    mimetype: cleanText(media.mimetype, 120),
+  };
+}
+
+export function extractMediaInfo(rawMessage) {
+  const { msg, viewOnce } = unwrapMessage(rawMessage);
+  if (!msg) return null;
+  for (const [messageType, kind] of Object.entries(MEDIA_MESSAGE_KINDS)) {
+    const media = msg[messageType];
+    if (!media || typeof media !== "object") continue;
+    const isVoice = messageType === "audioMessage" && Boolean(media.ptt);
+    return {
+      kind: isVoice ? "voice" : kind,
+      mimetype: cleanText(media.mimetype, 120),
+      file_name: cleanText(media.fileName, 255),
+      file_size: toByteCount(media.fileLength),
+      is_voice: isVoice,
+      // The sender asked that a view-once file is not kept.
+      descriptor: viewOnce || media.viewOnce ? null : buildMediaDescriptor(messageType, media),
+    };
+  }
+  return null;
+}
+
+function buildDownloadMessage(cmd) {
+  const descriptor = cmd?.descriptor;
+  const messageType = descriptor?.message_type;
+  if (!Object.hasOwn(MEDIA_MESSAGE_KINDS, String(messageType))) {
+    throw new Error("Unsupported WhatsApp media type.");
+  }
+  const clean = buildMediaDescriptor(messageType, {
+    url: descriptor.url,
+    directPath: descriptor.direct_path,
+    mediaKey: descriptor.media_key,
+    fileSha256: descriptor.file_sha256,
+    fileEncSha256: descriptor.file_enc_sha256,
+    fileLength: descriptor.file_length,
+    mimetype: descriptor.mimetype,
+  });
+  if (!clean) throw new Error("Incomplete WhatsApp media details.");
+  const bytes = (text) => (text ? Buffer.from(text, "base64") : undefined);
+  const key = {
+    remoteJid: String(cmd.chat_jid || ""),
+    id: String(cmd.message_id || ""),
+    fromMe: Boolean(cmd.from_me),
+  };
+  if (typeof cmd.participant === "string" && cmd.participant.trim()) {
+    key.participant = cmd.participant.trim();
+  }
+  return {
+    key,
+    message: {
+      [clean.message_type]: {
+        url: clean.url || `${MEDIA_HOST_PREFIX.slice(0, -1)}${clean.direct_path}`,
+        directPath: clean.direct_path || undefined,
+        mediaKey: bytes(clean.media_key),
+        fileSha256: bytes(clean.file_sha256),
+        fileEncSha256: bytes(clean.file_enc_sha256),
+        fileLength: clean.file_length ?? undefined,
+        mimetype: clean.mimetype || undefined,
+      },
+    },
+  };
+}
+
+function mediaErrorStatus(err) {
+  return Number(
+    err?.response?.status ?? err?.output?.statusCode ?? err?.statusCode ?? err?.status ?? 0,
+  );
+}
+
+function withTimeout(promise, timeoutMs, message) {
+  let timer;
+  const deadline = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
+async function streamMediaToFile(message, { downloadMediaMessage, tmpPath, maxBytes, timeoutMs }) {
+  const media = Object.values(message.message)[0];
+  const abort = new AbortController();
+  const timedOut = new Error("WhatsApp media download timed out.");
+  const timer = setTimeout(() => abort.abort(timedOut), timeoutMs);
+  const hash = crypto.createHash("sha256");
+  let size = 0;
+  try {
+    const stream = await downloadMediaMessage(message, "stream", {
+      options: { signal: abort.signal },
+    });
+    const meter = new Transform({
+      transform(chunk, _encoding, callback) {
+        size += chunk.length;
+        if (size > maxBytes) {
+          callback(new Error(`WhatsApp media exceeds the ${maxBytes} byte limit.`));
+          return;
+        }
+        hash.update(chunk);
+        callback(null, chunk);
+      },
+    });
+    await pipeline(
+      stream,
+      meter,
+      fs.createWriteStream(tmpPath, { flags: "wx", mode: 0o600 }),
+      { signal: abort.signal },
+    );
+  } catch (err) {
+    throw abort.signal.aborted ? timedOut : err;
+  } finally {
+    clearTimeout(timer);
+    // Closes the connection of a download that stopped early.
+    abort.abort();
+  }
+  if (size === 0) throw new Error("WhatsApp media is empty.");
+  if (media.fileSha256 && !hash.digest().equals(Buffer.from(media.fileSha256))) {
+    throw new Error("WhatsApp media checksum does not match.");
+  }
+  return size;
+}
+
+/** Downloads one media file to `dest_path`; asks the phone for a fresh link when the old one expired. */
+export async function executeDownloadCommand(
+  cmd,
+  {
+    sock,
+    emit,
+    downloadMediaMessage,
+    timeoutMs = MEDIA_DOWNLOAD_TIMEOUT_MS,
+    refreshTimeoutMs = MEDIA_REFRESH_TIMEOUT_MS,
+  },
+) {
+  const result = {
+    type: "media_result",
+    req_id: String(cmd?.req_id || ""),
+    message_id: String(cmd?.message_id || ""),
+  };
+  let tmpPath = null;
+  try {
+    if (!sock || typeof downloadMediaMessage !== "function") {
+      throw new Error("WhatsApp socket is not connected.");
+    }
+    const destPath = cmd.dest_path;
+    if (typeof destPath !== "string" || destPath.includes("\0") || !path.isAbsolute(destPath)) {
+      throw new Error("Invalid media dest_path.");
+    }
+    const requested = Number(cmd.max_bytes);
+    const maxBytes = requested > 0 ? Math.min(requested, MAX_ATTACHMENT_BYTES) : MAX_ATTACHMENT_BYTES;
+    let message = buildDownloadMessage(cmd);
+    let refreshed = false;
+    const partPath = `${destPath}.${crypto.randomBytes(6).toString("hex")}.part`;
+    tmpPath = partPath;
+    const download = () =>
+      streamMediaToFile(message, { downloadMediaMessage, tmpPath: partPath, maxBytes, timeoutMs });
+    let size;
+    try {
+      size = await download();
+    } catch (err) {
+      if (!MEDIA_REFRESH_STATUS.has(mediaErrorStatus(err)) || typeof sock.updateMediaMessage !== "function") {
+        throw err;
+      }
+      message = await withTimeout(
+        sock.updateMediaMessage(message),
+        refreshTimeoutMs,
+        "The WhatsApp link expired and the phone did not upload the file again.",
+      );
+      refreshed = true;
+      fs.rmSync(partPath, { force: true });
+      size = await download();
+    }
+    fs.renameSync(partPath, destPath);
+    tmpPath = null;
+    const [messageType, media] = Object.entries(message.message)[0];
+    emit({
+      ...result,
+      ok: true,
+      file_size: size,
+      descriptor: refreshed ? buildMediaDescriptor(messageType, media) : null,
+      error: null,
+    });
+  } catch (err) {
+    if (tmpPath) fs.rmSync(tmpPath, { force: true });
+    emit({
+      ...result,
+      ok: false,
+      file_size: null,
+      descriptor: null,
+      error: (err?.message || String(err)).slice(0, 240),
+    });
+  }
+}
+
+/** Runs at most `limit` tasks at once. An urgent task goes to the front of the queue. */
+export function createTaskQueue(limit = MAX_CONCURRENT_DOWNLOADS) {
+  const waiting = [];
+  let active = 0;
+  const next = () => {
+    while (active < limit && waiting.length > 0) {
+      const { task, done } = waiting.shift();
+      active += 1;
+      Promise.resolve()
+        .then(task)
+        .catch(() => {})
+        .finally(() => {
+          active -= 1;
+          done();
+          next();
+        });
+    }
+  };
+  return (task, { urgent = false } = {}) =>
+    new Promise((done) => {
+      waiting[urgent ? "unshift" : "push"]({ task, done });
+      next();
+    });
 }
 
 function normalizeTimestampMs(rawTs) {
@@ -204,6 +507,28 @@ export function buildSendMessageContent(cmd) {
     typeof cmd.body === "string" && cmd.body.trim().length > 0
       ? cmd.body
       : undefined;
+  const baseMimetype = mimetype.split(";")[0].trim();
+  if (cmd.media_kind === "voice" || cmd.media_kind === "audio") {
+    if (caption !== undefined) {
+      throw new Error("WhatsApp audio cannot carry a caption.");
+    }
+    if (cmd.media_kind === "voice") {
+      if (baseMimetype !== "audio/ogg") {
+        throw new Error("A WhatsApp voice note must be an OGG/Opus file.");
+      }
+      return { audio: { url: filePath }, mimetype: "audio/ogg; codecs=opus", ptt: true };
+    }
+    if (AUDIO_MIMETYPES.has(baseMimetype)) {
+      return { audio: { url: filePath }, mimetype };
+    }
+  }
+  if (cmd.media_kind === "video" && VIDEO_MIMETYPES.has(baseMimetype)) {
+    const content = { video: { url: filePath }, mimetype };
+    if (caption !== undefined) {
+      content.caption = caption;
+    }
+    return content;
+  }
   const sendAsDocument =
     cmd.media_kind === "document" ||
     cmd.send_as_document === true ||
@@ -504,6 +829,19 @@ export function createBridgeController({
       media_type: mediaType,
       timestamp_ms: timestampMs,
     });
+    // After the message, so that the server already knows which message the file belongs to.
+    const media = extractMediaInfo(record.message);
+    if (media) {
+      emit({
+        type: "media",
+        message_id: String(key.id),
+        chat_jid: chatJid,
+        sender_jid: senderJid,
+        from_me: fromMe,
+        timestamp_ms: timestampMs,
+        media,
+      });
+    }
 
     if (resolveGroupSubject && isGroup && !chatNames.has(chatJid)) {
       maybeResolveGroupSubject(chatJid);
@@ -618,6 +956,8 @@ function runCli() {
 
   let sock = null;
   let stopping = false;
+  let downloadMediaMessage = null;
+  const queueDownload = createTaskQueue();
   const controller = createBridgeController({
     emit,
     getSock: () => sock,
@@ -630,6 +970,7 @@ function runCli() {
       import("pino"),
     ]);
     const makeWASocket = baileysModule.default;
+    downloadMediaMessage = baileysModule.downloadMediaMessage;
     const {
       Browsers,
       DisconnectReason,
@@ -709,6 +1050,10 @@ function runCli() {
 
     if (cmd.cmd === "send") {
       await executeSendCommand(cmd, { sock, emit });
+    } else if (cmd.cmd === "download_media") {
+      await queueDownload(() => executeDownloadCommand(cmd, { sock, emit, downloadMediaMessage }), {
+        urgent: cmd.urgent === true,
+      });
     } else if (cmd.cmd === "set_config") {
       if (typeof cmd.ingest_groups === "boolean") {
         controller.setIngestGroups(cmd.ingest_groups);

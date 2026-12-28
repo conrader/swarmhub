@@ -2170,6 +2170,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-episode-search-events.sql"),
         include_str!("migrate-email-drafts-from.sql"),
         include_str!("migrate-gmail-drafts.sql"),
+        include_str!("migrate-whatsapp-media.sql"),
     ]
 }
 
@@ -2361,7 +2362,7 @@ pub(crate) fn migrate(
             } else {
                 db.execute_batch(script)?;
             }
-        } else if matches!(target, 139 | 140 | 148 | 149 | 151 | 169 | 174 | 176) {
+        } else if matches!(target, 139 | 140 | 148 | 149 | 151 | 169 | 174 | 176 | 178) {
             // A historical migration may be replayed and reset user_version while keeping newer columns.
             let mut sql = String::new();
             for line in script.lines() {
@@ -3949,6 +3950,47 @@ mod tests {
             db.execute_batch("PRAGMA user_version=999;").unwrap();
             assert!(migrate(&db, None).is_err());
         }
+    }
+
+    /// Version 178 adds the files of WhatsApp messages and drafts. A draft from before keeps its row, and a
+    /// replay keeps the files.
+    #[test]
+    fn migration_178_adds_whatsapp_files_and_can_be_replayed() {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db, None).unwrap();
+        // Back to the layout of version 177.
+        db.execute_batch("DROP TABLE whatsapp_message_media;").unwrap();
+        for column in ["file_path", "file_name", "file_mimetype", "file_kind", "file_size", "file_sha256"] {
+            db.execute_batch(&format!("ALTER TABLE whatsapp_outbound_drafts DROP COLUMN {column};")).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO whatsapp_accounts(id,created_ms,updated_ms) VALUES('a',1,1);
+             INSERT INTO whatsapp_outbound_drafts(id,account_id,bot_name,chat_jid,body,created_ms,updated_ms)
+                 VALUES('old','a','Comms','1@s.whatsapp.net','Hi',1,1);
+             PRAGMA user_version=177;",
+        ).unwrap();
+        migrate(&db, None).unwrap();
+        let version = || db.query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0)).unwrap();
+        assert_eq!(version(), latest_version());
+        let old: (String, String, Option<String>) = db.query_row(
+            "SELECT body,status,file_path FROM whatsapp_outbound_drafts WHERE id='old'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(old, ("Hi".into(), "pending".into(), None));
+
+        db.execute_batch(
+            "UPDATE whatsapp_outbound_drafts SET file_name='offer.pdf' WHERE id='old';
+             INSERT INTO whatsapp_message_media(account_id,message_id,chat_jid,kind,created_ms,updated_ms)
+                 VALUES('a','m','1@s.whatsapp.net','image',1,1);
+             PRAGMA user_version=177;",
+        ).unwrap();
+        migrate(&db, None).unwrap();
+        assert_eq!(version(), latest_version());
+        let kept: (String, i64) = db.query_row(
+            "SELECT file_name,(SELECT count(*) FROM whatsapp_message_media) FROM whatsapp_outbound_drafts WHERE id='old'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(kept, ("offer.pdf".into(), 1));
     }
 
     #[test]
