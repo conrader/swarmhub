@@ -298,6 +298,8 @@ import AppKit
     // Keep capability observations scoped to the endpoint, including address changes.
     var botQueueCores: [HerdrServer: String] = [:]
     var botChoiceReplyServers: Set<HerdrServer> = []
+    /// Servers with `HerdrClient.Workspace.steerQueueFallback`.
+    var steerQueueServers: Set<HerdrServer> = []
     /// Per-server short-TTL cache & in-flight coalescer for `/api/workspace` and `/api/profiles`.
     var herdrWorkspaceCaches: [String: (key: String, cache: HerdrWorkspaceCache)] = [:]
     /// Per-server `workspace_root` observed from `/api/workspace` (e.g. `/Users/you/swarmhub-agents`), for resolving relative links.

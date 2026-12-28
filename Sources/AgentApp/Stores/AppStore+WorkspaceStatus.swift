@@ -99,8 +99,9 @@ extension AppStore {
         }
     }
 
-    /// One explicit steer, pinned to the displayed session. Never replay a
-    /// possibly delivered write as a new queue entry after a transport failure.
+    /// One explicit steer, pinned to the displayed session. When it fails, the same message goes to the bot's queue
+    /// under the same ID. After a lost answer that needs a server which knows both as one message
+    /// (`steerQueueFallback`); an older one could deliver it twice, so there it stays unconfirmed.
     func sendWorkspaceSteer(_ user: ChatMessage, bot: Bot, session: WorkspaceSteerTarget) -> Bool {
         let server = herdrServer(for: bot)
         guard let core = botQueueCores[server], !core.isEmpty, !herdrWaits(bot).waits,
@@ -163,6 +164,8 @@ extension AppStore {
         armWorkspaceReceipt(user, bot: bot)
         Task {
             defer { turns.inFlightSteers.remove(user.id) }
+            // Nothing can have been delivered before the steer itself is posted.
+            var queueIsSafe = true
             do {
                 let workspace = try await client.workspace()
                 guard workspace.core == core, workspace.currentTurnSteer == true, workspace.taskStatuses != nil,
@@ -175,8 +178,9 @@ extension AppStore {
                       files.isEmpty || workspace.attachments == true, !herdrWaits(bot).waits,
                       herdrServer(for: bot) == server, bots.contains(where: { $0 === bot }),
                       bot.messages.contains(where: { $0 === user }), !user.workspaceRetired
-                else { throw BackendError.unavailable("The current turn is unavailable.") }
+                else { throw BackendError.unavailable(Self.currentTurnUnavailable) }
                 try client.checkLaunchRestrictions(of: agent)
+                queueIsSafe = workspace.steerQueueFallback == true
                 guard let task = try await client.steerCurrentTurn(of: agent, core: core, text: user.modelText,
                                                                    files: files, clientID: user.id)
                 else { throw HerdrClient.Failure.unconfirmedDelivery }
@@ -204,30 +208,23 @@ extension AppStore {
                     user.projectWorkspaceStatus(result.taskStatus, task: task, bot: bot.id, server: server.id, started: started)
                 }
             } catch {
+                // The roster can confirm the steer although its own answer was lost.
+                if let status = user.workspaceStatus, status.state == "steer_accepted", !user.workspaceRetired,
+                   user.metadata[Self.herdrTaskIDKey] == nil, herdrServer(for: bot) == server,
+                   bots.contains(where: { $0 === bot }), bot.messages.contains(where: { $0 === user }) {
+                    user.confirmWorkspaceTask(status.taskId, server: server.id)
+                    user.metadata[SteerKey.steer] = "server"
+                    save()
+                    return
+                }
                 for key in turns.steers.keys {
                     turns.steers[key]?.bubbles.removeAll { $0 === user }
                     if turns.steers[key]?.bubbles.isEmpty == true { turns.steers[key] = nil }
                 }
-                if Self.shouldFallbackWorkspaceSteerToQueue(error),
-                   !steerDeliveryIsUncertain(error),
-                   user.metadata[Self.herdrTaskIDKey] == nil,
-                   !user.workspaceRetired,
-                   usesWorkspaceQueue(bot),
-                   herdrServer(for: bot) == server,
-                   bots.contains(where: { $0 === bot }),
-                   bot.messages.contains(where: { $0 === user }) {
-                    user.metadata[SteerKey.steer] = nil
-                    user.metadata[TurnReplyText.origin] = nil
-                    user.metadata[SteerKey.targetTask] = nil
-                    user.metadata[SteerKey.afterVisibleReply] = nil
-                    user.workspaceStatus = nil
-                    user.workspaceLine = nil
-                    if waitForTurn(user, in: bot, reason: "Draft on this Mac · awaiting workspace confirmation",
-                                   predecessor: .independent) {
-                        armWorkspaceReceipt(user, bot: bot)
-                        sendQueuedNextMessage()
-                        return
-                    }
+                if queueIsSafe || !steerDeliveryIsUncertain(error),
+                   queueFailedSteer(user, bot: bot, server: server, error: error) {
+                    sendQueuedNextMessage()
+                    return
                 }
                 let uncertain = steerDeliveryIsUncertain(error)
                 user.retireWorkspaceStatus()
@@ -241,15 +238,5 @@ extension AppStore {
             save()
         }
         return true
-    }
-
-    private static func shouldFallbackWorkspaceSteerToQueue(_ error: Error) -> Bool {
-        if case HerdrClient.Failure.http(let code, _) = error, code == 404 || code == 409 {
-            return true
-        }
-        if case BackendError.unavailable(let reason) = error, reason == "The current turn is unavailable." {
-            return true
-        }
-        return false
     }
 }

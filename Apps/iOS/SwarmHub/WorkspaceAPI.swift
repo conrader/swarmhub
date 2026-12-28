@@ -786,6 +786,8 @@ struct Workspace: Decodable, Sendable, Equatable {
     var codexTurnSteer: Bool? = nil
     var terminalTurnSteer: Bool? = nil
     var currentTurnSteer: Bool? = nil
+    /// A steer and a queued message with the same client ID are one message on this server.
+    var steerQueueFallback: Bool? = nil
     /// Code jobs on the server's hosts (`?codejobs=true`), as the Mac reads them for a bot's working state.
     var codejobActivity: CodejobActivity? = nil
     /// The AI accounts' usage limits and the server's load, from a workspace that sends them.

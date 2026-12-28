@@ -1676,6 +1676,40 @@ func defaultMidTurnSteerFallsBackToEnqueueOnceOnTurnEnded(status: Int) async thr
     #expect(item.session == SessionRef(core: "", address: "a", createdMs: 0))
 }
 
+@MainActor @Test(arguments: [(408, false), (429, false), (500, true), (503, true), (504, true), (503, false)])
+func busyServerSteerFallsBackToTheQueueUnlessItCouldArriveTwice(status: Int, knowsBothAsOne: Bool) async throws {
+    let f = ChatFixture()
+    let api = try #require(f.store.api)
+    let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(
+        #"{"core":"core-1","bot_message_queue":true,"current_turn_steer":true,"steer_queue_fallback":\#(knowsBothAsOne),"agents":[{"address":"t1","name":"alpha","state":"live","created_ms":123,"status":{"state":"working"}}],"templates":[]}"#.utf8))
+    f.store.activate(api, workspace: workspace)
+    f.store.bots = [chatBot]
+
+    let write = try #require(f.store.submit("do not lose this", to: chatBot, in: f.connection))
+    let steer = try await f.next("/api/agents/t1/123/steer")
+    let clientID = try #require(try #require(steer.jsonBody())["client_message_id"] as? String)
+    steer.finish(#"{"error":"Busy"}"#, status: status)
+
+    if status >= 500 && !knowsBothAsOne {
+        // An older server may have typed it and would type the queued copy too.
+        await write.value
+        let item = try #require(f.store.chats["a"]?.outbox.first)
+        guard case .uncertain = item.delivery else { Issue.record("Expected uncertain, got \(item.delivery)"); return }
+        return
+    }
+    let fallback = try await f.next("/api/bots/a/messages")
+    let body = try #require(fallback.jsonBody())
+    #expect(body["client_message_id"] as? String == clientID)
+    #expect(body["text"] as? String == "do not lose this")
+    fallback.finish(#"{"queued":true,"task_id":88}"#, status: 202)
+    await write.value
+
+    let item = try #require(f.store.chats["a"]?.outbox.first)
+    #expect(item.id == clientID)
+    #expect(item.delivery == .queued)
+    #expect(item.taskID == 88)
+}
+
 @MainActor @Test func idleBotOrServerWithoutSteerCapabilityEnqueuesDirectly() async throws {
     for (label, json) in [
         ("idle", #"{"core":"core-1","bot_message_queue":true,"current_turn_steer":true,"agents":[{"address":"t1","name":"alpha","state":"live","created_ms":123,"status":{"state":"idle"}}],"templates":[]}"#),

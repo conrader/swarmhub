@@ -2229,10 +2229,17 @@ import SwiftUI
         }
     }
 
-    private nonisolated static func shouldFallbackFromSteer(_ error: Error) -> Bool {
+    /// Whether a failed steer goes to the bot's queue instead. After a lost or unclear answer only a server that
+    /// knows both as one message (`oneMessage`) makes that safe; an older one could deliver it twice.
+    private nonisolated static func shouldFallbackFromSteer(_ error: Error, oneMessage: Bool) -> Bool {
         switch error as? WorkspaceAPI.Failure {
-        case .http(404, _), .http(409, _), .notSent:
+        case .http(404, _), .http(408, _), .http(409, _), .http(429, _), .notSent:
             return true
+        case .http(let code, _):
+            return code >= 500 && oneMessage
+        // `.unreachable` also stands for every transport error without a case of its own.
+        case .timedOut, .connectionLost, .unreachable, .unconfirmed, .undecodable:
+            return oneMessage
         default:
             return false
         }
@@ -2270,8 +2277,8 @@ import SwiftUI
             do {
                 let receipt = try await api.steer(agent, core: roster.core, text: text, files: attachments, clientID: item.id)
                 return SendResult(session: steerSession, taskID: receipt.taskId, delivery: receipt.delivery)
-            } catch where Self.shouldFallbackFromSteer(error) {
-                // Turn ended / agent went idle / 404 / 409 before delivery: fall back transparently to enqueue/send
+            } catch where Self.shouldFallbackFromSteer(error, oneMessage: roster.botMessageQueue == true && roster.steerQueueFallback == true) {
+                // The turn ended, or the server was busy or did not answer: fall back transparently to enqueue/send
                 // with the exact same `item.id` so messages are never lost or duplicated.
             } catch {
                 return writeFailure(error, session: steerSession)

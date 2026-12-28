@@ -399,6 +399,80 @@ import Testing
         #expect(bot.messages.map(\.content) == ["Investigate", "Initial findings before steer.", "Also check latency", "Latency looks good."])
     }
 
+    /// Every failure that can pass goes to the bot's queue under the same ID, never to "Not delivered".
+    /// `status` 0 is a steer whose answer never arrives.
+    @Test(arguments: [(408, true), (409, true), (429, true), (500, true), (502, true), (503, true), (504, true), (0, true),
+                      (408, false), (409, false), (429, false)])
+    func failedWorkspaceSteerGoesToTheQueueWithTheSameID(status: Int, knowsBothAsOne: Bool) async throws {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let bot = Bot(name: "Research", backend: .herdr)
+        let enqueuePath = "/api/bots/\(bot.id.uuidString.lowercased())/messages"
+        let http = steerFixture(for: bot, status: status, knowsBothAsOne: knowsBothAsOne)
+        let server = attach(store, bot: bot, http: http)
+        let user = ChatMessage(role: .user, content: "Do not lose this")
+        let target = WorkspaceSteerTarget(session: .init(address: "t1", createdMs: 1), task: 300)
+
+        #expect(store.sendWorkspaceSteer(user, bot: bot, session: target))
+        try await waitUntil(timeout: .seconds(10)) { user.metadata[AppStore.herdrTaskIDKey] != nil }
+
+        let queued = MockHTTPProtocol.recorded(http.host).filter { $0.url?.path == enqueuePath }
+        #expect(queued.count == 1)
+        let data = try #require(queued.first?.bodyData)
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(body["client_message_id"] as? String == user.id.uuidString)
+        #expect(body["text"] as? String == "Do not lose this")
+        #expect(user.metadata[AppStore.herdrTaskIDKey] == AppStore.herdrTaskIDValue(serverID: server.id, taskID: 302))
+        #expect(user.metadata[SteerKey.steer] == nil)
+        #expect(!store.canSendAsNextMessage(user, in: bot))
+        #expect(SteerCopy.caption(user) == nil)
+    }
+
+    /// An older server would type both copies, so a steer it may have taken is not sent again.
+    @Test func lostSteerAnswerFromAnOlderServerStaysUnconfirmed() async throws {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let bot = Bot(name: "Research", backend: .herdr)
+        let http = steerFixture(for: bot, status: 503, knowsBothAsOne: false)
+        _ = attach(store, bot: bot, http: http)
+        let user = ChatMessage(role: .user, content: "Maybe there")
+
+        #expect(store.sendWorkspaceSteer(user, bot: bot, session: .init(session: .init(address: "t1", createdMs: 1), task: 300)))
+        try await waitUntil(timeout: .seconds(10)) { user.metadata[SteerKey.steer] == "uncertain" }
+        #expect(!MockHTTPProtocol.recorded(http.host).contains { $0.url?.path.hasSuffix("/messages") == true })
+    }
+
+    private func steerFixture(for bot: Bot, status: Int, knowsBothAsOne: Bool) -> (host: String, session: URLSession) {
+        let agentName = bot.herdrAgentName, enqueuePath = "/api/bots/\(bot.id.uuidString.lowercased())/messages"
+        let http = MockHTTPProtocol.serve { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/workspace" {
+                return (200, [
+                    "core": "core", "current_turn_steer": true, "bot_message_queue": true,
+                    "steer_queue_fallback": knowsBothAsOne, "task_statuses": [], "templates": [],
+                    "agents": [["address": "t1", "name": agentName, "state": "live", "created_ms": 1,
+                                "active_human_task": 300, "status": ["state": "working"]]]
+                ])
+            }
+            // A 2xx without a receipt is what a lost answer looks like to the client.
+            if path == "/api/agents/t1/1/steer" { return status == 0 ? (200, [:]) : (status, ["error": "Busy"]) }
+            if path == enqueuePath { return (202, ["queued": true, "task_id": 302]) }
+            if path.hasPrefix(enqueuePath + "/") {
+                return (200, ["core": "core", "address": "t1", "created_ms": 1, "state": "pending"])
+            }
+            return (404, [:])
+        }
+        return (http.host, http.session)
+    }
+
+    private func attach(_ store: AppStore, bot: Bot, http: (host: String, session: URLSession)) -> HerdrServer {
+        let server = HerdrServer(id: serverID, name: "Fixture", kind: .address, address: "http://\(http.host)")
+        store.saveHerdrServer(server, token: "fixture")
+        store.herdrClientSetup = { $0.session = http.session }
+        store.bots = [bot]
+        store.botQueueCores[server] = "core"
+        store.defaults.set([bot.id.uuidString.lowercased()], forKey: "herdrTeamMembers.\(server.id)")
+        return server
+    }
+
     @Test func failedAndQueuedFallbackWorkspaceSteersLeaveNoStaleAnchors() async throws {
         let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
         let bot = Bot(name: "Research", backend: .herdr)

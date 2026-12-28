@@ -659,6 +659,8 @@ extension AppStore {
             botQueueCores[activeServer] = workspace.botMessageQueue == true ? workspace.core ?? "" : nil
             if workspace.botChoiceReply == true { botChoiceReplyServers.insert(activeServer) }
             else { botChoiceReplyServers.remove(activeServer) }
+            if workspace.steerQueueFallback == true { steerQueueServers.insert(activeServer) }
+            else { steerQueueServers.remove(activeServer) }
             // A bridge can come back or upgrade without a Mac network path change.
             if workspace.botMessageQueue == true, gainedQueue || herdrHelperFailures[serverID, default: 0] > 0 {
                 reconcileSubmissions(on: activeServer)

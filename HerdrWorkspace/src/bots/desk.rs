@@ -55,6 +55,10 @@ const UNKNOWN_BOT: &str = "This agent does not belong to a bot that SwarmHub kno
 const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
 
 static WAKE: Notify = Notify::const_new();
+/// Wakes only the loop that delivers waiting person messages (`serve_people`).
+static PERSON_WAKE: Notify = Notify::const_new();
+/// How long a person message waits at most for a look when its wake was missed.
+const PERSON_POLL: Duration = Duration::from_secs(1);
 /// Bots with a delivery on its way: one message at a time is typed into an agent.
 static BUSY: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
 
@@ -68,6 +72,12 @@ pub(crate) fn kick() {
     #[cfg(test)]
     KICK_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     WAKE.notify_one();
+    wake_people();
+}
+
+/// Has waiting person messages looked at now, without starting a round of the clock.
+pub(crate) fn wake_people() {
+    PERSON_WAKE.notify_one();
 }
 
 struct BusyGuard((PathBuf, String));
@@ -777,6 +787,7 @@ pub(crate) fn start_serving(w: Workspace) {
     recover_outbox(&w.history);
     crate::jobs::start_serving(w.clone());
     tokio::spawn(super::ci::serve(w.history.clone()));
+    tokio::spawn(serve_people(w.clone(), PERSON_POLL));
     let clock = w.clone();
     tokio::spawn(async move {
         let mut subscriptions = BTreeMap::new();
@@ -797,6 +808,26 @@ pub(crate) fn start_serving(w: Workspace) {
             }
         }
     });
+}
+
+/// Delivers waiting person messages apart from the clock, whose round can take minutes when a query or Core is
+/// slow. `BusyGuard` and the claim in `deliver_person` keep it from typing what `tick` or `dispatch_person_now`
+/// already took.
+async fn serve_people(w: Workspace, poll: Duration) {
+    loop {
+        let _ = tokio::time::timeout(poll, PERSON_WAKE.notified()).await;
+        let lane = w.clone();
+        // It waits for the history's writer, which must not hold up a thread of the runtime.
+        let _ = tokio::task::spawn_blocking(move || {
+            let idle = lane.history.reader().is_ok_and(|db| {
+                crate::history::History::pending_person_messages(&db).is_ok_and(|waiting| waiting.is_empty())
+            });
+            if !idle {
+                drain_people(&lane);
+            }
+        })
+        .await;
+    }
 }
 
 pub(crate) fn recover_outbox(history: &crate::History) {
@@ -982,7 +1013,7 @@ async fn tick(
     subscriptions: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
     core_retry: &mut Option<Instant>,
 ) {
-    // Reserve the per-bot delivery slots before any background maintenance or Core probes.
+    // `serve_people` delivers these. This look also expires old rows, and starts deliveries without waiting for them.
     drain_people(w);
     w.parks.retry_reconciliation(&w.history).await;
     // Person queues also exist in workspaces without registered bots.
@@ -1937,7 +1968,12 @@ pub(crate) async fn observe_turns(
                     let core = w.core.clone();
                     let filter = serde_json::json!({"terminal":agent.address});
                     subscriptions.insert(agent.address.clone(), tokio::spawn(async move {
-                        core.follow(filter, &WAKE).await;
+                        // The end of a turn wakes the person messages behind it too, not only the clock.
+                        let changed = Notify::new();
+                        tokio::select! {
+                            () = core.follow(filter, &changed) => { kick(); }
+                            () = async { loop { changed.notified().await; kick(); } } => {}
+                        }
                     }));
                 }
             }
@@ -10558,6 +10594,75 @@ Started the background server.\n\
             "persistent auth prompt past AGY_AUTH_STARTUP_WINDOW_MS must alert"
         );
 
+        server.abort();
+    }
+
+    /// The only test that runs `serve_people`: a wake reaches one waiting loop.
+    #[tokio::test]
+    async fn person_lane_delivers_once_on_a_wake_without_the_clock() {
+        use std::sync::{Arc, Mutex};
+        use serde_json::json;
+
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let key = testing::session(&history, "Alpha", "lane");
+        let bot = testing::bot(&history, "Alpha");
+        let terminals = Arc::new(Mutex::new(vec![json!({
+            "address": "lane", "created_ms": 42, "name": bot.agent_name, "state": "live",
+            "template": "fixture", "turn": 3, "status": {"state": "idle"},
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        })]));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("lane.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, Arc::new(Mutex::new(Vec::new())), sends.clone());
+        let w = test_workspace(&history, socket);
+        // `tick` never runs here, and an hour's poll leaves the wake as the only way to be delivered.
+        let lane = tokio::spawn(serve_people(w.clone(), Duration::from_secs(3600)));
+
+        let task = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Are you there?","client_message_id":"lane-1"})).unwrap(),
+            &[],
+        )
+        .unwrap();
+        // The other two ways to deliver it, at the same time.
+        dispatch_person_now(w.clone(), Some(bot.id.clone()), String::new(), String::new(), 0);
+        drain_people(&w);
+        wake_people();
+
+        let state = || -> String {
+            history.db().unwrap().query_row(
+                "SELECT state FROM person_pending WHERE task=?1", [task], |r| r.get(0),
+            ).unwrap()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while state() != "delivered" && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(state(), "delivered");
+
+        // Nothing but the lane is asked for the second one.
+        let second = crate::bot_messages::admit(
+            &history,
+            &bot.id,
+            serde_json::from_value(json!({"text":"Second one","client_message_id":"lane-2"})).unwrap(),
+            &[],
+        )
+        .unwrap();
+        while tokio::time::Instant::now() < deadline
+            && history.db().unwrap().query_row(
+                "SELECT state!='delivered' FROM person_pending WHERE task=?1", [second], |r| r.get::<_, bool>(0),
+            ).unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        wake_people();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let texts: Vec<String> = sends.lock().unwrap().iter()
+            .map(|call| call["text"].as_str().unwrap_or_default().to_owned()).collect();
+        assert_eq!(texts.iter().filter(|t| t.contains("Are you there?")).count(), 1, "{texts:?}");
+        assert_eq!(texts.iter().filter(|t| t.contains("Second one")).count(), 1, "{texts:?}");
+        lane.abort();
         server.abort();
     }
 
