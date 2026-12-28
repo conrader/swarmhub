@@ -6,6 +6,9 @@
 - Brings the AI quota and the server's one-minute load back to the message box on the Mac, beside the model picker. Clicking the quota opens all AI usage limits and the server load (#todo-6698).
 - Lists the shell commands a bot left running in the background under it in the sidebar (Mac and iPhone), with a dot, the command and its running time. Helpers keep the bot's small face, and a running command does not make the bot look busy (#todo-6702).
 - Makes `memory_search` put what the person said before helper reports and check-ins, and a later decision before the answer it changed. It also reads far less from the database for each search, stores approvals that got no reply, and keeps the app's own notes on bots and helpers out of what it stores (#todo-6813).
+- Lets Todo wakes, the daily Todo cleanup and the check after a release reach bots that once started a helper that never answered. Such a helper now holds them for a day, or for as long as its Todo is open, and no longer forever (#todo-6851).
+- Closes a failed helper Todo after 7 days without a change and keeps why it failed. A failed review stays open (#todo-6851).
+- Gives a bot a Todo of its own for review findings on a helper's work that nobody touched for a day, so a wake reminds it of them (#todo-6851).
 
 ## 0.8.259 (build 291)
 
