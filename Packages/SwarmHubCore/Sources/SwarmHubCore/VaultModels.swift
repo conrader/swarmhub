@@ -502,6 +502,7 @@ public enum VaultDecision: Sendable, Equatable, CustomStringConvertible, CustomD
     public var description: String {
         switch self {
         case .acceptProposal: "VaultDecision.acceptProposal"
+        case .approvePurchase: "VaultDecision.approvePurchase"
         case .save(let v): "VaultDecision.save(\(v == nil ? "nil" : "<redacted>"))"
         case .allowRepeated(let v): "VaultDecision.allowRepeated(\(v == nil ? "nil" : "<redacted>"))"
         case .allowPermanently(let v): "VaultDecision.allowPermanently(\(v == nil ? "nil" : "<redacted>"))"
