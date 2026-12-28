@@ -39,6 +39,7 @@ pub(crate) struct Runtime {
     pub program: PathBuf,
     pub rootless: bool,
     docker_ncpu: Option<u32>,
+    box_cpus_override: Option<String>,
     /// Whether discovery established the security mode.
     pub known: bool,
     /// Why a Docker probe failed, when `known` is false.
@@ -208,10 +209,14 @@ const BOX_CPUS_BOUNDS: std::ops::RangeInclusive<f64> = 0.5..=4.0;
 
 /// The value for `--cpus`; never more than the daemon has, which Docker refuses.
 fn box_cpus(ncpu: Option<u32>, asked: Option<&str>) -> String {
+    let default_cpus = match ncpu.filter(|&count| count > 0) {
+        Some(count) if count >= 3 => (f64::from(count) - 0.5).min(*BOX_CPUS_BOUNDS.end()),
+        _ => BOX_CPUS,
+    };
     let wanted = asked
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|cpus| BOX_CPUS_BOUNDS.contains(cpus))
-        .unwrap_or(BOX_CPUS);
+        .unwrap_or(default_cpus);
     let most = ncpu.filter(|&count| count > 0).map_or(*BOX_CPUS_BOUNDS.end(), f64::from);
     // Docker takes at most nine decimals.
     ((wanted.min(most) * 100.0).round() / 100.0).to_string()
@@ -497,11 +502,11 @@ async fn docker_identity_within(selection: &DockerSelection, limits: ProbeLimits
         }
         let asked = Instant::now();
         let pinged = match selection.socket() {
-            Some(socket) => ping(socket, limits.ping).await,
-            None => Ping::Unreachable(std::io::ErrorKind::Unsupported),
+            Some(socket) => Some(ping(socket, limits.ping).await),
+            None => None,
         };
-        // Without a socket there is no daemon to wait for.
-        let again = attempt < PROBE_ATTEMPTS && pinged != Ping::Unreachable(std::io::ErrorKind::NotFound);
+        // Without a local socket file there is no local daemon to wait for.
+        let again = attempt < PROBE_ATTEMPTS && pinged != Some(Ping::Unreachable(std::io::ErrorKind::NotFound));
         eprintln!("{}", timeout_line(attempt, took, limits, pinged, asked.elapsed(), again));
         if !again {
             return answer;
@@ -515,23 +520,25 @@ fn timeout_line(
     attempt: u32,
     took: Duration,
     limits: ProbeLimits,
-    pinged: Ping,
+    pinged: Option<Ping>,
     ping_took: Duration,
     again: bool,
 ) -> String {
     let ping_ms = ping_took.as_millis();
     let socket = match pinged {
-        Ping::Answered => format!("/_ping on its socket answered in {ping_ms} ms"),
-        Ping::Silent => format!("/_ping on its socket had no healthy answer after {ping_ms} ms"),
-        Ping::Unreachable(why) => format!("its socket could not be reached ({why}, {ping_ms} ms)"),
+        Some(Ping::Answered) => format!("/_ping on its socket answered in {ping_ms} ms"),
+        Some(Ping::Silent) => format!("/_ping on its socket had no healthy answer after {ping_ms} ms"),
+        Some(Ping::Unreachable(why)) => format!("its socket could not be reached ({why}, {ping_ms} ms)"),
+        None => "no local Unix socket probe available (remote/non-socket Docker host)".to_string(),
     };
-    let stalled = if took >= limits.info + LATE_TIMER || ping_took >= limits.ping + LATE_TIMER {
+    let stalled = if took >= limits.info + LATE_TIMER || (pinged.is_some() && ping_took >= limits.ping + LATE_TIMER) {
         "host stall: this process was held up too, as under swap paging or CPU starvation"
     } else {
         match pinged {
-            Ping::Answered => "runtime stall: the daemon is up, but the Docker CLI or the daemon's info call stood still",
-            Ping::Silent => "daemon stall: dockerd or its VM does not answer",
-            Ping::Unreachable(_) => "daemon down: nothing accepts connections on the socket",
+            Some(Ping::Answered) => "runtime stall: the daemon is up, but the Docker CLI or the daemon's info call stood still",
+            Some(Ping::Silent) => "daemon stall: dockerd or its VM does not answer",
+            Some(Ping::Unreachable(_)) => "daemon down: nothing accepts connections on the socket",
+            None => "remote or runtime stall: Docker CLI timed out against a non-socket host",
         }
     };
     format!(
@@ -637,6 +644,7 @@ pub(super) async fn find_bound(
             known: false,
             rootless: false,
             docker_ncpu: None,
+            box_cpus_override: std::env::var(BOX_CPUS_ENV).ok(),
             probe_issue: None,
             daemon: None,
             selection: None,
@@ -872,7 +880,7 @@ impl Runtime {
         args.extend(owner.labels("box"));
         args.push("--network".into());
         args.push(owner.network_name().into());
-        let cpus = box_cpus(self.docker_ncpu, std::env::var(BOX_CPUS_ENV).ok().as_deref());
+        let cpus = box_cpus(self.docker_ncpu, self.box_cpus_override.as_deref());
         args.extend(os(&[
             "--network-alias",
             "box",
@@ -1201,6 +1209,7 @@ mod tests {
             rootless: false,
             known: true,
             docker_ncpu: None,
+            box_cpus_override: None,
             probe_issue: None,
             daemon: None,
             selection: None,
@@ -1259,7 +1268,7 @@ mod tests {
         let owner = owner();
         for (ncpu, cpus) in [
             (None, "1.5"), (Some(0), "1.5"), (Some(1), "1"), (Some(2), "1.5"),
-            (Some(4), "1.5"), (Some(16), "1.5"),
+            (Some(3), "2.5"), (Some(4), "3.5"), (Some(16), "4"),
         ] {
             let runtime = Runtime { docker_ncpu: ncpu, ..rt(Kind::Docker) };
             let args = strs(&runtime.create_box(&owner, IMG, &Locale::default()));
@@ -1272,10 +1281,11 @@ mod tests {
     fn box_cpu_limit_can_be_set_within_bounds() {
         for (ncpu, asked, cpus) in [
             (Some(8), "3", "3"), (Some(8), " 2.5 ", "2.5"), (Some(2), "3", "2"), (Some(8), "4", "4"),
-            (Some(8), "0.123456789012", "1.5"), (Some(8), "1.23456789012", "1.23"),
-            // Out of bounds or not a number: the default.
-            (Some(8), "64", "1.5"), (Some(8), "0", "1.5"), (Some(8), "-1", "1.5"),
-            (Some(8), "NaN", "1.5"), (Some(8), "inf", "1.5"), (Some(8), "", "1.5"), (Some(8), "all", "1.5"),
+            (Some(8), "0.123456789012", "4"), (Some(8), "1.23456789012", "1.23"),
+            // Out of bounds or not a number: falls back to host-scaled default (1.5 on 2-CPU, 4 on 8-CPU).
+            (Some(2), "64", "1.5"), (Some(2), "0", "1.5"), (Some(2), "-1", "1.5"),
+            (Some(2), "NaN", "1.5"), (Some(2), "inf", "1.5"), (Some(2), "", "1.5"), (Some(2), "all", "1.5"),
+            (Some(8), "all", "4"),
         ] {
             assert_eq!(box_cpus(ncpu, Some(asked)), cpus, "{ncpu:?} {asked:?}");
         }
@@ -1493,6 +1503,7 @@ mod tests {
             rootless: false,
             known: true,
             docker_ncpu: None,
+            box_cpus_override: None,
             probe_issue: None,
             daemon: None,
             selection: None,
@@ -1551,6 +1562,7 @@ mod tests {
             rootless: false,
             known: true,
             docker_ncpu: None,
+            box_cpus_override: None,
             probe_issue: None,
             daemon: None,
             selection: None,
@@ -1572,6 +1584,7 @@ mod tests {
             rootless: false,
             known: true,
             docker_ncpu: None,
+            box_cpus_override: None,
             probe_issue: None,
             daemon: None,
             selection: None,
@@ -1585,6 +1598,7 @@ mod tests {
             rootless: false,
             known: true,
             docker_ncpu: None,
+            box_cpus_override: None,
             probe_issue: None,
             daemon: None,
             selection: None,
@@ -1907,12 +1921,12 @@ esac"#,
         let ms = Duration::from_millis;
         let refused = Ping::Unreachable(std::io::ErrorKind::ConnectionRefused);
         for (took, pinged, ping_took, stalled) in [
-            (10_004, Ping::Answered, 6, "Likely runtime stall:"),
-            (10_004, Ping::Silent, 2_001, "Likely daemon stall:"),
-            (10_004, refused, 1, "Likely daemon down:"),
+            (10_004, Some(Ping::Answered), 6, "Likely runtime stall:"),
+            (10_004, Some(Ping::Silent), 2_001, "Likely daemon stall:"),
+            (10_004, Some(refused), 1, "Likely daemon down:"),
             // A late timer is the host's doing, whatever the socket says afterwards.
-            (17_250, Ping::Answered, 6, "Likely host stall:"),
-            (10_004, Ping::Silent, 9_000, "Likely host stall:"),
+            (17_250, Some(Ping::Answered), 6, "Likely host stall:"),
+            (10_004, Some(Ping::Silent), 9_000, "Likely host stall:"),
         ] {
             let line = timeout_line(1, ms(took), PROBE_LIMITS, pinged, ms(ping_took), true);
             assert!(line.starts_with(&format!(
@@ -1922,7 +1936,11 @@ esac"#,
             assert!(line.contains(stalled), "{line}");
             assert!(line.ends_with("Trying once more."), "{line}");
         }
-        assert!(timeout_line(2, ms(10_000), PROBE_LIMITS, Ping::Silent, ms(2_000), false).ends_with("Giving up."));
+        let remote = timeout_line(1, ms(10_004), PROBE_LIMITS, None, ms(0), true);
+        assert!(remote.contains("no local Unix socket probe available"), "{remote}");
+        assert!(remote.contains("Likely remote or runtime stall:"), "{remote}");
+        assert!(!remote.contains("daemon down"), "{remote}");
+        assert!(timeout_line(2, ms(10_000), PROBE_LIMITS, Some(Ping::Silent), ms(2_000), false).ends_with("Giving up."));
     }
 
     #[test]
