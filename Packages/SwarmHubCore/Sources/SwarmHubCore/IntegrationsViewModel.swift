@@ -353,6 +353,30 @@ public final class IntegrationsViewModel {
         }
     }
 
+    /// Adding, linking and the contacts of WhatsApp numbers. Nil for a backend without them.
+    public var whatsAppBackend: (any WhatsAppIntegrationsBackend)? {
+        backend as? any WhatsAppIntegrationsBackend
+    }
+
+    /// Changes who owns a WhatsApp number, who may write to it, or whether messages wake its bot.
+    @discardableResult
+    public func updateWhatsApp(_ account: MobileIntegrationAccount, _ change: WhatsAppAccountUpdate) async -> Bool {
+        guard !isBusy, let whatsAppBackend else { return false }
+        isBusy = true
+        defer { isBusy = false }
+        accountFeedback[account.id] = nil
+        do {
+            _ = try await whatsAppBackend.updateWhatsAppAccount(id: account.id, change)
+            await refresh(provider: .whatsapp)
+            return true
+        } catch {
+            await refresh(provider: .whatsapp)
+            accountFeedback[account.id] = Self.whatsAppError(error)
+            accountFeedbackIsError[account.id] = true
+            return false
+        }
+    }
+
     @discardableResult
     public func setDefaults(_ account: MobileIntegrationAccount, defaults: MobileIntegrationDefaults) async -> Bool {
         guard !isBusy else { return false }

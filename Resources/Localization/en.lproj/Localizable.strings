@@ -678,3 +678,13 @@
 "Bots that may ask to use this card" = "Bots that may ask to use this card";
 "A bot that is turned on can ask you to use this card. It can never read the number." = "A bot that is turned on can ask you to use this card. It can never read the number.";
 "This card cannot be opened. Replace or delete it." = "This card cannot be opened. Replace or delete it.";
+
+/* WhatsApp numbers that belong to a bot */
+"Link again needed" = "Link again needed";
+"Disconnect this bot’s WhatsApp number?" = "Disconnect this bot’s WhatsApp number?";
+"Unlink, keep history" = "Unlink, keep history";
+"Delete number and history" = "Delete number and history";
+"Unlinking keeps the history, contacts and settings, so you can link the number again. Deleting removes them for good." = "Unlinking keeps the history, contacts and settings, so you can link the number again. Deleting removes them for good.";
+"Link WhatsApp" = "Link WhatsApp";
+"Belongs to %@" = "Belongs to %@";
+"Link again" = "Link again";

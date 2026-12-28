@@ -1,4 +1,5 @@
 import Foundation
+import SwarmHubCore
 
 enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
     case gmail, drive, calendar, whatsapp, telegram, line, wechat, messenger
@@ -125,6 +126,8 @@ struct IntegrationAccount: Identifiable, Sendable {
     var scopeBadge: String? = nil
     var lastSyncMs: Int64? = nil
     var label: String? = nil
+    /// Owner, policy and contact requests of a WhatsApp number.
+    var whatsappNumber: WhatsAppAccount? = nil
 
     var isGoogle: Bool {
         whatsapp == nil && telegram == nil && line == nil && wechat == nil && messenger == nil
@@ -134,6 +137,9 @@ struct IntegrationAccount: Identifiable, Sendable {
         if let lastError, !lastError.isEmpty { return lastError }
         if let messenger, messenger.requiresTakeControl {
             return messenger.takeControlHint
+        }
+        if let whatsapp, whatsapp.needsRelink {
+            return whatsapp.lastError ?? whatsapp.statusLabel
         }
         return nil
     }
@@ -491,6 +497,8 @@ struct IntegrationListing: Sendable {
         accounts.lazy.compactMap(\.whatsapp).first { !$0.isLoggedOut && !$0.isConnected }
     }
 
+    var whatsappNumbers: [WhatsAppAccount] { accounts.compactMap(\.whatsappNumber) }
+
     var connectedAccounts: [IntegrationAccount] { accounts.filter(\.isConnected) }
 }
 
@@ -537,9 +545,13 @@ extension HerdrClient {
                                    label: account.label.isEmpty ? nil : account.label)
             })
         case .whatsapp:
-            let listing = try await whatsappAccounts()
+            let (listing, numbers) = try await whatsappAccounts()
             return IntegrationListing(ready: listing.bridgeReady, bridgeHint: listing.bridgeHint, bots: listing.bots,
-                                      accounts: listing.accounts.map(IntegrationAccount.init(whatsapp:)))
+                                      accounts: listing.accounts.map { account in
+                var entry = IntegrationAccount(whatsapp: account)
+                entry.whatsappNumber = numbers[account.id]
+                return entry
+            })
         case .telegram:
             let listing = try await telegramAccounts()
             return IntegrationListing(ready: listing.botApiReady || listing.mtprotoReady,

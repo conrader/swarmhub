@@ -678,3 +678,13 @@
 "Bots that may ask to use this card" = "可以请求使用此卡的机器人";
 "A bot that is turned on can ask you to use this card. It can never read the number." = "开启后，机器人可以请求你使用此卡，但永远无法读取卡号。";
 "This card cannot be opened. Replace or delete it." = "无法打开此卡。请更换或删除它。";
+
+/* WhatsApp numbers that belong to a bot */
+"Link again needed" = "需要重新关联";
+"Disconnect this bot’s WhatsApp number?" = "要断开此机器人的 WhatsApp 号码吗？";
+"Unlink, keep history" = "取消关联并保留历史记录";
+"Delete number and history" = "删除号码和历史记录";
+"Unlinking keeps the history, contacts and settings, so you can link the number again. Deleting removes them for good." = "取消关联会保留历史记录、联系人和设置，您可以重新关联该号码。删除则会永久移除这些内容。";
+"Link WhatsApp" = "关联 WhatsApp";
+"Belongs to %@" = "属于 %@";
+"Link again" = "重新关联";

@@ -55,6 +55,7 @@ public struct MobileIntegrationsListContent: View {
     public let onConnectGoogle: (MobileIntegrationProvider, Bool) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var addsWhatsApp = false
 
     public init(
         viewModel: IntegrationsViewModel,
@@ -145,6 +146,9 @@ public struct MobileIntegrationsListContent: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
+        }
+        .sheet(isPresented: $addsWhatsApp) {
+            WhatsAppSetupSheet(viewModel: viewModel, l10n: l10n)
         }
     }
 
@@ -247,6 +251,18 @@ public struct MobileIntegrationsListContent: View {
                     )
                     .accessibilityLabel(l10n.trString("Connect %@", provider.displayName))
                     .accessibilityIdentifier("integrations.connect.\(provider.rawValue)")
+                } else if provider == .whatsapp, viewModel.whatsAppBackend != nil {
+                    Button {
+                        addsWhatsApp = true
+                    } label: {
+                        Text(l10n.tr("Add"))
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(viewModel.isBusy || listing?.ready != true)
+                    .accessibilityLabel(l10n.tr("Add WhatsApp number"))
+                    .accessibilityIdentifier("integrations.connect.\(provider.rawValue)")
                 }
             }
 
@@ -261,6 +277,8 @@ public struct MobileIntegrationsListContent: View {
                         ? l10n.tr("The Vault is not set up on the workspace server yet. Set it up there before connecting.")
                         : l10n.tr("Google sign-in is not set up on this server yet. Set it up in SwarmHub for Mac.")
                 )
+            } else if provider == .whatsapp, listing?.ready == false {
+                noteRow(icon: "info.circle", text: listing?.bridgeHint ?? l10n.tr("WhatsApp is not set up on this server yet."))
             } else if let macNoteKey = provider.macOnlyConnectReasonKey {
                 noteRow(icon: "laptopcomputer", text: l10n.tr(macNoteKey))
             }
@@ -321,6 +339,12 @@ public struct MobileIntegrationAccountRow: View {
                 Text(account.provider.displayName)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+
+                if let owner = account.whatsApp?.ownerBotName {
+                    Label(l10n.trString("Belongs to %@", owner), systemImage: "person.crop.circle.badge.checkmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
 
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
@@ -398,6 +422,9 @@ public struct MobileIntegrationAccountRow: View {
             l10n.tr(account.state.badgeKey),
             l10n.tr(account.accessLevelBadgeKey),
         ]
+        if let owner = account.whatsApp?.ownerBotName {
+            parts.append(l10n.trString("Belongs to %@", owner))
+        }
         if let detail = account.state.detailMessage, !detail.isEmpty {
             parts.append(detail)
         }
@@ -420,6 +447,7 @@ public struct MobileIntegrationDetailContent: View {
     @State private var confirmsDisconnect = false
     @State private var confirmsRemove = false
     @State private var showsDefaultsEditor = false
+    @State private var linksWhatsApp = false
 
     public init(
         viewModel: IntegrationsViewModel,
@@ -483,6 +511,11 @@ public struct MobileIntegrationDetailContent: View {
                             }
                         }
                         Spacer(minLength: 0)
+                    }
+
+                    if let owner = account.whatsApp?.ownerBotName {
+                        Label(l10n.trString("Belongs to %@", owner), systemImage: "person.crop.circle.badge.checkmark")
+                            .font(.subheadline.weight(.semibold))
                     }
 
                     HStack(spacing: 8) {
@@ -582,7 +615,9 @@ public struct MobileIntegrationDetailContent: View {
                             .disabled(viewModel.isBusy)
                         }
                     } else {
-                        if !account.isConnected && account.macOnlyReconnectReasonKey == nil {
+                        if linksOnPhone(account) {
+                            linkWhatsAppButton(account)
+                        } else if !account.isConnected && account.macOnlyReconnectReasonKey == nil {
                             Button {
                                 Task { await viewModel.connectMessagingAccount(account) }
                             } label: {
@@ -700,6 +735,8 @@ public struct MobileIntegrationDetailContent: View {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(SwarmHubPalette.separator.color(for: colorScheme), lineWidth: 0.75)
                 )
+
+                whatsAppSections(account)
 
                 // Bot access card
                 VStack(alignment: .leading, spacing: 12) {
@@ -855,7 +892,8 @@ public struct MobileIntegrationDetailContent: View {
                 role: .destructive
             ) {
                 Task {
-                    let ok = account.provider == .whatsapp
+                    // Logging out keeps a bot's number and its history. Here the person asked to remove it.
+                    let ok = account.provider == .whatsapp && account.whatsApp?.isBotOwned != true
                         ? await viewModel.logoutWhatsApp(account)
                         : await viewModel.removeAccount(account)
                     if ok {
@@ -880,6 +918,76 @@ public struct MobileIntegrationDetailContent: View {
                 )
             }
         }
+        .sheet(isPresented: $linksWhatsApp) {
+            WhatsAppSetupSheet(viewModel: viewModel, relinking: account, l10n: l10n)
+        }
+    }
+
+    /// A WhatsApp number no phone is linked to: this screen shows the QR code or the code to type.
+    private func linksOnPhone(_ account: MobileIntegrationAccount) -> Bool {
+        account.provider == .whatsapp && viewModel.whatsAppBackend != nil && !account.isLoggedOut
+            && (account.isUnlinked || account.whatsApp?.needsRelink == true)
+    }
+
+    private func linkWhatsAppButton(_ account: MobileIntegrationAccount) -> some View {
+        Button {
+            linksWhatsApp = true
+        } label: {
+            Label(
+                l10n.tr(account.isUnlinked ? "Link this number" : "Link again"),
+                systemImage: "qrcode"
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(viewModel.isBusy)
+        .accessibilityIdentifier("integrations.detail.linkWhatsApp")
+    }
+
+    @ViewBuilder private func whatsAppSections(_ account: MobileIntegrationAccount) -> some View {
+        if let number = account.whatsApp, number.isBotOwned {
+            whatsAppCard("Bot’s number") {
+                WhatsAppNumberSettings(
+                    account: number,
+                    bots: viewModel.listings[.whatsapp]?.bots ?? [],
+                    numbers: viewModel.accounts(for: .whatsapp).compactMap(\.whatsApp),
+                    l10n: l10n,
+                    save: { change in Task { await viewModel.updateWhatsApp(account, change) } }
+                )
+                .disabled(viewModel.isBusy)
+            }
+            if let backend = viewModel.whatsAppBackend {
+                whatsAppCard("Contacts") {
+                    WhatsAppContactsView(
+                        backend: backend,
+                        accountID: account.id,
+                        requests: number.contactRequests,
+                        l10n: l10n,
+                        onChanged: { Task { await viewModel.refresh(provider: .whatsapp) } }
+                    )
+                    .buttonStyle(.bordered)
+                }
+            }
+        } else if account.provider == .whatsapp {
+            WhatsAppCoverageNote(l10n: l10n)
+                .padding(.horizontal, 4)
+        }
+    }
+
+    private func whatsAppCard(_ titleKey: String, @ViewBuilder _ content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(l10n.tr(titleKey))
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+            content()
+        }
+        .padding(16)
+        .background(SwarmHubPalette.card.color(for: colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(SwarmHubPalette.separator.color(for: colorScheme), lineWidth: 0.75)
+        )
     }
 }
 
