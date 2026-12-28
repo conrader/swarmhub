@@ -82,6 +82,9 @@ import SwiftUI
     @ObservationIgnored var burstTypingQuiet: Duration = .seconds(8)
     /// The Mac's arrangement of the list, from a workspace that keeps it.
     private(set) var layout: PhoneLayout? { didSet { if layout != oldValue { avatars = [:] } } }
+    /// One more with every bot and avatar saved on this phone: a read that began before it does not undo it on screen.
+    @ObservationIgnored private var directoryEdits = 0
+    @ObservationIgnored private var layoutEdits = 0
     /// Each bot's resolved avatar, by bot id, until the layout changes: rows read it, never recompute it.
     @ObservationIgnored private var avatars: [String: BotListModel.Avatar] = [:]
     /// The server's agents, for each bot's working state.
@@ -435,8 +438,35 @@ import SwiftUI
             latestSession: existing.latestSession,
             sleeping: existing.sleeping,
             takesInitiative: existing.takesInitiative,
-            blockedWindow: existing.blockedWindow
+            blockedWindow: existing.blockedWindow,
+            revision: existing.revision
         )
+        rebuildListSnapshot()
+    }
+
+    /// The directory the server answered to a change made here.
+    func applyDirectory(_ directory: Directory) {
+        directoryEdits &+= 1
+        bots = Self.ordered(directory.bots, main: directory.main)
+        mainBot = directory.main
+        rebuildListSnapshot()
+    }
+
+    /// A bot's name and revision as the server answered them.
+    func applyBotName(botID: String, name: String, revision: Int64?) {
+        guard let index = bots.firstIndex(where: { $0.id.caseInsensitiveCompare(botID) == .orderedSame }) else { return }
+        directoryEdits &+= 1
+        var next = bots
+        next[index].name = name
+        if let revision { next[index].revision = revision }
+        bots = Self.ordered(next, main: mainBot)
+        rebuildListSnapshot()
+    }
+
+    /// The layout the server answered to an avatar saved here.
+    func applyLayout(_ next: PhoneLayout?) {
+        layoutEdits &+= 1
+        if layout != next { layout = next }
         rebuildListSnapshot()
     }
 
@@ -691,6 +721,12 @@ import SwiftUI
         guard !Task.isCancelled, let api = api(for: connection) else { return }
         retryChatStorage(in: connection)
         func current() -> Bool { connection == connectionID && !Task.isCancelled }
+        let directoryEdits = self.directoryEdits, layoutEdits = self.layoutEdits
+        func take(_ ordered: [Bot], main: String?) {
+            guard directoryEdits == self.directoryEdits else { return }
+            if bots != ordered { bots = ordered }
+            if mainBot != main { mainBot = main }
+        }
         if !refreshing { refreshing = true }
         defer { if connection == connectionID && refreshing { refreshing = false } }
         var startedHealth = health
@@ -709,12 +745,11 @@ import SwiftUI
                 var okHealth = health
                 okHealth.succeeded(at: .now)
                 if health != okHealth { health = okHealth }
-                directoryAnswered(orderedBots, main: found.main, asked: asked, in: connection)
+                directoryAnswered(asked: asked, in: connection) { take(orderedBots, main: found.main) }
 
                 let nextWorkspace = try? await agents
                 guard current() else { return }
-                if bots != orderedBots { bots = orderedBots }
-                if mainBot != found.main { mainBot = found.main }
+                take(orderedBots, main: found.main)
                 if problem != nil { problem = nil }
                 if nextWorkspace != nil, wsGeneration == workspaceGeneration { workspaceFront = asked }
                 if let nextWorkspace, wsGeneration == workspaceGeneration, workspace != nextWorkspace {
@@ -747,13 +782,12 @@ import SwiftUI
             okHealth.succeeded(at: .now)
             if health != okHealth { health = okHealth }
 
-            directoryAnswered(orderedBots, main: found.main, asked: asked, in: connection)
+            directoryAnswered(asked: asked, in: connection) { take(orderedBots, main: found.main) }
 
             // On initial cold load, publish the bot list as soon as /bots returns so the user doesn't wait
             // for approvals, missions, or per-bot helper requests; subsequent refreshes commit in one batch.
             if bots.isEmpty && !orderedBots.isEmpty {
-                bots = orderedBots
-                if mainBot != found.main { mainBot = found.main }
+                take(orderedBots, main: found.main)
                 if problem != nil { problem = nil }
                 rebuildListSnapshot(now: .now)
             }
@@ -804,8 +838,7 @@ import SwiftUI
             }
 
             guard current() else { return }
-            if bots != orderedBots { bots = orderedBots }
-            if mainBot != found.main { mainBot = found.main }
+            take(orderedBots, main: found.main)
             if problem != nil { problem = nil }
             if let nextApprovals {
                 if approvals != nextApprovals { approvals = nextApprovals }
@@ -823,7 +856,7 @@ import SwiftUI
                 vaultRequests = nextVaultRequests
             }
             if let nextMissions, missions != nextMissions { missions = nextMissions }
-            if layoutUpdated, layout != nextLayout { layout = nextLayout }
+            if layoutUpdated, layoutEdits == self.layoutEdits, layout != nextLayout { layout = nextLayout }
             if browserBot != nextBrowserBot { browserBot = nextBrowserBot }
             if let nextFleetTodos {
                 if fleetTodos != nextFleetTodos { fleetTodos = nextFleetTodos }
@@ -864,11 +897,10 @@ import SwiftUI
 
     /// The first directory read since the app came to the front names the session each bot is in now. It is not held
     /// back for the slower reads beside it, or an open chat would show the messages of a session that has ended.
-    private func directoryAnswered(_ ordered: [Bot], main: String?, asked: Int, in connection: UUID) {
+    private func directoryAnswered(asked: Int, in connection: UUID, take: () -> Void) {
         guard asked == front, !knowsSessions else { return }
         directoryFront = front
-        if bots != ordered { bots = ordered }
-        if mainBot != main { mainBot = main }
+        take()
         if problem != nil { problem = nil }
         invalidateStaleCachedSessions(in: connection)
         rebuildListSnapshot(now: .now)

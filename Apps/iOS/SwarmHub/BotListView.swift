@@ -22,6 +22,9 @@ struct BotListView: View {
     @State private var path: [BotRoute] = []
     @State private var showsMeetingRecorder = false
     @State private var showsVault = false
+    @State private var newBot: BotEditorDraft?
+    /// A bot just created here, opened once the editor is away.
+    @State private var createdBotID: String?
 
     private var sections: [BotListSection] {
         let query = search.trimmingCharacters(in: .whitespaces)
@@ -59,7 +62,7 @@ struct BotListView: View {
             .listStyle(.plain)
             .overlay {
                 if store.bots.isEmpty && !store.refreshing && store.problem == nil {
-                    EmptyDestination(title: "No bots yet", symbol: "person.2", description: "Bots you create in SwarmHub for Mac appear here.")
+                    EmptyDestination(title: "No bots yet", symbol: "person.2", description: L10n.tr("Tap + to create one. Bots from SwarmHub for Mac appear here too."))
                 }
             }
             .searchable(text: $search, prompt: "Bots")
@@ -87,7 +90,18 @@ struct BotListView: View {
                         Button("Mark All as Read", systemImage: "envelope.open") { Task { await store.markAllRead(in: connection) } }
                             .disabled(!store.listSnapshot.hasUnread)
                     }
+                    Button {
+                        newBot = store.newBotDraft()
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .disabled(connection != store.connectionID || store.api == nil)
+                    .accessibilityLabel(L10n.tr("New bot"))
+                    .accessibilityIdentifier("botList.newBot")
                 }
+            }
+            .sheet(item: $newBot, onDismiss: openCreatedBot) { draft in
+                MobileBotEditorSheet(draft: draft, connection: connection) { createdBotID = $0.id }
             }
             .sheet(isPresented: $showsMeetingRecorder) {
                 MeetingRecorderSheet(connection: connection)
@@ -121,6 +135,13 @@ struct BotListView: View {
                 }
             }
         }
+    }
+
+    private func openCreatedBot() {
+        guard let id = createdBotID else { return }
+        createdBotID = nil
+        guard connection == store.connectionID, store.bots.contains(where: { $0.id == id }) else { return }
+        path = [.bot(id, connection: connection)]
     }
 
     @ViewBuilder private func rows(_ bots: [Bot], lead: Bool = false) -> some View {

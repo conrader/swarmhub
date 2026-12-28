@@ -93,6 +93,11 @@ struct BotTintPair: Equatable, Sendable {
         ink = ([surface] + also).reduce(base) { ink, under in ink.readable(on: Self.cardSurface(fill: base, on: under)) }
     }
 
+    /// The pair a chat uses: chosen against the chat, with an ink that also reads on the card surface.
+    static func inChat(_ avatar: RGB, dark: Bool) -> BotTintPair {
+        BotTintPair(avatar: avatar, dark: dark, surface: Palette.rgb(Palette.chat, dark: dark), also: [Palette.rgb(Palette.card, dark: dark)])
+    }
+
     /// The surface of a card washed with `fill`.
     static func cardSurface(fill: RGB, on surface: RGB) -> RGB { fill.over(surface, opacity: wash) }
     var cardBorderOpacity: Double { Self.border }
@@ -108,6 +113,8 @@ struct BotTintPair: Equatable, Sendable {
         while share > 0.02, ink.contrast(with: fill.over(surface, opacity: share)) < 4.55 { share -= 0.01 }
         return fill.over(surface, opacity: share)
     }
+    /// The surface behind the person's own words in this bot's chat, on the Mac and on the phone.
+    func wordsSurface(dark: Bool) -> RGB { wash(Self.words(dark: dark), on: Palette.rgb(Palette.chat, dark: dark), dark: dark) }
     /// The Send button's fill: the bot's colour, moved until the arrow on it reads at 4.5:1.
     func send(dark: Bool) -> RGB { fill.readable(on: Palette.rgb(Palette.onMain, dark: dark), ratio: 4.55) }
 }
@@ -149,5 +156,26 @@ enum Palette {
     /// The accent of that name as numbers; anything unknown is Clay, as in `AppTheme.accentColor`.
     static func accent(_ name: String, dark: Bool) -> RGB {
         rgb(name == "Graphite" ? graphite : accents[name] ?? clay, dark: dark)
+    }
+}
+
+extension AvatarColour {
+    /// The avatar's colour softened where the swatch is loud, as numbers, in one scheme. Black is drawn white on
+    /// dark, and grey is grey: `BotTintPair` gives those a warm neutral.
+    func swatch(dark: Bool) -> RGB {
+        let pair: Palette.Pair = switch self {
+        case .black: (0x000000, 0xFFFFFF)
+        case .gray: (0x777777, 0x777777)
+        case .brown: (0x936439, 0xB98A60)
+        case .red: (0xD8344A, 0xF0707F)
+        case .orange: (0xD9641A, 0xF08A45)
+        case .yellow: (0xC47F00, 0xF0AE3C)
+        case .green: (0x16935C, 0x4CC58F)
+        case .cyan: (0x0F9080, 0x45C4B4)
+        case .blue: (0x2A78D6, 0x5EA2F2)
+        case .violet: (0x7E55D8, 0xA689F5)
+        case .magenta: (0xD63A8A, 0xF272B0)
+        }
+        return Palette.rgb(pair, dark: dark)
     }
 }

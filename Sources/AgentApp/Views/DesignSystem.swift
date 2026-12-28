@@ -129,27 +129,6 @@ enum Motion: CaseIterable {
     withAnimation(motion.reduced(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion), change)
 }
 
-extension AvatarColour {
-    /// The avatar's colour softened where the swatch is loud, as numbers, in one scheme. Black is drawn white on
-    /// dark, and grey is grey: `BotTintPair` gives those a warm neutral.
-    func swatch(dark: Bool) -> RGB {
-        let pair: Palette.Pair = switch self {
-        case .black: (0x000000, 0xFFFFFF)
-        case .gray: (0x777777, 0x777777)
-        case .brown: (0x936439, 0xB98A60)
-        case .red: (0xD8344A, 0xF0707F)
-        case .orange: (0xD9641A, 0xF08A45)
-        case .yellow: (0xC47F00, 0xF0AE3C)
-        case .green: (0x16935C, 0x4CC58F)
-        case .cyan: (0x0F9080, 0x45C4B4)
-        case .blue: (0x2A78D6, 0x5EA2F2)
-        case .violet: (0x7E55D8, 0xA689F5)
-        case .magenta: (0xD63A8A, 0xF272B0)
-        }
-        return Palette.rgb(pair, dark: dark)
-    }
-}
-
 /// A bot's own colour, for everything it says: the wash and outline of its cards and its header (`fill`), and its
 /// name and marks on them (`ink`, which reads at 4.5:1 on a card washed with `fill`). The rule is the same wherever
 /// a bot speaks: in its own chat, and in a card that carries its words into another bot's chat.
@@ -186,7 +165,7 @@ struct BotTint: Equatable {
 
     /// One scheme's pair: the colour is chosen against the chat, and its ink also reads on the card surface.
     static func pair(_ avatar: RGB, dark: Bool) -> BotTintPair {
-        BotTintPair(avatar: avatar, dark: dark, surface: Palette.rgb(Palette.chat, dark: dark), also: [Palette.rgb(Palette.card, dark: dark)])
+        BotTintPair.inChat(avatar, dark: dark)
     }
 
     /// What the app itself says in a card (a note that is no bot's words): the icon's olive.

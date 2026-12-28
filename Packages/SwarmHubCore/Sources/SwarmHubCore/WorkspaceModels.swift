@@ -102,7 +102,7 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
     }
 
     public let id: String
-    public let name: String
+    public var name: String
     public let agentName: String
     public let main: Bool
     public let template: String
@@ -121,9 +121,12 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
     public var takesInitiative: Bool
     /// From a workspace that sends it; nil when no window is open.
     public var blockedWindow: BlockedWindow?
+    /// Grows with every change to the bot's settings, whoever made it: the `base_revision` of the next change. Nil from
+    /// an older workspace, which takes a change without one.
+    public var revision: Int64?
 
     public enum CodingKeys: String, CodingKey {
-        case id, name, main, template, model, instructions, projects, unread, last, sleeping
+        case id, name, main, template, model, instructions, projects, unread, last, sleeping, revision
         case takesInitiative = "takes_initiative"
         case agentName = "agent_name"
         case readThrough = "read_through"
@@ -146,7 +149,8 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         latestSession: WorkspaceSessionRef? = nil,
         sleeping: Bool = false,
         takesInitiative: Bool = true,
-        blockedWindow: BlockedWindow? = nil
+        blockedWindow: BlockedWindow? = nil,
+        revision: Int64? = nil
     ) {
         self.id = id
         self.name = name
@@ -163,6 +167,7 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         self.sleeping = sleeping
         self.takesInitiative = takesInitiative
         self.blockedWindow = blockedWindow
+        self.revision = revision
     }
 
     public init(from decoder: Decoder) throws {
@@ -183,6 +188,7 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         takesInitiative = try c.decodeWireIfPresent(Bool.self, "takes_initiative") ?? true
         // Never a reason to lose the whole list.
         blockedWindow = (try? c.decodeWireIfPresent(BlockedWindow.self, "blocked_window")) ?? nil
+        revision = (try? c.decodeWireIfPresent(Int64.self, "revision")) ?? nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -202,6 +208,7 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         try c.encode(sleeping, forKey: .sleeping)
         try c.encode(takesInitiative, forKey: .takesInitiative)
         try c.encodeIfPresent(blockedWindow, forKey: .blockedWindow)
+        try c.encodeIfPresent(revision, forKey: .revision)
     }
 }
 

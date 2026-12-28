@@ -2,7 +2,8 @@ import Foundation
 import SwarmHubCore
 
 /// The Mac's sidebar arrangement as the workspace keeps it (`GET /api/app/layout`): pins, sections, folds and each
-/// bot's look, keyed by the server's bot ids. The phone reads it and never writes it.
+/// bot's look, keyed by the server's bot ids. The phone shows it and writes one thing back, a bot's avatar
+/// (`PhoneLayoutEdit`); pins, sections and folds are arranged on the Mac.
 struct PhoneLayout: Decodable, Sendable, Equatable {
     struct Section: Decodable, Sendable, Equatable {
         let id: String
