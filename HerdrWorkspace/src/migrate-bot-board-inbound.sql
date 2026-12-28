@@ -88,7 +88,22 @@ CREATE TABLE IF NOT EXISTS bot_board_routes (
     removed_ms INTEGER
 );
 
--- "Not mine": this bot is no longer matched for this conversation or sender until it claims there again.
+-- The confirmed routes an entry fitted when it came in, judged by its whole text: the entry keeps only the start.
+CREATE TABLE IF NOT EXISTS bot_board_fits (
+    entry INTEGER NOT NULL REFERENCES bot_board_entries(id) ON DELETE CASCADE,
+    route INTEGER NOT NULL,
+    PRIMARY KEY (entry, route)
+) WITHOUT ROWID;
+
+-- The bots that gave an entry back: that entry is not reserved for them again.
+CREATE TABLE IF NOT EXISTS bot_board_returns (
+    entry INTEGER NOT NULL REFERENCES bot_board_entries(id) ON DELETE CASCADE,
+    bot TEXT NOT NULL,
+    PRIMARY KEY (entry, bot)
+) WITHOUT ROWID;
+
+-- "Not mine": this bot is no longer matched for this conversation or sender until it claims there again. A confirmed
+-- route is only held back when the entry given back fitted that route and the route names no words.
 CREATE TABLE IF NOT EXISTS bot_board_corrections (
     kind TEXT NOT NULL CHECK(kind IN ('thread', 'sender')),
     value TEXT NOT NULL,

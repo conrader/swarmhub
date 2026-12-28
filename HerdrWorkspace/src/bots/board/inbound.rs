@@ -2,7 +2,9 @@
 //! triggers once, in the transaction of its event, matches it to a bot without a model, and, when the board
 //! delivers (`only`), tells that one bot. In `beside` the present delivery is untouched and nobody is told.
 
-use super::classify::{self, Message, family, has_phrase, may_be_code, sender_is, shared_address, tidy};
+use super::classify::{
+    self, Message, family, has_any_phrase, has_phrase, may_be_code, phrases, sender_is, shared_address, tidy,
+};
 use super::*;
 use crate::bots::rules::{About, Post, entry as notice, post};
 use serde_json::{Value, json};
@@ -203,7 +205,7 @@ fn post_message(
             params![event, item, entry, disposition],
         )
     };
-    if may_be_code(&message.text) {
+    if may_be_code(&message.text) || classify::sign_in_link(&message.link) {
         record(None, "code")?;
         return Ok(false);
     }
@@ -232,7 +234,7 @@ fn post_message(
     if let Some(entry) = known {
         record(Some(entry), "duplicate")?;
         if source(entry)? {
-            join(ctx, entry, message, quiet)?;
+            join(ctx, entry, message, &trigger.owner_bot, quiet)?;
         }
         return is_live(ctx.db, entry);
     }
@@ -283,13 +285,15 @@ fn other_copy(db: &Connection, trigger: i64, message: &Message) -> rusqlite::Res
 
 /// Another trigger brought a message that is on the board. Its receivers are recorded with its own event; the entry
 /// only gets what the first copy lacked, and with that perhaps a better match while nobody has claimed it.
-fn join(ctx: &Ctx<'_>, entry: i64, message: &Message, quiet: bool) -> rusqlite::Result<()> {
+fn join(ctx: &Ctx<'_>, entry: i64, message: &Message, owner: &str, quiet: bool) -> rusqlite::Result<()> {
     let (Some(first), Some(stored)) = (as_message(ctx.db, entry)?, get_entry(ctx.db, entry)?) else { return Ok(()) };
     let or = |first: &str, second: &str| if first.is_empty() { second.to_owned() } else { first.to_owned() };
-    let mut whole = Message {
+    let whole = Message {
         account: or(&first.account, &message.account),
         thread_id: or(&first.thread_id, &message.thread_id),
         recipient: or(&first.recipient, &message.recipient),
+        text: format!("{}\n{}", first.text, message.text),
+        body: format!("{}\n{}", first.body, message.body),
         ..message.clone()
     };
     let missing = if stored.private {
@@ -299,8 +303,9 @@ fn join(ctx: &Ctx<'_>, entry: i64, message: &Message, quiet: bool) -> rusqlite::
     };
     ctx.db.execute(missing, params![entry, whole.account, whole.thread_id])?;
     ctx.db.execute("UPDATE bot_board_meta SET recipient=?2 WHERE entry=?1", params![entry, whole.recipient])?;
-    // This copy may say more: what it shows to be private is private from now on.
-    let hidden = !stored.private && is_private(ctx, &whole)?;
+    // This copy may say more: what it shows to be private is private from now on. A route that opened the first copy
+    // still opens it.
+    let hidden = !stored.private && is_private(&whole, &note_fits(ctx, entry, &whole)?, true);
     if hidden {
         hide(ctx, entry)?;
         settle_notices(ctx, entry)?;
@@ -310,7 +315,6 @@ fn join(ctx: &Ctx<'_>, entry: i64, message: &Message, quiet: bool) -> rusqlite::
             [entry],
         )?;
     }
-    whole.text = format!("{}\n{}", first.text, message.text);
     add_refs(ctx, entry, &whole)?;
     if stored.state != "open" {
         return Ok(());
@@ -318,6 +322,8 @@ fn join(ctx: &Ctx<'_>, entry: i64, message: &Message, quiet: bool) -> rusqlite::
     let matched = find_match(ctx, entry, &whole)?;
     let better = match &stored.reserved_by {
         None => matched.bot.is_some() || matched.state == "no_action",
+        // It is private now, and the bot that has it may not read such an entry.
+        Some(bot) if hidden && !may_read(ctx.db, entry, bot)? => true,
         // A bot that was told keeps it: nobody is told twice about one message.
         Some(_) => {
             matched.bot.is_some() && rank(matched.rule) < rank(stored.matched_rule.as_deref()) && !was_told(ctx.db, entry)?
@@ -325,20 +331,32 @@ fn join(ctx: &Ctx<'_>, entry: i64, message: &Message, quiet: bool) -> rusqlite::
     };
     if better {
         settle_notices(ctx, entry)?;
-        apply(ctx, entry, &matched, quiet)?;
-    } else if hidden {
+        if apply(ctx, entry, &matched, quiet)? {
+            return Ok(());
+        }
+    } else if !hidden {
+        return Ok(());
+    } else if let Some(bot) = &stored.reserved_by {
         // What waited to be typed quoted it; say it again without the contents.
-        match &stored.reserved_by {
-            Some(bot) => tell_reserved(ctx, entry, bot, quiet)?,
-            None => suggest(ctx, entry, &stored.suggested_bots)?,
+        return tell_reserved(ctx, entry, bot, quiet);
+    }
+    let mut names = Vec::new();
+    for name in stored.suggested_bots {
+        if let Some(bot) = find_bot(ctx.db, &name)?
+            && (!is_hidden(ctx.db, entry)? || may_read(ctx.db, entry, &bot.id)?)
+        {
+            names.push(name);
         }
     }
-    Ok(())
+    if names.is_empty() {
+        names = suggestions(ctx, entry, &whole, &matched, Some(owner))?;
+    }
+    suggest(ctx, entry, &names)
 }
 
 /// The order in which the rules of a match apply.
 fn rank(rule: Option<&str>) -> usize {
-    ["thread", "order", "wait", "route"].iter().position(|known| rule == Some(*known)).unwrap_or(4)
+    ["route", "thread", "order", "wait"].iter().position(|known| rule == Some(*known)).unwrap_or(4)
 }
 
 /// The bot the entry is reserved for may have read so already.
@@ -448,6 +466,39 @@ fn usable(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<bool> {
     Ok(crate::bots::one(ctx.db, bot)?.is_some())
 }
 
+/// The bot gave this very entry back.
+fn returned(db: &Connection, entry: i64, bot: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_board_returns WHERE entry=?1 AND bot=?2)",
+        params![entry, bot],
+        |row| row.get(0),
+    )
+}
+
+/// The bot said "not mine" for a message of this conversation or sender that the same route had given it. What it
+/// gave back for another reason says nothing about the route, and a route that names words judges every message anew.
+fn route_corrected(
+    ctx: &Ctx<'_>,
+    refs: &[(&'static str, String)],
+    route: &Route,
+    bot: &str,
+) -> rusqlite::Result<bool> {
+    if !route.contains.is_empty() {
+        return Ok(false);
+    }
+    for (kind, value) in refs.iter().filter(|(kind, _)| *kind != "order") {
+        if ctx.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_board_corrections c JOIN bot_board_fits f ON f.entry=c.entry
+                           WHERE c.kind=?1 AND c.value=?2 AND c.bot=?3 AND f.route=?4)",
+            params![kind, value, bot, route.id],
+            |row| row.get(0),
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The bot said "not mine" for this conversation or sender, and has not claimed there since.
 fn corrected(ctx: &Ctx<'_>, refs: &[(&'static str, String)], bot: &str) -> rusqlite::Result<bool> {
     for (kind, value) in refs.iter().filter(|(kind, _)| *kind != "order") {
@@ -508,16 +559,45 @@ fn decide(found: Vec<(&'static str, i64, Option<String>)>) -> Option<Match> {
     })
 }
 
-/// In order: the bot that last claimed the same conversation or order, a registered wait, a confirmed route. The
-/// first stage that finds anything decides; if it finds several bots, nobody is matched.
+/// In order: a confirmed route, the bot that last claimed the same conversation or order, a registered wait. The
+/// first stage that finds anything decides; if it finds several bots, nobody is matched. Only a route opens a private
+/// entry: an earlier claim or a wait counts there only for a bot that may read it anyway.
 pub(crate) fn find_match(ctx: &Ctx<'_>, entry: i64, message: &Message) -> rusqlite::Result<Match> {
     let refs = refs(message);
+    let many = claimed_by_many(ctx, &refs)?;
+    let mut found = Vec::new();
+    for route in fitting(ctx.db, entry, message)? {
+        if many && route.only_sender() {
+            continue;
+        }
+        if let Some(bot) = &route.bot
+            && (!usable(ctx, bot)? || returned(ctx.db, entry, bot)? || route_corrected(ctx, &refs, &route, bot)?)
+        {
+            continue;
+        }
+        found.push(("route", route.id, route.bot));
+    }
+    if let Some(matched) = decide(found) {
+        return Ok(matched);
+    }
+    let private = is_hidden(ctx.db, entry)?;
+    let may_have = |bot: &str| {
+        Ok::<_, rusqlite::Error>(
+            usable(ctx, bot)?
+                && !returned(ctx.db, entry, bot)?
+                && !corrected(ctx, &refs, bot)?
+                && (!private || may_read(ctx.db, entry, bot)?),
+        )
+    };
+    let by_topic = by_topic(ctx.db, message)?;
     let mut found = Vec::new();
     for rule in ["thread", "order"] {
+        if rule == "thread" && by_topic {
+            continue;
+        }
         for (_, value) in refs.iter().filter(|(kind, _)| *kind == rule) {
             if let Some((bot, claimed)) = last_claim(ctx, entry, rule, value)?
-                && usable(ctx, &bot)?
-                && !corrected(ctx, &refs, &bot)?
+                && may_have(&bot)?
             {
                 found.push((rule, claimed, Some(bot)));
             }
@@ -526,29 +606,67 @@ pub(crate) fn find_match(ctx: &Ctx<'_>, entry: i64, message: &Message) -> rusqli
     if let Some(matched) = decide(found) {
         return Ok(matched);
     }
-    let shared = shared_address(&message.sender_address) || claimed_by_many(ctx, &refs)?;
+    let shared = many || shared_address(&message.sender_address);
     let mut found = Vec::new();
     for wait in list_active_waits(ctx.db, ctx.now)? {
-        if wait_fits(&wait, message, shared) && usable(ctx, &wait.bot)? && !corrected(ctx, &refs, &wait.bot)? {
+        if wait_fits(&wait, message, shared) && may_have(&wait.bot)? {
             found.push(("wait", wait.id, Some(wait.bot)));
         }
     }
-    if let Some(matched) = decide(found) {
-        return Ok(matched);
-    }
-    let mut found = Vec::new();
-    for route in routes(ctx.db)? {
-        if !route_fits(&route, message, shared) {
-            continue;
-        }
-        if let Some(bot) = &route.bot
-            && (!usable(ctx, bot)? || corrected(ctx, &refs, bot)?)
-        {
-            continue;
-        }
-        found.push(("route", route.id, route.bot));
-    }
     Ok(decide(found).unwrap_or(Match { state: "none", ..Match::default() }))
+}
+
+/// A confirmed route takes only some topics of this sender or conversation. Who claimed there before then says
+/// nothing about the next message: the same person writes about work and about private matters in one chat.
+fn by_topic(db: &Connection, message: &Message) -> rusqlite::Result<bool> {
+    Ok(routes(db)?.iter().any(|route| {
+        !route.contains.is_empty() && !(route.sender.is_empty() && route.thread_id.is_empty()) && addressed(route, message)
+    }))
+}
+
+/// The confirmed routes of an entry: those `message` fits, and those its whole text fitted when it came in.
+fn fitting(db: &Connection, entry: i64, message: &Message) -> rusqlite::Result<Vec<Route>> {
+    let kept: BTreeSet<i64> = db
+        .prepare_cached("SELECT route FROM bot_board_fits WHERE entry=?1")?
+        .query_map([entry], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let shared = shared_address(&message.sender_address);
+    Ok(routes(db)?.into_iter().filter(|route| kept.contains(&route.id) || route_fits(route, message, shared)).collect())
+}
+
+/// Finds the confirmed routes of an entry and keeps them with it.
+fn note_fits(ctx: &Ctx<'_>, entry: i64, message: &Message) -> rusqlite::Result<Vec<Route>> {
+    let fitting = fitting(ctx.db, entry, message)?;
+    for route in &fitting {
+        ctx.db.execute("INSERT OR IGNORE INTO bot_board_fits(entry,route) VALUES(?1,?2)", params![entry, route.id])?;
+    }
+    Ok(fitting)
+}
+
+/// Who may read a private entry once it has it: the main bot, the bot that posted it, the owner of a trigger that
+/// brought it, and a bot a confirmed route names for this very message. A wait, an earlier claim or a suggestion
+/// opens nothing.
+pub(super) fn may_read(db: &Connection, entry: i64, bot: &str) -> rusqlite::Result<bool> {
+    let trusted: bool = db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM bots WHERE id=?2 AND main=1 AND removed_ms IS NULL)
+                 OR EXISTS(SELECT 1 FROM bot_board_entries WHERE id=?1 AND posted_by=?2)
+                 OR EXISTS(SELECT 1 FROM bot_board_sources s JOIN triggers t ON t.id=s.trigger_id
+                           WHERE s.entry=?1 AND t.owner_bot=?2)",
+        )?
+        .query_row(params![entry, bot], |row| row.get(0))?;
+    if trusted {
+        return Ok(true);
+    }
+    let Some(message) = as_message(db, entry)? else { return Ok(false) };
+    Ok(fitting(db, entry, &message)?.iter().any(|route| route.bot.as_deref() == Some(bot)))
+}
+
+fn is_hidden(db: &Connection, entry: i64) -> rusqlite::Result<bool> {
+    Ok(db
+        .query_row("SELECT private FROM bot_board_meta WHERE entry=?1", [entry], |row| row.get(0))
+        .optional()?
+        .unwrap_or(false))
 }
 
 /// The order or thread decides by itself; otherwise everything else the bot gave must fit, and a shared address
@@ -567,6 +685,7 @@ fn wait_fits(wait: &BoardWait, message: &Message, shared: bool) -> bool {
 }
 
 /// Reserves the entry for its match, or names one to three bots that may know it, and says so when it is live.
+/// `owner` has the trigger that brought the message; `None` for an entry a bot posted by hand.
 pub(super) fn settle(
     ctx: &Ctx<'_>,
     entry: i64,
@@ -574,10 +693,11 @@ pub(super) fn settle(
     owner: Option<&str>,
     quiet: bool,
 ) -> rusqlite::Result<()> {
-    let matched = find_match(ctx, entry, message)?;
-    if is_private(ctx, message)? {
+    if is_private(message, &note_fits(ctx, entry, message)?, owner.is_some()) {
         hide(ctx, entry)?;
     }
+    // After that: who may have a private entry depends on it.
+    let matched = find_match(ctx, entry, message)?;
     if detect_disallowed_content(&message.text).is_some() {
         // A card or account number: even its owner reads it in the original, not here.
         ctx.db.execute(
@@ -592,20 +712,15 @@ pub(super) fn settle(
         mark(ctx, entry, "ambiguous", "system", "SwarmHub", matched.rule.unwrap_or("none"))?;
     }
     let named = get_entry(ctx.db, entry)?.map(|entry| entry.suggested_bots).unwrap_or_default();
-    let named = if named.is_empty() { suggestions(ctx, message, &matched, owner)? } else { named };
+    let named = if named.is_empty() { suggestions(ctx, entry, message, &matched, owner)? } else { named };
     suggest(ctx, entry, &named)
 }
 
-/// A family, health, HR, legal or bank matter, a private route, or a chat with one person that no route opens.
-fn is_private(ctx: &Ctx<'_>, message: &Message) -> rusqlite::Result<bool> {
-    let fitting: Vec<Route> = routes(ctx.db)?
-        .into_iter()
-        .filter(|route| route_fits(route, message, shared_address(&message.sender_address)))
-        .collect();
-    let open_chat = fitting.iter().any(|route| route.private == Some(false));
-    Ok(classify::looks_private(&message.text)
-        || fitting.iter().any(|route| route.private == Some(true))
-        || (message.direct_chat && !open_chat))
+/// A family, health, HR, legal or bank matter, whatever the routes say; a private route; and every message the server
+/// took in, by mail or chat, that no confirmed route with `private: false` opens.
+fn is_private(message: &Message, fitting: &[Route], inbound: bool) -> bool {
+    let says = |private: bool| fitting.iter().any(|route| route.private == Some(private));
+    classify::looks_private(&message.text) || says(true) || (inbound && !says(false))
 }
 
 /// Writes down a match. Says whether it decided: reserved for a bot, or closed because nothing is needed.
@@ -635,10 +750,18 @@ fn apply(ctx: &Ctx<'_>, entry: i64, matched: &Match, quiet: bool) -> rusqlite::R
 }
 
 /// One to three bots: those an ambiguous rule named, else those that claimed from this sender, else the owner of
-/// the trigger, which sorts what nobody is known for.
-fn suggestions(ctx: &Ctx<'_>, message: &Message, matched: &Match, owner: Option<&str>) -> rusqlite::Result<Vec<String>> {
+/// the trigger, which sorts what nobody is known for. For a private entry only bots that may read it.
+fn suggestions(
+    ctx: &Ctx<'_>,
+    entry: i64,
+    message: &Message,
+    matched: &Match,
+    owner: Option<&str>,
+) -> rusqlite::Result<Vec<String>> {
     let mut ids = matched.candidates.clone();
+    let private = is_hidden(ctx.db, entry)?;
     if ids.is_empty()
+        && !by_topic(ctx.db, message)?
         && let Some((_, value)) = refs(message).into_iter().find(|(kind, _)| *kind == "sender")
     {
         ids = ctx
@@ -652,7 +775,7 @@ fn suggestions(ctx: &Ctx<'_>, message: &Message, matched: &Match, owner: Option<
             .collect::<Result<_, _>>()?;
         let mut kept = Vec::new();
         for id in ids {
-            if !corrected(ctx, &refs(message), &id)? {
+            if !corrected(ctx, &refs(message), &id)? && (!private || may_read(ctx.db, entry, &id)?) {
                 kept.push(id);
             }
         }
@@ -683,9 +806,10 @@ fn suggest(ctx: &Ctx<'_>, entry: i64, names: &[String]) -> rusqlite::Result<()> 
         return Ok(());
     }
     let urgent = get_entry(ctx.db, entry)?.is_some_and(|entry| entry.urgency == "urgent");
+    let private = is_hidden(ctx.db, entry)?;
     for name in names.iter().take(MAX_TOLD) {
         let Some(bot) = find_bot(ctx.db, name)? else { continue };
-        if told(ctx.db, entry, &bot.id, "suggested")? {
+        if told(ctx.db, entry, &bot.id, "suggested")? || (private && !may_read(ctx.db, entry, &bot.id)?) {
             continue;
         }
         let Some(seen) = view(ctx.db, entry, Viewer::Bot(&bot.id))? else { continue };
@@ -881,9 +1005,21 @@ fn as_message(db: &Connection, entry: i64) -> rusqlite::Result<Option<Message>> 
         .query_row("SELECT recipient FROM bot_board_meta WHERE entry=?1", [entry], |row| row.get(0))
         .optional()?
         .unwrap_or_default();
+    // In a chat the entry shows the name of the sender, not the id that a route may give.
+    let from: Option<String> = db
+        .query_row(
+            "SELECT value FROM bot_board_refs WHERE entry=?1 AND kind='sender' ORDER BY instr(value,'@')=0, value LIMIT 1",
+            [entry],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let from = from.as_deref().and_then(|value| value.split_once('|')).map(|(_, address)| address.to_owned());
     Ok(Some(Message {
-        sender_address: classify::address(&seen.sender),
+        sender_address: from.unwrap_or_else(|| classify::address(&seen.sender)),
         text: format!("{}\n{}\n{}", seen.sender, seen.subject, seen.summary),
+        body: seen.summary.clone(),
+        // Not kept with the entry, so in doubt it is a chat with one person: then its name does not count as words.
+        direct_chat: family(&seen.channel) != "mail" && !seen.thread_id.to_ascii_lowercase().ends_with("@g.us"),
         channel: seen.channel,
         account: seen.account,
         message_ref: seen.message_ref,
@@ -898,9 +1034,14 @@ fn as_message(db: &Connection, entry: i64) -> rusqlite::Result<Option<Message>> 
 }
 
 /// `bot` gave the entry back: it is no longer matched for this conversation, nor for the sender unless the address
-/// is shared. The entry is then matched again without it.
+/// is shared. The entry is then matched again without it. Its confirmed routes go on for other messages, unless the
+/// entry came by one that gives the bot everything there.
 pub(super) fn correct(ctx: &Ctx<'_>, entry: i64, bot: &str) -> rusqlite::Result<()> {
     let Some(message) = as_message(ctx.db, entry)? else { return Ok(()) };
+    ctx.db.execute("INSERT OR IGNORE INTO bot_board_returns(entry,bot) VALUES(?1,?2)", params![entry, bot])?;
+    let routed = note_fits(ctx, entry, &message)?
+        .iter()
+        .any(|route| route.bot.as_deref() == Some(bot) && route.contains.is_empty());
     let keys: Vec<(String, String)> = ctx
         .db
         .prepare_cached("SELECT kind,value FROM bot_board_refs WHERE entry=?1 AND kind IN ('thread','sender')")?
@@ -912,9 +1053,11 @@ pub(super) fn correct(ctx: &Ctx<'_>, entry: i64, bot: &str) -> rusqlite::Result<
         if kind == "sender" && (threaded || shared_address(&message.sender_address)) {
             continue;
         }
+        // An entry no such route gave it must not take the place of one that says more.
         ctx.db.execute(
-            "INSERT OR REPLACE INTO bot_board_corrections(kind,value,bot,entry,at_ms) VALUES(?1,?2,?3,?4,?5)",
-            params![kind, value, bot, entry, ctx.now],
+            "INSERT INTO bot_board_corrections(kind,value,bot,entry,at_ms) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(kind,value,bot) DO UPDATE SET entry=excluded.entry,at_ms=excluded.at_ms WHERE ?6",
+            params![kind, value, bot, entry, ctx.now, routed],
         )?;
     }
     if mode(ctx.db)? == Mode::Off && !is_live(ctx.db, entry)? {
@@ -922,7 +1065,7 @@ pub(super) fn correct(ctx: &Ctx<'_>, entry: i64, bot: &str) -> rusqlite::Result<
     }
     // Only a match counts now; the bots suggested before were told already.
     let again = find_match(ctx, entry, &message)?;
-    match again.bot.filter(|next| next != bot) {
+    match again.bot {
         Some(next) => {
             ctx.db.execute(
                 "UPDATE bot_board_meta SET reserved_by=?2,reserved_ms=?3 WHERE entry=?1",
@@ -943,6 +1086,7 @@ pub(super) fn claimed(ctx: &Ctx<'_>, entry: i64, bot: &str) -> rusqlite::Result<
              SELECT 1 FROM bot_board_refs r WHERE r.entry=?1 AND r.kind=bot_board_corrections.kind AND r.value=bot_board_corrections.value)",
         params![entry, bot],
     )?;
+    ctx.db.execute("DELETE FROM bot_board_returns WHERE entry=?1 AND bot=?2", params![entry, bot])?;
     ctx.db.execute("UPDATE bot_board_meta SET reserved_by=NULL,reserved_ms=NULL WHERE entry=?1", [entry])?;
     settle_notices(ctx, entry)
 }
@@ -964,6 +1108,12 @@ pub(crate) fn suggest_command(ctx: &Ctx<'_>, bot: &Bot, id: i64, bots: &[String]
     let mut found: Vec<String> = Vec::new();
     for name in bots {
         match find_bot(ctx.db, name)? {
+            Some(target) if entry.private && !may_read(ctx.db, id, &target.id)? => {
+                return Ok(Err(format!(
+                    "Board entry #{id} is private and no confirmed route names {} for it, so it could not read it. The main bot can confirm one with `board_route_add`.",
+                    target.name
+                )));
+            }
             Some(target) if !found.contains(&target.name) => found.push(target.name),
             Some(_) => {}
             None => return Ok(Err(format!("There is no bot named {}.", quoted(name)))),
@@ -1037,9 +1187,21 @@ pub(crate) fn routes(db: &Connection) -> rusqlite::Result<Vec<Route>> {
     .collect()
 }
 
+impl Route {
+    fn only_sender(&self) -> bool {
+        !self.sender.is_empty() && self.thread_id.is_empty() && self.contains.is_empty()
+    }
+}
+
 /// Everything the route names must fit; a shared address decides nothing by itself.
 fn route_fits(route: &Route, message: &Message, shared: bool) -> bool {
-    let only_sender = !route.sender.is_empty() && route.thread_id.is_empty() && route.contains.is_empty();
+    !(shared && route.only_sender())
+        && addressed(route, message)
+        && (route.contains.is_empty() || has_any_phrase(message.topic(), &route.contains))
+}
+
+/// Everything the route names fits, except the words it looks for.
+fn addressed(route: &Route, message: &Message) -> bool {
     let to = |wanted: &str| {
         let own = message.account.to_lowercase();
         match wanted.strip_prefix("*@") {
@@ -1049,12 +1211,10 @@ fn route_fits(route: &Route, message: &Message, shared: bool) -> bool {
             None => has_phrase(&message.recipient, wanted) || own == wanted,
         }
     };
-    !(only_sender && shared)
-        && (route.channel.is_empty() || family(&route.channel) == family(&message.channel))
+    (route.channel.is_empty() || family(&route.channel) == family(&message.channel))
         && (route.recipient.is_empty() || to(&route.recipient.to_lowercase()))
         && (route.sender.is_empty() || sender_is(message, &route.sender))
         && (route.thread_id.is_empty() || route.thread_id.eq_ignore_ascii_case(&message.thread_id))
-        && (route.contains.is_empty() || has_phrase(&message.text, &route.contains))
 }
 
 pub(crate) fn route_add(ctx: &Ctx<'_>, bot: &Bot, request: &RouteRequest) -> rusqlite::Result<Result<String, String>> {
@@ -1074,11 +1234,13 @@ pub(crate) fn route_add(ctx: &Ctx<'_>, bot: &Bot, request: &RouteRequest) -> rus
         Ok(fields) => fields,
         Err(why) => return Ok(Err(why)),
     };
+    let words = phrases(&contains);
+    if words.is_empty() != contains.is_empty() || words.iter().any(|phrase| phrase.chars().count() < 3) {
+        return Ok(Err("contains needs at least 3 characters in every word or phrase.".to_owned()));
+    }
+    let contains = words.join("|");
     if [&recipient, &sender, &thread_id, &contains].iter().all(|field| field.is_empty()) {
         return Ok(Err("Give at least one of recipient, sender, thread_id or contains.".to_owned()));
-    }
-    if !contains.is_empty() && contains.chars().count() < 3 {
-        return Ok(Err("contains needs at least 3 characters.".to_owned()));
     }
     if shared_address(&sender) && thread_id.is_empty() && contains.is_empty() {
         return Ok(Err(
