@@ -229,6 +229,73 @@ fn the_bot_request_and_helper_notes_leave_nothing_behind() {
     }
 }
 
+/// The notes that are one line: `projects::launch_hint`, the approvals of older servers, and the app's note on model
+/// changes (`HerdrModelRequest.elsewhere`).
+const LINE_NOTES: [&str; 3] = [
+    "You may work on these projects: Project Garden (on web), Project Shed (on mini). Run `swarmhub-herdr project list` to see them and how to run commands and edit files there.",
+    "Standing operational approvals: routine restarts and test deployments are approved. Ask before anything is deleted or paid for.",
+    "Only if the person is asking you to change which agent program or model a bot runs on (yours or another bot's): you cannot. The main bot, Jarvis, can have SwarmHub do it; say that in a sentence. If they are asking for anything else, ignore this note.",
+];
+
+#[test]
+fn the_one_line_notes_are_not_stored_and_take_nothing_else_along() {
+    assert!(LINE_NOTES[0].starts_with(crate::projects::LAUNCH_HINT_LEAD));
+    for note in LINE_NOTES {
+        assert!(ingest::has_launch_notes(note) && ingest::has_launch_notes(&ingest::clip_chars(note, 120)), "{note}");
+        for raw in [format!("{note}\n\nBook the quiet room."), format!("{note}\nBook the quiet room."), format!("Book the quiet room.\n\n{note}")] {
+            assert_eq!(ingest::distill_task_text(&raw), "Book the quiet room.", "{raw}");
+        }
+        assert_eq!(ingest::distill_task_text(note), "");
+    }
+    let said = "Is this right: \"You may work on these projects: garden, shed\"?";
+    assert!(!ingest::has_launch_notes(said));
+    assert_eq!(ingest::distill_task_text(said), said, "talk about a note stays");
+}
+
+#[test]
+fn the_start_takes_the_one_line_notes_out_of_older_episodes() {
+    let (_dir, history) = setup();
+    let answer = "The garden answer has enough words.";
+    {
+        let db = history.db().unwrap();
+        let add = |kind: &str, reply: Option<i64>, task: Option<i64>, title: &str, body: &str, at_ms: i64| {
+            let id = ingest::insert_episode(&db, "bot-leon", kind, reply, task, Some("user"), at_ms, None, title, body, 1 << 20).unwrap().unwrap();
+            db.execute("UPDATE bot_episodes SET embed_state='embedded' WHERE id=?1", [id]).unwrap();
+            db.execute("INSERT INTO bot_episode_chunks VALUES(?1,'bot-leon',0,0,9,'h','m',2,x'00010203')", [id]).unwrap();
+        };
+        // As the earlier version stored them: the note is the title and the first line.
+        for (n, note) in (0_i64..).zip(LINE_NOTES) {
+            let (key, raw) = (format!("l{n}"), format!("{note}\n\nQuestion number {n} about the garden."));
+            let task = insert_launch(&db, &key, "c", &key, 1, "leon-1", &raw, T0 + n);
+            let reply = insert_reply(&db, &key, "c", &key, 1, "leon-1", answer, T0 + 100 + n, Some(task));
+            add("turn_pair", Some(reply), Some(task), &ingest::clip_chars(note, 120), &format!("Request:\n{raw}\n\nReply:\n{answer}"), T0 + 100 + n);
+        }
+        add("rotation_summary", None, None, "Session rotation 2026-12-10", &format!("We planted roses.\n\n{}\n\nWater them next.", LINE_NOTES[1]), T0 + 200);
+        add("turn_pair", None, None, LINE_NOTES[0], &format!("Request:\n{}", LINE_NOTES[0]), T0 + 201);
+        add("turn_pair", None, None, "Where are the roses?", "Request:\nWhere are the roses?\n\nReply:\nThey stand by the gate.", T0 + 202);
+    }
+    assert_eq!(repair::clean_stored_notes(&history).unwrap(), 5);
+    let after = {
+        let db = history.db().unwrap();
+        let rows = episodes(&db);
+        let bodies: Vec<&str> = rows.iter().map(|row| row.3.as_str()).collect();
+        let garden = |n: usize| format!("Request:\nQuestion number {n} about the garden.\n\nReply:\n{answer}");
+        assert_eq!(bodies, [garden(0), garden(1), garden(2), "We planted roses.\n\nWater them next.".to_owned(),
+            "Request:\nWhere are the roses?\n\nReply:\nThey stand by the gate.".to_owned()]);
+        assert!(rows[..4].iter().all(|row| row.4 == "pending") && rows[4].4 == "embedded", "only the changed ones are embedded again");
+        let left: i64 = db.query_row(
+            "SELECT count(*) FROM bot_episodes WHERE archived_ms IS NULL AND (title LIKE 'You may work%' OR title LIKE 'Standing op%' OR title LIKE 'Only if the%')",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!((left, found(&db, "projects"), found(&db, "approvals"), found(&db, "Jarvis")), (0, 0, 0, 0));
+        assert_eq!((found(&db, "garden"), found(&db, "roses")), (3, 2));
+        let vectors: i64 = db.query_row("SELECT count(*) FROM bot_episode_chunks", [], |r| r.get(0)).unwrap();
+        assert_eq!(vectors, 1, "the old vectors went with the old text");
+        rows
+    };
+    assert_eq!(repair::clean_stored_notes(&history).unwrap(), 0, "nothing left to do");
+    assert_eq!(episodes(&history.db().unwrap()), after);
+}
+
 #[test]
 fn repair_strips_left_over_notes_stores_approvals_and_says_what_they_approve() {
     let (dir, history) = setup();

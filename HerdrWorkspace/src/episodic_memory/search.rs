@@ -1,9 +1,9 @@
 //! Caller-scoped hybrid retrieval (`memory_search`) combining FTS5 BM25 + `bge-m3` cosine
-//! similarity (`ranking`) + 14-day recency decay, backed by a bounded `<= 32 MiB` global `f16` LRU
-//! vector cache (guaranteeing persistent RSS delta `<= +40 MiB` and zero cross-bot leakage).
+//! similarity (`ranking`) + 14-day recency decay, backed by a bounded global `f16` LRU vector cache
+//! (`super::vector_cache_max_bytes`, 128 MiB unless set otherwise) with zero cross-bot leakage.
 
 use super::{
-    CONFLICT_RULE, DEFAULT_VECTOR_CACHE_MAX_BYTES, SearchCommand, embed::ForegroundQueryGuard,
+    CONFLICT_RULE, SearchCommand, embed::{ForegroundQueryGuard, OWN_WORDS_CHUNK},
     handoff::Handoff, ingest, ranking::{self, Arm, Voice}, steers,
 };
 use crate::{
@@ -33,6 +33,9 @@ const MAX_COUNTED_WORDS: usize = 12;
 const MIN_SIMILARITY: f32 = 0.15;
 /// Nearly as close as the closest episode.
 const NEAR_SIMILARITY: f32 = 0.15;
+/// How many messages the mean of the person's vectors (`Centre`) starts with at nothing. With few messages the mean
+/// says more about each of them than about what they share; with hundreds this changes nothing.
+const CENTRE_PRIOR: f32 = 16.0;
 /// Share of the best BM25 value that still counts as a strong text match.
 const NEAR_BM25: f64 = 0.4;
 /// Scored episodes that are read in full to fill the answer.
@@ -131,13 +134,19 @@ pub(crate) struct SearchResponse {
 pub(crate) struct BotVectorIndex {
     dim: usize,
     episode_ids: Vec<i64>,
+    /// Which rows are the vector of the person's own words.
+    own_words: Vec<bool>,
     /// Flat row-major IEEE-754 `f16` values (`episode_ids.len() * dim`).
     f16_data: Vec<u16>,
 }
 
+/// One vector for the resident index: its episode, whether it is the one of the person's own words, and its `f16` bytes.
+pub(crate) type VectorRow = (i64, bool, Vec<u8>);
+
 impl BotVectorIndex {
+    /// What the index takes in memory. Loading and patching leave no spare room, so the lengths tell it.
     pub(crate) fn byte_size(&self) -> usize {
-        self.episode_ids.len() * std::mem::size_of::<i64>()
+        self.episode_ids.len() * (std::mem::size_of::<i64>() + std::mem::size_of::<bool>())
             + self.f16_data.len() * std::mem::size_of::<u16>()
     }
 
@@ -163,6 +172,7 @@ impl BotVectorIndex {
             return Ok(Self {
                 dim: 0,
                 episode_ids: Vec::new(),
+                own_words: Vec::new(),
                 f16_data: Vec::new(),
             });
         }
@@ -173,13 +183,15 @@ impl BotVectorIndex {
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?.max(0) as usize,
                 r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, i64>(3)? == OWN_WORDS_CHUNK,
             ))
         })?;
         let mut dim: usize = expected_dim.unwrap_or(0);
         let mut episode_ids = Vec::new();
+        let mut own_words = Vec::new();
         let mut f16_data = Vec::new();
         for row in rows {
-            let (ep_id, row_dim, blob) = row?;
+            let (ep_id, row_dim, blob, own) = row?;
             if row_dim == 0 || blob.len() != row_dim * 2 {
                 continue;
             }
@@ -189,21 +201,27 @@ impl BotVectorIndex {
                 continue;
             }
             episode_ids.push(ep_id);
+            own_words.push(own);
             f16_data.reserve(dim);
             for chunk in blob.chunks_exact(2) {
                 f16_data.push(u16::from_le_bytes([chunk[0], chunk[1]]));
             }
         }
+        // A vector that grew row by row can hold twice what it needs, which the budget of the cache would not see.
+        episode_ids.shrink_to_fit();
+        own_words.shrink_to_fit();
+        f16_data.shrink_to_fit();
         Ok(Self {
             dim,
             episode_ids,
+            own_words,
             f16_data,
         })
     }
 
     /// Takes out the rows of the `removed` episodes and adds others. `false`: a vector of another size was added.
-    fn patch(&mut self, removed: &[i64], added: &[(i64, Vec<u8>)]) -> bool {
-        if added.iter().any(|(_, blob)| blob.len() != self.dim * 2) {
+    fn patch(&mut self, removed: &[i64], added: &[VectorRow]) -> bool {
+        if added.iter().any(|(_, _, blob)| blob.len() != self.dim * 2) {
             return false;
         }
         let gone: std::collections::HashSet<i64> = removed.iter().copied().collect();
@@ -212,24 +230,50 @@ impl BotVectorIndex {
             if !gone.contains(&self.episode_ids[row]) {
                 if kept != row {
                     self.episode_ids[kept] = self.episode_ids[row];
+                    self.own_words[kept] = self.own_words[row];
                     self.f16_data.copy_within(row * self.dim..(row + 1) * self.dim, kept * self.dim);
                 }
                 kept += 1;
             }
         }
         self.episode_ids.truncate(kept);
+        self.own_words.truncate(kept);
         self.f16_data.truncate(kept * self.dim);
-        for (id, blob) in added {
-            let row: Vec<u16> = blob.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        self.episode_ids.reserve_exact(added.len());
+        self.own_words.reserve_exact(added.len());
+        self.f16_data.reserve_exact(added.len() * self.dim);
+        for (id, own, blob) in added {
+            let row = f16_row(blob);
             let dup = self.episode_ids.iter().enumerate().any(|(idx, ep)| {
-                *ep == *id && &self.f16_data[idx * self.dim..(idx + 1) * self.dim] == row.as_slice()
+                *ep == *id && self.own_words[idx] == *own && self.row(idx) == row.as_slice()
             });
             if !dup {
                 self.episode_ids.push(*id);
+                self.own_words.push(*own);
                 self.f16_data.extend(row);
             }
         }
         true
+    }
+
+    fn row(&self, at: usize) -> &[u16] {
+        &self.f16_data[at * self.dim..(at + 1) * self.dim]
+    }
+
+    /// The mean of the person's own-words vectors, and `query` seen from there.
+    fn centre(&self, query: &[f32]) -> Option<Centre> {
+        if self.dim == 0 || query.len() != self.dim {
+            return None;
+        }
+        let mut mean = vec![0.0f32; self.dim];
+        let mut messages = 0;
+        for at in (0..self.own_words.len()).filter(|at| self.own_words[*at]) {
+            mean.iter_mut().zip(self.row(at)).for_each(|(sum, &bits)| *sum += half(bits));
+            messages += 1;
+        }
+        let share = 1.0 / (messages as f32 + CENTRE_PRIOR);
+        mean.iter_mut().for_each(|value| *value *= share);
+        Centre::new(mean, query)
     }
 
     /// Scans cosine similarity (dot product over unit-normalized vectors), returning max score per `episode_id`.
@@ -239,9 +283,7 @@ impl BotVectorIndex {
         }
         let mut best: HashMap<i64, f32> = HashMap::new();
         for (idx, &ep_id) in self.episode_ids.iter().enumerate() {
-            let start = idx * self.dim;
-            let row = &self.f16_data[start..start + self.dim];
-            let dot = dot_f16(query, row);
+            let dot = dot_f16(query, self.row(idx));
             if dot.is_finite() {
                 best.entry(ep_id)
                     .and_modify(|cur| {
@@ -260,6 +302,49 @@ impl BotVectorIndex {
         });
         scored
     }
+}
+
+/// Where the person's messages to a bot lie on average, and the query as seen from there.
+///
+/// All of these messages are alike in some ways: one person, one tone, the same few projects. In the pilot this shared
+/// part is 0.65 to 0.68 of the length of each vector. With the plain cosine a message near the average is therefore
+/// close to every question, and it stood above the one short message that says what was asked for. Seen from the
+/// average, only what sets a message apart is compared.
+struct Centre {
+    mean: Vec<f32>,
+    /// From the mean to the query, as a unit vector.
+    query: Vec<f32>,
+    query_at_mean: f32,
+    /// Squared length of the mean.
+    size: f32,
+}
+
+impl Centre {
+    fn new(mean: Vec<f32>, query: &[f32]) -> Option<Self> {
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+        let size = dot(&mean, &mean);
+        let mut query: Vec<f32> = query.iter().zip(&mean).map(|(query, mean)| query - mean).collect();
+        let length = dot(&query, &query).sqrt();
+        // The mean of unit vectors is never longer than one: anything else is a broken vector.
+        if !(size <= 1.0 && length.is_finite() && length > 1e-3) {
+            return None;
+        }
+        query.iter_mut().for_each(|value| *value /= length);
+        let query_at_mean = dot(&query, &mean);
+        Some(Self { mean, query, query_at_mean, size })
+    }
+
+    /// The cosine between the query and the unit vector `row`, both seen from the mean.
+    fn closeness(&self, row: &[u16]) -> f32 {
+        let length = (1.0 - 2.0 * dot_f16(&self.mean, row) + self.size).max(0.0).sqrt();
+        let closeness = (dot_f16(&self.query, row) - self.query_at_mean) / length;
+        // A message that is exactly the mean says nothing of its own.
+        if length > 1e-3 && closeness.is_finite() { closeness } else { 0.0 }
+    }
+}
+
+fn f16_row(blob: &[u8]) -> Vec<u16> {
+    blob.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
 }
 
 /// Finite `f16` to `f32` without branches, so that the loop below runs on vector registers.
@@ -282,7 +367,7 @@ fn dot_f16(query: &[f32], row: &[u16]) -> f32 {
     tail + sums.iter().sum::<f32>()
 }
 
-/// Bounded global LRU vector cache (`<= 32 MiB` across all bots).
+/// Bounded global LRU vector cache. The budget is one for all bots: the least recently searched one goes first.
 pub(crate) struct BoundedVectorLru {
     max_bytes: usize,
     total_bytes: usize,
@@ -346,7 +431,7 @@ impl BoundedVectorLru {
     }
 
     /// Keeps a resident index resident when a few of its episodes change.
-    fn patch(&mut self, bot_id: &str, removed: &[i64], added: &[(i64, Vec<u8>)]) {
+    fn patch(&mut self, bot_id: &str, removed: &[i64], added: &[VectorRow]) {
         let generation = self.generations.entry(bot_id.to_owned()).or_insert(0);
         *generation = generation.wrapping_add(1);
         if let Some((_, mut index)) = self.entries.remove(bot_id) {
@@ -396,7 +481,7 @@ impl BoundedVectorLru {
 
 fn global_vector_cache() -> &'static Mutex<BoundedVectorLru> {
     static CACHE: OnceLock<Mutex<BoundedVectorLru>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BoundedVectorLru::new(DEFAULT_VECTOR_CACHE_MAX_BYTES)))
+    CACHE.get_or_init(|| Mutex::new(BoundedVectorLru::new(super::vector_cache_max_bytes())))
 }
 
 pub(crate) fn invalidate_bot_cache(bot_id: &str) {
@@ -406,15 +491,15 @@ pub(crate) fn invalidate_bot_cache(bot_id: &str) {
 }
 
 /// Puts `added` in the place of all rows of the same episodes, and takes the `removed` ones out.
-pub(crate) fn update_bot_cache(bot_id: &str, removed: &[i64], added: &[(i64, Vec<u8>)]) {
-    let gone: Vec<i64> = removed.iter().copied().chain(added.iter().map(|(id, _)| *id)).collect();
+pub(crate) fn update_bot_cache(bot_id: &str, removed: &[i64], added: &[VectorRow]) {
+    let gone: Vec<i64> = removed.iter().copied().chain(added.iter().map(|(id, ..)| *id)).collect();
     if let Ok(mut cache) = global_vector_cache().lock() {
         cache.patch(bot_id, &gone, added);
     }
 }
 
 /// Adds rows to episodes that keep the ones they have.
-pub(crate) fn extend_bot_cache(bot_id: &str, added: &[(i64, Vec<u8>)]) {
+pub(crate) fn extend_bot_cache(bot_id: &str, added: &[VectorRow]) {
     if let Ok(mut cache) = global_vector_cache().lock() {
         cache.patch(bot_id, &[], added);
     }
@@ -504,7 +589,7 @@ pub(crate) const RUN_FTS_ARM_SQL: &str = concat!(
          ORDER BY strength ASC, e.created_ms DESC
          LIMIT ?5");
 
-const LOAD_VECTORS_SQL: &str = "SELECT c.episode_id, c.dim, c.vector
+const LOAD_VECTORS_SQL: &str = "SELECT c.episode_id, c.dim, c.vector, c.chunk_index
          FROM bot_episode_chunks c
          CROSS JOIN bot_episodes e INDEXED BY bot_episodes_search_meta ON e.id = c.episode_id
          WHERE c.bot_id = ?1 AND e.bot_id = ?1
@@ -659,31 +744,47 @@ fn vector_arm(
     Ok((Arm::from_rows(found), best.unwrap_or(0.0)))
 }
 
-const OWN_VECTOR_SQL: &str = "SELECT vector FROM bot_episode_chunks WHERE episode_id = ?1 AND chunk_index = ?2 AND dim = ?3";
+/// The vector of the person's own words, which comes before those of the whole episode, or else the first of these.
+const OWN_VECTOR_SQL: &str = "SELECT vector, chunk_index FROM bot_episode_chunks WHERE episode_id = ?1 AND dim = ?2
+         ORDER BY chunk_index LIMIT 1";
 
-/// How close the person's own words in `hit` are to the query. `None`: not from the person, or not known yet.
-/// `whole`: the same of the episode, which is nothing but these words when they have no vector of their own.
-fn own_similarity(db: &Connection, hit: &Scored, query: &[f32], whole: Option<f32>) -> rusqlite::Result<Option<f32>> {
+/// How close the person's own words in an episode are to the query.
+#[derive(Debug, Clone, Copy)]
+struct OwnWords {
+    /// The plain cosine, which says whether the search found them at all.
+    similarity: f32,
+    /// The one without what all messages share (`Centre`), which says in what order.
+    closeness: f32,
+}
+
+/// `None`: not from the person, or not known yet. `whole`: the similarity of the episode, which is nothing but
+/// these words when they have no vector of their own.
+fn own_similarity(
+    db: &Connection, hit: &Scored, query: &[f32], centre: Option<&Centre>, whole: Option<f32>,
+) -> rusqlite::Result<Option<OwnWords>> {
     if !hit.voice.is_person() {
         return Ok(None);
     }
-    let blob: Option<Vec<u8>> = db.prepare_cached(OWN_VECTOR_SQL)?
-        .query_row(params![hit.id, super::embed::OWN_WORDS_CHUNK, query.len() as i64], |r| r.get(0))
+    let first: Option<(Vec<u8>, i64)> = db.prepare_cached(OWN_VECTOR_SQL)?
+        .query_row(params![hit.id, query.len() as i64], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    Ok(match blob {
-        Some(blob) if blob.len() == query.len() * 2 => {
-            let row: Vec<u16> = blob.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-            Some(dot_f16(query, &row)).filter(|dot| dot.is_finite())
-        }
-        _ if hit.voice == Voice::Message => whole,
-        _ => None,
-    })
+    let Some((blob, chunk)) = first.filter(|(blob, _)| blob.len() == query.len() * 2) else { return Ok(None) };
+    let row = f16_row(&blob);
+    let similarity = if chunk == OWN_WORDS_CHUNK {
+        Some(dot_f16(query, &row)).filter(|dot| dot.is_finite())
+    } else {
+        whole.filter(|_| hit.voice == Voice::Message)
+    };
+    Ok(similarity.map(|similarity| OwnWords {
+        similarity, closeness: centre.map_or(similarity, |centre| centre.closeness(&row)),
+    }))
 }
 
 /// The order by the person's own words, for those that are nearly as close to the query as the closest episode.
-fn own_places(similar: &HashMap<i64, f32>, best: f32) -> HashMap<i64, usize> {
-    let mut near: Vec<(i64, f32)> = similar.iter().map(|(id, similarity)| (*id, *similarity))
-        .filter(|(_, similarity)| *similarity > MIN_SIMILARITY && *similarity >= best - NEAR_SIMILARITY)
+fn own_places(own: &HashMap<i64, OwnWords>, best: f32) -> HashMap<i64, usize> {
+    let mut near: Vec<(i64, f32)> = own.iter()
+        .filter(|(_, own)| own.similarity > MIN_SIMILARITY && own.similarity >= best - NEAR_SIMILARITY)
+        .map(|(id, own)| (*id, own.closeness))
         .collect();
     near.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
     near.into_iter().enumerate().map(|(at, (id, _))| (id, at + 1)).collect()
@@ -779,7 +880,7 @@ fn lift_later_decisions(
     bot_id: &str,
     words: &[String],
     whole: &HashMap<i64, f32>,
-    own: &HashMap<i64, f32>,
+    own: &HashMap<i64, OwnWords>,
     scored: &mut Vec<Scored>,
 ) -> rusqlite::Result<()> {
     let earlier: Vec<(i64, i64, f64)> = scored
@@ -807,7 +908,8 @@ fn lift_later_decisions(
                 let Some(body) = read_body(db, bot_id, later)? else { continue };
                 let found = scored.iter().find(|hit| hit.id == later && hit.voice.is_person());
                 let reaction = ranking::Reaction {
-                    said: steers::said(&body), answers: steers::context(&body), next, similarity: own.get(&later).copied(),
+                    said: steers::said(&body), answers: steers::context(&body), next,
+                    similarity: own.get(&later).map(|own| own.similarity),
                 };
                 if let Some(hit) = found.filter(|_| ranking::settles(&reaction, &answer, words, whole.get(&id).copied())) {
                     newest = Some((hit.created_ms, later));
@@ -1128,9 +1230,11 @@ fn rank_on_db(
     let mut warm = false;
     let mut whole: HashMap<i64, f32> = HashMap::new();
     let mut best = 0.0;
+    let mut centre = None;
     let vec_arm = if let Some(qv) = query_vec {
         let (index, cached) = get_or_load_bot_vectors(db, bot_id, qv.len())?;
         warm = cached;
+        centre = index.centre(qv);
         let scores = index.cosine_scores(qv);
         let (arm, filtered_best) = vector_arm(db, bot_id, &scores, kind_sql, since_ms)?;
         best = filtered_best;
@@ -1145,13 +1249,13 @@ fn rank_on_db(
     all_ids.dedup();
 
     let mut scored: Vec<Scored> = Vec::with_capacity(all_ids.len());
-    let mut own: HashMap<i64, f32> = HashMap::new();
+    let mut own: HashMap<i64, OwnWords> = HashMap::new();
     for id in all_ids {
         let Some(hit) = load_scored(db, bot_id, id)? else { continue };
         if let Some(qv) = query_vec
-            && let Some(similarity) = own_similarity(db, &hit, qv, whole.get(&id).copied())?
+            && let Some(words) = own_similarity(db, &hit, qv, centre.as_ref(), whole.get(&id).copied())?
         {
-            own.insert(id, similarity);
+            own.insert(id, words);
         }
         scored.push(hit);
     }
@@ -1245,9 +1349,9 @@ mod tests {
             assert_eq!(half(bits).to_bits(), f16_to_f32(bits).to_bits(), "{bits:#x}");
         }
         let vector = |seed: usize| (0..21).map(|n| ((seed * 7 + n) % 13) as f32 / 40.0 - 0.1).collect::<Vec<f32>>();
-        let row = |id: i64, seed| (id, encode_f16_le(&vector(seed)));
+        let row = |id: i64, seed| (id, false, encode_f16_le(&vector(seed)));
         let mut lru = BoundedVectorLru::new(1 << 20);
-        lru.put("b".into(), BotVectorIndex { dim: 21, episode_ids: vec![], f16_data: vec![] });
+        lru.put("b".into(), BotVectorIndex { dim: 21, episode_ids: vec![], own_words: vec![], f16_data: vec![] });
         lru.patch("b", &[], &[row(1, 1), row(1, 2), row(2, 3), row(3, 4)]);
         lru.patch("b", &[2, 1], &[row(1, 9), row(4, 5)]);
         let index = lru.get_for_dim("b", 21).expect("still resident");
@@ -1267,8 +1371,92 @@ mod tests {
             let exact: f32 = query.iter().zip(vector(seed)).map(|(a, b)| a * b).sum();
             assert!((score - exact).abs() < 1e-3, "{id}: {score} {exact}");
         }
-        lru.patch("b", &[], &[(5, vec![0; 4])]);
+        lru.patch("b", &[], &[(5, false, vec![0; 4])]);
         assert!(lru.get_for_dim("b", 21).is_none(), "another vector size reloads");
+    }
+
+    /// An index of `rows` vectors of 1,024 dimensions, all zero.
+    fn rows(rows: usize) -> BotVectorIndex {
+        BotVectorIndex { dim: 1024, episode_ids: vec![0; rows], own_words: vec![false; rows], f16_data: vec![0; rows * 1024] }
+    }
+
+    #[test]
+    fn nine_bots_stay_in_memory_while_searches_go_from_one_to_the_next() {
+        use crate::episodic_memory::{DEFAULT_VECTOR_CACHE_MAX_BYTES, vector_cache_max_bytes_value};
+        // The five pilot bots as measured on 0.2.185 (17.6, 12.0, 6.3, 6.1 and 4.3 MB), and four more as large as the largest.
+        let size = |bot: usize| [8_600, 5_850, 3_100, 3_000, 2_100].get(bot).copied().unwrap_or(8_600);
+        let warm = |budget: usize, bots: usize| {
+            let mut lru = BoundedVectorLru::new(budget);
+            let mut warm = 0;
+            for search in 0..3 * bots {
+                let bot = format!("bot-{}", search % bots);
+                if lru.get_for_dim(&bot, 1024).is_some() {
+                    warm += 1;
+                } else {
+                    lru.put(bot, rows(size(search % bots)));
+                }
+                let held: usize = lru.entries.values().map(|(_, index)| index.byte_size()).sum();
+                assert!(lru.total_bytes() == held && held <= budget, "{} {held}", lru.total_bytes());
+            }
+            warm
+        };
+        assert_eq!(warm(32 << 20, 5), 0, "what the test of 0.2.185 saw: 0 of 25");
+        assert_eq!(warm(DEFAULT_VECTOR_CACHE_MAX_BYTES, 5), 10, "all but the first search of each bot");
+        assert_eq!(warm(DEFAULT_VECTOR_CACHE_MAX_BYTES, 9), 18);
+
+        assert_eq!(vector_cache_max_bytes_value(Some(" 268435456 ")), 256 << 20);
+        for raw in [None, Some(""), Some("0"), Some("12"), Some("-1"), Some("off"), Some("128 MiB"), Some("99999999999999")] {
+            assert_eq!(vector_cache_max_bytes_value(raw), DEFAULT_VECTOR_CACHE_MAX_BYTES, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_bot_that_grows_pushes_out_only_the_one_not_searched_for_longest() {
+        let budget = 3 * rows(100).byte_size() + rows(10).byte_size();
+        let mut lru = BoundedVectorLru::new(budget);
+        for bot in ["a", "b", "c"] {
+            lru.put(bot.into(), rows(100));
+        }
+        assert!(lru.get_for_dim("a", 1024).is_some());
+        let added = |count: i64| (1..=count).map(|id| (id, id % 2 == 0, vec![0u8; 2048])).collect::<Vec<VectorRow>>();
+        lru.patch("c", &[], &added(10));
+        assert_eq!((lru.len(), lru.total_bytes()), (3, budget), "there was room for exactly these");
+        lru.patch("c", &[], &added(11));
+        assert_eq!(lru.len(), 2);
+        assert!(lru.get_for_dim("b", 1024).is_none() && lru.get_for_dim("a", 1024).is_some());
+        assert_eq!(lru.total_bytes(), rows(100).byte_size() + rows(111).byte_size());
+        lru.invalidate("c");
+        assert_eq!(lru.total_bytes(), rows(100).byte_size());
+    }
+
+    #[test]
+    fn closeness_leaves_out_what_all_messages_share() {
+        let unit = |vector: [f32; 4]| {
+            let length = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
+            encode_f16_le(&vector.map(|value| value / length))
+        };
+        let index = |own: bool, messages: usize| {
+            let mut index = BotVectorIndex { dim: 4, episode_ids: vec![], own_words: vec![], f16_data: vec![] };
+            let added: Vec<VectorRow> = (0..messages).map(|n| {
+                let (third, fourth) = (if n % 2 == 0 { 0.2 } else { -0.2 }, if n % 4 < 2 { 0.15 } else { -0.15 });
+                (n as i64, own, unit([0.93, 0.25, third, fourth]))
+            }).collect();
+            assert!(index.patch(&[], &added));
+            index
+        };
+        let query = [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2, 0.0, 0.0];
+        let (average, apart) = (f16_row(&unit([0.93, 0.25, 0.2, 0.15])), f16_row(&unit([0.55, 0.6, 0.55, 0.0])));
+        assert!(dot_f16(&query, &average) > dot_f16(&query, &apart), "the average message is close to everything");
+        let centre = index(true, 40).centre(&query).expect("a centre");
+        assert!(centre.closeness(&apart) > centre.closeness(&average) + 0.2);
+        // Vectors of whole episodes do not count, and without any message it is the plain cosine.
+        for index in [index(false, 40), index(true, 0)] {
+            let centre = index.centre(&query).expect("a centre");
+            assert!((centre.closeness(&apart) - dot_f16(&query, &apart)).abs() < 1e-3);
+        }
+        assert!(index(true, 40).centre(&[1.0, 0.0]).is_none(), "another vector size");
+        let broken = BotVectorIndex { dim: 4, episode_ids: vec![1; 40], own_words: vec![true; 40], f16_data: vec![0x7c00; 160] };
+        assert!(broken.centre(&query).is_none(), "vectors that are none");
     }
 
     #[test]

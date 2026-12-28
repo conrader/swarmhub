@@ -39,7 +39,8 @@ pub(crate) fn replace(text: &str, mut hide: impl FnMut(&str, &str, Option<&str>)
 fn labeled_value(text: &str) -> Option<(regex::Match<'_>, &'static str)> {
     use std::sync::LazyLock;
     static CODE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
-        r#"(?i)^(?:pin|passcode|pass[ ]code|password)\b(?:[ \t]+(?:for|to|do)[ \t]+[\w.-]+)?[ \t]*(?:is\b|[:=–—-])?[ \t]*["'\x60]?([0-9]{4,})(?:["'\x60]?[.,;!?)]?(?:\s|$))"#
+        // What the passcode is for is a whole word: without that, "password for 12345" lost all but the "1".
+        r#"(?i)^(?:(?:pin|passcode|pass[ ]code|password)\b(?:[ \t]+(?:for|to|do)[ \t]+[\w.-]+(?:\b|[ \t]))?[ \t]*(?:is\b|[:=–—-])?|(?:passcode|pass[ ]code|password)[ \t]+to\b)[ \t]*["'\x60]?([0-9]{4,})(?:["'\x60]?[.,;!?)]?(?:\s|$))"#
     ).unwrap());
     static KEY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
         r#"(?i)^(?:api[ _-]?key|password|passcode)\b(?:[ \t]+(?:for|to)[ \t]+[\w.-]+)?[ \t]*(?:is\b|[:=–—-])[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|\x60([^\x60\r\n]+)\x60|([^\s"'\x60]{6,})(?:\s|$))"#
@@ -187,6 +188,7 @@ mod tests {
             ("passcode for revolut - 001234 remember this", "001234"),
             ("Revolut PIN: 0123.", "0123"),
             ("The PIN is 009877", "009877"),
+            ("passcode to 482913 again", "482913"),
             ("API key for reports = mixedExample1234", "mixedExample1234"),
             ("password: 'fixture with spaces'", "fixture with spaces"),
             ("password = 012345-abc#123!", "012345-abc#123!"),
@@ -198,7 +200,8 @@ mod tests {
             replace(text, |raw, _, _| { found.push(raw.to_owned()); String::new() });
             assert_eq!(found, [value]);
         }
-        for ordinary in ["issue 123456", "pin the task", "password is required", "vault key REVOLUT_PIN"] {
+        for ordinary in ["issue 123456", "pin the task", "password is required", "vault key REVOLUT_PIN", "password for 54321",
+            "Pin msg 12345 and #54321", "the PIN page of todo-7230", "PIN 2026-12-28", "the password policy of 2026"] {
             assert_eq!(mask(ordinary), ordinary);
         }
     }

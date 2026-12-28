@@ -688,9 +688,9 @@ pub(crate) async fn drain_one_batch(
                     continue;
                 }
                 // Keep the resident index: only the rows of these episodes change.
-                let added: Vec<(i64, Vec<u8>)> = prepared_chunks.iter().zip(vectors.iter())
+                let added: Vec<search::VectorRow> = prepared_chunks.iter().zip(vectors.iter())
                     .filter(|(chunk, _)| chunk.bot_id == *bot_id && active_episodes.contains(&chunk.episode_id))
-                    .map(|(chunk, vector)| (chunk.episode_id, encode_f16_le(vector)))
+                    .map(|(chunk, vector)| (chunk.episode_id, chunk.chunk_index == OWN_WORDS_CHUNK, encode_f16_le(vector)))
                     .collect();
                 search::update_bot_cache(bot_id, &[], &added);
             }
@@ -756,7 +756,7 @@ pub(crate) async fn drain_own_words(
         let failed = |e: rusqlite::Error| format!("Failed to store vectors of the person's own words: {e}");
         let mut db = history.db().map_err(|_| "Could not open SQLite for the person's own words.".to_owned())?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(failed)?;
-        let mut added: std::collections::HashMap<String, Vec<(i64, Vec<u8>)>> = std::collections::HashMap::new();
+        let mut added: std::collections::HashMap<String, Vec<search::VectorRow>> = std::collections::HashMap::new();
         let mut no_room = 0;
         for ((chunk, body_hash), vector) in chunks.iter().zip(&vectors) {
             // The episode may have been changed, archived or evicted while its words were embedded.
@@ -774,7 +774,7 @@ pub(crate) async fn drain_own_words(
                 continue;
             }
             store_chunk(&tx, chunk, &model, vector).map_err(failed)?;
-            added.entry(chunk.bot_id.clone()).or_default().push((chunk.episode_id, encode_f16_le(vector)));
+            added.entry(chunk.bot_id.clone()).or_default().push((chunk.episode_id, true, encode_f16_le(vector)));
         }
         tx.commit().map_err(failed)?;
         for (bot_id, rows) in &added {
@@ -1008,6 +1008,7 @@ pub(super) async fn store_missed(history: &History, days: i64) {
 }
 
 /// Spawns the single background worker handling:
+/// 0. At startup, secrets and SwarmHub's notes that an earlier version stored.
 /// 1. Idempotent startup 14-day pilot backfill (after short delay, never blocking boot), and the
 ///    messages that got no reply, then and every ten minutes.
 /// 2. Periodic + threshold-triggered `bge-m3` batch embedding with foreground yield & backoff.
@@ -1025,6 +1026,14 @@ pub(crate) fn start_background_worker(history: History) {
             Ok(Ok(0)) => {}
             Ok(Ok(hidden)) => eprintln!("SwarmHub episodic memory: took secrets out of {hidden} stored episodes."),
             _ => eprintln!("SwarmHub episodic memory: the look for secrets in stored episodes did not finish."),
+        }
+
+        // Then the notes of SwarmHub that an earlier version took for something that was said.
+        let h_notes = history.clone();
+        match tokio::task::spawn_blocking(move || repair::clean_stored_notes(&h_notes)).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(cleaned)) => eprintln!("SwarmHub episodic memory: took SwarmHub's notes out of {cleaned} stored episodes."),
+            _ => eprintln!("SwarmHub episodic memory: the look for SwarmHub's notes in stored episodes did not finish."),
         }
 
         // One-time idempotent 14-day startup backfill for pilot bots.

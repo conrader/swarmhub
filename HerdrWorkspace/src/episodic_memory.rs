@@ -34,8 +34,12 @@ pub(crate) const DEFAULT_PILOT_BOTS: &[&str] = &["Oskar", "Leon", "SwarmHub", "R
 /// Per-bot SQLite storage cap (`<= 32 MiB/bot`), enforced via LRU eviction.
 pub(crate) const DEFAULT_MAX_BOT_STORAGE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Global in-memory vector LRU cache cap (`<= 32 MiB` across all bots, keeping RSS delta `<= +40 MiB`).
-pub(crate) const DEFAULT_VECTOR_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Memory for the vectors of all bots together (`search::BoundedVectorLru`). The five pilot bots take 46 MB, the
+/// largest of them 18: with 32 MiB each search in another bot's memory pushed out the next one, and none was warm.
+/// This holds nine bots like them with room to grow.
+pub(crate) const DEFAULT_VECTOR_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Less than this holds hardly any bot, and more is a slip of the finger.
+const VECTOR_CACHE_BYTES_ALLOWED: std::ops::RangeInclusive<usize> = 1024 * 1024..=4 * 1024 * 1024 * 1024;
 
 /// Default TTL retention for episodic rows (`90 days`).
 pub(crate) const DEFAULT_RETENTION_DAYS: i64 = 90;
@@ -80,6 +84,8 @@ pub(crate) const CLI_USAGE: &str = "memory search '{\"query\":\"...\"}' | memory
 
 const ENV_FEATURE_FLAG: &str = "SWARMHUB_EPISODIC_MEMORY";
 const ENV_PILOT_BOTS: &str = "SWARMHUB_EPISODIC_PILOT_BOTS";
+/// Bytes for `DEFAULT_VECTOR_CACHE_MAX_BYTES`, read once at the first search.
+const ENV_VECTOR_CACHE_MAX_BYTES: &str = "SWARMHUB_EPISODIC_CACHE_MAX_BYTES";
 pub(crate) const ENV_EMBED_URL: &str = "SWARMHUB_EPISODIC_EMBED_URL";
 pub(crate) const ENV_EMBED_MODEL: &str = "SWARMHUB_EPISODIC_EMBED_MODEL";
 pub(crate) const ENV_EMBED_QUERY_TIMEOUT_MS: &str = "SWARMHUB_EPISODIC_EMBED_QUERY_TIMEOUT_MS";
@@ -108,6 +114,17 @@ pub(crate) fn is_feature_enabled_value(raw: Option<&str>) -> bool {
         val.to_ascii_lowercase().as_str(),
         "off" | "false" | "0" | "disabled" | "none"
     )
+}
+
+pub(crate) fn vector_cache_max_bytes() -> usize {
+    vector_cache_max_bytes_value(std::env::var(ENV_VECTOR_CACHE_MAX_BYTES).ok().as_deref())
+}
+
+/// The default for everything that is not a sensible number of bytes.
+pub(crate) fn vector_cache_max_bytes_value(raw: Option<&str>) -> usize {
+    raw.and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|bytes| VECTOR_CACHE_BYTES_ALLOWED.contains(bytes))
+        .unwrap_or(DEFAULT_VECTOR_CACHE_MAX_BYTES)
 }
 
 /// Returns true iff `bot` is eligible for Layer 2 episodic memory under the active pilot config.

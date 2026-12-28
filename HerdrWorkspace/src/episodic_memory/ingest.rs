@@ -139,7 +139,20 @@ pub(crate) fn clip_chars(s: &str, max_chars: usize) -> String {
 // A backfilled request can end mid-preamble at MAX_USER_CHARS. Always recognize
 // the following reply independently, even without a closing marker or blank line.
 fn launch_block(line: &str) -> bool {
-    LAUNCH_LEADS.iter().any(|prefix| line.starts_with(prefix))
+    LAUNCH_LEADS.iter().any(|prefix| line.starts_with(prefix)) || one_line_note(line)
+}
+
+/// Notes that are one line and no more. What stands on the next line, with or without a blank one between, is the task.
+const ONE_LINE_NOTES: &[&str] = &[
+    crate::projects::LAUNCH_HINT_LEAD,
+    // Servers put it into a launch until permissions were compiled into `[Effective Permissions`.
+    "Standing operational approvals:",
+    // The app's note for every bot but the main one (`HerdrModelRequest.elsewhere`).
+    "Only if the person is asking you to change which agent program or model a bot runs on",
+];
+
+fn one_line_note(line: &str) -> bool {
+    ONE_LINE_NOTES.iter().any(|lead| line.starts_with(lead))
 }
 
 const LAUNCH_LEADS: &[&str] = &[
@@ -370,7 +383,8 @@ fn clean_text(raw: &str, cut: bool) -> String {
                 && !t.starts_with("Drafts for approval:")
                 && !t.starts_with("Page drafts for review:")
                 && !t.starts_with("Delegate a self-contained task ")
-                && !t.starts_with("SwarmHub team commands:");
+                && !t.starts_with("SwarmHub team commands:")
+                && !one_line_note(t);
             example = t.starts_with("Choice cards") || t.starts_with("Drafts for approval:");
             continue;
         }
