@@ -723,7 +723,11 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
             let other = command.bot.is_some();
             let said = road::ask(Action::Bot(Ask::MemorySearch { command }), road::PATIENCE)?;
             // An older server does not know the field and searches the caller's own memory.
-            if other && !said.text.contains("\"read_only\":{") {
+            let has_read_only = serde_json::from_str::<serde_json::Value>(&said.text)
+                .ok()
+                .and_then(|v| v.get("meta")?.get("read_only")?.as_object().map(|_| ()))
+                .is_some();
+            if other && !has_read_only {
                 return Err("This server cannot search another bot's memory yet. Update it first.".into());
             }
             println!("{}", said.text);

@@ -631,30 +631,32 @@ fn lexical_arm(
     Ok(TextArm { places, coverage })
 }
 
-/// Episodes by meaning, without those the filters leave out.
+/// Episodes by meaning, without those the filters leave out. Returns the arm and the highest
+/// similarity among episodes that passed `kind_sql` / `since_ms` filtering.
 fn vector_arm(
     db: &Connection,
     bot_id: &str,
     scores: &[(i64, f32)],
     kind_sql: Option<&str>,
     since_ms: Option<i64>,
-) -> rusqlite::Result<Arm> {
-    let best = scores.first().map_or(0.0, |(_, similarity)| *similarity);
+) -> rusqlite::Result<(Arm, f32)> {
+    let mut best: Option<f32> = None;
     let mut stmt = db.prepare_cached(SEARCHABLE_SQL)?;
     let mut found = Vec::new();
     for &(id, similarity) in scores.iter().take_while(|(_, similarity)| *similarity > MIN_SIMILARITY) {
         let person: Option<bool> =
             stmt.query_row(params![id, bot_id, kind_sql, since_ms], |r| r.get(0)).optional()?;
         if let Some(person) = person {
-            found.push((id, person, similarity >= best - NEAR_SIMILARITY));
+            let top = *best.get_or_insert(similarity);
+            found.push((id, person, similarity >= top - NEAR_SIMILARITY));
         }
         // Further down nothing takes a place any more: not among the first, and not near enough for the person's.
-        let far = similarity < best - NEAR_SIMILARITY && found.len() >= ranking::CANDIDATES;
+        let far = best.is_some_and(|top| similarity < top - NEAR_SIMILARITY) && found.len() >= ranking::CANDIDATES;
         if far || found.len() >= VECTOR_DEPTH {
             break;
         }
     }
-    Ok(Arm::from_rows(found))
+    Ok((Arm::from_rows(found), best.unwrap_or(0.0)))
 }
 
 const OWN_VECTOR_SQL: &str = "SELECT vector FROM bot_episode_chunks WHERE episode_id = ?1 AND chunk_index = ?2 AND dim = ?3";
@@ -1130,8 +1132,8 @@ fn rank_on_db(
         let (index, cached) = get_or_load_bot_vectors(db, bot_id, qv.len())?;
         warm = cached;
         let scores = index.cosine_scores(qv);
-        best = scores.first().map_or(0.0, |(_, similarity)| *similarity);
-        let arm = vector_arm(db, bot_id, &scores, kind_sql, since_ms)?;
+        let (arm, filtered_best) = vector_arm(db, bot_id, &scores, kind_sql, since_ms)?;
+        best = filtered_best;
         whole.extend(scores);
         arm
     } else {
