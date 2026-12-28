@@ -6,8 +6,8 @@
 //! - nobody clicked it ("Answered"; a historical default the server sent for the person still counts as a click);
 //! - the person has not written to the bot after it ("Answered in chat": a written answer or a change of topic,
 //!   either way the conversation moved on, even before the bot replies);
-//! - no newer card of the same bot asks the same question ("Replaced by a newer question"); a card the bot's
-//!   latest reply asks again is that newer card, so the question stays open;
+//! - no newer card of the same bot asks the same question ("Replaced by a newer question"), also in nearly the same
+//!   words (`near_identical`); a card the bot's latest reply asks again is that newer card, so the question stays open;
 //! - it is younger than 24 hours ("Out of date"), unless the bot keeps it open (`bot card keep ID`, a week at most);
 //! - its bot was not removed ("The bot's session ended"; sleep and a context rotation are not an end: a sleeping
 //!   bot's card waits for it to wake).
@@ -15,7 +15,8 @@
 //! When unsure, a card stays open: a wrongly disabled approval is worse than a stale one. "Answered in chat" needs a
 //! message the person typed (`typed`: never a card's button, never "Ask again", never a row the app or the workspace
 //! sent for them) right after the card's reply; "answered" needs a click that quotes exactly the card's question;
-//! "replaced" needs the same question with the same options.
+//! "replaced" needs the same question with the same options: other punctuation, order, filler words or a few added
+//! words do not make a new question, but another word, number or "not" does.
 //!
 //! The bot may also withdraw its own card (`bot card withdraw ID WHY`). Nobody is told when a card closes: the app
 //! greys it out. A routine card nobody answers goes to the main bot, whose answer withdraws it (`card_fallback`).
@@ -295,9 +296,123 @@ fn asked_drafts(text: &str) -> Vec<AskedDraft> {
     found
 }
 
+/// Words that do not change what a card or an option asks. Single-letter "a" is intentionally
+/// kept because it can distinguish identifiers ("cluster A" vs "cluster B", "Option A" vs "Option B").
+const FILLER: [&str; 8] =
+    ["an", "the", "please", "recommended", "proszę", "zalecane", "polecane", "rekomendowane"];
+/// How a question can start without asking anything else. Only a question loses these: "I do it" and "You do it" are
+/// two options.
+const ASKING: [&[&str]; 9] = [
+    &["do", "you", "want", "me", "to"], &["would", "you", "like", "me", "to"], &["is", "it", "ok", "to"],
+    &["ok", "to"], &["should", "i"], &["shall", "i"], &["may", "i"], &["can", "i"], &["czy", "mam"],
+];
+/// Words that turn a question or an option around.
+const NEGATION: [&str; 18] = [
+    "not", "no", "never", "without", "except", "dont", "doesnt", "didnt", "wont", "cant", "cannot", "shouldnt", "isnt",
+    "nie", "bez", "nigdy", "oprócz", "cancel",
+];
+
+/// The words of a question or an option: lower case, without punctuation and filler. A mark inside a number stays
+/// ("0.8.26" is not "0.82.6").
+fn words(text: &str, question: bool) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let chars: Vec<char> = lower.chars().filter(|c| !matches!(c, '\'' | '’')).collect();
+    let digit = |at: Option<usize>| at.and_then(|at| chars.get(at)).is_some_and(char::is_ascii_digit);
+    let plain: String = chars
+        .iter()
+        .enumerate()
+        .map(|(at, c)| {
+            let inside = matches!(c, '.' | ',' | ':') && digit(at.checked_sub(1)) && digit(Some(at + 1));
+            // "+1" and "-1", "50%" and "$50" are not the bare numbers.
+            let sign = matches!(c, '+' | '-' | '$' | '€' | '£') && digit(Some(at + 1))
+                && !at.checked_sub(1).is_some_and(|before| chars[before].is_alphanumeric());
+            let unit = *c == '%' && digit(at.checked_sub(1));
+            if c.is_alphanumeric() || inside || sign || unit { *c } else { ' ' }
+        })
+        .collect();
+    let all: Vec<&str> = plain.split_whitespace().collect();
+    let mut rest = all.as_slice();
+    if question && let Some(lead) = ASKING.iter().find(|lead| rest.starts_with(lead)) {
+        rest = &rest[lead.len()..];
+    }
+    let kept: Vec<String> = rest.iter().filter(|word| !FILLER.contains(*word)).map(|word| (*word).to_owned()).collect();
+    if kept.is_empty() { all.into_iter().map(str::to_owned).collect() } else { kept }
+}
+
+/// Whether two texts say the same: the same words in the same order, or one only adds a few words to the other
+/// (at most a third of what it had). An added number or negation, or any exchanged word, says something else.
+fn near_words(one: &[String], other: &[String]) -> bool {
+    let (short, long) = if one.len() <= other.len() { (one, other) } else { (other, one) };
+    if short == long {
+        return !short.is_empty();
+    }
+    let extra = long.len() - short.len();
+    if short.len() < 3 || extra == 0 || extra * 3 > short.len() {
+        return false;
+    }
+    let mut waiting = short.iter().peekable();
+    for word in long {
+        if waiting.peek().is_some_and(|next| *next == word) {
+            waiting.next();
+        } else if word.chars().count() == 1
+            || word.chars().any(|c| c.is_ascii_digit())
+            || NEGATION.contains(&word.as_str())
+        {
+            return false;
+        }
+    }
+    waiting.next().is_none()
+}
+
+/// Whether a newer card asks what an older one of the same bot asked, so the person need not see both. Every option
+/// must have its own counterpart, in any order. When unsure it is another question: a card closed by mistake costs
+/// the person a decision, a second card only a glance.
+fn near_identical(question: &str, options: &str, older_question: &str, older_options: &str) -> bool {
+    let (mine, theirs) = (question_key(question), question_key(older_question));
+    if mine != theirs && !near_words(&words(&mine, true), &words(&theirs, true)) {
+        return false;
+    }
+    let split = |options: &str| {
+        options
+            .lines()
+            .map(|option| {
+                let normalized = words(option, false);
+                if normalized.is_empty() {
+                    let raw = option.trim();
+                    if raw.is_empty() { Vec::new() } else { vec![raw.to_owned()] }
+                } else {
+                    normalized
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let (mine, mut theirs) = (split(options), split(older_options));
+    if mine.len() != theirs.len() || mine.iter().any(Vec::is_empty) || theirs.iter().any(Vec::is_empty) {
+        return false;
+    }
+    // The exact counterparts first, so an option close to two others does not take the wrong one.
+    let mut left = Vec::new();
+    for option in mine {
+        match theirs.iter().position(|other| !option.is_empty() && *other == option) {
+            Some(at) => drop(theirs.swap_remove(at)),
+            None => left.push(option),
+        }
+    }
+    left.into_iter().all(|option| {
+        let near: Vec<usize> = (0..theirs.len()).filter(|at| near_words(&option, &theirs[*at])).collect();
+        match near[..] {
+            [at] => {
+                theirs.swap_remove(at);
+                true
+            }
+            _ => false,
+        }
+    })
+}
+
 /// A bot's reply `reply` (journal id) of launch `key` ended: each of its `choices` and actionable outbound
-/// `draft` cards is recorded open, and the bot's older open `choices` cards that ask the same question are
-/// replaced by it. Seeing the same reply again changes nothing. Returns how many cards were recorded.
+/// `draft` cards is recorded open, and the bot's older open `choices` cards that ask the same question, or nearly
+/// the same (`near_identical`), are replaced by it. Seeing the same reply again changes nothing. Returns how many cards were recorded.
 pub(crate) fn record(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, text: &str) -> rusqlite::Result<usize> {
     let visible = super::blocks::visible(text);
     let asked = super::card_defaults::asked(&visible);
@@ -324,15 +439,20 @@ pub(crate) fn record(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, text: &str
         let new = ctx.db.last_insert_rowid();
         added += 1;
         // The same question with the same options, asked again by the same bot in a later reply.
-        let older: Vec<(i64, String)> = ctx
+        let older: Vec<(i64, String, String)> = ctx
             .db
             .prepare_cached(
-                "SELECT id,question FROM bot_cards WHERE bot=?1 AND kind='choice' AND state='open' AND reply<?2 AND options=?3",
+                "SELECT id,question,coalesce(options,'') FROM bot_cards
+                 WHERE bot=?1 AND kind='choice' AND state='open' AND reply<?2 ORDER BY id",
             )?
-            .query_map(params![bot.id, reply, options], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map(params![bot.id, reply], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<_, _>>()?;
-        for (old, other) in older {
-            if same_question(&other) == same_question(&card.question) {
+        for (old, other, other_options) in older {
+            // A quota choice stays until it is answered or its hold ends (`evaluate_with_approvals`).
+            let quota = other_options.lines().any(super::quota_fallback::is_choice);
+            if (options == other_options && same_question(&other) == same_question(&card.question))
+                || (!quota && near_identical(&card.question, &options, &other, &other_options))
+            {
                 super::card_fallback::inherit(ctx, old, new)?;
                 close(ctx, old, "replaced", None)?;
             }
@@ -1540,6 +1660,82 @@ mod tests {
         assert_eq!(f.states(), ["open", "open", "open"]);
         f.reply(&CARD.replace("Keep the old lease?", "keep the  old lease"), NOON + 3 * MINUTE);
         assert_eq!(f.states(), ["replaced", "open", "open", "open"]);
+    }
+
+    #[test]
+    fn a_nearly_identical_card_replaces_the_older_so_only_one_is_open() {
+        let card = |question: &str, options: &[&str]| {
+            format!("```choices\n{question}\n{}\n```", options.iter().map(|o| format!("- {o}")).collect::<Vec<_>>().join("\n"))
+        };
+        let first = card("Publish build 294 to TestFlight now?", &["Publish it", "Wait for Monday"]);
+        for again in [
+            // Punctuation, spacing and case.
+            card("publish build #294 to TestFlight — now", &["Publish it.", "Wait for Monday!"]),
+            // The options in another order, one marked as recommended.
+            card("Publish build 294 to TestFlight now?", &["Wait for Monday", "Publish it (recommended)"]),
+            // Another way to start the question, and a few added words.
+            card("Should I publish build 294 to TestFlight now?", &["Publish it", "Wait for Monday"]),
+            card("Publish the build 294 to TestFlight now, as planned?", &["Publish it", "Wait for Monday"]),
+        ] {
+            let f = Fixture::new();
+            f.reply(&first, NOON);
+            f.reply(&again, NOON + MINUTE);
+            assert_eq!(f.states(), ["replaced", "open"], "{again}");
+            // A third copy leaves one card too, and `bot card list` names only that one.
+            f.reply(&first, NOON + 2 * MINUTE);
+            assert_eq!(f.states(), ["replaced", "replaced", "open"], "{again}");
+            let listed = f.run(NOON + 3 * MINUTE, list_text);
+            assert_eq!(listed.matches("(asked ").count(), 1, "{listed}");
+            assert!(listed.contains(&format!("#{} ", f.ids()[2])), "{listed}");
+            // The survivor is answered as usual.
+            f.person("In reply to “Jarvis: Publish build 294 to TestFlight now?”\nPublish it");
+            assert_eq!(f.evaluate(NOON + 4 * MINUTE), 1);
+            assert_eq!(f.states(), ["replaced", "replaced", "answered"]);
+        }
+    }
+
+    #[test]
+    fn a_card_that_only_looks_alike_never_replaces_another() {
+        let opts = "Yes\nNo";
+        for (newer, older) in [
+            ("Merge #412 into main?", "Merge #413 into main?"),
+            ("Release 0.8.26 to the stable channel?", "Release 0.82.6 to the stable channel?"),
+            ("Delete the backup of the Berlin office?", "Delete the backup of the London office?"),
+            ("Do not send the invoice to the client today?", "Send the invoice to the client today?"),
+            ("Raise the ad budget by 50% this week?", "Raise the ad budget by 50 this week?"),
+            ("Delete the staging database?", "Delete the staging and production database backups?"),
+            ("Send the offer to Anna and Piotr?", "Send the offer to Piotr and Anna?"),
+            ("Deploy build to cluster A now?", "Deploy build to cluster B now?"),
+            ("Deploy build to cluster A now?", "Deploy build to cluster now?"),
+        ] {
+            assert!(!near_identical(newer, opts, older, opts), "{newer} / {older}");
+            assert!(!near_identical(older, opts, newer, opts), "{older} / {newer}");
+        }
+        let question = "What about the lease?";
+        for (newer, older) in [
+            ("Keep it\nReplace it", "Keep it\nSell it"),
+            ("Merge #50\nHold", "don't merge #50\nHold"),
+            ("I do it\nWait", "You do it\nWait"),
+            ("Keep it\nReplace it\nSell it", "Keep it\nReplace it"),
+            ("👍\n👎", "✅\n❌"),
+        ] {
+            assert!(!near_identical(question, newer, question, older), "{newer} / {older}");
+        }
+        assert!(near_identical(question, "👍\n👎", question, "👎\n👍"));
+        assert!(near_identical("???", opts, "???", opts), "the same text is the same question");
+        // Another bot's card is never touched.
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let set = Settings::default();
+        for (name, terminal) in [("Jarvis", "t7"), ("Infra", "t8")] {
+            let key = testing::session(&history, name, terminal);
+            crate::history::publish_reply(history.file(), &key, "Agent", CARD, None).unwrap();
+            let reply: i64 = history.db().unwrap().query_row("SELECT max(id) FROM journal", [], |row| row.get(0)).unwrap();
+            let bot = testing::bot(&history, name);
+            testing::at(&history, NOON, &set, |ctx| record(ctx, &bot, &key, reply, CARD));
+        }
+        let open: i64 = history.db().unwrap()
+            .query_row("SELECT count(*) FROM bot_cards WHERE state='open'", [], |row| row.get(0)).unwrap();
+        assert_eq!(open, 2);
     }
 
     #[test]

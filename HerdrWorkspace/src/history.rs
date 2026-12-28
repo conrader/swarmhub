@@ -1609,6 +1609,8 @@ impl History {
 
     /// Claims the consecutive messages that can share one delivery. The journal keeps
     /// the individual task IDs, while the first task identifies the runtime turn.
+    /// A message sent to the bot (`bot_message`) shares it only with other such messages that ask for the same
+    /// model. A reply in a thread, a message with files and a command always go alone.
     pub(crate) fn claim_person_burst(
         db: &mut Connection,
         head: &PersonPending,
@@ -1632,14 +1634,24 @@ impl History {
         ).optional()? else {
             return Ok(None);
         };
+        // Queued again after it was typed into a running turn, and answered from there since: never typed twice.
+        if crate::bots::todo_autotrack::requeued_steer_answered(&tx, head.task)? {
+            Self::finish_person_pending(&tx, head.id, "delivered")?;
+            tx.execute("DELETE FROM task_status WHERE task=?1", [head.task])?;
+            tx.commit()?;
+            return Ok(None);
+        }
         let mut batch = vec![PersonPending { prompt: prompt.clone(), ..head.clone() }];
         let mut prompt = prompt;
         if coalesce && head.bot.is_some() {
             let mut rows = tx.prepare_cached(
                 "SELECT p.id,p.core_id,p.address,p.created_ms,p.task,p.prompt,
-                        j.text,p.bot_message OR j.in_reply_to IS NOT NULL OR EXISTS(
+                        j.text,j.in_reply_to IS NOT NULL OR EXISTS(
                             SELECT 1 FROM direct_task_files WHERE task_id=p.task)
-                 FROM person_pending p JOIN journal j ON j.id=p.task
+                            OR p.bot_message IS NOT lead.bot_message
+                            OR p.requested_template IS NOT lead.requested_template
+                            OR p.requested_model IS NOT lead.requested_model
+                 FROM person_pending p JOIN journal j ON j.id=p.task JOIN person_pending lead ON lead.id=?2
                  WHERE p.bot=?1 AND p.state='pending' AND p.id>=?2 ORDER BY p.id",
             )?;
             let mut rows = rows.query(params![head.bot, head.id])?;
@@ -1666,6 +1678,7 @@ impl History {
                 };
                 if next.core_id != head.core_id || next.address != head.address
                     || next.created_ms != head.created_ms
+                    || crate::bots::todo_autotrack::requeued_steer_answered(&tx, next.task)?
                     || prompt.len() + SEPARATOR.len() + next.prompt.len() > crate::core::MAX_TASK_BYTES
                 {
                     break;
@@ -1683,10 +1696,13 @@ impl History {
             )?;
         }
         if let Some((core, agent)) = binding {
-            tx.execute(
-                "UPDATE journal SET core_id=?2,address=?3,created_ms=?4,agent=?5,detail=NULL WHERE id=?1",
-                params![head.task,core,agent.address,agent.created_ms,agent.display_name()],
-            )?;
+            // Every message of the batch belongs to the session that gets it, so each finds its own answer.
+            for item in &batch {
+                tx.execute(
+                    "UPDATE journal SET core_id=?2,address=?3,created_ms=?4,agent=?5,detail=NULL WHERE id=?1",
+                    params![item.task,core,agent.address,agent.created_ms,agent.display_name()],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(Some((batch, prompt)))
@@ -2859,6 +2875,8 @@ pub(crate) fn unanswered_user_questions(
            AND t.state IN ('sent', 'unconfirmed')
            AND t.in_reply_to IS NULL
            AND NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = t.id)
+           -- Its own delivery still brings it to the bot: a reminder would be a second copy.
+           AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task = t.id AND p.state IN ('pending', 'delivering'))
          ORDER BY t.id ASC",
     )?;
     stmt.query_map([launch_key], |row| {
