@@ -30,6 +30,8 @@ import Testing
         ("servers.change", .servers), ("servers.mainBot", .servers), ("servers.key", .servers), ("servers.transport", .servers), ("servers.phone", .servers),
         ("servers.browserBox", .servers), ("servers.alertAddress", .servers), ("servers.backups", .servers), ("servers.localService", .servers),
         ("servers.newBots", .servers), ("servers.allBots", .servers), ("about.diagnostics", .about),
+        // Added after 0.8.260.
+        ("about.interactionLog", .about),
     ]
     for (id, home) in before { #expect(SettingsLayout.home(of: id) == home, "\(id) must stay reachable") }
     #expect(Set(before.map(\.0)) == Set(SettingsLayout.entries.map(\.id)))

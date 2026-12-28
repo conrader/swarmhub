@@ -167,6 +167,15 @@ enum ChromeGeometry {
         views[id] = list
     }
 
+    /// One probe's frame, without measuring the others.
+    static func frame(of id: String, in window: NSWindow) -> CGRect? {
+        for box in (views[id] ?? []).reversed() {
+            if let view = box.view, view.window === window, !view.isHiddenOrHasHiddenAncestor,
+               let rect = ChromeGeometry.frame(of: view), rect.width > 0, rect.height > 0 { return rect }
+        }
+        return nil
+    }
+
     static func frames(in window: NSWindow) -> [String: CGRect] {
         var result: [String: CGRect] = [:]
         for (id, boxes) in views {

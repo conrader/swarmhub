@@ -147,6 +147,7 @@ struct ChatFindBar: View {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
             TextField("Find in chat", text: $query)
                 .textFieldStyle(.plain)
+                .logsSearchTyping(query)
                 .focused(focused)
                 .onAppear { focused.wrappedValue = true }
             Text(matches.countLabel).monospacedDigit().foregroundStyle(.secondary)

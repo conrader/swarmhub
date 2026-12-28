@@ -49,6 +49,31 @@ import Foundation
         let hitSlotMismatch: Bool
     }
 
+    /// What became of one left click, for the opt-in `UIInteractionLog`. It decides which of these words it writes.
+    struct ClickOutcome {
+        let date: Date
+        let topLeft: CGPoint
+        let windowSize: CGSize
+        let pane: UIInteraction.Pane
+        let identifier: String?
+        let probe: String?
+        let role: String?
+        let isInteractive: Bool
+        let isText: Bool
+        let windowWasKey: Bool
+        let dragged: Bool
+        let swallowed: Bool
+        let changedSomething: Bool
+    }
+
+    /// Set only while the interaction log is on. The pane is asked for at the press: the click may change the view.
+    struct InteractionHooks {
+        let pane: @MainActor (NSWindow, CGPoint, [String: CGRect]) -> UIInteraction.Pane
+        let finished: @MainActor (ClickOutcome) -> Void
+    }
+
+    var interactionHooks: InteractionHooks?
+
     private struct WeakWarmPool {
         weak var controller: WarmBotPoolController?
     }
@@ -61,6 +86,7 @@ import Foundation
         let keyWindowID: ObjectIdentifier?
         let activeBotID: UUID?
         let activeGroupID: UUID?
+        let place: WorkspacePlace?
         let infoTab: AgentInfoTab?
         let showInfoChoice: Bool?
         let showOnlyAttention: Bool?
@@ -92,6 +118,8 @@ import Foundation
         let warmPool: WarmPoolSnapshot?
         let seqBefore: UInt64
         let baseline: WindowStateSnapshot
+        var interactionPane: UIInteraction.Pane?
+        var dragged = false
         var mouseUpReceived = false
         var swallowedBy: String?
         var evaluated = false
@@ -609,7 +637,9 @@ import Foundation
             recordClickSummary(eventType: "leftMouseDown", pending: pending)
         }
 
-        guard isInteractive else { return }
+        // The interaction log also wants the clicks that hit nothing; this log never writes those.
+        pending.interactionPane = interactionHooks?.pane(window, topLeft, frames)
+        guard isInteractive || pending.interactionPane != nil else { return }
 
         while pendingClicks.count >= Self.maxPendingClicks, let oldestID = pendingClicks.keys.min() {
             pendingClicks.removeValue(forKey: oldestID)
@@ -629,6 +659,7 @@ import Foundation
               let pending = pendingClicks[clickID],
               pending.window === window else { return }
         pending.mouseUpReceived = true
+        pending.dragged = hypot(event.locationInWindow.x - pending.location.x, event.locationInWindow.y - pending.location.y) > 4
         latestUnpairedClickID = nil
     }
 
@@ -718,13 +749,17 @@ import Foundation
             return
         }
         // Any explicit UI action, menu, popover, sheet, or key-window transition bumped actionSequence.
-        if actionSequence != pending.seqBefore {
-            return
-        }
         // Also skip if observable AppKit/store state changed (responder, sheet, child window, selection, chrome).
-        if hasStateChanged(since: pending.baseline, in: window) {
-            return
+        let changed = actionSequence != pending.seqBefore || hasStateChanged(since: pending.baseline, in: window)
+        if let pane = pending.interactionPane {
+            interactionHooks?.finished(ClickOutcome(
+                date: pending.createdAt, topLeft: pending.topLeft, windowSize: pending.windowSize, pane: pane,
+                identifier: pending.axTarget?.identifier, probe: pending.probe, role: pending.axTarget?.role,
+                isInteractive: pending.isInteractive, isText: pending.axTarget.map { Self.textInputAXRoles.contains($0.role) } ?? false,
+                windowWasKey: pending.isKey, dragged: pending.dragged, swallowed: pending.swallowedBy != nil, changedSomething: changed
+            ))
         }
+        guard !changed, pending.isInteractive else { return }
         recordDeadClick(
             probe: pending.probe,
             location: pending.location,
@@ -751,6 +786,7 @@ import Foundation
             keyWindowID: NSApp?.keyWindow.map(ObjectIdentifier.init),
             activeBotID: sel?.untrackedSelectedBot?.id,
             activeGroupID: sel?.untrackedSelectedGroup?.id,
+            place: sel?.untrackedPlace,
             infoTab: sel?.untrackedInfoTab,
             showInfoChoice: attachedStore?.inspectorVisibilityChoice,
             showOnlyAttention: sel?.untrackedShowOnlyAttention,
@@ -770,6 +806,7 @@ import Foundation
             || globalWindowChanged
             || now.activeBotID != baseline.activeBotID
             || now.activeGroupID != baseline.activeGroupID
+            || now.place != baseline.place
             || now.infoTab != baseline.infoTab
             || now.showInfoChoice != baseline.showInfoChoice
             || now.showOnlyAttention != baseline.showOnlyAttention

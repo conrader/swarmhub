@@ -659,3 +659,6 @@
 "Always on for the main bot. It looks after the other bots." = "主机器人始终开启。它负责照看其他机器人。";
 "The heartbeat waits while this bot sleeps." = "此机器人休眠期间，心跳会暂停等待。";
 "Turn on “Takes initiative” to use the heartbeat." = "请打开“Takes initiative”以使用心跳。";
+"Log how I use the interface" = "记录我如何使用界面";
+"Local only — never leaves this Mac. Off by default. Logs clicks, navigation, scroll bursts, and dead clicks with zero typed text. Entries are deleted after 30 days." = "仅限本地 — 绝不会离开这台 Mac。默认关闭。记录点按、导航、连续滚动和无响应的点按，完全不记录输入的文字。记录会在 30 天后删除。";
+"Reveal Interaction Log" = "显示交互日志";

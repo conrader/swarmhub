@@ -659,3 +659,6 @@
 "Always on for the main bot. It looks after the other bots." = "Завжди ввімкнено для головного бота. Він дбає про інших ботів.";
 "The heartbeat waits while this bot sleeps." = "Heartbeat чекає, поки цей бот спить.";
 "Turn on “Takes initiative” to use the heartbeat." = "Увімкніть «Takes initiative», щоб користуватися heartbeat.";
+"Log how I use the interface" = "Записувати, як я користуюся інтерфейсом";
+"Local only — never leaves this Mac. Off by default. Logs clicks, navigation, scroll bursts, and dead clicks with zero typed text. Entries are deleted after 30 days." = "Лише локально — ніколи не залишає цей Mac. Типово вимкнено. Записує натискання, навігацію, серії прокручування та натискання без результату, без жодного введеного тексту. Записи видаляються через 30 днів.";
+"Reveal Interaction Log" = "Показати журнал взаємодії";

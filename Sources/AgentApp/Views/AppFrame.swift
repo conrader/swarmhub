@@ -184,6 +184,7 @@ struct FrameSearchField: View {
         .font(.callout).padding(.horizontal, 8).frame(height: 28)
         .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         .editorOutline(focused: focused, corner: 7)
+        .logsSearchTyping(text)
         .background {
             Button("") { focused = true }.keyboardShortcut("f", modifiers: .command).opacity(0).accessibilityHidden(true)
         }
