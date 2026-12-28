@@ -37,9 +37,8 @@ impl Checkpoint {
     }
 }
 
-/// Needs only the journal's path, so it cannot take the mutex of `History::db`.
-fn passive(journal: &Path) -> rusqlite::Result<Checkpoint> {
-    let db = connect(journal, BUSY_WAIT)?;
+/// Needs only an independent connection, so it cannot take the mutex of `History::db`.
+fn passive_on(db: &Connection) -> rusqlite::Result<Checkpoint> {
     let page: i64 = db.query_row("PRAGMA page_size", [], |row| row.get(0))?;
     let pass = || {
         db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
@@ -68,34 +67,32 @@ fn passive(journal: &Path) -> rusqlite::Result<Checkpoint> {
     Ok(last)
 }
 
-/// Compact content stamp of the WAL and WAL-index headers. Unlike `mtime`, `mxFrame` and `aSalt`
-/// in `-shm` and the 32-byte `-wal` header change deterministically on every commit and WAL reset.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WalStamp {
-    wal_len: u64,
-    wal_head: Vec<u8>,
-    shm_head: Vec<u8>,
+#[cfg(test)]
+fn passive(journal: &Path) -> rusqlite::Result<Checkpoint> {
+    let db = connect(journal, BUSY_WAIT)?;
+    passive_on(&db)
 }
 
-fn read_prefix(path: &Path, max: usize) -> Vec<u8> {
-    use std::io::Read;
-    let Ok(mut file) = fs::File::open(path) else {
-        return Vec::new();
-    };
-    let mut buf = vec![0u8; max];
-    let n = file.read(&mut buf).unwrap_or(0);
-    buf.truncate(n);
-    buf
+fn data_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("PRAGMA data_version", [], |row| row.get(0))
 }
 
 struct Checkpointer {
     journal: PathBuf,
     wal: PathBuf,
-    shm: PathBuf,
     looks: u32,
-    /// The log's content stamp when all of it had been copied. SQLite keeps the file's size, so size alone would
-    /// make an idle server do this again at every look.
-    settled: Option<WalStamp>,
+    /// Persistent connection owned solely by the checkpointer.
+    ///
+    /// IMPORTANT: Never open or close `-shm` / `-wal` directly via `std::fs::File` in the same
+    /// process as live SQLite connections! Closing any file descriptor referencing `-shm`
+    /// releases all POSIX `fcntl` byte-range locks held by every SQLite connection in the process,
+    /// causing a subsequent `sqlite3_close` to think it is the last connection and unlink/truncate
+    /// `-shm` out from under live `mmap`s (`SIGBUS` in `walFindFrame`).
+    db: Option<Connection>,
+    /// `PRAGMA data_version` on `self.db` when the entire WAL had been checkpointed. SQLite
+    /// increments `data_version` deterministically whenever any other connection commits a write,
+    /// without touching filesystem `open`/`close` or relying on coarse `mtime` granularity.
+    settled_version: Option<i64>,
     warned: Option<Instant>,
 }
 
@@ -103,41 +100,62 @@ impl Checkpointer {
     fn new(journal: &Path) -> Self {
         let mut wal = journal.as_os_str().to_owned();
         wal.push("-wal");
-        let mut shm = journal.as_os_str().to_owned();
-        shm.push("-shm");
         Self {
             journal: journal.to_owned(),
             wal: wal.into(),
-            shm: shm.into(),
             looks: 0,
-            settled: None,
+            db: None,
+            settled_version: None,
             warned: None,
         }
     }
 
-    fn stamp(&self) -> Option<WalStamp> {
-        let wal_len = fs::metadata(&self.wal).ok()?.len();
-        Some(WalStamp {
-            wal_len,
-            wal_head: read_prefix(&self.wal, 56),
-            shm_head: read_prefix(&self.shm, 136),
-        })
+    fn connection(&mut self) -> rusqlite::Result<&Connection> {
+        if self.db.is_none() {
+            self.db = Some(connect(&self.journal, BUSY_WAIT)?);
+            self.settled_version = None;
+        }
+        Ok(self.db.as_ref().expect("connection initialized above"))
     }
 
     /// Blocks on the disk. Returns what a checkpoint did, or `None` when none was due or it failed.
     fn look(&mut self) -> Option<Checkpoint> {
         self.looks = self.looks.wrapping_add(1);
-        let seen = self.stamp()?;
-        let due = seen.wal_len > DUE_BYTES
-            || (seen.wal_len > SMALL_BYTES && self.looks.is_multiple_of(SMALL_LOOKS));
-        if !due || self.settled.as_ref() == Some(&seen) {
+        // `stat(2)` only — never opens or closes an fd on `-wal` or `-shm`.
+        let wal_len = fs::metadata(&self.wal).ok()?.len();
+        let due = wal_len > DUE_BYTES
+            || (wal_len > SMALL_BYTES && self.looks.is_multiple_of(SMALL_LOOKS));
+        if !due {
             return None;
         }
-        match passive(&self.journal) {
+        let settled = self.settled_version;
+        let db = match self.connection() {
+            Ok(db) => db,
+            Err(error) => {
+                self.warn(&format!("outcome=open_failed error={:?}", error.sqlite_error_code()));
+                return None;
+            }
+        };
+        let before = match data_version(db) {
+            Ok(v) => v,
+            Err(error) => {
+                self.warn(&format!("outcome=version_failed error={:?}", error.sqlite_error_code()));
+                return None;
+            }
+        };
+        if settled == Some(before) {
+            return None;
+        }
+        match passive_on(db) {
             Ok(done) => {
-                // Re-read the stamp AFTER the checkpoint finishes so any write that landed concurrently
-                // during `passive()` is not masked as settled.
-                self.settled = if done.complete() { self.stamp() } else { None };
+                let after = data_version(db).ok();
+                // Only mark settled if the whole WAL was copied AND no concurrent commit bumped
+                // `data_version` while `passive_on` was running.
+                self.settled_version = if done.complete() && after == Some(before) {
+                    Some(before)
+                } else {
+                    None
+                };
                 if !done.complete() && done.bytes > WARN_BYTES {
                     self.warn(&format!(
                         "outcome=partial busy={} frames={} copied={}",
@@ -147,6 +165,7 @@ impl Checkpointer {
                 Some(done)
             }
             Err(error) => {
+                self.settled_version = None;
                 self.warn(&format!("outcome=failed error={:?}", error.sqlite_error_code()));
                 None
             }
@@ -260,6 +279,30 @@ mod tests {
         assert!(checkpointer.look().is_none(), "nothing was written since");
         write(&history.db().unwrap(), 1024);
         assert!(checkpointer.look().unwrap().complete());
+    }
+
+    #[test]
+    fn concurrent_readers_and_writers_survive_repeated_checkpoints_without_breaking_shm() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let mut shm = history.file().as_os_str().to_owned();
+        shm.push("-shm");
+        let shm = PathBuf::from(shm);
+
+        let mut checkpointer = Checkpointer::new(history.file());
+        // Seed a >4 MB WAL while another reader & writer connection stay open across checkpoints.
+        write(&history.db().unwrap(), 5 << 20);
+        let reader = history.reader().unwrap();
+        for round in 0..8 {
+            assert!(checkpointer.look().unwrap().complete(), "round {round} checkpoint");
+            assert!(checkpointer.look().is_none(), "round {round} idle tick");
+            assert!(fs::metadata(&shm).is_ok(), "round {round}: -shm must stay live while connections are open");
+            write(&history.db().unwrap(), 4096);
+            let rows: i64 = reader
+                .query_row("SELECT count(*) FROM checkpoint_fixture", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, round + 2);
+        }
     }
 
     #[tokio::test(start_paused = true)]

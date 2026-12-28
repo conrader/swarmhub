@@ -2,9 +2,9 @@
 
 ## 0.8.262 (build 294)
 
-Server 0.2.182 · iOS 0.8.262 (build 29).
+Server 0.2.183 · iOS 0.8.262 (build 29).
 
-- Moves SQLite WAL checkpointing off the `History` write mutex (`PRAGMA wal_autocheckpoint = 0` + dedicated non-blocking background `PASSIVE` checkpointer) to prevent 20–28 s freezes on busy workspace servers, and stops showing misleading "Connecting to workspace…" banners over an already-connected tunnel (#todo-7113, #todo-7117).
+- Moves SQLite WAL checkpointing off the `History` write mutex (`PRAGMA wal_autocheckpoint = 0` + dedicated non-blocking background `PASSIVE` checkpointer with persistent connection and `PRAGMA data_version` change detection, never opening `-shm` directly) to prevent 20–28 s freezes on busy workspace servers, and stops showing misleading "Connecting to workspace…" banners over an already-connected tunnel (#todo-7113, #todo-7117).
 - Adds a dedicated fast-lane person queue (`serve_people`), automatic zero-loss steer-to-queue fallback with shared `client_message_id` across server, Mac, and iPhone, and suppresses routine bot-to-bot queue wait noise from chat (#todo-7087, #todo-7079, #todo-7085).
 - Brings iPhone companion UI parity with desktop (header status pill, unified work summary, live agent counts, inline checklists, refreshed bot editor & chat layout) and adds `@` bot mentions with autocomplete on iOS (#todo-6981, #todo-6999).
 - Fixes dropped Antigravity replies and Claude Stop-hook reply races (`capture-claude-reply` retry + JSONL backfill), turns protocol errors into retryable unreachable notices, reconciles orphaned sub-agent rows (fixing stale 70-hour helper indicators) across server and Mac sidebar, and exempts active Browser Box turns from premature human-turn guardrails (#todo-7100, #todo-7104, #todo-7091, #todo-7071).
