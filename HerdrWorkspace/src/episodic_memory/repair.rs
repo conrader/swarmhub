@@ -1,5 +1,6 @@
-//! `memory repair`: stores the steers of recent days that were missed and takes SwarmHub's launch
-//! notes out of stored episodes, reading what was said from the journal again.
+//! `memory repair`: stores the person's messages of recent days that are in no turn (steers, and those
+//! that got no reply) and takes SwarmHub's launch notes out of stored episodes, reading what was said
+//! from the journal again. A short decision stored alone gets the words it answers.
 //!
 //! Work goes in small batches. Every row is compared with what it should be, so a stopped run
 //! continues where it was and a finished one changes nothing. The original rows and vectors are
@@ -34,12 +35,16 @@ impl Default for Options {
 pub(super) struct Counts {
     pub(super) steers_checked: usize,
     pub(super) steers_stored: usize,
+    /// Ordinary messages without a stored reply, such as an approval the bot acted on.
+    pub(super) unanswered_stored: usize,
     pub(super) episodes_checked: usize,
     pub(super) with_launch_notes: usize,
     pub(super) cleaned: usize,
     /// Nothing but launch notes was stored; the row is archived.
     pub(super) emptied: usize,
     pub(super) still_with_launch_notes: usize,
+    /// Short decisions that now say what they answer.
+    pub(super) context_added: usize,
     pub(super) chunks_to_embed: usize,
 }
 
@@ -81,6 +86,8 @@ struct Episode {
     source: Option<i64>,
     title: String,
     body: String,
+    /// One message of the person and not a turn.
+    own: bool,
 }
 
 /// Title and body as they should be stored, or `None` when nothing was said.
@@ -100,7 +107,7 @@ fn wanted(db: &Connection, ep: &Episode) -> rusqlite::Result<Option<(String, Str
     if let (Some(id), Some((kind, reply_for, core, address, created, text))) = (ep.source, &source) {
         if kind == "task" {
             let text = ingest::steer_text(text);
-            return Ok((!text.is_empty()).then(|| (ingest::extract_title(&text, ""), format!("Request:\n{text}"))));
+            return if text.is_empty() { Ok(None) } else { steers::episode(db, id, &text).map(Some) };
         }
         if let Some(pair) = ingest::pair_text(db, id, reply_for.as_deref(), core, address.as_deref(), *created, text)? {
             return Ok(Some((pair.title, pair.body)));
@@ -209,9 +216,11 @@ pub(super) fn run(
         "SELECT id FROM journal WHERE kind='task' AND detail='steer' AND at_ms>=?1
             AND state!='not_sent' AND (state!='pending' OR at_ms<?2) ORDER BY id",
     )?.query_map([cutoff, now_ms - 600_000], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    for part in sent.chunks(opts.batch.max(1)) {
+    let unanswered = steers::unanswered(db, now_ms, opts.days)?;
+    let missed: Vec<(i64, bool)> = sent.iter().map(|&id| (id, true)).chain(unanswered.into_iter().map(|id| (id, false))).collect();
+    for part in missed.chunks(opts.batch.max(1)) {
         let mut changed = false;
-        for &id in part {
+        for &(id, steer) in part {
             let Some(bot) = steers::missing(db, id)? else { continue };
             let Some(counts) = report.bots.get_mut(&bot.name).filter(|_| is_pilot_bot(&bot)) else { continue };
             if let Some(backup) = backup.as_deref_mut().filter(|_| !opts.dry_run) {
@@ -223,7 +232,11 @@ pub(super) fn run(
                 }
                 changed = true;
             }
-            counts.steers_stored += 1;
+            if steer {
+                counts.steers_stored += 1;
+            } else {
+                counts.unanswered_stored += 1;
+            }
         }
         if changed {
             std::thread::sleep(opts.pause);
@@ -240,31 +253,42 @@ pub(super) fn run(
         let mut after = 0i64;
         loop {
             let part: Vec<Episode> = db.prepare_cached(
-                "SELECT id, kind, source_journal_id, title, body FROM bot_episodes
+                "SELECT id, kind, source_journal_id, title, body, source_task_id IS NOT NULL AND source_task_id IS source_journal_id
+                   FROM bot_episodes
                   WHERE bot_id=?1 AND id>?2 AND archived_ms IS NULL AND embed_state!='skipped_secret'
                   ORDER BY id LIMIT ?3",
             )?.query_map(params![bot.id, after, opts.batch.max(1) as i64], |r| Ok(Episode {
-                id: r.get(0)?, kind: r.get(1)?, source: r.get(2)?, title: r.get(3)?, body: r.get(4)?,
+                id: r.get(0)?, kind: r.get(1)?, source: r.get(2)?, title: r.get(3)?, body: r.get(4)?, own: r.get(5)?,
             }))?.collect::<rusqlite::Result<_>>()?;
             let Some(last) = part.last() else { break };
             after = last.id;
             let counts = report.bots.get_mut(&bot.name).expect("pilot");
             counts.episodes_checked += part.len();
             let mut changes = Vec::new();
-            for ep in part.iter().filter(|ep| noted(&ep.title, &ep.body)) {
-                counts.with_launch_notes += 1;
+            for ep in &part {
+                let has_notes = noted(&ep.title, &ep.body);
+                if !has_notes && !(ep.own && steers::lacks_context(&ep.body)) {
+                    continue;
+                }
+                counts.with_launch_notes += usize::from(has_notes);
                 let Some((title, body)) = wanted(db, ep)? else {
-                    counts.emptied += 1;
-                    changes.push((ep.id, None));
+                    if has_notes {
+                        counts.emptied += 1;
+                        changes.push((ep.id, None));
+                    }
                     continue;
                 };
                 let (title, body) = (ingest::sanitize_text(&title), ingest::sanitize_text(&body));
                 if title.fail_closed || body.fail_closed || (title.text == ep.title && body.text == ep.body) {
-                    counts.still_with_launch_notes += 1;
+                    counts.still_with_launch_notes += usize::from(has_notes);
                     continue;
                 }
                 counts.still_with_launch_notes += usize::from(noted(&title.text, &body.text));
-                counts.cleaned += 1;
+                if has_notes {
+                    counts.cleaned += 1;
+                } else {
+                    counts.context_added += 1;
+                }
                 counts.chunks_to_embed += chunker::chunk_body(&body.text).len();
                 changes.push((ep.id, Some((ep.kind.clone(), title.text, body.text))));
             }
@@ -294,7 +318,7 @@ pub(super) fn run(
     Ok(report)
 }
 
-/// Puts back every changed row with its vectors and removes the steers this command stored.
+/// Puts back every changed row with its vectors and removes the messages this command stored.
 pub(super) fn undo(db: &mut Connection, backup: &Connection, opts: &Options) -> rusqlite::Result<(usize, usize)> {
     let ids: Vec<i64> = backup.prepare("SELECT id FROM episodes ORDER BY id")?
         .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -326,7 +350,11 @@ pub(super) fn undo(db: &mut Connection, backup: &Connection, opts: &Options) -> 
     let stored: Vec<i64> = backup.prepare("SELECT journal_id FROM steers")?
         .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     for id in stored {
-        removed += db.execute("DELETE FROM bot_episodes WHERE source_journal_id=?1 AND source_task_id=?1", [id])?;
+        // Without a journal id of its own when a session digest has it.
+        removed += db.execute(
+            "DELETE FROM bot_episodes WHERE source_task_id=?1 AND kind='turn_pair' AND (source_journal_id=?1 OR source_journal_id IS NULL)",
+            [id],
+        )?;
     }
     Ok((restored, removed))
 }

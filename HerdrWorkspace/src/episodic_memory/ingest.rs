@@ -28,6 +28,8 @@ pub(crate) const MAX_USER_CHARS: usize = 1_600;
 pub(crate) const MAX_REPLY_CHARS: usize = 2_400;
 /// Rotation handoff max characters (matches `rotation.rs` `5,600` byte cap).
 pub(crate) const MAX_ROTATION_CHARS: usize = 5_600;
+/// What is kept of the bot's words in front of a short decision.
+const MAX_CONTEXT_CHARS: usize = 600;
 const MAX_TITLE_CHARS: usize = 120;
 const EPISODE_ROW_OVERHEAD_BYTES: usize = 160;
 const CHUNK_ROW_OVERHEAD_BYTES: usize = 96;
@@ -151,6 +153,49 @@ const DELIMITED: &[(&str, &str)] = &[
     ("[SwarmHub person profile]", "[/SwarmHub person profile]"),
 ];
 
+/// The other paragraphs of the app's notes on asking for a bot, writing to a bot and starting a helper.
+/// A blank line or an example lies between them and the line above that starts each note, so that line
+/// alone does not take them along. Long enough that nobody writes them by chance.
+const NOTE_LINES: &[&str] = &[
+    "SwarmHub hides the block, passes your request on",
+    "SwarmHub hides the block, puts your message into that bot's chat",
+    "After a background helper starts, its result appears in chat.",
+    "Choose easy for small mechanical edits, medium for normal features",
+    "The server uses the person's helper model choice for this bot",
+    "If an optional helper is unavailable, continue authorized work directly.",
+    "Run parallel or background tasks via SwarmHub helpers (not detached shell scripts)",
+    "Run parallel, background, or longer tasks (coding, builds/tests, deep research, audits) via SwarmHub helpers",
+    "Give an independent part of a larger task to a helper, so you stay free",
+    "You can hand a self-contained subtask to a helper agent that works on its own",
+    "then `swarmhub-herdr helper wait NAME` for its answer.",
+];
+
+/// The examples in these notes. A block a bot wrote itself names a real bot and stays.
+const NOTE_EXAMPLES: &[&str] = &[
+    r#"{"op":"request_bot","name":"Research","purpose":"What the new bot is for and why it is needed."}"#,
+    r#"{"op":"message_bot","to":"Name of the bot","message":"What you ask or tell it, with everything it needs to know."}"#,
+];
+
+/// The usage line of the helper command, with every difficulty in it. A real command has one.
+static HELPER_USAGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^`?(?:\S*/)?swarmhub-herdr helper start --difficulty easy\|medium\|hard\b").unwrap()
+});
+
+/// Whether `line` is `lead` and what follows it, or as much of it as an older version kept when it
+/// clipped the text there.
+fn is_or_was(line: &str, lead: &str) -> bool {
+    line.starts_with(lead)
+        || line.strip_suffix('…').is_some_and(|cut| cut.chars().count() >= 20 && lead.starts_with(cut.trim_end()))
+}
+
+fn note_example(line: &str) -> bool {
+    NOTE_EXAMPLES.iter().any(|example| is_or_was(line, example))
+}
+
+fn note_line(line: &str) -> bool {
+    NOTE_LINES.iter().any(|lead| is_or_was(line, lead)) || note_example(line) || HELPER_USAGE.is_match(line)
+}
+
 /// Header lines that only say how a delivery was put together.
 const WRAPPER_LINES: &[&str] = &[
     "Messages from other bots (no reply needed):",
@@ -182,6 +227,7 @@ pub(crate) fn has_launch_notes(text: &str) -> bool {
     text.contains(profiles::LAUNCH_MESSAGE_PREFIX)
         || text.lines().map(str::trim).any(|line| {
             launch_block(line)
+                || note_line(line)
                 || DELIMITED.iter().any(|(lead, end)| line.starts_with(lead) || line == *end)
                 || WRAPPER_LINES.iter().any(|lead| line.starts_with(lead))
                 || (line.starts_with('(') && WRAPPER_TAILS.iter().any(|tail| line.contains(tail)))
@@ -263,7 +309,8 @@ fn clean_text(raw: &str, cut: bool) -> String {
     let mut block = false;
     let mut fence = false;
     let mut example = false;
-    for line in raw.lines() {
+    let mut lines = raw.lines().peekable();
+    while let Some(line) = lines.next() {
         let t = line.trim();
         if t == "Reply:" || t == "## reply" || t == "## task"
             || t.starts_with(bots::notes::MESSAGE_LEAD)
@@ -283,6 +330,15 @@ fn clean_text(raw: &str, cut: bool) -> String {
         }
         if fence {
             fence = t != "```";
+            continue;
+        }
+        // The example of a note stands in a fence of its own.
+        if t == "```swarmhub" && lines.peek().is_some_and(|next| note_example(next.trim())) {
+            fence = true;
+            continue;
+        }
+        // Inside a block this changes nothing: its other lines go too.
+        if note_line(t) {
             continue;
         }
         if launch_block(t) {
@@ -414,6 +470,28 @@ fn distill_task(raw: &str, max_chars: usize) -> String {
 
 /// Distills a final assistant reply (excluding raw tool-output blocks if ever quoted inline).
 pub(crate) fn distill_reply_text(raw: &str) -> String {
+    clip_chars(&clean_reply(raw), MAX_REPLY_CHARS)
+}
+
+/// What a bot said, for the message that answers it: the beginning, which names the subject, and the
+/// end, where a question or an offer stands.
+pub(super) fn context_text(raw: &str) -> String {
+    let text = clean_reply(raw);
+    let chars = text.chars().count();
+    if chars <= MAX_CONTEXT_CHARS {
+        return text;
+    }
+    let byte = |at: usize| text.char_indices().nth(at).map_or(text.len(), |(byte, _)| byte);
+    let (head, tail) = (MAX_CONTEXT_CHARS / 3, MAX_CONTEXT_CHARS * 2 / 3);
+    format!("{} … {}", text[..byte(head)].trim_end(), text[byte(chars - tail)..].trim_start())
+}
+
+/// Whether a stored reply is not the end of a turn but something SwarmHub put into the chat.
+pub(super) fn is_synthetic_reply(detail: Option<&str>) -> bool {
+    detail.is_some_and(|detail| IGNORED_REPLY_DETAILS.iter().any(|ignored| ignored.eq_ignore_ascii_case(detail)))
+}
+
+fn clean_reply(raw: &str) -> String {
     let mut lines: Vec<&str> = Vec::new();
     let mut skipping_tool_block = false;
     for line in raw.lines() {
@@ -434,7 +512,7 @@ pub(crate) fn distill_reply_text(raw: &str) -> String {
         }
         lines.push(line);
     }
-    clip_chars(&clean_text(&lines.join("\n"), false), MAX_REPLY_CHARS)
+    clean_text(&lines.join("\n"), false)
 }
 
 fn is_noisy_system_task(task_origin: Option<&str>, task_text: &str) -> bool {
@@ -585,19 +663,24 @@ fn insert_row(
     Ok(None)
 }
 
+// Both sums come from an index that holds the sizes (`super::INDEXES`). They run for every stored reply,
+// under the writer lock, and read all of a bot's text and vectors before.
+pub(super) const EPISODE_BYTES_SQL: &str = "SELECT COALESCE(
+             SUM(length(CAST(title AS BLOB)) + length(CAST(body AS BLOB)) + ?2),
+             0
+         ) FROM bot_episodes WHERE bot_id = ?1";
+pub(super) const CHUNK_BYTES_SQL: &str = "SELECT COALESCE(SUM(length(vector) + ?2), 0)
+         FROM bot_episode_chunks WHERE bot_id = ?1";
+
 /// Computes total estimated episodic storage footprint (text + vectors + row overhead) for one bot.
 pub(crate) fn bot_storage_bytes(db: &Connection, bot_id: &str) -> rusqlite::Result<usize> {
     let ep_bytes: i64 = db.query_row(
-        "SELECT COALESCE(
-             SUM(length(CAST(title AS BLOB)) + length(CAST(body AS BLOB)) + ?2),
-             0
-         ) FROM bot_episodes WHERE bot_id = ?1",
+        EPISODE_BYTES_SQL,
         params![bot_id, EPISODE_ROW_OVERHEAD_BYTES as i64],
         |r| r.get(0),
     )?;
     let chunk_bytes: i64 = db.query_row(
-        "SELECT COALESCE(SUM(length(vector) + ?2), 0)
-         FROM bot_episode_chunks WHERE bot_id = ?1",
+        CHUNK_BYTES_SQL,
         params![bot_id, CHUNK_ROW_OVERHEAD_BYTES as i64],
         |r| r.get(0),
     )?;
@@ -805,9 +888,7 @@ pub(crate) fn ingest_journal_reply_inner(
         return Ok(None);
     };
 
-    if let Some(d) = detail.as_deref()
-        && IGNORED_REPLY_DETAILS.iter().any(|ignored| ignored.eq_ignore_ascii_case(d))
-    {
+    if is_synthetic_reply(detail.as_deref()) {
         return Ok(None);
     }
 
@@ -963,6 +1044,7 @@ pub(crate) fn ingest_rotation_row(
         return Ok(None);
     }
     let title = format!("Session rotation {}", yyyy_mm_dd_utc(at_ms));
+    steers::make_room_for_digest(db, launch_id)?;
     insert_episode(
         db,
         &bot.id,
@@ -1155,17 +1237,27 @@ pub(crate) fn status_report(
     Ok(out)
 }
 
-/// Full text of a steer for its own episode: it has no reply part, so it may use the whole budget.
+/// Full text of a message for its own episode: it has no reply part, so it may use the whole budget.
 pub(super) fn steer_text(raw: &str) -> String {
     distill_task(raw, MAX_USER_CHARS + MAX_REPLY_CHARS)
 }
 
+/// Whether the bot already has a turn or message with this very text.
+pub(super) fn is_stored_text(db: &Connection, bot_id: &str, title: &str, body: &str) -> rusqlite::Result<bool> {
+    let hash = episode_body_hash("turn_pair", &sanitize_text(title).text, &sanitize_text(body).text);
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_episodes WHERE bot_id=?1 AND body_hash=?2 AND archived_ms IS NULL)",
+        params![bot_id, hash],
+        |r| r.get(0),
+    )
+}
+
+/// Stores one message of the person. `source`: its journal id, unless a digest already uses that.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn insert_steer(
-    db: &Connection, bot_id: &str, steer: i64, at_ms: i64, launch_key: Option<&str>, text: &str,
-    max_bot_bytes: usize,
+pub(super) fn insert_message(
+    db: &Connection, bot_id: &str, source: Option<i64>, task: i64, at_ms: i64, launch_key: Option<&str>,
+    title: &str, body: &str, max_bot_bytes: usize, skip_same_text: bool,
 ) -> rusqlite::Result<Option<i64>> {
-    let title = extract_title(text, "");
-    insert_row(db, bot_id, "turn_pair", Some(steer), Some(steer), Some("user"), at_ms, launch_key,
-        &title, &format!("Request:\n{text}"), max_bot_bytes, false)
+    insert_row(db, bot_id, "turn_pair", source, Some(task), Some("user"), at_ms, launch_key, title, body,
+        max_bot_bytes, skip_same_text)
 }

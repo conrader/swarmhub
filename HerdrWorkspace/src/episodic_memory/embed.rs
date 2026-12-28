@@ -12,7 +12,7 @@
 use super::{
     DEFAULT_BACKFILL_DAYS, DEFAULT_MAX_BOT_STORAGE_BYTES, DEFAULT_RETENTION_DAYS, ENV_EMBED_MODEL,
     ENV_EMBED_QUERY_TIMEOUT_MS, ENV_EMBED_URL, ingest, is_allowed_local_or_tailscale_url,
-    is_feature_enabled, search,
+    is_feature_enabled, search, steers,
 };
 use crate::{
     history::{self, History},
@@ -59,6 +59,9 @@ const BACKLOG_PACE_DELAY: Duration = Duration::from_millis(300);
 const FOREGROUND_YIELD_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MAX_SMALL_QUEUE_WAIT: Duration = Duration::from_secs(30 * 60);
 const STARTUP_BACKFILL_DELAY: Duration = Duration::from_secs(15);
+/// How often messages without a reply are looked for, and how far back after the first time.
+const UNANSWERED_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const UNANSWERED_DAYS: i64 = 2;
 const BASE_BACKOFF_SECS: u64 = 60;
 const MAX_BACKOFF_SECS: u64 = 30 * 60;
 
@@ -723,8 +726,24 @@ pub(crate) fn plan_worker_wait(
     }
 }
 
+/// Stores the person's messages that got no reply. Finding them only reads; each one is a short write of
+/// its own, so a delivery never waits for the whole round.
+async fn store_unanswered(history: &History, days: i64) {
+    let history = history.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let found = history.read_snapshot(|db| steers::unanswered(db, history::now(), days));
+        for id in found.unwrap_or_default() {
+            if let Ok(db) = history.db() {
+                let _ = steers::store(&db, id, DEFAULT_MAX_BOT_STORAGE_BYTES);
+            }
+        }
+    })
+    .await;
+}
+
 /// Spawns the single background worker handling:
-/// 1. Idempotent startup 14-day pilot backfill (after short delay, never blocking boot).
+/// 1. Idempotent startup 14-day pilot backfill (after short delay, never blocking boot), and the
+///    messages that got no reply, then and every ten minutes.
 /// 2. Periodic + threshold-triggered `bge-m3` batch embedding with foreground yield & backoff.
 /// 3. Periodic 90-day TTL pruning.
 pub(crate) fn start_background_worker(history: History) {
@@ -749,6 +768,9 @@ pub(crate) fn start_background_worker(history: History) {
             }
         })
         .await;
+
+        store_unanswered(&history, DEFAULT_BACKFILL_DAYS).await;
+        let mut last_unanswered = tokio::time::Instant::now();
 
         let mut consecutive_failures: u32 = 0;
         let h_init = history.clone();
@@ -804,6 +826,11 @@ pub(crate) fn start_background_worker(history: History) {
                 })
                 .await;
                 last_prune = tokio::time::Instant::now();
+            }
+
+            if last_unanswered.elapsed() >= UNANSWERED_INTERVAL {
+                store_unanswered(&history, UNANSWERED_DAYS).await;
+                last_unanswered = tokio::time::Instant::now();
             }
 
             let Some(emb) = configured_embedder() else {
