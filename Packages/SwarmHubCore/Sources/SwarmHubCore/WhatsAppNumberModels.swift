@@ -83,15 +83,19 @@ public final class WhatsAppLinkModel {
         }
     }
 
+    private var generation = 0
+
     public func refresh() async {
-        // An answer from before a new request must not overwrite what that request set.
-        guard !isWorking, let status = try? await backend.whatsAppPairingStatus(id: accountID), !isWorking else { return }
+        // An answer from before a new request (even one that already completed) must not overwrite it.
+        let current = generation
+        guard !isWorking, let status = try? await backend.whatsAppPairingStatus(id: accountID), !isWorking, generation == current else { return }
         apply(status)
     }
 
     func apply(_ status: WhatsAppPairingStatus) {
         isLinked = status.isLinked
         qr = status.qr
+        let wasRequesting = (code == .requested)
         if let fresh = status.pairingCode {
             code = .ready(WhatsAppPhoneNumber.displayCode(fresh))
             problem = nil
@@ -107,13 +111,22 @@ public final class WhatsAppLinkModel {
             }
         }
         isStopped = !status.isLinked && !status.isRunning
-        if isStopped { code = .none }
+        if isStopped {
+            if wasRequesting && problem == nil {
+                problem = SwarmHubL10n.tr("Linking stopped before the phone was linked.")
+            }
+            code = .none
+        }
     }
 
     private func work(_ action: @MainActor () async throws -> Void) async {
+        generation &+= 1
         isWorking = true
         problem = nil
-        defer { isWorking = false }
+        defer {
+            generation &+= 1
+            isWorking = false
+        }
         do {
             try await action()
             isStopped = false
@@ -211,12 +224,17 @@ extension IntegrationsViewModel {
     /// The server's own sentence, or that it is too old for bot-owned numbers.
     public static func whatsAppError(_ error: Error) -> String {
         let message = userFacingError(error)
-        // Only a server that does not know these fields fails to read the request.
-        if String(describing: error).contains("(422,") {
+        // Only a server that does not know these fields fails to deserialize the request with unknown/missing field.
+        if case SwarmHubTransportError.httpStatus(422, let body) = error,
+           let body,
+           body.localizedCaseInsensitiveContains("unknown field") || body.localizedCaseInsensitiveContains("missing field") {
             return IntegrationsAPIError.olderServer.errorDescription ?? message
         }
         // A route the server does not have answers 404 without a WhatsApp sentence of its own.
-        if isNotFoundError(error), !message.contains("WhatsApp"), !message.contains("bot"), !message.contains("Contact") {
+        if isNotFoundError(error),
+           !message.localizedCaseInsensitiveContains("whatsapp"),
+           !message.localizedCaseInsensitiveContains("bot"),
+           !message.localizedCaseInsensitiveContains("contact") {
             return IntegrationsAPIError.olderServer.errorDescription ?? message
         }
         return message

@@ -926,7 +926,7 @@ public struct MobileIntegrationDetailContent: View {
     /// A WhatsApp number no phone is linked to: this screen shows the QR code or the code to type.
     private func linksOnPhone(_ account: MobileIntegrationAccount) -> Bool {
         account.provider == .whatsapp && viewModel.whatsAppBackend != nil && !account.isLoggedOut
-            && (account.isUnlinked || account.whatsApp?.needsRelink == true)
+            && (account.isUnlinked || account.whatsApp?.needsRelink == true || account.whatsApp?.status == "pairing")
     }
 
     private func linkWhatsAppButton(_ account: MobileIntegrationAccount) -> some View {
@@ -965,6 +965,7 @@ public struct MobileIntegrationDetailContent: View {
                         l10n: l10n,
                         onChanged: { Task { await viewModel.refresh(provider: .whatsapp) } }
                     )
+                    .id(account.id)
                     .buttonStyle(.bordered)
                 }
             }

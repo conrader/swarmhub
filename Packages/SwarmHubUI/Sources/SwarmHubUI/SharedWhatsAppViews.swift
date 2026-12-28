@@ -109,21 +109,27 @@ public struct WhatsAppLinkView: View {
             .disabled(!model.canRequestCode)
             .accessibilityIdentifier("whatsapp.link.getCode")
         }
-        switch model.code {
-        case .none:
-            EmptyView()
-        case .requested:
-            ProgressView(l10n.tr("Asking WhatsApp for a code…"))
-                .controlSize(.small)
-        case .ready(let code):
-            Text(code)
-                .font(.system(.largeTitle, design: .monospaced).weight(.semibold))
-                .textSelection(.enabled)
-                .accessibilityLabel(code.map { String($0) }.joined(separator: " "))
-                .accessibilityIdentifier("whatsapp.link.code")
-            note("On the phone, open WhatsApp → Linked devices → Link a device → Link with phone number instead, then type this code.")
-        case .expired:
-            note("This code has expired. Get a new one.")
+        if model.isStopped {
+            note("Linking stopped before the phone was linked.")
+            Button(l10n.tr("Start again")) { Task { await model.startOver() } }
+                .disabled(model.isWorking)
+        } else {
+            switch model.code {
+            case .none:
+                EmptyView()
+            case .requested:
+                ProgressView(l10n.tr("Asking WhatsApp for a code…"))
+                    .controlSize(.small)
+            case .ready(let code):
+                Text(code)
+                    .font(.system(.largeTitle, design: .monospaced).weight(.semibold))
+                    .textSelection(.enabled)
+                    .accessibilityLabel(code.map { String($0) }.joined(separator: " "))
+                    .accessibilityIdentifier("whatsapp.link.code")
+                note("On the phone, open WhatsApp → Linked devices → Link a device → Link with phone number instead, then type this code.")
+            case .expired:
+                note("This code has expired. Get a new one.")
+            }
         }
     }
 
@@ -641,8 +647,8 @@ public struct WhatsAppSetupSheet: View {
             WhatsAppLinkView(
                 backend: backend,
                 accountID: accountID,
-                phoneNumber: relinking?.handle,
-                startsOver: relinking != nil,
+                phoneNumber: relinking?.whatsApp?.phoneNumber,
+                startsOver: relinking != nil && relinking?.whatsApp?.status != "pairing",
                 l10n: l10n,
                 onLinked: {
                     isLinked = true

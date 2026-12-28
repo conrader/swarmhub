@@ -1650,7 +1650,11 @@ private struct IntegrationsHubContent: View {
                     backend: backend.whatsappNumbers,
                     accountID: account.id,
                     phoneNumber: account.phoneNumber,
-                    preparingHint: listings[.whatsapp]?.bridgeHint
+                    preparingHint: listings[.whatsapp]?.bridgeHint,
+                    onLinked: {
+                        flow = nil
+                        Task { await reloadWhatsApp() }
+                    }
                 )
                 .id(account.id)
             }
@@ -1831,6 +1835,14 @@ private struct IntegrationsHubContent: View {
                     let account: HerdrWhatsApp.Account
                     if reusing.isPairing {
                         account = reusing
+                    } else if reusing.needsRelink {
+                        _ = try await client.whatsappNumbers.relinkWhatsAppAccount(id: reusing.id, phoneNumber: nil)
+                        let refreshed = try await client.integrationAccounts(.whatsapp)
+                        guard isCurrentServer else { return }
+                        record(refreshed, for: provider)
+                        selected = .whatsapp
+                        flow = .pairing(accountID: reusing.id)
+                        return
                     } else {
                         account = try await client.whatsappConnect(accountId: reusing.id)
                     }
