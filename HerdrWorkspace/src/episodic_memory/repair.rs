@@ -271,7 +271,7 @@ pub(super) fn hide_stored_secrets(history: &History) -> Result<usize, String> {
         let Some(last) = last else { return Ok(hidden) };
         after = last;
         for id in found {
-            let mut db = history.db().map_err(|e| e.to_string())?;
+            let mut db = history.db().map_err(|_| "database unavailable".to_owned())?;
             hidden += usize::from(hide_in_row(&mut db, id).map_err(|e| e.to_string())?);
         }
         std::thread::sleep(Duration::from_millis(2));
