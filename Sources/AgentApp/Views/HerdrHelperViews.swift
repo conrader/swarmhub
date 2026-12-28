@@ -128,10 +128,11 @@ struct SidebarTerminalButton: View {
 }
 
 /// Put the terminal and disclosure beside the title. The assignment can use the whole second line.
-private struct SidebarSessionRow<Glyph: View, Clock: View>: View {
+private struct SidebarSessionRow<Clock: View>: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var hovering = false
     let bot: Bot
+    let mark: HelperMark
     let name: String
     let detail: String
     var model: String? = nil
@@ -143,7 +144,6 @@ private struct SidebarSessionRow<Glyph: View, Clock: View>: View {
     let accessibilityDetail: String
     let helpText: String
     let open: () -> Void
-    @ViewBuilder let glyph: () -> Glyph
     @ViewBuilder let clock: () -> Clock
 
     private var controlsWidth: CGFloat { (target == nil ? 0 : 24) + (toggleBranch == nil ? 0 : 24) }
@@ -170,7 +170,8 @@ private struct SidebarSessionRow<Glyph: View, Clock: View>: View {
         ZStack(alignment: .topTrailing) {
             Button(action: open) {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    glyph().font(.system(size: 11, weight: .semibold)).frame(width: 14).accessibilityHidden(true)
+                    // A face has no baseline of its own: its middle stands on the middle of the name's capitals.
+                    HelperBotAvatar(bot: bot, mark: mark).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
                     ViewThatFits(in: .horizontal) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -188,7 +189,7 @@ private struct SidebarSessionRow<Glyph: View, Clock: View>: View {
                             }
                         }
                     }.lineLimit(1)
-                }.padding(.leading, 7).padding(.trailing, 3)
+                }.padding(.leading, 5).padding(.trailing, 3)
                     .frame(maxWidth: .infinity, minHeight: HerdrHelperRow.height).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel(accessibilityName).accessibilityValue(accessibilityDetail)
                 .accessibilityAddTraits(selected ? .isSelected : []).help(helpText)
@@ -224,13 +225,13 @@ struct HerdrHelperRow: View {
     static let height: CGFloat = 50
 
     var body: some View {
-        SidebarSessionRow(bot: bot, name: helper.name, detail: Self.activity(helper), model: helper.runLine, selected: selected,
+        SidebarSessionRow(bot: bot, mark: helper.mark, name: helper.name, detail: Self.activity(helper), model: helper.runLine, selected: selected,
                           target: helper.isLive ? LiveTerminal(agent: helper.ref, title: helper.name, core: row.core) : nil,
                           folded: row.folded, toggleBranch: row.hasChildren ? { store.setHelperBranchFolded(!row.folded, branch: row.branch, for: bot) } : nil,
                           accessibilityName: ["Helper " + helper.name, helper.runLine, helper.statusLine].filter { !$0.isEmpty }.joined(separator: ", "),
                           accessibilityDetail: Self.fragment(helper),
                           helpText: [helper.name, helper.runLine, helper.statusLine, helper.assignment ?? ""].filter { !$0.isEmpty }.joined(separator: " · "),
-                          open: open, glyph: { HerdrHelperGlyph(helper: helper) }, clock: { sessionTime })
+                          open: open, clock: { sessionTime })
     }
 
     @ViewBuilder private var sessionTime: some View {
@@ -280,23 +281,13 @@ private struct SidebarNativeThread: View {
             && current?.owner == selection.native?.owner && current?.core == selection.native?.core && current?.server == selection.native?.server
             && current?.thread.id == thread.id && current?.thread.provider == thread.provider
         let detail = thread.state == "answered" && !thread.reply.isEmpty ? thread.reply : (HelperAssignment.readable(thread.task) ?? thread.taskName ?? "")
-        let icon: String
-        let color: Color
-        switch thread.state {
-        case "working": (icon, color) = ("circle.dotted", .accentColor)
-        case "answered": (icon, color) = ("checkmark.circle.fill", AppColor.good)
-        case "error": (icon, color) = ("exclamationmark.circle", AppColor.caution)
-        default: (icon, color) = ("stop.circle", .secondary)
-        }
         let summary = thread.sidebarSummary.flatMap(HelperAssignment.readable) ?? detail
         let subtitle = [thread.statusLine, summary].filter { !$0.isEmpty }.joined(separator: " · ")
-        return SidebarSessionRow(bot: bot, name: thread.name, detail: subtitle, model: thread.model, selected: selected, target: row.target,
+        return SidebarSessionRow(bot: bot, mark: thread.mark, name: thread.name, detail: subtitle, model: thread.model, selected: selected, target: row.target,
                                  folded: row.folded, toggleBranch: row.hasChildren ? { store.setNativeSessionFolded(!row.folded, target: row.id, for: bot) } : nil,
                                  accessibilityName: thread.provider.label + " agent " + thread.name + ", " + thread.statusLine,
                                  accessibilityDetail: [summary, thread.model ?? ""].filter { !$0.isEmpty }.joined(separator: " · "), helpText: "Open session for " + thread.name,
-                                 open: { store.openAndFocusComposer(selection, of: bot) },
-                                 glyph: { Image(systemName: icon).foregroundStyle(color) }, clock: { NativeThreadDuration(thread: thread) })
-
+                                 open: { store.openAndFocusComposer(selection, of: bot) }, clock: { NativeThreadDuration(thread: thread) })
     }
 }
 
@@ -338,20 +329,54 @@ struct NativeThreadDuration: View {
     }
 }
 
-/// A helper's state as one small symbol: working, waiting at a prompt, failed, answered, ended.
+extension HerdrClient.Helper {
+    var mark: HelperMark { .helper(isLive: isLive, status: status?.state, answered: answered == true) }
+}
+
+extension HerdrClient.NativeThread {
+    var mark: HelperMark { .thread(state: state) }
+}
+
+extension HelperMark {
+    var colour: Color {
+        switch self {
+        case .working: .accentColor
+        case .answered: AppColor.good
+        case .needsYou: AppColor.caution
+        case .failed: AppColor.failure
+        case .ended, .idle: .secondary
+        }
+    }
+}
+
+/// The bot's own face, small, before each of its helpers in the sidebar, with the helper's state round it. The face
+/// itself stays still: only the ring of a working helper turns, by the rules of Settings → Appearance → Avatar motion.
+struct HelperBotAvatar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var settings = AvatarMotionSettings.shared
+    @ObservedObject private var activity = AvatarActivity.shared
+    let bot: Bot
+    let mark: HelperMark
+
+    var body: some View {
+        let size = SidebarMetrics.helperMark, pose = mark.pose
+        BotAvatar(bot: bot, size: size, isWorking: pose == .working, isWaiting: pose == .needsYou, isAsleep: pose == .asleep)
+            .modifier(HelperMarkFrame(mark: mark, size: size, colour: mark.colour,
+                                      turn: HelperMark.turn(preference: settings.effective, reduceMotion: reduceMotion, canMove: activity.canIdle)))
+    }
+}
+
+/// A helper's state as one small symbol, where its bot is already named: working, waiting at a prompt, failed, answered, ended.
 struct HerdrHelperGlyph: View {
     let helper: HerdrClient.Helper
     var body: some View {
-        let look: (symbol: String, colour: Color) = {
-            guard helper.isLive else { return helper.answered == true ? ("checkmark.circle.fill", AppColor.good) : ("stop.circle", .secondary) }
-            switch helper.status?.state {
-            case "working": return ("circle.dotted", .accentColor)
-            case "blocked": return ("exclamationmark.circle.fill", AppColor.caution)
-            case "error": return ("xmark.octagon.fill", AppColor.failure)
-            default: return helper.answered == true ? ("checkmark.circle.fill", AppColor.good) : ("circle.dashed", .secondary)
-            }
-        }()
-        Image(systemName: look.symbol).foregroundStyle(look.colour).accessibilityHidden(true)
+        let mark = helper.mark
+        let symbol = switch mark {
+        case .working: "circle.dotted"
+        case .ended: "stop.circle"
+        default: mark.badge ?? "circle.dashed"
+        }
+        Image(systemName: symbol).foregroundStyle(mark.colour).accessibilityHidden(true)
     }
 }
 

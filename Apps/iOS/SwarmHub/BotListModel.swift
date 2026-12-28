@@ -135,10 +135,12 @@ struct HelperRow: Identifiable, Equatable, Sendable {
     let name: String
     let state: String
     let model: String
-    let working: Bool
+    let mark: HelperMark
     let depth: Int
     /// Where its conversation is kept, for the phone's read-only view; nil for a program's own session.
     let transcript: SessionRef?
+
+    var working: Bool { mark == .working }
 }
 
 enum BotActivity: Equatable, Sendable {
@@ -445,7 +447,7 @@ enum BotListModel {
             let children = childrenByParent[thread.id] ?? []
             if visible(thread) {
                 rows.append(HelperRow(id: "thread/\(thread.id)", name: thread.taskName ?? thread.name, state: threadLabel(thread.state),
-                                      model: thread.model ?? "", working: thread.state == "working", depth: depth, transcript: nil))
+                                      model: thread.model ?? "", mark: .thread(state: thread.state), depth: depth, transcript: nil))
             }
             for child in children { add(child, depth: depth + 1) }
         }
@@ -454,7 +456,8 @@ enum BotListModel {
             let finished = helper.showingAnswer || helper.state == "finished" || helper.state == "gone"
             guard shown(finished: finished, at: helper.reply?.atMs ?? helper.createdMs) else { continue }
             rows.append(HelperRow(id: "helper/\(helper.address)/\(helper.createdMs)", name: helper.name, state: helper.statusLine,
-                                  model: helper.modelLabel ?? helper.model ?? "", working: helper.isWorking, depth: 0,
+                                  model: helper.modelLabel ?? helper.model ?? "",
+                                  mark: .helper(isLive: helper.isLive, status: helper.status?.state, answered: helper.answered == true), depth: 0,
                                   transcript: SessionRef(core: list.core, address: helper.address, createdMs: helper.createdMs)))
         }
         return rows

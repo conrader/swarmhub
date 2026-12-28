@@ -3,6 +3,8 @@ import SwiftUI
 /// Workspace sidebar geometry in points.
 enum SidebarMetrics {
     static let rowHeight: CGFloat = 46, mark: CGFloat = 28, rowPadding: CGFloat = 9, markGap: CGFloat = 10
+    /// The bot's face before each of its helpers.
+    static let helperMark: CGFloat = 16
     /// The selected row's highlight sits this far in from the column edges.
     static let listInset: CGFloat = 10
     static let selectionRadius: CGFloat = 9, cardRadius: CGFloat = 12, controlRadius: CGFloat = 7, nameSize: CGFloat = 13, fragmentSize: CGFloat = 12
