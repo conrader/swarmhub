@@ -33,7 +33,7 @@ struct Checkpoint {
 
 impl Checkpoint {
     fn complete(&self) -> bool {
-        !self.busy && self.copied == self.frames
+        !self.busy && self.frames >= 0 && self.copied == self.frames
     }
 }
 
@@ -48,7 +48,7 @@ fn passive(journal: &Path) -> rusqlite::Result<Checkpoint> {
                 busy: row.get::<_, i64>(0)? != 0,
                 frames,
                 copied: row.get(2)?,
-                bytes: frames * page,
+                bytes: frames.max(0).saturating_mul(page),
             })
         })
     };
@@ -68,13 +68,34 @@ fn passive(journal: &Path) -> rusqlite::Result<Checkpoint> {
     Ok(last)
 }
 
+/// Compact content stamp of the WAL and WAL-index headers. Unlike `mtime`, `mxFrame` and `aSalt`
+/// in `-shm` and the 32-byte `-wal` header change deterministically on every commit and WAL reset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WalStamp {
+    wal_len: u64,
+    wal_head: Vec<u8>,
+    shm_head: Vec<u8>,
+}
+
+fn read_prefix(path: &Path, max: usize) -> Vec<u8> {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut buf = vec![0u8; max];
+    let n = file.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    buf
+}
+
 struct Checkpointer {
     journal: PathBuf,
     wal: PathBuf,
+    shm: PathBuf,
     looks: u32,
-    /// The log's size and time when all of it had been copied. SQLite keeps the file's size, so size alone would
+    /// The log's content stamp when all of it had been copied. SQLite keeps the file's size, so size alone would
     /// make an idle server do this again at every look.
-    settled: Option<(u64, SystemTime)>,
+    settled: Option<WalStamp>,
     warned: Option<Instant>,
 }
 
@@ -82,28 +103,41 @@ impl Checkpointer {
     fn new(journal: &Path) -> Self {
         let mut wal = journal.as_os_str().to_owned();
         wal.push("-wal");
+        let mut shm = journal.as_os_str().to_owned();
+        shm.push("-shm");
         Self {
             journal: journal.to_owned(),
             wal: wal.into(),
+            shm: shm.into(),
             looks: 0,
             settled: None,
             warned: None,
         }
     }
 
+    fn stamp(&self) -> Option<WalStamp> {
+        let wal_len = fs::metadata(&self.wal).ok()?.len();
+        Some(WalStamp {
+            wal_len,
+            wal_head: read_prefix(&self.wal, 56),
+            shm_head: read_prefix(&self.shm, 136),
+        })
+    }
+
     /// Blocks on the disk. Returns what a checkpoint did, or `None` when none was due or it failed.
     fn look(&mut self) -> Option<Checkpoint> {
         self.looks = self.looks.wrapping_add(1);
-        let meta = fs::metadata(&self.wal).ok()?;
-        let seen = (meta.len(), meta.modified().ok()?);
-        let due = seen.0 > DUE_BYTES
-            || (seen.0 > SMALL_BYTES && self.looks.is_multiple_of(SMALL_LOOKS));
-        if !due || self.settled == Some(seen) {
+        let seen = self.stamp()?;
+        let due = seen.wal_len > DUE_BYTES
+            || (seen.wal_len > SMALL_BYTES && self.looks.is_multiple_of(SMALL_LOOKS));
+        if !due || self.settled.as_ref() == Some(&seen) {
             return None;
         }
         match passive(&self.journal) {
             Ok(done) => {
-                self.settled = done.complete().then_some(seen);
+                // Re-read the stamp AFTER the checkpoint finishes so any write that landed concurrently
+                // during `passive()` is not masked as settled.
+                self.settled = if done.complete() { self.stamp() } else { None };
                 if !done.complete() && done.bytes > WARN_BYTES {
                     self.warn(&format!(
                         "outcome=partial busy={} frames={} copied={}",
