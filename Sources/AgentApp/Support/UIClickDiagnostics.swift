@@ -144,7 +144,7 @@ import Foundation
     /// Probes that represent clickable buttons/controls (as opposed to passive drag strips or layout containers).
     static let interactiveButtonProbes: Set<String> = [
         "show_details", "chat_details", "close_details", "details_close",
-        "details_tabs", "chat_mission", "hide_sidebar", "show_sidebar",
+        "details_tabs", "chat_mission", "chat_edit_bot", "hide_sidebar", "show_sidebar",
         "new_bot", "meeting_recorder", "search",
         "composer_send", "composer_attach", "composer_manage", "composer_steer"
     ]

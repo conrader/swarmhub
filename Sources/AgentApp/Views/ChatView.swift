@@ -111,6 +111,11 @@ struct PooledChatView: View {
         _activeBotID = State(initialValue: bot.id)
         _folds = StateObject(wrappedValue: ChatFolds(open: unfolded))
     }
+    /// The model the next turn starts on, while the running session still has another one.
+    private var modelChange: ChatHeaderTitle.ModelChange? {
+        guard let reading = store.herdrPolling.botBox(for: bot.id).reading, let pending = reading.pendingTarget else { return nil }
+        return .init(current: reading.headerModel, next: pending)
+    }
     private var jumpToLatest: JumpToLatestButton {
         JumpToLatestButton(scroll: store.chatScroll, conversationID: bot.id, viewport: viewport, action: viewport.latest)
     }
@@ -155,17 +160,9 @@ struct PooledChatView: View {
                     BotAvatar(bot: bot, size: 28, motion: .focus, isWorking: answering, probe: "chat_header",
                               hasActiveCodingAgent: coding, isBrowserBot: store.isBrowserBot(bot), mainBotLabel: store.herdrMainBotLabel(bot))
                 }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(bot.name).font(.system(size: 15, weight: .semibold))
-                    if let reading = store.herdrPolling.botBox(for: bot.id).reading, let pending = reading.pendingTarget {
-                        ViewThatFits(in: .horizontal) {
-                            Text(verbatim: "\(reading.headerModel) → \(pending)").fixedSize()
-                            Text(verbatim: "Next turn · \(pending)")
-                        }.font(.caption).foregroundStyle(.secondary)
-                    } else if !Bot.isHiddenTitle(bot.title) {
-                        Text(verbatim: bot.title).font(.caption).foregroundStyle(.secondary)
-                    }
-                }.lineLimit(1)
+                ChatHeaderTitle(name: bot.name, title: Bot.isHiddenTitle(bot.title) ? "" : bot.title, modelChange: modelChange) {
+                    store.editFromChatHeader(bot, source: "chat_header_title")
+                }
                 if bot.backend == .herdr, !answering, let readiness = store.herdrReadiness[bot.id],
                    readiness != .ready || store.herdrPresence(for: bot)?.isActive != true {
                     HerdrReadinessMark(readiness: readiness, reduceMotion: reduceMotion)
@@ -963,6 +960,8 @@ private struct ChatActionsMenu: View {
                     Button("Mission…", systemImage: "flag") { openMission() }
                         .accessibilityIdentifier("chat.bot.mission")
                 }
+                Button(SimpleCopy.changeNameOrAvatar, systemImage: "pencil") { editBot() }
+                    .accessibilityIdentifier("chat.bot.editInMenu")
                 if let session {
                     let server = store.herdrServer(for: bot)
                     let target = LiveTerminal(agent: session, title: bot.name)
@@ -1004,6 +1003,7 @@ private struct ChatActionsMenu: View {
                     }
                 }
                 if store.offersMissions(bot) { Button("Mission…") { openMission() } }
+                Button(SimpleCopy.changeNameOrAvatar) { editBot() }
                 if let session {
                     Button("Preview Live Output") {
                         store.previewInInspector(.init(server: store.herdrServer(for: bot),
@@ -1020,6 +1020,8 @@ private struct ChatActionsMenu: View {
             }
         }
     }
+
+    private func editBot() { store.editFromChatHeader(bot, source: "chat_header_menu") }
 
     private func openMission() {
         UIClickDiagnostics.shared.recordUIAction(action: "open_mission_editor", source: "chat_header_mission", botID: bot.id, botName: bot.name)

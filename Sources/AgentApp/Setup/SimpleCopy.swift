@@ -54,6 +54,7 @@ enum SimpleCopy {
     static var agentSettings: String { L10n.tr("Bot settings") }
     static var avatar: String { L10n.tr("Avatar") }
     static var name: String { L10n.tr("Name") }
+    static var changeNameOrAvatar: String { L10n.tr("Change name or avatar") }
     static var instructions: String { L10n.tr("Instructions") }
     static var herdrInstructionsCaption: String { L10n.tr("What it should know, and how it should work.") }
     static var herdrEditorAdvancedCaption: String { L10n.tr("Its role, and what it may do with other bots, helpers and projects.") }
@@ -76,7 +77,7 @@ enum SimpleCopy {
          connectedServers(2, agents: 3), addServer, herdrCaption, serverSaid("This Mac", "Connected."), you,
          yourName, yourNameCaption, appearance, theme, appIcon, dark, light, system, accent, accentCaption, appIconCaption, notifications, notifyMaster,
          notifyCaption, notifyNeedsApp, about, version, autoCheck, checkForUpdates, checkNow, showUpdates, autoCheckCaption, openRelease("1.0"),
-         previewOff, newAgent, agentSettings, avatar, name, instructions,
+         previewOff, newAgent, agentSettings, avatar, name, changeNameOrAvatar, instructions,
          herdrInstructionsCaption, herdrEditorAdvancedCaption, herdrEmptyDetail, notifyAgent, cancel, save, editorAdvanced,
          emptyTitle, emptySetUp, chooseTitle, chooseDetail, sampleLabel]
     }
