@@ -4921,7 +4921,7 @@ mod tests {
             assert!(dyn_note.contains("Your standing mission") && dyn_note.contains("chief of staff"));
             // Matches desk::deliver: standing notes form the static Turn-1 prefix; volatile dynamic_context
             // is appended at the tail only when room remains.
-            let prefix = notes::instructed(&"x".repeat(1000), &format!("{note}\n\n"));
+            let prefix = notes::instructed(&"x".repeat(750), &format!("{note}\n\n"));
             let token = token();
             let full = mission.request(ctx, &chief, &token, REQUEST_BYTES)?;
             assert!(prefix.len() + full.len() >= crate::core::MAX_TASK_BYTES);

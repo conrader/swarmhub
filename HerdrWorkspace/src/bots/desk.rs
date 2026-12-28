@@ -6873,7 +6873,7 @@ pub(crate) mod tests {
         let standing = format!(
             "{}\n\n{}",
             notes::standing(&bot, "swarmhub-herdr", true, auto, &[]),
-            notes::dynamic_context(&bot, &[], "swarmhub-herdr", None, &"Mission context. ".repeat(160)),
+            notes::dynamic_context(&bot, &[], "swarmhub-herdr", None, &"Mission context. ".repeat(140)),
         );
         // A pre-existing agent needs the user's instructions inline. A warm launch
         // applies them later, inside a JSON envelope that the raw task budget cannot see.
@@ -10638,10 +10638,10 @@ Started the background server.\n\
         use serde_json::json;
 
         let (scratch, history) = testing::journal(&["Alpha"]);
-        let key = testing::session(&history, "Alpha", "lane");
+        let key = testing::session(&history, "Alpha", "t1");
         let bot = testing::bot(&history, "Alpha");
         let terminals = Arc::new(Mutex::new(vec![json!({
-            "address": "lane", "created_ms": 42, "name": bot.agent_name, "state": "live",
+            "address": "t1", "created_ms": 42, "name": bot.agent_name, "state": "live",
             "template": "fixture", "turn": 3, "status": {"state": "idle"},
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
         })]));

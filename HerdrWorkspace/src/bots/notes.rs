@@ -22,7 +22,7 @@ pub(crate) const QUIET: &str = "NOTHING TO REPORT";
 /// Said at every check-in and mission cycle: a question the person has not answered is raised again, briefly.
 /// The same in few words, for a mission cycle typed in its shortest form.
 pub(crate) const STILL_WAITING_SHORT: &str = "In a check-in only, never in an answer to the person: re-raise unanswered blocking cards as \"Still waiting: …\" lines.";
-pub(crate) const STILL_WAITING: &str = "In a check-in only (never in a reply to the person): for each blocking card still open in `bot card list`, start with \"Still waiting: QUESTION\", not a new card; if yours to decide, withdraw it and decide.";
+pub(crate) const STILL_WAITING: &str = "In a check-in only (never in a reply to the person): if a `choices` card of yours that blocks work is still open in `bot card list`, start with \"Still waiting: QUESTION\", not a new card. If it was yours to decide, withdraw the card and decide instead.";
 /// In the standing note: the check before merging into main (0.8.150 lost nine hours to a merge that broke the
 /// release build). Decide what is routine, leave a one-line record of it, ask only about the kinds of thing that
 /// need the person, and name a `recommended:` option on every `choices` card (a mark only; SwarmHub never
@@ -181,7 +181,7 @@ const STEPS: &str = "- Work with 3+ parts or over a minute: first show a plan wi
 
 /// When the main bot offers the person a bot of its own for a new topic, and when it keeps quiet about it. Part of
 /// its initiative, so the person's switch turns it off. Every byte here leaves less room for its mission journal.
-const NEW_BOT_OFFER: &str = "- For a genuinely new, distinct ongoing topic/project/workflow no bot covers: answer first, then offer a dedicated bot (isolated context, memory, workspace, permissions, schedule, parallel work). Never for one-offs; at most once per topic; drop after no/no answer; on yes, run `bot_create`.";
+const NEW_BOT_OFFER: &str = "- When the person brings up a genuinely new, distinct, ongoing topic, project or workflow no bot covers, answer first, then ask whether to create a dedicated bot for it and say why it is worth it: clean, isolated context and memory; own workspace, permissions and schedule; parallel background work without cluttering this chat. Never for quick one-off questions; at most once per topic; after a no or no answer, drop it for good. Only on a yes, create it right away with `bot_create`.";
 
 /// What a bot's agent reads once, with its first task: how to behave towards the person, and the commands.
 /// Kept free of volatile per-launch state (active/sleeping peers, Browser Box holder, standing mission)
@@ -253,18 +253,18 @@ pub(crate) fn standing_with_playbooks(
     }
     if bot.main {
         note.push_str(&format!("\n- When asked directly to create a bot, run MCP `bot_create` or `{cmd} bot create NAME --instructions TEXT` immediately (no approval card) unless your instructions say to confirm."));
-        note.push_str(&format!("\n- Fleet-wide facts (models, rules, addresses): use MCP `fleet_note_set` or `{cmd} bot fleet-note set KEY TEXT` instead of telling each bot."));
+        note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
         note.push_str(&format!("\n- Bot admin: settings (`bot_settings_show`/`bot_settings_models`/`bot_settings_set` or `{cmd} bot settings show|models|set ...`), idle renew (`bot_session_renew` / `{cmd} bot renew BOT`), integration rights for Gmail/Drive/Calendar/WhatsApp/Telegram/LINE/WeChat (`bot_rights_show`/`bot_rights_set` / `{cmd} bot rights show|set ...`)."));
         note.push_str(&format!("\n- Pending SwarmHub Inbox items (drafts, proposals, open bot cards): MCP `inbox_list`/`inbox_approve`/`inbox_dismiss` or `{cmd} bot inbox list|approve|dismiss ...`."));
-        note.push_str("\n- Sleep/wake bots as needed: sleep pauses schedules, triggers, check-ins, missions, goals and peer messages; direct person chats still work (`bot_list` marks sleepers).");
+        note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals and peer messages. Direct person chats still work. `bot_list` marks sleepers.");
         if !full {
             note.push_str("\n- Hard brake (overrides Full/autonomy even with initiative off): unasked/peer actions that deploy, delete, spend, disclose secrets or send outside SwarmHub require the person's yes & tool gates.");
         }
     }
     note.push_str("\n- `rm`: look first; one plain call, literal path. \"Not run\": resend so, once. Blocked: leave it.");
     if bot.main && bot.takes_initiative {
-        note.push_str("\n- Main bot: SwarmHub notifies you of stuck agents, silent helpers, unaccepted hand-offs, unreachable servers and overdue promises. Inspect read-only first without asking, apply Effective Permissions, coordinate one owner and report the verified result. Never duplicate a peer's `choices` card; tell the peer if you ask in your chat.");
-        note.push_str("\n- Proactively improve workflows (bot splits, check-ins, automation): change non-outbound SwarmHub settings yourself (a ruling); propose the rest.");
+        note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (stuck agent, silent helper, unaccepted hand-off, unreachable server, overdue promise). Look into a note yourself first when looking only reads; never ask whether you may look. Apply Effective Permissions, coordinate one owner and report the verified result. Never duplicate a peer's `choices` card; tell the peer if you put it in your chat.");
+        note.push_str("\n- Proactively look for ways to improve how work gets done here (bot splits, check-ins, automation): change SwarmHub-internal settings that send nothing yourself (a ruling); propose the rest.");
         note.push('\n');
         note.push_str(NEW_BOT_OFFER);
         if connected_ais.len() >= 2 {
