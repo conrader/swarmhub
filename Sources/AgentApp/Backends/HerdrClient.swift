@@ -156,8 +156,13 @@ struct HerdrClient: Sendable {
         var activeHumanTask: Int? = nil
         var opencodeApi: Bool? = nil
         var taskId: Int? = nil
+        /// Core says `working` only for a command that a finished turn left in the background; the turn has replied.
+        /// Older workspaces send nothing.
+        var backgroundOnly: Bool? = nil
         var isLive: Bool { state == "live" }
         var ref: AgentRef { AgentRef(address: address, createdMs: createdMs) }
+        /// It is at a turn, not only kept `working` by a command that outlives one.
+        var isInTurn: Bool { ["working", "running"].contains(status?.state ?? "") && backgroundOnly != true }
         /// Running, but its program is not ready for a task yet.
         var isStarting: Bool { isLive && ready == false && status?.state != "blocked" }
         func promptFailure(program: String?) -> Failure {

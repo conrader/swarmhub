@@ -23,15 +23,24 @@ extension AppStore {
     }
 
     func listPlace(of chat: SidebarChat) -> ListPlace {
-        ChatStanding.place(need: need(of: chat) != nil, works: works(chat), unread: chat.isUnread)
+        ChatStanding.place(need: need(of: chat) != nil, works: works(chat), unread: chat.isUnread, sleeping: sleeps(chat))
     }
+
+    /// Only a bot sleeps; a group rests.
+    func sleeps(_ chat: SidebarChat) -> Bool {
+        if case .bot(let bot) = chat { isSleeping(bot) } else { false }
+    }
+
+    /// The bot that stands over the list: the server's main bot, or the coordinator of the sample team. Its role says so,
+    /// never its name.
+    var sidebarMainBot: Bot? { herdrMainBot(on: theHerdrServer) ?? bots.first(where: SampleWorkspace.isCoordinator) }
 
     /// The list as it is drawn now. ⌘1 to ⌘9 read the same one.
     var sidebarPlan: SidebarPlan {
         let _ = sidebarArranger.releases
         for bot in bots { let box = herdrPolling.botBox(for: bot.id); _ = (box.presenceRevision, box.helpersRevision) }
         let entries = sidebarLayout.chats.map { ListOrder.Entry(id: $0.id, place: listPlace(of: $0)) }
-        return SidebarPlan(order: sidebarArranger.arrange(entries, at: now()), organisation: sidebar)
+        return SidebarPlan(order: sidebarArranger.arrange(entries, at: now()), organisation: sidebar, main: sidebarMainBot?.id)
     }
 
     /// The chat behind ⌘1 to ⌘9.
@@ -44,13 +53,14 @@ extension AppStore {
     func facts(for chat: SidebarChat, draft: String, now date: Date) -> ChatFacts {
         let archive = grokHistory.newestVisible(for: chat.id)
         let newest = chat.latestMessageDate(archive: archive)
-        var facts = ChatFacts(need: need(of: chat), works: works(chat), unread: chat.isUnread, draft: draft,
+        var facts = ChatFacts(need: need(of: chat), works: works(chat), unread: chat.isUnread, sleeping: sleeps(chat), draft: draft,
                               lastDate: newest == .distantPast ? nil : newest)
         switch chat {
         case .bot(let bot):
             let turn = runningTurns.values.first { $0.botID == bot.id && !$0.stopping }
             facts.workingSince = turn?.assistant?.createdAt
-            facts.workingLine = workingLine(for: bot, now: date) ?? (hasActiveCodingAgent(bot) ? L10n.tr("Its helpers are working") : nil)
+            // Without a line the list says "Working": the bot's own agent is at a turn that this app did not start.
+            facts.workingLine = workingLine(for: bot, now: date) ?? (hasWorkingHelper(bot) ? L10n.tr("Its helpers are working") : nil)
             facts.workingLineMatters = turn?.assistant?.metadata[TurnKey.agent].flatMap(HerdrTurnStatus.init(code:))
                 .map { $0.isSendTransport || $0 == .reconnecting || $0.needsPerson || $0.isFailing } ?? false
             facts.lastLine = restingLine(for: bot, archive: archive, now: date)

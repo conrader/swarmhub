@@ -834,17 +834,22 @@ struct Agent: Decodable, Sendable, Equatable {
     var bot: String? = nil
     var vaultSessionStale: Bool? = nil
     var firstMessage: FirstMessage? = nil
+    /// Core says `working` only for a command that a finished turn left in the background; the turn has replied.
+    var backgroundOnly: Bool? = nil
     struct Parent: Decodable, Sendable, Equatable {
         var address: String? = nil
         var createdMs: Int64? = nil
     }
+
+    /// It is at a turn, not only kept `working` by a command that outlives one (the Mac's `isInTurn`).
+    var isInTurn: Bool { ["working", "running"].contains(status?.state ?? "") && backgroundOnly != true }
 
     /// Live, non-OpenCode agent currently executing a turn (human, routine, outbox, or mission)
     /// that can receive a mid-turn `/steer`.
     var isSteerableWorking: Bool {
         state == "live"
             && opencodeApi != true
-            && (status?.state == "working" || status?.state == "running")
+            && isInTurn
     }
 
     /// Whether this live top-level agent is idle enough for `POST /api/vault/recover-session`.

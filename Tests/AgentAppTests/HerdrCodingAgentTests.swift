@@ -70,12 +70,17 @@ import Testing
         store.bots = [bot]
         #expect(!store.hasActiveCodingAgent(bot) && !store.isWorking(bot))
 
-        for state in ["working", "blocked", nil] {
+        for state in ["working", nil] {
             var pending = helper
             pending.status = state.map { .init(state: $0) }
             store.herdrLive(.helpers(list([pending])), botID: bot.id)
             #expect(store.hasActiveCodingAgent(bot) && store.isWorking(bot) && !store.isAnswering(bot))
         }
+        // Details does not list a blocked helper under Active helpers, so the bot does not work either (#todo-6682).
+        var blocked = helper
+        blocked.status = .init(state: "blocked")
+        store.herdrLive(.helpers(list([blocked])), botID: bot.id)
+        #expect(!store.hasActiveCodingAgent(bot) && !store.isWorking(bot))
 
         var answered = helper
         answered.answered = true
@@ -535,8 +540,12 @@ import Testing
         store.setHelperBranchFolded(true, branch: ancestor.branch, for: bot)
         store.setSessionsExpanded(false, for: bot)
         store.setSidebarSectionCollapsed(section, true)
+        // Its state decides in which place it stands now; whichever that is opens as well.
+        for place in ListPlace.allCases { store.setSidebarPlaceFolded(place, true) }
+        #expect(!store.sidebarPlan.visible.contains(bot.id))
         store.open(bot, helper: target)
         #expect(store.sessionsExpanded(for: bot) && store.sidebar.section(section)?.collapsed == false)
+        #expect(store.sidebarPlan.visible.contains(bot.id))
         #expect(store.sessionRows(under: root, for: bot).map(\.selection.native?.thread) == [nil, review, child, otherReview])
     }
 

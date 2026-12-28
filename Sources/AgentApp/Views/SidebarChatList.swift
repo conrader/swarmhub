@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// The chats, in four places: Needs you, Working, Finished, Resting. What needs the person stands above the scrolling
-/// rows, so it stays in sight.
+/// The chats: the main bot with a big avatar, then five places by state: Needs you, Working, Finished, Resting and, under
+/// the person's own folders, Sleeping. What needs the person stands above the scrolling rows, so it stays in sight.
 struct SidebarChatList: View {
     @EnvironmentObject private var store: AppStore
     let low: Bool
@@ -53,7 +53,8 @@ private struct SidebarPlannedList: View, Equatable {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(items) { item in
                         switch item {
-                        case .title(let place): SidebarPlaceTitle(place: place, count: plan.count(place), folded: place == .resting ? plan.restingFolded : nil)
+                        case .main(let id): if let chat = chats[id] { row(chat, plan.main?.place) }
+                        case .title(let place): SidebarPlaceTitle(place: place, count: plan.count(place), folded: plan.folded.contains(place))
                         case .chat(let id, let place, _): if let chat = chats[id] { row(chat, place) }
                         case .folder(let folder): SidebarFolderHeader(folder: folder, askRename: actions.askRename, askDelete: actions.askDelete)
                         case .emptyFolder: SidebarEmptySectionLine()
@@ -88,9 +89,10 @@ private struct SidebarPlannedList: View, Equatable {
     }
 
     private enum Item: Identifiable {
-        case title(ListPlace), chat(UUID, ListPlace, fades: Bool), folder(SidebarPlan.Folder), emptyFolder(UUID)
+        case main(UUID), title(ListPlace), chat(UUID, ListPlace, fades: Bool), folder(SidebarPlan.Folder), emptyFolder(UUID)
         var id: String {
             switch self {
+            case .main(let id): "main." + id.uuidString
             case .title(let place): "title.\(place.rawValue)"
             // A chat keeps its identity from place to place, so its row travels there. Where it only fades, the row in
             // the new place is another one.
@@ -102,18 +104,18 @@ private struct SidebarPlannedList: View, Equatable {
     }
 
     private var items: [Item] {
-        var items: [Item] = []
-        for place in [ListPlace.working, .finished, .resting] where !plan[place].isEmpty {
-            items.append(.title(place))
-            if place != .resting || !plan.restingFolded { items += plan[place].map { .chat($0, place, fades: reduceMotion) } }
+        // A place with nobody in it has no title either.
+        func rows(_ place: ListPlace) -> [Item] {
+            plan[place].isEmpty ? [] : [Item.title(place)] + plan.shown(place).map { Item.chat($0, place, fades: reduceMotion) }
         }
+        var items = (plan.top.map { [Item.main($0.id)] } ?? []) + rows(.working) + rows(.finished) + rows(.resting)
         for folder in plan.folders {
             items.append(.folder(folder))
             guard !folder.isFolded else { continue }
             if folder.members == 0 { items.append(.emptyFolder(folder.id)) }
             items += folder.chats.map { .chat($0, .resting, fades: reduceMotion) }
         }
-        return items
+        return items + rows(.sleeping)
     }
 
     /// A bot's row; under it, while it has helpers, one row for each. With a helper open the helper's row is the chosen one.
@@ -127,7 +129,7 @@ private struct SidebarPlannedList: View, Equatable {
         switch chat {
         case .bot(let bot):
             SidebarBotSessions(bot: bot) { inset in
-                BotRow(bot: bot, drafts: store.drafts, place: place, pinned: pinned, botToDelete: actions.$botToDelete,
+                BotRow(bot: bot, drafts: store.drafts, place: place, pinned: pinned, leads: bot.id == plan.main?.id, botToDelete: actions.$botToDelete,
                        askNewSection: actions.askNewSection, headerInset: inset)
             }
         case .group(let group):
@@ -167,6 +169,7 @@ struct SidebarTitleLine: View {
     }
 }
 
+/// A place's title. The whole line folds and unfolds it, as a folder's does; Needs you has no fold.
 private struct SidebarPlaceTitle: View {
     @EnvironmentObject private var store: AppStore
     let place: ListPlace; let count: Int; let folded: Bool?
@@ -174,8 +177,9 @@ private struct SidebarPlaceTitle: View {
     var body: some View {
         Group {
             if let folded {
-                Button { store.setSidebarSectionCollapsed(nil, !folded) } label: { SidebarTitleLine(title: place.title, count: count, folded: folded ? true : nil) }
+                Button { store.setSidebarPlaceFolded(place, !folded) } label: { SidebarTitleLine(title: place.title, count: count, folded: folded) }
                     .buttonStyle(.plain).help(folded ? L10n.tr("Show %@", place.title) : L10n.tr("Hide %@", place.title))
+                    .accessibilityValue(folded ? L10n.tr("Folded") : L10n.tr("Open"))
             } else {
                 SidebarTitleLine(title: place.title, count: count, folded: nil)
             }

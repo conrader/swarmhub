@@ -15,6 +15,8 @@ enum SidebarMetrics {
     /// So many cards stand in sight above the scrolling rows; more of them scroll in the same room.
     static func cardsInSight(low: Bool) -> Int { low ? 2 : 3 }
     static let sectionHeader: CGFloat = 27
+    /// The main bot over the list. A mark is drawn larger than its box and raised, so the big one needs room over it.
+    static let mainMark: CGFloat = 52, mainTopInset: CGFloat = 17
     static let width: (min: CGFloat, ideal: CGFloat, max: CGFloat) = (224, 264, 340)
     /// Settings → Your name (simple page); its first letter is the bottom round button.
     static let accountNameKey = "accountName"
@@ -92,6 +94,7 @@ private struct ListRow<Face: View>: View {
     let id: UUID; let name: String; let standing: ChatStanding; let place: ListPlace; let marks: RowMarks; let now: Date
     let selected: Bool; let hovering: Bool; let tint: BotTint
     var headerInset: CGFloat = 0
+    var mark = SidebarMetrics.mark
     @ViewBuilder let face: () -> Face
 
     var body: some View {
@@ -105,14 +108,50 @@ private struct ListRow<Face: View>: View {
                 Text((standing.action ?? .lookFirst).title).font(.system(size: 12, weight: .medium)).foregroundStyle(AppColor.onMain)
                     .padding(.horizontal, 10).frame(height: 24)
                     .background(AppColor.main.opacity(hovering ? 0.86 : 1), in: RoundedRectangle(cornerRadius: SidebarMetrics.controlRadius, style: .continuous))
-                    .padding(.leading, SidebarMetrics.mark + SidebarMetrics.markGap)
+                    .padding(.leading, mark + SidebarMetrics.markGap)
             }
-        }.modifier(RowChrome(id: id, selected: selected, hovering: hovering, card: card, tint: tint))
+        }.padding(.top, mark > SidebarMetrics.mark ? SidebarMetrics.mainTopInset - SidebarMetrics.rowPadding : 0)
+            .modifier(RowChrome(id: id, selected: selected, hovering: hovering, card: card, tint: tint))
+    }
+}
+
+/// The main bot over the places of the list: its big avatar, and under it its name and the one sentence of a row.
+private struct MainBotTile<Face: View>: View {
+    let id: UUID; let name: String; let standing: ChatStanding; let marks: RowMarks
+    let selected: Bool; let hovering: Bool; let tint: BotTint
+    @ViewBuilder let face: () -> Face
+
+    private func mark(_ symbol: String, _ label: String) -> some View {
+        Image(systemName: symbol).font(.system(size: 9, weight: .medium)).foregroundStyle(selected ? AppColor.secondaryText : AppColor.quietText)
+            .help(label).accessibilityLabel(label)
+    }
+
+    var body: some View {
+        VStack(spacing: 1) {
+            face().padding(.bottom, 4)
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(verbatim: name).font(.system(size: SidebarMetrics.nameSize, weight: marks.unread ? .semibold : .medium))
+                    .foregroundStyle(AppColor.text).lineLimit(1).help(name).layoutPriority(1)
+                if let main = marks.mainBot { HerdrMainBotStar(label: main) }
+                if marks.browser { mark("globe", BrowserBotBadge.label) }
+                if marks.sleeping { mark("moon.zzz", L10n.tr("Sleeping")) }
+                if marks.draft { mark("pencil", L10n.tr("Unsent draft")) }
+                // No title over it says that it has finished.
+                if marks.unread { SidebarStatusDot(unread: true).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 } }
+            }
+            // An empty sentence still takes its line, so the list under it stays where it is.
+            Text(verbatim: standing.sentence.isEmpty ? " " : standing.sentence).font(.system(size: SidebarMetrics.fragmentSize))
+                .foregroundStyle(marks.unread ? AppColor.text : AppColor.secondaryText)
+                .lineLimit(1).truncationMode(.tail).contentTransition(.opacity).help(standing.sentence)
+        }.frame(maxWidth: .infinity).padding(.top, SidebarMetrics.mainTopInset).padding(.bottom, 7)
+            .modifier(RowChrome(id: id, selected: selected, hovering: hovering, tint: tint, height: nil))
     }
 }
 
 struct RowChrome: ViewModifier {
     let id: UUID; let selected: Bool; let hovering: Bool; var card = false; var tint: BotTint = .app
+    /// nil: as high as what stands in it.
+    var height: CGFloat? = SidebarMetrics.rowHeight
     @Environment(\.listDrawsSelection) private var listDrawsSelection
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: card ? SidebarMetrics.cardRadius : SidebarMetrics.selectionRadius, style: .continuous)
@@ -123,7 +162,7 @@ struct RowChrome: ViewModifier {
                 .compositingGroup().shadow(color: AppColor.shadow, radius: 3, y: 1)
                 .padding(.bottom, 6)
         } else {
-            content.padding(.horizontal, SidebarMetrics.rowPadding).frame(height: SidebarMetrics.rowHeight).contentShape(shape)
+            content.padding(.horizontal, SidebarMetrics.rowPadding).frame(height: height).contentShape(shape)
                 .background(selected ? AnyShapeStyle(listDrawsSelection ? AnyShapeStyle(.clear) : AnyShapeStyle(tint.selectedRow))
                             : hovering ? AnyShapeStyle(AppColor.hover) : AnyShapeStyle(.clear), in: shape)
                 .anchorPreference(key: SelectedRowKey.self, value: .bounds) {
@@ -148,7 +187,7 @@ struct SidebarStatusDot: View {
 
 enum SidebarRowState {
     static func accessibilityValue(place: ListPlace, sleeping: Bool, unread: Bool, muted: Bool = false, failed: Bool = false) -> String {
-        [place.title, sleeping ? L10n.tr("Sleeping") : nil, unread ? L10n.tr("Unread") : nil, muted ? L10n.tr("Muted") : nil,
+        [place.title, sleeping && place != .sleeping ? L10n.tr("Sleeping") : nil, unread ? L10n.tr("Unread") : nil, muted ? L10n.tr("Muted") : nil,
          failed ? TurnKey.notSentLabel : nil].compactMap { $0 }.joined(separator: ", ")
     }
 }
@@ -161,12 +200,14 @@ struct BotRow: View {
     /// Where the list draws the row. It can lag behind the bot's state while the pointer moves; nil asks the store.
     var place: ListPlace? = nil
     var pinned = false
+    /// It is the main bot, which stands over the list with a big avatar. While it needs the person it is a card with the same avatar.
+    var leads = false
     @Binding var botToDelete: Bot?
     var askNewSection: (UUID?) -> Void = { _ in }
     var headerInset: CGFloat = 0
 
     var body: some View {
-        BotRowBody(bot: bot, draftEntry: drafts.entry(for: bot.id), explicitSelected: selected, explicitPlace: place, pinned: pinned,
+        BotRowBody(bot: bot, draftEntry: drafts.entry(for: bot.id), explicitSelected: selected, explicitPlace: place, pinned: pinned, leads: leads,
                    botToDelete: $botToDelete, askNewSection: askNewSection, headerInset: headerInset)
     }
 }
@@ -175,7 +216,7 @@ private struct BotRowBody: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.activityNow) private var fixedNow
     @ObservedObject var bot: Bot; @ObservedObject var draftEntry: ComposerDrafts.Entry
-    let explicitSelected: Bool?; let explicitPlace: ListPlace?; let pinned: Bool; @Binding var botToDelete: Bot?
+    let explicitSelected: Bool?; let explicitPlace: ListPlace?; let pinned: Bool; let leads: Bool; @Binding var botToDelete: Bot?
     var askNewSection: (UUID?) -> Void = { _ in }
     var headerInset: CGFloat = 0
     @State private var hovering = false
@@ -191,15 +232,19 @@ private struct BotRowBody: View {
         let sleeping = store.isSleeping(bot), works = store.isWorking(bot)
         let marks = RowMarks(mainBot: store.herdrMainBotLabel(bot), browser: store.isBrowserBot(bot), sleeping: sleeping, pinned: pinned,
                              draft: !draft.isEmpty && (place == .needsYou || place == .working), unread: bot.isUnread)
+        let mark = leads ? SidebarMetrics.mainMark : SidebarMetrics.mark
         let program = store.sidebarProgram(for: bot)
         Button { store.openAndFocusComposer(chat) } label: {
             RowTicking(fast: works) { tick in
                 let now = fixedNow ?? tick
                 let standing = ChatStanding(store.facts(for: chat, draft: draft, now: now))
-                ListRow(id: bot.id, name: bot.name, standing: standing, place: place, marks: marks, now: now, selected: selected, hovering: hovering,
-                        tint: bot.colours, headerInset: headerInset) {
-                    BotAvatar(bot: bot, size: SidebarMetrics.mark, motion: .list, isWorking: works, isHovered: hovering, probe: "sidebar",
-                              isWaiting: place == .needsYou, isAsleep: sleeping)
+                let face = BotAvatar(bot: bot, size: mark, motion: .list, isWorking: works, isHovered: hovering, probe: "sidebar",
+                                     isWaiting: place == .needsYou, isAsleep: sleeping)
+                if leads, place != .needsYou {
+                    MainBotTile(id: bot.id, name: bot.name, standing: standing, marks: marks, selected: selected, hovering: hovering, tint: bot.colours) { face }
+                } else {
+                    ListRow(id: bot.id, name: bot.name, standing: standing, place: place, marks: marks, now: now, selected: selected, hovering: hovering,
+                            tint: bot.colours, headerInset: headerInset, mark: mark) { face }
                 }
             }.onHover { hovering = $0 }
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])

@@ -221,6 +221,7 @@ extension AppStore {
         if let bucket = sidebarLayout.sections.first(where: { $0.isCollapsed && $0.chats.contains { $0.id == bot.id } }) {
             setSidebarSectionCollapsed(bucket.id, false)
         }
+        if let place = sidebarPlan.foldedPlace(of: bot.id) { setSidebarPlaceFolded(place, false) }
         if bot.isHidden && !showingHiddenBots { showingHiddenBots = true }
         sidebarReveal = (UUID(), rows[index].sidebarID)
     }

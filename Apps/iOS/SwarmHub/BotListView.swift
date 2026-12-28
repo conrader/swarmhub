@@ -14,7 +14,7 @@ enum BotRoute: Hashable {
 }
 
 /// The bots as the Mac's sidebar shows them: Pinned, the Mac's sections in its order (folded ones folded), then
-/// the rest, each bot with its running and recently finished helpers under it.
+/// the rest and the bots that sleep, each bot with its running and recently finished helpers under it.
 struct BotListView: View {
     let connection: UUID
     @Environment(MobileStore.self) private var store

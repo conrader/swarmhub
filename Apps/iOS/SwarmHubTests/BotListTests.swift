@@ -62,6 +62,28 @@ private func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000
     #expect(BotListModel.activity(jarvis, workspace: try workspace("idle"), helpers: helpers, approvals: []) == .working, "a working helper counts, like the Mac")
 }
 
+/// #todo-6682: a bot stood in Working for hours with no helper at work and its own turn answered.
+@Test func aBotDoesNotWorkForAStaleHelperOrALeftOverBackgroundCommand() throws {
+    let oskar = bot("o", "Oskar")
+    func workspace(_ status: String, extra: String = "") throws -> Workspace {
+        try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(#"{"core":"c","agents":[{"address":"t1","name":"oskar-o","state":"live","created_ms":1,"status":{"state":"\#(status)"}\#(extra)}],"templates":[]}"#.utf8))
+    }
+    func helpers(_ fields: String) throws -> HelperList {
+        try WorkspaceAPI.decoder.decode(HelperList.self, from: Data(#"{"core":"c","parent":{"address":"t1","created_ms":1},"helpers":[{"address":"t9","created_ms":2,"name":"Fix CI","state":"live","answered":false,\#(fields)}]}"#.utf8))
+    }
+    let idle = try workspace("idle")
+    for stale in [#""open_task":false,"status":{"state":"done"}"#, #""status":{"state":"blocked"}"#, #""status":{"state":"error"}"#] {
+        #expect(BotListModel.activity(oskar, workspace: idle, helpers: try helpers(stale), approvals: []) == .idle)
+    }
+    #expect(BotListModel.activity(oskar, workspace: idle, helpers: try helpers(#""open_task":true,"status":{"state":"done"}"#), approvals: []) == .working)
+
+    let leftOver = try workspace("working", extra: #","background_only":true"#)
+    #expect(BotListModel.activity(oskar, workspace: leftOver, helpers: nil, approvals: []) == .idle)
+    #expect(leftOver.agents[0].isSteerableWorking == false, "its turn is over, so a message starts the next one")
+    let busy = try workspace("working")
+    #expect(BotListModel.activity(oskar, workspace: busy, helpers: nil, approvals: []) == .working && busy.agents[0].isSteerableWorking)
+}
+
 @Test func helpersShowWhileRunningAndForFiveMinutesAfterTheyFinish() throws {
     let at = ms(now)
     let list = try WorkspaceAPI.decoder.decode(HelperList.self, from: Data(#"""
@@ -499,4 +521,26 @@ private final class SortActivityProtocol: URLProtocol, @unchecked Sendable {
     let row = snapshot.rowsByBot["a"]
     #expect(row?.preview == "Attachment")
     #expect(row?.timeText == BotListModel.listTime(replyAtMs, now: Date(timeIntervalSince1970: TimeInterval(replyAtMs) / 1000), calendar: warsaw))
+}
+
+@Test func sleepingBotsStandInTheirOwnSectionAtTheEnd() throws {
+    let layout = try PhoneLayout.decode(Data(#"{"pinned":["p"],"sections":[{"id":"S1","name":"Infra","collapsed":false,"bots":["d","o"]}],"unsectioned_collapsed":false,"bots":{}}"#.utf8))
+    func asleep(_ bot: Bot) -> Bot { var bot = bot; bot.sleeping = true; return bot }
+    func list(_ bots: [Bot], layout: PhoneLayout?, folds: [String: Bool] = [:]) -> [BotListSection] {
+        BotListModel.snapshot(bots: bots, mainBot: "m", browserBot: nil, missions: [:], layout: layout, folds: folds, workspace: nil,
+                              helperLists: [:], approvals: [], failedSendBots: [], avatarProvider: { BotListModel.avatar(nil, botID: $0.id) },
+                              now: now, calendar: warsaw).sections
+    }
+    let bots = [asleep(bot("p", "Pin", at: 90)), bot("d", "DMT", at: 30), asleep(bot("o", "OVH", at: 95)), bot("a", "Apex", at: 15),
+                asleep(bot("m", "Main", main: true, at: 10)), asleep(bot("u", "News", at: 5, unread: 2))]
+    let sections = list(bots, layout: layout)
+    #expect(sections.map(\.title) == ["Infra", "Unsectioned", "Sleeping"])
+    #expect(sections.map { $0.bots.map(\.name) } == [["DMT"], ["Apex", "Main", "News"], ["OVH", "Pin"]], "unread news and the main bot stay in sight")
+    #expect(sections.last?.collapsed == false && list(bots, layout: layout, folds: ["sleeping": true]).last?.collapsed == true)
+    // Nothing arranged on the Mac: the plain list keeps no header, the sleeping ones have theirs.
+    #expect(list(bots, layout: nil).map(\.title) == [nil, "Sleeping"])
+    #expect(list([asleep(bot("p", "Pin"))], layout: nil).map(\.title) == ["Sleeping"])
+    // Nobody sleeps: no such section.
+    #expect(list([bot("d", "DMT"), bot("a", "Apex")], layout: nil).map(\.title) == [nil])
+    #expect(!list([bot("d", "DMT"), bot("a", "Apex")], layout: layout).contains { $0.kind == .sleeping })
 }
