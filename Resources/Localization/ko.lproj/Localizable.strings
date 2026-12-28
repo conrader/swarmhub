@@ -662,9 +662,3 @@
 "Log how I use the interface" = "인터페이스 사용 방식 기록";
 "Local only — never leaves this Mac. Off by default. Logs clicks, navigation, scroll bursts, and dead clicks with zero typed text. Entries are deleted after 30 days." = "로컬 전용 — 이 Mac 밖으로 나가지 않습니다. 기본적으로 꺼져 있습니다. 클릭, 화면 이동, 연속 스크롤, 반응 없는 클릭을 기록하며 입력한 텍스트는 전혀 기록하지 않습니다. 기록은 30일 후 삭제됩니다.";
 "Reveal Interaction Log" = "상호작용 로그 보기";
-"%lld (%lldb · %lldh)" = "%lld (봇 %lld · 도우미 %lld)";
-"Working now: %lld bots, %lld helpers, %lld total" = "현재 작업 중: 봇 %lld개, 도우미 %lld개, 총 %lld개";
-"Working now: 1 bot, %lld helpers, %lld total" = "현재 작업 중: 봇 1개, 도우미 %lld개, 총 %lld개";
-"Working now: %lld bots, 1 helper, %lld total" = "현재 작업 중: 봇 %lld개, 도우미 1개, 총 %lld개";
-"Working now: 1 bot, 1 helper, 2 total" = "현재 작업 중: 봇 1개, 도우미 1개, 총 2개";
-"Bots: %lld · Helpers: %lld · Total: %lld" = "봇: %lld · 도우미: %lld · 합계: %lld";

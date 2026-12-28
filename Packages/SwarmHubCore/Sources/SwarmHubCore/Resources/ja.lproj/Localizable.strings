@@ -297,3 +297,11 @@
 "Official" = "公式";
 "Page API" = "ページAPI";
 "WeCom" = "WeCom";
+
+/* Who works on a server now */
+"%lld (%lldb · %lldh)" = "%lld (ボット%lld · ヘルパー%lld)";
+"Working now: %lld bots, %lld helpers, %lld total" = "現在作業中：ボット%lld体、ヘルパー%lld件、合計%lld";
+"Working now: 1 bot, %lld helpers, %lld total" = "現在作業中：ボット1体、ヘルパー%lld件、合計%lld";
+"Working now: %lld bots, 1 helper, %lld total" = "現在作業中：ボット%lld体、ヘルパー1件、合計%lld";
+"Working now: 1 bot, 1 helper, 2 total" = "現在作業中：ボット1体、ヘルパー1件、合計2";
+"Bots: %lld · Helpers: %lld · Total: %lld" = "ボット：%lld · ヘルパー：%lld · 合計：%lld";

@@ -274,7 +274,8 @@ struct SwarmHubCoreTests {
               "read_through": 99,
               "last": { "kind": "answer", "state": "done", "text": "Hi", "at_ms": 1234 },
               "latest_session": { "core": "c1", "address": "t1", "created_ms": 1000 },
-              "sleeping": true
+              "sleeping": true,
+              "revision": 7
             }
           ]
         }
@@ -284,6 +285,7 @@ struct SwarmHubCoreTests {
         #expect(macDir == iosDir)
         #expect(macDir.bots.first?.latestSession?.createdMs == 1000)
         #expect(macDir.bots.first?.sleeping == true)
+        #expect(macDir.bots.first?.revision == 7)
 
         let missionJSON = Data(#"""
         {

@@ -59,6 +59,20 @@ struct LocalizationTests {
         }
     }
 
+    @Test func placesAndBotStatesAreTranslatedInEveryLanguage() throws {
+        let words = ["Needs you", "Working", "Finished", "Resting", "Sleeping", "Pinned", "Waiting for you", "%@ waits for you", "%@ is ready",
+                     "%@ is asleep and wakes when you write", "Its helpers are working", "Server status", "Usage limits", "Server load", "%lld%% used"]
+        let english = try Self.loadStrings(forLocale: "en")
+        for word in words { #expect(english[word] == word) }
+        for locale in Self.expectedLocales where locale != "en" {
+            let strings = try Self.loadStrings(forLocale: locale)
+            for word in words { #expect(strings[word] != nil, "Missing '\(word)' in \(locale).lproj") }
+            #expect(strings["Needs you"] != "Needs you" && strings["Working"] != "Working", "\(locale) says it in English")
+        }
+        #expect(L10n.tr("Needs you", locale: "pl") == "Czeka na ciebie")
+        #expect(L10n.tr("%lld%% used", Int64(41), locale: "pl") == "Wykorzystano 41%")
+    }
+
     @Test func polishAndGermanRuntimeLookups() {
         #expect(L10n.tr("About", locale: "en") == "About")
         #expect(L10n.tr("About", locale: "pl") == "O aplikacji")

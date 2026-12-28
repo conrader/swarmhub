@@ -297,3 +297,11 @@
 "Official" = "Ufficiale";
 "Page API" = "API della pagina";
 "WeCom" = "WeCom";
+
+/* Who works on a server now */
+"%lld (%lldb · %lldh)" = "%lld (%lldb · %llda)";
+"Working now: %lld bots, %lld helpers, %lld total" = "Al lavoro ora: %lld bot, %lld assistenti, %lld in totale";
+"Working now: 1 bot, %lld helpers, %lld total" = "Al lavoro ora: 1 bot, %lld assistenti, %lld in totale";
+"Working now: %lld bots, 1 helper, %lld total" = "Al lavoro ora: %lld bot, 1 assistente, %lld in totale";
+"Working now: 1 bot, 1 helper, 2 total" = "Al lavoro ora: 1 bot, 1 assistente, 2 in totale";
+"Bots: %lld · Helpers: %lld · Total: %lld" = "Bot: %lld · Assistenti: %lld · Totale: %lld";

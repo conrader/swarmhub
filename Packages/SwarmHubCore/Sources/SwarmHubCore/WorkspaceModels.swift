@@ -74,8 +74,35 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         }
     }
 
+    /// The window or prompt the bot's own session stands at and cannot get past, and since when.
+    public struct BlockedWindow: Codable, Sendable, Equatable {
+        /// A window this old was most likely seen by nobody: the bot's row carries a mark.
+        public static let stuckAfter: TimeInterval = 3600
+        public let sinceMs: Int64
+
+        public init(sinceMs: Int64) { self.sinceMs = sinceMs }
+
+        public init(from decoder: Decoder) throws {
+            sinceMs = try decoder.container(keyedBy: WireKey.self).decodeWire(Int64.self, "since_ms")
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(sinceMs, forKey: .sinceMs)
+        }
+
+        private enum CodingKeys: String, CodingKey { case sinceMs = "since_ms" }
+
+        /// Since when the bot is stuck there; nil while the window is newer than `stuckAfter` or unset.
+        public func stuckSince(now: Date) -> Date? {
+            guard sinceMs > 1_000_000_000_000 else { return nil }
+            let since = Date(timeIntervalSince1970: Double(sinceMs) / 1000)
+            return now.timeIntervalSince(since) >= Self.stuckAfter ? since : nil
+        }
+    }
+
     public let id: String
-    public let name: String
+    public var name: String
     public let agentName: String
     public let main: Bool
     public let template: String
@@ -92,13 +119,19 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
     public var sleeping: Bool
     /// Off: its missions, heartbeat and planned check-ins wait.
     public var takesInitiative: Bool
+    /// From a workspace that sends it; nil when no window is open.
+    public var blockedWindow: BlockedWindow?
+    /// Grows with every change to the bot's settings, whoever made it: the `base_revision` of the next change. Nil from
+    /// an older workspace, which takes a change without one.
+    public var revision: Int64?
 
     public enum CodingKeys: String, CodingKey {
-        case id, name, main, template, model, instructions, projects, unread, last, sleeping
+        case id, name, main, template, model, instructions, projects, unread, last, sleeping, revision
         case takesInitiative = "takes_initiative"
         case agentName = "agent_name"
         case readThrough = "read_through"
         case latestSession = "latest_session"
+        case blockedWindow = "blocked_window"
     }
 
     public init(
@@ -115,7 +148,9 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         last: Last? = nil,
         latestSession: WorkspaceSessionRef? = nil,
         sleeping: Bool = false,
-        takesInitiative: Bool = true
+        takesInitiative: Bool = true,
+        blockedWindow: BlockedWindow? = nil,
+        revision: Int64? = nil
     ) {
         self.id = id
         self.name = name
@@ -131,6 +166,8 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         self.latestSession = latestSession
         self.sleeping = sleeping
         self.takesInitiative = takesInitiative
+        self.blockedWindow = blockedWindow
+        self.revision = revision
     }
 
     public init(from decoder: Decoder) throws {
@@ -149,6 +186,9 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         latestSession = try c.decodeWireIfPresent(WorkspaceSessionRef.self, "latest_session")
         sleeping = try c.decodeWireIfPresent(Bool.self, "sleeping") ?? false
         takesInitiative = try c.decodeWireIfPresent(Bool.self, "takes_initiative") ?? true
+        // Never a reason to lose the whole list.
+        blockedWindow = (try? c.decodeWireIfPresent(BlockedWindow.self, "blocked_window")) ?? nil
+        revision = (try? c.decodeWireIfPresent(Int64.self, "revision")) ?? nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -167,6 +207,8 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
         try c.encodeIfPresent(latestSession, forKey: .latestSession)
         try c.encode(sleeping, forKey: .sleeping)
         try c.encode(takesInitiative, forKey: .takesInitiative)
+        try c.encodeIfPresent(blockedWindow, forKey: .blockedWindow)
+        try c.encodeIfPresent(revision, forKey: .revision)
     }
 }
 

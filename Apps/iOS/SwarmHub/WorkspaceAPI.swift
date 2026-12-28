@@ -155,8 +155,13 @@ struct WorkspaceAPI: Sendable {
     private func response(for request: URLRequest, sendingTask: Bool = false, noRedirect: Bool = false) async throws -> (Data, Int) {
         let (data, response) = try await data(for: request, noRedirect: noRedirect)
         guard let http = response as? HTTPURLResponse else { throw Failure.undecodable }
-        switch http.statusCode {
-        case 200..<300: return (data, http.statusCode)
+        return (try accepted(data, status: http.statusCode, sendingTask: sendingTask), http.statusCode)
+    }
+
+    /// The body of an answer the server accepted; what it refused is thrown with the server's reason.
+    func accepted(_ data: Data, status: Int, sendingTask: Bool = false) throws -> Data {
+        switch status {
+        case 200..<300: return data
         case 401: throw Failure.unauthorized
         case 403: throw Failure.forbidden
         default:
@@ -166,15 +171,15 @@ struct WorkspaceAPI: Sendable {
             if let reason, refusal?.outcome == "unconfirmed" { throw Failure.unconfirmed(reason, refusal?.taskID) }
             // These task routes return StoreError before delivery. A failure to
             // record the outcome after delivery is reported separately as uncertain.
-            if sendingTask, http.statusCode == 500, let reason,
+            if sendingTask, status == 500, let reason,
                reason == "The workspace could not access its saved history. Check the workspace server." {
                 throw Failure.notSent(reason, nil)
             }
-            if http.statusCode == 409, let reason,
+            if status == 409, let reason,
                refusal?.kind == "not_ready" || reason == "Herdr Core changed. The task was not sent." {
                 throw Failure.notSent(reason, nil)
             }
-            throw Failure.http(http.statusCode, reason ?? "The server answered with status \(http.statusCode).")
+            throw Failure.http(status, reason ?? "The server answered with status \(status).")
         }
     }
 
@@ -783,6 +788,16 @@ struct Workspace: Decodable, Sendable, Equatable {
     var currentTurnSteer: Bool? = nil
     /// Code jobs on the server's hosts (`?codejobs=true`), as the Mac reads them for a bot's working state.
     var codejobActivity: CodejobActivity? = nil
+    /// The AI accounts' usage limits and the server's load, from a workspace that sends them.
+    var aiQuota: [AIQuota]? = nil
+    var serverLoad: ServerLoadSnapshot? = nil
+
+    /// Without the readings that change at every poll (`ServerStatus` keeps those): two polls of an idle server are equal.
+    var withoutReadings: Workspace {
+        var copy = self
+        copy.aiQuota = nil; copy.serverLoad = nil
+        return copy
+    }
 
     var codejobs: [CodejobActivity.Job] { codejobActivity?.hosts?.flatMap(\.jobs) ?? [] }
 

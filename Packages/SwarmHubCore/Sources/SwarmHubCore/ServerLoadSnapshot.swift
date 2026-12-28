@@ -3,19 +3,41 @@ import Foundation
 /// Live server load and process telemetry reported by `GET /api/server-load` and optionally embedded
 /// in `GET /api/workspace` (`server_load`). Every field is optional so older `HerdrWorkspace` builds
 /// degrade gracefully without breaking decoding.
-struct ServerLoadSnapshot: Decodable, Sendable, Equatable {
-    var oneMinuteLoadAverage: Double? = nil
-    var fiveMinuteLoadAverage: Double? = nil
-    var fifteenMinuteLoadAverage: Double? = nil
-    var cpuCores: Int? = nil
-    var memoryTotalBytes: UInt64? = nil
-    var memoryUsedBytes: UInt64? = nil
-    var coreRssBytes: UInt64? = nil
-    var activeBots: Int? = nil
-    var activeHelpers: Int? = nil
-    var hostname: String? = nil
+public struct ServerLoadSnapshot: Decodable, Sendable, Equatable {
+    public var oneMinuteLoadAverage: Double? = nil
+    public var fiveMinuteLoadAverage: Double? = nil
+    public var fifteenMinuteLoadAverage: Double? = nil
+    public var cpuCores: Int? = nil
+    public var memoryTotalBytes: UInt64? = nil
+    public var memoryUsedBytes: UInt64? = nil
+    public var coreRssBytes: UInt64? = nil
+    public var activeBots: Int? = nil
+    public var activeHelpers: Int? = nil
+    public var hostname: String? = nil
 
-    var hasAnyTelemetry: Bool {
+    public init(oneMinuteLoadAverage: Double? = nil,
+                fiveMinuteLoadAverage: Double? = nil,
+                fifteenMinuteLoadAverage: Double? = nil,
+                cpuCores: Int? = nil,
+                memoryTotalBytes: UInt64? = nil,
+                memoryUsedBytes: UInt64? = nil,
+                coreRssBytes: UInt64? = nil,
+                activeBots: Int? = nil,
+                activeHelpers: Int? = nil,
+                hostname: String? = nil) {
+        self.oneMinuteLoadAverage = oneMinuteLoadAverage
+        self.fiveMinuteLoadAverage = fiveMinuteLoadAverage
+        self.fifteenMinuteLoadAverage = fifteenMinuteLoadAverage
+        self.cpuCores = cpuCores
+        self.memoryTotalBytes = memoryTotalBytes
+        self.memoryUsedBytes = memoryUsedBytes
+        self.coreRssBytes = coreRssBytes
+        self.activeBots = activeBots
+        self.activeHelpers = activeHelpers
+        self.hostname = hostname
+    }
+
+    public var hasAnyTelemetry: Bool {
         oneMinuteLoadAverage != nil
             || fiveMinuteLoadAverage != nil
             || fifteenMinuteLoadAverage != nil
@@ -29,36 +51,37 @@ struct ServerLoadSnapshot: Decodable, Sendable, Equatable {
     }
 
     /// Approximate CPU utilization percentage from 1-minute load average divided by logical CPU cores.
-    var cpuLoadPercent: Int? {
+    public var cpuLoadPercent: Int? {
         guard let load = oneMinuteLoadAverage, let cores = cpuCores, cores > 0 else { return nil }
         return max(0, Int((load / Double(cores) * 100.0).rounded()))
     }
 
-    var memoryUsedPercent: Int? {
+    public var memoryUsedPercent: Int? {
         guard let used = memoryUsedBytes, let total = memoryTotalBytes, total > 0 else { return nil }
         return min(100, max(0, Int((Double(used) / Double(total) * 100.0).rounded())))
     }
 }
 
 /// Pure, unit-testable display projection for the compact "Server Load" section inside the quota popover.
-struct ServerLoadDisplay: Equatable, Sendable {
-    let hostLabel: String?
-    let cpuLine: String?
-    let memoryLine: String?
-    let activityLine: String?
+public struct ServerLoadDisplay: Equatable, Sendable {
+    public let hostLabel: String?
+    public let cpuLine: String?
+    public let memoryLine: String?
+    public let activityLine: String?
     /// The app's own count of who works. It takes the place of `activityLine`, the server's count of busy sessions.
-    let workingLine: String?
+    public let workingLine: String?
 
-    var isVisible: Bool {
+    public var isVisible: Bool {
         cpuLine != nil || memoryLine != nil || activityLine != nil || workingLine != nil
     }
 
-    static func project(
+    public static func project(
         snapshot: ServerLoadSnapshot?,
         fallbackServerName: String?,
         fallbackActiveBots: Int? = nil,
         fallbackActiveHelpers: Int? = nil,
-        working: WorkingAgentCounts? = nil
+        working: WorkingAgentCounts? = nil,
+        locale: String? = nil
     ) -> ServerLoadDisplay {
         let host: String? = {
             if let raw = snapshot?.hostname?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
@@ -123,11 +146,11 @@ struct ServerLoadDisplay: Equatable, Sendable {
             cpuLine: cpuLine,
             memoryLine: memoryLine,
             activityLine: activityLine,
-            workingLine: working?.breakdown()
+            workingLine: working?.breakdown(locale: locale)
         )
     }
 
-    static func formatBytes(_ bytes: UInt64) -> String {
+    public static func formatBytes(_ bytes: UInt64) -> String {
         let gib = 1024.0 * 1024.0 * 1024.0
         let mib = 1024.0 * 1024.0
         let value = Double(bytes)

@@ -297,3 +297,11 @@
 "Official" = "Офіційний";
 "Page API" = "API сторінки";
 "WeCom" = "WeCom";
+
+/* Who works on a server now */
+"%lld (%lldb · %lldh)" = "%lld (%lldб · %lldп)";
+"Working now: %lld bots, %lld helpers, %lld total" = "Зараз працюють – боти: %lld, помічники: %lld, разом: %lld";
+"Working now: 1 bot, %lld helpers, %lld total" = "Зараз працюють – боти: 1, помічники: %lld, разом: %lld";
+"Working now: %lld bots, 1 helper, %lld total" = "Зараз працюють – боти: %lld, помічники: 1, разом: %lld";
+"Working now: 1 bot, 1 helper, 2 total" = "Зараз працюють – боти: 1, помічники: 1, разом: 2";
+"Bots: %lld · Helpers: %lld · Total: %lld" = "Боти: %lld · Помічники: %lld · Разом: %lld";

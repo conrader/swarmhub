@@ -82,6 +82,9 @@ import SwiftUI
     @ObservationIgnored var burstTypingQuiet: Duration = .seconds(8)
     /// The Mac's arrangement of the list, from a workspace that keeps it.
     private(set) var layout: PhoneLayout? { didSet { if layout != oldValue { avatars = [:] } } }
+    /// One more with every bot and avatar saved on this phone: a read that began before it does not undo it on screen.
+    @ObservationIgnored private var directoryEdits = 0
+    @ObservationIgnored private var layoutEdits = 0
     /// Each bot's resolved avatar, by bot id, until the layout changes: rows read it, never recompute it.
     @ObservationIgnored private var avatars: [String: BotListModel.Avatar] = [:]
     /// The server's agents, for each bot's working state.
@@ -89,6 +92,8 @@ import SwiftUI
     @ObservationIgnored private var workspaceGeneration = 0
     /// The helpers of each bot's running agent, by bot id.
     private(set) var helperLists: [String: HelperList] = [:]
+    /// The usage limits and the load the server last reported.
+    private(set) var serverStatus = ServerStatus()
     private(set) var health = ConnectionHealth()
     /// Sections folded or opened on this phone, by section id; the Mac's folds otherwise.
     var folds: [String: Bool] = [:] {
@@ -114,6 +119,7 @@ import SwiftUI
     @ObservationIgnored private var heldBurstTimers: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var activeRefresh: (id: UUID, connection: UUID, lightweight: Bool, task: Task<Void, Never>)?
     @ObservationIgnored private var failedSendBots: Set<String> = []
+    @ObservationIgnored private var questionsByBot: [String: BotListModel.Question] = [:]
     @ObservationIgnored private var localActivityByBot: [String: BotListModel.LocalActivity] = [:]
     @ObservationIgnored private var cachedProfiles: [Profile]?
     @ObservationIgnored private var cachedProfilesAt: Date?
@@ -168,6 +174,7 @@ import SwiftUI
         for timer in chatPatienceTimers.values { timer.cancel() }
         chatPatienceTimers.removeAll()
         failedSendBots.removeAll()
+        questionsByBot.removeAll()
         localActivityByBot.removeAll()
         cachedProfiles = nil
         cachedProfilesAt = nil
@@ -216,6 +223,7 @@ import SwiftUI
         workspace = nil
         workspaceGeneration &+= 1
         helperLists = [:]
+        serverStatus = ServerStatus()
         folds = [:]
         health = ConnectionHealth()
         listSnapshot = BotListModel.Snapshot()
@@ -392,6 +400,7 @@ import SwiftUI
     private func syncChatListState() {
         var nextFailed = Set<String>()
         var nextActivity: [String: BotListModel.LocalActivity] = [:]
+        var nextQuestions: [String: BotListModel.Question] = [:]
         var botIDs = Set(chats.keys)
         botIDs.formUnion(heldBursts.keys)
         for id in botIDs {
@@ -402,9 +411,11 @@ import SwiftUI
             if let activity = BotListModel.localActivity(chat: chat, heldBurst: heldBursts[id]) {
                 nextActivity[id] = activity
             }
+            if let question = BotListModel.question(in: chat) { nextQuestions[id] = question }
         }
-        guard nextFailed != failedSendBots || nextActivity != localActivityByBot else { return }
+        guard nextFailed != failedSendBots || nextActivity != localActivityByBot || nextQuestions != questionsByBot else { return }
         failedSendBots = nextFailed
+        questionsByBot = nextQuestions
         localActivityByBot = nextActivity
         rebuildListSnapshot()
     }
@@ -425,8 +436,37 @@ import SwiftUI
             readThrough: existing.readThrough,
             last: existing.last,
             latestSession: existing.latestSession,
-            sleeping: existing.sleeping
+            sleeping: existing.sleeping,
+            takesInitiative: existing.takesInitiative,
+            blockedWindow: existing.blockedWindow,
+            revision: existing.revision
         )
+        rebuildListSnapshot()
+    }
+
+    /// The directory the server answered to a change made here.
+    func applyDirectory(_ directory: Directory) {
+        directoryEdits &+= 1
+        bots = Self.ordered(directory.bots, main: directory.main)
+        mainBot = directory.main
+        rebuildListSnapshot()
+    }
+
+    /// A bot's name and revision as the server answered them.
+    func applyBotName(botID: String, name: String, revision: Int64?) {
+        guard let index = bots.firstIndex(where: { $0.id.caseInsensitiveCompare(botID) == .orderedSame }) else { return }
+        directoryEdits &+= 1
+        var next = bots
+        next[index].name = name
+        if let revision { next[index].revision = revision }
+        bots = Self.ordered(next, main: mainBot)
+        rebuildListSnapshot()
+    }
+
+    /// The layout the server answered to an avatar saved here.
+    func applyLayout(_ next: PhoneLayout?) {
+        layoutEdits &+= 1
+        if layout != next { layout = next }
         rebuildListSnapshot()
     }
 
@@ -443,6 +483,7 @@ import SwiftUI
             approvals: approvals,
             vaultRequests: vaultRequests,
             failedSendBots: failedSendBots,
+            questions: questionsByBot,
             localActivity: localActivityByBot,
             avatarProvider: { [self] in self.avatar(of: $0) },
             now: now
@@ -607,20 +648,26 @@ import SwiftUI
 
     /// Refreshes only `/api/workspace` (working state) and `/helpers` (when `!isChatOpen`),
     /// avoiding redundant polling of endpoints already pushed in real time by Fleet SSE.
-    func refreshPresenceAndHelpers(in connection: UUID) async {
+    ///
+    /// `withHelpers`: also while a chat is open, for the counts beside its model (`ChatView`).
+    func refreshPresenceAndHelpers(in connection: UUID, withHelpers: Bool = false) async {
         guard !Task.isCancelled, let api = api(for: connection) else { return }
         if let active = activeRefresh, active.connection == connection, !active.lightweight {
             await active.task.value
-            return
+            // A full refresh leaves the helpers out while a chat is open.
+            guard withHelpers, isChatOpen, connection == connectionID, !Task.isCancelled else { return }
         }
         func current() -> Bool { connection == connectionID && !Task.isCancelled }
         let wsGeneration = workspaceGeneration
         let asked = front
-        guard let nextWorkspace = try? await api.workspace(codejobs: true) else { return }
-        guard current(), wsGeneration == workspaceGeneration else { return }
+        guard let answer = try? await api.workspace(codejobs: true) else { return }
+        guard current() else { return }
+        takeReadings(of: answer)
+        guard wsGeneration == workspaceGeneration else { return }
+        let nextWorkspace = answer.withoutReadings
         let currentBots = bots
         let nextHelperLists: [String: HelperList]?
-        if !isChatOpen {
+        if withHelpers || !isChatOpen {
             nextHelperLists = await Self.helpers(
                 of: currentBots,
                 in: nextWorkspace,
@@ -674,6 +721,14 @@ import SwiftUI
         guard !Task.isCancelled, let api = api(for: connection) else { return }
         retryChatStorage(in: connection)
         func current() -> Bool { connection == connectionID && !Task.isCancelled }
+        let directoryEdits = self.directoryEdits, layoutEdits = self.layoutEdits
+        @discardableResult
+        func take(_ ordered: [Bot], main: String?) -> Bool {
+            guard directoryEdits == self.directoryEdits else { return false }
+            if bots != ordered { bots = ordered }
+            if mainBot != main { mainBot = main }
+            return true
+        }
         if !refreshing { refreshing = true }
         defer { if connection == connectionID && refreshing { refreshing = false } }
         var startedHealth = health
@@ -692,12 +747,11 @@ import SwiftUI
                 var okHealth = health
                 okHealth.succeeded(at: .now)
                 if health != okHealth { health = okHealth }
-                directoryAnswered(orderedBots, main: found.main, asked: asked, in: connection)
+                directoryAnswered(asked: asked, in: connection) { take(orderedBots, main: found.main) }
 
                 let nextWorkspace = try? await agents
                 guard current() else { return }
-                if bots != orderedBots { bots = orderedBots }
-                if mainBot != found.main { mainBot = found.main }
+                take(orderedBots, main: found.main)
                 if problem != nil { problem = nil }
                 if nextWorkspace != nil, wsGeneration == workspaceGeneration { workspaceFront = asked }
                 if let nextWorkspace, wsGeneration == workspaceGeneration, workspace != nextWorkspace {
@@ -730,13 +784,12 @@ import SwiftUI
             okHealth.succeeded(at: .now)
             if health != okHealth { health = okHealth }
 
-            directoryAnswered(orderedBots, main: found.main, asked: asked, in: connection)
+            directoryAnswered(asked: asked, in: connection) { take(orderedBots, main: found.main) }
 
             // On initial cold load, publish the bot list as soon as /bots returns so the user doesn't wait
             // for approvals, missions, or per-bot helper requests; subsequent refreshes commit in one batch.
             if bots.isEmpty && !orderedBots.isEmpty {
-                bots = orderedBots
-                if mainBot != found.main { mainBot = found.main }
+                take(orderedBots, main: found.main)
                 if problem != nil { problem = nil }
                 rebuildListSnapshot(now: .now)
             }
@@ -771,7 +824,9 @@ import SwiftUI
             let nextBrowserBot = (try? await holder)?.bot
             let nextFleetTodos = try? await todos
 
-            let nextWorkspace = try? await agents
+            let answer = try? await agents
+            if let answer, current() { takeReadings(of: answer) }
+            let nextWorkspace = answer?.withoutReadings
             let nextHelperLists: [String: HelperList]?
             if let nextWorkspace, !isChatOpen {
                 nextHelperLists = await Self.helpers(
@@ -785,8 +840,7 @@ import SwiftUI
             }
 
             guard current() else { return }
-            if bots != orderedBots { bots = orderedBots }
-            if mainBot != found.main { mainBot = found.main }
+            take(orderedBots, main: found.main)
             if problem != nil { problem = nil }
             if let nextApprovals {
                 if approvals != nextApprovals { approvals = nextApprovals }
@@ -804,7 +858,7 @@ import SwiftUI
                 vaultRequests = nextVaultRequests
             }
             if let nextMissions, missions != nextMissions { missions = nextMissions }
-            if layoutUpdated, layout != nextLayout { layout = nextLayout }
+            if layoutUpdated, layoutEdits == self.layoutEdits, layout != nextLayout { layout = nextLayout }
             if browserBot != nextBrowserBot { browserBot = nextBrowserBot }
             if let nextFleetTodos {
                 if fleetTodos != nextFleetTodos { fleetTodos = nextFleetTodos }
@@ -845,11 +899,10 @@ import SwiftUI
 
     /// The first directory read since the app came to the front names the session each bot is in now. It is not held
     /// back for the slower reads beside it, or an open chat would show the messages of a session that has ended.
-    private func directoryAnswered(_ ordered: [Bot], main: String?, asked: Int, in connection: UUID) {
+    private func directoryAnswered(asked: Int, in connection: UUID, take: () -> Bool) {
         guard asked == front, !knowsSessions else { return }
+        guard take() else { return }
         directoryFront = front
-        if bots != ordered { bots = ordered }
-        if mainBot != main { mainBot = main }
         if problem != nil { problem = nil }
         invalidateStaleCachedSessions(in: connection)
         rebuildListSnapshot(now: .now)
@@ -977,6 +1030,12 @@ import SwiftUI
     }
 
     var serverName: String { api?.base.host ?? "the server" }
+
+    /// The usage limits and the load that came with a workspace answer. An answer without them (an older server) clears them.
+    private func takeReadings(of answer: Workspace) {
+        let next = ServerStatus(answer, server: serverName)
+        if serverStatus != next { serverStatus = next }
+    }
 
     func activity(of bot: Bot) -> BotActivity {
         listSnapshot.activitiesByBot[bot.id]
@@ -1234,7 +1293,7 @@ import SwiftUI
             if let existing = workspace, Self.liveAgent(of: bot, in: existing) != nil {
                 currentWorkspace = existing
             } else {
-                currentWorkspace = try await api.workspace(codejobs: true)
+                currentWorkspace = try await api.workspace(codejobs: true).withoutReadings
                 guard connection == connectionID else { return }
                 workspaceGeneration &+= 1
                 workspace = currentWorkspace
@@ -1257,7 +1316,7 @@ import SwiftUI
                 chats[bot.id, default: Chat()].setStopProblem("Stop sent, but \(bot.name) did not confirm.", clearWhenIdle: true)
             }
             let postStopGeneration = workspaceGeneration
-            if let nextWorkspace = try? await api.workspace(codejobs: true),
+            if let nextWorkspace = (try? await api.workspace(codejobs: true))?.withoutReadings,
                connection == connectionID,
                workspaceGeneration == postStopGeneration {
                 workspaceGeneration &+= 1
@@ -2236,7 +2295,7 @@ import SwiftUI
                 try await Task.sleep(for: .seconds(2))
                 guard connection == connectionID, !Task.isCancelled,
                       chats[bot.id]?.outbox.contains(where: { $0.id == item.id }) == true else { throw CancellationError() }
-                workspace = try await api.workspace()
+                workspace = try await api.workspace().withoutReadings
                 guard connection == connectionID else { throw CancellationError() }
                 guard let now = Self.liveAgent(of: bot, in: workspace) else { break }
                 agent = now
@@ -2648,7 +2707,7 @@ import SwiftUI
             createdMs: agent.createdMs
         )
         guard connection == connectionID else { return }
-        if let refreshed = try? await api.workspace(codejobs: true), connection == connectionID {
+        if let refreshed = (try? await api.workspace(codejobs: true))?.withoutReadings, connection == connectionID {
             workspaceGeneration &+= 1
             workspace = refreshed
             rebuildListSnapshot()

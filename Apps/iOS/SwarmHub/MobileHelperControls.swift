@@ -202,7 +202,7 @@ struct MobileHelperControlBar: View {
                     Circle()
                         .fill(isWorking ? Color.green : Color.secondary)
                         .frame(width: 7, height: 7)
-                    Text(isWorking ? "Working" : (helperRecord?.statusLine ?? "Live"))
+                    Text(isWorking ? L10n.tr("Working") : (helperRecord?.statusLine ?? "Live"))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(isWorking ? .green : .secondary)
                     if let model = helperRecord?.modelLabel ?? helperRecord?.model, !model.isEmpty {

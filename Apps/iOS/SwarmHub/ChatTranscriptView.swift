@@ -5,6 +5,7 @@ struct ChatTranscriptView: View {
     var connection: UUID? = nil
     var draftIsEmpty: Bool? = nil
     var heldBurst: MobileStore.HeldBurst? = nil
+    var tint: ChatBubbleTint = .neutral
     var readSignal: OutgoingReadSignal = OutgoingReadSignal()
     let loadOlder: () -> Void
     let answer: (String, ChatLine.Choices, String) -> Bool
@@ -173,6 +174,7 @@ struct ChatTranscriptView: View {
                                      emailDraftConnection: connection,
                                      coalescedTexts: entry.coalescedTexts,
                                      receiptStatus: entry.receipt,
+                                     tint: tint,
                                      choose: { option, choices in answer(option, choices, line.id) })
                                 .equatable()
                                 .accessibilityFocused($focusedLine, equals: line.displayID)
@@ -189,7 +191,7 @@ struct ChatTranscriptView: View {
                     .id(entry.id)
                 }
                 if let heldBurst {
-                    HeldBurstView(burst: heldBurst, sendNow: sendHeldNow, cancel: cancelHeld)
+                    HeldBurstView(burst: heldBurst, tint: tint, sendNow: sendHeldNow, cancel: cancelHeld)
                         .equatable()
                         .id("held-\(heldBurst.id.uuidString)")
                 }

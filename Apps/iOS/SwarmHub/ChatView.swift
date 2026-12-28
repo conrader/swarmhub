@@ -16,6 +16,8 @@ struct ChatView: View {
     @State private var showsVault = false
     @State private var showsModelPicker = false
     @State private var showsActiveHelpers = false
+    @State private var showsServerStatus = false
+    @State private var editing: BotEditorDraft?
     @State private var browserBoxWaiting: BrowserBoxWaitingForPerson?
     @State private var draft = ""
     @State private var lastSyncedDraft = ""
@@ -86,6 +88,9 @@ struct ChatView: View {
     private var currentBot: Bot {
         connection == store.connectionID ? (store.bots.first(where: { $0.id == bot.id }) ?? bot) : bot
     }
+    private var avatar: BotListModel.Avatar {
+        connection == store.connectionID ? store.avatar(of: currentBot) : BotListModel.avatar(nil, botID: bot.id)
+    }
     private var chat: MobileStore.Chat { connection == store.connectionID ? store.chats[bot.id] ?? .init() : .init() }
     private var content: ChatContent { connection == store.connectionID ? store.chatContent(for: bot.id) : .loading }
     private var heldBurst: MobileStore.HeldBurst? { connection == store.connectionID ? store.heldBursts[bot.id] : nil }
@@ -115,6 +120,11 @@ struct ChatView: View {
 
     private var botStaleVaultSession: MobileStore.StaleVaultSession? {
         connection == store.connectionID ? store.staleVaultSession(for: bot) : nil
+    }
+
+    private struct StatusPollKey: Equatable {
+        let active: Bool
+        let connection: UUID
     }
 
     private struct VaultPollKey: Equatable {
@@ -277,6 +287,7 @@ struct ChatView: View {
                                        connection: connection,
                                        draftIsEmpty: draft.isEmpty && pendingPhotos.isEmpty,
                                        heldBurst: heldBurst,
+                                       tint: ChatBubbleTint(avatar: avatar),
                                        readSignal: store.outgoingReadSignal(for: bot, in: connection),
                                        loadOlder: { Task { await store.loadOlder(bot, in: connection) } },
                                        answer: { option, choices, lineID in
@@ -343,6 +354,7 @@ struct ChatView: View {
                 .overlay(alignment: .top) { Divider() }
                 .accessibilityIdentifier("chat.vaultRequestCard")
             }
+            if connection == store.connectionID { ChatBotStand(bot: currentBot, chat: chat) }
             composer
         }
         .onAppear {
@@ -485,25 +497,48 @@ struct ChatView: View {
                 }
             }
         }
-        .navigationTitle(bot.name)
+        .navigationTitle(currentBot.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                ChatHeaderButton(bot: currentBot, avatar: avatar, edit: editBot)
+            }
             ToolbarItemGroup(placement: .primaryAction) {
                 if isBrowserBot {
                     Button { showsBrowserBox = true } label: { Image(systemName: "globe") }
                         .accessibilityLabel("Browser Box")
                         .accessibilityIdentifier("chat.browserBox")
                 }
-                Button { showsRulesPlaybooks = true } label: { Image(systemName: "pin") }
-                    .accessibilityLabel("Rules & Playbooks")
-                Button { showsMission = true } label: { Image(systemName: "flag") }
-                    .accessibilityLabel("Mission")
+                Menu {
+                    Button(L10n.tr("Edit name or avatar"), systemImage: "pencil", action: editBot)
+                        .accessibilityIdentifier("chat.more.edit")
+                    Button(L10n.tr("Model"), systemImage: "cpu") { showsModelPicker = true }
+                        .accessibilityIdentifier("chat.more.model")
+                    Button(L10n.tr("Mission"), systemImage: "flag") { showsMission = true }
+                        .accessibilityIdentifier("chat.more.mission")
+                    Button(L10n.tr("Rules & Playbooks"), systemImage: "pin") { showsRulesPlaybooks = true }
+                        .accessibilityIdentifier("chat.more.rules")
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .accessibilityLabel(L10n.tr("More"))
+                .accessibilityIdentifier("chat.more")
             }
         }
-        .sheet(isPresented: $showsMission) { MissionView(bot: bot, connection: connection) }
-        .sheet(isPresented: $showsRulesPlaybooks) { BotRulesPlaybooksSheet(bot: bot, connection: connection) }
+        .sheet(item: $editing) { MobileBotEditorSheet(draft: $0, connection: connection) }
+        .sheet(isPresented: $showsMission) { MissionView(bot: currentBot, connection: connection) }
+        .sheet(isPresented: $showsRulesPlaybooks) { BotRulesPlaybooksSheet(bot: currentBot, connection: connection) }
         .sheet(isPresented: $showsVault) { MobileVaultSheet(connection: connection) }
         .sheet(isPresented: $showsModelPicker) { MobileModelPickerSheet(bot: currentBot, connection: connection) }
+        .sheet(isPresented: $showsServerStatus) { ChatServerStatusSheet(bot: currentBot, connection: connection) }
+        .task(id: StatusPollKey(active: phase == .active, connection: connection)) {
+            // The chat's own stream carries only this bot's helpers; the counts beside the model are of the whole server.
+            guard phase == .active, connection == store.connectionID else { return }
+            while !Task.isCancelled {
+                await store.refreshPresenceAndHelpers(in: connection, withHelpers: true)
+                try? await Task.sleep(for: ServerStatus.chatRefresh)
+            }
+        }
         .sheet(isPresented: $showsActiveHelpers) { MobileActiveHelpersSheet(bot: currentBot, connection: connection) }
         .task(id: VaultPollKey(active: phase == .active, botID: bot.id, connection: connection)) {
             guard phase == .active, connection == store.connectionID else { return }
@@ -614,6 +649,11 @@ struct ChatView: View {
                 try? await Task.sleep(for: .seconds(3))
             }
         }
+    }
+
+    private func editBot() {
+        guard connection == store.connectionID else { return }
+        editing = BotEditorDraft(editing: currentBot, avatar: avatar)
     }
 
     private func sendDraft() {
@@ -761,8 +801,9 @@ struct ChatView: View {
                     ) {
                         showsModelPicker = true
                     }
-                    Spacer(minLength: 0)
+                    ChatServerStatusButton(bot: currentBot) { showsServerStatus = true }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             if voice.phase.isTranscribing {
                 HStack(spacing: 10) {
@@ -961,9 +1002,11 @@ struct HeldBurstView: View, Equatable {
     let sendNow: (() -> Void)?
     let canCancel: Bool
     let cancel: (() -> Void)?
+    let tint: ChatBubbleTint
 
-    init(burst: MobileStore.HeldBurst, sendNow: (() -> Void)? = nil, cancel: (() -> Void)? = nil) {
+    init(burst: MobileStore.HeldBurst, tint: ChatBubbleTint = .neutral, sendNow: (() -> Void)? = nil, cancel: (() -> Void)? = nil) {
         self.burst = burst
+        self.tint = tint
         self.canSendNow = sendNow != nil
         self.sendNow = sendNow
         self.canCancel = cancel != nil
@@ -972,6 +1015,7 @@ struct HeldBurstView: View, Equatable {
 
     nonisolated static func == (lhs: HeldBurstView, rhs: HeldBurstView) -> Bool {
         lhs.burst == rhs.burst
+            && lhs.tint == rhs.tint
             && lhs.canSendNow == rhs.canSendNow
             && lhs.canCancel == rhs.canCancel
     }
@@ -983,7 +1027,7 @@ struct HeldBurstView: View, Equatable {
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {
             if !burst.attachments.isEmpty {
-                AttachmentThumbnailGrid(attachments: burst.attachments, opacity: 0.65)
+                AttachmentThumbnailGrid(attachments: burst.attachments, opacity: 0.65, tint: tint)
             }
             if !burst.lines.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
@@ -994,8 +1038,8 @@ struct HeldBurstView: View, Equatable {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Color.accentColor.opacity(0.68), in: RoundedRectangle(cornerRadius: 16))
-                .foregroundStyle(.white)
+                .background(tint.fill.opacity(0.68), in: RoundedRectangle(cornerRadius: 16))
+                .foregroundStyle(.primary)
             }
             HStack(spacing: 10) {
                 OutgoingReceiptTicksView(status: .pending).equatable()
@@ -1040,6 +1084,7 @@ struct DayLine: View, Equatable {
 struct AttachmentThumbnailGrid: View, Equatable {
     let attachments: [TaskAttachment]
     var opacity: Double = 1.0
+    var tint: ChatBubbleTint = .neutral
 
     var body: some View {
         HStack(spacing: 6) {
@@ -1056,8 +1101,8 @@ struct AttachmentThumbnailGrid: View, Equatable {
                         .font(.caption)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(Color.accentColor.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
-                        .foregroundStyle(.white)
+                        .background(tint.fill, in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(.primary)
                         .opacity(opacity)
                 }
             }
@@ -1093,6 +1138,8 @@ struct LineView: View, Equatable {
     let emailDraftConnection: UUID?
     let coalescedTexts: [String]
     let receiptStatus: OutgoingReceiptStatus?
+    /// The person's own words lie on a wash of the bot's colour.
+    let tint: ChatBubbleTint
     @State private var showsReview = false
     @State private var localExchangeOpen = false
     let choose: (String, ChatLine.Choices) -> Bool
@@ -1108,6 +1155,7 @@ struct LineView: View, Equatable {
          exchangeOpen: Bool = false, toggleExchange: (() -> Void)? = nil,
          emailDraftSession: SessionRef? = nil, emailDraftConnection: UUID? = nil,
          coalescedTexts: [String] = [], receiptStatus: OutgoingReceiptStatus? = nil,
+         tint: ChatBubbleTint = .neutral,
          choose: @escaping (String, ChatLine.Choices) -> Bool) {
         self.line = line
         self.time = time
@@ -1135,6 +1183,7 @@ struct LineView: View, Equatable {
         self.emailDraftConnection = emailDraftConnection
         self.coalescedTexts = coalescedTexts
         self.receiptStatus = receiptStatus
+        self.tint = tint
         self.choose = choose
     }
 
@@ -1159,6 +1208,7 @@ struct LineView: View, Equatable {
             && lhs.emailDraftConnection == rhs.emailDraftConnection
             && lhs.coalescedTexts == rhs.coalescedTexts
             && lhs.receiptStatus == rhs.receiptStatus
+            && lhs.tint == rhs.tint
     }
 
     static func isVisuallyPending(line: ChatLine, receiptStatus: OutgoingReceiptStatus?) -> Bool {
@@ -1235,9 +1285,9 @@ struct LineView: View, Equatable {
             case .person:
                 let bubbleOpacity: Double = {
                     if let receiptStatus {
-                        return receiptStatus == .pending ? 0.68 : 0.92
+                        return receiptStatus == .pending ? 0.68 : 1
                     }
-                    return line.pending ? 0.55 : 0.92
+                    return line.pending ? 0.55 : 1
                 }()
                 let thumbnailOpacity = Self.attachmentThumbnailOpacity(line: line, receiptStatus: receiptStatus)
                 let chipOpacity = Self.attachmentChipOpacity(line: line, receiptStatus: receiptStatus)
@@ -1247,7 +1297,7 @@ struct LineView: View, Equatable {
                         Text("In reply to “\(answering)”").font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                     }
                     if !line.attachments.isEmpty {
-                        AttachmentThumbnailGrid(attachments: line.attachments, opacity: thumbnailOpacity)
+                        AttachmentThumbnailGrid(attachments: line.attachments, opacity: thumbnailOpacity, tint: tint)
                     }
                     if !visibleAttachmentNames.isEmpty {
                         HStack(spacing: 6) {
@@ -1255,8 +1305,8 @@ struct LineView: View, Equatable {
                                 Label(name, systemImage: "photo")
                                     .font(.caption)
                                     .padding(.horizontal, 10).padding(.vertical, 6)
-                                    .background(Color.accentColor.opacity(chipOpacity), in: RoundedRectangle(cornerRadius: 12))
-                                    .foregroundStyle(.white)
+                                    .background(tint.fill.opacity(chipOpacity), in: RoundedRectangle(cornerRadius: 12))
+                                    .foregroundStyle(.primary)
                             }
                         }
                     }
@@ -1267,13 +1317,13 @@ struct LineView: View, Equatable {
                             }
                         }
                         .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(Color.accentColor.opacity(bubbleOpacity), in: RoundedRectangle(cornerRadius: 16))
-                        .foregroundStyle(.white)
+                        .background(tint.fill.opacity(bubbleOpacity), in: RoundedRectangle(cornerRadius: 16))
+                        .foregroundStyle(.primary)
                     } else if !line.text.isEmpty {
                         Text(line.text).textSelection(.enabled)
                             .padding(.horizontal, 12).padding(.vertical, 8)
-                            .background(Color.accentColor.opacity(bubbleOpacity), in: RoundedRectangle(cornerRadius: 16))
-                            .foregroundStyle(.white)
+                            .background(tint.fill.opacity(bubbleOpacity), in: RoundedRectangle(cornerRadius: 16))
+                            .foregroundStyle(.primary)
                     }
                     // Work that ended without an answer.
                     if let plan = line.plan { MessagePlanView(plan: plan) }
