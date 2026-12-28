@@ -94,7 +94,7 @@ extension AppStore {
     /// The bots already on `server`, as the wizard needs them: one can stay or become the main bot, their names are
     /// taken, and their agent programs need no second bot.
     func setupHerdrBots(on server: HerdrServer) -> [HerdrSetupBot] {
-        herdrBots(on: server).filter { !$0.isDemo && !$0.isReadOnlyArchive }.map { HerdrSetupBot(id: $0.id, name: $0.name, isMain: createsHerdrBots($0), template: herdrTemplate(for: $0), needsFirstConnection: $0.grokSourceID != nil && !herdrConfigured) }
+        herdrBots(on: server).filter { !$0.isDemo && !$0.isReadOnlyArchive }.map { HerdrSetupBot(id: $0.id, name: $0.name, isMain: createsHerdrBots($0), template: herdrTemplate(for: $0), needsFirstConnection: $0.grokSourceID != nil && !herdrConfigured, look: $0.avatarLook) }
     }
 
     /// The wizard's last button, with no network call: saves the server (and the access key Test used, when one was
@@ -158,7 +158,9 @@ extension AppStore {
             for other in herdrBots(on: server) where other.id != mainBot.id { other.canManageBots = false }
             mainBot.canManageBots = true
             for program in more {
-                add(Bot(name: HerdrProgramName.botName(program.name), title: "", persona: Bot.defaultPersona, backend: .herdr), program.template, HerdrModelChoice.recommended, nil)
+                let bot = Bot(name: HerdrProgramName.botName(program.name), title: "", persona: Bot.defaultPersona, backend: .herdr)
+                bot.avatarMark = unusedAvatar(seed: bot.avatarSeed)
+                add(bot, program.template, HerdrModelChoice.recommended, nil)
             }
             removeSampleBots()
             selectedBot = mainBot; selectedGroup = nil; rememberSelection(bot: mainBot)

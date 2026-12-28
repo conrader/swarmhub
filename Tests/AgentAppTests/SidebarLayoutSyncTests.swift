@@ -426,4 +426,30 @@ private final class LayoutServer: @unchecked Sendable {
         await store.syncSidebarLayout(store.herdrServer(for: a))
         #expect(a.avatarName == .robot && a.avatarMark == AvatarMark(shape: "star", colour: "violet") && a.accentColor == "#112233")
     }
+
+    @Test func anImportedBotTakesTheAvatarAnotherMacGaveItAndElseWritesItsOwn() async {
+        let workspace = LayoutServer(), store = makeStore(workspace)
+        let a = Bot(name: "A", backend: .herdr), b = Bot(name: "B", backend: .herdr), c = Bot(name: "C", backend: .herdr)
+        store.bots = [a]
+        let server = store.herdrServer(for: a)
+        await store.syncSidebarLayout(server)
+        // Another Mac gave b a violet star; then this Mac imports b and c, each with an avatar it chose itself.
+        var other = workspace.current.1 ?? [:]
+        var looks = other["bots"] as? [String: Any] ?? [:]
+        looks[key(b)] = ["avatar_name": "faceCoral", "avatar_mark": ["shape": "star", "colour": "violet"]] as [String: Any]
+        other["bots"] = looks
+        workspace.store(other)
+        b.avatarMark = AvatarMark(shape: "cat", colour: "red"); c.avatarMark = AvatarMark(shape: "ghost", colour: "green")
+        store.bots = [a, b, c]
+        store.unsettledAvatars = [b.id, c.id]
+        await store.syncSidebarLayout(server)
+        func mark(_ bot: Bot) -> [String: String]? { ((workspace.current.1?["bots"] as? [String: Any])?[key(bot)] as? [String: Any])?["avatar_mark"] as? [String: String] }
+        #expect(b.avatarMark == AvatarMark(shape: "star", colour: "violet") && mark(b) == ["shape": "star", "colour": "violet"], "not written over")
+        #expect(c.avatarMark == AvatarMark(shape: "ghost", colour: "green") && mark(c) == ["shape": "ghost", "colour": "green"])
+        #expect(store.unsettledAvatars.isEmpty)
+        // From now on a change made here is the person's and wins.
+        b.avatarMark = AvatarMark(shape: "blob", colour: "cyan")
+        await store.syncSidebarLayout(server)
+        #expect(b.avatarMark == AvatarMark(shape: "blob", colour: "cyan") && mark(b) == ["shape": "blob", "colour": "cyan"])
+    }
 }

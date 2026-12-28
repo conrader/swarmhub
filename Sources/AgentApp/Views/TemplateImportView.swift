@@ -75,10 +75,18 @@ struct TemplateImportView: View {
         }.formStyle(.grouped).padding(8)
     }
 
+    /// The avatar the imported bot gets: the template's own, else the one `importTemplate` chooses.
+    @ViewBuilder private func avatar(_ plan: TemplateImportPlan) -> some View {
+        if let name = plan.avatarName { AvatarImage(name: name).frame(width: 46, height: 46).clipShape(Circle()) } else {
+            let mark = store.unusedAvatar(seed: plan.avatarSeed)
+            AvatarMarkView(shape: mark.shape, colour: AvatarColour(rawValue: mark.colour) ?? .gray, size: 46, mode: .still, seed: plan.avatarSeed)
+        }
+    }
+
     private func preview(_ plan: TemplateImportPlan) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack { AvatarImage(name: plan.avatarName).frame(width: 46, height: 46).clipShape(Circle()); VStack(alignment: .leading) { Text(plan.manifest.name).font(.headline); Text(plan.manifest.title).foregroundStyle(.secondary) } }
+                HStack { avatar(plan); VStack(alignment: .leading) { Text(plan.manifest.name).font(.headline); Text(plan.manifest.title).foregroundStyle(.secondary) } }
                 reviewBlock("Instructions", plan.manifest.instructions)
                 ForEach(Array(plan.manifest.memories.enumerated()), id: \.offset) { _, memory in reviewBlock("Memory · \(memory.name)", memory.value) }
                 ForEach(plan.manifest.skills) { skill in reviewBlock("Skill · \(skill.name)", skill.markdown) }

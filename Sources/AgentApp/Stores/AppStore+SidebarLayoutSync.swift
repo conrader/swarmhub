@@ -37,11 +37,30 @@ extension AppStore {
         let next = SidebarLayoutSync.adopt(layout, into: sidebar, ids: ids)
         if next != sidebar { sidebar = next; changed = true }
         for bot in bots {
+            if let look = layout.bots[SidebarLayoutSync.key(bot.id)], apply(look, to: bot) { changed = true }
+        }
+        if changed { save() }
+    }
+
+    /// Whether the look changed anything.
+    private func apply(_ look: ServerSidebarLayout.Look, to bot: Bot) -> Bool {
+        var changed = false
+        let name = look.avatarName.flatMap(BotAvatarName.init(rawValue:)) ?? bot.avatarName
+        if bot.avatarName != name { bot.avatarName = name; changed = true }
+        if bot.avatarMark != look.avatarMark { bot.avatarMark = look.avatarMark; changed = true }
+        if bot.accentColor != look.colour { bot.accentColor = look.colour; changed = true }
+        return changed
+    }
+
+    /// A bot imported from the server gets an avatar here before the server's layout is read. When another Mac already
+    /// gave it one, that one is taken, so this Mac's is not written over it as if the person had changed it.
+    private func settleImportedAvatars(with layout: ServerSidebarLayout?, on server: HerdrServer) {
+        guard !unsettledAvatars.isEmpty, let layout else { return }
+        var changed = false
+        for bot in layoutBots(on: server) where unsettledAvatars.contains(bot.id) {
             guard let look = layout.bots[SidebarLayoutSync.key(bot.id)] else { continue }
-            let name = look.avatarName.flatMap(BotAvatarName.init(rawValue:)) ?? bot.avatarName
-            if bot.avatarName != name { bot.avatarName = name; changed = true }
-            if bot.avatarMark != look.avatarMark { bot.avatarMark = look.avatarMark; changed = true }
-            if bot.accentColor != look.colour { bot.accentColor = look.colour; changed = true }
+            unsettledAvatars.remove(bot.id)
+            if apply(look, to: bot) { changed = true }
         }
         if changed { save() }
     }
@@ -70,6 +89,7 @@ extension AppStore {
                   let revision = object["revision"] as? Int else { return }
             let raw = (object["layout"] as? [String: Any]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
             let stored = SidebarLayoutSync.Stored(revision: revision, layout: raw.flatMap { try? JSONDecoder().decode(ServerSidebarLayout.self, from: $0) })
+            settleImportedAvatars(with: stored.layout, on: server)
             // This Mac's layout over the copy it last synced, so a difference is a change made here, never just
             // what another Mac wrote since.
             let synced = sidebarLayoutSynced(on: server)
@@ -100,6 +120,7 @@ extension AppStore {
             case 200:
                 guard let saved = try? JSONDecoder().decode(StoredAnswer.self, from: answer.data) else { return }
                 setSidebarLayoutSynced(.init(revision: saved.revision, layout: write.0), on: server)
+                unsettledAvatars.subtract(layoutBots(on: server).map(\.id))
                 return
             case 409:
                 continue

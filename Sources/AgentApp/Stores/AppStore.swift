@@ -344,6 +344,9 @@ import AppKit
     var teamSynced: [String: (signature: Int, members: [HerdrClient.TeamMember], at: Date, ok: Bool)] = [:]
     /// Servers whose sidebar layout is being read or written now (`AppStore+SidebarLayoutSync.swift`).
     var sidebarLayoutSyncing: Set<String> = []
+    /// Bots just imported from a server whose avatar this Mac chose itself: one the server's layout has comes first
+    /// (`AppStore+SidebarLayoutSync.swift`).
+    var unsettledAvatars: Set<UUID> = []
     /// The order of the list, and whether its rows may move now.
     let sidebarArranger = SidebarArranger()
     /// Servers without `/api/app/layout`, and when to look again.
@@ -826,7 +829,7 @@ import AppKit
         guard storeRestoreOffer == nil else { return nil }
         let bot = Bot(name: name, title: title, persona: persona, backend: backend, avatarName: avatarName)
         bot.notificationsEnabled = notificationsEnabled
-        avatar.apply(to: bot)
+        if case .unpicked = avatar, avatarName == nil { bot.avatarMark = unusedAvatar(seed: bot.avatarSeed) } else { avatar.apply(to: bot) }
         bot.offersReleaseNotesExample = backend == .herdr
         if backend == .herdr {
             if let template {
@@ -848,6 +851,7 @@ import AppKit
     @discardableResult func importTemplate(_ plan: TemplateImportPlan) -> Bot {
         let manifest = plan.manifest
         let bot = Bot(name: manifest.name, title: manifest.title, description: manifest.description, persona: manifest.instructions, backend: .herdr, avatarName: plan.avatarName)
+        if plan.avatarName == nil { bot.avatarMark = unusedAvatar(seed: plan.avatarSeed) }
         setHerdrServer(theHerdrServer.id, for: bot)
         bots.insert(bot, at: 0); selectedBot = bot; rememberSelection(bot: bot); save(); return bot
     }

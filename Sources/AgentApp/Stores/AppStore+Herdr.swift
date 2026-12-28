@@ -678,6 +678,7 @@ extension AppStore {
         var added: [Bot] = []
         for starter in missingHerdrStarters(starters, on: server) {
             let bot = Bot(name: starter.name, title: starter.title, persona: Bot.defaultPersona, backend: .herdr)
+            bot.avatarMark = unusedAvatar(seed: bot.avatarSeed)
             bots.append(bot); added.append(bot)
             setHerdrServer(server.id, for: bot); setHerdrTemplate(starter.template, for: bot); setHerdrModel(starter.model ?? "", for: bot)
         }
