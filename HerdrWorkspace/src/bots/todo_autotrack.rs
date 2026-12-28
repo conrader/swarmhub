@@ -1514,32 +1514,9 @@ pub(crate) fn strip_boot_todos_section(text: &str) -> String {
 /// whose turn ended without covering it (not cleared by `history::clear_steer_task_status_up_to_on`).
 /// Those typed into an earlier session of this bot, which ended before it answered them, are moved to
 /// this one: nothing else looks at a session that is gone.
-/// Reuses `person_pending` for delivery; idempotent via `bot_state('steer_redelivered:<task_id>')`.
-pub(crate) fn requeue_uncovered_steers_on_ready(
-    ctx: &Ctx<'_>,
-    bot_id: &str,
-    launch_key: Option<&str>,
-) -> rusqlite::Result<usize> {
-    let Some(key) = launch_key else {
-        return Ok(0);
-    };
-    let launch_info: Option<(String, String, i64)> = ctx
-        .db
-        .query_row(
-            "SELECT core_id, address, created_ms FROM journal
-             WHERE launch_key = ?1 AND address IS NOT NULL AND created_ms IS NOT NULL",
-            [key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let Some((core_id, address, created_ms)) = launch_info else {
-        return Ok(0);
-    };
-
-    // Candidate steers that were accepted (or start_not_observed) on this session and were NOT
-    // retired by `clear_steer_task_status_up_to_on` when a covering reply arrived.
-    let mut stmt = ctx.db.prepare_cached(
-        "SELECT j.id, j.text, j.at_ms,
+/// Cross-joined from `task_status` (tiny) into `journal` by primary key so SQLite never inverts the
+/// join order to scan `journal` via `by_kind` on every 2-second desk tick.
+const UNCOVERED_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms,
                 EXISTS (
                     SELECT 1 FROM journal r
                     JOIN journal_reply_boundaries b ON b.reply_id = r.id
@@ -1552,7 +1529,7 @@ pub(crate) fn requeue_uncovered_steers_on_ready(
                       )
                 ) AS has_pre_steer_reply
          FROM task_status ts
-         JOIN journal j ON j.id = ts.task
+         CROSS JOIN journal j ON j.id = ts.task
          WHERE ts.state = 'steer_accepted'
            AND ts.bot = ?5
            AND j.kind = 'task'
@@ -1583,8 +1560,56 @@ pub(crate) fn requeue_uncovered_steers_on_ready(
                      WHERE b.reply_id = r.id AND b.after_id < j.id
                  )
            )
-         ORDER BY j.id ASC",
-    )?;
+         ORDER BY j.id ASC";
+
+const ENDED_SESSION_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms, 1
+             FROM task_status ts
+             CROSS JOIN journal j ON j.id = ts.task
+             CROSS JOIN bots b ON b.id = ts.bot AND b.agent_name = j.agent
+             WHERE ts.state = 'steer_accepted' AND ts.bot = ?1
+               AND j.kind = 'task' AND j.detail = 'steer' AND j.state IN ('sent', 'start_not_observed')
+               AND j.at_ms > ?5 AND trim(coalesce(j.text, '')) != ''
+               AND NOT (j.core_id = ?2 AND j.address = ?3 AND j.created_ms = ?4)
+               AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task = j.id)
+               AND NOT EXISTS (SELECT 1 FROM bot_state s WHERE s.key = 'steer_redelivered:' || j.id)
+               AND NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = j.id)
+               AND NOT EXISTS (SELECT 1 FROM task_reply_receipts tr WHERE tr.task = j.id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM journal r
+                   WHERE r.answers_task = j.id AND r.kind = 'reply' AND r.state = 'received'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM bot_todos t
+                   WHERE t.bot = ts.bot AND t.external_ref = 'journal:' || j.id
+                     AND t.status IN ('done', 'dismissed')
+               )
+             ORDER BY j.id ASC";
+
+/// Candidate steers that were accepted (or start_not_observed) on this session and were NOT
+/// retired by `clear_steer_task_status_up_to_on` when a covering reply arrived.
+/// Reuses `person_pending` for delivery; idempotent via `bot_state('steer_redelivered:<task_id>')`.
+pub(crate) fn requeue_uncovered_steers_on_ready(
+    ctx: &Ctx<'_>,
+    bot_id: &str,
+    launch_key: Option<&str>,
+) -> rusqlite::Result<usize> {
+    let Some(key) = launch_key else {
+        return Ok(0);
+    };
+    let launch_info: Option<(String, String, i64)> = ctx
+        .db
+        .query_row(
+            "SELECT core_id, address, created_ms FROM journal
+             WHERE launch_key = ?1 AND address IS NOT NULL AND created_ms IS NOT NULL",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((core_id, address, created_ms)) = launch_info else {
+        return Ok(0);
+    };
+
+    let mut stmt = ctx.db.prepare_cached(UNCOVERED_STEERS_SQL)?;
     let candidates: Vec<(i64, String, i64, bool)> = stmt
         .query_map(params![core_id, address, created_ms, key, bot_id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -1653,30 +1678,7 @@ fn steers_of_ended_sessions(
         return Ok(Vec::new());
     }
     ctx.db
-        .prepare_cached(
-            "SELECT j.id, j.text, j.at_ms, 1
-             FROM task_status ts
-             JOIN journal j ON j.id = ts.task
-             JOIN bots b ON b.id = ts.bot AND b.agent_name = j.agent
-             WHERE ts.state = 'steer_accepted' AND ts.bot = ?1
-               AND j.kind = 'task' AND j.detail = 'steer' AND j.state IN ('sent', 'start_not_observed')
-               AND j.at_ms > ?5 AND trim(coalesce(j.text, '')) != ''
-               AND NOT (j.core_id = ?2 AND j.address = ?3 AND j.created_ms = ?4)
-               AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task = j.id)
-               AND NOT EXISTS (SELECT 1 FROM bot_state s WHERE s.key = 'steer_redelivered:' || j.id)
-               AND NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = j.id)
-               AND NOT EXISTS (SELECT 1 FROM task_reply_receipts tr WHERE tr.task = j.id)
-               AND NOT EXISTS (
-                   SELECT 1 FROM journal r
-                   WHERE r.answers_task = j.id AND r.kind = 'reply' AND r.state = 'received'
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM bot_todos t
-                   WHERE t.bot = ts.bot AND t.external_ref = 'journal:' || j.id
-                     AND t.status IN ('done', 'dismissed')
-               )
-             ORDER BY j.id ASC",
-        )?
+        .prepare_cached(ENDED_SESSION_STEERS_SQL)?
         .query_map(
             params![bot_id, core_id, address, created_ms, ctx.now.saturating_sub(LOST_STEER_MAX_AGE_MS)],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -3279,5 +3281,52 @@ mod tests {
         rollback_person_task(&db, &bot.id, 401).unwrap();
         let restored_long = todos::one(&db, &bot.id, long_todo).unwrap().unwrap().detail.unwrap();
         assert_eq!(restored_long, long_old, "rollback must restore exact untruncated Polish+emoji detail");
+    }
+
+    #[test]
+    fn steer_recovery_queries_drive_from_task_status_not_journal_by_kind() {
+        let (_root, history) = testing::journal(&["Worker"]);
+        let bot = testing::bot(&history, "Worker");
+        let db = history.db().unwrap();
+
+        let ended_plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {ENDED_SESSION_STEERS_SQL}"))
+            .unwrap()
+            .query_map(params![bot.id, "core", "t1", 1_i64, 0_i64], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            ended_plan.iter().any(|l| l.contains("SEARCH ts USING INDEX")),
+            "steers_of_ended_sessions must drive from task_status: {ended_plan:?}"
+        );
+        assert!(
+            ended_plan.iter().any(|l| l.contains("SEARCH j USING INTEGER PRIMARY KEY")),
+            "steers_of_ended_sessions must look up journal by primary key: {ended_plan:?}"
+        );
+        assert!(
+            !ended_plan.iter().any(|l| l.contains("by_kind")),
+            "steers_of_ended_sessions must never scan journal via by_kind: {ended_plan:?}"
+        );
+
+        let uncovered_plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {UNCOVERED_STEERS_SQL}"))
+            .unwrap()
+            .query_map(params!["core", "t1", 1_i64, "k1", bot.id], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            uncovered_plan.iter().any(|l| l.contains("SEARCH ts USING INDEX")),
+            "requeue_uncovered_steers_on_ready must drive from task_status: {uncovered_plan:?}"
+        );
+        assert!(
+            uncovered_plan.iter().any(|l| l.contains("SEARCH j USING INTEGER PRIMARY KEY")),
+            "requeue_uncovered_steers_on_ready must look up journal by primary key: {uncovered_plan:?}"
+        );
+        assert!(
+            !uncovered_plan.iter().any(|l| l.contains("by_kind")),
+            "requeue_uncovered_steers_on_ready must never scan journal via by_kind: {uncovered_plan:?}"
+        );
     }
 }
