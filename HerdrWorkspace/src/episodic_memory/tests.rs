@@ -548,7 +548,7 @@ async fn spawn_mock_ollama_server(
 
 static EMBED_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
 
-fn embed_test_lock() -> &'static tokio::sync::Mutex<()> {
+pub(super) fn embed_test_lock() -> &'static tokio::sync::Mutex<()> {
     EMBED_TEST_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
@@ -2076,6 +2076,21 @@ fn existing_episodes_survive_upgrade_and_open_handoffs_collapse_before_limit() {
     assert_eq!(db.query_row("SELECT count(*) FROM bot_episodes", [], |r| r.get::<_, i64>(0)).unwrap(), 6);
 }
 
+/// A search answers before its line is in the log.
+pub(super) fn wait_for_events(history: &History, count: i64) {
+    let started = std::time::Instant::now();
+    loop {
+        let stored: i64 = history
+            .read_snapshot(|db| db.query_row("SELECT count(*) FROM bot_episode_search_events", [], |r| r.get(0)))
+            .unwrap();
+        if stored >= count {
+            return;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{stored} of {count} events");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 struct SearchEmbedder(Option<EmbedError>);
 
 impl Embedder for SearchEmbedder {
@@ -2163,6 +2178,7 @@ fn serialized_cli_and_mcp_events_match_the_wire_and_only_log_structured_facts() 
         assert!(!hits.is_empty() && hits.len() < 12);
         assert!(hits[0]["snippet"].as_str().unwrap().contains('🦀'));
         let ids: Vec<_> = hits.iter().map(|h| h["episode_id"].as_i64().unwrap()).collect();
+        wait_for_events(&history, i as i64 + 1);
         let db = history.db().unwrap();
         let mut stmt = db.prepare("SELECT * FROM bot_episode_search_events ORDER BY id DESC LIMIT 1").unwrap();
         assert_eq!(stmt.column_count(), 16);

@@ -59,8 +59,34 @@ pub(crate) struct SearchMeta {
     pub(crate) embed_latency_ms: u64,
     #[serde(skip)]
     pub(crate) warm: bool,
+    #[serde(skip)]
+    pub(crate) stages: Stages,
     pub(crate) vector_coverage: VectorCoverage,
     pub(crate) latency_ms: u64,
+}
+
+/// Where the time of one search went. Each read is split into the wait for a thread and the work itself: the
+/// first points at a server out of threads, the second at a slow disk.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Stages {
+    look: ReadTime,
+    prefetch: ReadTime,
+    embed_ms: u64,
+    rank: ReadTime,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ReadTime {
+    waited_ms: u64,
+    ran_ms: u64,
+}
+
+impl std::fmt::Display for Stages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { look, prefetch, embed_ms, rank } = self;
+        write!(f, "look={}+{}ms prefetch={}+{}ms embed={embed_ms}ms rank={}+{}ms (wait+work, prefetch runs beside embed)",
+            look.waited_ms, look.ran_ms, prefetch.waited_ms, prefetch.ran_ms, rank.waited_ms, rank.ran_ms)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -160,13 +186,12 @@ impl BotVectorIndex {
         })
     }
 
-    /// Replaces the rows of the given episodes. `false`: a vector of another size was added.
+    /// Takes out the rows of the `removed` episodes and adds others. `false`: a vector of another size was added.
     fn patch(&mut self, removed: &[i64], added: &[(i64, Vec<u8>)]) -> bool {
         if added.iter().any(|(_, blob)| blob.len() != self.dim * 2) {
             return false;
         }
-        let gone: std::collections::HashSet<i64> =
-            removed.iter().copied().chain(added.iter().map(|(id, _)| *id)).collect();
+        let gone: std::collections::HashSet<i64> = removed.iter().copied().collect();
         let mut kept = 0;
         for row in 0..self.episode_ids.len() {
             if !gone.contains(&self.episode_ids[row]) {
@@ -180,8 +205,14 @@ impl BotVectorIndex {
         self.episode_ids.truncate(kept);
         self.f16_data.truncate(kept * self.dim);
         for (id, blob) in added {
-            self.episode_ids.push(*id);
-            self.f16_data.extend(blob.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+            let row: Vec<u16> = blob.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            let dup = self.episode_ids.iter().enumerate().any(|(idx, ep)| {
+                *ep == *id && &self.f16_data[idx * self.dim..(idx + 1) * self.dim] == row.as_slice()
+            });
+            if !dup {
+                self.episode_ids.push(*id);
+                self.f16_data.extend(row);
+            }
         }
         true
     }
@@ -359,9 +390,18 @@ pub(crate) fn invalidate_bot_cache(bot_id: &str) {
     }
 }
 
+/// Puts `added` in the place of all rows of the same episodes, and takes the `removed` ones out.
 pub(crate) fn update_bot_cache(bot_id: &str, removed: &[i64], added: &[(i64, Vec<u8>)]) {
+    let gone: Vec<i64> = removed.iter().copied().chain(added.iter().map(|(id, _)| *id)).collect();
     if let Ok(mut cache) = global_vector_cache().lock() {
-        cache.patch(bot_id, removed, added);
+        cache.patch(bot_id, &gone, added);
+    }
+}
+
+/// Adds rows to episodes that keep the ones they have.
+pub(crate) fn extend_bot_cache(bot_id: &str, added: &[(i64, Vec<u8>)]) {
+    if let Ok(mut cache) = global_vector_cache().lock() {
+        cache.patch(bot_id, &[], added);
     }
 }
 
@@ -464,6 +504,15 @@ const SEARCHABLE_SQL: &str = concat!(
            AND e.archived_ms IS NULL AND e.embed_state != 'skipped_secret'
            AND (?3 IS NULL OR e.kind = ?3)
            AND (?4 IS NULL OR e.created_ms >= ?4)");
+
+/// Episodes of the person with no vector of their own words, newest first. The index holds every flag it looks at.
+pub(super) const WITHOUT_OWN_WORDS_SQL: &str = concat!(
+    "SELECT e.id FROM bot_episodes e INDEXED BY bot_episodes_search_meta
+         WHERE e.id < ?1 AND e.archived_ms IS NULL AND e.embed_state = 'embedded'
+           AND ", from_person!(), "
+           AND NOT EXISTS (SELECT 1 FROM bot_episode_chunks c WHERE c.episode_id = e.id AND c.chunk_index = ?2)
+         ORDER BY e.id DESC
+         LIMIT ?3");
 
 const SAID_AFTER_SQL: &str = concat!(
     "SELECT e.id FROM bot_episodes e
@@ -642,6 +691,9 @@ fn keep_strongest(scored: &mut Vec<Scored>, limit: usize) {
 /// A search finds the words of an answer, not the "no, always at once" the person wrote after it. So
 /// for the first hits: when the person decided something about the same matter later, that decision
 /// goes right above the earlier answer. A bot that trusts the first hit then reads what holds now.
+///
+/// Only an episode that the search itself found can move up. What the person says within an hour of an answer
+/// is often about something else, and a decision word in it does not change that.
 fn lift_later_decisions(
     db: &Connection,
     bot_id: &str,
@@ -661,7 +713,8 @@ fn lift_later_decisions(
         }
         let Some(answer) = read_body(db, bot_id, id)? else { continue };
         let mut newest: Option<(i64, i64)> = None;
-        // Said in the conversation soon after the bot's reply, found by the search or not.
+        // Said in the conversation soon after the bot's reply. Every such message counts for what was said
+        // next, also one that the search did not find.
         if answer.contains("\nReply:") || answer.starts_with("Reply:") {
             let after: Vec<i64> = db
                 .prepare_cached(SAID_AFTER_SQL)?
@@ -669,9 +722,9 @@ fn lift_later_decisions(
                 .collect::<rusqlite::Result<_>>()?;
             let mut next = true;
             for later in after {
-                let Some(hit) = load_scored(db, bot_id, later)?.filter(|hit| hit.voice.is_person()) else { continue };
                 let Some(body) = read_body(db, bot_id, later)? else { continue };
-                if ranking::settles(steers::said(&body), &answer, next) {
+                let found = scored.iter().find(|hit| hit.id == later && hit.voice.is_person());
+                if let Some(hit) = found.filter(|_| ranking::settles(steers::said(&body), &answer, next)) {
                     newest = Some((hit.created_ms, later));
                 }
                 next &= !ranking::is_decision(steers::said(&body));
@@ -696,12 +749,7 @@ fn lift_later_decisions(
         match scored.iter_mut().find(|hit| hit.id == later) {
             Some(hit) if hit.score > score => continue,
             Some(hit) => hit.score = above,
-            None => {
-                let Some(mut hit) = load_scored(db, bot_id, later)? else { continue };
-                hit.score = above;
-                hit.evidence = "later_decision";
-                scored.push(hit);
-            }
+            None => continue,
         }
         lifted += 1;
     }
@@ -817,6 +865,30 @@ pub(crate) fn touch_accessed(
     Ok(())
 }
 
+type Read<T> = tokio::task::JoinHandle<rusqlite::Result<(T, ReadTime)>>;
+
+/// Starts `work` on a read-only snapshot from the pool, on a thread that may block. Never the connection behind
+/// `History::db`: a search must not wait for whoever writes.
+fn read<T: Send + 'static>(
+    history: &History,
+    work: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+) -> Read<T> {
+    let (history, asked) = (history.clone(), Instant::now());
+    tokio::task::spawn_blocking(move || {
+        let waited = asked.elapsed();
+        let found = history.read_snapshot(work)?;
+        let ran = asked.elapsed().saturating_sub(waited);
+        Ok((found, ReadTime { waited_ms: waited.as_millis() as u64, ran_ms: ran.as_millis() as u64 }))
+    })
+}
+
+async fn done<T>(read: Read<T>, failed: &str) -> Result<(T, ReadTime), String> {
+    match read.await {
+        Ok(Ok(found)) => Ok(found),
+        _ => Err(failed.to_owned()),
+    }
+}
+
 /// Executes caller-scoped hybrid episodic search for `bot_id`.
 /// Query embedding (when enabled and vectors exist) runs strictly outside SQLite locks;
 /// gracefully degrades to FTS5 BM25 when embedder is unset, disabled, timed out, or unreachable.
@@ -831,25 +903,22 @@ pub(crate) async fn search_for_bot(
     let _fg_guard = ForegroundQueryGuard::enter();
     cmd.validate()?;
 
-    let h_cov = history.clone();
-    let bot_cov = bot_id.to_owned();
-    let coverage = tokio::task::spawn_blocking(move || {
-        h_cov.read_snapshot(|db| vector_coverage_for_bot(db, &bot_cov))
-    })
-    .await
-    .map_err(|_| "Episodic search coverage check failed.".to_owned())?
-    .map_err(|_| "Could not read episodic memory coverage.".to_owned())?;
+    let mut stages = Stages::default();
+    let bot = bot_id.to_owned();
+    let look = read(history, move |db| {
+        db.query_row("SELECT EXISTS(SELECT 1 FROM bot_episode_chunks WHERE bot_id = ?1)", [&bot], |r| r.get::<_, bool>(0))
+    });
+    let (has_vectors, look) = done(look, "Could not read episodic memory coverage.").await?;
+    stages.look = look;
 
     let prefetch = {
-        let (history, bot, cmd) = (history.clone(), bot_id.to_owned(), cmd.clone());
-        let vectors = emb.is_some() && coverage.indexed > 0;
-        tokio::task::spawn_blocking(move || {
-            history.read_snapshot(|db| prefetch_on_db(db, &bot, &cmd, vectors, now_ms))
-        })
+        let (bot, cmd) = (bot_id.to_owned(), cmd.clone());
+        let vectors = emb.is_some() && has_vectors;
+        read(history, move |db| prefetch_on_db(db, &bot, &cmd, vectors, now_ms))
     };
     let mut degraded = Vec::new();
     let mut embed_latency_ms = 0;
-    let query_vec: Option<Vec<f32>> = if let Some(embedder) = emb.filter(|_| coverage.indexed > 0) {
+    let query_vec: Option<Vec<f32>> = if let Some(embedder) = emb.filter(|_| has_vectors) {
         super::embed::warm_if_cold();
         let q = vec![cmd.query.trim().to_owned()];
         let start = Instant::now();
@@ -875,21 +944,26 @@ pub(crate) async fn search_for_bot(
     };
 
     // Only a head start: if it failed, the ranking below reads for itself and reports the error.
-    let (resident, text_arm) = match prefetch.await {
-        Ok(Ok((resident, arm))) => (resident, Some(arm)),
-        _ => (false, None),
+    let (resident, text_arm, counted) = match done(prefetch, "").await {
+        Ok((found, time)) => {
+            stages.prefetch = time;
+            (found.resident, Some(found.text_arm), Some(found.coverage))
+        }
+        Err(_) => (false, None, None),
     };
-    let h_search = history.clone();
     let bot_owned = bot_id.to_owned();
     let cmd_clone = cmd.clone();
-    let (hits, warm) = tokio::task::spawn_blocking(move || {
-        h_search.read_snapshot(|db| {
-            rank_on_db(db, &bot_owned, &cmd_clone, query_vec.as_deref(), text_arm, now_ms)
-        })
-    })
-    .await
-    .map_err(|_| "Episodic search task failed.".to_owned())?
-    .map_err(|_| "Episodic search failed.".to_owned())?;
+    let ranked = read(history, move |db| {
+        let (hits, warm) = rank_on_db(db, &bot_owned, &cmd_clone, query_vec.as_deref(), text_arm, now_ms)?;
+        let coverage = match counted {
+            Some(coverage) => coverage,
+            None => vector_coverage_for_bot(db, &bot_owned)?,
+        };
+        Ok((hits, warm, coverage))
+    });
+    let ((hits, warm, coverage), rank) = done(ranked, "Episodic search failed.").await?;
+    stages.embed_ms = embed_latency_ms;
+    stages.rank = rank;
 
     Ok(SearchResponse {
         hits,
@@ -901,17 +975,25 @@ pub(crate) async fn search_for_bot(
             degraded,
             warm: warm && resident,
             embed_latency_ms,
+            stages,
             vector_coverage: coverage,
             latency_ms: started.elapsed().as_millis() as u64,
         },
     })
 }
 
-/// Reads what ranking needs while the query is being embedded: the text matches, and the vectors into
-/// the cache. Returns whether these were already resident, which is what telemetry calls warm.
+struct Prefetched {
+    /// The vectors were in the cache already, which is what telemetry calls warm.
+    resident: bool,
+    text_arm: Arm,
+    coverage: VectorCoverage,
+}
+
+/// Reads what the answer needs while the query is being embedded: the text matches, the vectors into the
+/// cache, and how many episodes have one.
 fn prefetch_on_db(
     db: &Connection, bot_id: &str, cmd: &SearchCommand, vectors: bool, now_ms: i64,
-) -> rusqlite::Result<(bool, Arm)> {
+) -> rusqlite::Result<Prefetched> {
     let mut resident = false;
     if vectors {
         let dim: i64 = db.query_row(
@@ -920,8 +1002,8 @@ fn prefetch_on_db(
         resident = get_or_load_bot_vectors(db, bot_id, dim.max(0) as usize)?.1;
     }
     let words = ranking::content_words(&tokenize_query(&cmd.query));
-    let arm = lexical_arm(db, bot_id, &words, cmd.kind.as_sql_kind(), since_ms(cmd, now_ms))?;
-    Ok((resident, arm))
+    let text_arm = lexical_arm(db, bot_id, &words, cmd.kind.as_sql_kind(), since_ms(cmd, now_ms))?;
+    Ok(Prefetched { resident, text_arm, coverage: vector_coverage_for_bot(db, bot_id)? })
 }
 
 fn since_ms(cmd: &SearchCommand, now_ms: i64) -> Option<i64> {
@@ -1062,10 +1144,19 @@ mod tests {
         let mut lru = BoundedVectorLru::new(1 << 20);
         lru.put("b".into(), BotVectorIndex { dim: 21, episode_ids: vec![], f16_data: vec![] });
         lru.patch("b", &[], &[row(1, 1), row(1, 2), row(2, 3), row(3, 4)]);
-        lru.patch("b", &[2], &[row(1, 9), row(4, 5)]);
+        lru.patch("b", &[2, 1], &[row(1, 9), row(4, 5)]);
         let index = lru.get_for_dim("b", 21).expect("still resident");
         assert_eq!((index.episode_ids.clone(), lru.total_bytes()), (vec![3, 1, 4], index.byte_size()));
+        // A second row beside the first one: the better of both is the score of the episode.
+        lru.patch("b", &[], &[row(3, 6)]);
+        let index = lru.get_for_dim("b", 21).expect("still resident");
+        assert_eq!(index.episode_ids, [3, 1, 4, 3]);
         let query = vector(6);
+        let dot = |seed| query.iter().zip(vector(seed)).map(|(a, b)| a * b).sum::<f32>();
+        let scores: HashMap<i64, f32> = index.cosine_scores(&query).into_iter().collect();
+        assert!((scores[&3] - dot(4).max(dot(6))).abs() < 1e-3);
+        lru.patch("b", &[3], &[row(3, 4)]);
+        let index = lru.get_for_dim("b", 21).expect("still resident");
         for (id, score) in index.cosine_scores(&query) {
             let seed = match id { 1 => 9, 3 => 4, _ => 5 };
             let exact: f32 = query.iter().zip(vector(seed)).map(|(a, b)| a * b).sum();

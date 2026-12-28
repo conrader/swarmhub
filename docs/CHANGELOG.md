@@ -12,6 +12,9 @@
 - Gives a busy bot the messages you sent meanwhile in one turn, in order, instead of one turn each. Every message keeps its own receipt and gets the answer. Commands, messages with files, replies in a thread and messages for another model still go alone (#todo-7100).
 - Delivers a message sent into a running turn once: if the bot answers it while a second copy waits, that copy is not typed, and no reminder repeats it. A crash while several messages are typed together sends none of them again (#todo-7100).
 - No longer tells a bot that its session ended before it reported back when it already had. A hand-off that is answered, declined or accepted before it is given back is not given back, and a message answered in an earlier session does not start the next one again (#todo-7100).
+- Makes `memory_search` find short instructions and buried decisions. Every short message is stored with what the bot said before it, not only one with a word such as "yes" or "no", and the person's own words get a vector of their own beside a long reply. A later decision moves above an answer only when the search itself found it. The server adds the new vectors to older episodes by itself; `memory repair` adds the missing context to older short messages (#todo-7192).
+- Takes the search log out of the time a bot waits for `memory_search`. Counting the turns of a session read more of the database than the search did. A search that still takes over 2 seconds says in the server's log which step the time went to. The backfill at a start and `memory repair` now write in small steps, and repair waits for its turn instead of ending with an error (#todo-7192).
+- Stores messages sent into a running turn whose delivery was never confirmed, such as one cut off by a server restart. The look for missed messages every ten minutes now covers them (#todo-7192).
 
 ## 0.8.262 (build 294)
 

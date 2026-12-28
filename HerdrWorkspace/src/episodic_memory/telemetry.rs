@@ -1,36 +1,48 @@
-//! Like note_events, record outside read snapshots under one bounded wait.
+//! One line per search, written after the bot has its answer. Nothing here may hold a search up: the count of
+//! turns reads the journal, and the writer can be busy for seconds.
 //! No request, response, launch credential or error string enters the writer.
 use super::search;
-use crate::history::History;
-use rusqlite::{Connection, params};
-use std::time::Duration;
+use crate::history::{self, History};
+use rusqlite::{Connection, TransactionBehavior, params};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
-pub(super) struct Context {
+/// How long one attempt waits for SQLite's write lock, and how many attempts there are.
+const LOCK_WAIT: Duration = Duration::from_millis(250);
+const ATTEMPTS: u64 = 20;
+/// With more events than this waiting for the writer, further ones are dropped.
+const MAX_WAITING: usize = 32;
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+struct Context {
     launch_id: i64,
     turn: Option<i64>,
     ms_since_rotation: Option<i64>,
 }
 
-/// Count sent tasks in the caller's own terminal session. The last natural
-/// rotation belongs to the scoped bot, including when a helper does the search.
-pub(super) fn context(db: &Connection, key: &str, bot_id: &str, now: i64) -> rusqlite::Result<Context> {
-    db.query_row(
-        "SELECT j.id,
-                (SELECT NULLIF(count(*), 0) FROM journal t
+/// Counts sent tasks in the caller's own terminal session. The last natural rotation belongs to the scoped bot,
+/// including when a helper does the search. `journal_session_task_times` leaves the replies and steps of the
+/// session out: reading each of its journal rows cost more than the search itself.
+pub(super) const CONTEXT_SQL: &str = "SELECT j.id,
+                (SELECT NULLIF(count(*), 0) FROM journal t INDEXED BY journal_session_task_times
                   WHERE t.core_id=j.core_id AND t.address=j.address AND t.created_ms=j.created_ms
-                    AND t.kind='task' AND t.state='sent' AND t.id>=j.id),
+                    AND t.at_ms>=j.at_ms AND t.at_ms<=?3
+                    AND t.kind='task' AND t.state!='not_sent' AND t.state='sent' AND t.id>=j.id),
                 ?3 - (SELECT max(at_ms) FROM bot_context_rotations WHERE bot=?2 AND at_ms<=?3)
-           FROM journal j WHERE j.launch_key=?1",
-        params![key, bot_id, now],
-        |r| Ok(Context { launch_id: r.get(0)?, turn: r.get(1)?, ms_since_rotation: r.get(2)? }),
-    )
+           FROM journal j WHERE j.launch_key=?1";
+
+fn context(db: &Connection, key: &str, bot_id: &str, now: i64) -> rusqlite::Result<Context> {
+    db.query_row(CONTEXT_SQL, params![key, bot_id, now],
+        |r| Ok(Context { launch_id: r.get(0)?, turn: r.get(1)?, ms_since_rotation: r.get(2)? }))
 }
 
 pub(super) struct Event {
     pub ts_ms: i64,
     pub bot_id: String,
     pub role: &'static str,
-    pub context: Option<Context>,
     pub mcp: bool,
     pub total_latency_ms: u64,
     pub embed_latency_ms: u64,
@@ -41,8 +53,7 @@ pub(super) struct Event {
     pub fallback_reason: Option<&'static str>,
 }
 
-fn insert(db: &Connection, event: &Event) -> rusqlite::Result<()> {
-    let ctx = event.context.as_ref();
+fn insert(db: &Connection, event: &Event, ctx: Option<&Context>) -> rusqlite::Result<()> {
     db.execute(
         "INSERT INTO bot_episode_search_events
          (ts_ms,bot_id,role,transport,launch_id,turn,ms_since_rotation,total_latency_ms,
@@ -71,16 +82,41 @@ fn insert(db: &Connection, event: &Event) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub(super) async fn record(history: History, event: Event) {
-    let handle = tokio::task::spawn_blocking(move || {
-        if let Ok(mut db) = history.db()
-            && let Ok(tx) = db.transaction()
-        {
-            // Missing telemetry tables on older snapshots must not break LRU updates.
-            let _ = insert(&tx, &event);
-            let _ = search::touch_accessed(&tx, &event.bot_id, &event.hit_ids, event.ts_ms);
-            let _ = tx.commit();
+/// On a connection of its own: waiting for another process under the workspace's writer mutex would make every
+/// other writer of the server wait too.
+fn write(journal: &Path, event: &Event, ctx: Option<&Context>) -> rusqlite::Result<()> {
+    let mut db = history::connect(journal, LOCK_WAIT)?;
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Missing telemetry tables on older snapshots must not break LRU updates.
+    let _ = insert(&tx, event, ctx);
+    let _ = search::touch_accessed(&tx, &event.bot_id, &event.hit_ids, event.ts_ms);
+    tx.commit()
+}
+
+/// Returns at once. The event is written in the background, or dropped when the writer stays busy.
+pub(super) fn record(history: &History, launch_key: String, event: Event) {
+    struct Place;
+    impl Drop for Place {
+        fn drop(&mut self) {
+            WAITING.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    let earlier = WAITING.fetch_add(1, Ordering::AcqRel);
+    let place = Place;
+    if earlier >= MAX_WAITING {
+        return;
+    }
+    let history = history.clone();
+    runtime.spawn_blocking(move || {
+        let _place = place;
+        let ctx = history.read_snapshot(|db| context(db, &launch_key, &event.bot_id, event.ts_ms)).ok();
+        for attempt in 1..=ATTEMPTS {
+            match history::defer_if_busy(write(history.file(), &event, ctx.as_ref())) {
+                Ok(None) => std::thread::sleep(Duration::from_millis((50 * attempt).min(500))),
+                _ => return,
+            }
         }
     });
-    let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
 }

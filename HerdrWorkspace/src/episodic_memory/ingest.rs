@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     bots::{self, Bot, Who},
+    history::History,
     profiles,
     project_notes::secret_scan,
     secret_mask,
@@ -32,7 +33,7 @@ pub(crate) const MAX_ROTATION_CHARS: usize = 5_600;
 const MAX_CONTEXT_CHARS: usize = 600;
 const MAX_TITLE_CHARS: usize = 120;
 const EPISODE_ROW_OVERHEAD_BYTES: usize = 160;
-const CHUNK_ROW_OVERHEAD_BYTES: usize = 96;
+pub(super) const CHUNK_ROW_OVERHEAD_BYTES: usize = 96;
 
 /// Non-turn synthetic reply `detail` markers that must never enter episodic memory.
 const IGNORED_REPLY_DETAILS: &[&str] = &[
@@ -1129,25 +1130,7 @@ pub(crate) fn backfill_recent_days(
     }
 
     // 2. Backfill `rotation_summary` handoffs within lookback window.
-    let rotations: Vec<(i64, String, Option<String>, String, i64)> = {
-        let mut stmt = db.prepare(
-            "SELECT r.launch, r.bot, j.launch_key, r.handoff, r.at_ms
-             FROM bot_context_rotations r
-             LEFT JOIN journal j ON j.id = r.launch
-             WHERE r.handoff IS NOT NULL AND r.at_ms >= ?1
-             ORDER BY r.at_ms ASC",
-        )?;
-        stmt.query_map([cutoff], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let rotations = rotations_since(db, cutoff)?;
     for (launch_id, bot_id, launch_key, handoff, at_ms) in rotations {
         if !target_ids.contains(&bot_id) {
             continue;
@@ -1182,6 +1165,80 @@ pub(crate) fn backfill_recent_days(
     Ok(report)
 }
 
+/// Session, bot, launch key, digest and time.
+type Rotation = (i64, String, Option<String>, String, i64);
+
+fn rotations_since(db: &Connection, cutoff: i64) -> rusqlite::Result<Vec<Rotation>> {
+    db.prepare(
+        "SELECT r.launch, r.bot, j.launch_key, r.handoff, r.at_ms
+         FROM bot_context_rotations r
+         LEFT JOIN journal j ON j.id = r.launch
+         WHERE r.handoff IS NOT NULL AND r.at_ms >= ?1
+         ORDER BY r.at_ms ASC",
+    )?
+    .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+    .collect()
+}
+
+/// How many replies the server stores before it lets other writers in, and for how long it stands back.
+const BACKFILL_STEP: usize = 8;
+const BACKFILL_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// The backfill of `backfill_recent_days` for the running server. That one goes through two weeks of replies on
+/// one connection; under the workspace's writer mutex it kept every delivery waiting until it was done. This one
+/// looks for what is missing on a reader and takes the mutex for a few rows at a time.
+pub(crate) fn backfill_beside_requests(history: &History, now_ms: i64, days: i64) -> rusqlite::Result<usize> {
+    if !super::is_feature_enabled() {
+        return Ok(0);
+    }
+    let cutoff = now_ms.saturating_sub(days.clamp(1, DEFAULT_RETENTION_DAYS).saturating_mul(86_400_000));
+    let (replies, rotations) = history.read_snapshot(|db| {
+        let target_ids: std::collections::HashSet<String> = crate::bots::all(db)?
+            .into_iter()
+            .filter(is_pilot_bot)
+            .map(|b| b.id)
+            .collect();
+        if target_ids.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let replies: Vec<i64> = db.prepare(
+            "SELECT id FROM journal
+             WHERE kind = 'reply' AND state = 'received' AND at_ms >= ?1
+               AND id NOT IN (SELECT source_journal_id FROM bot_episodes WHERE source_journal_id IS NOT NULL)
+             ORDER BY id ASC",
+        )?.query_map([cutoff], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let rotations = rotations_since(db, cutoff)?
+            .into_iter()
+            .filter(|(_, bot, _, _, _)| target_ids.contains(bot))
+            .collect();
+        Ok((replies, rotations))
+    })?;
+    let mut inserted = 0;
+    for step in replies.chunks(BACKFILL_STEP) {
+        if let Ok(db) = history.db() {
+            for &reply in step {
+                inserted += usize::from(matches!(ingest_journal_reply_by_id(&db, reply), Ok(Some(_))));
+            }
+        }
+        std::thread::sleep(BACKFILL_PAUSE);
+    }
+    for (launch, bot, key, handoff, at_ms) in rotations {
+        if let Ok(db) = history.db() {
+            let stored = ingest_rotation_row(&db, launch, &bot, key.as_deref(), &handoff, at_ms, false, DEFAULT_MAX_BOT_STORAGE_BYTES);
+            inserted += usize::from(matches!(stored, Ok(Some(_))));
+        }
+        std::thread::sleep(BACKFILL_PAUSE);
+    }
+    if let Ok(db) = history.db() {
+        prune_expired_episodes(&db, now_ms, DEFAULT_RETENTION_DAYS)?;
+        if inserted > 0 {
+            // A bounded merge. `optimize` rewrites the whole text index in one transaction.
+            let _ = db.execute("INSERT INTO bot_episodes_fts(bot_episodes_fts, rank) VALUES('merge', 100)", []);
+        }
+    }
+    Ok(inserted)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct BotMemoryStatus {
     pub(crate) bot_id: String,
@@ -1191,6 +1248,8 @@ pub(crate) struct BotMemoryStatus {
     pub(crate) episodes_embedded: usize,
     pub(crate) episodes_pending: usize,
     pub(crate) chunks_total: usize,
+    /// Episodes whose words of the person have a vector beside the one of the whole episode.
+    pub(crate) own_words_vectors: usize,
     pub(crate) storage_bytes: usize,
     pub(crate) storage_cap_bytes: usize,
 }
@@ -1216,10 +1275,10 @@ pub(crate) fn status_report(
             [&bot.id],
             |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0), r.get::<_, Option<i64>>(2)?.unwrap_or(0))),
         )?;
-        let chunks: i64 = db.query_row(
-            "SELECT COUNT(*) FROM bot_episode_chunks WHERE bot_id = ?1",
-            [&bot.id],
-            |r| r.get(0),
+        let (chunks, own_words): (i64, i64) = db.query_row(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE chunk_index = ?2) FROM bot_episode_chunks WHERE bot_id = ?1",
+            params![bot.id, embed::OWN_WORDS_CHUNK],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let storage_bytes = bot_storage_bytes(db, &bot.id)?;
         out.push(BotMemoryStatus {
@@ -1230,6 +1289,7 @@ pub(crate) fn status_report(
             episodes_embedded: embedded.max(0) as usize,
             episodes_pending: pending.max(0) as usize,
             chunks_total: chunks.max(0) as usize,
+            own_words_vectors: own_words.max(0) as usize,
             storage_bytes,
             storage_cap_bytes: DEFAULT_MAX_BOT_STORAGE_BYTES,
         });
