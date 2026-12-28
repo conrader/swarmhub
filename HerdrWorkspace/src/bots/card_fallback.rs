@@ -426,7 +426,7 @@ fn declined(words: &[Token], verb: usize) -> Option<usize> {
                 | "only" | "just" | "merely" | "solely"
                 | "is" | "was" | "are" | "were" | "be" | "would" | "will" | "can" | "cannot" | "cant" | "could"
                 | "should" | "may" | "might" | "impossible" | "blocked" | "fails" | "failed"
-        ) && !words[end..].iter().any(|(_, said)| TURNS.contains(&said.as_str()))
+        )
     })
 }
 

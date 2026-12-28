@@ -250,7 +250,7 @@ impl SteerClaim {
         }
         let changed = tx.execute(
             "UPDATE journal SET state='start_not_observed' WHERE id=?1 AND kind='task' AND detail='steer'
-               AND state IN ('unconfirmed','start_not_observed')",
+               AND state IN ('not_sent','unconfirmed','start_not_observed')",
             [self.task],
         )?;
         if changed == 1 {

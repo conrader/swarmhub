@@ -2960,7 +2960,7 @@ fn answered_dispatch(
          JOIN journal j ON j.id=d.task
          WHERE d.launch=?1 AND d.prompt_hash=?2 AND d.conversation=?3
            AND d.dispatched_ms BETWEEN ?4-135000 AND ?4+999 AND d.after_step<?5
-           AND j.kind='task' AND j.state IN ('sent','unconfirmed')
+           AND j.kind='task' AND j.state!='not_sent'
            AND (EXISTS(SELECT 1 FROM journal_reply_links WHERE task_id=d.task)
                 OR EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=d.task)
                 OR EXISTS(SELECT 1 FROM journal WHERE answers_task=d.task))",

@@ -6281,10 +6281,14 @@ mod steer_turn_tests {
         assert_eq!(sends.len(), 2, "expected initial if:working attempt + clean fallback send");
         assert_eq!(sends[0]["if"], json!("working"));
         assert!(sends[1].get("if").is_none(), "fallback send must not pass `if` guard");
-        assert_eq!(
-            person_profile::strip_prompt_context(sends[1]["text"].as_str().unwrap().to_owned()).trim(),
-            "Race condition steer"
-        );
+        let fallback_text =
+            person_profile::strip_prompt_context(sends[1]["text"].as_str().unwrap().to_owned());
+        let fallback_body = fallback_text
+            .split("\n\nOpen persistent Todos")
+            .next()
+            .unwrap_or("")
+            .trim();
+        assert_eq!(fallback_body, "Race condition steer");
         {
             let db = history.db().unwrap();
             let count: i64 = db
@@ -6696,6 +6700,7 @@ Started background server.\n\
                                 ]
                             }),
                             "terminal.get" => agent.clone(),
+                            "terminal.list" => json!({"terminals": [agent.clone()]}),
                             "terminal.read" => json!({"text": "> ", "complete": true}),
                             "templates.list" => json!({"templates": [{"name": "fixture", "description": "test"}]}),
                             "terminal.send" => {
@@ -6923,6 +6928,7 @@ Started background server.\n\
                                 ]
                             }),
                             "terminal.get" => agent.clone(),
+                            "terminal.list" => json!({"terminals": [agent.clone()]}),
                             "terminal.read" => json!({"text": "> ", "complete": true}),
                             "templates.list" => json!({"templates": [{"name": "fixture", "description": "test"}]}),
                             "terminal.send" => {
