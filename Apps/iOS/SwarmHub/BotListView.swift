@@ -144,13 +144,14 @@ struct BotListView: View {
                     Button("Mark as Read", systemImage: "envelope.open") { Task { await store.markRead(bot, in: connection) } }.tint(.blue)
                 }
             }
+            let avatar = row?.avatar ?? store.avatar(of: bot)
             ForEach(snapshot.helperRowsByBot[bot.id] ?? []) { helper in
                 if let session = helper.transcript {
                     NavigationLink(value: BotRoute.helper(session, title: helper.name, connection: connection)) {
-                        HelperRowView(helper: helper).equatable()
+                        HelperRowView(helper: helper, botID: bot.id, avatar: avatar).equatable()
                     }
                 } else {
-                    HelperRowView(helper: helper).equatable()
+                    HelperRowView(helper: helper, botID: bot.id, avatar: avatar).equatable()
                 }
             }
         }
@@ -329,25 +330,52 @@ struct ActivityLabel: View {
     }
 }
 
-/// A helper under its bot: indented, with its state and model.
+/// A helper under its bot: indented, with the bot's small face, the helper's state round it, and its model.
 struct HelperRowView: View, Equatable {
     let helper: HelperRow
+    let botID: String
+    let avatar: BotListModel.Avatar
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: "terminal").font(.caption).foregroundStyle(.secondary).frame(width: 18)
+            HelperBotMark(botID: botID, avatar: avatar, mark: helper.mark).frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
                 Text(helper.name).font(.subheadline).lineLimit(1)
-                HStack(spacing: 4) {
-                    if helper.working { Circle().fill(.green).frame(width: 6, height: 6) }
-                    Text([helper.state, helper.model].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(helper.working ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary)).lineLimit(1)
-                }
+                Text([helper.state, helper.model].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(helper.working ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary)).lineLimit(1)
             }
         }
         .padding(.leading, 52 + CGFloat(helper.depth) * 14)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Helper \(helper.name), \(helper.state)\(helper.model.isEmpty ? "" : ", \(helper.model)")")
+    }
+}
+
+extension HelperMark {
+    /// The phone's own colours for the same words (`ActivityLabel`).
+    var colour: Color {
+        switch self {
+        case .working, .answered: .green
+        case .needsYou: .orange
+        case .failed: .red
+        case .ended, .idle: .secondary
+        }
+    }
+}
+
+/// The Mac's `HelperBotAvatar`: the bot's face, small and still, with the helper's ring or badge.
+struct HelperBotMark: View {
+    let botID: String
+    let avatar: BotListModel.Avatar
+    let mark: HelperMark
+    var size: CGFloat = 16
+    @ObservedObject private var activity = PhoneAvatarActivity.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        BotMark(botID: botID, avatar: avatar, size: size, motion: .still, pose: mark.pose)
+            .modifier(HelperMarkFrame(mark: mark, size: size, colour: mark.colour,
+                                      turn: HelperMark.turn(preference: .byContext, reduceMotion: reduceMotion || activity.lowPower, canMove: activity.active)))
     }
 }
 
@@ -363,6 +391,8 @@ struct BotMark: View {
     var size: CGFloat = 40
     /// Answering, waiting at a question or approval, or running code: what the Mac counts as working in its sidebar.
     var working = false
+    var motion: AvatarMotionContext = .list
+    var pose: AvatarPose = .resting
     @ObservedObject private var activity = PhoneAvatarActivity.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var celebrating = false
@@ -370,12 +400,12 @@ struct BotMark: View {
     private var still: Bool { reduceMotion || activity.lowPower }
 
     var body: some View {
-        let mode = AvatarMotion.mode(look: avatar.look, context: .list, isWorking: working, isHovered: false, reduceMotion: still,
+        let mode = AvatarMotion.mode(look: avatar.look, context: motion, isWorking: working, isHovered: false, reduceMotion: still,
                                      preference: .byContext, isCelebrating: celebrating, canIdle: activity.active)
         Group {
             switch avatar.look {
             case .mark(let shape, let colour):
-                AvatarMarkView(shape: shape, colour: colour, size: size, mode: mode, seed: avatar.seed, facing: .sidebar, context: .list)
+                AvatarMarkView(shape: shape, colour: colour, size: size, mode: mode, seed: avatar.seed, facing: .sidebar, context: motion, pose: pose)
             case .classic(let name):
                 PhoneClassicAvatar(name: name)
                     .modifier(ClassicAvatarFrame(size: size, accent: AvatarLook.accent(avatar.accent),

@@ -78,6 +78,16 @@ private func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000
     #expect(rows.map(\.model) == ["gpt-6", "Sonnet 5.5", ""])
     #expect(rows[0].transcript == nil && rows[1].transcript == SessionRef(core: "c", address: "t2", createdMs: at - 60_000))
     #expect(rows[0].working && rows[1].working && !rows[2].working)
+    #expect(rows.map(\.mark) == [.working, .working, .answered], "the ring or badge on the bot's small face")
+}
+
+@MainActor @Test func aHelpersRowIsDrawnAgainWhenItsBotsLookOrItsStateChanges() {
+    func helper(_ mark: HelperMark) -> HelperRow { HelperRow(id: "h", name: "Fix CI", state: "", model: "", mark: mark, depth: 0, transcript: nil) }
+    let face = BotListModel.avatar(nil, botID: "j"), other = BotListModel.Avatar(look: .mark(shape: "blob", colour: .red), seed: "j", accent: nil)
+    let row = HelperRowView(helper: helper(.working), botID: "j", avatar: face)
+    #expect(row == HelperRowView(helper: helper(.working), botID: "j", avatar: face))
+    #expect(row != HelperRowView(helper: helper(.working), botID: "j", avatar: other))
+    #expect(row != HelperRowView(helper: helper(.answered), botID: "j", avatar: face))
 }
 
 @Test func listTimesAreTheClockTodayThenTheWeekdayThenTheDate() {
