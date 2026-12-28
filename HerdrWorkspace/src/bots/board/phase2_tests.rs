@@ -876,7 +876,7 @@ fn layout_177_with_entries_is_upgraded_and_keeps_its_rows() {
     drop(history);
     let history = History::open_at(&path).unwrap();
     let version: i64 = history.db().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, latest);
+    assert_eq!(version, latest as i64);
     let trigger = inbound_trigger(&history, "Sorter", "Inbound");
     at(&history, T0, |ctx| save_mode(ctx, "main-id", Mode::Beside));
     let fleet = Fleet { _dir: dir, history, trigger };
