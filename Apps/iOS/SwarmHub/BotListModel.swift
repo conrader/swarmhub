@@ -277,20 +277,21 @@ enum BotListModel {
 
     /// The newest question card of a loaded conversation; nil before one is loaded.
     @MainActor static func question(in chat: MobileStore.Chat?) -> Question? {
-        guard let chat, let newest = chat.lines.last else { return nil }
+        guard let chat, !chat.lines.isEmpty else { return nil }
+        let newestAtMs = chat.lines.map(\.atMs).filter { $0 > 0 }.max() ?? 0
         let card = chat.lines.last { $0.choices != nil }
-        return Question(open: card.map { chat.choiceState(for: $0.id).isInteractive } ?? false, atMs: newest.atMs)
+        return Question(open: card.map { chat.choiceState(for: $0.id).isInteractive } ?? false, atMs: newestAtMs)
     }
 
     /// The conversation the phone has read decides while it is as new as the server's newest line. After that a task
-    /// closes the question, and a reply that ends in a question card opens one.
+    /// closes the question, and a reply that ends in a question card opens one (while a plain reply closes a prior one).
     static func asksQuestion(_ bot: Bot, known: Question?) -> Bool {
         guard let last = bot.last else { return known?.open == true }
         if let known, known.atMs >= last.atMs { return known.open }
         guard last.kind != "task" else { return false }
         if last.kind == "reply" {
             let lines = Transcript.lines(from: HistoryPage.Item(id: 0, kind: last.kind, state: last.state, text: last.text, atMs: last.atMs))
-            if lines.last?.choices != nil { return true }
+            return lines.last?.choices != nil
         }
         return known?.open == true
     }

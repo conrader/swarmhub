@@ -625,7 +625,7 @@ import SwiftUI
         if let active = activeRefresh, active.connection == connection, !active.lightweight {
             await active.task.value
             // A full refresh leaves the helpers out while a chat is open.
-            guard withHelpers, isChatOpen, !Task.isCancelled else { return }
+            guard withHelpers, isChatOpen, connection == connectionID, !Task.isCancelled else { return }
         }
         func current() -> Bool { connection == connectionID && !Task.isCancelled }
         let wsGeneration = workspaceGeneration

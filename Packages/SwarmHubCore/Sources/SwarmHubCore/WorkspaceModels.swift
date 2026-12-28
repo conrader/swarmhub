@@ -93,8 +93,9 @@ public struct BotSummary: Codable, Sendable, Identifiable, Equatable {
 
         private enum CodingKeys: String, CodingKey { case sinceMs = "since_ms" }
 
-        /// Since when the bot is stuck there; nil while the window is newer than `stuckAfter`.
+        /// Since when the bot is stuck there; nil while the window is newer than `stuckAfter` or unset.
         public func stuckSince(now: Date) -> Date? {
+            guard sinceMs > 1_000_000_000_000 else { return nil }
             let since = Date(timeIntervalSince1970: Double(sinceMs) / 1000)
             return now.timeIntervalSince(since) >= Self.stuckAfter ? since : nil
         }

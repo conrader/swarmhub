@@ -95,7 +95,7 @@ struct ChatServerStatusButton: View {
                 Text(verbatim: "\(used)%")
             }
             if let load { Text(verbatim: used == nil ? load : "· " + load) }
-            if let counts { Text(verbatim: "· " + counts) }
+            if let counts { Text(verbatim: (used == nil && load == nil) ? counts : "· " + counts) }
         }
         .lineLimit(1).fixedSize()
     }
@@ -129,8 +129,9 @@ struct ChatServerStatusSheet: View {
                         if let memory = display.memoryLine { LabeledContent(L10n.tr("Memory"), value: memory) }
                     }
                     Section(L10n.tr("Working now")) {
+                        let agentIndex = AgentIndex(workspace: store.workspace)
                         Text(display.workingLine ?? L10n.tr("Not read yet")).foregroundStyle(.secondary)
-                        ForEach(store.bots.filter(works)) { workingRow($0) }
+                        ForEach(store.bots.filter { works($0, in: agentIndex) }) { workingRow($0) }
                     }
                 }
             }
@@ -142,8 +143,8 @@ struct ChatServerStatusSheet: View {
         .accessibilityIdentifier("chat.serverStatusSheet")
     }
 
-    private func works(_ bot: Bot) -> Bool {
-        store.activity(of: bot) == .working || store.helperRows(of: bot).contains(where: \.working)
+    private func works(_ bot: Bot, in index: AgentIndex) -> Bool {
+        index.liveAgent(of: bot)?.isInTurn == true || store.helperRows(of: bot).contains(where: \.working)
     }
 
     private func workingRow(_ bot: Bot) -> some View {

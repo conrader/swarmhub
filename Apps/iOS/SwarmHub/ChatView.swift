@@ -514,7 +514,7 @@ struct ChatView: View {
         .sheet(isPresented: $showsServerStatus) { ChatServerStatusSheet(bot: currentBot, connection: connection) }
         .task(id: StatusPollKey(active: phase == .active, connection: connection)) {
             // The chat's own stream carries only this bot's helpers; the counts beside the model are of the whole server.
-            guard phase == .active else { return }
+            guard phase == .active, connection == store.connectionID else { return }
             while !Task.isCancelled {
                 await store.refreshPresenceAndHelpers(in: connection, withHelpers: true)
                 try? await Task.sleep(for: ServerStatus.chatRefresh)
