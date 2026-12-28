@@ -386,11 +386,11 @@ test("AccessUnitAssembler caches SPS+PPS, prepends to every IDR, and groups mult
   assert.deepEqual(aus[3].data, Buffer.concat([SC4, P2]));
 });
 
-test("buildFfmpegArgs matches the pinned 60fps libx264 zerolatency pipeline", () => {
+test("buildFfmpegArgs matches the pinned 20fps libx264 zerolatency pipeline", () => {
   const args = buildFfmpegArgs();
   assert.deepEqual(args, [
     "-f", "x11grab",
-    "-framerate", "60",
+    "-framerate", "20",
     "-video_size", "1280x800",
     "-i", ":1.0",
     "-c:v", "libx264",
@@ -399,13 +399,21 @@ test("buildFfmpegArgs matches the pinned 60fps libx264 zerolatency pipeline", ()
     "-profile:v", "main",
     "-pix_fmt", "yuv420p",
     "-bf", "0",
-    "-g", "120",
+    "-g", "40",
     "-b:v", "4M",
     "-maxrate", "6M",
     "-bufsize", "1M",
     "-f", "h264",
     "pipe:1",
   ]);
+});
+
+test("buildFfmpegArgs keeps a keyframe every two seconds at any frame rate", () => {
+  for (const fps of [15, 20, 60]) {
+    const args = buildFfmpegArgs({ fps });
+    assert.equal(args[args.indexOf("-framerate") + 1], String(fps));
+    assert.equal(args[args.indexOf("-g") + 1], String(fps * 2));
+  }
 });
 
 test("DOOR_IP mismatch rejects connections immediately without starting encoder", async (t) => {
@@ -469,7 +477,7 @@ test("view :5903 drops input frames while control :5904 relays to RFB 3.8 withou
   assert.deepEqual(JSON.parse(viewMeta.payload.toString("utf8")), {
     width: 1280,
     height: 800,
-    fps: 60,
+    fps: 20,
     codec: "h264",
     control: false,
   });
@@ -479,7 +487,7 @@ test("view :5903 drops input frames while control :5904 relays to RFB 3.8 withou
   assert.deepEqual(JSON.parse(ctrlMeta.payload.toString("utf8")), {
     width: 1280,
     height: 800,
-    fps: 60,
+    fps: 20,
     codec: "h264",
     control: true,
   });

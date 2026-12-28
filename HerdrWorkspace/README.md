@@ -197,6 +197,14 @@ To exercise the script in Chromium, set `SWARMHUB_E2E_CHROMIUM` to the browser
 executable and run `node --test browser-box/test/cookie-dismiss.test.mjs` from
 `HerdrWorkspace`.
 
+### Browser Box CPU limit
+
+A box leaves 0.5 CPU headroom for Docker on smaller VMs (`1.5` CPUs on a 2-CPU
+VM, `3.5` on a 4-CPU host, capped at `4` on larger servers). Put
+`SWARMHUB_BROWSER_CPUS=3` (0.5 to 4) in the service's environment to override
+that. A box never gets more than the Docker daemon has. The limit applies from
+the next start of a box.
+
 **Recovering a TCP, SSH, or Docker TLS binding.** Use the exact last
 `swarmhub-herdr` executable known to work with that workspace and daemon.
 Preserve its path and SHA-256 digest before upgrading. An executable with the
