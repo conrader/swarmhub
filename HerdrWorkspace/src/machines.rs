@@ -736,6 +736,8 @@ async fn add(State(w): State<Workspace>, body: Bytes) -> Response {
         if let Some(name) = &wanted.name {
             arguments.extend(words(&["--name", name]));
         }
+        // `hc` talks to Core itself, past the count in `Core::rpc`.
+        core::calls().record("hc machine add");
         let ran = match run(hc, arguments, vec![("HC_SOCKET", socket)], ADD_TIMEOUT).await {
             Ok(ran) => ran,
             Err(Trouble::Slow(limit)) => {
