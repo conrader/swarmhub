@@ -1863,6 +1863,7 @@ impl Drop for Reader<'_> {
 fn open_reader(file: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_millis(100))?;
+    let _ = db.pragma_update(None, "cache_size", -8_000);
     Ok(db)
 }
 

@@ -711,12 +711,15 @@ fn lift_later_decisions(
     Ok(())
 }
 
+const VECTOR_COVERAGE_SQL: &str =
+    "SELECT (SELECT COUNT(*) FROM bot_episodes INDEXED BY idx_bot_episodes_bot_time WHERE bot_id = ?1 AND archived_ms IS NULL),
+            (SELECT COUNT(DISTINCT episode_id) FROM bot_episode_chunks WHERE bot_id = ?1)";
+
 fn vector_coverage_for_bot(db: &Connection, bot_id: &str) -> rusqlite::Result<VectorCoverage> {
-    // Both counts come from indexes alone. Reading every row for its state took over 400 ms when
-    // the pages were not in memory.
+    // Both counts come from covering indexes alone. Without `INDEXED BY`, SQLite can choose
+    // `bot_episodes_sizes`, which does not cover `archived_ms IS NULL` and reads every episode row.
     let (total, indexed): (i64, i64) = db.query_row(
-        "SELECT (SELECT COUNT(*) FROM bot_episodes WHERE bot_id = ?1 AND archived_ms IS NULL),
-                (SELECT COUNT(DISTINCT episode_id) FROM bot_episode_chunks WHERE bot_id = ?1)",
+        VECTOR_COVERAGE_SQL,
         [bot_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -1227,6 +1230,18 @@ mod tests {
             .query_map(params!["bot-oskar", 0_i64, 1_i64], |r| r.get(3)).expect("plan rows")
             .collect::<rusqlite::Result<_>>().expect("collect plan");
         assert!(plan.iter().any(|line| line.contains("idx_bot_episodes_bot_time (bot_id=? AND created_ms>? AND created_ms<?)")), "{plan:?}");
+
+        let cov_plan: Vec<String> = db.prepare(&format!("EXPLAIN QUERY PLAN {VECTOR_COVERAGE_SQL}")).expect("plan")
+            .query_map(params!["bot-oskar"], |r| r.get(3)).expect("plan rows")
+            .collect::<rusqlite::Result<_>>().expect("collect plan");
+        assert!(
+            cov_plan.iter().any(|line| line.contains("COVERING INDEX idx_bot_episodes_bot_time (bot_id=?)") || line.contains("INDEX idx_bot_episodes_bot_time (bot_id=?)")),
+            "coverage query must use idx_bot_episodes_bot_time, not bot_episodes_sizes: {cov_plan:?}"
+        );
+        assert!(
+            !cov_plan.iter().any(|line| line.contains("bot_episodes_sizes")),
+            "coverage query must not scan bot_episodes_sizes: {cov_plan:?}"
+        );
     }
 
     #[test]
