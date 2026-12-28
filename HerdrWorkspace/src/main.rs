@@ -138,6 +138,7 @@ mod vault;
 mod voice;
 mod warm;
 mod webdav;
+mod whatsapp_accounts;
 mod whatsapp_bridge;
 mod whatsapp_integration;
 
