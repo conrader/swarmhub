@@ -7205,13 +7205,13 @@ mod tests {
         let m = f.mission("Worker");
         assert_eq!(last_cycle_ms(&f.history.db().unwrap(), m.id).unwrap(), None);
         assert_eq!(m.consecutive_low_value, 1);
-        assert_eq!(m.backoff_until_ms, Some(t_report + 12 * HOUR));
+        assert_eq!(m.backoff_until_ms, Some(t_report + 8 * HOUR));
         assert_eq!(m.updated_ms, t_report);
 
         // Pre-existing arrival at `t_pre < t_report` must NOT wipe the newly-set backoff!
         assert_eq!(f.at(t_report + 5 * MINUTE, reset_backoff_for_new_deltas), 0);
         assert_eq!(f.mission("Worker").consecutive_low_value, 1);
-        assert_eq!(f.mission("Worker").backoff_until_ms, Some(t_report + 12 * HOUR));
+        assert_eq!(f.mission("Worker").backoff_until_ms, Some(t_report + 8 * HOUR));
 
         // `rate_by_chief` must update `mission.updated_ms = ctx.now` and advance backoff watermark.
         let t_rate = t_report + 20 * MINUTE;
@@ -7220,7 +7220,7 @@ mod tests {
         let m_rated = f.mission("Worker");
         assert_eq!(m_rated.updated_ms, t_rate);
         assert_eq!(m_rated.consecutive_low_value, 2);
-        assert_eq!(m_rated.backoff_until_ms, Some(t_rate + 24 * HOUR));
+        assert_eq!(m_rated.backoff_until_ms, Some(t_rate + 12 * HOUR));
 
         // Now a genuinely NEW arrival AFTER `t_rate`.
         let t_fresh = t_rate + 10 * MINUTE;
