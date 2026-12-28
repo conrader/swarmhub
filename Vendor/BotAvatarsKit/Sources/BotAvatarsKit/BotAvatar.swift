@@ -209,6 +209,18 @@ struct BotAvatarProps: Equatable {
     var reaction: Int // TORVLI: native tap signal.
 }
 
+// TORVLI: (l) set by the transition of a view that is on its way out.
+private struct BotAvatarLeavesKey: EnvironmentKey { static let defaultValue = false }
+
+public extension EnvironmentValues {
+    /// The view around the avatar is being removed. `onDisappear` comes only when the removal has ended; an avatar that
+    /// is an AppKit view takes its picture away as soon as this is true.
+    var botAvatarLeaves: Bool {
+        get { self[BotAvatarLeavesKey.self] }
+        set { self[BotAvatarLeavesKey.self] = newValue }
+    }
+}
+
 #if !canImport(UIKit)
 // Pure AppKit NSView leaf for live avatars on macOS: zero child NSHostingView, zero SwiftUI ViewGraph,
 // zero needsLayout propagation on BotAvatarClock ticks (display-only via CALayer / NSView.draw).
@@ -216,9 +228,13 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
     let model: BotAvatarModel
     let props: BotAvatarProps
     let applyRevision: Int
+    @Environment(\.botAvatarLeaves) private var leaves
 
     final class BotAvatarNSView: NSView {
         weak var model: BotAvatarModel?
+        private var onScreen = false
+        // TORVLI: (l)
+        var leaves = false { didSet { if leaves != oldValue { updateVisibility() } } }
         var props: BotAvatarProps
         var applyRevision: Int
 
@@ -257,6 +273,9 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
         }
 
         func attach(to model: BotAvatarModel?) {
+            // TORVLI: (l) one avatar has one picture: a view that SwiftUI still holds for it gives way.
+            if let former = model?.host as? BotAvatarNSView, former !== self { former.show(false) }
+            model?.host = self
             model?.shouldAnimate = { [weak self] in
                 guard let self, let window = self.window, window.isVisible, !window.isMiniaturized,
                       !self.isHiddenOrHasHiddenAncestor, !self.visibleRect.isEmpty else { return false }
@@ -272,9 +291,27 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
             show(model?.isOnScreen ?? false)
         }
 
+        // TORVLI: (l) SwiftUI may make the next view before it dismantles this one. The model then answers to that one,
+        // and its callbacks must stay.
+        func detach() {
+            if let model, model.host === self {
+                model.shouldAnimate = nil
+                model.onTickDisplay = nil
+                model.onScreenChange = nil
+                model.host = nil
+            }
+            model = nil
+        }
+
         // TORVLI: (k) the layer keeps its last picture until the next draw, and an avatar that has left asks for none.
         // While SwiftUI still holds this view (a row that left a lazy list), a whole face stood there without its row.
         func show(_ shown: Bool) {
+            onScreen = shown
+            updateVisibility()
+        }
+
+        private func updateVisibility() {
+            let shown = onScreen && !leaves
             guard isHidden == shown else { return }
             isHidden = !shown
             if shown { needsDisplay = true }
@@ -301,15 +338,16 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> BotAvatarNSView {
-        BotAvatarNSView(model: model, props: props, applyRevision: applyRevision)
+        let view = BotAvatarNSView(model: model, props: props, applyRevision: applyRevision)
+        view.leaves = leaves
+        return view
     }
 
     func updateNSView(_ view: BotAvatarNSView, context: Context) {
-        if view.model !== model || view.props != props || view.applyRevision != applyRevision {
-            if view.model !== model {
-                view.model?.shouldAnimate = nil
-                view.model?.onTickDisplay = nil
-                view.model?.onScreenChange = nil
+        view.leaves = leaves // TORVLI: (l)
+        if view.model !== model || model.host !== view || view.props != props || view.applyRevision != applyRevision {
+            if view.model !== model || model.host !== view {
+                view.detach()
                 view.model = model
                 view.attach(to: model)
             }
@@ -320,10 +358,7 @@ private struct BotAvatarCanvasHost: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ view: BotAvatarNSView, coordinator: ()) {
-        view.model?.shouldAnimate = nil
-        view.model?.onTickDisplay = nil
-        view.model?.onScreenChange = nil
-        view.model = nil
+        view.detach() // TORVLI: (l)
         view.show(false) // TORVLI: (k)
     }
 }
@@ -378,6 +413,8 @@ final class BotAvatarModel {
     // TORVLI: (k) whether SwiftUI shows this avatar; the AppKit view that draws it follows.
     private(set) var isOnScreen = true
     var onScreenChange: ((Bool) -> Void)?
+    // TORVLI: (l) the one view that draws this avatar and set the callbacks above.
+    weak var host: AnyObject?
     // TORVLI: (h) lock-protected draw snapshot so rendersAsynchronously: true never races with main-thread apply/tick.
     private let drawLock = NSLock()
     private var hasDrawState = false

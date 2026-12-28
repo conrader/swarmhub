@@ -141,8 +141,18 @@ struct RowTravel: ViewModifier {
             // the effect, and with one id both would stand at the same top: the helpers over the bot's own row.
             VStack(alignment: .leading, spacing: 0) { content }
                 .matchedGeometryEffect(id: Self.key(id, place: place, reduceMotion: reduceMotion), in: namespace, properties: .position, anchor: .top)
-                .transition(reduceMotion ? AnyTransition.opacity.animation(Motion.fade.animation) : AnyTransition.opacity)
+                .transition(reduceMotion ? AnyTransition(RowFade()).animation(Motion.fade.animation) : AnyTransition(RowFade()))
         }
+    }
+}
+
+/// A row that comes or goes fades. Its moving face is an AppKit view, which SwiftUI may hold until the fade has ended, at
+/// the place the row had; so the face goes when the row begins to leave, and comes back if the row does (#todo-7178).
+struct RowFade: Transition {
+    func body(content: Content, phase: TransitionPhase) -> some View {
+        content.opacity(phase.isIdentity ? 1 : 0)
+            // Only ever switched on: a row that stays inside a group that leaves must not switch it off again.
+            .transformEnvironment(\.botAvatarLeaves) { if phase == .didDisappear { $0 = true } }
     }
 }
 

@@ -80,7 +80,7 @@ private struct SidebarPlannedList: View, Equatable {
                     // Half of the next card shows, so that nobody misses it.
                     ScrollView { cards(waiting) }.frame(height: (CGFloat(limit) + 0.5) * 92)
                 }
-            }.padding(.horizontal, SidebarMetrics.listInset).transition(.opacity)
+            }.padding(.horizontal, SidebarMetrics.listInset).transition(RowFade())
         }
     }
 

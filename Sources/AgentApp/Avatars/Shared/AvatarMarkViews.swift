@@ -3,7 +3,9 @@ import SwiftUI
 @preconcurrency import BotAvatarsKit
 
 /// One mark in one of two layers: an app-owned still drawing, or the kit's live view while it idles or works.
-/// Both come from the same body, colour and size; switching cross-fades for 0.2 s (none under Reduce Motion).
+/// Both come from the same body, colour and size; on the phone switching cross-fades for 0.2 s
+/// (none under Reduce Motion). On the Mac the live view is an AppKit view, and a fade keeps the outgoing one where the row
+/// stood while the row moves on, a second face beside the first (#todo-7178). There one takes the other's place at once.
 struct AvatarMarkView: View {
     let shape: String; let colour: AvatarColour; let size: CGFloat; let mode: AvatarMotionMode; let seed: String
     var facing: AvatarFacing = .forward; var context: AvatarMotionContext = .focus; var calm = false
@@ -23,15 +25,27 @@ struct AvatarMarkView: View {
         let facing = pose.facing(facing)
         ZStack {
             if mode == .still {
-                AvatarStillMark(type: type, colourHex: hex, size: size, facing: facing, asleep: pose == .asleep).equatable().transition(.opacity)
+                AvatarStillMark(type: type, colourHex: hex, size: size, facing: facing, asleep: pose == .asleep).equatable().transition(Self.swap)
             } else {
                 AvatarLiveMark(type: type, colourHex: hex, size: size, seed: AvatarKitMap.kitSeed(seed),
-                               facing: facing, playback: AvatarMotion.playback(mode: mode, context: context, calm: calm, isSelected: isSelected, hops: hops), gazeTarget: gazeTarget).equatable().transition(.opacity)
+                               facing: facing, playback: AvatarMotion.playback(mode: mode, context: context, calm: calm, isSelected: isSelected, hops: hops), gazeTarget: gazeTarget).equatable().transition(Self.swap)
             }
         }
         .frame(width: size, height: size)
+        #if os(macOS)
+        // Without an animation of its own for the switch; the group still travels with the row's.
+        .animation(nil, value: mode)
+        .geometryGroup()
+        #else
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: mode)
+        #endif
     }
+
+    #if os(macOS)
+    private static let swap = AnyTransition.identity
+    #else
+    private static let swap = AnyTransition.opacity
+    #endif
 }
 
 /// The still layer: the kit's public renderer drawn once at its rest pose, in a canvas `BOT_AVATAR_OVERSCAN`× the size

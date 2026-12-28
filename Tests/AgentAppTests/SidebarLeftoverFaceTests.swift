@@ -115,4 +115,56 @@ import Testing
             try check(["Oskar", "Cinemax"])
         }
     }
+
+    // MARK: While SwiftUI still holds the view (#todo-7178)
+
+    @Observable final class Sidebar { var ids = [1, 2, 3]; var mode = AvatarMotionMode.working; var top: CGFloat = 0 }
+
+    /// Rows as the list has them: the mark with its two layers, in a row that travels.
+    private struct TravellingFaces: View {
+        let scene: Sidebar
+        @Namespace private var travel
+        var body: some View {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    Color.clear.frame(height: scene.top)
+                    ForEach(scene.ids, id: \.self) { id in
+                        AvatarMarkView(shape: "hex", colour: .gray, size: SidebarMetrics.mark, mode: scene.mode, seed: "\(id)", context: .list)
+                            .frame(height: SidebarMetrics.rowHeight)
+                            .modifier(RowTravel(id: UUID(uuidString: "00000000-0000-0000-0000-00000000000\(id)")!, place: .working, namespace: travel))
+                    }
+                }
+            }.frame(width: 264, height: 276)
+        }
+    }
+
+    /// Far longer than a test waits, so that a face that is gone did not wait for the end of the fade.
+    private static let endless = Animation.linear(duration: 120)
+
+    @Test func aFaceGoesWhenItsRowBeginsToLeaveAndNotWhenTheFadeEnds() async throws {
+        let fixture = ServerFixture { _ in (404, [:]) }, scene = Sidebar()
+        fixture.store.launchWorkEnabled = false
+        try await withMountedBlock(TravellingFaces(scene: scene), fixture: fixture, size: .init(width: 264, height: 276)) { host in
+            try await waitUntil(timeout: .seconds(5)) { shown(in: host).count == 3 }
+            withAnimation(Self.endless) { scene.ids = [1, 3] }
+            try await waitUntil(timeout: .seconds(5)) { shown(in: host).count == 2 }
+            withAnimation(.easeOut(duration: 0.1)) { scene.ids = [1, 2, 3] }
+            try await waitUntil(timeout: .seconds(5)) { shown(in: host).count == 3 }
+        }
+    }
+
+    /// The window goes to the back and comes to the front again while the rows move: every mark changes its layer.
+    @Test func aMarkThatChangesItsLayerWhileItsRowMovesLeavesNoSecondFace() async throws {
+        let fixture = ServerFixture { _ in (404, [:]) }, scene = Sidebar()
+        fixture.store.launchWorkEnabled = false
+        try await withMountedBlock(TravellingFaces(scene: scene), fixture: fixture, size: .init(width: 264, height: 276)) { host in
+            try await waitUntil(timeout: .seconds(5)) { shown(in: host).count == 3 }
+            withAnimation(Self.endless) { scene.mode = .still; scene.top = 26 }
+            try await waitUntil(timeout: .seconds(5)) { shown(in: host).isEmpty }
+            withAnimation(Self.endless) { scene.mode = .idle; scene.top = 0 }
+            try await waitUntil(timeout: .seconds(5)) { shown(in: host).count == 3 }
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(shown(in: host).count == 3, "one face for each row")
+        }
+    }
 }
