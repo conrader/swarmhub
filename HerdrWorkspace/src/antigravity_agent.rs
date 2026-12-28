@@ -2190,6 +2190,28 @@ impl Dispatch {
     }
 }
 
+/// How long a send that Core lost track of may take to show up in the transcript, and between two looks.
+const LATE_INPUT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const LATE_INPUT_LOOK: std::time::Duration = std::time::Duration::from_millis(200);
+
+impl Dispatch {
+    /// `observed`, for a send whose outcome Core could not tell. Waits a moment for the input, but only in a
+    /// conversation that already had steps to read before the send: a first turn has no transcript to wait for.
+    pub(crate) async fn observed_late(&self, history: &history::History) -> bool {
+        let waits = self.after_step.is_some_and(|step| step >= 0);
+        let until = tokio::time::Instant::now() + LATE_INPUT_WAIT;
+        loop {
+            if self.observed(history) {
+                return true;
+            }
+            if !waits || tokio::time::Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(LATE_INPUT_LOOK).await;
+        }
+    }
+}
+
 /// Lightweight, DB-free transcript acceptance probe owned by the `agy_acp` sole writer
 /// (`dispatch::structured::serve`). Proves that `agy acp --stdio` has received and durably
 /// committed this exact `session/prompt` turn as a complete `USER_INPUT` record
@@ -4688,6 +4710,83 @@ mod tests {
                 .unwrap(),
             "sent"
         );
+    }
+
+    #[tokio::test]
+    async fn handover_chunks_are_confirmed_by_the_transcript_when_core_loses_the_send() {
+        let (tmp, db, _, first, file) = dispatch_fixture();
+        let key = first.launch.clone();
+        let agent: crate::core::Terminal = serde_json::from_value(
+            json!({"address":"t1","state":"live","created_ms":1,"name":"handoff-fa6a20e50ab8"}),
+        )
+        .unwrap();
+        let append = |line: &str| {
+            fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(line.as_bytes()).unwrap();
+        };
+        let mut step = 4;
+        let mut chunks = Vec::new();
+        for part in 2..=4 {
+            let prompt = format!("The attached files continue the same conversation (message {part} of 4).");
+            let history::MessageAdmission::New(chunk, _) = db
+                .start_message("core", &agent, &prompt, None, false, &[], None)
+                .await
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected a new message");
+            };
+            let probe = Dispatch::begin_at(&db, &key, Some(chunk), &prompt, tmp.path().to_owned()).unwrap();
+            assert_eq!(probe.after_step, Some(step));
+            append(&input_line(&prompt, step + 1, probe.at_ms));
+            // Core typed the chunk, then its answer was lost.
+            let outcome =
+                crate::warm::settle_lost_send(&db, Some(&probe), crate::core::Failure::Uncertain).await;
+            assert_eq!(crate::finish_task(&db, chunk, outcome).unwrap().started, Some(true));
+            let reply = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+                "step_index":step + 2,"content":format!("Summary {part}")});
+            append(&format!("{reply}\n"));
+            step += 2;
+            chunks.push(chunk);
+        }
+        let log = Transcript::read(&file, STEPS_READ_LIMIT).unwrap().unwrap();
+        recover_replies(db.file(), &key, CONVERSATION, &file, &log).unwrap();
+        let conn = db.db().unwrap();
+        for (part, chunk) in (2..=4).zip(chunks) {
+            let saved: (String, Option<String>, String) = conn
+                .query_row(
+                    "SELECT t.state, t.task_origin, r.text FROM journal t
+                     JOIN task_reply_receipts l ON l.task=t.id JOIN journal r ON r.id=l.reply WHERE t.id=?",
+                    [chunk],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(saved, ("sent".into(), None, format!("Summary {part}")));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_send_stays_unconfirmed_without_its_exact_input() {
+        let (_tmp, db, task, probe, file) = dispatch_fixture();
+        fs::write(&file, input_line("Another prompt", 5, probe.at_ms)).unwrap();
+        let outcome =
+            crate::warm::settle_lost_send(&db, Some(&probe), crate::core::Failure::Uncertain).await;
+        assert!(matches!(outcome, Err(crate::core::Failure::Uncertain)));
+        // A refusal says that nothing was typed, whatever the transcript holds.
+        fs::write(&file, input_line("Audit", 5, probe.at_ms)).unwrap();
+        let refused = crate::core::Failure::Rejected("blocked".into(), "Needs input".into());
+        assert!(matches!(
+            crate::warm::settle_lost_send(&db, Some(&probe), refused).await,
+            Err(crate::core::Failure::Rejected(..))
+        ));
+        // Without a transcript there is nothing to go by.
+        let lost = crate::warm::settle_lost_send(&db, None, crate::core::Failure::Uncertain).await;
+        assert!(crate::finish_task(&db, task, lost).is_err());
+        let state: String = db
+            .db()
+            .unwrap()
+            .query_row("SELECT state FROM journal WHERE id=?", [task], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "unconfirmed");
     }
 
     #[test]

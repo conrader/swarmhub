@@ -693,6 +693,24 @@ fn allow_recovery_write(
     has_input || (has_probe && !observed)
 }
 
+/// What a failed send comes to. Core can lose its answer after it typed the text (a timeout, a session that is
+/// ended meanwhile). Antigravity's transcript then still shows whether the agent took it. Anything else stays the
+/// error it was: the text is never typed a second time on a guess.
+pub(crate) async fn settle_lost_send(
+    history: &History,
+    probe: Option<&crate::antigravity_agent::Dispatch>,
+    error: Failure,
+) -> Result<Delivery, Failure> {
+    let uncertain = matches!(crate::delivery_failure(&error).0, crate::history::State::Unconfirmed);
+    if uncertain
+        && let Some(probe) = probe
+        && probe.observed_late(history).await
+    {
+        return Ok(Delivery { started: Some(true), ..Delivery::default() });
+    }
+    Err(error)
+}
+
 async fn send_prompt(
     w: &Workspace,
     agent: &Terminal,
@@ -806,8 +824,17 @@ async fn send_prompt(
             {
                 sleep(LOOK).await;
             }
-            // Not typed, or not known to be: the next task carries the instructions again.
-            Err(error) => return Err(error),
+            Err(error) => {
+                let settled = settle_lost_send(&w.history, probe.as_ref(), error).await;
+                // Not typed, or not known to be: the next task carries the instructions again.
+                if settled.is_ok() {
+                    if let Some(launch) = warm_launch {
+                        let _ = mark(&w.history, launch, "delivered_ms");
+                    }
+                    shown.delivered(&w.history);
+                }
+                return settled;
+            }
         }
     }
 }

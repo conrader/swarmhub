@@ -58,12 +58,27 @@ extension HerdrClient {
         var summary = ""
         for (index, files) in rounds.enumerated() {
             try Task.checkCancellation()
-            let turn = try await deliver(Self.summaryPrompt(part: index + 1, of: rounds.count), name: name, template: template, model: model, files: files)
+            let turn = try await deliverRound(Self.summaryPrompt(part: index + 1, of: rounds.count), name: name, template: template, model: model, files: files)
             summary = try await reply(to: turn)
         }
         let text = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw Failure.silent }
         return text
+    }
+
+    /// Delivers one set of files under an ID of its own. A busy server can take longer to stage and type them than
+    /// the app waits for its answer, and goes on after the app stopped waiting. With the ID the same message can be
+    /// asked for again without being typed twice (`sendPreparedMessage`), and what the server saved about it settles
+    /// a delivery that is still unclear then. Without it the agent was ended while the server was still typing, and
+    /// the remaining files were never sent.
+    private func deliverRound(_ text: String, name: String, template: String?, model: String?, files: [TaskFile]) async throws -> Turn {
+        let messageID = UUID().uuidString
+        do {
+            return try await deliver(text, name: name, template: template, model: model, files: files, clientMessageID: messageID)
+        } catch let lost as IdempotentDeliveryUnconfirmed {
+            guard case .accepted(let turn) = try await reconcileDelivery(name: name, botID: nil, clientMessageID: messageID) else { throw lost }
+            return turn
+        }
     }
 
     /// Ends every running agent of exactly this name. For one-off agents only: never by the id ending `liveAgent`

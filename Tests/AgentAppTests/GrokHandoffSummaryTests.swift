@@ -35,6 +35,38 @@ private func permissions(_ url: URL) throws -> Int? {
     #expect(refusing.sent.isEmpty && refusing.liveNames.isEmpty)
 }
 
+/// A server under load took longer over the second of four messages than the app waits for an answer. The app ended
+/// the agent, and the last two messages were never sent.
+@Test(arguments: [1, 3]) func aLostAnswerToOneMessageDoesNotDropTheFilesAfterIt(lostAnswers: Int) async throws {
+    let name = HerdrClient.compactorName(for: UUID())
+    let bridge = HandoffBridge()
+    bridge.messageIdempotency = true
+    bridge.lostMessageAnswers = lostAnswers
+    bridge.answers = { task in task.contains("message 4 of 4") ? "The complete summary." : "A summary so far." }
+    let files = (1...16).map { HerdrClient.TaskFile(name: "older-part-\($0).md", mime: "text/markdown", data: Data("part \($0)".utf8)) }
+    let summary = try await bridge.client().summarise(files, name: name, template: nil, model: nil, limit: .seconds(600))
+    #expect(summary == "The complete summary.")
+    let sent = bridge.sent
+    try #require(sent.map(\.route) == ["launch-with-files", "message-with-files", "message-with-files", "message-with-files", "end"], "each message is typed once")
+    for part in 2...4 { #expect(sent[part - 1].text.contains("message \(part) of 4") && sent[part - 1].files.count == 4) }
+    #expect(bridge.liveNames.isEmpty)
+}
+
+/// Neither the app nor the server knows whether the message arrived: the summary fails, and the agent is ended.
+@Test func aMessageNobodyCanConfirmFailsTheSummary() async throws {
+    let name = HerdrClient.compactorName(for: UUID())
+    let bridge = HandoffBridge()
+    bridge.messageIdempotency = true
+    bridge.lostMessageAnswers = 3
+    bridge.lostMessageState = "unconfirmed"
+    bridge.answers = { task in task.contains("message 2 of 2") ? nil : "A first summary." }
+    let files = (1...5).map { HerdrClient.TaskFile(name: "older-part-\($0).md", mime: "text/markdown", data: Data("part \($0)".utf8)) }
+    await #expect(throws: HerdrClient.IdempotentDeliveryUnconfirmed.self) {
+        try await bridge.client().summarise(files, name: name, template: nil, model: nil, limit: .seconds(600))
+    }
+    #expect(bridge.sent.map(\.route) == ["launch-with-files", "message-with-files", "end"] && bridge.liveNames.isEmpty)
+}
+
 @Test func theOneOffAgentIsNeverTakenForABotsAgent() throws {
     let id = UUID()
     let compactor = HerdrClient.compactorName(for: id), bot = HerdrBackend.agentName(botName: "Ada", botID: id)
