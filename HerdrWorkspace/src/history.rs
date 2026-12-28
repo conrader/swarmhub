@@ -2449,6 +2449,7 @@ pub(crate) fn migrate(
          CREATE INDEX IF NOT EXISTS bot_outbox_by_message ON bot_outbox(message, id) WHERE message IS NOT NULL;",
     )?;
     db.execute_batch(POLL_INDEXES)?;
+    db.execute_batch(crate::episodic_memory::INDEXES)?;
     Ok(())
 }
 

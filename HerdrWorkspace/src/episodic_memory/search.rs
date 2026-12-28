@@ -1,17 +1,17 @@
 //! Caller-scoped hybrid retrieval (`memory_search`) combining FTS5 BM25 + `bge-m3` cosine
-//! similarity via RRF + 14-day recency decay, backed by a bounded `<= 32 MiB` global `f16` LRU
+//! similarity (`ranking`) + 14-day recency decay, backed by a bounded `<= 32 MiB` global `f16` LRU
 //! vector cache (guaranteeing persistent RSS delta `<= +40 MiB` and zero cross-bot leakage).
 
 use super::{
     CONFLICT_RULE, DEFAULT_VECTOR_CACHE_MAX_BYTES, SearchCommand, embed::ForegroundQueryGuard,
-    handoff::Handoff, ingest,
+    handoff::Handoff, ingest, ranking::{self, Arm, Voice}, steers,
 };
 use crate::{
     history::History,
     project_notes::embedder::Embedder,
 };
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -19,13 +19,28 @@ use std::{
     time::Instant,
 };
 
-const RRF_K: f64 = 60.0;
-const WEIGHT_FTS: f64 = 1.15;
-const WEIGHT_VEC: f64 = 1.0;
 const RECENCY_FLOOR: f64 = 0.35;
 const RECENCY_WEIGHT: f64 = 0.65;
 const RECENCY_HALF_LIFE_DAYS: f64 = 14.0;
 const MS_PER_DAY: f64 = 86_400_000.0;
+
+/// How far down each method looks for the person's own messages.
+const ARM_DEPTH: usize = 1_000;
+const MIN_SIMILARITY: f32 = 0.15;
+/// Nearly as close as the closest episode.
+const NEAR_SIMILARITY: f32 = 0.15;
+/// Share of the best BM25 value that still counts as a strong text match.
+const NEAR_BM25: f64 = 0.4;
+/// Scored episodes that are read in full to fill the answer.
+const MAX_READ: usize = 60;
+
+/// How many of the first hits are checked for a later decision, and how many decisions may move up.
+const ANSWERS_CHECKED: usize = 3;
+const MAX_LIFTED: usize = 2;
+/// What the person says within this time after an answer can be about it without naming it.
+const REACTION_MS: i64 = 60 * 60_000;
+/// A later decision among the hits must be at least this strong next to the earlier answer.
+const LIFT_FROM: f64 = 0.6;
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct VectorCoverage {
@@ -111,15 +126,7 @@ impl BotVectorIndex {
             });
         }
         let dim_sql = expected_dim.map(|d| d as i64);
-        let mut stmt = db.prepare_cached(
-            "SELECT c.episode_id, c.dim, c.vector
-             FROM bot_episode_chunks c
-             JOIN bot_episodes e ON e.id = c.episode_id
-             WHERE c.bot_id = ?1 AND e.bot_id = ?1
-               AND e.archived_ms IS NULL AND e.embed_state != 'skipped_secret'
-               AND (?2 IS NULL OR c.dim = ?2)
-             ORDER BY c.episode_id ASC, c.chunk_index ASC",
-        )?;
+        let mut stmt = db.prepare_cached(LOAD_VECTORS_SQL)?;
         let rows = stmt.query_map(params![bot_id, dim_sql], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -417,17 +424,53 @@ pub(crate) fn tokenize_query(query: &str) -> Vec<String> {
     deduped
 }
 
-pub(crate) const RUN_FTS_ARM_SQL: &str = "SELECT e.id
+// `archived_ms` and `embed_state` lie behind the body in a row, on overflow pages. Looking at them for
+// each matching row read the text of nearly every episode of every bot, twice for each search. The
+// index `bot_episodes_search_meta` (`super::INDEXES`) holds all that these three queries need; SQLite
+// prefers the row itself for a lookup by id, so they name the index.
+
+/// Whether the person started it. A launch from before `task_origin` has none but knows its task.
+macro_rules! from_person {
+    () => {
+        "(e.kind = 'turn_pair' AND (e.task_origin IS 'user' OR (e.task_origin IS NULL AND e.source_task_id IS NOT NULL)))"
+    };
+}
+
+pub(crate) const RUN_FTS_ARM_SQL: &str = concat!(
+    "SELECT e.id, ", from_person!(), ", bm25(bot_episodes_fts, 0.0, 2.0, 1.0) AS strength
          FROM bot_episodes_fts f
-         CROSS JOIN bot_episodes e ON e.id = f.rowid
+         CROSS JOIN bot_episodes e INDEXED BY bot_episodes_search_meta ON e.id = f.rowid
          WHERE bot_episodes_fts MATCH ?1
            AND e.bot_id = ?2
            AND e.archived_ms IS NULL
            AND e.embed_state != 'skipped_secret'
            AND (?3 IS NULL OR e.kind = ?3)
            AND (?4 IS NULL OR e.created_ms >= ?4)
-         ORDER BY bm25(bot_episodes_fts, 0.0, 2.0, 1.0) ASC, e.created_ms DESC
-         LIMIT ?5";
+         ORDER BY strength ASC, e.created_ms DESC
+         LIMIT ?5");
+
+const LOAD_VECTORS_SQL: &str = "SELECT c.episode_id, c.dim, c.vector
+         FROM bot_episode_chunks c
+         CROSS JOIN bot_episodes e INDEXED BY bot_episodes_search_meta ON e.id = c.episode_id
+         WHERE c.bot_id = ?1 AND e.bot_id = ?1
+           AND e.archived_ms IS NULL AND e.embed_state != 'skipped_secret'
+           AND (?2 IS NULL OR c.dim = ?2)
+         ORDER BY c.episode_id ASC, c.chunk_index ASC";
+
+const SEARCHABLE_SQL: &str = concat!(
+    "SELECT ", from_person!(), "
+         FROM bot_episodes e INDEXED BY bot_episodes_search_meta
+         WHERE e.id = ?1 AND e.bot_id = ?2
+           AND e.archived_ms IS NULL AND e.embed_state != 'skipped_secret'
+           AND (?3 IS NULL OR e.kind = ?3)
+           AND (?4 IS NULL OR e.created_ms >= ?4)");
+
+const SAID_AFTER_SQL: &str = concat!(
+    "SELECT e.id FROM bot_episodes e
+         WHERE e.bot_id = ?1 AND e.archived_ms IS NULL AND e.created_ms > ?2 AND e.created_ms <= ?3
+           AND ", from_person!(), "
+         ORDER BY e.created_ms ASC, e.id ASC
+         LIMIT 4");
 
 pub(crate) fn fts_match_expr(tokens: &[String], joiner: &str) -> Option<String> {
     if tokens.is_empty() {
@@ -447,6 +490,9 @@ pub(crate) fn fts_match_expr(tokens: &[String], joiner: &str) -> Option<String> 
     Some(parts.join(joiner))
 }
 
+/// One text match: the episode, whether it is from the person, and its BM25 value (lower is better).
+type TextHit = (i64, bool, f64);
+
 fn run_fts_arm(
     db: &Connection,
     bot_id: &str,
@@ -454,99 +500,215 @@ fn run_fts_arm(
     kind_sql: Option<&str>,
     since_ms: Option<i64>,
     cap: usize,
-) -> rusqlite::Result<Vec<i64>> {
+) -> rusqlite::Result<Vec<TextHit>> {
     // CROSS JOIN forces SQLite (bundled with ENABLE_STAT4 and no sqlite_stat1/stat4 on
-    // bot_episodes) to scan bot_episodes_fts ONCE as the outer loop and probe bot_episodes
-    // by INTEGER PRIMARY KEY (`rowid=?`), preventing join-order inversion.
+    // bot_episodes) to scan bot_episodes_fts ONCE as the outer loop and look each episode up
+    // by its id, preventing join-order inversion.
     let mut stmt = db.prepare_cached(RUN_FTS_ARM_SQL)?;
     let rows = stmt
         .query_map(
             params![fts_expr, bot_id, kind_sql, since_ms, cap as i64],
-            |r| r.get::<_, i64>(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
-fn lexical_candidates(
+/// Text matches: episodes with every word first, then those with some of them.
+fn lexical_arm(
     db: &Connection,
     bot_id: &str,
-    tokens: &[String],
+    words: &[String],
     kind_sql: Option<&str>,
     since_ms: Option<i64>,
-    cap: usize,
-) -> rusqlite::Result<Vec<i64>> {
-    let mut out = Vec::new();
+) -> rusqlite::Result<Arm> {
+    let mut found: Vec<TextHit> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    if let Some(and_expr) = fts_match_expr(tokens, " AND ") {
-        for id in run_fts_arm(db, bot_id, &and_expr, kind_sql, since_ms, cap)? {
-            if seen.insert(id) {
-                out.push(id);
+    let joiners: &[&str] = if words.len() >= 2 { &[" AND ", " OR "] } else { &[" AND "] };
+    for joiner in joiners {
+        let Some(expr) = fts_match_expr(words, joiner) else { break };
+        for hit in run_fts_arm(db, bot_id, &expr, kind_sql, since_ms, ARM_DEPTH)? {
+            if seen.insert(hit.0) {
+                found.push(hit);
             }
         }
     }
-    if tokens.len() >= 2
-        && out.len() < cap
-        && let Some(or_expr) = fts_match_expr(tokens, " OR ")
-    {
-        for id in run_fts_arm(db, bot_id, &or_expr, kind_sql, since_ms, cap)? {
-            if seen.insert(id) {
-                out.push(id);
-                if out.len() >= cap {
-                    break;
-                }
-            }
-        }
-    }
-    Ok(out)
+    let best = found.iter().map(|hit| hit.2).fold(0.0, f64::min);
+    Ok(Arm::from_rows(found.into_iter().map(|(id, person, strength)| (id, person, strength <= best * NEAR_BM25))))
 }
 
+/// Episodes by meaning, without those the filters leave out.
+fn vector_arm(
+    db: &Connection,
+    bot_id: &str,
+    scores: &[(i64, f32)],
+    kind_sql: Option<&str>,
+    since_ms: Option<i64>,
+) -> rusqlite::Result<Arm> {
+    let best = scores.first().map_or(0.0, |(_, similarity)| *similarity);
+    let mut stmt = db.prepare_cached(SEARCHABLE_SQL)?;
+    let mut found = Vec::new();
+    for &(id, similarity) in scores.iter().take_while(|(_, similarity)| *similarity > MIN_SIMILARITY) {
+        let person: Option<bool> =
+            stmt.query_row(params![id, bot_id, kind_sql, since_ms], |r| r.get(0)).optional()?;
+        if let Some(person) = person {
+            found.push((id, person, similarity >= best - NEAR_SIMILARITY));
+        }
+        if found.len() >= ARM_DEPTH {
+            break;
+        }
+    }
+    Ok(Arm::from_rows(found))
+}
+
+/// What ranking needs of an episode: all of it lies in front of the body.
 #[derive(Debug, Clone)]
-struct EpisodeRecord {
+struct Scored {
     id: i64,
     kind: String,
     source_journal_id: Option<i64>,
     task_origin: Option<String>,
     created_ms: i64,
     title: String,
-    body: String,
+    voice: Voice,
+    score: f64,
+    /// Among the first hits of one method.
+    strong: bool,
+    evidence: &'static str,
 }
 
-fn load_episodes_for_bot(
-    db: &Connection,
-    bot_id: &str,
-    ids: &[i64],
-    kind_sql: Option<&str>,
-    since_ms: Option<i64>,
-) -> rusqlite::Result<HashMap<i64, EpisodeRecord>> {
-    let mut map = HashMap::new();
-    let mut stmt = db.prepare_cached(
-        "SELECT id, kind, source_journal_id, task_origin, created_ms, title, body
-         FROM bot_episodes
-         WHERE id = ?1 AND bot_id = ?2
-           AND archived_ms IS NULL AND embed_state != 'skipped_secret'
-           AND (?3 IS NULL OR kind = ?3)
-           AND (?4 IS NULL OR created_ms >= ?4)",
-    )?;
-    for &id in ids {
-        if let Some(rec) = stmt
-            .query_row(params![id, bot_id, kind_sql, since_ms], |r| {
-                Ok(EpisodeRecord {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    source_journal_id: r.get(2)?,
-                    task_origin: r.get(3)?,
-                    created_ms: r.get(4)?,
-                    title: r.get(5)?,
-                    body: r.get(6)?,
-                })
-            })
-            .ok()
-        {
-            map.insert(id, rec);
+fn load_scored(db: &Connection, bot_id: &str, id: i64) -> rusqlite::Result<Option<Scored>> {
+    db.prepare_cached(
+        "SELECT kind, source_journal_id, source_task_id, task_origin, created_ms, title
+         FROM bot_episodes WHERE id = ?1 AND bot_id = ?2",
+    )?
+    .query_row(params![id, bot_id], |r| {
+        let kind: String = r.get(0)?;
+        let source: Option<i64> = r.get(1)?;
+        let task: Option<i64> = r.get(2)?;
+        let task_origin: Option<String> = r.get(3)?;
+        let title: String = r.get(5)?;
+        let own = source.is_some() && source == task;
+        let voice = Voice::of(&kind, task_origin.as_deref(), own, task.is_some(), &title);
+        Ok(Scored {
+            id, kind, source_journal_id: source, task_origin, created_ms: r.get(4)?, title, voice,
+            score: 0.0, strong: false, evidence: "",
+        })
+    })
+    .optional()
+}
+
+/// The text of an episode that may still be shown.
+fn read_body(db: &Connection, bot_id: &str, id: i64) -> rusqlite::Result<Option<String>> {
+    db.prepare_cached(
+        "SELECT body FROM bot_episodes
+         WHERE id = ?1 AND bot_id = ?2 AND archived_ms IS NULL AND embed_state != 'skipped_secret'",
+    )?
+    .query_row(params![id, bot_id], |r| r.get(0))
+    .optional()
+}
+
+fn best_first(scored: &mut [Scored]) {
+    scored.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.created_ms.cmp(&a.created_ms))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+}
+
+/// Combining two orders can push out what one method alone placed first or second. Such hits take the
+/// last places of the answer when their score does not reach it; two places always go by score.
+fn keep_strongest(scored: &mut Vec<Scored>, limit: usize) {
+    let strong: Vec<i64> =
+        scored.iter().filter(|hit| hit.strong).take(limit.saturating_sub(2)).map(|hit| hit.id).collect();
+    let mut room = limit - strong.len();
+    let (mut first, mut rest) = (Vec::with_capacity(scored.len()), Vec::new());
+    for hit in scored.drain(..) {
+        if strong.contains(&hit.id) {
+            first.push(hit);
+        } else if room > 0 {
+            room -= 1;
+            first.push(hit);
+        } else {
+            rest.push(hit);
         }
     }
-    Ok(map)
+    first.append(&mut rest);
+    *scored = first;
+}
+
+/// A search finds the words of an answer, not the "no, always at once" the person wrote after it. So
+/// for the first hits: when the person decided something about the same matter later, that decision
+/// goes right above the earlier answer. A bot that trusts the first hit then reads what holds now.
+fn lift_later_decisions(
+    db: &Connection,
+    bot_id: &str,
+    words: &[String],
+    scored: &mut Vec<Scored>,
+) -> rusqlite::Result<()> {
+    let earlier: Vec<(i64, i64, f64)> = scored
+        .iter()
+        .filter(|hit| hit.kind == "turn_pair")
+        .take(ANSWERS_CHECKED)
+        .map(|hit| (hit.id, hit.created_ms, hit.score))
+        .collect();
+    let mut lifted = 0;
+    for (id, created_ms, score) in earlier {
+        if lifted == MAX_LIFTED {
+            break;
+        }
+        let Some(answer) = read_body(db, bot_id, id)? else { continue };
+        let mut newest: Option<(i64, i64)> = None;
+        // Said in the conversation soon after the bot's reply, found by the search or not.
+        if answer.contains("\nReply:") || answer.starts_with("Reply:") {
+            let after: Vec<i64> = db
+                .prepare_cached(SAID_AFTER_SQL)?
+                .query_map(params![bot_id, created_ms, created_ms.saturating_add(REACTION_MS)], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut next = true;
+            for later in after {
+                let Some(hit) = load_scored(db, bot_id, later)?.filter(|hit| hit.voice.is_person()) else { continue };
+                let Some(body) = read_body(db, bot_id, later)? else { continue };
+                if ranking::settles(steers::said(&body), &answer, next) {
+                    newest = Some((hit.created_ms, later));
+                }
+                next &= !ranking::is_decision(steers::said(&body));
+            }
+        }
+        // Said at any later time, and found by the same search.
+        for hit in scored.iter().take(MAX_READ) {
+            if !hit.voice.is_person()
+                || hit.created_ms <= newest.map_or(created_ms, |(at, _)| at)
+                || hit.score < score * LIFT_FROM
+            {
+                continue;
+            }
+            let Some(body) = read_body(db, bot_id, hit.id)? else { continue };
+            let said = steers::said(&body);
+            if ranking::is_decision(said) && ranking::same_subject(words, said, &answer) {
+                newest = Some((hit.created_ms, hit.id));
+            }
+        }
+        let Some((_, later)) = newest else { continue };
+        let above = score * 1.01;
+        match scored.iter_mut().find(|hit| hit.id == later) {
+            Some(hit) if hit.score > score => continue,
+            Some(hit) => hit.score = above,
+            None => {
+                let Some(mut hit) = load_scored(db, bot_id, later)? else { continue };
+                hit.score = above;
+                hit.evidence = "later_decision";
+                scored.push(hit);
+            }
+        }
+        lifted += 1;
+    }
+    if lifted > 0 {
+        best_first(scored);
+    }
+    Ok(())
 }
 
 fn vector_coverage_for_bot(db: &Connection, bot_id: &str) -> rusqlite::Result<VectorCoverage> {
@@ -710,13 +872,16 @@ pub(crate) async fn search_for_bot(
     };
 
     // Only a head start: if it failed, the ranking below reads for itself and reports the error.
-    let resident = matches!(prefetch.await, Ok(Ok(true)));
+    let (resident, text_arm) = match prefetch.await {
+        Ok(Ok((resident, arm))) => (resident, Some(arm)),
+        _ => (false, None),
+    };
     let h_search = history.clone();
     let bot_owned = bot_id.to_owned();
     let cmd_clone = cmd.clone();
     let (hits, warm) = tokio::task::spawn_blocking(move || {
         h_search.read_snapshot(|db| {
-            rank_on_db(db, &bot_owned, &cmd_clone, query_vec.as_deref(), now_ms)
+            rank_on_db(db, &bot_owned, &cmd_clone, query_vec.as_deref(), text_arm, now_ms)
         })
     })
     .await
@@ -739,11 +904,11 @@ pub(crate) async fn search_for_bot(
     })
 }
 
-/// Reads what ranking needs while the query is being embedded. Returns whether the vector index
-/// was already resident, which is what telemetry calls warm.
+/// Reads what ranking needs while the query is being embedded: the text matches, and the vectors into
+/// the cache. Returns whether these were already resident, which is what telemetry calls warm.
 fn prefetch_on_db(
     db: &Connection, bot_id: &str, cmd: &SearchCommand, vectors: bool, now_ms: i64,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<(bool, Arm)> {
     let mut resident = false;
     if vectors {
         let dim: i64 = db.query_row(
@@ -751,10 +916,13 @@ fn prefetch_on_db(
             [bot_id], |r| r.get(0))?;
         resident = get_or_load_bot_vectors(db, bot_id, dim.max(0) as usize)?.1;
     }
-    let since_ms = cmd.since_days.map(|days| now_ms.saturating_sub(i64::from(days) * 86_400_000));
-    let cap = (cmd.limit * 6).max(24);
-    lexical_candidates(db, bot_id, &tokenize_query(&cmd.query), cmd.kind.as_sql_kind(), since_ms, cap)?;
-    Ok(resident)
+    let words = ranking::content_words(&tokenize_query(&cmd.query));
+    let arm = lexical_arm(db, bot_id, &words, cmd.kind.as_sql_kind(), since_ms(cmd, now_ms))?;
+    Ok((resident, arm))
+}
+
+fn since_ms(cmd: &SearchCommand, now_ms: i64) -> Option<i64> {
+    cmd.since_days.map(|days| now_ms.saturating_sub(i64::from(days) * 86_400_000))
 }
 
 #[cfg(test)]
@@ -765,102 +933,80 @@ pub(crate) fn search_sync_on_db(
     query_vec: Option<&[f32]>,
     now_ms: i64,
 ) -> rusqlite::Result<Vec<SearchHit>> {
-    rank_on_db(db, bot_id, cmd, query_vec, now_ms).map(|(hits, _)| hits)
+    rank_on_db(db, bot_id, cmd, query_vec, None, now_ms).map(|(hits, _)| hits)
 }
 
-/// Core SQLite + hybrid RRF + recency-decay search scoped strictly to `bot_id`.
+/// Core SQLite + hybrid ranking search scoped strictly to `bot_id`. `text_arm`: the text matches when
+/// they were read before; an episode that has gone since then is left out when its text is read.
 fn rank_on_db(
     db: &Connection,
     bot_id: &str,
     cmd: &SearchCommand,
     query_vec: Option<&[f32]>,
+    text_arm: Option<Arm>,
     now_ms: i64,
 ) -> rusqlite::Result<(Vec<SearchHit>, bool)> {
     let kind_sql = cmd.kind.as_sql_kind();
-    let since_ms = cmd
-        .since_days
-        .map(|days| now_ms.saturating_sub((days as i64).saturating_mul(86_400_000)));
-    let candidate_cap = (cmd.limit * 6).max(24);
-    let tokens = tokenize_query(&cmd.query);
+    let since_ms = since_ms(cmd, now_ms);
+    let words = ranking::content_words(&tokenize_query(&cmd.query));
 
-    let fts_ids = lexical_candidates(db, bot_id, &tokens, kind_sql, since_ms, candidate_cap)?;
-
+    let text_arm = match text_arm {
+        Some(arm) => arm,
+        None => lexical_arm(db, bot_id, &words, kind_sql, since_ms)?,
+    };
     let mut warm = false;
-    let vec_ids: Vec<i64> = if let Some(qv) = query_vec {
+    let vec_arm = if let Some(qv) = query_vec {
         let (index, cached) = get_or_load_bot_vectors(db, bot_id, qv.len())?;
         warm = cached;
-        index
-            .cosine_scores(qv)
-            .into_iter()
-            .filter(|(_, sim)| *sim > 0.15)
-            .take(candidate_cap)
-            .map(|(ep_id, _)| ep_id)
-            .collect()
+        vector_arm(db, bot_id, &index.cosine_scores(qv), kind_sql, since_ms)?
     } else {
-        Vec::new()
+        Arm::default()
     };
 
-    let mut fts_ranks: HashMap<i64, usize> = HashMap::new();
-    for (idx, id) in fts_ids.iter().enumerate() {
-        fts_ranks.entry(*id).or_insert(idx + 1);
-    }
-    let mut vec_ranks: HashMap<i64, usize> = HashMap::new();
-    for (idx, id) in vec_ids.iter().enumerate() {
-        vec_ranks.entry(*id).or_insert(idx + 1);
-    }
-
-    let mut all_ids: Vec<i64> = fts_ranks
-        .keys()
-        .chain(vec_ranks.keys())
-        .copied()
-        .collect();
+    let mut all_ids: Vec<i64> = text_arm.ids().chain(vec_arm.ids()).collect();
     all_ids.sort_unstable();
     all_ids.dedup();
-    if all_ids.is_empty() {
-        return Ok((Vec::new(), warm));
-    }
 
-    let records = load_episodes_for_bot(db, bot_id, &all_ids, kind_sql, since_ms)?;
-    let mut scored: Vec<(EpisodeRecord, f64, &'static str)> = Vec::with_capacity(records.len());
-    for (ep_id, rec) in records {
-        let f_rank = fts_ranks.get(&ep_id).copied();
-        let v_rank = vec_ranks.get(&ep_id).copied();
-        let rrf = f_rank.map_or(0.0, |r| WEIGHT_FTS / (RRF_K + r as f64))
-            + v_rank.map_or(0.0, |r| WEIGHT_VEC / (RRF_K + r as f64));
-        let score = rrf * recency_decay(now_ms, rec.created_ms);
-        let evidence = match (f_rank, v_rank) {
+    let mut scored: Vec<Scored> = Vec::with_capacity(all_ids.len());
+    for id in all_ids {
+        let Some(mut hit) = load_scored(db, bot_id, id)? else { continue };
+        let (text, meaning) = (text_arm.place(id), vec_arm.place(id));
+        let Some(score) = ranking::score(text, meaning, hit.voice, recency_decay(now_ms, hit.created_ms)) else {
+            continue;
+        };
+        hit.score = score;
+        hit.strong = ranking::is_strong(text, meaning, hit.voice);
+        hit.evidence = match (text, meaning) {
             (Some(_), Some(_)) => "hybrid",
             (Some(_), None) => "lexical",
-            (None, Some(_)) => "semantic",
-            (None, None) => continue,
+            _ => "semantic",
         };
-        scored.push((rec, score, evidence));
+        scored.push(hit);
     }
+    best_first(&mut scored);
+    lift_later_decisions(db, bot_id, &words, &mut scored)?;
+    keep_strongest(&mut scored, cmd.limit);
+    scored.truncate(MAX_READ.max(cmd.limit));
 
-    scored.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.0.created_ms.cmp(&a.0.created_ms))
-            .then_with(|| b.0.id.cmp(&a.0.id))
-    });
     let mut hits = Vec::with_capacity(cmd.limit);
     let mut groups: Vec<(Handoff, usize)> = Vec::new();
-    for (mut rec, score, evidence) in scored {
-        ingest::clean_episode(&mut rec.title, &mut rec.body);
-        if rec.body.is_empty() {
-            continue;
-        }
+    for mut rec in scored {
         let mut slot = hits.len();
         if slot == cmd.limit && groups.is_empty() {
             break;
         }
+        let Some(mut body) = read_body(db, bot_id, rec.id)? else { continue };
+        ingest::clean_episode(&mut rec.title, &mut body);
+        if body.is_empty() {
+            continue;
+        }
         if rec.kind == "turn_pair"
-            && let Some(handoff) = Handoff::detect(&rec.title, &rec.body)
+            && let Some(handoff) = Handoff::detect(&rec.title, &body)
         {
             // The dispatch can be much longer than a snippet. Put a resolution
             // first so it survives even when the query matches only the task.
-            if handoff.has_outcome() && let Some((request, reply)) = rec.body.split_once("\nReply:") {
-                rec.body = format!("Reply:{}\n\n{}", reply, request.trim());
+            if handoff.has_outcome() && let Some((request, reply)) = body.split_once("\nReply:") {
+                body = format!("Reply:{}\n\n{}", reply, request.trim());
             }
             if let Some((old, i)) = groups.iter_mut().find(|(old, _)| old.same(&handoff)) {
                 if old.has_outcome() || !handoff.has_outcome() {
@@ -883,9 +1029,9 @@ fn rank_on_db(
             task_origin: rec.task_origin,
             source_journal_id: rec.source_journal_id,
             title: rec.title,
-            snippet: rec.body,
-            score: (score * 10_000.0).round() / 10_000.0,
-            evidence,
+            snippet: body,
+            score: (rec.score * 10_000.0).round() / 10_000.0,
+            evidence: rec.evidence,
         };
         if slot == hits.len() {
             hits.push(hit);
@@ -949,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn run_fts_arm_query_plan_scans_fts5_outer_and_searches_episodes_by_rowid() {
+    fn run_fts_arm_query_plan_scans_fts5_outer_and_never_reads_episode_rows() {
         let dir = TempDir::new().expect("tempdir");
         let history = History::open_at(&dir.path().join("data")).expect("open history");
         let db = history.db().expect("db");
@@ -1044,11 +1190,11 @@ mod tests {
             .iter()
             .position(|line| {
                 line.to_ascii_uppercase()
-                    .contains("SEARCH E USING INTEGER PRIMARY KEY")
+                    .contains("SEARCH E USING COVERING INDEX BOT_EPISODES_SEARCH_META (ID=?")
             })
             .unwrap_or_else(|| {
                 panic!(
-                    "Expected INTEGER PRIMARY KEY probe on bot_episodes in EXPLAIN QUERY PLAN, got: {plan_rows:?}"
+                    "Expected a lookup by id in the covering index in EXPLAIN QUERY PLAN, got: {plan_rows:?}"
                 )
             });
 
@@ -1060,5 +1206,36 @@ mod tests {
         // Verify the query actually executes and returns only bot-oskar's matching rows.
         let hits = run_fts_arm(&db, "bot-oskar", &expr, None, None, 30).expect("run_fts_arm");
         assert_eq!(hits.len(), 16, "expected 16 matching bot-oskar episodes (i = 0,15,...,225)");
+        assert!(hits.windows(2).all(|pair| pair[0].2 <= pair[1].2), "best BM25 value first");
+        // Every tenth one is a session digest, which is not the person's.
+        assert_eq!(hits.iter().filter(|hit| hit.1).count(), 8);
+
+        // Loading vectors and checking filters read no episode row either: its flags lie behind the text.
+        for (sql, values) in [
+            (LOAD_VECTORS_SQL, params!["bot-oskar", Option::<i64>::None]),
+            (SEARCHABLE_SQL, params![1_i64, "bot-oskar", Option::<&str>::None, Option::<i64>::None]),
+        ] {
+            let plan: Vec<String> = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).expect("plan")
+                .query_map(values, |r| r.get(3)).expect("plan rows")
+                .collect::<rusqlite::Result<_>>().expect("collect plan");
+            assert!(
+                plan.iter().any(|line| line.contains("SEARCH e USING COVERING INDEX bot_episodes_search_meta (id=?")),
+                "{plan:?}"
+            );
+        }
+        let plan: Vec<String> = db.prepare(&format!("EXPLAIN QUERY PLAN {SAID_AFTER_SQL}")).expect("plan")
+            .query_map(params!["bot-oskar", 0_i64, 1_i64], |r| r.get(3)).expect("plan rows")
+            .collect::<rusqlite::Result<_>>().expect("collect plan");
+        assert!(plan.iter().any(|line| line.contains("idx_bot_episodes_bot_time (bot_id=? AND created_ms>? AND created_ms<?)")), "{plan:?}");
+    }
+
+    #[test]
+    fn filler_words_do_not_widen_the_text_search() {
+        let words = |query: &str| ranking::content_words(&tokenize_query(query));
+        assert_eq!(
+            fts_match_expr(&words("What did the person say about the refund?"), " OR ").as_deref(),
+            Some("\"person\"* OR \"say\"* OR \"refund\"*")
+        );
+        assert_eq!(fts_match_expr(&words("what is it"), " OR ").as_deref(), Some("\"what\"* OR \"is\" OR \"it\""));
     }
 }

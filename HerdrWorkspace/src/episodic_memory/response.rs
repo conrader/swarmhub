@@ -1,4 +1,4 @@
-use super::{RESPONSE_CAP, SearchCommand, search::{SearchResponse, extract_snippet, tokenize_query}};
+use super::{RESPONSE_CAP, SearchCommand, ranking, search::{SearchResponse, extract_snippet, tokenize_query}};
 
 impl SearchResponse {
     /// Measure exactly what the client serializes, including MCP's second JSON
@@ -20,7 +20,8 @@ impl SearchResponse {
     /// fit. Always re-extract from the original, never slice serialized JSON.
     pub(super) fn serialize_bounded(&mut self, cmd: &SearchCommand) -> Result<(String, usize), String> {
         let cap = cmd.max_chars.min(RESPONSE_CAP - 1);
-        let tokens = tokenize_query(&cmd.query);
+        // Centered on "the", the window shows the start of the text and not what was asked for.
+        let tokens = ranking::content_words(&tokenize_query(&cmd.query));
         let bodies: Vec<_> = self.hits.iter_mut()
             .map(|hit| std::mem::take(&mut hit.snippet)).collect();
         let window = |response: &mut Self, size: usize| {
