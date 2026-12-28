@@ -6,7 +6,7 @@ import Testing
 @Suite struct AvatarAnimationTests {
     @Test func scenariosSelectTheLibraryStatesAndTapGesture() {
         let cases: [(AvatarMotionMode, BotAvatarState, Int)] = [
-            (.idle, .default, 0), (.hovered, .default, 0), (.working, .default, 1),
+            (.idle, .default, 0), (.hovered, .default, 0), (.working, .working, 1),
             (.waiting, .default, 2), (.celebrating, .default, 1), (.asleep, .sleeping, 0)
         ]
         for (mode, state, reaction) in cases {
@@ -24,7 +24,7 @@ import Testing
         let focused = AvatarMotion.playback(mode: .idle, context: .focus, calm: false)
         #expect(focused.jump.every == 0 && focused.speed == 0.6 && focused.reaction == 0)
         let working = AvatarMotion.playback(mode: .working, context: .list, calm: false)
-        #expect(working.state == .default && working.speed == 0.6)
+        #expect(working.state == .working && working.speed == 0.5)
         let hovered = AvatarMotion.playback(mode: .hovered, context: .list, calm: false)
         #expect(hovered.reaction == 0 && hovered.jump.every == 0)
         #expect(AvatarMotion.playback(mode: .celebrating, context: .list, calm: false, hops: 1).reaction == 1)
@@ -82,6 +82,42 @@ import Testing
             #expect(calm.jump.every == 0 && calm.reaction == 0)
             #expect(calm.jump == normal.jump)
         }
+    }
+
+    /// #todo-6662: a working bot stood still unless a finished step was counted.
+    @Test func aWorkingBotKeepsHoppingWithoutAnyFinishedStepAndStopsWithTheWork() {
+        for calm in [false, true] {
+            let working = AvatarMotion.playback(mode: .working, context: .list, calm: calm)
+            #expect(working.reaction == 0)
+            let sim = BotAvatarSim(seed: 0.2, state: working.state)
+            sim.setJump(working.jump); BotAvatarGaze.down.apply(to: sim)
+            // Every five seconds of a minute on the screen holds a whole hop.
+            for part in 0..<12 {
+                var top = 0.0
+                for _ in 0..<120 { sim.update(5.0 / 120 * working.speed); top = min(top, sim.pose.y) }
+                #expect(top < -14, "calm \(calm), part \(part): \(top)")
+            }
+            let idle = AvatarMotion.playback(mode: .idle, context: .list, calm: calm)
+            sim.setState(idle.state); sim.setJump(idle.jump)
+            for _ in 0..<240 { sim.update(5.0 / 120 * idle.speed) } // The hop under way lands.
+            for _ in 0..<1200 { sim.update(5.0 / 120 * idle.speed); #expect(abs(sim.pose.y) <= 2) }
+        }
+    }
+
+    @Test func aStepFinishedDuringWorkDoesNotLiftTheMarkOutOfItsCanvas() {
+        let working = AvatarMotion.playback(mode: .working, context: .list, calm: false, hops: 1)
+        func top(poked: Bool) -> Double {
+            let sim = BotAvatarSim(seed: 0.2, state: working.state)
+            sim.setJump(working.jump)
+            var top = 0.0
+            for frame in 0..<2400 {
+                if poked, frame % 30 == 0 { sim.poke() }
+                sim.update(0.02)
+                top = min(top, sim.pose.y)
+            }
+            return top
+        }
+        #expect(top(poked: true) >= -28.5 && top(poked: false) >= -28.5, "26 for the turning hop and 2 for the slow bob")
     }
 
     @Test func nativeIdleGazeStaysTowardContentBetweenJumps() {
