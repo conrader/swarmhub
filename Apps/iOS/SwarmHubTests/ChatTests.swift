@@ -2183,3 +2183,56 @@ extension ChatFixture {
     #expect(store.chats["a"]?.lines.map(\.text) == ["newest"])
     store.cameToFront()
 }
+
+// MARK: The bot on the message box, and the server's status beside the model
+
+@Test func theBotOnTheMessageBoxSaysOneSentence() {
+    let since = Date(timeIntervalSince1970: 1_796_306_400)
+    func line(_ place: ListPlace, sleeping: Bool = false, plan: TurnPlan? = nil, helpersOnly: Bool = false) -> ChatStandLine {
+        .make(name: "Apex", place: place, sleeping: sleeping, plan: plan, helpersOnly: helpersOnly, since: since, locale: "en")
+    }
+    #expect(line(.needsYou) == ChatStandLine(text: "Apex waits for you", speaks: true, since: nil))
+    #expect(line(.working) == ChatStandLine(text: "Working", speaks: true, since: since))
+    #expect(line(.working, helpersOnly: true) == ChatStandLine(text: "Its helpers are working", speaks: true, since: nil))
+    #expect(line(.resting) == ChatStandLine(text: "Apex is ready", speaks: false, since: nil))
+    #expect(line(.sleeping, sleeping: true).text == "Apex is asleep and wakes when you write")
+    let plan = TurnPlan(intro: "Moving the models", steps: [TodoStep(title: "Move", status: .inProgress)])
+    #expect(line(.working, plan: plan).text == "Moving the models")
+    #expect(line(.needsYou, plan: plan).text == "Apex waits for you", "a need comes before the plan")
+}
+
+@Test func theServersReadingsAreTakenOutOfTheWorkspace() throws {
+    let json = #"""
+    {"core":"c","agents":[{"address":"t1","name":"apex-a","state":"live","created_ms":1,"status":{"state":"working"}},
+                          {"address":"t2","name":"bolt-b","state":"live","created_ms":2,"status":{"state":"working"},"background_only":true}],
+     "templates":[{"name":"claude","runtime":{"harness":"Claude Code","display_name":"Claude"}}],
+     "ai_quota":[{"provider":"Claude","primary":{"used_percent":12,"window_mins":300},"secondary":{"used_percent":41,"window_mins":10080},"updated_ms":5}],
+     "server_load":{"one_minute_load_average":0.42,"cpu_cores":8}}
+    """#
+    let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(json.utf8))
+    let status = ServerStatus(workspace, server: "mini")
+    #expect(status.loadText == "0.42")
+    let apex = Bot(id: "a", name: "Apex", agentName: "apex-a", main: false, template: "claude", model: "opus", instructions: "")
+    let bolt = Bot(id: "b", name: "Bolt", agentName: "bolt-b", main: false, template: "claude", model: "opus", instructions: "")
+    #expect(status.quota(for: apex, workspace: workspace)?.quota.leadingWindow?.usedPercent == 41)
+    #expect(workspace.withoutReadings.aiQuota == nil && workspace.withoutReadings.serverLoad == nil && workspace.withoutReadings.agents == workspace.agents)
+    // An older server sends neither.
+    let older = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(#"{"core":"c","agents":[],"templates":[]}"#.utf8))
+    #expect(ServerStatus(older, server: "mini") == ServerStatus())
+
+    let helpers = try WorkspaceAPI.decoder.decode(HelperList.self, from: Data(#"""
+    {"core":"c","parent":{"address":"t1","created_ms":1},
+     "helpers":[{"address":"t3","created_ms":3,"name":"One","state":"live","status":{"state":"working"}},
+                {"address":"t4","created_ms":4,"name":"Two","state":"live","status":{"state":"idle"},"answered":true}],
+     "codex_threads":[{"id":"x","parent":"root","name":"Review","created_ms":5,"state":"working"}]}
+    """#.utf8))
+    let counts = BotListModel.workingAgents([apex, bolt], workspace: workspace, helperLists: ["a": helpers])
+    #expect(counts == WorkingAgentCounts(bots: 1, helpers: 2), "a command left running is no turn, an answered helper no work")
+    #expect(counts?.wideText(locale: "en") == "3 (1b · 2h)" && counts?.narrowText == "3")
+    #expect(BotListModel.workingAgents([apex], workspace: nil, helperLists: [:]) == nil, "not read yet is not nobody")
+}
+
+@Test func limitWindowsAreNamedByTheirLength() {
+    func name(_ mins: Int?) -> String { ServerStatus.windowName(.init(usedPercent: 1, windowMins: mins), locale: "en") }
+    #expect([name(10_080), name(20_160), name(1_440), name(300), name(45), name(nil)] == ["Weekly", "2-week", "1-day", "5-hour", "45-minute", "Limit"])
+}

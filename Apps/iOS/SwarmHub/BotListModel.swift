@@ -87,19 +87,19 @@ struct HelperList: Decodable, Sendable, Equatable {
         var showingAnswer: Bool { answered == true && !(isLive && ["working", "blocked", "error"].contains(status?.state ?? "")) }
         /// The Mac's `Helper.statusLine`.
         var statusLine: String {
-            if showingAnswer { return "Answered" }
+            if showingAnswer { return L10n.tr("Answered") }
             switch state {
             case "live":
                 switch status?.state {
-                case "working": return "Working"
-                case "blocked": return "Waiting for an answer"
-                case "error": return "Reported an error"
-                case "done": return "Finishing"
-                default: return "Starting"
+                case "working": return L10n.tr("Working")
+                case "blocked": return L10n.tr("Waiting for an answer")
+                case "error": return L10n.tr("Reported an error")
+                case "done": return L10n.tr("Finishing")
+                default: return L10n.tr("Starting")
                 }
-            case "finished": return "Stopped without an answer"
-            case "gone": return "Session ended"
-            default: return "Gone"
+            case "finished": return L10n.tr("Stopped without an answer")
+            case "gone": return L10n.tr("Session ended")
+            default: return L10n.tr("Gone")
             }
         }
     }
@@ -142,8 +142,52 @@ struct HelperRow: Identifiable, Equatable, Sendable {
     let depth: Int
     /// Where its conversation is kept, for the phone's read-only view; nil for a program's own session.
     let transcript: SessionRef?
+    /// When it began, and when its answer came or its session ended, as far as the server says.
+    var startedMs: Int64? = nil
+    var finishedMs: Int64? = nil
 
     var working: Bool { mark == .working }
+
+    /// How long it has worked, or how long it took; nil when the server does not say.
+    func timeText(now: Date) -> String? {
+        guard let startedMs, startedMs > 1_000_000_000_000 else { return nil }
+        if working { return ElapsedText.short(now.timeIntervalSince1970 - Double(startedMs) / 1000) }
+        guard let finishedMs, finishedMs >= startedMs else { return nil }
+        return ElapsedText.short(Double(finishedMs - startedMs) / 1000)
+    }
+}
+
+/// "45s", "2m 5s", "1h 4m": the Mac's `ActivityCopy.duration` in its compact form.
+enum ElapsedText {
+    static func short(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        if total >= 3600 { return "\(total / 3600)h \(total % 3600 / 60)m" }
+        if total >= 60 { return "\(total / 60)m \(total % 60)s" }
+        return "\(total)s"
+    }
+}
+
+/// The five places in the list, as on the Mac: what a bot needs, does or has finished, or that it sleeps.
+enum ListPlace: String, CaseIterable, Sendable {
+    case needsYou, working, finished, resting, sleeping
+
+    var title: String {
+        switch self {
+        case .needsYou: L10n.tr("Needs you")
+        case .working: L10n.tr("Working")
+        case .finished: L10n.tr("Finished")
+        case .resting: L10n.tr("Resting")
+        case .sleeping: L10n.tr("Sleeping")
+        }
+    }
+
+    /// The Mac's `ChatStanding.place`: a sleeping bot that asks, works or has news stands where that is seen.
+    static func of(need: Bool, works: Bool, unread: Bool, sleeping: Bool) -> ListPlace {
+        if need { return .needsYou }
+        if works { return .working }
+        if unread { return .finished }
+        return sleeping ? .sleeping : .resting
+    }
 }
 
 enum BotActivity: Equatable, Sendable {
@@ -151,17 +195,17 @@ enum BotActivity: Equatable, Sendable {
 
     var label: String? {
         switch self {
-        case .working: "Working"
-        case .waiting: "Waiting for you"
+        case .working: L10n.tr("Working")
+        case .waiting: L10n.tr("Waiting for you")
         case .idle: nil
         }
     }
 }
 
 struct BotListSection: Identifiable, Equatable, Sendable {
-    enum Kind: Equatable, Sendable { case pinned, section, rest, sleeping }
+    enum Kind: Equatable, Sendable { case main, place(ListPlace), folder, search }
     let id: String
-    /// nil: one list with no headers, as the Mac shows while nothing is arranged.
+    /// nil for the main bot over the list and for what a search found: neither has a header.
     let title: String?
     let kind: Kind
     let collapsed: Bool
@@ -177,55 +221,92 @@ enum BotListModel {
         var preview: String? = nil
     }
 
-    /// The Mac's `SidebarLayout.make`: Pinned in pin order, then the sections in order, then the rest; inside each,
-    /// newest conversation first. `folds` are the person's own folds on this phone, by section id ("unsectioned").
-    /// The bots in `asleep` leave all of them and stand together at the end, as on the Mac; with none there is no such section.
-    static func sections(_ bots: [Bot], layout: PhoneLayout?, folds: [String: Bool],
-                         localLatestAtMs: [String: Int64] = [:], asleep: Set<String> = []) -> [BotListSection] {
-        let all = newestFirst(bots, localLatestAtMs: localLatestAtMs)
-        let sleepers = all.filter { asleep.contains($0.id) }
-        guard !sleepers.isEmpty else { return arranged(all, layout: layout, folds: folds) }
-        let awake = all.filter { !asleep.contains($0.id) }
-        return (awake.isEmpty ? [] : arranged(awake, layout: layout, folds: folds))
-            + [BotListSection(id: "sleeping", title: "Sleeping", kind: .sleeping, collapsed: folds["sleeping"] ?? false, bots: sleepers)]
-    }
-
-    /// A sleeping bot with nothing to look at. One that works, waits or has news stays where that is seen, and so does the
-    /// main bot.
-    static func isAsleep(_ bot: Bot, main: Bool, activity: BotActivity) -> Bool {
-        bot.sleeping && !main && bot.unread == 0 && activity == .idle
-    }
-
-    private static func arranged(_ recent: [Bot], layout: PhoneLayout?, folds: [String: Bool]) -> [BotListSection] {
-        guard let layout, !(layout.pinned.isEmpty && layout.sections.isEmpty) else {
-            return [BotListSection(id: "all", title: nil, kind: .rest, collapsed: false, bots: recent)]
+    /// The Mac's `SidebarPlan`: the main bot over the list, then the places. In each place the Mac's pins stand first, in
+    /// pin order, then the newest conversation. The Mac's folders hold their bots while those rest, between Resting and
+    /// Sleeping. A main bot that needs the person is the first of those that do. `folds` are the person's own folds on
+    /// this phone, by section id; empty places and folders are left out.
+    static func sections(_ bots: [Bot], layout: PhoneLayout?, folds: [String: Bool], mainBot: String? = nil,
+                         places: [String: ListPlace] = [:], localLatestAtMs: [String: Int64] = [:]) -> [BotListSection] {
+        func place(_ bot: Bot) -> ListPlace {
+            places[bot.id] ?? .of(need: false, works: false, unread: bot.unread > 0, sleeping: bot.sleeping)
         }
+        let recent = newestFirst(bots, localLatestAtMs: localLatestAtMs)
+        let lead = recent.first { $0.id == mainBot } ?? recent.first(where: \.main)
         let byID = Dictionary(recent.map { ($0.id.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
         var pinnedIDs = Set<String>()
-        let pinned = layout.pinned.compactMap { id -> Bot? in
-            guard let bot = byID[id.lowercased()], pinnedIDs.insert(bot.id).inserted else { return nil }
+        let pinned = (layout?.pinned ?? []).compactMap { id -> Bot? in
+            guard let bot = byID[id.lowercased()], bot.id != lead?.id, pinnedIDs.insert(bot.id).inserted else { return nil }
             return bot
         }
+        let folders = layout?.sections ?? []
         var home: [String: Int] = [:]
-        for (index, section) in layout.sections.enumerated() {
-            for id in section.bots where home[id.lowercased()] == nil { home[id.lowercased()] = index }
+        for (index, folder) in folders.enumerated() {
+            for id in folder.bots where home[id.lowercased()] == nil { home[id.lowercased()] = index }
         }
-        var members = Array(repeating: [Bot](), count: layout.sections.count)
-        var loose: [Bot] = []
-        for bot in recent where !pinnedIDs.contains(bot.id) {
-            if let index = home[bot.id.lowercased()] { members[index].append(bot) } else { loose.append(bot) }
+        var members = Array(repeating: [Bot](), count: folders.count)
+        var rows: [ListPlace: [Bot]] = [:]
+        for bot in pinned { rows[place(bot), default: []].append(bot) }
+        for bot in recent where bot.id != lead?.id && !pinnedIDs.contains(bot.id) {
+            let here = place(bot)
+            if here == .resting, let index = home[bot.id.lowercased()] { members[index].append(bot) } else { rows[here, default: []].append(bot) }
         }
         var result: [BotListSection] = []
-        if !pinned.isEmpty { result.append(.init(id: "pinned", title: "Pinned", kind: .pinned, collapsed: false, bots: pinned)) }
-        for (index, section) in layout.sections.enumerated() where !members[index].isEmpty {
-            result.append(.init(id: section.id, title: section.name, kind: .section, collapsed: folds[section.id] ?? section.collapsed, bots: members[index]))
+        if let lead {
+            if place(lead) == .needsYou { rows[.needsYou, default: []].insert(lead, at: 0) }
+            else { result.append(.init(id: "main", title: nil, kind: .main, collapsed: false, bots: [lead])) }
         }
-        if !loose.isEmpty {
-            let headed = !layout.sections.isEmpty
-            result.append(.init(id: "unsectioned", title: headed ? "Unsectioned" : nil, kind: .rest,
-                                collapsed: headed && (folds["unsectioned"] ?? layout.unsectionedCollapsed), bots: loose))
+        func add(_ place: ListPlace) {
+            guard let bots = rows[place], !bots.isEmpty else { return }
+            let folded = folds[place.rawValue] ?? (place == .resting && layout?.unsectionedCollapsed == true)
+            result.append(.init(id: place.rawValue, title: place.title, kind: .place(place), collapsed: folded, bots: bots))
         }
+        for place in ListPlace.allCases where place != .sleeping { add(place) }
+        for (index, folder) in folders.enumerated() where !members[index].isEmpty {
+            result.append(.init(id: folder.id, title: folder.name, kind: .folder, collapsed: folds[folder.id] ?? folder.collapsed, bots: members[index]))
+        }
+        add(.sleeping)
         return result
+    }
+
+    /// Whether a question card waits for the person, as the phone last read it in the bot's open conversation.
+    struct Question: Equatable, Sendable {
+        let open: Bool
+        /// The newest line the phone had then.
+        let atMs: Int64
+    }
+
+    /// The newest question card of a loaded conversation; nil before one is loaded.
+    @MainActor static func question(in chat: MobileStore.Chat?) -> Question? {
+        guard let chat, let newest = chat.lines.last else { return nil }
+        let card = chat.lines.last { $0.choices != nil }
+        return Question(open: card.map { chat.choiceState(for: $0.id).isInteractive } ?? false, atMs: newest.atMs)
+    }
+
+    /// The conversation the phone has read decides while it is as new as the server's newest line. After that a task
+    /// closes the question, and a reply that ends in a question card opens one.
+    static func asksQuestion(_ bot: Bot, known: Question?) -> Bool {
+        guard let last = bot.last else { return known?.open == true }
+        if let known, known.atMs >= last.atMs { return known.open }
+        guard last.kind != "task" else { return false }
+        if last.kind == "reply" {
+            let lines = Transcript.lines(from: HistoryPage.Item(id: 0, kind: last.kind, state: last.state, text: last.text, atMs: last.atMs))
+            if lines.last?.choices != nil { return true }
+        }
+        return known?.open == true
+    }
+
+    /// Who works on the server now, as the Mac counts them (`AppStore.workingAgents(on:)`): the bots at a turn of their
+    /// own, and the helpers at a task. nil until the server was read: that is not the same as nobody working.
+    static func workingAgents(_ bots: [Bot], workspace: Workspace?, helperLists: [String: HelperList]) -> WorkingAgentCounts? {
+        guard workspace != nil else { return nil }
+        let index = AgentIndex(workspace: workspace)
+        var helpers = Set<String>()
+        for bot in bots {
+            guard let list = helperLists[bot.id] else { continue }
+            for helper in list.helpers where helper.hasOpenTask { helpers.insert("\(helper.address)/\(helper.createdMs)") }
+            for thread in list.threads where thread.state == "working" { helpers.insert("thread/\(thread.id)") }
+        }
+        return WorkingAgentCounts(bots: bots.count(where: { index.liveAgent(of: $0)?.isInTurn == true }), helpers: helpers.count)
     }
 
     /// Newest conversation first; bots with none keep the order they came in (main bot, unread, name).
@@ -332,6 +413,11 @@ enum BotListModel {
         let failedSend: Bool
         let preview: String?
         let timeText: String?
+        var place: ListPlace = .resting
+        /// Pinned on the Mac: it stands first in its place.
+        var pinned = false
+        /// Since when it stands at a window in its terminal that nobody seems to have seen (`StuckWindowMark`).
+        var stuckSince: Date? = nil
 
         var id: String { bot.id }
     }
@@ -346,13 +432,15 @@ enum BotListModel {
         var commandsByBot: [String: [Agent.BackgroundCommand]] = [:]
         var latestAtMsByBot: [String: Int64] = [:]
         var hasUnread: Bool = false
+        /// Who works on the server now; nil until it was read.
+        var workingAgents: WorkingAgentCounts? = nil
     }
 
     static func snapshot(bots: [Bot], mainBot: String?, browserBot: String?, missions: [String: Mission],
                          layout: PhoneLayout?, folds: [String: Bool], workspace: Workspace?,
                          helperLists: [String: HelperList], approvals: [Approvals.Pending],
                          vaultRequests: [VaultRequest] = [],
-                         failedSendBots: Set<String>, localActivity: [String: LocalActivity] = [:],
+                         failedSendBots: Set<String>, questions: [String: Question] = [:], localActivity: [String: LocalActivity] = [:],
                          avatarProvider: (Bot) -> Avatar,
                          now: Date = .now, calendar: Calendar = .current) -> Snapshot {
         let localLatestAtMs = localActivity.mapValues(\.atMs)
@@ -366,7 +454,8 @@ enum BotListModel {
         var commandsByBot: [String: [Agent.BackgroundCommand]] = [:]
         var latestAtMsByBot: [String: Int64] = [:]
         var hasUnread = false
-        var asleep = Set<String>()
+        var places: [String: ListPlace] = Dictionary(minimumCapacity: bots.count)
+        let pinned = Set((layout?.pinned ?? []).map { $0.lowercased() })
 
         for bot in bots {
             if bot.unread > 0 { hasUnread = true }
@@ -374,7 +463,10 @@ enum BotListModel {
             let activity = Self.activity(bot, agentIndex: agentIndex, helpers: helperList,
                                          approvalAgents: approvalAgents, vaultRequestBots: vaultRequestBots)
             activitiesByBot[bot.id] = activity
-            if Self.isAsleep(bot, main: bot.main || bot.id == mainBot, activity: activity) { asleep.insert(bot.id) }
+            let failedSend = failedSendBots.contains(bot.id)
+            let need = activity == .waiting || failedSend || Self.asksQuestion(bot, known: questions[bot.id])
+            let place = ListPlace.of(need: need, works: activity == .working, unread: bot.unread > 0, sleeping: bot.sleeping)
+            places[bot.id] = place
             if let helperList {
                 let rows = Self.helperRows(helperList, now: now)
                 if !rows.isEmpty { helperRowsByBot[bot.id] = rows }
@@ -394,20 +486,25 @@ enum BotListModel {
                 avatar: avatarProvider(bot),
                 activity: activity,
                 browserBot: Self.isBrowserBot(bot, holder: browserBot),
-                failedSend: failedSendBots.contains(bot.id),
+                failedSend: failedSend,
                 preview: preview,
-                timeText: timeAtMs.map { Self.listTime($0, now: now, calendar: calendar) }
+                timeText: timeAtMs.map { Self.listTime($0, now: now, calendar: calendar) },
+                place: place,
+                pinned: pinned.contains(bot.id.lowercased()),
+                stuckSince: bot.blockedWindow?.stuckSince(now: now)
             )
         }
 
         return Snapshot(
-            sections: Self.sections(bots, layout: layout, folds: folds, localLatestAtMs: localLatestAtMs, asleep: asleep),
+            sections: Self.sections(bots, layout: layout, folds: folds, mainBot: mainBot, places: places,
+                                    localLatestAtMs: localLatestAtMs),
             rowsByBot: rowsByBot,
             activitiesByBot: activitiesByBot,
             helperRowsByBot: helperRowsByBot,
             commandsByBot: commandsByBot,
             latestAtMsByBot: latestAtMsByBot,
-            hasUnread: hasUnread
+            hasUnread: hasUnread,
+            workingAgents: Self.workingAgents(bots, workspace: workspace, helperLists: helperLists)
         )
     }
 
@@ -471,7 +568,8 @@ enum BotListModel {
             let children = childrenByParent[thread.id] ?? []
             if visible(thread) {
                 rows.append(HelperRow(id: "thread/\(thread.id)", name: thread.taskName ?? thread.name, state: threadLabel(thread.state),
-                                      model: thread.model ?? "", mark: .thread(state: thread.state), depth: depth, transcript: nil))
+                                      model: thread.model ?? "", mark: .thread(state: thread.state), depth: depth, transcript: nil,
+                                      startedMs: thread.createdMs, finishedMs: thread.completedMs))
             }
             for child in children { add(child, depth: depth + 1) }
         }
@@ -482,19 +580,20 @@ enum BotListModel {
             rows.append(HelperRow(id: "helper/\(helper.address)/\(helper.createdMs)", name: helper.name, state: helper.statusLine,
                                   model: helper.modelLabel ?? helper.model ?? "",
                                   mark: .helper(isLive: helper.isLive, status: helper.status?.state, answered: helper.answered == true), depth: 0,
-                                  transcript: SessionRef(core: list.core, address: helper.address, createdMs: helper.createdMs)))
+                                  transcript: SessionRef(core: list.core, address: helper.address, createdMs: helper.createdMs),
+                                  startedMs: helper.createdMs, finishedMs: helper.showingAnswer ? helper.reply?.atMs : nil))
         }
         return rows
     }
 
     static func threadLabel(_ state: String) -> String {
         switch state {
-        case "working": "Working"
-        case "answered": "Answered"
-        case "error": "Reported an error"
-        case "stopped": "Stopped"
-        case "finished": "Finished"
-        default: "Status unavailable"
+        case "working": L10n.tr("Working")
+        case "answered": L10n.tr("Answered")
+        case "error": L10n.tr("Reported an error")
+        case "stopped": L10n.tr("Stopped")
+        case "finished": L10n.tr("Finished")
+        default: L10n.tr("Status unavailable")
         }
     }
 

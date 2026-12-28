@@ -29,19 +29,80 @@ private func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000
     """#.utf8))
     let bots = [bot("a", "Apex", at: 10), bot("d", "DMT", at: 30), bot("j", "Jarvis", main: true, at: 5), bot("o", "OVH", at: 50), bot("z", "Zed", at: 40)]
     let sections = BotListModel.sections(bots, layout: layout, folds: [:])
-    #expect(sections.map(\.title) == ["Pinned", "Infra", "Unsectioned"], "an empty section is left out")
-    #expect(sections.map(\.collapsed) == [false, true, false])
-    #expect(sections.map { $0.bots.map(\.name) } == [["Jarvis"], ["OVH", "DMT"], ["Zed", "Apex"]], "newest first inside a section, like the Mac")
+    #expect(sections.map(\.kind) == [.main, .place(.resting), .folder], "an empty folder is left out")
+    #expect(sections.map(\.title) == [nil, "Resting", "Infra"])
+    #expect(sections.map(\.collapsed) == [false, false, true])
+    #expect(sections.map { $0.bots.map(\.name) } == [["Jarvis"], ["Zed", "Apex"], ["OVH", "DMT"]], "newest first inside a place, the main bot over all")
     // A fold the person opens on the phone stays open there.
-    #expect(BotListModel.sections(bots, layout: layout, folds: ["S1": false])[1].collapsed == false)
+    #expect(BotListModel.sections(bots, layout: layout, folds: ["S1": false])[2].collapsed == false)
     #expect(layout.bots["d"]?.avatarMark == PhoneLayout.Mark(shape: "blob", colour: "green"))
 }
 
-@Test func withoutALayoutTheListIsNewestFirstWithNoHeaders() {
+@Test func withoutALayoutTheMainBotLeadsAndTheRestAreNewestFirst() {
     let bots = [bot("a", "Apex", at: 10), bot("j", "Jarvis", main: true), bot("z", "Zed", at: 40)]
     let sections = BotListModel.sections(bots, layout: nil, folds: [:])
-    #expect(sections.count == 1 && sections[0].title == nil && !sections[0].collapsed)
-    #expect(sections[0].bots.map(\.name) == ["Zed", "Apex", "Jarvis"])
+    #expect(sections.map(\.kind) == [.main, .place(.resting)] && sections.allSatisfy { !$0.collapsed })
+    #expect(sections.map { $0.bots.map(\.name) } == [["Jarvis"], ["Zed", "Apex"]])
+}
+
+@Test func theListIsSortedByWhereEachBotStandsWithTheMacsPinsFirst() throws {
+    let layout = try PhoneLayout.decode(Data(#"""
+    {"pinned":["p","w2"],"sections":[{"id":"S1","name":"Infra","collapsed":false,"bots":["p","w1","r1","s"]}],"unsectioned_collapsed":true,"bots":{}}
+    """#.utf8))
+    let bots = [bot("m", "Main", main: true, at: 1), bot("n", "Needs", at: 2), bot("w1", "Works", at: 90), bot("w2", "PinWorks", at: 3),
+                bot("f", "News", at: 4), bot("r1", "InFolder", at: 5), bot("r2", "Loose", at: 6), bot("p", "Pin", at: 1), bot("s", "Sleeper", at: 99)]
+    var places: [String: ListPlace] = ["m": .working, "n": .needsYou, "w1": .working, "w2": .working, "f": .finished,
+                                       "r1": .resting, "r2": .resting, "p": .resting, "s": .sleeping]
+    let sections = BotListModel.sections(bots, layout: layout, folds: ["working": true], mainBot: "m", places: places)
+    #expect(sections.map(\.kind) == [.main, .place(.needsYou), .place(.working), .place(.finished), .place(.resting), .folder, .place(.sleeping)])
+    #expect(sections.map { $0.bots.map(\.id) } == [["m"], ["n"], ["w2", "w1"], ["f"], ["p", "r2"], ["r1"], ["s"]],
+            "pins first in their place; a folder holds a bot only while it rests, and never a pinned one")
+    #expect(sections.map(\.collapsed) == [false, false, true, false, true, false, false], "the Mac keeps the fold of Resting")
+    // A main bot that needs the person is the first of those that do.
+    places["m"] = .needsYou
+    let asking = BotListModel.sections(bots, layout: layout, folds: [:], mainBot: "m", places: places)
+    #expect(asking.first?.kind == .place(.needsYou) && asking.first?.bots.map(\.id) == ["m", "n"])
+}
+
+@Test func questionsAndFailedSendsNeedThePerson() throws {
+    let asks = "Ready?\n\n```choices\nWhich one?\n- A\n- B\n```"
+    func snapshot(_ bot: Bot, failed: Set<String> = [], questions: [String: BotListModel.Question] = [:]) -> BotListModel.Snapshot {
+        BotListModel.snapshot(bots: [bot], mainBot: nil, browserBot: nil, missions: [:], layout: nil, folds: [:], workspace: nil, helperLists: [:],
+                              approvals: [], failedSendBots: failed, questions: questions,
+                              avatarProvider: { BotListModel.avatar(nil, botID: $0.id) }, now: now, calendar: warsaw)
+    }
+    let plain = bot("a", "Apex", at: 10)
+    #expect(snapshot(plain).rowsByBot["a"]?.place == .resting)
+    let failed = try #require(snapshot(plain, failed: ["a"]).rowsByBot["a"])
+    #expect(failed.place == .needsYou && BotRow(row: failed).needLabel == MessageDelivery.failureLabel)
+    let open = try #require(snapshot(plain, questions: ["a": .init(open: true, atMs: 10)]).rowsByBot["a"])
+    #expect(open.place == .needsYou && open.activity == .idle && BotRow(row: open).needLabel == "Waiting for you")
+    // What the phone read decides while it is as new as the server's newest line; a newer task closes the question.
+    var answered = plain
+    answered.last = .init(kind: "reply", state: "received", text: asks, atMs: 10)
+    #expect(snapshot(answered).rowsByBot["a"]?.place == .needsYou, "a question the phone has only as the bot's newest line")
+    #expect(snapshot(answered, questions: ["a": .init(open: false, atMs: 10)]).rowsByBot["a"]?.place == .resting)
+    var asked = plain
+    asked.last = .init(kind: "task", state: "sent", text: "A", atMs: 20)
+    #expect(snapshot(asked, questions: ["a": .init(open: true, atMs: 10)]).rowsByBot["a"]?.place == .resting)
+}
+
+@Test func aWindowOpenForAnHourMarksItsBot() throws {
+    func decode(_ window: String) throws -> Bot {
+        try WorkspaceAPI.decoder.decode(Directory.self, from: Data(#"{"bots":[{"id":"a","name":"Apex","agent_name":"apex-a","main":false,"template":"","model":"","instructions":""\#(window)}]}"#.utf8)).bots[0]
+    }
+    func stuck(_ bot: Bot) -> Date? {
+        BotListModel.snapshot(bots: [bot], mainBot: nil, browserBot: nil, missions: [:], layout: nil, folds: [:], workspace: nil, helperLists: [:],
+                              approvals: [], failedSendBots: [], avatarProvider: { BotListModel.avatar(nil, botID: $0.id) },
+                              now: now, calendar: warsaw).rowsByBot["a"]?.stuckSince
+    }
+    let hour = ms(now) - 3_600_000
+    #expect(stuck(try decode(#","blocked_window":{"since_ms":\#(hour),"terminal":{"address":"t1","created_ms":1}}"#)) == now.addingTimeInterval(-3600))
+    #expect(stuck(try decode(#","blocked_window":{"since_ms":\#(hour + 1000)}"#)) == nil, "not an hour yet")
+    #expect(stuck(try decode(#","blocked_window":null"#)) == nil)
+    #expect(stuck(try decode("")) == nil, "an older server")
+    #expect(try decode(#","blocked_window":"odd""#).name == "Apex", "an unreadable window loses no bot")
+    #expect(StuckWindowMark.label("Apex", since: now.addingTimeInterval(-7200), now: now, locale: "en") == "Apex has been waiting at a window in its terminal for 2 hours.")
 }
 
 @Test func aBotIsWorkingWaitingOrIdleFromTheServersAgentsHelpersAndApprovals() throws {
@@ -115,6 +176,8 @@ private func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000
     #expect(rows[0].transcript == nil && rows[1].transcript == SessionRef(core: "c", address: "t2", createdMs: at - 60_000))
     #expect(rows[0].working && rows[1].working && !rows[2].working)
     #expect(rows.map(\.mark) == [.working, .working, .answered], "the ring or badge on the bot's small face")
+    #expect(rows.map { $0.timeText(now: now) } == ["30s", "1m 0s", "13m 0s"], "so far, or how long the finished one took")
+    #expect(ElapsedText.short(3_900) == "1h 5m" && ElapsedText.short(-4) == "0s")
 }
 
 @MainActor @Test func aHelpersRowIsDrawnAgainWhenItsBotsLookOrItsStateChanges() {
@@ -358,10 +421,10 @@ private final class SlowHelpers: URLProtocol, @unchecked Sendable {
         now: now,
         calendar: warsaw
     )
-    #expect(snapshot.sections.map(\.title) == ["Pinned", "Infra", "Unsectioned"])
-    #expect(snapshot.sections[0].bots.map(\.name) == ["Pin One", "Pin Two"], "pinned stays in pin order")
-    #expect(snapshot.sections[1].bots.map(\.name) == ["DMT", "OVH"], "local activity beats older server last inside section")
-    #expect(snapshot.sections[2].bots.map(\.name) == ["Apex", "RunStage"], "local activity beats older server last in Unsectioned")
+    #expect(snapshot.sections.map(\.title) == ["Resting", "Infra"])
+    #expect(snapshot.sections[0].bots.map(\.name) == ["Pin One", "Pin Two", "Apex", "RunStage"],
+            "pins stay in pin order; local activity beats older server last after them")
+    #expect(snapshot.sections[1].bots.map(\.name) == ["DMT", "OVH"], "local activity beats older server last inside a folder")
     #expect(snapshot.rowsByBot["d"]?.preview == "You: Restart nginx")
     #expect(snapshot.rowsByBot["a"]?.preview == "Deploy finished")
     #expect(snapshot.rowsByBot["r"]?.preview == "Reply of RunStage", "newer server last wins over older local cache")
@@ -548,13 +611,13 @@ private final class SortActivityProtocol: URLProtocol, @unchecked Sendable {
     let bots = [asleep(bot("p", "Pin", at: 90)), bot("d", "DMT", at: 30), asleep(bot("o", "OVH", at: 95)), bot("a", "Apex", at: 15),
                 asleep(bot("m", "Main", main: true, at: 10)), asleep(bot("u", "News", at: 5, unread: 2))]
     let sections = list(bots, layout: layout)
-    #expect(sections.map(\.title) == ["Infra", "Unsectioned", "Sleeping"])
-    #expect(sections.map { $0.bots.map(\.name) } == [["DMT"], ["Apex", "Main", "News"], ["OVH", "Pin"]], "unread news and the main bot stay in sight")
+    #expect(sections.map(\.title) == [nil, "Finished", "Resting", "Infra", "Sleeping"])
+    #expect(sections.map { $0.bots.map(\.name) } == [["Main"], ["News"], ["Apex"], ["DMT"], ["Pin", "OVH"]], "unread news and the main bot stay in sight")
     #expect(sections.last?.collapsed == false && list(bots, layout: layout, folds: ["sleeping": true]).last?.collapsed == true)
-    // Nothing arranged on the Mac: the plain list keeps no header, the sleeping ones have theirs.
-    #expect(list(bots, layout: nil).map(\.title) == [nil, "Sleeping"])
+    // Nothing arranged on the Mac: the same places, without folders.
+    #expect(list(bots, layout: nil).map(\.title) == [nil, "Finished", "Resting", "Sleeping"])
     #expect(list([asleep(bot("p", "Pin"))], layout: nil).map(\.title) == ["Sleeping"])
     // Nobody sleeps: no such section.
-    #expect(list([bot("d", "DMT"), bot("a", "Apex")], layout: nil).map(\.title) == [nil])
-    #expect(!list([bot("d", "DMT"), bot("a", "Apex")], layout: layout).contains { $0.kind == .sleeping })
+    #expect(list([bot("d", "DMT"), bot("a", "Apex")], layout: nil).map(\.title) == ["Resting"])
+    #expect(!list([bot("d", "DMT"), bot("a", "Apex")], layout: layout).contains { $0.kind == .place(.sleeping) })
 }

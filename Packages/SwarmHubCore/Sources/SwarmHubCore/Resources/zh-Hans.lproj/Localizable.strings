@@ -297,3 +297,11 @@
 "Official" = "官方";
 "Page API" = "主页 API";
 "WeCom" = "企业微信";
+
+/* Who works on a server now */
+"%lld (%lldb · %lldh)" = "%lld (机器人 %lld · 助手 %lld)";
+"Working now: %lld bots, %lld helpers, %lld total" = "正在工作：%lld 个机器人，%lld 个助手，共 %lld 个";
+"Working now: 1 bot, %lld helpers, %lld total" = "正在工作：1 个机器人，%lld 个助手，共 %lld 个";
+"Working now: %lld bots, 1 helper, %lld total" = "正在工作：%lld 个机器人，1 个助手，共 %lld 个";
+"Working now: 1 bot, 1 helper, 2 total" = "正在工作：1 个机器人，1 个助手，共 2 个";
+"Bots: %lld · Helpers: %lld · Total: %lld" = "机器人：%lld · 助手：%lld · 总计：%lld";

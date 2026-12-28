@@ -783,6 +783,16 @@ struct Workspace: Decodable, Sendable, Equatable {
     var currentTurnSteer: Bool? = nil
     /// Code jobs on the server's hosts (`?codejobs=true`), as the Mac reads them for a bot's working state.
     var codejobActivity: CodejobActivity? = nil
+    /// The AI accounts' usage limits and the server's load, from a workspace that sends them.
+    var aiQuota: [AIQuota]? = nil
+    var serverLoad: ServerLoadSnapshot? = nil
+
+    /// Without the readings that change at every poll (`ServerStatus` keeps those): two polls of an idle server are equal.
+    var withoutReadings: Workspace {
+        var copy = self
+        copy.aiQuota = nil; copy.serverLoad = nil
+        return copy
+    }
 
     var codejobs: [CodejobActivity.Job] { codejobActivity?.hosts?.flatMap(\.jobs) ?? [] }
 

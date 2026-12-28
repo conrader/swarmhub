@@ -16,6 +16,7 @@ struct ChatView: View {
     @State private var showsVault = false
     @State private var showsModelPicker = false
     @State private var showsActiveHelpers = false
+    @State private var showsServerStatus = false
     @State private var browserBoxWaiting: BrowserBoxWaitingForPerson?
     @State private var draft = ""
     @State private var lastSyncedDraft = ""
@@ -115,6 +116,11 @@ struct ChatView: View {
 
     private var botStaleVaultSession: MobileStore.StaleVaultSession? {
         connection == store.connectionID ? store.staleVaultSession(for: bot) : nil
+    }
+
+    private struct StatusPollKey: Equatable {
+        let active: Bool
+        let connection: UUID
     }
 
     private struct VaultPollKey: Equatable {
@@ -343,6 +349,7 @@ struct ChatView: View {
                 .overlay(alignment: .top) { Divider() }
                 .accessibilityIdentifier("chat.vaultRequestCard")
             }
+            if connection == store.connectionID { ChatBotStand(bot: currentBot, chat: chat) }
             composer
         }
         .onAppear {
@@ -504,6 +511,15 @@ struct ChatView: View {
         .sheet(isPresented: $showsRulesPlaybooks) { BotRulesPlaybooksSheet(bot: bot, connection: connection) }
         .sheet(isPresented: $showsVault) { MobileVaultSheet(connection: connection) }
         .sheet(isPresented: $showsModelPicker) { MobileModelPickerSheet(bot: currentBot, connection: connection) }
+        .sheet(isPresented: $showsServerStatus) { ChatServerStatusSheet(bot: currentBot, connection: connection) }
+        .task(id: StatusPollKey(active: phase == .active, connection: connection)) {
+            // The chat's own stream carries only this bot's helpers; the counts beside the model are of the whole server.
+            guard phase == .active else { return }
+            while !Task.isCancelled {
+                await store.refreshPresenceAndHelpers(in: connection, withHelpers: true)
+                try? await Task.sleep(for: ServerStatus.chatRefresh)
+            }
+        }
         .sheet(isPresented: $showsActiveHelpers) { MobileActiveHelpersSheet(bot: currentBot, connection: connection) }
         .task(id: VaultPollKey(active: phase == .active, botID: bot.id, connection: connection)) {
             guard phase == .active, connection == store.connectionID else { return }
@@ -761,8 +777,9 @@ struct ChatView: View {
                     ) {
                         showsModelPicker = true
                     }
-                    Spacer(minLength: 0)
+                    ChatServerStatusButton(bot: currentBot) { showsServerStatus = true }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             if voice.phase.isTranscribing {
                 HStack(spacing: 10) {
