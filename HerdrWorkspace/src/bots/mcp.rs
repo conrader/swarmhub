@@ -1140,6 +1140,12 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 .map(|v| v.as_bool().ok_or_else(|| "Argument `cleanup` must be a boolean.".to_owned()))
                 .transpose()?
                 .unwrap_or(false),
+            about: args
+                .get("about")
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value(v.clone()).map_err(|_| "Argument `about` must be a list of ids such as \"msg:812\".".to_owned()))
+                .transpose()?
+                .unwrap_or_default(),
         },
         "mission_rate" => {
             let value = required_str(args, "value")?.to_ascii_lowercase();
@@ -2525,13 +2531,14 @@ fn tool_definitions_for(
         },
         {
             "name": "mission_wake",
-            "description": "Main bot only: start one tracked mission cycle on a worker bot with an optional targeted focus. Only wake bots with genuine unblocked Todos, `cleanup_due` stalling Todos (pass `cleanup: true`), actionable `new:` arrivals, or high-leverage work; never wake skip_recommended bots without an explicit cross-bot priority.",
+            "description": "Main bot only: start one tracked mission cycle on a worker bot with an optional targeted focus. Only wake bots with genuine unblocked Todos, `cleanup_due` stalling Todos (pass `cleanup: true`), actionable `new:` arrivals, something in \"Waiting on bots\" that is not `already raised` (pass its id in `about`), or high-leverage work; never wake skip_recommended bots without an explicit cross-bot priority.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bot": { "type": "string", "description": "Name of the worker bot to wake." },
                     "focus": { "type": "string", "description": "Optional targeted focus for this cycle (up to 800 characters)." },
-                    "cleanup": { "type": "boolean", "description": "Set true when nudging a `cleanup_due` bot to audit stalling or orphaned `in_review` Todos (stamps the 24h `last_cleanup_nudge_ms` cooldown and directs the bot to verify/close via `todo_done`, drop obsolete items via `todo_dismiss`, or escalate blockers)." }
+                    "cleanup": { "type": "boolean", "description": "Set true when nudging a `cleanup_due` bot to audit stalling or orphaned `in_review` Todos (stamps the 24h `last_cleanup_nudge_ms` cooldown and directs the bot to verify/close via `todo_done`, drop obsolete items via `todo_dismiss`, or escalate blockers)." },
+                    "about": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Optional ids from \"Waiting on bots\" that this wake is for, such as [\"msg:812\", \"board:41\", \"note:77\"]. The same id does not wake the same bot twice within 24 hours." }
                 },
                 "required": ["bot"],
                 "additionalProperties": false
@@ -4227,7 +4234,7 @@ mod tests {
         let wake = parse_tool_call("mission_wake", &json!({"bot": "Growth", "focus": "Ship v2"})).unwrap();
         assert!(matches!(
             wake,
-            Action::Bot(cli::Ask::MissionWake { ref bot, ref focus, cleanup: false })
+            Action::Bot(cli::Ask::MissionWake { ref bot, ref focus, cleanup: false, .. })
                 if bot == "Growth" && focus.as_deref() == Some("Ship v2")
         ));
         let cleanup_wake = parse_tool_call(
@@ -4237,12 +4244,17 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cleanup_wake,
-            Action::Bot(cli::Ask::MissionWake { ref bot, ref focus, cleanup: true })
+            Action::Bot(cli::Ask::MissionWake { ref bot, ref focus, cleanup: true, .. })
                 if bot == "NetROAS" && focus.as_deref() == Some("Audit stale queue")
         ));
         assert!(
             parse_tool_call("mission_wake", &json!({"bot": "NetROAS", "cleanup": "yes"})).is_err()
         );
+        assert!(matches!(
+            parse_tool_call("mission_wake", &json!({"bot": "Growth", "about": ["msg:812", "board:41"]})),
+            Ok(Action::Bot(cli::Ask::MissionWake { ref about, .. })) if *about == ["msg:812", "board:41"]
+        ));
+        assert!(parse_tool_call("mission_wake", &json!({"bot": "Growth", "about": "msg:812"})).is_err());
         let report = parse_tool_call(
             "mission_report",
             &json!({"cycle": "tok-1", "outcome": "no_progress", "value": "no_op", "did": "Nothing changed"}),

@@ -1599,7 +1599,7 @@ struct MissionNote {
 async fn note_mission(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
     answered((|| {
         let wanted: MissionNote = body(&bytes, "Send the note as text.")?;
-        for_bot(&w, &id, |ctx, bot| missions::note(ctx, bot, &wanted.text))?.map_err(|why| invalid(&why))?;
+        for_bot(&w, &id, |ctx, bot| missions::note_by_person(ctx, bot, &wanted.text))?.map_err(|why| invalid(&why))?;
         Ok(Json(json!({"kept":true})).into_response())
     })())
 }
