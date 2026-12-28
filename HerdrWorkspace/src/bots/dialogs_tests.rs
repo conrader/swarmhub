@@ -417,3 +417,61 @@ async fn a_bots_own_window_is_in_the_directory_until_it_is_gone_and_a_helpers_is
     fleet.see(3_000 + 2 * 3_600_000).await;
     assert_eq!(window("Operator"), Value::Null);
 }
+
+/// Core calls the session of a bot idle or done while a dialog stands in it. Its options are there to answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bots_own_dialog_at_rest_can_be_answered_by_the_person() {
+    let full_offer = format!("{}\n  Enter to confirm · Esc to cancel\n", OFFER);
+    let database = question("❯ 1. Postgres\n  2. SQLite\n  3. Type something.");
+    for (state, screen, key, options) in [
+        ("done", full_offer.as_str(), "2", vec!["1", "2", "3"]),
+        ("idle", database.as_str(), "1", vec!["1", "2", "esc"]),
+    ] {
+        let fleet = fleet(BOX);
+        let own = |field: &str, value: Value| fleet.terminals.lock().unwrap()[0][field] = value;
+        let pressed = || fleet.terminals.lock().unwrap()[0]["test_keys"].clone();
+        let open = || open_for(&fleet.history.db().unwrap(), &fleet.owner);
+        own("status", json!({"state": state}));
+        own("test_screen", json!(screen));
+        own("test_after_key", json!(BOX));
+
+        let start = now();
+        fleet.see(start).await;
+        let id = open().expect("the dialog is seen").id;
+        fleet.see(start + 1_000).await;
+        assert_eq!(open().unwrap().id, id, "the same dialog keeps its id");
+        let shown = cards(&fleet.history.db().unwrap(), start).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!((&shown[0]["bot"], &shown[0]["helper"]), (&json!(testing::id_of("Operator")), &Value::Null));
+        let offered: Vec<_> = shown[0]["options"].as_array().unwrap().iter().map(|o| o["option"].as_str().unwrap()).collect();
+        assert_eq!(offered, options);
+        assert!(pressed().is_null(), "looking presses nothing");
+
+        // It is no helper's dialog, so no bot answers it.
+        assert!(choose(&fleet.w, id, key, None, By::Bot(&fleet.owner)).await.is_err());
+        assert!(pressed().is_null());
+        choose(&fleet.w, id, key, None, By::Person).await.unwrap();
+        assert_eq!(pressed(), json!([key]));
+        fleet.see(start + 10_000).await;
+        assert!(open().is_none());
+        assert!(cards(&fleet.history.db().unwrap(), start + 10_000).unwrap().is_empty());
+    }
+}
+
+/// A resting bot whose screen shows neither its message box nor options nobody has to answer: no window is told of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resting_bots_screen_without_options_is_no_dialog() {
+    let fleet = fleet(BOX);
+    let start = now();
+    let pick = format!("{RULE}\n  Pick one\n    Staging\n  ❯ Production\n");
+    for screen in [BOX, "  Some new panel\n\n  Loading\n", pick.as_str()] {
+        fleet.terminals.lock().unwrap()[0]["test_screen"] = json!(screen);
+        fleet.see(start).await;
+        assert!(open_for(&fleet.history.db().unwrap(), &fleet.owner).is_none(), "{screen}");
+        assert!(cards(&fleet.history.db().unwrap(), start + 2 * LOADING_MS).unwrap().is_empty(), "{screen}");
+    }
+    // Core says that something blocks this one: then it is shown as it is.
+    fleet.terminals.lock().unwrap()[0]["status"] = json!({"state": "blocked"});
+    fleet.see(start).await;
+    assert!(open_for(&fleet.history.db().unwrap(), &fleet.owner).is_some());
+}

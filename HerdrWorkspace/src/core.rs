@@ -1499,7 +1499,8 @@ impl Core {
         matches!(timeout_at(until, enter).await, Ok(Ok(_)))
     }
 
-    /// Escape for the one window this server closes itself (`/auto-mode-setup`), after reading it again.
+    /// Escape for the one window this server closes itself (auto mode setup, as its settings or as the offer at
+    /// the end of a turn), after reading it again. Never another key: Yes and the lasting option are the person's.
     async fn escape_auto_mode_setup(&self, current: &Terminal, until: Instant) -> bool {
         if !matches!(self.look(current, FIRST_LOOK).await, Ok(Some(BlockedWindow::ClaudeAutoModeSetup))) {
             return false;
@@ -1629,11 +1630,14 @@ impl Core {
                     delivery.blocked_window = Some(window);
                     return Ok(delivery);
                 };
-                if !after.is_complete()
-                    || composer_input(&after.text, probe) != Some(ComposerInput::Empty)
-                {
+                if !after.is_complete() || !message_box_visible(&after.text) {
                     delivery.blocked_window =
                         detect_blocked_window(&after.text).or(Some(window));
+                    return Ok(delivery);
+                }
+                // The window is closed. Words in the box are Claude's grey suggestion or somebody's draft, which
+                // a screen without colours does not tell apart: no second paste, as in every other recovery.
+                if composer_input(&after.text, probe) != Some(ComposerInput::Empty) {
                     return Ok(delivery);
                 }
                 let Some(state) = current.retry_state() else {
@@ -1974,10 +1978,13 @@ impl Core {
         self.look(agent, LONG_LOOK).await.map_err(|_| ())
     }
 
-    /// Sends Escape once to dismiss Claude Code's `/auto-mode-setup` settings window before typing,
-    /// then re-reads the screen and returns `Ok(Some(current))` only if an empty message field is
-    /// back on the same live idle/done launch at the same turn. Returns `Ok(None)` if the session
-    /// exited, changed launch, or moved on while dismissing, and `Err(window)` if still blocked.
+    /// Sends Escape once to dismiss Claude Code's auto mode setup (its settings window, or the offer at the
+    /// end of a turn) before typing, then re-reads the screen and returns `Ok(Some(current))` only if the
+    /// message box is back on the same live idle/done launch at the same turn. Returns `Ok(None)` if the
+    /// session exited, changed launch, or moved on while dismissing, and `Err(window)` if still blocked.
+    ///
+    /// The box does not have to be empty: Claude Code writes a grey suggestion into it, and the screen has no
+    /// colours to tell that from a draft. What counts is what counts before every message (`precheck_send`).
     pub(crate) async fn dismiss_auto_mode_setup(
         &self,
         agent: &Terminal,
@@ -2018,7 +2025,7 @@ impl Core {
         else {
             return Err(BlockedWindow::ClaudeAutoModeSetup);
         };
-        if after.is_complete() && composer_input(&after.text, "") == Some(ComposerInput::Empty) {
+        if after.is_complete() && message_box_visible(&after.text) {
             Ok(Some(current))
         } else {
             Err(detect_blocked_window(&after.text).unwrap_or(BlockedWindow::ClaudeAutoModeSetup))
@@ -2539,13 +2546,19 @@ pub(crate) const BOX_NOT_SEEN: &str =
     "The message box of this session could not be seen just now, so nothing was typed. Try again in a moment.";
 
 const CLAUDE_AUTO_MODE_SETUP_TITLE: &str = "Teach auto mode about your environment?";
+/// Everything Claude Code offers under that title at the end of a turn.
+const CLAUDE_AUTO_MODE_OFFER: [&str; 3] = ["1. Yes", "2. Not now", "3. Don't show again"];
+/// How much of a window's question is quoted.
+const QUESTION_CHARS: usize = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BlockedWindow {
-    /// Claude Code's `/auto-mode-setup` full-screen settings window (exact title and footer match).
+    /// Claude Code's auto mode setup: the `/auto-mode-setup` settings window (exact title and footer), or the
+    /// offer at the end of a turn (exact title, options and footer).
     ClaudeAutoModeSetup,
-    /// Any other interactive menu or modal window blocking the composer.
-    Other { signature: String },
+    /// Any other interactive menu or modal window blocking the composer. `question`: what it asks in its own
+    /// words, where that was recognised. Text from a screen, for a person to read.
+    Other { signature: String, question: Option<String> },
     /// No message box, and nothing this server knows either.
     Unrecognised,
     /// The screen could not be read, so nothing is known about it.
@@ -2556,9 +2569,18 @@ impl BlockedWindow {
     pub(crate) fn signature(&self) -> &str {
         match self {
             Self::ClaudeAutoModeSetup => "claude_auto_mode_setup",
-            Self::Other { signature } => signature,
+            Self::Other { signature, .. } => signature,
             Self::Unrecognised => "unrecognised_screen",
             Self::Unreadable => "unreadable_screen",
+        }
+    }
+
+    /// What the window asks, in its own words: one line, secrets masked, cut.
+    pub(crate) fn question(&self) -> Option<&str> {
+        match self {
+            Self::ClaudeAutoModeSetup => Some(CLAUDE_AUTO_MODE_SETUP_TITLE),
+            Self::Other { question, .. } => question.as_deref(),
+            Self::Unrecognised | Self::Unreadable => None,
         }
     }
 
@@ -2575,7 +2597,7 @@ impl BlockedWindow {
 
     /// What a refusal of the kind `blocked` says. Which window it was is not in it, so the signature is empty.
     pub(crate) fn of_refusal(why: &str) -> Self {
-        if why == BOX_NOT_SEEN { Self::Unreadable } else { Self::Other { signature: String::new() } }
+        if why == BOX_NOT_SEEN { Self::Unreadable } else { Self::Other { signature: String::new(), question: None } }
     }
 }
 
@@ -2628,7 +2650,7 @@ pub(crate) fn detect_blocked_window(screen: &str) -> Option<BlockedWindow> {
     let is_auto_mode_footer = footer_lower.contains("to navigate")
         && footer_lower.contains("to toggle")
         && footer_lower.contains("esc to cancel");
-    if is_auto_mode_title && is_auto_mode_footer {
+    if (is_auto_mode_title && is_auto_mode_footer) || is_auto_mode_offer(panel, &footer_lower) {
         return Some(BlockedWindow::ClaudeAutoModeSetup);
     }
 
@@ -2638,7 +2660,43 @@ pub(crate) fn detect_blocked_window(screen: &str) -> Option<BlockedWindow> {
         .find(|line| !line.is_empty() && !is_menu_selection_line(line))
         .unwrap_or(footer_line);
     let signature = format!("{}|{}", prompt_probe(title), prompt_probe(footer_line));
-    Some(BlockedWindow::Other { signature })
+    Some(BlockedWindow::Other { signature, question: window_question(&screen_tail(screen)) })
+}
+
+/// Claude Code's offer at the end of a turn: the exact title above exactly its three options, and a footer that
+/// says that Escape cancels. A permission, trust or sign-in prompt has other options, also when it quotes the title.
+fn is_auto_mode_offer(panel: &[&str], footer_lower: &str) -> bool {
+    let Some(title) = panel.iter().position(|line| line.trim() == CLAUDE_AUTO_MODE_SETUP_TITLE) else {
+        return false;
+    };
+    let options: Vec<String> = panel
+        .iter()
+        .filter(|line| is_option(line))
+        .map(|line| bare_option(line).trim_end().replace('’', "'"))
+        .collect();
+    footer_lower.contains("enter to confirm")
+        && footer_lower.contains("esc to cancel")
+        && options == CLAUDE_AUTO_MODE_OFFER
+        && !panel[..title].iter().any(|line| is_option(line))
+}
+
+/// What the window on these lines (from `screen_tail`) asks: the question right above its options, otherwise its
+/// first line. Without a border above it only a question counts, because the lines there can be the chat's.
+fn window_question(lines: &[&str]) -> Option<String> {
+    let selected = lines.iter().rposition(|line| is_menu_selection_line(line))?;
+    let border = lines[..selected].iter().rposition(|line| is_box_border(line));
+    let panel = &lines[border.map_or(0, |at| at + 1)..selected];
+    let options = panel.iter().position(|line| is_option(line)).unwrap_or(panel.len());
+    let above: Vec<&str> =
+        panel[..options].iter().copied().filter(|line| line.chars().any(char::is_alphanumeric)).collect();
+    let asked = above.iter().rev().find(|line| line.ends_with('?')).or(border.and(above.first()))?;
+    let words: String = asked.chars().filter(|c| !c.is_control()).collect();
+    let masked = crate::secret_mask::mask(&words);
+    let mut cut: String = masked.chars().take(QUESTION_CHARS).collect();
+    if cut.len() < masked.len() {
+        cut.push('…');
+    }
+    Some(cut)
 }
 
 const BOX_GLYPHS: [char; 4] = ['>', '❯', '›', '$'];
@@ -2666,9 +2724,14 @@ pub(crate) fn is_box_border(line: &str) -> bool {
         || (line.starts_with(['▀', '▄']) && line.chars().all(|c| matches!(c, '▀' | '▄')))
 }
 
+/// A line of a menu without the mark that moves with the selection.
+fn bare_option(line: &str) -> &str {
+    line.trim_start_matches(['❯', '›', '▸', '▶', '→', '>', '│', ' '])
+}
+
 /// `1. Yes` or `2) No`, with or without a selection mark in front.
 fn is_option(line: &str) -> bool {
-    let line = line.trim_start_matches(['❯', '›', '▸', '▶', '→', '>', '│', ' ']);
+    let line = bare_option(line);
     let digits = line.chars().take_while(char::is_ascii_digit).count();
     (1..=2).contains(&digits)
         && line[digits..].strip_prefix(['.', ')']).is_some_and(|rest| rest.starts_with(' '))
@@ -2744,10 +2807,10 @@ fn menu_window(screen: &str) -> Option<BlockedWindow> {
     let options: Vec<String> = lines
         .iter()
         .filter(|line| is_option(line))
-        .map(|line| prompt_probe(line.trim_start_matches(['❯', '›', '▸', '▶', '→', '>', '│', ' '])))
+        .map(|line| prompt_probe(bare_option(line)))
         .collect();
     let last = &options[options.len().saturating_sub(4)..];
-    Some(BlockedWindow::Other { signature: format!("menu|{}", last.join("|")) })
+    Some(BlockedWindow::Other { signature: format!("menu|{}", last.join("|")), question: window_question(&lines) })
 }
 
 fn dialog_visible(screen: &str) -> bool {
@@ -2870,7 +2933,7 @@ impl Terminal {
         })
     }
 
-    fn at_rest(&self) -> bool {
+    pub(crate) fn at_rest(&self) -> bool {
         self.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
     }
 
@@ -5019,6 +5082,131 @@ Started background server.\n\
         let ordinary_prose = "\
 You can press ↑/↓ to navigate · space to toggle · esc to cancel when the dialog appears.\n";
         assert_eq!(detect_blocked_window(ordinary_prose), None);
+    }
+
+    /// The offer at the end of a turn, with its footer and the selection on option `selected`.
+    fn offer(selected: usize) -> String {
+        let options: String = CLAUDE_AUTO_MODE_OFFER
+            .iter()
+            .enumerate()
+            .map(|(at, option)| format!("  {} {option}\n", if at + 1 == selected { "❯" } else { " " }))
+            .collect();
+        format!(
+            "● Done.\n\n{RULE}\n  {CLAUDE_AUTO_MODE_SETUP_TITLE}\n\n  Auto mode works better when it knows your environment. Takes about a minute.\n\n{options}\n  Enter to confirm · Esc to cancel\n"
+        )
+    }
+
+    #[test]
+    fn the_offer_at_the_end_of_a_turn_is_known_by_its_title_its_options_and_its_footer() {
+        for selected in 1..=3 {
+            let screen = offer(selected);
+            assert_eq!(detect_blocked_window(&screen), Some(BlockedWindow::ClaudeAutoModeSetup), "{screen}");
+            assert_eq!(blocking_window(&screen), Some(BlockedWindow::ClaudeAutoModeSetup), "{screen}");
+        }
+        let known = offer(1);
+        assert_eq!(
+            detect_blocked_window(&known.replace("Don't", "Don’t")),
+            Some(BlockedWindow::ClaudeAutoModeSetup)
+        );
+        // Anything else about it, and it is a window like every other, which is never closed from here.
+        let others = [
+            known.replace("your environment?", "your projects?"),
+            known.replace("2. Not now", "2. No"),
+            known.replace("    3. Don't show again\n", ""),
+            known.replace("3. Don't show again\n", "3. Don't show again\n    4. Sign in\n"),
+            known.replace("Enter to confirm · Esc to cancel", "Enter to confirm · Esc to go back"),
+            known.replace("\n  Enter to confirm · Esc to cancel\n", ""),
+            // A permission prompt whose command quotes the title, alone or with all of its options.
+            format!("{RULE}\n  Bash command\n\n  {CLAUDE_AUTO_MODE_SETUP_TITLE}\n\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n\n  Enter to confirm · Esc to cancel\n"),
+            format!("{RULE}\n  Bash command\n\n  {CLAUDE_AUTO_MODE_SETUP_TITLE}\n  1. Yes\n  2. Not now\n  3. Don't show again\n\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n\n  Enter to confirm · Esc to cancel\n"),
+        ];
+        for screen in &others {
+            assert!(matches!(blocking_window(screen), Some(BlockedWindow::Other { .. })), "{screen}");
+        }
+        // Quoted in an answer above the message box it is no window at all.
+        assert_eq!(blocking_window(&format!("{known}\n{RULE}\n❯ \n{RULE}\n  ? for shortcuts\n")), None);
+    }
+
+    #[test]
+    fn a_window_is_named_by_its_own_question() {
+        let named = |screen: &str| blocking_window(screen).and_then(|window| window.question().map(str::to_owned));
+        assert_eq!(named(&offer(1)).as_deref(), Some(CLAUDE_AUTO_MODE_SETUP_TITLE));
+        // Without its footer it is another window, with the same question.
+        assert_eq!(named(SETUP_OFFER).as_deref(), Some(CLAUDE_AUTO_MODE_SETUP_TITLE));
+        for (screen, question) in [
+            (format!("{RULE}\n  Bash command\n\n  rm -rf build\n\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend\n"), "Do you want to proceed?"),
+            (format!("{RULE}\n Which database?\n   1. Postgres\n ❯ 2. SQLite\n{RULE}\n Enter to select · ↑/↓ to navigate · Esc to cancel\n"), "Which database?"),
+            (format!("{RULE}\n  Select login method\n  ❯ Claude account\n  ↑/↓ to navigate · Enter to select · Esc to cancel\n"), "Select login method"),
+            ("╭──────────────╮\n│ Trust folder?│\n│ ❯ 1. Yes     │\n│   2. No      │\n╰──────────────╯\n".to_owned(), "Trust folder?"),
+        ] {
+            assert_eq!(named(&screen).as_deref(), Some(question), "{screen}");
+        }
+        // No border above it: the line there can be the chat's.
+        assert_eq!(named("● All tests pass.\n› 1. Yes, continue\n  2. No, quit\n\n  Press enter to continue\n"), None);
+        // One bounded line without a secret.
+        let secret = format!("ghp_{}", "a1B2".repeat(9));
+        let ask = |words: &str| named(&format!("{RULE}\n  {words}\n  ❯ 1. Yes\n    2. No\n  Enter to confirm · Esc to cancel\n")).unwrap();
+        assert!(!ask(&format!("Send {secret} there?")).contains(&secret));
+        assert!(ask(&format!("{}?", "long ".repeat(100))).chars().count() <= QUESTION_CHARS + 1);
+        for window in [BlockedWindow::Unrecognised, BlockedWindow::Unreadable] {
+            assert_eq!(window.question(), None);
+        }
+    }
+
+    /// After Escape Claude Code's box can hold a grey suggestion. The screen has no colours, so it reads like a
+    /// draft (`OtherInput`), and the box is back all the same.
+    #[tokio::test]
+    async fn a_grey_suggestion_in_the_box_after_escape_is_no_failure() {
+        let window = offer(1);
+        for held in ["", "Try \"fix lint errors\"", "run the tests and commit"] {
+            let after = format!("● Done.\n\n{RULE}\n❯ {held}\n{RULE}\n  ? for shortcuts\n");
+            let expected = if held.is_empty() { ComposerInput::Empty } else { ComposerInput::OtherInput };
+            assert_eq!(composer_input(&after, ""), Some(expected), "{held}");
+            let (result, calls) = scripted_send(
+                vec![
+                    ("terminal.read", json!({"text": window, "complete": true})),
+                    ("hello", hello(true)),
+                    ("terminal.get", terminal("idle", 3)),
+                    ("terminal.read", json!({"text": window, "complete": true})),
+                    ("terminal.keys", json!({"status": "idle", "turn": 3})),
+                    ("terminal.get", terminal("idle", 3)),
+                    ("terminal.read", json!({"text": after, "complete": true})),
+                    ("terminal.send", json!({"status": "working", "started": true, "turn": 3})),
+                ],
+                Duration::ZERO,
+                |_| true,
+            )
+            .await;
+            let delivery = result.unwrap();
+            assert_eq!((delivery.started, delivery.blocked_before_send), (Some(true), false), "{held}");
+            let keys: Vec<_> = calls.iter().filter(|c| c["method"] == "terminal.keys").collect();
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0]["params"]["keys"], json!(["esc"]), "never Yes, never the lasting option");
+        }
+    }
+
+    /// The offer opened under a message that was already typed. Escape closes it. Over words that can be a draft
+    /// nothing is pasted a second time, and nobody is told of a window that is closed.
+    #[tokio::test]
+    async fn a_box_with_other_words_after_escape_gets_no_second_paste_and_is_no_window() {
+        let window = offer(1);
+        let after = format!("{RULE}\n❯ run the tests and commit\n{RULE}\n  ? for shortcuts\n");
+        let (delivery, calls) = terminal_send(Some(false), vec![
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text": window})),
+            ("hello", hello(true)),
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text": window, "complete": true})),
+            ("terminal.keys", json!({"status": "idle", "turn": 3})),
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text": after})),
+        ]).await;
+        assert_eq!(delivery.started, Some(false));
+        assert_eq!(delivery.blocked_window, None);
+        let keys: Vec<_> = calls.iter().filter(|c| c["method"] == "terminal.keys").collect();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0]["params"]["keys"], json!(["esc"]));
+        assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 1);
     }
 
     #[tokio::test]
