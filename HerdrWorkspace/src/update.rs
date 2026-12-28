@@ -159,7 +159,7 @@ fn parse(version: &str) -> Option<[u64; 3]> {
 }
 
 /// Only a release that is strictly newer is ever installed, so an old signed release cannot be replayed.
-fn newer(candidate: &str, than: &str) -> bool {
+pub(crate) fn newer(candidate: &str, than: &str) -> bool {
     matches!((parse(candidate), parse(than)), (Some(candidate), Some(than)) if candidate > than)
 }
 

@@ -24,6 +24,8 @@ const BOOT_WAITING_MAX_ITEMS: usize = 3;
 
 pub(crate) const STEER_SETTLE_GRACE_MS: i64 = 3 * 1_000;
 pub(crate) const HELPER_FOLLOWUP_RETRY_DEADLINE_MS: i64 = 30 * 60 * 1_000;
+/// A message typed into a session that ended is given to the next session only this long.
+const LOST_STEER_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
 
 const PERSON_TITLE_MAX_CHARS: usize = 180;
 const ASK_TITLE_MAX_CHARS: usize = 180;
@@ -1422,7 +1424,8 @@ pub(crate) fn format_open_todos_for_boot_excluding(
     }
     let (waiting, mut items): (Vec<_>, Vec<_>) = items.into_iter().partition(|t| t.waiting.is_some());
     let header = if items.is_empty() { format!("{BOOT_TODOS_LEAD} No open work.") } else { header };
-    // Prioritize in_progress and in_review first, then failed, then unblocked queued, then blocked queued.
+    let requests = todos::person_requests(db, bot_id, now_ms)?;
+    // The person's own requests first. Then in_progress and in_review, failed, unblocked queued, blocked queued.
     items.sort_by_key(|t| {
         let rank = match t.status.as_str() {
             "in_progress" => 0,
@@ -1431,7 +1434,7 @@ pub(crate) fn format_open_todos_for_boot_excluding(
             "queued" if !t.is_blocked() => 3,
             _ => 4,
         };
-        (rank, std::cmp::Reverse(t.updated_ms), t.id)
+        (!requests.contains_key(&t.id), rank, std::cmp::Reverse(t.updated_ms), t.id)
     });
 
     let footer = |omitted: usize| format!("\n- (+{omitted} more; call todo_list)");
@@ -1509,6 +1512,8 @@ pub(crate) fn strip_boot_todos_section(text: &str) -> String {
 
 /// Re-queues any accepted mid-turn steer (`task_status.state = 'steer_accepted'`) on `launch_key`
 /// whose turn ended without covering it (not cleared by `history::clear_steer_task_status_up_to_on`).
+/// Those typed into an earlier session of this bot, which ended before it answered them, are moved to
+/// this one: nothing else looks at a session that is gone.
 /// Reuses `person_pending` for delivery; idempotent via `bot_state('steer_redelivered:<task_id>')`.
 pub(crate) fn requeue_uncovered_steers_on_ready(
     ctx: &Ctx<'_>,
@@ -1586,6 +1591,15 @@ pub(crate) fn requeue_uncovered_steers_on_ready(
         })?
         .collect::<rusqlite::Result<_>>()?;
     drop(stmt);
+    let lost = steers_of_ended_sessions(ctx, bot_id, key, (core_id.as_str(), address.as_str(), created_ms))?;
+    for (task_id, ..) in &lost {
+        // The answer is matched by session, so the message now belongs to the one that gets it.
+        ctx.db.execute(
+            "UPDATE journal SET core_id = ?2, address = ?3, created_ms = ?4 WHERE id = ?1",
+            params![task_id, core_id, address, created_ms],
+        )?;
+    }
+    let candidates: Vec<_> = lost.into_iter().chain(candidates).collect();
 
     let mut requeued = 0usize;
     for (task_id, text, at_ms, has_pre_steer_reply) in candidates {
@@ -1616,6 +1630,58 @@ pub(crate) fn requeue_uncovered_steers_on_ready(
         requeued += 1;
     }
     Ok(requeued)
+}
+
+/// Accepted steers of the last day whose session is not the bot's current one, without an answer that
+/// covers them and with no closed Todo: `(task, text, at_ms, true)`, oldest first.
+fn steers_of_ended_sessions(
+    ctx: &Ctx<'_>,
+    bot_id: &str,
+    launch_key: &str,
+    (core_id, address, created_ms): (&str, &str, i64),
+) -> rusqlite::Result<Vec<(i64, String, i64, bool)>> {
+    // Only the bot's newest session may take over, never an older one that is still shown.
+    let newest: bool = ctx.db.query_row(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM journal mine JOIN journal later
+               ON later.agent = mine.agent AND later.id > mine.id
+             WHERE mine.launch_key = ?1 AND later.launch_key IS NOT NULL AND later.state != 'not_sent')",
+        [launch_key],
+        |r| r.get(0),
+    )?;
+    if !newest {
+        return Ok(Vec::new());
+    }
+    ctx.db
+        .prepare_cached(
+            "SELECT j.id, j.text, j.at_ms, 1
+             FROM task_status ts
+             JOIN journal j ON j.id = ts.task
+             JOIN bots b ON b.id = ts.bot AND b.agent_name = j.agent
+             WHERE ts.state = 'steer_accepted' AND ts.bot = ?1
+               AND j.kind = 'task' AND j.detail = 'steer' AND j.state IN ('sent', 'start_not_observed')
+               AND j.at_ms > ?5 AND trim(coalesce(j.text, '')) != ''
+               AND NOT (j.core_id = ?2 AND j.address = ?3 AND j.created_ms = ?4)
+               AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task = j.id)
+               AND NOT EXISTS (SELECT 1 FROM bot_state s WHERE s.key = 'steer_redelivered:' || j.id)
+               AND NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = j.id)
+               AND NOT EXISTS (SELECT 1 FROM task_reply_receipts tr WHERE tr.task = j.id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM journal r
+                   WHERE r.answers_task = j.id AND r.kind = 'reply' AND r.state = 'received'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM bot_todos t
+                   WHERE t.bot = ts.bot AND t.external_ref = 'journal:' || j.id
+                     AND t.status IN ('done', 'dismissed')
+               )
+             ORDER BY j.id ASC",
+        )?
+        .query_map(
+            params![bot_id, core_id, address, created_ms, ctx.now.saturating_sub(LOST_STEER_MAX_AGE_MS)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?
+        .collect()
 }
 
 // ---- 5. Failed Helper Follow-Up Retry Once (30m) + Mark Todo Ready ----
@@ -2215,6 +2281,66 @@ mod tests {
             .unwrap();
         assert_eq!(queued, vec![steer_uncovered]);
         assert!(!queued.contains(&steer_covered));
+    }
+
+    #[test]
+    fn a_steer_lost_with_its_session_reaches_the_next_session_once() {
+        let (_dir, history) = testing::journal(&["Alpha"]);
+        let bot = testing::bot(&history, "Alpha");
+        let old = testing::session(&history, "Alpha", "t1");
+        let set = Settings::default();
+        let t0 = 1_700_000_000_000_i64;
+        let steer = |text: &str, at: i64| -> i64 {
+            let db = history.db().unwrap();
+            let id: i64 = db
+                .query_row(
+                    "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                     SELECT core_id, address, created_ms, ?2, 'task', 'sent', ?3, 'steer', ?4
+                     FROM journal WHERE launch_key = ?1 RETURNING id",
+                    params![old, bot.agent_name, text, at],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO task_status(task, bot, client_id, state) VALUES (?1, ?2, ?3, 'steer_accepted')",
+                params![id, bot.id, format!("c{id}")],
+            )
+            .unwrap();
+            id
+        };
+        steer("Look at the old invoice", t0 - 2 * LOST_STEER_MAX_AGE_MS);
+        let closed = steer("Rename the beta channel", t0);
+        let lost = steer("Rotate the staging key", t0 + 1);
+        let lost_todo = {
+            let db = history.db().unwrap();
+            let (done, _) = track_person_task(&db, &bot.id, closed, "Rename the beta channel", t0).unwrap().unwrap();
+            todos::transition(&db, &bot.id, done, "done", None, None, t0 + 1).unwrap().unwrap().unwrap();
+            track_person_task(&db, &bot.id, lost, "Rotate the staging key", t0 + 1).unwrap().unwrap().0
+        };
+
+        // The session is replaced before anyone sees its turn end.
+        let new = testing::session(&history, "Alpha", "t2");
+        let ready = |at: i64| {
+            testing::at(&history, at, &set, |ctx| requeue_uncovered_steers_on_ready(ctx, &bot.id, Some(&new)))
+        };
+        assert_eq!(ready(t0 + 1_000), 1);
+        assert_eq!(ready(t0 + 60_000), 0, "at most once");
+
+        let db = history.db().unwrap();
+        let queued: Vec<(i64, String, String)> = db
+            .prepare(
+                "SELECT p.task, p.address, j.address FROM person_pending p JOIN journal j ON j.id = p.task
+                 WHERE p.state = 'pending'",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(queued, [(lost, "t2".to_owned(), "t2".to_owned())]);
+        // Its delivery joins the Todo it already has.
+        let again = track_person_task(&db, &bot.id, lost, "Rotate the staging key", t0 + 61_000).unwrap();
+        assert_eq!(again, Some((lost_todo, false)));
     }
 
     #[test]

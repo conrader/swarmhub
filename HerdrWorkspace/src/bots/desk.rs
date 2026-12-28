@@ -4115,10 +4115,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             }
         }
     }
-    let with_todos = super::with_live_todos_for_session(
+    let with_todos = super::with_live_todos_for_task(
         &w.history,
         &bot.agent_name,
-        Some((&agent.address, agent.created_ms)),
         None,
         text.clone(),
     );
