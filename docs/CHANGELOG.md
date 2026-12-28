@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Brings the AI quota and the server's one-minute load back to the message box on the Mac, beside the model picker. Clicking the quota opens all AI usage limits and the server load (#todo-6698).
 - Lists the shell commands a bot left running in the background under it in the sidebar (Mac and iPhone), with a dot, the command and its running time. Helpers keep the bot's small face, and a running command does not make the bot look busy (#todo-6702).
 
 ## 0.8.259 (build 291)
