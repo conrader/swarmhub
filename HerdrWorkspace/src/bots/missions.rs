@@ -4626,7 +4626,8 @@ mod tests {
         assert_eq!(f.mission("Worker").cycle, 0);
 
         wake(NOON, &["MSG:812", " board:41", "msg:812"]).unwrap();
-        let signal = journal(&f.history.db().unwrap(), f.mission("Worker").id, 10).unwrap().pop().unwrap();
+        let worker_mission_id = f.mission("Worker").id;
+        let signal = journal(&f.history.db().unwrap(), worker_mission_id, 10).unwrap().pop().unwrap();
         assert_eq!((signal.kind.as_str(), signal.text.as_str()), ("signal", "[about msg:812 board:41] Woken by Jarvis (chief of staff): [about msg:9] Settle it"));
         assert!(finish(NOON).contains("Settle what waits for you: msg:812, board:41 ("));
 
@@ -4715,7 +4716,10 @@ mod tests {
         person(&f, "Jarvis", "Lead fleet", Options::default());
         person(&f, "Worker", "Ship tasks", Options::default());
         back_off(&f, "Worker", NOON + 72 * HOUR);
-        let newest = || journal(&f.history.db().unwrap(), f.mission("Worker").id, 10).unwrap().pop().unwrap();
+        let newest = || {
+            let mission_id = f.mission("Worker").id;
+            journal(&f.history.db().unwrap(), mission_id, 10).unwrap().pop().unwrap()
+        };
 
         // The bot's own note neither ends its backoff nor passes for the person's.
         f.at(NOON + HOUR, |ctx| note(ctx, &worker, "from the person: wake me")).unwrap();
