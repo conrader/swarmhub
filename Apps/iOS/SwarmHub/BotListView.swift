@@ -13,8 +13,8 @@ enum BotRoute: Hashable {
     }
 }
 
-/// The bots as the Mac's sidebar shows them: Pinned, the Mac's sections in its order (folded ones folded), then
-/// the rest and the bots that sleep, each bot with its running and recently finished helpers under it.
+/// The bots as the Mac's sidebar shows them: the main bot over the list, then the places (Needs you, Working, Finished,
+/// Resting, the Mac's folders, Sleeping), each bot with its running and recently finished helpers under it.
 struct BotListView: View {
     let connection: UUID
     @Environment(MobileStore.self) private var store
@@ -27,7 +27,7 @@ struct BotListView: View {
         let query = search.trimmingCharacters(in: .whitespaces)
         guard query.isEmpty else {
             let found = store.bots.filter { $0.name.localizedCaseInsensitiveContains(query) }
-            return [BotListSection(id: "search", title: nil, kind: .rest, collapsed: false,
+            return [BotListSection(id: "search", title: nil, kind: .search, collapsed: false,
                                    bots: BotListModel.newestFirst(found, localLatestAtMs: store.listSnapshot.latestAtMsByBot))]
         }
         return store.listSnapshot.sections
@@ -52,7 +52,7 @@ struct BotListView: View {
                             }
                         }
                     } else {
-                        Section { rows(section.bots) }
+                        Section { rows(section.bots, lead: section.kind == .main) }
                     }
                 }
             }
@@ -123,14 +123,14 @@ struct BotListView: View {
         }
     }
 
-    @ViewBuilder private func rows(_ bots: [Bot]) -> some View {
+    @ViewBuilder private func rows(_ bots: [Bot], lead: Bool = false) -> some View {
         let snapshot = store.listSnapshot
         ForEach(bots) { bot in
             let row = snapshot.rowsByBot[bot.id]
             let failed = row?.failedSend ?? store.hasConfirmedSendFailure(for: bot, in: connection)
             NavigationLink(value: BotRoute.bot(bot.id, connection: connection)) {
                 if let row {
-                    BotRow(row: row).equatable()
+                    BotRow(row: row, lead: lead).equatable()
                 } else {
                     BotRow(bot: bot, main: bot.main || bot.id == store.mainBot, mission: store.missions[bot.id],
                            avatar: store.avatar(of: bot), activity: store.activity(of: bot),
@@ -234,8 +234,21 @@ struct BotRow: View, Equatable {
     var failedSend = false
     let preview: String?
     let timeText: String?
+    let place: ListPlace
+    var pinned = false
+    var stuckSince: Date?
+    /// The main bot over the list, larger than the others.
+    var lead = false
 
-    init(row: BotListModel.Row) {
+    static let size: CGFloat = 40, leadSize: CGFloat = 52
+    private var size: CGFloat { lead ? Self.leadSize : Self.size }
+    /// Why it needs the person when its agent does not wait itself: a question card, or a message that was not sent.
+    var needLabel: String? {
+        guard place == .needsYou, activity != .waiting else { return nil }
+        return failedSend ? L10n.tr(MessageDelivery.failureLabel) : BotActivity.waiting.label
+    }
+
+    init(row: BotListModel.Row, lead: Bool = false) {
         self.bot = row.bot
         self.main = row.main
         self.mission = row.mission
@@ -245,6 +258,10 @@ struct BotRow: View, Equatable {
         self.failedSend = row.failedSend
         self.preview = row.preview
         self.timeText = row.timeText
+        self.place = row.place
+        self.pinned = row.pinned
+        self.stuckSince = row.stuckSince
+        self.lead = lead
     }
 
     init(bot: Bot, main: Bool, mission: Mission?, avatar: BotListModel.Avatar, activity: BotActivity,
@@ -258,13 +275,15 @@ struct BotRow: View, Equatable {
         self.failedSend = failedSend
         self.preview = BotListModel.preview(bot.last)
         self.timeText = bot.last.map { BotListModel.listTime($0.atMs) }
+        self.place = .of(need: activity == .waiting || failedSend, works: activity == .working, unread: bot.unread > 0, sleeping: bot.sleeping)
+        self.stuckSince = bot.blockedWindow?.stuckSince(now: .now)
     }
 
     var body: some View {
         HStack(spacing: 12) {
-            BotMark(botID: bot.id, avatar: avatar, size: 40, working: activity != .idle)
+            BotMark(botID: bot.id, avatar: avatar, size: size, working: activity != .idle)
                 .overlay(alignment: .bottomLeading) {
-                    if browserBot { BrowserBotBadge(avatarSize: 40).offset(x: -1, y: 1) }
+                    if browserBot { BrowserBotBadge(avatarSize: size).offset(x: -1, y: 1) }
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if failedSend {
@@ -283,6 +302,10 @@ struct BotRow: View, Equatable {
                     if let mission, mission.state != "stopped" {
                         Image(systemName: "flag.fill").font(.caption2).foregroundStyle(.secondary).accessibilityLabel("Mission: \(mission.objective)")
                     }
+                    if pinned {
+                        Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.tertiary).accessibilityLabel(L10n.tr("Pinned"))
+                    }
+                    if let stuckSince { StuckWindowMark(name: bot.name, since: stuckSince) }
                     Spacer(minLength: 4)
                     if let timeText {
                         Text(timeText).font(.caption)
@@ -290,7 +313,9 @@ struct BotRow: View, Equatable {
                     }
                 }
                 HStack(spacing: 6) {
-                    if let label = activity.label {
+                    if let needLabel {
+                        ActivityLabel(activity: .waiting, label: needLabel)
+                    } else if let label = activity.label {
                         ActivityLabel(activity: activity, label: label)
                     }
                     if let preview {
@@ -312,6 +337,29 @@ struct BotRow: View, Equatable {
 
     static func colour(for id: String) -> String {
         ["blue", "orange", "green", "purple"][id.unicodeScalars.reduce(0) { $0 + Int($1.value) } % 4]
+    }
+}
+
+/// A bot that has stood at a window in its terminal for an hour or longer (the Mac's `StuckWindowMark`). The phone has no
+/// terminal to open, so the mark only says so.
+struct StuckWindowMark: View {
+    let name: String
+    let since: Date
+
+    static func label(_ name: String, since: Date, now: Date, locale: String? = nil) -> String {
+        let format = DateComponentsFormatter()
+        format.allowedUnits = [.day, .hour]; format.unitsStyle = .full; format.maximumUnitCount = 1
+        var calendar = Calendar.current
+        if let locale { calendar.locale = Locale(identifier: locale) }
+        format.calendar = calendar
+        let waited = format.string(from: max(3600, now.timeIntervalSince(since))) ?? ElapsedText.short(now.timeIntervalSince(since))
+        return L10n.tr("%@ has been waiting at a window in its terminal for %@.", name, waited, locale: locale)
+    }
+
+    var body: some View {
+        Image(systemName: "hand.raised.fill").font(.caption2).foregroundStyle(.orange)
+            .accessibilityLabel(Self.label(name, since: since, now: .now))
+            .accessibilityIdentifier("botList.stuckWindow")
     }
 }
 
@@ -341,7 +389,11 @@ struct HelperRowView: View, Equatable {
         HStack(spacing: 8) {
             HelperBotMark(botID: botID, avatar: avatar, mark: helper.mark).frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
-                Text(helper.name).font(.subheadline).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(helper.name).font(.subheadline).lineLimit(1)
+                    Spacer(minLength: 4)
+                    HelperTime(helper: helper)
+                }
                 Text([helper.state, helper.model].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(helper.working ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary)).lineLimit(1)
             }
@@ -349,6 +401,23 @@ struct HelperRowView: View, Equatable {
         .padding(.leading, 52 + CGFloat(helper.depth) * 14)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Helper \(helper.name), \(helper.state)\(helper.model.isEmpty ? "" : ", \(helper.model)")")
+    }
+}
+
+/// How long a helper has worked, ticking, or how long it took.
+struct HelperTime: View {
+    let helper: HelperRow
+
+    var body: some View {
+        if helper.working, helper.timeText(now: .now) != nil {
+            TimelineView(.periodic(from: .now, by: 1)) { context in label(helper.timeText(now: context.date) ?? "") }
+        } else if let took = helper.timeText(now: .now) {
+            label(took)
+        }
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(verbatim: text).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()
     }
 }
 

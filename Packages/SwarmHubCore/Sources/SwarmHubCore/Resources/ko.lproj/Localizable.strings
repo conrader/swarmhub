@@ -297,3 +297,11 @@
 "Official" = "공식";
 "Page API" = "페이지 API";
 "WeCom" = "WeCom";
+
+/* Who works on a server now */
+"%lld (%lldb · %lldh)" = "%lld (봇 %lld · 도우미 %lld)";
+"Working now: %lld bots, %lld helpers, %lld total" = "현재 작업 중: 봇 %lld개, 도우미 %lld개, 총 %lld개";
+"Working now: 1 bot, %lld helpers, %lld total" = "현재 작업 중: 봇 1개, 도우미 %lld개, 총 %lld개";
+"Working now: %lld bots, 1 helper, %lld total" = "현재 작업 중: 봇 %lld개, 도우미 1개, 총 %lld개";
+"Working now: 1 bot, 1 helper, 2 total" = "현재 작업 중: 봇 1개, 도우미 1개, 총 2개";
+"Bots: %lld · Helpers: %lld · Total: %lld" = "봇: %lld · 도우미: %lld · 합계: %lld";

@@ -147,21 +147,7 @@ struct ComposerModelQuotaProjection: Equatable, Sendable {
 
     /// Selects the governing display window for a quota row: prefers `weekly` to stay consistent with
     /// `AIQuotaFooter`, unless `shortWindow` is critical/exhausted (>= 95%) and exceeds `weekly`.
-    static func primaryWindow(of quota: AIQuota) -> AIQuota.Window? {
-        switch (quota.weekly, quota.shortWindow) {
-        case let (weekly?, short?):
-            if AIQuota.level(short.usedPercent) == .critical && short.usedPercent > weekly.usedPercent {
-                return short
-            }
-            return weekly
-        case let (weekly?, nil):
-            return weekly
-        case let (nil, short?):
-            return short
-        case (nil, nil):
-            return nil
-        }
-    }
+    static func primaryWindow(of quota: AIQuota) -> AIQuota.Window? { quota.leadingWindow }
 
     static func secondaryWindow(of quota: AIQuota, primary: AIQuota.Window) -> AIQuota.Window? {
         guard let weekly = quota.weekly, let short = quota.shortWindow else { return nil }

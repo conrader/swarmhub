@@ -29,17 +29,17 @@ struct WorkingAgentsLabel: View {
         HStack(spacing: 3) {
             Text(verbatim: "·").foregroundStyle(.tertiary)
             ViewThatFits(in: .horizontal) {
-                Text(verbatim: counts.wideText()).fixedSize()
+                Text(verbatim: counts.wideText(locale: L10n.renderLocale)).fixedSize()
                 Text(verbatim: counts.narrowText).fixedSize()
             }
             .monospacedDigit()
             .foregroundStyle(counts.total == 0 ? .tertiary : .secondary)
         }
-        .help(counts.summary())
+        .help(counts.summary(locale: L10n.renderLocale))
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isStaticText)
-        .accessibilityLabel(counts.summary())
-        .accessibilityValue(Text(verbatim: counts.summary()))
+        .accessibilityLabel(counts.summary(locale: L10n.renderLocale))
+        .accessibilityValue(Text(verbatim: counts.summary(locale: L10n.renderLocale)))
     }
 }
 
@@ -215,7 +215,8 @@ struct AIQuotaDetails: View {
             fallbackServerName: serverName,
             fallbackActiveBots: fallbackActivity?.agents,
             fallbackActiveHelpers: fallbackActivity?.helpers,
-            working: workingAgents?()
+            working: workingAgents?(),
+            locale: L10n.renderLocale
         )
 
         VStack(alignment: .leading, spacing: 12) {

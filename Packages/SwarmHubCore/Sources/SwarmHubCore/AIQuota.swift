@@ -3,38 +3,50 @@ import Foundation
 /// How much of an AI account's usage limit is used, as its agent program last reported it to a workspace server
 /// (`ai_quota` in the workspace feed). Codex, Claude Code (its subscription windows) and Antigravity (one reading
 /// per quota group, "Antigravity Gemini") report theirs; OpenCode does not.
-struct AIQuota: Decodable, Sendable, Equatable {
-    struct Window: Decodable, Sendable, Equatable {
-        let usedPercent: Int
-        var windowMins: Int? = nil
+public struct AIQuota: Decodable, Sendable, Equatable {
+    public struct Window: Decodable, Sendable, Equatable {
+        public let usedPercent: Int
+        public var windowMins: Int? = nil
         /// Unix seconds.
-        var resetsAt: Int64? = nil
+        public var resetsAt: Int64? = nil
 
-        var resetDate: Date? { resetsAt.map { Date(timeIntervalSince1970: TimeInterval($0)) } }
+        public init(usedPercent: Int, windowMins: Int? = nil, resetsAt: Int64? = nil) {
+            self.usedPercent = usedPercent; self.windowMins = windowMins; self.resetsAt = resetsAt
+        }
+
+        public var resetDate: Date? { resetsAt.map { Date(timeIntervalSince1970: TimeInterval($0)) } }
     }
 
-    let provider: String
-    var template: String? = nil
-    var managedAccountId: String? = nil
-    var accountLabel: String? = nil
-    var accountEmail: String? = nil
-    var accountId: String? = nil
-    var plan: String? = nil
+    public let provider: String
+    public var template: String? = nil
+    public var managedAccountId: String? = nil
+    public var accountLabel: String? = nil
+    public var accountEmail: String? = nil
+    public var accountId: String? = nil
+    public var plan: String? = nil
     /// The shorter rolling window and the longer one, as the program names them.
-    var primary: Window? = nil
-    var secondary: Window? = nil
-    let updatedMs: Int64
+    public var primary: Window? = nil
+    public var secondary: Window? = nil
+    public let updatedMs: Int64
 
-    static let week = 7 * 24 * 60
+    public init(provider: String, template: String? = nil, managedAccountId: String? = nil, accountLabel: String? = nil,
+                accountEmail: String? = nil, accountId: String? = nil, plan: String? = nil, primary: Window? = nil,
+                secondary: Window? = nil, updatedMs: Int64) {
+        self.provider = provider; self.template = template; self.managedAccountId = managedAccountId
+        self.accountLabel = accountLabel; self.accountEmail = accountEmail; self.accountId = accountId; self.plan = plan
+        self.primary = primary; self.secondary = secondary; self.updatedMs = updatedMs
+    }
+
+    public static let week = 7 * 24 * 60
 
     /// Under the list: which AIs are shown, and which report no limit.
-    static let footnote = "Shown for AIs whose agents report limits to their server once they have run: Codex, and on up-to-date servers also Claude (subscription) and Antigravity. OpenCode reports none."
+    public static let footnote = "Shown for AIs whose agents report limits to their server once they have run: Codex, and on up-to-date servers also Claude (subscription) and Antigravity. OpenCode reports none."
 
-    var updated: Date { Date(timeIntervalSince1970: TimeInterval(updatedMs) / 1000) }
+    public var updated: Date { Date(timeIntervalSince1970: TimeInterval(updatedMs) / 1000) }
 
     /// The weekly window: the one the program says lasts a week or more, else its longer window when it gives no
     /// lengths. nil when the account has no weekly limit.
-    var weekly: Window? {
+    public var weekly: Window? {
         let windows = [primary, secondary].compactMap { $0 }
         if let long = windows.filter({ ($0.windowMins ?? 0) >= Self.week }).max(by: { $0.windowMins! < $1.windowMins! }) { return long }
         guard let secondary, secondary.windowMins == nil else { return nil }
@@ -42,20 +54,27 @@ struct AIQuota: Decodable, Sendable, Equatable {
     }
 
     /// The other window, shown beside the weekly one ("5-hour: 12%").
-    var shortWindow: Window? {
+    public var shortWindow: Window? {
         guard let weekly else { return primary ?? secondary }
         return [primary, secondary].compactMap { $0 }.first { $0 != weekly }
     }
 
+    /// The window shown where there is room for one: the weekly one, unless the short one is nearly used up and worse.
+    public var leadingWindow: Window? {
+        guard let weekly else { return shortWindow }
+        guard let shortWindow, Self.level(shortWindow.usedPercent) == .critical, shortWindow.usedPercent > weekly.usedPercent else { return weekly }
+        return shortWindow
+    }
+
     /// The plan as people say it: "pro" is Pro, "prolite" Pro Lite.
-    var planLabel: String? {
+    public var planLabel: String? {
         guard let plan, !plan.isEmpty else { return nil }
         let known = ["prolite": "Pro Lite", "promax": "Pro Max", "edu_plus": "Edu Plus", "edu_pro": "Edu Pro", "sci_plus": "Sci Plus"]
         return known[plan] ?? plan.split(separator: "_").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
     }
 
     /// "5-hour", "Weekly", "30-day": the window's length in words.
-    static func name(of window: Window) -> String {
+    public static func name(of window: Window) -> String {
         guard let mins = window.windowMins else { return "Limit" }
         if mins >= week && mins % week == 0 { return mins == week ? "Weekly" : "\(mins / week)-week" }
         if mins >= 24 * 60 && mins % (24 * 60) == 0 { return "\(mins / (24 * 60))-day" }
@@ -64,7 +83,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
     }
 
     /// Formats a concise countdown ("in 2d 5h", "in 45m", "in <1m") for a future reset date, or nil if past.
-    static func resetCountdown(to resetDate: Date, now: Date = Date()) -> String? {
+    public static func resetCountdown(to resetDate: Date, now: Date = Date()) -> String? {
         let remaining = Int(resetDate.timeIntervalSince(now))
         guard remaining > 0 else { return nil }
         let days = remaining / 86_400
@@ -82,19 +101,27 @@ struct AIQuota: Decodable, Sendable, Equatable {
         return "in <1m"
     }
 
-    struct Row: Identifiable, Equatable, Sendable {
-        struct ID: Hashable, Sendable {
-            let server: String
-            let core: String?
-            let provider: String
-            let account: String?
-            var template: String? = nil
-        }
-        let id: ID
-        let workspaceName: String
-        let quota: AIQuota
+    public struct Row: Identifiable, Equatable, Sendable {
+        public struct ID: Hashable, Sendable {
+            public let server: String
+            public let core: String?
+            public let provider: String
+            public let account: String?
+            public var template: String? = nil
 
-        var isManagedAccount: Bool {
+            public init(server: String, core: String?, provider: String, account: String?, template: String? = nil) {
+                self.server = server; self.core = core; self.provider = provider; self.account = account; self.template = template
+            }
+        }
+        public let id: ID
+        public let workspaceName: String
+        public let quota: AIQuota
+
+        public init(id: ID, workspaceName: String, quota: AIQuota) {
+            self.id = id; self.workspaceName = workspaceName; self.quota = quota
+        }
+
+        public var isManagedAccount: Bool {
             quota.template != nil || quota.managedAccountId != nil
         }
 
@@ -108,7 +135,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
             return value?.isEmpty == false ? value : nil
         }
 
-        var accountDisplayLabel: String? {
+        public var accountDisplayLabel: String? {
             if let label = trimmedLabel, let email = trimmedEmail {
                 if label.caseInsensitiveCompare(email) == .orderedSame {
                     return label
@@ -133,11 +160,11 @@ struct AIQuota: Decodable, Sendable, Equatable {
             return nil
         }
 
-        var sourceLabel: String {
+        public var sourceLabel: String {
             [workspaceName, accountDisplayLabel].compactMap { $0 }.joined(separator: " · ")
         }
 
-        func displaySourceLabel(
+        public func displaySourceLabel(
             hasMultipleAccountsForProvider: Bool,
             hasMultipleDefaultAccountsForProvider: Bool = false
         ) -> String {
@@ -172,14 +199,14 @@ struct AIQuota: Decodable, Sendable, Equatable {
         }
     }
 
-    struct DistinctAccountKey: Hashable, Sendable {
-        let server: String
-        let providerGroup: String
-        let template: String?
-        let accountID: String?
+    public struct DistinctAccountKey: Hashable, Sendable {
+        public let server: String
+        public let providerGroup: String
+        public let template: String?
+        public let accountID: String?
     }
 
-    static func distinctAccountKey(for entry: Row) -> DistinctAccountKey {
+    public static func distinctAccountKey(for entry: Row) -> DistinctAccountKey {
         DistinctAccountKey(
             server: entry.id.server,
             providerGroup: providerGroup(for: entry.quota.provider),
@@ -188,7 +215,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
         )
     }
 
-    static func providerGroup(for provider: String) -> String {
+    public static func providerGroup(for provider: String) -> String {
         let lower = provider.lowercased()
         if lower == "antigravity" || lower.hasPrefix("antigravity ") {
             return "antigravity"
@@ -197,7 +224,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
     }
 
     /// True for canonical 36-character UUID strings (e.g. raw Codex account IDs).
-    static func isRawUUID(_ value: String) -> Bool {
+    public static func isRawUUID(_ value: String) -> Bool {
         let s = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard s.count == 36 else { return false }
         let parts = s.split(separator: "-", omittingEmptySubsequences: false)
@@ -227,7 +254,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
 
     /// Extracts the human-readable account label from a managed template's `display_name`
     /// (e.g. `"Antigravity CLI (Work)"` -> `"Work"`).
-    static func accountLabel(fromTemplateDisplayName displayName: String?) -> String? {
+    public static func accountLabel(fromTemplateDisplayName displayName: String?) -> String? {
         guard let raw = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
@@ -249,24 +276,37 @@ struct AIQuota: Decodable, Sendable, Equatable {
 
     /// Counts distinct subscriptions/accounts represented across quota rows so providers with
     /// multiple quota groups (such as Antigravity Gemini + Antigravity Claude and GPT) count once per account.
-    static func distinctAccountCount(in rows: [Row]) -> Int {
+    public static func distinctAccountCount(in rows: [Row]) -> Int {
         Set(rows.map(distinctAccountKey(for:))).count
+    }
+
+    /// What names a managed account: a template of the server, as much of it as the rows need. Each app reads its own
+    /// template type into this.
+    public struct TemplateAccount: Sendable, Equatable {
+        public let name: String
+        public let displayName: String?
+        public let managedAccountId: String?
+
+        public init(name: String, displayName: String? = nil, managedAccountId: String? = nil) {
+            self.name = name; self.displayName = displayName; self.managedAccountId = managedAccountId
+        }
     }
 
     /// The bridge has already merged sparse updates. Take each row intact, including readings
     /// from older servers that identify only the provider. When talking to older servers that omit
     /// `account_label`, resolves managed account labels from `templates` so raw 12-hex IDs never leak.
-    static func rows(
+    public static func rows(
         _ readings: [AIQuota],
-        server: HerdrServer,
+        serverID: String,
+        serverName: String,
         core: String?,
-        templates: [HerdrClient.Template] = []
+        templates: [TemplateAccount] = []
     ) -> [Row] {
         var labelByTemplate: [String: String] = [:]
         var labelByManagedID: [String: String] = [:]
         for template in templates {
-            guard let label = accountLabel(fromTemplateDisplayName: template.runtime?.displayName) else { continue }
-            let managedID = template.runtime?.managedAccountId ?? managedHexID(fromTemplate: template.name)
+            guard let label = accountLabel(fromTemplateDisplayName: template.displayName) else { continue }
+            let managedID = template.managedAccountId ?? managedHexID(fromTemplate: template.name)
             if let managedID, !managedID.isEmpty {
                 labelByTemplate[template.name] = label
                 labelByManagedID[managedID] = label
@@ -285,9 +325,9 @@ struct AIQuota: Decodable, Sendable, Equatable {
                     quota.accountLabel = resolved
                 }
             }
-            let id = Row.ID(server: server.id, core: core, provider: quota.provider, account: quota.accountId, template: quota.template)
+            let id = Row.ID(server: serverID, core: core, provider: quota.provider, account: quota.accountId, template: quota.template)
             if let prior = newest[id], prior.quota.updatedMs >= quota.updatedMs { continue }
-            newest[id] = Row(id: id, workspaceName: server.name, quota: quota)
+            newest[id] = Row(id: id, workspaceName: serverName, quota: quota)
         }
 
         // Group deterministically by provider family, then default vs managed account, then account identity,
@@ -313,13 +353,15 @@ struct AIQuota: Decodable, Sendable, Equatable {
         }
     }
 
-    struct Selected: Equatable, Sendable {
-        let label: String
-        let row: Row
+    public struct Selected: Equatable, Sendable {
+        public let label: String
+        public let row: Row
+
+        public init(label: String, row: Row) { self.label = label; self.row = row }
     }
 
     /// The quota row for a bot's active server, agent program/runtime/template and model, if that provider reports limits.
-    static func matching(
+    public static func matching(
         in rows: [Row],
         serverID: String,
         program: String?,
@@ -426,7 +468,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
         return nil
     }
 
-    enum Level: Equatable { case normal, high, critical }
+    public enum Level: Equatable, Sendable { case normal, high, critical }
 
-    static func level(_ percent: Int) -> Level { percent >= 95 ? .critical : percent >= 80 ? .high : .normal }
+    public static func level(_ percent: Int) -> Level { percent >= 95 ? .critical : percent >= 80 ? .high : .normal }
 }
