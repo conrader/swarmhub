@@ -220,8 +220,8 @@ const BRAKES: &[(&str, &[&str])] = &[
 
 /// Reaches the person's running systems: not a hard brake by name, but not clearly routine either.
 const UNCLEAR: &[&str] = &[
-    "~deploy*", "~redeploy*", "~releas*", "~ship*", "~rollout*", "~roll out", "~rollback*", "~roll back", "~prod",
-    "~production", "~live", "~wdroz*", "~wdraz*", "~wyda*",
+    "deploy*", "redeploy*", "releas*", "~ship*", "rollout*", "roll out", "rollback*", "roll back", "~prod",
+    "production", "~live", "wdroz*", "wdraz*", "wyda*",
 ];
 
 /// Routine internal work. A card that names none of it is ambiguous ("Go ahead?"), and stays with the person.
@@ -271,18 +271,27 @@ struct Words {
 
 impl Words {
     fn of(text: &str) -> Self {
+        let visible: Vec<char> = text
+            .chars()
+            .filter(|c| {
+                !matches!(c, '\u{ad}' | '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2069}' | '\u{feff}')
+            })
+            .collect();
         let mut apart = String::with_capacity(text.len() + 16);
-        let mut before: Option<char> = None;
-        for c in text.chars() {
-            if let Some(last) = before
-                && ((last.is_lowercase() && c.is_uppercase())
+        for (i, &c) in visible.iter().enumerate() {
+            if let Some(&last) = i.checked_sub(1).and_then(|j| visible.get(j)) {
+                let next = visible.get(i + 1).copied();
+                let acronym_word = last.is_uppercase() && c.is_uppercase() && next.is_some_and(char::is_lowercase);
+                if (last.is_lowercase() && c.is_uppercase())
+                    || acronym_word
                     || (last.is_alphabetic() && c.is_numeric())
-                    || (last.is_numeric() && c.is_alphabetic()))
-            {
-                apart.push(' ');
+                    || (last.is_numeric() && c.is_alphabetic())
+                {
+                    apart.push(' ');
+                }
             }
             apart.push(c);
-            before = Some(c);
         }
         Self { whole: spaced(text), split: spaced(&apart) }
     }
@@ -315,7 +324,7 @@ fn brake(text: &str, own: bool) -> Option<&'static str> {
     }
     // Letters of another script (Thai, Cyrillic look-alikes) are words these lists cannot read.
     let unread = text.chars().any(|c| c.is_alphabetic() && c > '\u{24f}');
-    let unclear = own && (text.contains('@') || UNCLEAR.iter().any(|rule| shows(rule)));
+    let unclear = (own && text.contains('@')) || UNCLEAR.iter().any(|rule| shows(rule));
     (unread || unclear).then_some(AMBIGUOUS)
 }
 
@@ -498,7 +507,11 @@ fn asked_lately(ctx: &Ctx<'_>, card: &Card) -> rusqlite::Result<bool> {
 }
 
 fn ask(ctx: &Ctx<'_>, main: &Bot, origin: &Bot, card: &Card, reason: &str, after: u64) -> rusqlite::Result<i64> {
-    let reply: String = ctx.db.query_row("SELECT text FROM journal WHERE id=?1", [card.reply], |row| row.get(0))?;
+    let reply: String = ctx
+        .db
+        .query_row("SELECT text FROM journal WHERE id=?1", [card.reply], |row| row.get(0))
+        .optional()?
+        .unwrap_or_default();
     let recommended = asked(&blocks::visible(&reply))
         .into_iter()
         .find(|asked| asked.ordinal == card.ordinal && asked.question == card.question)
@@ -573,7 +586,7 @@ pub(super) fn inherit(ctx: &Ctx<'_>, old: i64, new: i64) -> rusqlite::Result<()>
         .query_row(
             "SELECT f.fallback_reason,f.fallback_ms,f.fallback_msg_id
              FROM bot_card_fallbacks f JOIN bot_messages m ON m.id=f.fallback_msg_id
-             WHERE f.card=?1 AND m.state='open' AND f.obsolete_ms IS NULL
+             WHERE f.card=?1 AND m.state IN ('open','expired') AND f.obsolete_ms IS NULL
                AND EXISTS (SELECT 1 FROM bot_card_fallbacks n WHERE n.card=?2 AND n.eligible=1 AND n.fallback_ms IS NULL)",
             params![old, new],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -587,6 +600,15 @@ pub(super) fn inherit(ctx: &Ctx<'_>, old: i64, new: i64) -> rusqlite::Result<()>
         ctx.db.execute(
             "UPDATE bot_card_fallbacks SET fallback_reason=?2,fallback_ms=?3,fallback_msg_id=?4 WHERE card=?1",
             params![new, reason, at, message],
+        )?;
+    } else {
+        ctx.db.execute(
+            "UPDATE bot_card_fallbacks SET jarvis_escalated=1
+             WHERE card=?2 AND EXISTS (
+                 SELECT 1 FROM bot_card_fallbacks f JOIN bot_messages m ON m.id=f.fallback_msg_id
+                 WHERE f.card=?1 AND f.fallback_ms IS NOT NULL AND m.state='stopped'
+             )",
+            params![old, new],
         )?;
     }
     Ok(())
