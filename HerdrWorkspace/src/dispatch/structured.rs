@@ -252,25 +252,25 @@ pub(crate) struct LaunchRoute {
 }
 
 pub(crate) const STRICT_HOLDER_UNFIT: &str = "This bot is pinned to the session holder, which cannot take messages for its new program. Set its session backend to core.";
+pub(crate) const STRICT_HOLDER_TYPED: &str = "This bot is pinned to the session holder, which only takes messages over a structured turn transport. Set the transport that fits its program (codex_rpc for Codex, agy_acp for Antigravity), or set its session backend to core.";
 
 /// A bot keeps its transport override when its program changes. An override made for another program is
 /// skipped for the launch, not refused: a refusal would hold every message of the bot until it expires. The
 /// override stays saved and applies again when the bot returns to that program. A session without a
-/// structured transport is typed into through Core only, so the fallback leaves the holder as well.
+/// structured transport is typed into through Core only, so it never starts in the holder: its first message
+/// would arrive and every later one would fail. A strict holder bot is refused instead.
 pub(crate) fn launch_route(
     db: &Connection,
     bot: Option<&str>,
     target: Option<&crate::runtimes::ModelTarget>,
 ) -> rusqlite::Result<Result<LaunchRoute, &'static str>> {
     let backend = crate::sessions::effective_session_backend(db, bot)?;
-    let Some(protocol) = configured(db, bot)? else {
-        return Ok(Ok(LaunchRoute { transport: None, backend }));
-    };
-    if protocol.fits(target) {
+    let configured = configured(db, bot)?;
+    if let Some(protocol) = configured.filter(|protocol| protocol.fits(target)) {
         return Ok(Ok(LaunchRoute { transport: Some(protocol), backend }));
     }
     if backend.strict {
-        return Ok(Err(STRICT_HOLDER_UNFIT));
+        return Ok(Err(if configured.is_some() { STRICT_HOLDER_UNFIT } else { STRICT_HOLDER_TYPED }));
     }
     Ok(Ok(LaunchRoute { transport: None, backend: Default::default() }))
 }
@@ -3712,6 +3712,59 @@ mod tests {
         holder(true);
         assert_eq!(route(on(ModelAgent::Claude)), Err(STRICT_HOLDER_UNFIT));
         assert!(route(on(ModelAgent::Antigravity)).is_ok());
+    }
+
+    #[test]
+    fn a_session_without_a_structured_transport_never_starts_in_the_holder() {
+        use crate::{
+            runtimes::{ModelAgent, ModelTarget},
+            sessions::{BotSessionBackend, SessionBackendKind, set_bot_session_backend},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let db = history.db().unwrap();
+        let programs = [
+            Some(ModelTarget::Builtin(ModelAgent::Claude)),
+            Some(ModelTarget::Builtin(ModelAgent::OpenCode)),
+            Some(ModelTarget::Builtin(ModelAgent::Codex)),
+            Some(ModelTarget::Builtin(ModelAgent::Antigravity)),
+            Some(ModelTarget::Environment),
+            None,
+        ];
+        let route = |target: &Option<ModelTarget>| launch_route(&db, Some("b"), target.as_ref()).unwrap();
+        let typed = LaunchRoute { transport: None, backend: BotSessionBackend::default() };
+
+        // No transport row, and a row that says `core`, are the same.
+        for explicit in [false, true] {
+            if explicit {
+                set_bot_transport(&db, "b", "core").unwrap();
+            }
+            set_bot_session_backend(&db, "b", SessionBackendKind::Holder, false).unwrap();
+            for target in &programs {
+                assert_eq!(route(target), Ok(typed));
+            }
+            // Strict means that the bot never runs outside the holder, so the launch is refused.
+            set_bot_session_backend(&db, "b", SessionBackendKind::Holder, true).unwrap();
+            for target in &programs {
+                assert_eq!(route(target), Err(STRICT_HOLDER_TYPED));
+            }
+        }
+
+        // With a transport that fits, the holder keeps the bot, strict or not.
+        for strict in [false, true] {
+            set_bot_session_backend(&db, "b", SessionBackendKind::Holder, strict).unwrap();
+            let backend = BotSessionBackend { session_backend: SessionBackendKind::Holder, strict };
+            for (name, protocol, agent) in [
+                ("codex_rpc", Protocol::Codex, ModelAgent::Codex),
+                ("agy_acp", Protocol::Acp, ModelAgent::Antigravity),
+            ] {
+                set_bot_transport(&db, "b", name).unwrap();
+                assert_eq!(
+                    route(&Some(ModelTarget::Builtin(agent))),
+                    Ok(LaunchRoute { transport: Some(protocol), backend })
+                );
+            }
+        }
     }
 
     #[tokio::test]
