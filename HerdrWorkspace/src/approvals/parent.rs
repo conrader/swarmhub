@@ -170,7 +170,7 @@ fn builds_here(request: &Request<'_>, folder: &Path) -> bool {
                 dir.parent().is_some()
                     && temp.as_deref() != Some(dir)
                     && dir != std::env::temp_dir()
-                    && (dir.join(".git/HEAD").is_file() || dir.join(".git").is_file())
+                    && dir.join(".git").exists()
             })
         }
     }
