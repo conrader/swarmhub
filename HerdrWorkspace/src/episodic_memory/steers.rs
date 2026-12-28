@@ -7,7 +7,7 @@
 //! "Yes, buy it" says nothing alone, and neither does "use the ones from the scenes". Every short message is
 //! stored with what the bot said before it.
 
-use super::{DEFAULT_MAX_BOT_STORAGE_BYTES, ingest, is_feature_enabled, is_pilot_bot, ranking::{self, Voice}, search};
+use super::{DEFAULT_MAX_BOT_STORAGE_BYTES, ingest, is_feature_enabled, is_pilot_bot, ranking::{self, Voice}, search, secrets};
 use crate::bots::{self, Bot, Who};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -67,7 +67,7 @@ fn load(db: &Connection, id: i64) -> rusqlite::Result<Option<Message>> {
 /// Whether a stored turn that answered this message holds it: a steer with its full text, an ordinary
 /// message as the turn's own request or with its beginning.
 fn covered(db: &Connection, id: i64, message: &Message) -> rusqlite::Result<bool> {
-    let mut said = ingest::sanitize_text(&message.text).text;
+    let mut said = secrets::comparable(&ingest::sanitize_text(&message.text).text);
     if !message.steer && let Some((end, _)) = said.char_indices().nth(PROOF_CHARS) {
         said.truncate(end);
     }
@@ -85,7 +85,7 @@ fn covered(db: &Connection, id: i64, message: &Message) -> rusqlite::Result<bool
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
         let request = !message.steer && row.get::<_, Option<i64>>(1)? == Some(id);
-        if request || row.get_ref(0)?.as_str()?.contains(said.trim_end()) {
+        if request || secrets::comparable(row.get_ref(0)?.as_str()?).contains(said.trim_end()) {
             return Ok(true);
         }
     }
@@ -134,6 +134,11 @@ pub(super) fn episode(db: &Connection, id: i64, text: &str) -> rusqlite::Result<
 /// no "yes" or "no" to depend on what was said before.
 fn is_short(text: &str) -> bool {
     !text.is_empty() && text.chars().count() <= SHORT_CHARS
+}
+
+/// What a stored message answers; empty when it does not say.
+pub(super) fn context(body: &str) -> &str {
+    body.split_once(CONTEXT_LEAD).map_or("", |(_, context)| context).trim()
 }
 
 /// What the person said in a stored episode, without the reply and without what it answers.

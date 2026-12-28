@@ -8,7 +8,8 @@
 //! kept in a separate file first; `--undo` puts them back.
 
 use super::{DEFAULT_MAX_BOT_STORAGE_BYTES, ingest, is_pilot_bot, steers};
-use crate::{bots, history, project_notes::chunker};
+use super::search;
+use crate::{bots, history::{self, History}, project_notes::chunker};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path, time::{Duration, Instant}};
@@ -46,6 +47,8 @@ pub(super) struct Counts {
     pub(super) still_with_launch_notes: usize,
     /// Short messages that now say what they answer.
     pub(super) context_added: usize,
+    /// Episodes that held a key or passcode the gate of today takes out.
+    pub(super) secrets_hidden: usize,
     pub(super) chunks_to_embed: usize,
 }
 
@@ -151,11 +154,21 @@ fn noted(title: &str, body: &str) -> bool {
 fn keep_original(db: &Connection, backup: &mut Connection, ids: &[i64]) -> rusqlite::Result<()> {
     let tx = backup.transaction()?;
     for id in ids {
-        let row: (String, String, String, String) = db.query_row(
-            "SELECT title, body, body_hash, embed_state FROM bot_episodes WHERE id=?1", [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let row: (String, String, String, String, String) = db.query_row(
+            "SELECT kind, title, body, body_hash, embed_state FROM bot_episodes WHERE id=?1", [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        // A secret does not go into a second file, and neither do vectors made from it.
+        let (title, body) = gated(&row.1, &row.2);
+        let secret = title != row.1 || body != row.2 || body == ingest::REDACTED;
+        let (title, body, hash, state) = if secret {
+            let hash = ingest::episode_body_hash(&row.0, &title, &body);
+            let state = state_of(&body).to_owned();
+            (title, body, hash, state)
+        } else {
+            (row.1, row.2, row.3, row.4)
+        };
         // The first copy is the original; a later run must not replace it.
-        if tx.execute("INSERT OR IGNORE INTO episodes VALUES(?1,?2,?3,?4,?5)", params![id, row.0, row.1, row.2, row.3])? == 0 {
+        if tx.execute("INSERT OR IGNORE INTO episodes VALUES(?1,?2,?3,?4,?5)", params![id, title, body, hash, state])? == 0 || secret {
             continue;
         }
         let mut chunks = db.prepare_cached(
@@ -219,16 +232,103 @@ fn wait_for_embedder(db: &Connection, opts: &Options) -> rusqlite::Result<bool> 
 /// An episode and its new kind, title and body. `None`: nothing was said in it.
 type Change = (i64, Option<(String, String, String)>);
 
+fn state_of(body: &str) -> &'static str {
+    if body == ingest::REDACTED { "skipped_secret" } else { "pending" }
+}
+
+/// Title and body as the gate leaves them; nothing of either when it could not cut the secret out.
+fn gated(title: &str, body: &str) -> (String, String) {
+    let (title, body) = ingest::sanitize_episode(title, body);
+    if title.fail_closed || body.fail_closed {
+        (ingest::REDACTED.to_owned(), ingest::REDACTED.to_owned())
+    } else {
+        (title.text, body.text)
+    }
+}
+
+/// Takes secrets out of episodes that an earlier version stored, before the server backfills or embeds anything.
+/// Runs at every start: the gate can learn a new kind of secret with any version. Reads beside requests and takes
+/// the writer for one row at a time. The row stays, so no backfill reads the message from the journal again.
+pub(super) fn hide_stored_secrets(history: &History) -> Result<usize, String> {
+    const STEP: i64 = 100;
+    let (mut after, mut hidden) = (0i64, 0);
+    loop {
+        let (last, found) = history.read_snapshot(|db| {
+            let mut rows = db.prepare_cached(
+                "SELECT id, title, body FROM bot_episodes WHERE id>?1 AND embed_state!='skipped_secret' ORDER BY id LIMIT ?2",
+            )?;
+            let mut rows = rows.query([after, STEP])?;
+            let (mut last, mut found) = (None, Vec::new());
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                last = Some(id);
+                if ingest::holds_secret(row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?) {
+                    found.push(id);
+                }
+            }
+            Ok((last, found))
+        }).map_err(|e| e.to_string())?;
+        let Some(last) = last else { return Ok(hidden) };
+        after = last;
+        for id in found {
+            let mut db = history.db().map_err(|e| e.to_string())?;
+            hidden += usize::from(hide_in_row(&mut db, id).map_err(|e| e.to_string())?);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn hide_in_row(db: &mut Connection, id: i64) -> rusqlite::Result<bool> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Read again: the row may have changed or gone since it was looked at.
+    let row: Option<(String, String, String, String, bool)> = tx.query_row(
+        "SELECT bot_id, kind, title, body, archived_ms IS NOT NULL FROM bot_episodes WHERE id=?1 AND embed_state!='skipped_secret'",
+        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    ).optional()?;
+    let Some((bot, kind, old_title, old_body, archived)) = row else { return Ok(false) };
+    let (title, body) = gated(&old_title, &old_body);
+    if title == old_title && body == old_body {
+        return Ok(false);
+    }
+    let hash = ingest::episode_body_hash(&kind, &title, &body);
+    if archived {
+        // It has no text index row and no vectors, and it stays archived.
+        tx.execute("UPDATE bot_episodes SET title=?2, body=?3, body_hash=?4 WHERE id=?1", params![id, title, body, hash])?;
+    } else {
+        write_text(&tx, id, &title, &body, &hash, state_of(&body))?;
+    }
+    tx.commit()?;
+    search::update_bot_cache(&bot, &[id], &[]);
+    Ok(true)
+}
+
 /// One short transaction for a few rows.
 fn apply(db: &mut Connection, changes: &[Change], now_ms: i64) -> rusqlite::Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for (id, change) in changes {
         match change {
             Some((kind, title, body)) => {
-                write_text(&tx, *id, title, body, &ingest::episode_body_hash(kind, title, body), "pending")?;
+                write_text(&tx, *id, title, body, &ingest::episode_body_hash(kind, title, body), state_of(body))?;
             }
             None => {
-                tx.execute("UPDATE bot_episodes SET archived_ms=?2 WHERE id=?1", params![id, now_ms])?;
+                // If an emptied episode also carried a secret, scrub title/body/hash before archiving.
+                let row: Option<(String, String, String)> = tx.query_row(
+                    "SELECT kind, title, body FROM bot_episodes WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                ).optional()?;
+                if let Some((kind, old_title, old_body)) = row
+                    && ingest::holds_secret(&old_title, &old_body)
+                {
+                    let (title, body) = gated(&old_title, &old_body);
+                    let hash = ingest::episode_body_hash(&kind, &title, &body);
+                    tx.execute(
+                        "UPDATE bot_episodes SET archived_ms=?2, title=?3, body=?4, body_hash=?5, embed_state=?6 WHERE id=?1",
+                        params![id, now_ms, title, body, hash, state_of(&body)],
+                    )?;
+                } else {
+                    tx.execute("UPDATE bot_episodes SET archived_ms=?2 WHERE id=?1", params![id, now_ms])?;
+                }
                 // The backup holds its vectors; left here they count as searchable.
                 tx.execute("DELETE FROM bot_episode_chunks WHERE episode_id=?1", [id])?;
             }
@@ -310,32 +410,38 @@ pub(super) fn run(
             let mut batch_cleaned = 0usize;
             let mut batch_context_added = 0usize;
             let mut batch_chunks_to_embed = 0usize;
+            let mut batch_secrets = 0usize;
             for ep in &part {
                 let has_notes = noted(&ep.title, &ep.body);
-                if !has_notes && !(ep.own && steers::lacks_context(&ep.body)) {
+                let lacks_context = ep.own && steers::lacks_context(&ep.body);
+                let has_secret = ingest::holds_secret(&ep.title, &ep.body);
+                if !has_notes && !lacks_context && !has_secret {
                     continue;
                 }
                 batch_with_notes += usize::from(has_notes);
-                let Some((title, body)) = wanted(db, ep)? else {
+                batch_secrets += usize::from(has_secret);
+                let text = if has_notes || lacks_context { wanted(db, ep)? } else { Some((ep.title.clone(), ep.body.clone())) };
+                // A secret goes even where the journal has nothing better to say.
+                let Some((title, body)) = text.or_else(|| (has_secret && !has_notes).then(|| (ep.title.clone(), ep.body.clone()))) else {
                     if has_notes {
                         batch_emptied += 1;
                         changes.push((ep.id, None));
                     }
                     continue;
                 };
-                let (title, body) = (ingest::sanitize_text(&title), ingest::sanitize_text(&body));
-                if title.fail_closed || body.fail_closed || (title.text == ep.title && body.text == ep.body) {
+                let (title, body) = gated(&title, &body);
+                if title == ep.title && body == ep.body {
                     batch_still += usize::from(has_notes);
                     continue;
                 }
-                batch_still += usize::from(noted(&title.text, &body.text));
+                batch_still += usize::from(noted(&title, &body));
                 if has_notes {
                     batch_cleaned += 1;
-                } else {
+                } else if lacks_context && !steers::lacks_context(&body) {
                     batch_context_added += 1;
                 }
-                batch_chunks_to_embed += chunker::chunk_body(&body.text).len();
-                changes.push((ep.id, Some((ep.kind.clone(), title.text, body.text))));
+                batch_chunks_to_embed += chunker::chunk_body(&body).len();
+                changes.push((ep.id, Some((ep.kind.clone(), title, body))));
             }
             if let Some(backup) = backup.as_deref_mut().filter(|_| !opts.dry_run && !changes.is_empty()) {
                 keep_original(db, backup, &changes.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
@@ -351,6 +457,7 @@ pub(super) fn run(
             counts.emptied += batch_emptied;
             counts.cleaned += batch_cleaned;
             counts.context_added += batch_context_added;
+            counts.secrets_hidden += batch_secrets;
             counts.chunks_to_embed += batch_chunks_to_embed;
             if opts.dry_run || changes.is_empty() {
                 continue;
@@ -376,10 +483,23 @@ pub(super) fn undo(db: &mut Connection, backup: &Connection, opts: &Options) -> 
             let row: (String, String, String, String) = backup.query_row(
                 "SELECT title, body, body_hash, embed_state FROM episodes WHERE id=?1", [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-            if !write_text(&tx, *id, &row.0, &row.1, &row.2, &row.3)? {
+            let Some(kind): Option<String> = tx.query_row(
+                "SELECT kind FROM bot_episodes WHERE id=?1", [id], |r| r.get(0),
+            ).optional()? else {
+                continue;
+            };
+            // A backup of an earlier version can hold a secret in full. An undo must not bring it back.
+            let (title, body) = gated(&row.0, &row.1);
+            let secret = title != row.0 || body != row.1 || body == ingest::REDACTED;
+            let hash = if secret { ingest::episode_body_hash(&kind, &title, &body) } else { row.2.clone() };
+            let state = if secret { state_of(&body) } else { row.3.as_str() };
+            if !write_text(&tx, *id, &title, &body, &hash, state)? {
                 continue;
             }
             restored += 1;
+            if secret {
+                continue;
+            }
             let mut chunks = backup.prepare_cached("SELECT * FROM chunks WHERE episode_id=?1")?;
             let mut rows = chunks.query([id])?;
             while let Some(r) = rows.next()? {

@@ -10,16 +10,23 @@ use std::{
     sync::LazyLock,
 };
 
-/// How many episodes each method proposes.
-pub(super) const CANDIDATES: usize = 60;
+/// How many episodes each method proposes. With 60, and 20 of the person's own, a bot with 4,000 episodes lost
+/// the right one before the ranking began: neither method "found" what stood at place 61.
+pub(super) const CANDIDATES: usize = 150;
 /// How many of the person's own messages each method adds. Short messages stand far below long
 /// reports in both methods, so without places of their own they never reach the ranking.
-const PERSON_LANE: usize = 20;
+const PERSON_LANE: usize = 60;
 
 /// Small, so that a place near the top of one method is worth more than two places in the middle.
 const RRF_K: f64 = 15.0;
 const WEIGHT_FTS: f64 = 1.15;
 const WEIGHT_VEC: f64 = 1.0;
+/// The person's own words next to the query, whatever the bot wrote beside them.
+const WEIGHT_OWN: f64 = 1.0;
+/// What a text match is still worth that has next to none of what the query says.
+const LEAST_TRUST: f64 = 0.3;
+/// A text match with less of the query than this keeps no place of its own in the answer.
+const STRONG_COVERAGE: f64 = 0.5;
 /// What the method that placed an episode lower still adds. Adding it in full let episodes that both
 /// methods found mediocre pass the best hit of either one.
 const AGREEMENT: f64 = 0.2;
@@ -29,8 +36,12 @@ const STRONG_PLACE: usize = 2;
 
 /// Longest message that is read as a decision about what was said just before it.
 const MAX_DECISION_CHARS: usize = 600;
-/// A message this short, right after an answer, is about that answer.
+/// A message this short, right after an answer, can be about it without naming it.
 const SHORT_REACTION_CHARS: usize = 160;
+/// "Always as steer" has one word of its own: too few to be about something else.
+const BARE_REACTION_WORDS: usize = 1;
+/// So close to the query a message must be to count as the same subject without a word in common.
+const SAME_SUBJECT_SIMILARITY: f32 = 0.5;
 
 /// Who an episode comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,9 +108,10 @@ impl Voice {
     }
 
     /// What a person decided stays true for longer than a report does, so it loses less with age.
-    /// Among the person's messages the newer one still comes first.
+    /// Among the person's messages the newer one still comes first. Places lie close together (the fifth is worth
+    /// four fifths of the first), so the square root of the decay cost an answer of two weeks ago four of them.
     fn age(self, decay: f64) -> f64 {
-        if self.is_person() { decay.sqrt() } else { decay }
+        if self.is_person() { decay.powf(0.3) } else { decay }
     }
 }
 
@@ -134,20 +146,56 @@ impl Arm {
     }
 }
 
-/// The score of an episode. `None`: neither method found it.
-pub(super) fn score(fts: Option<usize>, vec: Option<usize>, voice: Voice, decay: f64) -> Option<f64> {
-    if fts.is_none() && vec.is_none() {
+/// Where the search methods put one episode.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Places {
+    pub(super) text: Option<usize>,
+    /// How much of what the query says the text match has, from 0 to 1 (`coverage`).
+    pub(super) coverage: f64,
+    pub(super) meaning: Option<usize>,
+    /// By the person's own words alone.
+    pub(super) own: Option<usize>,
+}
+
+/// The score of an episode. `None`: no method found it.
+///
+/// Text search always has a first place to give, also when the right episode is in another language and the best
+/// match shares nothing with the query but a name. So a text place counts for as much of the query as it holds.
+pub(super) fn score(at: Places, voice: Voice, decay: f64) -> Option<f64> {
+    if at.text.is_none() && at.meaning.is_none() && at.own.is_none() {
         return None;
     }
     let part = |weight: f64, place: Option<usize>| place.map_or(0.0, |place| weight / (RRF_K + place as f64));
-    let (text, meaning) = (part(WEIGHT_FTS, fts), part(WEIGHT_VEC, vec));
+    let trust = LEAST_TRUST + (1.0 - LEAST_TRUST) * at.coverage.clamp(0.0, 1.0);
+    let text = part(WEIGHT_FTS * trust, at.text);
+    // Both are the same method: they do not confirm each other.
+    let meaning = part(WEIGHT_VEC, at.meaning).max(part(WEIGHT_OWN, at.own));
     let found = text.max(meaning) + AGREEMENT * text.min(meaning);
     Some(found * voice.weight() * voice.age(decay))
 }
 
 /// Whether one method alone is sure enough of an episode to keep it in the answer.
-pub(super) fn is_strong(fts: Option<usize>, vec: Option<usize>, voice: Voice) -> bool {
-    voice != Voice::Notice && [fts, vec].into_iter().flatten().any(|place| place <= STRONG_PLACE)
+pub(super) fn is_strong(at: Places, voice: Voice) -> bool {
+    let text = at.text.filter(|_| at.coverage >= STRONG_COVERAGE);
+    voice != Voice::Notice && [text, at.meaning, at.own].into_iter().flatten().any(|place| place <= STRONG_PLACE)
+}
+
+/// The share of the query each episode holds. `found`: for each word of the query the episodes with it, `total`: how
+/// many the bot has. A rare word says more than a common one, and a word that is nowhere says the most: its
+/// absence tells that the text is written in other words, or in another language.
+pub(super) fn coverage(found: &[Vec<i64>], total: usize) -> HashMap<i64, f64> {
+    let weight = |ids: &Vec<i64>| {
+        let (all, with) = (total.max(ids.len()) as f64, ids.len() as f64);
+        (1.0 + (all - with + 0.5) / (with + 0.5)).ln()
+    };
+    let whole: f64 = found.iter().map(weight).sum();
+    let mut held = HashMap::new();
+    for ids in found {
+        for id in ids {
+            *held.entry(*id).or_insert(0.0) += weight(ids) / whole;
+        }
+    }
+    held
 }
 
 /// The words of a query that say what it is about; all of them when it has no such word. Words like
@@ -185,22 +233,56 @@ pub(super) fn is_decision(said: &str) -> bool {
         }
 }
 
-/// Whether `later`, said by the person soon after the turn `earlier`, decides what that turn was about.
-/// `next`: the person decided nothing else between them.
-pub(super) fn settles(later: &str, earlier: &str, next: bool) -> bool {
-    if !is_decision(later) {
+/// The words that say what a text is about, cut to their stem: `models` and `modele` are one subject.
+fn subject(text: &str) -> HashSet<String> {
+    words(text)
+        .into_iter()
+        .filter(|word| {
+            word.chars().count() >= 3
+                && word.chars().any(char::is_alphabetic)
+                && !is_stopword(word)
+                && !DECISION_WORDS.contains(&word.as_str())
+        })
+        .map(|word| word.chars().take(5).collect())
+        .collect()
+}
+
+/// What the person said within the hour after a turn.
+pub(super) struct Reaction<'a> {
+    pub(super) said: &'a str,
+    /// What the stored message says it answers.
+    pub(super) answers: &'a str,
+    /// The person decided nothing else in between.
+    pub(super) next: bool,
+    /// How close the person's words are to the query, when that is known.
+    pub(super) similarity: Option<f32>,
+}
+
+/// Whether `later` decides what the turn `earlier` was about. `closeness`: of that turn to the query.
+///
+/// That it was said soon after, and has a "no" in it, is not enough: the person goes from one subject to the next
+/// within minutes. Either it shares the subject, or it names none of its own and answers that very turn.
+pub(super) fn settles(later: &Reaction, earlier: &str, query: &[String], closeness: Option<f32>) -> bool {
+    if !is_decision(later.said) {
         return false;
     }
-    if next && later.trim().chars().count() <= SHORT_REACTION_CHARS {
+    let (own, mut known) = (subject(later.said), subject(earlier));
+    let shared = |one: &HashSet<String>, other: &HashSet<String>| one.intersection(other).count();
+    let answers = shared(&subject(later.answers), &known) >= 2;
+    known.extend(subject(&query.join(" ")));
+    // One word in common says little when there are several others: "3D models" and "AI video models".
+    let same = shared(&own, &known);
+    if same >= 2 || (same == 1 && own.len() <= 2) {
         return true;
     }
-    let earlier = words(earlier);
-    words(later).iter().any(|word| {
-        word.chars().count() >= 4
-            && !is_stopword(word)
-            && !DECISION_WORDS.contains(&word.as_str())
-            && earlier.contains(word)
-    })
+    if !later.next || later.said.trim().chars().count() > SHORT_REACTION_CHARS {
+        return false;
+    }
+    let near = later.similarity.filter(|similarity| *similarity >= SAME_SUBJECT_SIMILARITY);
+    if own.len() <= BARE_REACTION_WORDS {
+        return answers || near.is_some();
+    }
+    near.zip(closeness).is_some_and(|(later, earlier)| later >= earlier)
 }
 
 /// Whether both texts hold the same two words of the query, or its only one.
@@ -243,20 +325,24 @@ mod tests {
 
     #[test]
     fn a_strong_hit_of_one_method_passes_mediocre_hits_of_both() {
-        let at = |fts, vec| score(fts, vec, Voice::Turn, 1.0).unwrap();
+        let places = |text, meaning| Places { text, coverage: 1.0, meaning, own: None };
+        let at = |text, meaning| score(places(text, meaning), Voice::Turn, 1.0).unwrap();
+        let is_strong = |text, meaning, voice| super::is_strong(places(text, meaning), voice);
         // Question 1 (text second) and question 20 (meaning second) fell to 7 and 9 before.
         assert!(at(Some(2), None) > at(Some(8), Some(8)));
         assert!(at(None, Some(2)) > at(Some(14), Some(14)));
         assert!(at(Some(2), Some(2)) > at(Some(2), None), "agreement still counts");
         assert!(at(Some(1), Some(1)) > at(Some(1), Some(30)));
-        assert_eq!(score(None, None, Voice::Turn, 1.0), None);
+        assert_eq!(score(Places::default(), Voice::Turn, 1.0), None);
         assert!(is_strong(Some(2), None, Voice::Turn) && is_strong(Some(40), Some(1), Voice::Background));
         assert!(!is_strong(Some(3), Some(3), Voice::Turn) && !is_strong(Some(1), Some(1), Voice::Notice));
     }
 
     #[test]
     fn the_person_passes_notices_at_the_same_place_and_old_decisions_keep_their_weight() {
-        let at = |voice, place, decay| score(Some(place), Some(place), voice, decay).unwrap();
+        let at = |voice, place, decay| {
+            score(Places { text: Some(place), coverage: 1.0, meaning: Some(place), own: None }, voice, decay).unwrap()
+        };
         assert!(at(Voice::Message, 1, 1.0) > at(Voice::Turn, 1, 1.0));
         assert!(at(Voice::Turn, 6, 1.0) > at(Voice::Notice, 1, 1.0), "a report found first by both methods");
         // Two weeks against a report from today.
@@ -267,12 +353,12 @@ mod tests {
 
     #[test]
     fn the_persons_messages_have_places_of_their_own() {
-        // 200 reports, then a message at place 201 and a weak one at 202.
+        // 200 reports, then a message at place 201 and a weak one at 202. Both lay behind the limit.
         let rows = (1..=200).map(|id| (id, false, true)).chain([(900, true, true), (901, true, false)]);
         let arm = Arm::from_rows(rows);
         assert_eq!(arm.place(900), Some(4));
         assert_eq!(arm.place(901), None, "not every message of the person, only strong ones");
-        assert_eq!((arm.place(60), arm.place(61)), (Some(60), None));
+        assert_eq!((arm.place(150), arm.place(151)), (Some(CANDIDATES), None));
         assert_eq!(arm.ids().count(), CANDIDATES + 1);
         let first = Arm::from_rows([(5, true, true), (6, true, true)]);
         assert_eq!((first.place(5), first.place(6)), (Some(1), Some(2)), "a better place is kept");
@@ -297,10 +383,60 @@ mod tests {
             assert!(!is_decision(said), "{said}");
         }
         let answer = "Request:\nHow do WhatsApp messages arrive?\n\nReply:\nThey wait in the queue until your turn ends.";
-        assert!(settles("Always as steer", answer, true), "short, and right after the answer");
-        assert!(!settles("Always as steer", answer, false), "another decision lies between, and no word in common");
-        assert!(settles("No. The queue is only for mail.", answer, false));
-        assert!(!settles("The queue is long today.", answer, true), "not a decision");
+        let query = content_words(&tokens("how do WhatsApp messages arrive"));
+        let context = "They wait in the queue until your turn ends.";
+        let settles = |said, answers, next, similarity| {
+            super::settles(&Reaction { said, answers, next, similarity }, answer, &query, Some(0.6))
+        };
+        assert!(settles("Always as steer", context, true, None), "names nothing else, and answers this very turn");
+        assert!(settles("Always as steer", "", true, Some(0.55)), "or is close to the query");
+        assert!(!settles("Always as steer", "", true, Some(0.4)) && !settles("Always as steer", "", true, None));
+        assert!(!settles("Always as steer", context, false, None), "another decision lies between, and no word in common");
+        assert!(settles("No. The queue is only for mail.", "", false, None));
+        assert!(settles("Nie, kolejka tylko dla poczty", "", true, Some(0.7)), "another language, closer than the answer");
+        assert!(!settles("The queue is long today.", context, true, Some(0.9)), "not a decision");
+    }
+
+    #[test]
+    fn a_decision_about_something_else_said_within_the_hour_is_not_one_about_the_answer() {
+        let answer = "Request:\nWhere do we get more 3D models for the library?\n\nReply:\nFrom open source collections of 3D objects.";
+        let query = content_words(&tokens("where do we get more 3D models"));
+        let settles = |said, similarity| {
+            super::settles(&Reaction { said, answers: "From open source collections of 3D objects.", next: true, similarity }, answer, &query, Some(0.66))
+        };
+        assert!(!settles("Not only Kling, tell me which video models exist", Some(0.58)), "one common word among others");
+        assert!(!settles("Stop, not on the old printer!", Some(0.41)));
+        assert!(!settles("No, the invoice goes to Berlin", None), "without vectors only words count");
+        assert!(settles("Only open source objects, never paid ones", None));
+        assert!(settles("Never buy models", None), "one word in common, and hardly another");
+    }
+
+    #[test]
+    fn a_text_match_counts_for_what_it_holds_of_the_query() {
+        // Three words: one in every episode, one in two, one nowhere (it is written in another language).
+        let common: Vec<i64> = (1..=100).collect();
+        let held = coverage(&[common, vec![1, 2], vec![]], 100);
+        assert!(held[&3] < 0.01, "a name that is everywhere says nothing: {}", held[&3]);
+        assert!(held[&1] > 0.3 && held[&1] < 0.5, "{}", held[&1]);
+        assert!((coverage(&[vec![1], vec![1]], 100)[&1] - 1.0).abs() < 1e-9, "every word");
+
+        let text = |place, coverage| Places { text: Some(place), coverage, ..Places::default() };
+        let meaning = |place| Places { meaning: Some(place), ..Places::default() };
+        let at = |places| score(places, Voice::Turn, 1.0).unwrap();
+        assert!(at(meaning(5)) > at(text(1, 0.1)), "the first of poor text matches");
+        assert!(at(text(1, 1.0)) > at(meaning(1)), "an exact one still wins");
+        assert!(!is_strong(text(1, 0.1), Voice::Turn) && is_strong(text(1, 1.0), Voice::Turn));
+        // The person's words at place 3 pass a turn where only the bot's long reply is close.
+        let own = Places { meaning: Some(12), own: Some(3), ..Places::default() };
+        assert!(at(own) > at(meaning(5)) && is_strong(Places { own: Some(1), ..Places::default() }, Voice::Message));
+    }
+
+    #[test]
+    fn an_old_decision_loses_little_and_a_newer_one_still_comes_first() {
+        let at = |place, decay| score(Places { own: Some(place), ..Places::default() }, Voice::Message, decay).unwrap();
+        let (today, two_weeks) = (1.0, 0.675);
+        assert!(at(1, two_weeks) > at(4, today), "three places, not more");
+        assert!(at(3, today) > at(3, two_weeks));
     }
 
     #[test]

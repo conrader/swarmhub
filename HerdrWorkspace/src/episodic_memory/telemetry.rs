@@ -42,6 +42,8 @@ fn context(db: &Connection, key: &str, bot_id: &str, now: i64) -> rusqlite::Resu
 pub(super) struct Event {
     pub ts_ms: i64,
     pub bot_id: String,
+    /// The bot that searched in the memory of `bot_id` without being it. Such a search only reads.
+    pub reader_bot_id: Option<String>,
     pub role: &'static str,
     pub mcp: bool,
     pub total_latency_ms: u64,
@@ -57,14 +59,14 @@ fn insert(db: &Connection, event: &Event, ctx: Option<&Context>) -> rusqlite::Re
     db.execute(
         "INSERT INTO bot_episode_search_events
          (ts_ms,bot_id,role,transport,launch_id,turn,ms_since_rotation,total_latency_ms,
-          embed_latency_ms,warm,hit_count,hit_episode_ids,response_chars,degraded,fallback_reason)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+          embed_latency_ms,warm,hit_count,hit_episode_ids,response_chars,degraded,fallback_reason,reader_bot_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
         params![
             event.ts_ms, event.bot_id, event.role, if event.mcp { "mcp" } else { "cli" },
-            ctx.map(|c| c.launch_id), ctx.and_then(|c| c.turn), ctx.and_then(|c| c.ms_since_rotation),
+            ctx.map(|c| c.launch_id), ctx.and_then(|c| c.turn), ctx.filter(|_| event.reader_bot_id.is_none()).and_then(|c| c.ms_since_rotation),
             event.total_latency_ms, event.embed_latency_ms, event.warm, event.hit_ids.len(),
             serde_json::json!(event.hit_ids).to_string(), event.response_chars,
-            event.fallback_reason.is_some(), event.fallback_reason,
+            event.fallback_reason.is_some(), event.fallback_reason, event.reader_bot_id,
         ],
     )?;
     // One small shared pilot log. Same 30-day / 20k-row policy as note_events.
@@ -90,7 +92,9 @@ fn write(journal: &Path, event: &Event, ctx: Option<&Context>) -> rusqlite::Resu
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Missing telemetry tables on older snapshots must not break LRU updates.
     let _ = insert(&tx, event, ctx);
-    let _ = search::touch_accessed(&tx, &event.bot_id, &event.hit_ids, event.ts_ms);
+    if event.reader_bot_id.is_none() {
+        let _ = search::touch_accessed(&tx, &event.bot_id, &event.hit_ids, event.ts_ms);
+    }
     tx.commit()
 }
 

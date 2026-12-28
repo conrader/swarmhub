@@ -26,6 +26,10 @@ const MS_PER_DAY: f64 = 86_400_000.0;
 
 /// How far down each method looks for the person's own messages.
 const ARM_DEPTH: usize = 1_000;
+/// Meaning looks at every vector anyway, and most of what stands between is the bot's own reports.
+const VECTOR_DEPTH: usize = 2_500;
+/// Words of a query whose episodes are counted one by one.
+const MAX_COUNTED_WORDS: usize = 12;
 const MIN_SIMILARITY: f32 = 0.15;
 /// Nearly as close as the closest episode.
 const NEAR_SIMILARITY: f32 = 0.15;
@@ -63,6 +67,17 @@ pub(crate) struct SearchMeta {
     pub(crate) stages: Stages,
     pub(crate) vector_coverage: VectorCoverage,
     pub(crate) latency_ms: u64,
+    /// Only for a search in another bot's memory (`memory search --bot`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) read_only: Option<ReadOnly>,
+}
+
+/// What a measuring search wants to know of the server's side. Nothing it finds counts as used.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ReadOnly {
+    pub(crate) server_elapsed_ms: u64,
+    pub(crate) embed_ms: u64,
+    pub(crate) warm: bool,
 }
 
 /// Where the time of one search went. Each read is split into the wait for a thread and the work itself: the
@@ -497,6 +512,12 @@ const LOAD_VECTORS_SQL: &str = "SELECT c.episode_id, c.dim, c.vector
            AND (?2 IS NULL OR c.dim = ?2)
          ORDER BY c.episode_id ASC, c.chunk_index ASC";
 
+/// Every episode of the bot with one word.
+const WITH_WORD_SQL: &str = "SELECT e.id FROM bot_episodes_fts f
+         CROSS JOIN bot_episodes e INDEXED BY bot_episodes_search_meta ON e.id = f.rowid
+         WHERE bot_episodes_fts MATCH ?1 AND e.bot_id = ?2
+           AND e.archived_ms IS NULL AND e.embed_state != 'skipped_secret'";
+
 const SEARCHABLE_SQL: &str = concat!(
     "SELECT ", from_person!(), "
          FROM bot_episodes e INDEXED BY bot_episodes_search_meta
@@ -563,6 +584,19 @@ fn run_fts_arm(
     Ok(rows)
 }
 
+/// The text matches and how much of the query each of them holds. No entry: all of it.
+#[derive(Debug, Default)]
+struct TextArm {
+    places: Arm,
+    coverage: HashMap<i64, f64>,
+}
+
+impl TextArm {
+    fn coverage(&self, id: i64) -> f64 {
+        if self.coverage.is_empty() { 1.0 } else { self.coverage.get(&id).copied().unwrap_or(0.0) }
+    }
+}
+
 /// Text matches: episodes with every word first, then those with some of them.
 fn lexical_arm(
     db: &Connection,
@@ -570,7 +604,7 @@ fn lexical_arm(
     words: &[String],
     kind_sql: Option<&str>,
     since_ms: Option<i64>,
-) -> rusqlite::Result<Arm> {
+) -> rusqlite::Result<TextArm> {
     let mut found: Vec<TextHit> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let joiners: &[&str] = if words.len() >= 2 { &[" AND ", " OR "] } else { &[" AND "] };
@@ -583,31 +617,76 @@ fn lexical_arm(
         }
     }
     let best = found.iter().map(|hit| hit.2).fold(0.0, f64::min);
-    Ok(Arm::from_rows(found.into_iter().map(|(id, person, strength)| (id, person, strength <= best * NEAR_BM25))))
+    let mut coverage = HashMap::new();
+    if words.len() >= 2 && !found.is_empty() {
+        let mut stmt = db.prepare_cached(WITH_WORD_SQL)?;
+        let mut with = Vec::new();
+        for word in words.iter().take(MAX_COUNTED_WORDS) {
+            let Some(expr) = fts_match_expr(std::slice::from_ref(word), "") else { continue };
+            with.push(stmt.query_map(params![expr, bot_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?);
+        }
+        coverage = ranking::coverage(&with, vector_coverage_for_bot(db, bot_id)?.total);
+    }
+    let places = Arm::from_rows(found.into_iter().map(|(id, person, strength)| (id, person, strength <= best * NEAR_BM25)));
+    Ok(TextArm { places, coverage })
 }
 
-/// Episodes by meaning, without those the filters leave out.
+/// Episodes by meaning, without those the filters leave out. Returns the arm and the highest
+/// similarity among episodes that passed `kind_sql` / `since_ms` filtering.
 fn vector_arm(
     db: &Connection,
     bot_id: &str,
     scores: &[(i64, f32)],
     kind_sql: Option<&str>,
     since_ms: Option<i64>,
-) -> rusqlite::Result<Arm> {
-    let best = scores.first().map_or(0.0, |(_, similarity)| *similarity);
+) -> rusqlite::Result<(Arm, f32)> {
+    let mut best: Option<f32> = None;
     let mut stmt = db.prepare_cached(SEARCHABLE_SQL)?;
     let mut found = Vec::new();
     for &(id, similarity) in scores.iter().take_while(|(_, similarity)| *similarity > MIN_SIMILARITY) {
         let person: Option<bool> =
             stmt.query_row(params![id, bot_id, kind_sql, since_ms], |r| r.get(0)).optional()?;
         if let Some(person) = person {
-            found.push((id, person, similarity >= best - NEAR_SIMILARITY));
+            let top = *best.get_or_insert(similarity);
+            found.push((id, person, similarity >= top - NEAR_SIMILARITY));
         }
-        if found.len() >= ARM_DEPTH {
+        // Further down nothing takes a place any more: not among the first, and not near enough for the person's.
+        let far = best.is_some_and(|top| similarity < top - NEAR_SIMILARITY) && found.len() >= ranking::CANDIDATES;
+        if far || found.len() >= VECTOR_DEPTH {
             break;
         }
     }
-    Ok(Arm::from_rows(found))
+    Ok((Arm::from_rows(found), best.unwrap_or(0.0)))
+}
+
+const OWN_VECTOR_SQL: &str = "SELECT vector FROM bot_episode_chunks WHERE episode_id = ?1 AND chunk_index = ?2 AND dim = ?3";
+
+/// How close the person's own words in `hit` are to the query. `None`: not from the person, or not known yet.
+/// `whole`: the same of the episode, which is nothing but these words when they have no vector of their own.
+fn own_similarity(db: &Connection, hit: &Scored, query: &[f32], whole: Option<f32>) -> rusqlite::Result<Option<f32>> {
+    if !hit.voice.is_person() {
+        return Ok(None);
+    }
+    let blob: Option<Vec<u8>> = db.prepare_cached(OWN_VECTOR_SQL)?
+        .query_row(params![hit.id, super::embed::OWN_WORDS_CHUNK, query.len() as i64], |r| r.get(0))
+        .optional()?;
+    Ok(match blob {
+        Some(blob) if blob.len() == query.len() * 2 => {
+            let row: Vec<u16> = blob.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            Some(dot_f16(query, &row)).filter(|dot| dot.is_finite())
+        }
+        _ if hit.voice == Voice::Message => whole,
+        _ => None,
+    })
+}
+
+/// The order by the person's own words, for those that are nearly as close to the query as the closest episode.
+fn own_places(similar: &HashMap<i64, f32>, best: f32) -> HashMap<i64, usize> {
+    let mut near: Vec<(i64, f32)> = similar.iter().map(|(id, similarity)| (*id, *similarity))
+        .filter(|(_, similarity)| *similarity > MIN_SIMILARITY && *similarity >= best - NEAR_SIMILARITY)
+        .collect();
+    near.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    near.into_iter().enumerate().map(|(at, (id, _))| (id, at + 1)).collect()
 }
 
 /// What ranking needs of an episode: all of it lies in front of the body.
@@ -693,11 +772,14 @@ fn keep_strongest(scored: &mut Vec<Scored>, limit: usize) {
 /// goes right above the earlier answer. A bot that trusts the first hit then reads what holds now.
 ///
 /// Only an episode that the search itself found can move up. What the person says within an hour of an answer
-/// is often about something else, and a decision word in it does not change that.
+/// is often about something else, and a decision word in it does not change that: `ranking::settles` asks for
+/// the same subject. `whole` and `own`: how close the episodes, and the person's words in them, are to the query.
 fn lift_later_decisions(
     db: &Connection,
     bot_id: &str,
     words: &[String],
+    whole: &HashMap<i64, f32>,
+    own: &HashMap<i64, f32>,
     scored: &mut Vec<Scored>,
 ) -> rusqlite::Result<()> {
     let earlier: Vec<(i64, i64, f64)> = scored
@@ -724,7 +806,10 @@ fn lift_later_decisions(
             for later in after {
                 let Some(body) = read_body(db, bot_id, later)? else { continue };
                 let found = scored.iter().find(|hit| hit.id == later && hit.voice.is_person());
-                if let Some(hit) = found.filter(|_| ranking::settles(steers::said(&body), &answer, next)) {
+                let reaction = ranking::Reaction {
+                    said: steers::said(&body), answers: steers::context(&body), next, similarity: own.get(&later).copied(),
+                };
+                if let Some(hit) = found.filter(|_| ranking::settles(&reaction, &answer, words, whole.get(&id).copied())) {
                     newest = Some((hit.created_ms, later));
                 }
                 next &= !ranking::is_decision(steers::said(&body));
@@ -978,6 +1063,7 @@ pub(crate) async fn search_for_bot(
             stages,
             vector_coverage: coverage,
             latency_ms: started.elapsed().as_millis() as u64,
+            read_only: None,
         },
     })
 }
@@ -985,7 +1071,7 @@ pub(crate) async fn search_for_bot(
 struct Prefetched {
     /// The vectors were in the cache already, which is what telemetry calls warm.
     resident: bool,
-    text_arm: Arm,
+    text_arm: TextArm,
     coverage: VectorCoverage,
 }
 
@@ -1028,7 +1114,7 @@ fn rank_on_db(
     bot_id: &str,
     cmd: &SearchCommand,
     query_vec: Option<&[f32]>,
-    text_arm: Option<Arm>,
+    text_arm: Option<TextArm>,
     now_ms: i64,
 ) -> rusqlite::Result<(Vec<SearchHit>, bool)> {
     let kind_sql = cmd.kind.as_sql_kind();
@@ -1040,36 +1126,55 @@ fn rank_on_db(
         None => lexical_arm(db, bot_id, &words, kind_sql, since_ms)?,
     };
     let mut warm = false;
+    let mut whole: HashMap<i64, f32> = HashMap::new();
+    let mut best = 0.0;
     let vec_arm = if let Some(qv) = query_vec {
         let (index, cached) = get_or_load_bot_vectors(db, bot_id, qv.len())?;
         warm = cached;
-        vector_arm(db, bot_id, &index.cosine_scores(qv), kind_sql, since_ms)?
+        let scores = index.cosine_scores(qv);
+        let (arm, filtered_best) = vector_arm(db, bot_id, &scores, kind_sql, since_ms)?;
+        best = filtered_best;
+        whole.extend(scores);
+        arm
     } else {
         Arm::default()
     };
 
-    let mut all_ids: Vec<i64> = text_arm.ids().chain(vec_arm.ids()).collect();
+    let mut all_ids: Vec<i64> = text_arm.places.ids().chain(vec_arm.ids()).collect();
     all_ids.sort_unstable();
     all_ids.dedup();
 
     let mut scored: Vec<Scored> = Vec::with_capacity(all_ids.len());
+    let mut own: HashMap<i64, f32> = HashMap::new();
     for id in all_ids {
-        let Some(mut hit) = load_scored(db, bot_id, id)? else { continue };
-        let (text, meaning) = (text_arm.place(id), vec_arm.place(id));
-        let Some(score) = ranking::score(text, meaning, hit.voice, recency_decay(now_ms, hit.created_ms)) else {
-            continue;
+        let Some(hit) = load_scored(db, bot_id, id)? else { continue };
+        if let Some(qv) = query_vec
+            && let Some(similarity) = own_similarity(db, &hit, qv, whole.get(&id).copied())?
+        {
+            own.insert(id, similarity);
+        }
+        scored.push(hit);
+    }
+    let own_places = own_places(&own, best);
+    scored.retain_mut(|hit| {
+        let at = ranking::Places {
+            text: text_arm.places.place(hit.id),
+            coverage: text_arm.coverage(hit.id),
+            meaning: vec_arm.place(hit.id),
+            own: own_places.get(&hit.id).copied(),
         };
+        let Some(score) = ranking::score(at, hit.voice, recency_decay(now_ms, hit.created_ms)) else { return false };
         hit.score = score;
-        hit.strong = ranking::is_strong(text, meaning, hit.voice);
-        hit.evidence = match (text, meaning) {
+        hit.strong = ranking::is_strong(at, hit.voice);
+        hit.evidence = match (at.text, at.meaning.or(at.own)) {
             (Some(_), Some(_)) => "hybrid",
             (Some(_), None) => "lexical",
             _ => "semantic",
         };
-        scored.push(hit);
-    }
+        true
+    });
     best_first(&mut scored);
-    lift_later_decisions(db, bot_id, &words, &mut scored)?;
+    lift_later_decisions(db, bot_id, &words, &whole, &own, &mut scored)?;
     keep_strongest(&mut scored, cmd.limit);
     scored.truncate(MAX_READ.max(cmd.limit));
 

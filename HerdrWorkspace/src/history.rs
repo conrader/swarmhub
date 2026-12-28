@@ -2497,6 +2497,7 @@ pub(crate) fn migrate(
     )?;
     db.execute_batch(POLL_INDEXES)?;
     db.execute_batch(crate::episodic_memory::INDEXES)?;
+    crate::episodic_memory::add_columns(&db)?;
     Ok(())
 }
 

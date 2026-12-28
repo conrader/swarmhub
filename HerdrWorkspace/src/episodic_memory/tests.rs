@@ -2181,11 +2181,12 @@ fn serialized_cli_and_mcp_events_match_the_wire_and_only_log_structured_facts() 
         wait_for_events(&history, i as i64 + 1);
         let db = history.db().unwrap();
         let mut stmt = db.prepare("SELECT * FROM bot_episode_search_events ORDER BY id DESC LIMIT 1").unwrap();
-        assert_eq!(stmt.column_count(), 16);
+        assert_eq!(stmt.column_count(), 17);
         let mut rows = stmt.query([]).unwrap();
         let event = rows.next().unwrap().unwrap();
         assert_eq!(event.get::<_, usize>("id").unwrap(), i + 1);
         assert_eq!(event.get::<_, String>("bot_id").unwrap(), "wire");
+        assert_eq!(event.get::<_, Option<String>>("reader_bot_id").unwrap(), None);
         assert_eq!(event.get::<_, String>("role").unwrap(), if mcp_path { "helper" } else { "main" });
         assert_eq!(event.get::<_, String>("transport").unwrap(), if mcp_path { "mcp" } else { "cli" });
         assert_eq!(event.get::<_, i64>("launch_id").unwrap(), if mcp_path { helper_id } else { main_id });
