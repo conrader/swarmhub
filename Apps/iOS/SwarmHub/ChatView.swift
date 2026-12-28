@@ -354,7 +354,11 @@ struct ChatView: View {
                 .overlay(alignment: .top) { Divider() }
                 .accessibilityIdentifier("chat.vaultRequestCard")
             }
-            if connection == store.connectionID { ChatBotStand(bot: currentBot, chat: chat) }
+            if connection == store.connectionID {
+                ChatBotStand(bot: currentBot, chat: chat)
+                // First to get its height: with the keyboard open the messages give way to it.
+                BotMentionList(box: box, draft: draft).layoutPriority(1)
+            }
             composer
         }
         .onAppear {
