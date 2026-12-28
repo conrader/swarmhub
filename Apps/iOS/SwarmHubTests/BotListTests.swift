@@ -84,6 +84,20 @@ private func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000
     #expect(BotListModel.activity(oskar, workspace: busy, helpers: nil, approvals: []) == .working && busy.agents[0].isSteerableWorking)
 }
 
+/// #todo-6702: scripts are listed apart from helpers and leave the bot at rest.
+@MainActor @Test func backgroundCommandsAreListedUnderAnIdleBot() throws {
+    let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(#"""
+        {"core":"c","templates":[],"agents":[{"address":"t1","created_ms":1,"name":"oskar-o","state":"live","status":{"state":"working"},"background_only":true,
+          "background_commands":[{"id":"b1","command":"npm run dev","started_ms":7},{"id":"b2","command":""}]}]}
+        """#.utf8))
+    let snapshot = BotListModel.snapshot(bots: [bot("o", "Oskar")], mainBot: nil, browserBot: nil, missions: [:], layout: nil, folds: [:],
+                                         workspace: workspace, helperLists: [:], approvals: [], failedSendBots: [],
+                                         avatarProvider: { BotListModel.avatar(nil, botID: $0.id) })
+    #expect(snapshot.commandsByBot["o"]?.map(\.label) == ["npm run dev", "Background command"])
+    #expect(snapshot.commandsByBot["o"]?.map(\.startedMs) == [7, nil])
+    #expect(snapshot.helperRowsByBot["o"] == nil && snapshot.activitiesByBot["o"] == .idle)
+}
+
 @Test func helpersShowWhileRunningAndForFiveMinutesAfterTheyFinish() throws {
     let at = ms(now)
     let list = try WorkspaceAPI.decoder.decode(HelperList.self, from: Data(#"""

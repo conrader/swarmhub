@@ -2390,6 +2390,7 @@ pub(crate) fn migrate(
     metadata.execute_batch(include_str!("migrate-dialogs.sql"))?;
     metadata.execute_batch(include_str!("migrate-trigger-refusals.sql"))?;
     metadata.execute_batch(include_str!("migrate-quiet-turns.sql"))?;
+    metadata.execute_batch(include_str!("migrate-background-commands.sql"))?;
     metadata.execute_batch(include_str!("migrate-bot-board-inbound.sql"))?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;

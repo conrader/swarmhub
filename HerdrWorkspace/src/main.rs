@@ -22,6 +22,7 @@ mod fast_desk;
 mod project_command_rules;
 mod approvals;
 mod attention;
+mod background_commands;
 mod bot_agent_settings;
 mod bot_messages;
 mod bots;
@@ -2182,6 +2183,10 @@ struct AgentView<'a> {
     /// and the event stream set it, so a client does not show such an agent as busy.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     background_only: bool,
+    /// Set for a bot's own agent: the shell commands it has running in the background, during a turn too. They are
+    /// no helpers and no work of the bot.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    background_commands: Vec<background_commands::BackgroundCommand>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     codex_health: Vec<codex_agent::stream::health::Health>,
     /// Set for a helper: the agent that started it (`helpers`).
@@ -2212,6 +2217,10 @@ impl<'a> AgentView<'a> {
         parent: Option<helpers::ParentRef>,
     ) -> Self {
         let history = &w.history;
+        let bot = terminal.launch_key().and_then(|key| match bots::of_launch(&*history.reader().ok()?, key) {
+            Ok(bots::Who::Bot(bot)) => Some(bot.id),
+            _ => None,
+        });
         Self {
             terminal,
             vault_session_stale: match &w.vault {
@@ -2241,11 +2250,13 @@ impl<'a> AgentView<'a> {
                 (task > 0 && kind == bots::turn_guard::ActiveTurnKind::Human).then_some(task)
             }),
             background_only: false,
+            background_commands: terminal
+                .launch_key()
+                .filter(|_| terminal.state == "live" && bot.is_some())
+                .and_then(|key| background_commands::of(&*history.reader().ok()?, key).ok())
+                .unwrap_or_default(),
             codex_health: terminal.launch_key().map(|key| w.drafts.codex_health(key)).unwrap_or_default(),
-            bot: terminal.launch_key().and_then(|key| match bots::of_launch(&*history.reader().ok()?, key) {
-                Ok(bots::Who::Bot(bot)) => Some(bot.id),
-                _ => None,
-            }),
+            bot,
             parent,
             reply_arrives_whole: terminal
                 .launch_key()
@@ -2372,6 +2383,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
         if background_only(&w, agent).await {
             only_background.insert((agent.address.clone(), agent.created_ms));
         }
+        background_commands::refresh(&w, agent).await;
     }
     tokio::task::spawn_blocking(move || workspace_roster(&w, hello, agents, &only_background, templates, query))
         .await.map_err(|_| StoreError)?
@@ -5420,12 +5432,16 @@ mod steer_turn_tests {
         let hello = serde_json::from_value(json!({
             "generation": 1, "version": "test", "core": {"id": "core"}, "methods": []
         })).unwrap();
+        background_commands::claude_started(&history.db().unwrap(), agents[0].launch_key().unwrap(), "b1", "npm run dev", 7).unwrap();
         let w = test_workspace(root.path().join("core.sock"), history);
         let only = OnlyBackground::from([("t1".to_owned(), 42)]);
         let Json(roster) = workspace_roster(&w, hello, agents, &only, vec![], WorkspaceQuery::default()).unwrap();
         assert_eq!(roster["agents"][0]["background_only"], true);
         assert_eq!(roster["agents"][0]["status"]["state"], "working", "Core's own word stays as it is");
         assert!(roster["agents"][1].get("background_only").is_none());
+        // #todo-6702: that command is listed on its own bot, apart from the bot's state and its helpers.
+        assert_eq!(roster["agents"][0]["background_commands"], json!([{"id": "b1", "command": "npm run dev", "started_ms": 7}]));
+        assert!(roster["agents"][1].get("background_commands").is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

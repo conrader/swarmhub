@@ -607,6 +607,8 @@
 "Unsent draft" = "未发送的草稿";
 "%@ has been waiting at a window in its terminal for %@." = "%@ 已在其终端的窗口处等待 %@。";
 "Opens that terminal so you can answer." = "打开该终端以便你回答。";
+"Background command" = "后台命令";
+"Runs in the background: %@" = "正在后台运行：%@";
 "Unread" = "未读";
 "Folded" = "已折叠";
 "Inbox" = "收件箱";

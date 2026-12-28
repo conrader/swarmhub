@@ -114,4 +114,41 @@ private final class LeftOverCommand: @unchecked Sendable {
             #expect(standing(of: bot, in: store).place == (works ? .working : .resting))
         }
     }
+
+    /// #todo-6702: a script is listed under its bot, and changes nothing else about it.
+    @Test func aBackgroundCommandIsListedAndIsNotAHelper() async {
+        let (store, bot) = fixture()
+        let name = bot.herdrAgentName
+        let scripts = LeftOverCommand()
+        let http = MockHTTPProtocol.serve { request in
+            guard request.url?.path == "/api/workspace" else { return (404, [:]) }
+            var agent: [String: Any] = ["address": "t1", "created_ms": 1, "name": name, "state": "live", "ready": true,
+                                        "status": ["state": "working"], "background_only": true]
+            if scripts.runs { agent["background_commands"] = [["id": "b1", "command": "npm run dev", "started_ms": 1_000], ["id": "b2", "command": ""]] }
+            return (200, ["core": "c", "templates": [], "agents": [agent], "helper_session_parents": [], "archived_helper_parents": []])
+        }
+        let server = HerdrServer(id: store.herdrServer(for: bot).id, name: "Test", kind: .address, address: "http://\(http.host)")
+        store.saveHerdrServer(server, token: "fixture")
+        store.herdrClientSetup = { $0.session = http.session }
+
+        for runs in [true, false] {
+            scripts.runs = runs
+            let before = store.herdrPolling.botBox(for: bot.id).presenceRevision
+            await store.refreshHerdrHelpers(on: server.id)
+            let commands = store.backgroundCommands(of: bot)
+            #expect(commands.map(\.command) == (runs ? ["npm run dev", ""] : []))
+            #expect(store.herdrPolling.botBox(for: bot.id).presenceRevision != before, "the sidebar draws the change")
+            #expect(!store.hasWorkingHelper(bot) && !store.isWorking(bot) && !store.canStop(in: bot))
+            #expect(details(of: bot, in: store).rows.isEmpty && store.sidebarRoots(for: bot).isEmpty)
+            #expect(standing(of: bot, in: store).place == .resting && standing(of: bot, in: store).sentence != helpersLine)
+            #expect(commands.first?.elapsed(at: Date(timeIntervalSince1970: 61)) == (runs ? 60 : nil))
+            #expect(commands.last?.elapsed(at: Date()) == nil, "nobody saw it start")
+        }
+    }
+
+    @Test func foldedRowsAreCountedByWhatTheyAre() {
+        #expect(SidebarSessionCount.text(sessions: 1, working: 0, commands: 0) == "1 session")
+        #expect(SidebarSessionCount.text(sessions: 2, working: 1, commands: 1) == "2 sessions, 1 working, 1 background command")
+        #expect(SidebarSessionCount.text(sessions: 0, working: 0, commands: 2) == "2 background commands")
+    }
 }

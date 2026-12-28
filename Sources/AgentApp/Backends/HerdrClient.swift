@@ -159,6 +159,8 @@ struct HerdrClient: Sendable {
         /// Core says `working` only for a command that a finished turn left in the background; the turn has replied.
         /// Older workspaces send nothing.
         var backgroundOnly: Bool? = nil
+        /// The shell commands a bot's agent has running in the background. They are no helpers and no work of the bot.
+        var backgroundCommands: [BackgroundCommand]? = nil
         var isLive: Bool { state == "live" }
         var ref: AgentRef { AgentRef(address: address, createdMs: createdMs) }
         /// It is at a turn, not only kept `working` by a command that outlives one.

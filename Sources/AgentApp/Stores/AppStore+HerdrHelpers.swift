@@ -147,6 +147,7 @@ struct HerdrAgentPresence: Equatable {
     let template: String?
     let program: String?
     let nextTemplate: String?
+    let backgroundCommands: [HerdrClient.BackgroundCommand]
 
     init(server: HerdrServer, agent: HerdrClient.Agent?, program: String? = nil, nextTemplate: String? = nil) {
         self.server = server
@@ -156,6 +157,8 @@ struct HerdrAgentPresence: Equatable {
         template = agent?.template
         self.program = program
         self.nextTemplate = nextTemplate
+        // Apart from `isActive`: a command that runs on is not the bot's work.
+        backgroundCommands = agent?.isLive == true ? agent?.backgroundCommands ?? [] : []
         isActive = agent?.isStarting == true || agent?.isInTurn == true || agent?.status?.state == "blocked"
     }
 
@@ -168,6 +171,7 @@ struct HerdrAgentPresence: Equatable {
             && template == other.template
             && program == other.program
             && nextTemplate == other.nextTemplate
+            && backgroundCommands == other.backgroundCommands
     }
 
     /// True when two presence snapshots are identical except possibly for `server` auto-populating `directAddress`.
@@ -239,6 +243,13 @@ extension AppStore {
     func hasWorkingHelper(_ bot: Bot) -> Bool {
         guard bot.backend == .herdr, !bot.isReadOnlyArchive else { return false }
         return activeCodingBotSets().helpersWorking.contains(bot.id)
+    }
+
+    /// The shell commands the bot has running in the background, for its rows in the sidebar only: neither
+    /// `hasWorkingHelper` nor `hasActiveCodingAgent` counts them.
+    func backgroundCommands(of bot: Bot) -> [HerdrClient.BackgroundCommand] {
+        guard bot.backend == .herdr, !bot.isReadOnlyArchive else { return [] }
+        return herdrPresence(for: bot)?.backgroundCommands ?? []
     }
 
     /// The bot's own agent or a helper of it works, with or without an answer that runs in this app.

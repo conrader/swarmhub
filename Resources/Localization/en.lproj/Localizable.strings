@@ -607,6 +607,8 @@
 "Unsent draft" = "Unsent draft";
 "%@ has been waiting at a window in its terminal for %@." = "%@ has been waiting at a window in its terminal for %@.";
 "Opens that terminal so you can answer." = "Opens that terminal so you can answer.";
+"Background command" = "Background command";
+"Runs in the background: %@" = "Runs in the background: %@";
 "Unread" = "Unread";
 "Folded" = "Folded";
 "Inbox" = "Inbox";

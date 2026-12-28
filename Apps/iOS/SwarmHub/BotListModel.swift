@@ -342,6 +342,8 @@ enum BotListModel {
         var rowsByBot: [String: Row] = [:]
         var activitiesByBot: [String: BotActivity] = [:]
         var helperRowsByBot: [String: [HelperRow]] = [:]
+        /// What each bot has running in the background, under its helpers. It changes nothing in `activitiesByBot`.
+        var commandsByBot: [String: [Agent.BackgroundCommand]] = [:]
         var latestAtMsByBot: [String: Int64] = [:]
         var hasUnread: Bool = false
     }
@@ -361,6 +363,7 @@ enum BotListModel {
         var rowsByBot: [String: Row] = Dictionary(minimumCapacity: bots.count)
         var activitiesByBot: [String: BotActivity] = Dictionary(minimumCapacity: bots.count)
         var helperRowsByBot: [String: [HelperRow]] = [:]
+        var commandsByBot: [String: [Agent.BackgroundCommand]] = [:]
         var latestAtMsByBot: [String: Int64] = [:]
         var hasUnread = false
         var asleep = Set<String>()
@@ -376,6 +379,7 @@ enum BotListModel {
                 let rows = Self.helperRows(helperList, now: now)
                 if !rows.isEmpty { helperRowsByBot[bot.id] = rows }
             }
+            if let commands = agentIndex.liveAgent(of: bot)?.backgroundCommands, !commands.isEmpty { commandsByBot[bot.id] = commands }
             let local = localActivity[bot.id]
             let serverAtMs = bot.last?.atMs ?? 0
             let useLocal = (local?.atMs ?? 0) > serverAtMs
@@ -401,6 +405,7 @@ enum BotListModel {
             rowsByBot: rowsByBot,
             activitiesByBot: activitiesByBot,
             helperRowsByBot: helperRowsByBot,
+            commandsByBot: commandsByBot,
             latestAtMsByBot: latestAtMsByBot,
             hasUnread: hasUnread
         )
