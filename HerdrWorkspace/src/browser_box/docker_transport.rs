@@ -98,6 +98,36 @@ impl Drop for Transport {
     }
 }
 
+/// What a bare `GET /_ping` on the daemon's own socket found, without the Docker CLI in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ping {
+    /// The daemon said that it is up.
+    Answered,
+    /// The socket took the connection or let it wait, but no healthy answer came in time.
+    Silent,
+    /// Nothing accepts connections on the socket.
+    Unreachable(io::ErrorKind),
+}
+
+/// Only for telling stalls apart: it does not say which daemon answered, so it never stands in for `/info`.
+pub(super) async fn ping(path: &std::path::Path, limit: Duration) -> Ping {
+    const HEALTHY: &[u8] = b"HTTP/1.1 200";
+    let ask = async {
+        let mut socket = match UnixStream::connect(path).await {
+            Ok(socket) => socket,
+            Err(why) => return Ping::Unreachable(why.kind()),
+        };
+        let mut status = [0u8; HEALTHY.len()];
+        let asked = async {
+            socket.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n").await?;
+            socket.read_exact(&mut status).await
+        }
+        .await;
+        if asked.is_ok() && status == HEALTHY { Ping::Answered } else { Ping::Silent }
+    };
+    tokio::time::timeout(limit, ask).await.unwrap_or(Ping::Silent)
+}
+
 #[derive(serde::Deserialize)]
 struct Info {
     #[serde(rename = "ID")]

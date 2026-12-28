@@ -1,4 +1,4 @@
-// H.264 Annex-B 60fps stream bridge & RFB-backed control input endpoint for a browser box.
+// H.264 Annex-B 20fps stream bridge & RFB-backed control input endpoint for a browser box.
 //  - :5903 (view-only): streams framed H.264 Annex-B Access Units, META, PONG; accepts PAUSE, KEYFRAME_REQ, PING.
 //    Hard-drops all input/clipboard frames (0x20/0x21/0x22) and never sends server clipboard (0x02).
 //  - :5904 (control): same video/control frames plus POINTER/KEY/CLIPBOARD relayed over one persistent
@@ -75,7 +75,10 @@ export function encodeVideoAu({ ptsUs, isKeyframe, width, height, annexB }) {
   return encodeFrame(MSG.VIDEO_AU, payload);
 }
 
-export function encodeMeta({ width = 1280, height = 800, fps = 60, codec = "h264", control = false }) {
+// Capture and x264 share the box's CPUs with Chrome's software drawing; 60 fps took more than half a CPU.
+export const STREAM_FPS = 20;
+
+export function encodeMeta({ width = 1280, height = 800, fps = STREAM_FPS, codec = "h264", control = false }) {
   const payload = Buffer.from(JSON.stringify({ width, height, fps, codec, control }), "utf8");
   return encodeFrame(MSG.META, payload);
 }
@@ -345,7 +348,7 @@ export class AccessUnitAssembler {
   }
 }
 
-export function buildFfmpegArgs({ display = ":1.0", width = 1280, height = 800, fps = 60 } = {}) {
+export function buildFfmpegArgs({ display = ":1.0", width = 1280, height = 800, fps = STREAM_FPS } = {}) {
   return [
     "-f", "x11grab",
     "-framerate", String(fps),
@@ -357,7 +360,7 @@ export function buildFfmpegArgs({ display = ":1.0", width = 1280, height = 800, 
     "-profile:v", "main",
     "-pix_fmt", "yuv420p",
     "-bf", "0",
-    "-g", "120",
+    "-g", String(fps * 2), // A keyframe every two seconds: a viewer that joins waits for the next one.
     "-b:v", "4M",
     "-maxrate", "6M",
     "-bufsize", "1M",
@@ -802,7 +805,7 @@ export function createStreamBridge(options = {}) {
   const rfbPort = options.rfbPort === undefined ? 5901 : options.rfbPort;
   const width = options.width ?? 1280;
   const height = options.height ?? 800;
-  const fps = options.fps ?? 60;
+  const fps = options.fps ?? STREAM_FPS;
   const display = normalizeDisplay(options.display ?? process.env.DISPLAY ?? ":1.0");
   const backpressureBytes = options.backpressureBytes ?? BACKPRESSURE_BYTES;
   const maxStalledBytes = options.maxStalledBytes ?? backpressureBytes * 4;

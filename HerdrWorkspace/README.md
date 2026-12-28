@@ -190,6 +190,13 @@ out-of-process frames separately. Registration also runs in documents that were
 already open. This works under page content security policies and ships with the
 service binary, so it requires no Browser Box image rebuild.
 
+### Browser Box CPU limit
+
+A box gets 1.5 CPUs, so that Docker itself keeps running on a VM with two. Put
+`SWARMHUB_BROWSER_CPUS=3` (0.5 to 4) in the service's environment to change
+that, for example on a server with many CPUs. A box never gets more than the
+Docker daemon has. The limit applies from the next start of a box.
+
 The script looks for visible consent controls in supported cookie-management
 platforms or focused overlays with explicit cookie context. It prefers accepting
 cookies over closing the prompt. OAuth, payment, and banking contexts are excluded.

@@ -46,9 +46,12 @@ const START_WAIT_BOUNDS: std::ops::RangeInclusive<u64> = 30..=1800;
 /// A caller that is held meanwhile (a group task, a routine) waits no longer than this after the agent's start.
 const HELD_WAIT: Duration = Duration::from_secs(75);
 /// Bounded wait for an Antigravity bot's Browser Box MCP tool registration after `agy` reports idle.
-const MCP_READY_WAIT: Duration = Duration::from_secs(15);
+/// A server that is starting a Browser Box at the same time has taken more than 15 seconds to register it.
+const MCP_READY_WAIT: Duration = Duration::from_secs(30);
 /// Settle window after `tools/list` completes on the relay if `agy` reuses cached schemas without rewriting mtimes.
 const MCP_LISTED_SETTLE: Duration = Duration::from_millis(400);
+/// A registration that took this long is logged.
+const MCP_SLOW: Duration = Duration::from_secs(5);
 
 /// Who waits for a warm agent to be ready.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -512,6 +515,16 @@ fn reported(history: &History, agent: &Terminal) -> bool {
     agent.reported()
 }
 
+/// The log line for a wait on the Browser Box tools. The start's own limit can end it before `limit`.
+fn mcp_wait_line(registered: bool, waited: Duration, limit: Duration) -> String {
+    let (server, waited, limit) = (crate::browser_box::SERVER, waited.as_millis(), limit.as_millis());
+    if registered {
+        format!("Warm start: {server} MCP tools registered after {waited} ms.")
+    } else {
+        format!("Warm start: {server} MCP tool registration timed out after {waited} ms (limit {limit} ms); delivering Turn 1 anyway.")
+    }
+}
+
 async fn ready(w: &Workspace, agent: &Terminal, wait: Wait) -> Result<Terminal, Failure> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     ready_with_mcp_timeout(w, agent, wait, MCP_READY_WAIT, home.as_deref()).await
@@ -527,7 +540,7 @@ async fn ready_with_mcp_timeout(
     let budget = start_wait(std::env::var(START_WAIT).ok().as_deref(), wait);
     let age = Duration::from_millis((now().max(0) as u64).saturating_sub(agent.created_ms));
     let until = Instant::now() + budget.saturating_sub(age);
-    let mut mcp_deadline: Option<Instant> = None;
+    let mut mcp_since: Option<Instant> = None;
     let mut listed_at: Option<Instant> = None;
     let mut prev_fresh_count: usize = 0;
     loop {
@@ -543,6 +556,7 @@ async fn ready_with_mcp_timeout(
             if !crate::antigravity_agent::browser_mcp_expected(&w.history, &current) {
                 return Ok(current);
             }
+            let since = *mcp_since.get_or_insert_with(Instant::now);
             let listed = current
                 .launch_key()
                 .is_some_and(|key| w.browser_boxes.mcp_tools_listed(key));
@@ -558,19 +572,16 @@ async fn ready_with_mcp_timeout(
                 if (fresh > 0 && fresh == prev_fresh_count)
                     || first_listed.elapsed() >= MCP_LISTED_SETTLE
                 {
+                    if since.elapsed() >= MCP_SLOW {
+                        eprintln!("{}", mcp_wait_line(true, since.elapsed(), mcp_timeout));
+                    }
                     return Ok(current);
                 }
             }
             prev_fresh_count = fresh;
-            let deadline = *mcp_deadline
-                .get_or_insert_with(|| (Instant::now() + mcp_timeout).min(until));
-            if Instant::now() >= deadline {
+            if Instant::now() >= (since + mcp_timeout).min(until) {
                 if !listed && fresh == 0 {
-                    eprintln!(
-                        "Warm start: {} MCP tool registration timed out after {:?}; delivering Turn 1 anyway.",
-                        crate::browser_box::SERVER,
-                        mcp_timeout,
-                    );
+                    eprintln!("{}", mcp_wait_line(false, since.elapsed(), mcp_timeout));
                 }
                 return Ok(current);
             }
@@ -1428,6 +1439,21 @@ mod tests {
             "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn the_browser_tools_get_thirty_seconds_and_the_log_says_how_long_they_took() {
+        assert_eq!(MCP_READY_WAIT, Duration::from_secs(30));
+        // Most of a held caller's time stays for the agent's own start.
+        assert!(MCP_READY_WAIT * 2 < HELD_WAIT);
+        assert_eq!(
+            mcp_wait_line(false, Duration::from_millis(30_120), MCP_READY_WAIT),
+            "Warm start: swarmhub_browser MCP tool registration timed out after 30120 ms (limit 30000 ms); delivering Turn 1 anyway."
+        );
+        assert_eq!(
+            mcp_wait_line(true, Duration::from_millis(18_450), MCP_READY_WAIT),
+            "Warm start: swarmhub_browser MCP tools registered after 18450 ms."
+        );
     }
 
     #[tokio::test]

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Keeps Docker responsive on small servers while Browser Box runs: a box gets 1.5 CPUs instead of up to 4 (`SWARMHUB_BROWSER_CPUS` changes it), and its H.264 picture is captured at 20 fps instead of 60. The frame rate needs a new Browser Box image; the CPU limit does not (#todo-14230).
+- Asks Docker once more when its info probe times out, and logs how many milliseconds it took and whether the host, the Docker daemon or the Docker runtime stood still, from a direct `/_ping` on the daemon's socket (#todo-14230).
+- Waits up to 30 s instead of 15 s for the browser tools before a bot's first message, so a bot that starts together with Browser Box has them, and logs the wait in milliseconds (#todo-14241).
+
 ## 0.8.262 (build 294)
 
 Server 0.2.183 · iOS 0.8.262 (build 29).
