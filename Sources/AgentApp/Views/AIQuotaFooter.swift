@@ -39,6 +39,7 @@ struct WorkingAgentsLabel: View {
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isStaticText)
         .accessibilityLabel(counts.summary())
+        .accessibilityValue(Text(verbatim: counts.summary()))
     }
 }
 

@@ -1214,7 +1214,7 @@ import Testing
                 @MainActor func shownWidth(_ counts: WorkingAgentCounts) async throws -> CGFloat {
                     _ = try await mountedText(host) // Lets the layout settle.
                     let element = try #require(accessibilityElement("composer.workingAgents", in: host), "No count at \(width)")
-                    #expect((element.accessibilityLabel?() as String?) == counts.summary())
+                    #expect((element.accessibilityValue?() as String?) == counts.summary())
                     let frames = probeFrames(in: host)
                     let bar = try #require(frames["composer_status_bar"])
                     let model = try #require(frames["composer_model"])
