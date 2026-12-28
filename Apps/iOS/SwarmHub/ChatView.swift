@@ -526,8 +526,8 @@ struct ChatView: View {
             }
         }
         .sheet(item: $editing) { MobileBotEditorSheet(draft: $0, connection: connection) }
-        .sheet(isPresented: $showsMission) { MissionView(bot: bot, connection: connection) }
-        .sheet(isPresented: $showsRulesPlaybooks) { BotRulesPlaybooksSheet(bot: bot, connection: connection) }
+        .sheet(isPresented: $showsMission) { MissionView(bot: currentBot, connection: connection) }
+        .sheet(isPresented: $showsRulesPlaybooks) { BotRulesPlaybooksSheet(bot: currentBot, connection: connection) }
         .sheet(isPresented: $showsVault) { MobileVaultSheet(connection: connection) }
         .sheet(isPresented: $showsModelPicker) { MobileModelPickerSheet(bot: currentBot, connection: connection) }
         .sheet(isPresented: $showsServerStatus) { ChatServerStatusSheet(bot: currentBot, connection: connection) }

@@ -722,10 +722,12 @@ import SwiftUI
         retryChatStorage(in: connection)
         func current() -> Bool { connection == connectionID && !Task.isCancelled }
         let directoryEdits = self.directoryEdits, layoutEdits = self.layoutEdits
-        func take(_ ordered: [Bot], main: String?) {
-            guard directoryEdits == self.directoryEdits else { return }
+        @discardableResult
+        func take(_ ordered: [Bot], main: String?) -> Bool {
+            guard directoryEdits == self.directoryEdits else { return false }
             if bots != ordered { bots = ordered }
             if mainBot != main { mainBot = main }
+            return true
         }
         if !refreshing { refreshing = true }
         defer { if connection == connectionID && refreshing { refreshing = false } }
@@ -897,10 +899,10 @@ import SwiftUI
 
     /// The first directory read since the app came to the front names the session each bot is in now. It is not held
     /// back for the slower reads beside it, or an open chat would show the messages of a session that has ended.
-    private func directoryAnswered(asked: Int, in connection: UUID, take: () -> Void) {
+    private func directoryAnswered(asked: Int, in connection: UUID, take: () -> Bool) {
         guard asked == front, !knowsSessions else { return }
+        guard take() else { return }
         directoryFront = front
-        take()
         if problem != nil { problem = nil }
         invalidateStaleCachedSessions(in: connection)
         rebuildListSnapshot(now: .now)

@@ -277,6 +277,28 @@ struct BotEditorSaveTests {
         #expect(second == onNine)
     }
 
+    @Test @MainActor func aRemovedBotConflictDecodesWithoutABotPayload() async throws {
+        let removedAPI = BotEditorServer.api("removed-conflict") { sent, _ in
+            guard sent.line == "POST /api/bots/\(fox)" else { return (404, "{}") }
+            return (409, #"{"id":"\#(fox)","conflict":true,"removed":true}"#)
+        }
+        let store = makeStore(removedAPI, bots: [makeBot(fox, "Fox", revision: 7)])
+        var draft = BotEditorDraft(editing: store.bots[0], avatar: store.avatar(of: store.bots[0]))
+        draft.name = "Red fox"
+        do {
+            try await store.save(draft, in: store.connectionID) { draft = $0 }
+            Issue.record("expected BotConflict for removed bot")
+        } catch let conflict as WorkspaceAPI.BotConflict {
+            #expect(conflict.removed == true)
+            #expect(conflict.bot == nil)
+            #expect(conflict.errorDescription == L10n.tr("This bot was removed on the server."))
+        }
+
+        // Unrelated 409 bodies must not decode as BotConflict.
+        let unrelated = Data(#"{"kind":"not_ready","error":"busy"}"#.utf8)
+        #expect((try? JSONDecoder().decode(WorkspaceAPI.BotConflict.self, from: unrelated)) == nil)
+    }
+
     @Test @MainActor func namesAreCheckedAsTheServerDoes() {
         let bots = [makeBot(fox, "Fox"), makeBot(owl, "Owl")]
         var draft = BotEditorDraft(editing: bots[0], avatar: BotListModel.avatar(nil, botID: fox))

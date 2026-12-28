@@ -42,13 +42,37 @@ extension WorkspaceAPI {
 
     /// The name was changed on the server since the phone read it, or the bot was removed there: nothing was saved.
     struct BotConflict: LocalizedError, Decodable, Sendable, Equatable {
-        let bot: NamedBot
+        let bot: NamedBot?
         var removed: Bool? = nil
 
+        private enum CodingKeys: String, CodingKey { case bot, removed }
+
+        init(bot: NamedBot?, removed: Bool? = nil) {
+            self.bot = bot
+            self.removed = removed
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let bot = try c.decodeIfPresent(NamedBot.self, forKey: .bot)
+            let removed = try c.decodeIfPresent(Bool.self, forKey: .removed)
+            guard removed == true || bot != nil else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: c.codingPath, debugDescription: "BotConflict requires removed == true or bot")
+                )
+            }
+            self.bot = bot
+            self.removed = removed
+        }
+
         var errorDescription: String? {
-            removed == true
-                ? L10n.tr("This bot was removed on the server.")
-                : L10n.tr("This bot is now called “%@” on the server. Save again to use your name.", bot.name)
+            if removed == true {
+                return L10n.tr("This bot was removed on the server.")
+            }
+            if let name = bot?.name {
+                return L10n.tr("This bot is now called “%@” on the server. Save again to use your name.", name)
+            }
+            return L10n.tr("This bot was removed on the server.")
         }
     }
 
@@ -199,11 +223,11 @@ extension MobileStore {
                     draft.answered(saved)
                 } catch let conflict as WorkspaceAPI.BotConflict {
                     // The person sees the server's name and decides: the next save is based on it.
-                    if conflict.removed != true {
+                    if conflict.removed != true, let serverBot = conflict.bot {
                         if connection == connectionID {
-                            applyBotName(botID: conflict.bot.id, name: conflict.bot.name, revision: conflict.bot.revision)
+                            applyBotName(botID: serverBot.id, name: serverBot.name, revision: serverBot.revision)
                         }
-                        draft.answered(conflict.bot)
+                        draft.answered(serverBot)
                         step(draft)
                     }
                     throw conflict
