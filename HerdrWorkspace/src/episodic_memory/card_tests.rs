@@ -169,6 +169,7 @@ async fn a_short_yes_is_found_by_what_it_answered() {
     let (first, second, report, other) = {
         let db = history.db().unwrap();
         insert_bot(&db, bot, "Leon", agent);
+        insert_launch(&db, "k0", "c", "a0", 1, agent, "check the harbour", now - 3000);
         insert_reply(&db, "k0", "c", "a0", 1, agent, "Shall I book the berth in the north harbour?", now - 2000, None);
         let task = insert_launch(&db, "k1", "c", "a1", 2, agent, "yes, that one", now - 1000);
         // Two replies answered it, so it stands in two episodes.
