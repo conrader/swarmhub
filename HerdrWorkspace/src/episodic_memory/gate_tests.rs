@@ -262,3 +262,69 @@ fn a_bot_without_memory_can_measure_another_ones_and_leaves_no_trace() {
     assert!(parse_search_cli_args(["--query", "x", "--bot"].into_iter().map(Into::into)).is_err());
     assert!(SearchCommand::parse_mcp(&json!({"query": "x", "bot": "Leon"})).is_err(), "the tool stays with the caller's own memory");
 }
+
+#[tokio::test]
+async fn startup_backfill_does_not_block_embedding_and_wakes_idle_worker() {
+    let _serial = embed_test_lock().lock().await;
+    let (_dir, history) = temp_history();
+    let ep_id = {
+        let db = history.db().unwrap();
+        insert_bot(&db, "bot-leon", "Leon", "leon-1");
+        ingest::insert_episode(
+            &db,
+            "bot-leon",
+            "turn_pair",
+            None,
+            None,
+            Some("user"),
+            1000,
+            None,
+            "Pending startup episode",
+            "Request:\nCheck deploy status\n\nReply:\nDeploy is green and healthy.",
+            CAP,
+        )
+        .unwrap()
+        .unwrap()
+    };
+
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let started_tx = started.clone();
+    let release_rx = release.clone();
+
+    let mut backlog = tokio::time::timeout(
+        Duration::from_secs(2),
+        embed::prepare_worker_after_repairs(&history, move || async move {
+            started_tx.notify_one();
+            release_rx.notified().await;
+        }),
+    )
+    .await
+    .expect("startup backfill must not block worker initialization");
+
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("startup backfill task should start running");
+
+    let done = tokio::time::timeout(
+        Duration::from_secs(2),
+        embed::work_once(&history, &Plane, &mut backlog, true, CAP),
+    )
+    .await
+    .expect("embedding must not block behind backfill");
+    assert!(!done.failed);
+    assert!(done.flushed);
+
+    let state: String = history
+        .db()
+        .unwrap()
+        .query_row("SELECT embed_state FROM bot_episodes WHERE id = ?1", [ep_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state, "embedded");
+
+    let _ = tokio::time::timeout(Duration::from_millis(5), embed::worker_notify().notified()).await;
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), embed::worker_notify().notified())
+        .await
+        .expect("startup backfill completion should notify worker_notify()");
+}
