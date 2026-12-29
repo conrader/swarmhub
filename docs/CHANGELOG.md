@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.265 (build 297)
+
+Server 0.2.186 · iOS 0.8.265 (build 32).
+
+- Improves episodic memory recall, cache retention, and hygiene: compares own-words and full-episode vectors relative to each bot's mean (plus candidate-only closeness scoring) to improve short-steer recall without extra backfill; raises the in-memory vector cache cap from 32 MiB to 128 MiB (`SWARMHUB_EPISODIC_CACHE_MAX_BYTES`) with accurate byte accounting so cross-bot switching stays warm; adds four missed SwarmHub launch-note prefixes (projects, operational approvals, and both model-change variants) with automatic startup cleanup; blocks `sb-mail wait-code` OTPs while keeping ordinary years, todo/message/issue IDs, line numbers, and ports unredacted (#todo-7273).
+- Routes holder-backed bot session lookup, message/completion delivery, watcher recovery, settings renewal, approval liveness, context rotation, and Antigravity reaping through the upgrade-surviving session holder without requiring legacy Core responses when the holder answers (#todo-2521).
+
 ## 0.8.264 (build 296)
 
 Server 0.2.185 · iOS 0.8.264 (build 31).

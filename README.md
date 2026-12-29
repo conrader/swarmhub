@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.264`)
+## At a Glance (`v0.8.265`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,12 +76,11 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.264](docs/releases/v0.8.264.md) *(build 296)*
-- Adds blind payment-card filling in Browser Box (`browser_fill_vault_card`) with server-enforced per-purchase approval cards on Mac, iPhone, and Web (bound to merchant, amount, currency, tab, origins, targets, and card revision; 10-minute single-use TTL; in-memory card masking and tool guards) plus a refreshed multi-arch Browser Box image with card field masking, disabled card autofill, and 20 fps capture.
-- Hardens episodic memory security and recall: blocks `id:secret` API keys and 4–8 digit passcodes/PINs/OTPs across ingest, startup scrub, backfill, and repair; fixes the own-words backfill stall; gates 1-hour `later_decision` lift by topic overlap; expands hybrid candidate pools with dedicated user-words ranking and coverage-weighted lexical scoring; and adds read-only `swarmhub-herdr memory search --bot NAME_OR_ID` for live evaluation.
-- Routes messages and steers directly to upgrade-surviving holder sessions with staged-file cleanup and `core_calls` telemetry in `/api/dispatch/status`.
+### [SwarmHub 0.8.265](docs/releases/v0.8.265.md) *(build 297)*
+- Improves per-bot episodic memory recall, speed, and hygiene: boosts short-message and steer recall without extra backfill, raises the in-memory vector cache to 128 MiB so switching between bots stays warm, strips additional workspace launch notes on startup, and blocks email one-time codes while keeping ordinary years, issue IDs, line numbers, and ports readable.
+- Moves more bot session lookup, delivery, recovery, settings renewal, approval liveness, and context rotation onto the upgrade-surviving session holder.
 
-[Everything in 0.8.264](docs/releases/v0.8.264.md)
+[Everything in 0.8.265](docs/releases/v0.8.265.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)
