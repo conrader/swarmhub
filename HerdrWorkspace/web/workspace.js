@@ -258,26 +258,33 @@ function clearBotDelivered(botId, taskId = null) {
   if (taskId == null || entry.taskId === taskId) app.deliveredByBot.delete(botId);
 }
 
+function isWakingStatusRow(row, nowMs) {
+  if (!row || row.final || row.state !== "received") return false;
+  const active = row.waking === true || (row.waking == null && row.delivery === "sent" && row.cancellable !== true);
+  if (!active) return false;
+  if (row.delivered_ms > 0 && nowMs - row.delivered_ms >= WAKING_TIMEOUT_MS) return false;
+  return true;
+}
+
 function isBotWaking(bot, agent, taskStatuses, deliveredByBot, nowMs = Date.now()) {
   if (!bot) return false;
   const agentState = agent?.status?.state;
   if (agentState === "working" || agentState === "running" || agentState === "blocked" || agentState === "error") {
     return false;
   }
-  const rows = (taskStatuses || []).filter((s) => s.bot === bot.id && !s.final);
-  for (const row of rows) {
-    const active = row.state === "received" && (row.waking === true || (row.waking == null && row.delivery === "sent" && row.cancellable !== true));
-    if (active) {
-      if (row.delivered_ms > 0 && nowMs - row.delivered_ms >= WAKING_TIMEOUT_MS) continue;
-      return true;
-    }
+  const allRows = (taskStatuses || []).filter((s) => s.bot === bot.id);
+  for (const row of allRows) {
+    if (isWakingStatusRow(row, nowMs)) return true;
   }
   const local = deliveredByBot?.get(bot.id);
-  if (local && nowMs - local.atMs >= 0 && nowMs - local.atMs < WAKING_TIMEOUT_MS) {
-    const row = rows.find((s) => s.task_id === local.taskId);
-    if (row && (row.cancellable === true || row.state === "queued_behind_active_work" || row.state === "awaiting_approval" || row.state === "working")) {
+  if (local) {
+    const elapsed = nowMs - local.atMs;
+    if (elapsed < 0 || elapsed >= WAKING_TIMEOUT_MS) {
+      deliveredByBot.delete(bot.id);
       return false;
     }
+    const row = allRows.find((s) => s.task_id === local.taskId);
+    if (row) return isWakingStatusRow(row, nowMs);
     return true;
   }
   return false;
@@ -286,13 +293,25 @@ function isBotWaking(bot, agent, taskStatuses, deliveredByBot, nowMs = Date.now(
 function scheduleWakingExpiry(bot, agent, taskStatuses, deliveredByBot, nowMs = Date.now()) {
   if (wakingTimer) { clearTimeout(wakingTimer); wakingTimer = null; }
   if (!isBotWaking(bot, agent, taskStatuses, deliveredByBot, nowMs)) return;
-  let remaining = WAKING_TIMEOUT_MS;
-  for (const row of (taskStatuses || []).filter((s) => s.bot === bot.id && !s.final && s.state === "received" && s.waking === true)) {
-    if (row.delivered_ms > 0) remaining = Math.min(remaining, Math.max(250, WAKING_TIMEOUT_MS - (nowMs - row.delivered_ms)));
+  const allRows = (taskStatuses || []).filter((s) => s.bot === bot.id);
+  let remaining = null;
+  for (const row of allRows) {
+    if (!isWakingStatusRow(row, nowMs)) continue;
+    if (row.delivered_ms > 0) {
+      const left = WAKING_TIMEOUT_MS - (nowMs - row.delivered_ms);
+      if (left > 0) remaining = remaining == null ? left : Math.min(remaining, left);
+    }
   }
   const local = deliveredByBot?.get(bot.id);
-  if (local) remaining = Math.min(remaining, Math.max(250, WAKING_TIMEOUT_MS - (nowMs - local.atMs)));
-  wakingTimer = setTimeout(() => { wakingTimer = null; renderState(); }, remaining);
+  if (local) {
+    const left = WAKING_TIMEOUT_MS - (nowMs - local.atMs);
+    const localRow = allRows.find((s) => s.task_id === local.taskId);
+    if (left > 0 && (!localRow || isWakingStatusRow(localRow, nowMs))) {
+      remaining = remaining == null ? left : Math.min(remaining, left);
+    }
+  }
+  if (remaining == null) remaining = WAKING_TIMEOUT_MS;
+  wakingTimer = setTimeout(() => { wakingTimer = null; renderState(); }, Math.max(250, remaining));
 }
 
 function renderState() {
@@ -322,7 +341,12 @@ function renderState() {
     || (agent ? status(agent) : "Give an agent a task");
   const wakingEl = $("waking-status");
   if (wakingEl) wakingEl.hidden = !waking;
-  scheduleWakingExpiry(botTarget(), agent, app.taskStatuses, app.deliveredByBot);
+  if (connected) {
+    scheduleWakingExpiry(botTarget(), agent, app.taskStatuses, app.deliveredByBot);
+  } else if (wakingTimer) {
+    clearTimeout(wakingTimer);
+    wakingTimer = null;
+  }
   $("welcome").hidden = hasSelection;
   $("welcome-copy").textContent = connected && !available()
     ? "Create an agent and draft a task now. Add a Herdr template when you’re ready to send it."

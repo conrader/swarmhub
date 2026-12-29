@@ -55,11 +55,15 @@ extension AppStore {
         guard let delivery = HerdrMessageDelivery(user), delivery == .sent || delivery == .delivered else {
             return false
         }
+        let anchor: Date
         if let confirmedAt = user.workspaceConfirmedAt {
-            let elapsed = confirmedAt.duration(to: .now)
-            return elapsed >= .zero && elapsed < .seconds(ChatStanding.wakingTimeout)
+            let sinceConfirmed = confirmedAt.duration(to: .now)
+            let secs = Double(sinceConfirmed.components.seconds) + Double(sinceConfirmed.components.attoseconds) / 1e18
+            anchor = Date.now.addingTimeInterval(-secs)
+        } else {
+            anchor = user.createdAt
         }
-        let elapsed = date.timeIntervalSince(user.createdAt)
+        let elapsed = date.timeIntervalSince(anchor)
         return elapsed >= 0 && elapsed < ChatStanding.wakingTimeout
     }
 
