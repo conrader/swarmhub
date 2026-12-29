@@ -947,6 +947,40 @@ pub(crate) fn has_feedback_survey_banner(screen: &str) -> bool {
     !has_active_turn_above(&tail, banner_start, false)
 }
 
+/// Detects an announcement that Antigravity CLI shows right above its empty message box (for example
+/// `Introducing Gemini Helium` with `esc to dismiss`), whatever it announces. Escape also cancels a turn, so
+/// this fails closed on typed text, a queued steer, a spinner or tool line, and an `esc to cancel` footer.
+pub(crate) fn has_startup_notice(screen: &str) -> bool {
+    let mut tail: Vec<_> = screen.trim_end().lines().rev().take(30).collect();
+    tail.reverse();
+    let Some(prompt_idx) = find_idle_composer_index(&tail) else {
+        return false;
+    };
+    let cancellable = tail.iter().any(|raw| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("esc to cancel") || lower.contains("esc to interrupt")
+    });
+    // The hint closes the notice. Allow a tip line between it and the message box.
+    !cancellable
+        && tail[..prompt_idx]
+            .iter()
+            .rev()
+            .filter(|raw| raw.chars().any(char::is_alphanumeric))
+            .take(3)
+            .any(|raw| is_dismiss_hint(raw))
+}
+
+/// A line that says only that Escape closes something, so prose that mentions the key does not count.
+fn is_dismiss_hint(raw: &str) -> bool {
+    let lower = raw
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    let hint = lower.strip_prefix("press ").unwrap_or(&lower);
+    hint.strip_prefix("esc to ")
+        .or_else(|| hint.strip_prefix("escape to "))
+        .is_some_and(|action| matches!(action, "dismiss" | "close" | "hide"))
+}
+
 /// Polls and outbox preflight must not correct an old status across an in-flight send.
 pub(crate) async fn recover_footer_if_free(w: &crate::Workspace, agent: &crate::core::Terminal) -> Option<crate::core::Terminal> {
     let _turn = crate::terminal_gate(w, &agent.address, agent.created_ms, crate::TerminalAccess::Task)
@@ -7056,6 +7090,37 @@ Done.\n\
 How's the CLI experience so far? Help us improve:\n\
   [1] Good   [2] Fine   [3] Bad\n";
         assert!(!has_feedback_survey_banner(missing_skip));
+    }
+
+    #[test]
+    fn startup_notice_is_seen_above_an_idle_composer_only() {
+        const RULE: &str = "────────────────────────────────────────────────────────────────────────────────";
+        let screen = |notice: &str, input: &str, footer: &str| {
+            format!("{notice}\n{RULE}\n{input}\n{RULE}\n  {footer}      auto · Gemini Neon · high\n")
+        };
+        let helium = "┃ Introducing Gemini Helium\n┃ The next evolution of Gemini models for efficient, fast tasks.\n┃ esc to dismiss";
+        let auto = "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+        let idle = "? for shortcuts";
+
+        // Antigravity CLI 1.6.5, with and without the borders of the message box.
+        assert!(has_startup_notice(&screen(helium, auto, idle)));
+        assert!(has_startup_notice(
+            "Introducing Gemini Helium\nThe next evolution of Gemini models for efficient, fast tasks.\nesc to dismiss\n\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+        ));
+        // Any other announcement.
+        assert!(has_startup_notice(&screen("┃ Auto is now the default agent mode\n┃ esc to dismiss", ">", idle)));
+        assert!(has_startup_notice(&screen("│ Something new │\n│ Press Esc to close │", ">", idle)));
+
+        // A running turn, by its footer or by its spinner, also with background tasks.
+        assert!(!has_startup_notice(&screen(helium, auto, "esc to cancel")));
+        assert!(!has_startup_notice(&screen(helium, auto, "esc to cancel · 1 task(s) · /tasks")));
+        assert!(!has_startup_notice(&screen(helium, auto, "esc to interrupt")));
+        assert!(!has_startup_notice(&screen(&format!("{helium}\n⠋ Thinking..."), ">", idle)));
+        // Typed text, no notice, prose about the key, and a notice without a message box.
+        assert!(!has_startup_notice(&screen(helium, "> my draft", idle)));
+        assert!(!has_startup_notice(&screen("Ready.", auto, idle)));
+        assert!(!has_startup_notice(&screen("The dialog says esc to dismiss.", auto, idle)));
+        assert!(!has_startup_notice(helium));
     }
 
     #[tokio::test]

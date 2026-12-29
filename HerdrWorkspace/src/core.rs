@@ -1200,10 +1200,14 @@ impl Core {
         terminal.first_message = Some(FirstMessage { sent: false, reason: Some(reason.into()) });
     }
 
+    /// How many startup announcements are closed before the first message is typed anyway.
+    const MAX_STARTUP_NOTICES: u32 = 3;
+
     async fn deliver_review_helper(&self, terminal: &mut Terminal, task: &str) {
         let until = Instant::now() + Duration::from_secs(75);
         let mut auth_blocked_since: Option<Instant> = None;
         let mut failures = 0;
+        let mut notices = 0;
         let reason = loop {
             if terminal.first_message.is_some() {
                 return;
@@ -1221,14 +1225,29 @@ impl Core {
                 break reason;
             }
             if terminal.status.as_ref().is_some_and(|s| s.state == "idle") {
-                let result = self.send_terminal(terminal, task, Some("idle")).await;
-                let settling = matches!(
-                    &result,
-                    Err(Failure::Rejected(kind, message))
-                        if matches!(kind.as_str(), "not_ready" | "starting" | "status_mismatch")
+                // A new CLI version can open with announcements above its message box, one after another.
+                let dismissed =
+                    notices < Self::MAX_STARTUP_NOTICES && self.dismiss_antigravity_notice(terminal).await;
+                let result = if dismissed {
+                    notices += 1;
+                    None
+                } else {
+                    Some(self.send_terminal(terminal, task, Some("idle")).await)
+                };
+                let settling = match &result {
+                    None => true,
+                    Some(Err(Failure::Rejected(kind, message))) => {
+                        matches!(kind.as_str(), "not_ready" | "starting" | "status_mismatch")
                             || message.contains("is still starting")
-                );
-                if settling && Instant::now() < until {
+                    }
+                    // Core can report idle before the CLI has drawn its message box. Nothing was typed.
+                    Some(Ok(sent)) => {
+                        sent.delivery.blocked_before_send
+                            && !sent.delivery.blocked_window.as_ref().is_some_and(BlockedWindow::is_window)
+                    }
+                    Some(Err(_)) => false,
+                };
+                if settling {
                     sleep(Duration::from_millis(250)).await;
                     match self.agent(&terminal.address, terminal.created_ms).await {
                         Ok(current)
@@ -1249,8 +1268,18 @@ impl Core {
                         }
                     }
                 }
+                let result = match result {
+                    Some(Ok(sent)) if sent.delivery.blocked_before_send => {
+                        // A window is open, so nothing was typed: a definite refusal, not a lost receipt.
+                        break WINDOW_OPEN;
+                    }
+                    // A startup screen can swallow the paste. Look once more, as every other send does.
+                    Some(Ok(sent)) => self.recover_send(terminal, task, task, sent, || false, |_| true).await,
+                    Some(Err(error)) => Err(error),
+                    None => continue,
+                };
                 terminal.first_message = match result {
-                    Ok(sent) if sent.delivery.started == Some(false) => None,
+                    Ok(delivery) if delivery.started == Some(false) => None,
                     Ok(_) => Some(FirstMessage { sent: true, reason: None }),
                     Err(error) => match crate::delivery_failure(&error) {
                         (crate::history::State::NotSent, detail) => Some(FirstMessage {
@@ -1775,6 +1804,12 @@ impl Core {
         if initial_state.as_deref() != Some(state) {
             return Ok(delivery);
         }
+        // An announcement that came up around the first paste can swallow the second one as well.
+        if crate::antigravity_agent::has_startup_notice(&screen.text)
+            && self.dismiss_antigravity_notice(&current).await
+        {
+            sleep(Duration::from_millis(250)).await;
+        }
         // Core guards the retry at the write boundary. The send keeps its own RPC deadline.
         match self.send_terminal_rpc(&current.address, prompt, Some(state)).await {
             Ok(retry) if retry.delivery.started == Some(true) => Ok(retry.delivery),
@@ -2106,6 +2141,49 @@ impl Core {
         } else {
             Err(detect_blocked_window(&after.text).unwrap_or(BlockedWindow::ClaudeAutoModeSetup))
         }
+    }
+
+    /// Presses Escape once to close an announcement that Antigravity CLI shows above its empty message box
+    /// at startup. Returns whether it was pressed. Escape also cancels a turn, so this acts only before the
+    /// first turn, on an idle session whose screen shows no sign of one, and checks the session again directly
+    /// before the key.
+    async fn dismiss_antigravity_notice(&self, agent: &Terminal) -> bool {
+        let before_first_turn = |terminal: &Terminal| {
+            terminal.turn() == 0
+                && terminal
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.app == "antigravity" && s.state == "idle")
+        };
+        if !before_first_turn(agent) {
+            return false;
+        }
+        let Ok(Ok(screen)) = timeout(FIRST_LOOK, self.read_screen(agent)).await else {
+            return false;
+        };
+        if !screen.is_complete() || !crate::antigravity_agent::has_startup_notice(&screen.text) {
+            return false;
+        }
+        if !matches!(
+            timeout(FIRST_LOOK, self.identify()).await,
+            Ok(Ok(hello)) if hello.supports("terminal.keys")
+        ) {
+            return false;
+        }
+        let Some(current) = self.live_same_launch(agent).await else {
+            return false;
+        };
+        if !before_first_turn(&current) {
+            return false;
+        }
+        self.rpc::<serde::de::IgnoredAny>(
+            "terminal.keys",
+            json!({"terminal":current.address,"keys":["esc"]}),
+            5,
+            true,
+        )
+        .await
+        .is_ok()
     }
 
     /// Deliver only Escape. The generic interrupt may select a different stop key.
@@ -5848,6 +5926,140 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
         let msg = agent.first_message.as_ref().unwrap();
         assert!(msg.sent);
         assert_eq!(msg.reason, None);
+    }
+
+    const AGY_1_6_5_NOTICE: &str = "\
+┃ Introducing Gemini Helium\n\
+┃ The next evolution of Gemini models for efficient, fast tasks.\n\
+┃ esc to dismiss\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini Neon · high\n";
+    const AGY_READY: &str = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini Neon · high\n";
+
+    /// Runs the first delivery against a scripted CLI. `screen` gets the number of reads, key presses and sends
+    /// so far, `start` says whether the n-th send starts a turn, `state_on_get` is what Core reports after the
+    /// launch. Returns the receipt, the keys pressed and the number of sends.
+    async fn review_delivery(
+        screen: impl Fn(usize, usize, usize) -> String + Send + 'static,
+        start: impl Fn(usize) -> bool + Send + 'static,
+        state_on_get: &'static str,
+    ) -> (Option<FirstMessage>, Vec<Value>, usize) {
+        let mut initial = terminal("idle", 0);
+        initial["status"]["app"] = json!("antigravity");
+        let mut agent: Terminal = serde_json::from_value(initial.clone()).unwrap();
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let server = tokio::spawn(async move {
+            let (mut reads, mut sends) = (0usize, 0usize);
+            let mut keys = Vec::new();
+            while let Some(stream) = connections.recv().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "terminal.get" => {
+                        let mut snapshot = initial.clone();
+                        snapshot["status"]["state"] = json!(state_on_get);
+                        snapshot
+                    }
+                    "terminal.read" => {
+                        reads += 1;
+                        json!({"text": screen(reads, keys.len(), sends), "complete": true})
+                    }
+                    "terminal.keys" => {
+                        keys.push(req["params"]["keys"].clone());
+                        json!({})
+                    }
+                    "terminal.send" => {
+                        sends += 1;
+                        assert_eq!(req["params"]["if"], "idle");
+                        assert_eq!(req["params"]["text"], PROMPT);
+                        if start(sends) {
+                            json!({"status": "working", "started": true, "turn": 1})
+                        } else {
+                            json!({"status": "idle", "started": false, "turn": 0})
+                        }
+                    }
+                    _ => hello(true),
+                };
+                let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+            (keys, sends)
+        });
+        CONNECTIONS.scope(connect, Core(PathBuf::new()).deliver_review_helper(&mut agent, PROMPT)).await;
+        let (keys, sends) = server.await.unwrap();
+        (agent.first_message, keys, sends)
+    }
+
+    #[tokio::test]
+    async fn deliver_review_helper_closes_startup_notices_before_typing() {
+        for notices in [1, 2] {
+            let (receipt, keys, sends) = review_delivery(
+                move |_, escapes, _| (if escapes < notices { AGY_1_6_5_NOTICE } else { AGY_READY }).to_owned(),
+                |_| true,
+                "idle",
+            )
+            .await;
+            assert!(receipt.unwrap().sent);
+            assert_eq!(keys, vec![json!(["esc"]); notices]);
+            assert_eq!(sends, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn deliver_review_helper_recovers_a_paste_swallowed_by_a_late_notice() {
+        let (receipt, keys, sends) = review_delivery(
+            |_, escapes, sends| (if sends == 1 && escapes == 0 { AGY_1_6_5_NOTICE } else { AGY_READY }).to_owned(),
+            |send| send == 2,
+            "idle",
+        )
+        .await;
+        assert!(receipt.unwrap().sent);
+        assert_eq!(keys, vec![json!(["esc"])]);
+        assert_eq!(sends, 2);
+    }
+
+    #[tokio::test]
+    async fn deliver_review_helper_waits_for_the_message_box_to_be_drawn() {
+        // Core says idle, but the first frames hold only the announcement.
+        let (receipt, keys, sends) = review_delivery(
+            |reads, _, _| (if reads <= 4 { "┃ Introducing Gemini Helium\n┃ esc to dismiss\n" } else { AGY_READY }).to_owned(),
+            |_| true,
+            "idle",
+        )
+        .await;
+        assert!(receipt.unwrap().sent);
+        assert!(keys.is_empty());
+        assert_eq!(sends, 1);
+    }
+
+    #[tokio::test]
+    async fn deliver_review_helper_reports_an_open_window_as_not_sent() {
+        let menu = "────────────────\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n  Enter to confirm · Esc to cancel\n";
+        let (receipt, keys, sends) = review_delivery(move |_, _, _| menu.to_owned(), |_| true, "idle").await;
+        let receipt = receipt.unwrap();
+        assert!(!receipt.sent);
+        assert_eq!(receipt.reason.as_deref(), Some(WINDOW_OPEN));
+        assert!(keys.is_empty());
+        assert_eq!(sends, 0);
+    }
+
+    #[tokio::test]
+    async fn startup_notice_never_gets_escape_once_a_turn_runs() {
+        // The session began to work between the screen read and the key.
+        let (_, keys, _) = review_delivery(|_, _, _| AGY_1_6_5_NOTICE.to_owned(), |_| true, "working").await;
+        assert!(keys.is_empty());
+        // The status lags, but the footer already shows a running turn.
+        let running = AGY_1_6_5_NOTICE.replace("? for shortcuts", "esc to cancel  ");
+        let (_, keys, _) = review_delivery(move |_, _, _| running.clone(), |_| true, "idle").await;
+        assert!(keys.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
