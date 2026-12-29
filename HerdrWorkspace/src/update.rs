@@ -85,7 +85,18 @@ const MAX_MANIFEST: usize = 64 * 1024;
 const MAX_PROGRAM: u64 = 512 * 1024 * 1024;
 /// How long a new program has to start serving before the watcher puts the previous one back.
 const TRIAL_SECONDS: u64 = 90;
-const BACKUPS_KEPT: usize = 3;
+const BACKUPS_KEPT: usize = 1;
+const BACKUPS_KEPT_ENV: &str = "SWARMHUB_UPDATE_BACKUPS_KEPT";
+
+fn parse_backups_kept(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|count| count.max(1))
+        .unwrap_or(BACKUPS_KEPT)
+}
+
+fn backups_kept() -> usize {
+    parse_backups_kept(env::var(BACKUPS_KEPT_ENV).ok().as_deref())
+}
 
 /// The machine type a program file is built for, as manifests name it: `x86_64-linux`, `aarch64-macos`.
 pub(crate) fn target() -> String {
@@ -567,8 +578,14 @@ fn back_up(journal: &Path, to: &str) -> Result<PathBuf, Stop> {
                 .is_some_and(|name| name.starts_with("workspace-before-"))
         })
         .collect();
-    copies.sort_by_key(|path| fs::metadata(path).and_then(|file| file.modified()).ok());
-    for old in copies.iter().rev().skip(BACKUPS_KEPT) {
+    copies.retain(|path| path != &copy);
+    copies.sort_by_key(|path| {
+        (
+            fs::metadata(path).and_then(|file| file.modified()).ok(),
+            path.file_name().map(std::ffi::OsStr::to_os_string),
+        )
+    });
+    for old in copies.iter().rev().skip(backups_kept().saturating_sub(1)) {
         let _ = fs::remove_file(old);
     }
     Ok(copy)
@@ -1575,10 +1592,21 @@ mod tests {
             .map(|entry| entry.file_name().into_string().unwrap())
             .collect();
         assert_eq!(kept.len(), BACKUPS_KEPT, "{kept:?}");
+        assert_eq!(kept.len(), 1, "{kept:?}");
         assert!(
             kept.iter().any(|name| name.contains("1.0.4"))
                 && !kept.iter().any(|name| name.contains("1.0.0"))
+                && !kept.iter().any(|name| name.contains("1.0.3"))
         );
+    }
+
+    #[test]
+    fn backups_kept_override_clamps_to_at_least_one() {
+        assert_eq!(parse_backups_kept(None), 1);
+        assert_eq!(parse_backups_kept(Some("")), 1);
+        assert_eq!(parse_backups_kept(Some("0")), 1);
+        assert_eq!(parse_backups_kept(Some("bad")), 1);
+        assert_eq!(parse_backups_kept(Some(" 3 ")), 3);
     }
 }
 
