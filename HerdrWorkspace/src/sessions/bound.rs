@@ -108,20 +108,38 @@ fn recorded_core(history: &History, address: &str, created: u64) -> Result<Optio
 /// Call it in the transaction that records the launch. Then nobody takes the launch for one that may run in Core,
 /// neither before its session is recorded in `session_launches` nor after it failed. `core_rest` reads the notes too.
 ///
-/// A recorded session says the same as its note, so the notes of those launches are removed here. The note of a
-/// failed launch stays, as its journal row does.
+/// A recorded session says the same as its note, so the notes of those launches are removed here, along with orphan
+/// notes whose journal row is gone and settled terminal launches (>1h old) already below the saved `core_rest` row.
+/// Recent or post-watermark failed launch notes stay, so `core_rest` never mistakes them for Core launches.
 pub(crate) fn mark_holder_only(db: &Connection, key: &str) -> rusqlite::Result<()> {
+    let stale_before = crate::history::now().saturating_sub(60 * 60_000);
     db.execute(
-        "DELETE FROM bot_state WHERE key GLOB 'holder_launch:*' AND EXISTS(
-             SELECT 1 FROM session_launches s
-             WHERE s.backend='holder' AND s.launch_key=substr(bot_state.key,length('holder_launch:')+1))",
-        [],
+        "DELETE FROM bot_state WHERE key GLOB 'holder_launch:*' AND (
+             EXISTS(
+                 SELECT 1 FROM session_launches s
+                 WHERE s.backend='holder' AND s.launch_key=substr(bot_state.key,length('holder_launch:')+1)
+             )
+             OR NOT EXISTS(
+                 SELECT 1 FROM journal j
+                 WHERE j.launch_key=substr(bot_state.key,length('holder_launch:')+1)
+             )
+             OR EXISTS(
+                 SELECT 1 FROM journal j
+                 JOIN bot_state r ON r.key='core_rest' AND json_valid(r.value)
+                 WHERE j.launch_key=substr(bot_state.key,length('holder_launch:')+1)
+                   AND j.state!='pending'
+                   AND j.at_ms<?1
+                   AND j.id<=CAST(json_extract(r.value,'$.row') AS INTEGER)
+             )
+         )",
+        [stale_before],
     )?;
     db.execute("INSERT OR REPLACE INTO bot_state(key,value) VALUES('holder_launch:'||?1,'1')", [key])?;
     Ok(())
 }
 
 /// The Core id of a launch that only the holder may start, also while its session is not recorded yet.
+#[cfg(test)]
 pub(crate) fn holder_only_core(history: &History, key: &str) -> Option<String> {
     history
         .reader()

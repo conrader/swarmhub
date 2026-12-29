@@ -251,7 +251,9 @@ impl Workspace {
             .reader()
             .ok()
             .and_then(|db| sessions::effective_session_backend(&db, Some(bot)).ok())
-            .is_some_and(|backend| backend.strict)
+            .is_some_and(|backend| {
+                backend.session_backend == sessions::SessionBackendKind::Holder && backend.strict
+            })
     }
 
     /// Core's hello for a launch. A launch that may start in Core always asks it. One that is `holder_only` needs
@@ -307,13 +309,23 @@ impl Workspace {
     /// The Core id that the launch with this key is recorded under. A launch in the holder keeps the one it was
     /// recorded with, so Core is not asked. Any other launch belongs to the Core that runs now.
     pub(crate) async fn launch_core_id(&self, key: &str) -> Result<String, Failure> {
-        match self.holder_launch_core_id("s.launch_key=?1 AND ?2 IS NULL", key, None) {
+        // Check `session_launches` and `bot_state` (`holder_launch:<key>`) in one snapshot so a concurrent
+        // `session_launches` insert + marker delete cannot cause both checks to miss.
+        let recorded = self.history.reader().ok().and_then(|db| {
+            db.query_row(
+                "SELECT j.core_id FROM journal j
+                 WHERE j.launch_key=?1 AND j.core_id!=''
+                   AND (EXISTS(SELECT 1 FROM session_launches s WHERE s.backend='holder' AND s.launch_key=?1)
+                     OR EXISTS(SELECT 1 FROM bot_state b WHERE b.key='holder_launch:'||?1))
+                 ORDER BY j.id DESC LIMIT 1",
+                [key],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        });
+        match recorded {
             Some(id) => Ok(id),
-            // Its program can ask before the holder's answer to the launch is recorded.
-            None => match sessions::bound::holder_only_core(&self.history, key) {
-                Some(id) => Ok(id),
-                None => self.core_id().await,
-            },
+            None => self.core_id().await,
         }
     }
 
@@ -2754,7 +2766,12 @@ async fn launch_agent(
         let db = w.history.reader().map_err(StoreError::from)?;
         resolve_launch_owner(&db, body.workspace_id.as_deref(), None, &body.name)
             .map_err(StoreError::from)?
-            .is_some_and(|owner| w.holder_only(&owner))
+            .is_some_and(|owner| {
+                sessions::effective_session_backend(&db, Some(&owner)).is_ok_and(|backend| {
+                    backend.session_backend == sessions::SessionBackendKind::Holder
+                        && backend.strict
+                })
+            })
     };
     let hello = w.launch_hello(pinned_to_holder).await?;
     if body.expected_core.as_ref().is_some_and(|core| *core != hello.core.id) {
@@ -3046,11 +3063,28 @@ async fn launch_agent(
         &*w.history.reader().map_err(StoreError::from)?, owner.as_deref(), catalog.model_target(&template).as_ref(),
     ).map_err(StoreError::from)?.map_err(ApiError::Conflict)?;
     let transport = route.transport;
-    // A strict route never falls back to Core (`launch_with_canary`).
-    let holder_only = route.backend.strict;
-    // The bot was pinned to the holder a moment ago and no longer is: Core may start it, so Core has to answer.
-    if pinned_to_holder && !holder_only && w.launch_hello(false).await?.core.id != hello.core.id {
-        return Err(ApiError::Conflict("Herdr Core changed. The task was not sent."));
+    // A strict holder route never falls back to Core (`launch_with_canary`).
+    let holder_only = route.backend.session_backend == sessions::SessionBackendKind::Holder
+        && route.backend.strict;
+    // The bot was pinned to the holder a moment ago and no longer is: Core may start it, so verify Core's live
+    // hello and templates before launching against Core.
+    if pinned_to_holder && !holder_only {
+        let live_hello = w.launch_hello(false).await?;
+        if live_hello.core.id != hello.core.id
+            || fixture.as_ref().is_some_and(|fixture| {
+                fixture.core != live_hello.core.id || !live_hello.supports_completion_start()
+            })
+        {
+            return Err(ApiError::Conflict("Herdr Core changed. The task was not sent."));
+        }
+        let live_templates = w.launch_templates(false).await?;
+        if !live_templates.iter().any(|live| {
+            live.name == template.name && live.error.is_none() && live.command == template.command
+        }) {
+            return Err(ApiError::Conflict(
+                "Herdr Core templates changed. Retry the launch.",
+            ));
+        }
     }
     if transport.is_some() && (reviewed.is_some() || fixture.is_some()) {
         return Err(ApiError::Conflict("The selected turn transport requires a compatible built-in template."));
