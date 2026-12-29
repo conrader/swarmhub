@@ -1070,6 +1070,18 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_session_that_needs_credits_is_out_of_quota_until_its_limit_resets() {
+        let of = |kind: &str, text: &str| kind_event("swarmhub-claude", kind, text, NOW);
+        let credits = of("credits_required", crate::agent::claude_stream::not_started("credits_required")).unwrap();
+        assert_eq!((credits.provider.as_str(), credits.until_ms, credits.stated), ("Claude", NOW + DEFAULT_MS, false));
+        let stated = of("credits_required", "credits_required: resets in 2h").unwrap();
+        assert_eq!((stated.until_ms, stated.stated), (NOW + 120 * MINUTE_MS, true));
+        assert_eq!(of("billing_error", "no").unwrap().provider, "Claude");
+        assert_eq!(of("server_error", "no"), None);
+        assert_eq!(kind_event("swarmhub-codex", "credits_required", "no", NOW), None);
+    }
+
+    #[test]
     fn managed_quota_errors_never_disable_a_sibling_or_default() {
         for program in ["codex", "claude", "antigravity", "gemini", "opencode"] {
             let stock = format!("swarmhub-{program}");

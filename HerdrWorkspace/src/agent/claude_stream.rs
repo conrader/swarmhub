@@ -31,13 +31,17 @@ const NOT_STARTED: &str = "The structured provider did not start.";
 const STREAM_ONLY: [&str; 1] = ["ANTHROPIC_BASE_URL"];
 
 const BILLING: &str = "billing_error";
+/// The limit of the subscription is used up and only paid credits would go on. The session ends, but unlike after
+/// `BILLING` a new one may start: the login is fine.
+const CREDITS: &str = "credits_required";
 const SIGN_IN: &str = "authentication_failed";
 const RATE_LIMIT: &str = "rate_limit";
 const UNKNOWN: &str = "unknown";
-const KINDS: [&str; 10] = [
+const KINDS: [&str; 11] = [
     RATE_LIMIT,
     SIGN_IN,
     BILLING,
+    CREDITS,
     "account_on_hold",
     "overloaded",
     "server_error",
@@ -56,12 +60,12 @@ pub(crate) struct TurnError {
 
 /// Whether the account cannot go on after such an error. The others pass: the next message is worth a try.
 pub(crate) fn stops_account(kind: &str) -> bool {
-    matches!(kind, RATE_LIMIT | SIGN_IN | BILLING | "account_on_hold")
+    matches!(kind, RATE_LIMIT | SIGN_IN | BILLING | CREDITS | "account_on_hold")
 }
 
 /// Whether the error ends by itself, when the limit resets.
 pub(crate) fn resets(kind: &str) -> bool {
-    kind == RATE_LIMIT
+    matches!(kind, RATE_LIMIT | CREDITS)
 }
 
 fn known(name: &str) -> &'static str {
@@ -86,8 +90,9 @@ fn status_kind(status: &Value) -> Option<&'static str> {
 
 fn text_kind(text: &str) -> Option<&'static str> {
     let lower = text.to_lowercase();
-    const WORDS: [(&str, &[&str]); 6] = [
-        (BILLING, &["billing_error", "credits_required", "credit balance"]),
+    const WORDS: [(&str, &[&str]); 7] = [
+        (CREDITS, &["credits_required"]),
+        (BILLING, &["billing_error", "credit balance"]),
         ("account_on_hold", &["account_on_hold", "on hold"]),
         (RATE_LIMIT, &["rate_limit", "rate limit", "usage limit", "hit your limit", "out of extra usage"]),
         (SIGN_IN, &["authentication_", "/login", "invalid api key", "oauth token"]),
@@ -141,7 +146,7 @@ pub(crate) fn turn_error(result: &Value, seen: Option<TurnError>) -> Option<Turn
 pub(crate) fn refusal(error: &(dyn std::error::Error + 'static)) -> Option<TurnError> {
     let error = error.downcast_ref::<io::Error>().filter(|error| error.kind() == io::ErrorKind::PermissionDenied)?;
     let text = error.to_string();
-    [(NOT_SUBSCRIPTION, BILLING), (CREDITS_REQUIRED, BILLING), (NOT_SIGNED_IN, SIGN_IN)]
+    [(NOT_SUBSCRIPTION, BILLING), (CREDITS_REQUIRED, CREDITS), (NOT_SIGNED_IN, SIGN_IN)]
         .into_iter()
         .find(|(why, _)| text == *why)
         .map(|(_, kind)| TurnError { kind, text })
@@ -151,6 +156,7 @@ pub(crate) fn refusal(error: &(dyn std::error::Error + 'static)) -> Option<TurnE
 pub(crate) fn not_started(kind: &str) -> &'static str {
     match kind {
         BILLING => NOT_SUBSCRIPTION,
+        CREDITS => CREDITS_REQUIRED,
         SIGN_IN => NOT_SIGNED_IN,
         _ => NOT_STARTED,
     }
@@ -564,6 +570,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn needed_credits_end_the_session_under_their_own_name_and_paid_use_stays_a_billing_error() {
+        let ended_by = async |line: &str| {
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", r#"read -r hello; printf '%s\n' "$1"; read -r rest"#, "sh", line])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut wire = StdioWire {
+                input: child.stdin.take().unwrap(),
+                output: BufReader::new(child.stdout.take().unwrap()).lines(),
+                warned: false,
+            };
+            // The frame comes in the middle of the handshake.
+            let error = open(&mut wire, Instant::now() + Duration::from_secs(10)).await.unwrap_err();
+            refusal(&error).unwrap()
+        };
+        for credits in [
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","errorCode":"credits_required"}}"#,
+            r#"{"type":"result","is_error":true,"errorCode":"credits_required"}"#,
+        ] {
+            let why = ended_by(credits).await;
+            assert_eq!(why, TurnError { kind: "credits_required", text: CREDITS_REQUIRED.into() }, "{credits}");
+            assert_eq!(not_started(why.kind), CREDITS_REQUIRED);
+            assert!(stops_account(why.kind) && resets(why.kind));
+        }
+        for paid in [
+            r#"{"type":"system","subtype":"init","apiKeySource":"ANTHROPIC_API_KEY"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":true}}"#,
+        ] {
+            let why = ended_by(paid).await;
+            assert_eq!(why, TurnError { kind: "billing_error", text: NOT_SUBSCRIPTION.into() }, "{paid}");
+            assert_eq!(not_started(why.kind), NOT_SUBSCRIPTION);
+            assert!(stops_account(why.kind) && !resets(why.kind));
+        }
+    }
+
     #[test]
     fn extra_usage_that_is_only_switched_on_is_no_reason_to_end() {
         let on = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":false,"overageEnabled":true}}"#;
@@ -592,6 +637,8 @@ mod tests {
         assert_eq!(kind(json!({"api_error_status":500}), error("rate_limit", "")), "rate_limit");
         assert_eq!(kind(json!({"api_error_status":529}), error("new_name", "")), "overloaded");
         assert_eq!(kind(json!({"errors":["billing_error: no"],"api_error_status":429}), None), "billing_error");
+        assert_eq!(kind(json!({"errors":["credits_required"],"api_error_status":429}), None), "credits_required");
+        assert_eq!(kind(json!({"result":"Your credit balance is too low"}), None), "billing_error");
         for (status, name) in [(401, "authentication_failed"), (429, "rate_limit"), (503, "server_error"), (404, "invalid_request")] {
             assert_eq!(kind(json!({"api_error_status":status,"result":"overloaded"}), None), name);
         }

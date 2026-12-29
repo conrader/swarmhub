@@ -255,7 +255,8 @@ pub(crate) fn valid_transport_name(name: &str) -> bool {
     matches!(name, "core" | "codex_rpc" | "agy_acp" | "claude_stream")
 }
 
-/// The main sessions of bot `?1` that would be billed per use. No session starts for it by itself after one
+/// The main sessions of bot `?1` that would be billed per use. One that ran into the limit of its subscription
+/// (`credits_required`) is none of them. No session starts for it by itself after one
 /// (`launch_route`), until a person saves the bot's transport again (`set_bot_transport`).
 const BILLING_REFUSED: &str = "turn_transport='claude_stream' AND error_kind='billing_error' AND launch_key IN (
     SELECT launch_key FROM journal j
@@ -759,6 +760,15 @@ fn set_error(db: &Connection, key: &str, error: &claude_stream::TurnError) -> ru
         params![key, error.kind, text, now()],
     )?;
     Ok(text)
+}
+
+/// Takes the error of an earlier turn back once a later one ended well: the account works again.
+fn clear_error(db: &Connection, key: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE structured_launches SET error_kind=NULL,error_text=NULL,error_ms=NULL WHERE launch_key=?1 AND error_kind IS NOT NULL",
+        [key],
+    )?;
+    Ok(())
 }
 
 /// Saved before the wrapper exits, so that `bind` answers at once.
@@ -3294,10 +3304,12 @@ async fn run(
                     if unnamed && active.as_ref().is_none_or(|t| t.receipt.phase != "acknowledged") {
                         let id = f["uuid"].as_str().unwrap_or("turn").to_owned();
                         let turn = own.as_deref().and_then(|own| own.strip_prefix(SELF_STARTED)).unwrap_or(&id);
-                        if let Some(error) = claude_stream::turn_error(&f, turn_error.take())
-                            && save_claude_error(db, key, session, turn, None, &error)?
-                        {
-                            crate::live_reply::notify_reply(&db_path, key);
+                        if let Some(error) = claude_stream::turn_error(&f, turn_error.take()) {
+                            if save_claude_error(db, key, session, turn, None, &error)? {
+                                crate::live_reply::notify_reply(&db_path, key);
+                            }
+                        } else if !claude_stream::aborted(&f) {
+                            clear_error(db, key)?;
                         }
                         if let Some(last) = own.take() {
                             end_own_turn(db, key, &last)?;
@@ -3445,6 +3457,8 @@ async fn run(
                             if save_claude_error(db, key, session, &turn, Some(t.receipt.logical.as_str()), &error)? {
                                 crate::live_reply::notify_reply(&db_path, key);
                             }
+                        } else if !claude_stream::aborted(&f) {
+                            clear_error(db, key)?;
                         }
                         // The Stop hook saves the reply. The text in this frame is the same one.
                         (turn, claude_stream::aborted(&f))
@@ -3734,7 +3748,7 @@ mod tests {
     async fn each_failed_claude_turn_is_told_once_and_only_an_account_error_stops_the_session() {
         for (name, state) in [
             ("rate_limit", "error"), ("authentication_failed", "error"), ("billing_error", "error"),
-            ("account_on_hold", "error"), ("server_error", "idle"), ("overloaded", "idle"),
+            ("credits_required", "error"), ("account_on_hold", "error"), ("server_error", "idle"), ("overloaded", "idle"),
         ] {
             with_writer(Protocol::Claude, async |d, a, mut frames, replies| {
                 let id = start_claude(&d, a, &mut frames, &replies).await;
@@ -3768,7 +3782,65 @@ mod tests {
     }
 
     fn name_of(name: &str) -> &'static str {
-        ["rate_limit", "authentication_failed", "billing_error", "account_on_hold"].into_iter().find(|kind| *kind == name).unwrap()
+        ["rate_limit", "authentication_failed", "billing_error", "credits_required", "account_on_hold"].into_iter().find(|kind| *kind == name).unwrap()
+    }
+
+    fn saved_error(d: &Direct<'_>) -> (Option<String>, Option<String>, Option<i64>) {
+        d.history.db().unwrap().query_row(
+            "SELECT error_kind,error_text,error_ms FROM structured_launches WHERE launch_key=?1",
+            [&d.key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_claude_turn_that_ends_well_takes_an_earlier_error_back() {
+        // A turn that Claude started by itself fails while the message waits. Then the message is answered.
+        with_writer(Protocol::Claude, async |d, a, mut frames, replies| {
+            let id = claude_stream::message_uuid("root", 3);
+            let provider = async {
+                assert_eq!(frames.recv().await.unwrap(), Protocol::Claude.prompt(3, "root", "first"));
+                replies.send(json!({"type":"assistant","parent_tool_use_id":null,"session_id":"root","error":"rate_limit",
+                    "message":{"content":[{"type":"text","text":"It failed."}]}})).await.unwrap();
+                replies.send(json!({"type":"result","subtype":"success","is_error":true,"result":"It failed.",
+                    "session_id":"root","uuid":"own"})).await.unwrap();
+                while saved_error(&d).0.is_none() { tokio::time::sleep(Duration::from_millis(5)).await; }
+                replies.send(json!({"type":"user","isReplay":true,"uuid":id,"session_id":"root"})).await.unwrap();
+            };
+            tokio::join!(d.submit(a, "first", Some("idle")), provider).0.unwrap();
+            assert_eq!(saved_error(&d).0.as_deref(), Some("rate_limit"));
+            replies.send(json!({"type":"result","subtype":"success","is_error":false,"result":"OK","session_id":"root",
+                "terminal_reason":"completed","user_message_uuid":id})).await.unwrap();
+            idle(&d, a).await;
+            assert_eq!(saved_error(&d), (None, None, None));
+            assert_eq!(d.reconcile_sync(a).unwrap().status.unwrap().state, "idle");
+            assert_eq!(claude_errors(&d).len(), 1, "the chat still tells of the turn that failed");
+        })
+        .await;
+
+        // The account stopped on a message. A later turn of Claude's own shows that it works again.
+        with_writer(Protocol::Claude, async |d, a, mut frames, replies| {
+            let id = start_claude(&d, a, &mut frames, &replies).await;
+            replies.send(json!({"type":"assistant","parent_tool_use_id":null,"session_id":"root","error":"authentication_failed",
+                "message":{"content":[{"type":"text","text":"It failed."}]}})).await.unwrap();
+            replies.send(json!({"type":"result","subtype":"success","is_error":true,"result":"It failed.",
+                "session_id":"root","user_message_uuid":id})).await.unwrap();
+            idle(&d, a).await;
+            assert_eq!(d.reconcile_sync(a).unwrap().status.unwrap().state, "error");
+            let own_turn = async |uuid: &str, reason: &str| {
+                replies.send(json!({"type":"system","subtype":"init","session_id":"root","uuid":uuid,"apiKeySource":"none"})).await.unwrap();
+                while !d.busy(a).unwrap() { tokio::time::sleep(Duration::from_millis(5)).await; }
+                replies.send(json!({"type":"result","subtype":"success","is_error":false,"session_id":"root",
+                    "terminal_reason":reason})).await.unwrap();
+                idle(&d, a).await;
+            };
+            own_turn("stopped", "aborted_streaming").await;
+            assert_eq!(saved_error(&d).0.as_deref(), Some("authentication_failed"), "a stopped turn proves nothing");
+            own_turn("wake", "completed").await;
+            assert_eq!(saved_error(&d), (None, None, None));
+            assert_eq!(d.reconcile_sync(a).unwrap().status.unwrap().state, "idle");
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -3825,9 +3897,13 @@ mod tests {
             Some("bot".into()), Some("swarmhub-claude".into()), key.clone(), Default::default());
         let db = history.db().unwrap();
         Protocol::Claude.pin(&db, &key).unwrap();
-        save_start_failure(history.file(), &key, &claude_stream::TurnError { kind: "billing_error", text: "no".into() }).unwrap();
-        let bound = timeout(Duration::from_secs(5), bind(&history, &terminal(true), &key)).await.expect("no wait for the deadline");
-        assert!(matches!(bound, Err(Failure::Input(why)) if why == claude_stream::not_started("billing_error")));
+        for kind in ["credits_required", "billing_error"] {
+            db.execute("UPDATE structured_launches SET address=NULL,created_ms=NULL", []).unwrap();
+            save_start_failure(history.file(), &key, &claude_stream::TurnError { kind, text: "no".into() }).unwrap();
+            let bound = timeout(Duration::from_secs(5), bind(&history, &terminal(true), &key)).await.expect("no wait for the deadline");
+            assert!(matches!(bound, Err(Failure::Input(why)) if why == claude_stream::not_started(kind)), "{kind}");
+        }
+        assert_ne!(claude_stream::not_started("credits_required"), claude_stream::not_started("billing_error"));
 
         db.execute("UPDATE structured_launches SET active_logical='self:wake'", []).unwrap();
         // A list without the session, as after a holder that did not answer, and a live session free nothing.
@@ -3856,6 +3932,8 @@ mod tests {
             assert_eq!(route(&custom).unwrap().transport, None, "{custom}");
         }
         Protocol::Claude.pin(&db, &key).unwrap();
+        set_error(&db, &key, &claude_stream::TurnError { kind: "credits_required", text: "no".into() }).unwrap();
+        assert_eq!(route(&own).unwrap().transport, Some(Protocol::Claude), "the limit resets without a person");
         set_error(&db, &key, &claude_stream::TurnError { kind: "billing_error", text: "no".into() }).unwrap();
         assert_eq!(route(&own), Err(BILLING_HOLD));
         set_bot_transport(&db, "b", "claude_stream").unwrap();
