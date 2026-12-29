@@ -31,7 +31,25 @@ pub(crate) async fn handle(State(w): State<Workspace>, Path(token): Path<String>
     if token.len() != 36 || !token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return Err(crate::core::Failure::Input("Invalid move identifier.").into());
     }
-    if w.core.identify().await?.core.id != body.core {
+    let current = match &body.request {
+        Request::Hold { target, .. } | Request::Install { target, .. } =>
+            w.bound_core(&target.address, target.created_ms).await?,
+        _ => {
+            let receipt_target: Option<(String, u64)> = {
+                let db = w.history.reader()?;
+                db.query_row(
+                    "SELECT r.address, r.created_ms FROM routine_transfers t JOIN routines r ON r.id=t.routine WHERE t.token=?1",
+                    [&token],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional().map_err(StoreError::from)?
+            };
+            match receipt_target {
+                Some((address, created_ms)) => w.bound_core(&address, created_ms).await?,
+                None => w.core.identify().await?.core.id,
+            }
+        }
+    };
+    if current != body.core {
         return Err(ApiError::Conflict("The connected workspace changed."));
     }
     let agent = if let Request::Install { target, name, task, schedule, state, .. } = &body.request {
@@ -39,7 +57,7 @@ pub(crate) async fn handle(State(w): State<Workspace>, Path(token): Path<String>
         if !matches!(state.as_str(), "active" | "paused") {
             return Err(ApiError::Conflict("The source routine is unavailable."));
         }
-        let agent = w.core.agent(&target.address, target.created_ms).await?;
+        let agent = w.agent(&target.address, target.created_ms).await?;
         agent.require_live()?;
         Some(agent.display_name().to_owned())
     } else { None };

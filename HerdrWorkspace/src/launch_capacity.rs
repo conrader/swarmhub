@@ -1,4 +1,7 @@
-use crate::core::{Core, Failure};
+use crate::{
+    core::{Core, Failure, Terminal},
+    sessions::{SessionBackend, holder::HolderBackend},
+};
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 use tokio::sync::{Mutex, MutexGuard};
@@ -9,9 +12,36 @@ pub(crate) const REFUSAL: &str = "launch_capacity";
 static LIMIT: OnceLock<Option<NonZeroUsize>> = OnceLock::new();
 static STARTING: Mutex<()> = Mutex::const_new(());
 
+/// `reserve` for a start in the session holder. It counts the holder's sessions alone, so that such a start needs no
+/// Core. A holder that is not there gives `Unreachable`, as the start itself would.
+pub(crate) async fn reserve_in_holder(holder: &HolderBackend) -> Result<Option<MutexGuard<'static, ()>>, Failure> {
+    admit(
+        holder.list(),
+        "The workspace could not count its live agents. Try again when the session holder responds.",
+    )
+    .await
+}
+
+pub(crate) async fn reserve(core: &Core) -> Result<Option<MutexGuard<'static, ()>>, Failure> {
+    admit(
+        core.agents(),
+        "The workspace could not count its live agents. Try again when Herdr Core responds.",
+    )
+    .await
+    .map_err(|error| match error {
+        Failure::Unreachable => {
+            refused("The workspace could not count its live agents. Try again when Herdr Core responds.")
+        }
+        other => other,
+    })
+}
+
 /// Keep the live count and terminal.run together. Core may still be starting the last terminal, so asking it for
 /// the count while that launch is in flight can let two launches claim one remaining slot.
-pub(crate) async fn reserve(core: &Core) -> Result<Option<MutexGuard<'static, ()>>, Failure> {
+async fn admit(
+    sessions: impl Future<Output = Result<Vec<Terminal>, Failure>>,
+    unavailable: &'static str,
+) -> Result<Option<MutexGuard<'static, ()>>, Failure> {
     let Some(limit) = *LIMIT.get_or_init(|| {
         let value = std::env::var_os(SETTING)?;
         let limit = value.to_str().and_then(|value| value.parse().ok());
@@ -30,18 +60,22 @@ pub(crate) async fn reserve(core: &Core) -> Result<Option<MutexGuard<'static, ()
             "The workspace is low on memory. End an idle agent session or wait for memory to free up, then retry.",
         ));
     }
-    let agents = core
-        .agents()
-        .await
-        .map_err(|_| refused("The workspace could not count its live agents. Try again when Herdr Core responds."))?;
+    let agents = sessions.await.map_err(|error| match error {
+        Failure::Unreachable => error,
+        _ => refused(unavailable),
+    })?;
+    within(limit, &agents)?;
+    Ok(Some(guard))
+}
+
+fn within(limit: NonZeroUsize, agents: &[Terminal]) -> Result<(), Failure> {
     let live = agents.iter().filter(|agent| agent.state == "live").count();
     if live >= limit.get() {
-        return Err(Failure::Rejected(
-            REFUSAL.into(),
-            format!("The workspace limit of {limit} live agents was reached. End an idle agent session, then retry."),
-        ));
+        return Err(refused(&format!(
+            "The workspace limit of {limit} live agents was reached. End an idle agent session, then retry."
+        )));
     }
-    Ok(Some(guard))
+    Ok(())
 }
 
 fn refused(message: &str) -> Failure {
@@ -127,6 +161,24 @@ fn field(text: &str, key: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use std::{fs, path::Path};
+
+    #[tokio::test]
+    async fn the_sessions_of_the_holder_count_toward_the_limit_without_core() {
+        use crate::sessions::bound::testing::{core_calls, recorded};
+        let desk = crate::staging_tests::desk().await;
+        let holder = crate::sessions::holder_for(&desk.w.history);
+        let agent = recorded(&desk, "core").await;
+        // The desk has one more session in its holder.
+        let listed = holder.list().await.unwrap();
+        assert!(within(NonZeroUsize::new(3).unwrap(), &listed).is_ok());
+        assert!(matches!(
+            within(NonZeroUsize::new(2).unwrap(), &listed),
+            Err(Failure::Rejected(kind, _)) if kind == REFUSAL
+        ));
+        assert!(core_calls(&desk).is_empty());
+        desk.w.end_agent(&agent).await.unwrap();
+        desk.close().await;
+    }
 
     #[test]
     fn checks_the_accounts_soft_limit_with_reclaimable_cache_excluded() {

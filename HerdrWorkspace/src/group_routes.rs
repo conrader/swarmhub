@@ -62,6 +62,9 @@ async fn create(
     if !(2..=6).contains(&body.members.len()) || !distinct(&body.members) {
         return Err(Failure::Input("Choose two to six different agents.").into());
     }
+    for target in &body.members {
+        refuse_holder_member(&w, target).await?;
+    }
     let hello = w.core.identify().await?;
     let mut agents = Vec::with_capacity(body.members.len());
     for target in body.members {
@@ -102,6 +105,9 @@ async fn edit(
         .filter(|target| !group.members.iter().any(|member| member.target == **target))
         .collect::<Vec<_>>();
     if !new_targets.is_empty() {
+        for target in &new_targets {
+            refuse_holder_member(&w, target).await?;
+        }
         let hello = w.core.identify().await?;
         if hello.core.id != group.core {
             return Err(Failure::Input("This group belongs to a different Herdr Core.").into());
@@ -119,6 +125,17 @@ async fn edit(
         return Err(GROUP_CHANGED);
     }
     Ok(Json(load_group(&w, id)?))
+}
+
+/// The transport of a holder session delivers a task of the journal, which a group message does not have.
+const HOLDER_MEMBER: &str = "This agent runs in the session holder, which cannot take group messages.";
+
+/// Core does not know a holder session, so it is not asked about one.
+async fn refuse_holder_member(w: &Workspace, target: &Target) -> Result<(), Failure> {
+    if crate::sessions::is_holder_session(&w.history, &target.address, target.created_ms).await {
+        return Err(Failure::Input(HOLDER_MEMBER));
+    }
+    Ok(())
 }
 
 async fn member(w: &Workspace, target: &Target) -> Result<Terminal, Failure> {
@@ -434,8 +451,8 @@ async fn deliver(
     quote: Option<&Quote>,
 ) -> Result<crate::core::Delivery, SendError> {
     let target = &delivery.target;
-    // Core only, so a holder session is reported as not sent: its transport delivers by journal task, which a
-    // group message does not have. Asking the holder here would turn that into "unconfirmed".
+    // Refused before anything is staged, so that a holder session is reported as not sent, never as "unconfirmed".
+    refuse_holder_member(w, target).await?;
     let agent = match w.core.agent(&target.address, target.created_ms).await {
         Err(Failure::Rejected(kind, _)) if kind == "not_found" => {
             return Err(Failure::Missing.into());
@@ -609,7 +626,7 @@ mod tests {
         let Err(SendError::Core(error)) = send_file(&desk, &desk.on_holder).await else {
             panic!("a holder session cannot take a group message");
         };
-        assert!(matches!(error, Failure::Missing));
+        assert!(matches!(error, Failure::Input(HOLDER_MEMBER)));
         assert!(matches!(delivery_failure(&error).0, crate::history::State::NotSent));
         assert!(desk.puts.lock().unwrap().is_empty());
 
@@ -620,6 +637,29 @@ mod tests {
         )
         .await;
         assert_eq!(*desk.puts.lock().unwrap(), ["plan.txt"]);
+        desk.close().await;
+    }
+}
+
+#[cfg(test)]
+mod holder_tests {
+    use super::*;
+    use crate::{
+        sessions::bound::testing::{core_calls, recorded},
+        staging_tests::desk,
+    };
+
+    #[tokio::test]
+    async fn a_holder_session_is_refused_as_a_group_member_without_core() {
+        let desk = desk().await;
+        let agent = recorded(&desk, "core").await;
+        let target = |agent: &Terminal| Target { address: agent.address.clone(), created_ms: agent.created_ms };
+        let body = Create { name: "Team".into(), members: vec![target(&desk.on_core), target(&agent)] };
+        let refused = create(State(desk.w.clone()), Json(body)).await;
+        assert!(matches!(refused, Err(ApiError::Core(Failure::Input(HOLDER_MEMBER)))));
+        assert!(desk.w.history.groups().unwrap().is_empty());
+        assert!(core_calls(&desk).is_empty());
+        desk.w.end_agent(&agent).await.unwrap();
         desk.close().await;
     }
 }

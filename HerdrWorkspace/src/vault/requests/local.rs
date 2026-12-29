@@ -153,17 +153,13 @@ async fn dispatch(w: Workspace, call: Call) -> Reply {
 }
 
 async fn active(w: &Workspace, session: &Session, vault: &super::Vault) -> bool {
-    if w.core.agents().await.is_ok_and(|agents| {
-        agents.iter().any(|agent| {
-            agent.launch_key() == Some(session.launch.as_str()) && agent.require_live().is_ok()
-                && agent.vault_kid().is_none_or(|kid| Some(kid) == vault.session_key_id())
-        })
-    }) {
-        return true;
-    }
-    let holder = crate::sessions::holder_for(&w.history);
-    matches!(timeout(IO_TIME, holder.live_launch(&session.launch)).await,
-        Ok(Some(agent)) if agent.vault_kid() == vault.session_key_id())
+    w.launched_session(&session.launch).await.ok().flatten().is_some_and(|agent| {
+        match agent.vault_kid() {
+            Some(kid) => Some(kid) == vault.session_key_id(),
+            // A Core session from before the label. A holder session always names its key.
+            None => !agent.is_holder(),
+        }
+    })
 }
 
 fn handle(w: Workspace, session: Session, action: Action) -> Reply {

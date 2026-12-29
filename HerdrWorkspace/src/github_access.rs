@@ -296,8 +296,7 @@ async fn change(
 
 async fn live_launch(w: &Workspace, session: &Session) -> Option<String> {
     timeout(Duration::from_secs(2), async {
-        if w.core.identify().await.ok()?.core.id != session.core { return None; }
-        let terminal = w.core.agent(&session.address,session.created).await.ok()?;
+        let terminal = w.session_under(&session.core, &session.address, session.created).await.ok()??;
         terminal.require_live().ok()?;
         let launch = terminal.launch_key()?;
         if !valid_key(launch) { return None; }

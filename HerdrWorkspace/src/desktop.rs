@@ -285,7 +285,7 @@ async fn status(
     State(w): State<Workspace>,
     Path((id, created)): Path<(String, u64)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let agent = w.core.agent(&id, created).await?;
+    let agent = w.agent(&id, created).await?;
     let available = agent.require_live().is_ok()
         && agent
             .launch_key()
@@ -313,10 +313,10 @@ async fn resolve(
     created: u64,
     control: bool,
 ) -> Result<PathBuf, ApiError> {
-    if w.core.identify().await?.core.id != core {
-        return Err(ApiError::Conflict("The active Herdr Core changed."));
-    }
-    let agent = w.core.agent(id, created).await?;
+    let agent = w
+        .session_under(core, id, created)
+        .await?
+        .ok_or(ApiError::Conflict("The active Herdr Core changed."))?;
     agent.require_live()?;
     agent
         .launch_key()

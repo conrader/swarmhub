@@ -886,6 +886,28 @@ fn recovery_owner(db: &Connection, key: &str, body: &Recovery) -> rusqlite::Resu
         params![key,body.core,body.target.address,body.target.created_ms,body.bot], |r|r.get(0))
 }
 
+fn has_live_helper_for_parent(
+    db: &Connection,
+    core_id: &str,
+    address: &str,
+    created_ms: u64,
+    agents: &[crate::core::Terminal],
+) -> rusqlite::Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT 1 FROM helpers h
+         JOIN journal child ON child.id=h.launch
+         JOIN journal p ON p.launch_key=h.parent_key
+         WHERE child.launch_key=?1 AND p.core_id=?2 AND p.address=?3 AND p.created_ms=?4
+         LIMIT 1",
+    )?;
+    for key in agents.iter().filter(|a| a.state == "live").filter_map(crate::core::Terminal::launch_key) {
+        if stmt.exists(params![key, core_id, address, created_ms])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn recover_session(State(w): State<Workspace>, body: Result<Json<Recovery>, JsonRejection>)
     -> Result<Json<serde_json::Value>,ApiError>
 {
@@ -893,15 +915,18 @@ async fn recover_session(State(w): State<Workspace>, body: Result<Json<Recovery>
     let vault = w.vault.as_ref().ok_or(DISABLED)?;
     let conflict = || ApiError::Conflict("The Vault session changed or is busy. Refresh the bot’s Details and try again when its helpers finish.");
     let _turn = crate::task_turn(&w,&body.target.address,body.target.created_ms).await;
-    let core = w.core.identify().await?.core.id;
-    if core != body.core { return Err(conflict()); }
-    let agents = w.core.agents().await?;
-    let parents = crate::helpers::parents(&w.history,&core,&agents)?;
-    if agents.iter().any(|a| a.state=="live" && a.launch_key().and_then(|k| parents.get(k))
-        .and_then(Option::as_ref).is_some_and(|p| p.address==body.target.address && p.created_ms==body.target.created_ms)) {
-        return Err(conflict());
+    let (agents, holder_listed) = w.listed_agents().await?;
+    // A helper that the holder did not list can still be working for this session.
+    if !holder_listed { return Err(conflict()); }
+    {
+        let db = w.history.reader()?;
+        if has_live_helper_for_parent(&db, &body.core, &body.target.address, body.target.created_ms, &agents)
+            .map_err(StoreError::from)?
+        {
+            return Err(conflict());
+        }
     }
-    let agent = w.core.agent(&body.target.address,body.target.created_ms).await?;
+    let agent = w.session_under(&body.core,&body.target.address,body.target.created_ms).await?.ok_or_else(conflict)?;
     agent.require_live()?;
     vault.ensure_session_signer(w.history.file()).await.map_err(ApiError::Conflict)?;
     if vault.session_credentials_stale(agent.created_ms, agent.vault_kid()) != Some(true)
@@ -914,7 +939,7 @@ async fn recover_session(State(w): State<Workspace>, body: Result<Json<Recovery>
             return Err(conflict());
         }
     }
-    w.core.end(&agent).await?;
+    w.end_agent(&agent).await?;
     Ok(Json(serde_json::json!({"ended":true})))
 }
 

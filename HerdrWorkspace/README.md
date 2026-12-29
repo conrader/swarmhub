@@ -76,7 +76,7 @@ To skip the manual setup, `swarmhub-herdr service run` (an installed bridge, `~/
 
 Set `SWARMHUB_AGENT_CWD` to an existing absolute directory to start every new agent there. Without it, agents start in Core's own working directory, which is often the home directory. Open each agent program once in that folder first: Claude Code asks whether to trust a new folder, and its default answer exits.
 
-Set `SWARMHUB_MAX_LIVE_AGENTS` to a positive whole number in the bridge service's environment to limit live SwarmHub sessions on this Core. Idle agents, warm starts and helpers use slots until their processes end. With a limit configured, the bridge admits one launch at a time. On Linux it also checks available host memory and any cgroup v2 memory limits that apply to the bridge. A refused message stays unsent and can be retried. Existing sessions can still receive messages. Set this on the bridge service and leave it unset for unlimited launches.
+Set `SWARMHUB_MAX_LIVE_AGENTS` to a positive whole number in the bridge service's environment to limit live SwarmHub sessions on this Core. Idle agents, warm starts and helpers use slots until their processes end. With a limit configured, the bridge admits one launch at a time. On Linux it also checks available host memory and any cgroup v2 memory limits that apply to the bridge. A refused message stays unsent and can be retried. Existing sessions can still receive messages. The limit applies to Core and to the session holder separately: each counts its own sessions. Set this on the bridge service and leave it unset for unlimited launches.
 
 Open `http://127.0.0.1:8787` and enter the token. Use `SWARMHUB_PORT` to choose another loopback port. On a remote development machine, access that loopback port through your existing secure tunnel. The service does not start the Core, accept a public listener address, or expose a general JSON-RPC proxy. The token authorizes the browser to act on your behalf in this development workspace. Give it only to users you trust to run work on the Core account.
 
@@ -2035,7 +2035,10 @@ keeps the files attached to that session until the session is ended. A
 message or guidance for a holder session goes through its structured
 transport. A holder session without one is refused with a conflict, and
 nothing is recorded, staged or typed. Messages, check-ins and approvals for a
-bot whose session already runs in the holder do not need Core. Starting a
+bot whose session already runs in the holder do not need Core. Nor do its
+routines, page requests, skills, Vault requests, Drive, GitHub and desktop
+access, and the end of an unused warm session. They use the Core id its launch
+is recorded under. Agents in the holder cannot join groups yet. Starting a
 session, the desk’s regular look at all sessions and a reminder about open
 to-dos, which first looks for running helpers, still do. Structured wrappers keep
 provider input private. ACP guidance queues for the next turn. Codex guidance

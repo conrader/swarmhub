@@ -3,6 +3,7 @@ use crate::core::{self, Core, Failure, LaunchEnv, LaunchSource, Output, StagedFi
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::{io::BufReader, net::UnixStream};
 
+pub(crate) mod bound;
 pub(crate) mod holder;
 pub(crate) use holder::{
     BotSessionBackend, SessionBackendKind, effective_session_backend,

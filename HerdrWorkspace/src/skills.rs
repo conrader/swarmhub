@@ -248,12 +248,9 @@ async fn availability(
     Json(body): Json<Availability>,
 ) -> Result<impl IntoResponse, ApiError> {
     read(&w, id, &Scope::default())?;
-    if w.core.identify().await?.core.id != body.core {
+    if w.session_under(&body.core, &body.target.address, body.target.created_ms).await?.is_none() {
         return Err(Failure::Input("Connect the agent's Herdr Core to manage its skills.").into());
     }
-    w.core
-        .agent(&body.target.address, body.target.created_ms)
-        .await?;
     let db = w.history.db()?;
     if body.enabled {
         db.execute(

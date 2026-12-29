@@ -1,6 +1,6 @@
 use crate::{
     ApiError, Workspace,
-    core::{Failure, validate_task},
+    core::{Failure, Terminal, validate_task},
     delivery_failure,
     groups::Target,
     history::{BackgroundJournal, State as DeliveryState, now},
@@ -155,14 +155,10 @@ async fn create(
     Json(body): Json<Create>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate(&body.name, &body.task, &body.schedule)?;
-    let hello = w.core.identify().await?;
-    let agent = w
-        .core
-        .agent(&body.target.address, body.target.created_ms)
-        .await?;
+    let (core, agent) = w.bound_session(&body.target.address, body.target.created_ms).await?;
     agent.require_live()?;
     let id = w.history.create_routine(
-        &hello.core.id,
+        &core,
         &agent,
         body.name.trim(),
         &body.task,
@@ -177,15 +173,11 @@ async fn configure_imported(
     Json(body): Json<Create>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate(&body.name, &body.task, &body.schedule)?;
-    let hello = w.core.identify().await?;
-    let agent = w
-        .core
-        .agent(&body.target.address, body.target.created_ms)
-        .await?;
+    let (core, agent) = w.bound_session(&body.target.address, body.target.created_ms).await?;
     agent.require_live()?;
     let routine_id = w.history.configure_imported_routine(
         id,
-        &hello.core.id,
+        &core,
         &agent,
         body.name.trim(),
         &body.task,
@@ -233,16 +225,12 @@ async fn resolve_review(
                 "Resume this routine before approving events.",
             ));
         }
-        let hello = w.core.identify().await?;
-        if hello.core.id != item.core {
-            return Err(ApiError::Conflict(
-                "Connect the routine's Herdr Core before approving events.",
-            ));
-        }
         let agent = w
-            .core
-            .agent(&item.target.address, item.target.created_ms)
-            .await?;
+            .session_under(&item.core, &item.target.address, item.target.created_ms)
+            .await?
+            .ok_or(ApiError::Conflict(
+                "Connect the routine's Herdr Core before approving events.",
+            ))?;
         agent.require_live()?;
         if agent
             .status
@@ -333,16 +321,12 @@ async fn move_session(
     Path(id): Path<i64>,
     Json(body): Json<MoveSession>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let hello = w.core.identify().await?;
-    if hello.core.id != body.to.core {
-        return Err(ApiError::Conflict(
-            "The connected Herdr Core changed. Reopen this routine.",
-        ));
-    }
     let agent = w
-        .core
-        .agent(&body.to.target.address, body.to.target.created_ms)
-        .await?;
+        .session_under(&body.to.core, &body.to.target.address, body.to.target.created_ms)
+        .await?
+        .ok_or(ApiError::Conflict(
+            "The connected Herdr Core changed. Reopen this routine.",
+        ))?;
     agent.require_live()?;
     match w.history.move_routine(id, &body.from, &body.to, &agent)? {
         Move::Changed => Ok(Json(routine(&w, id)?)),
@@ -718,13 +702,23 @@ fn undelivered(state: &'static str, detail: impl Into<String>) -> Settlement {
 }
 
 /// The routine bound to the session its bot has now, when the one it was made for is gone.
-async fn follow_bot(w: &Workspace, item: &Routine, core: &str) -> Option<Routine> {
+async fn follow_bot(w: &Workspace, item: &Routine) -> Option<Routine> {
     let owner = w.history.routine_owner(item.id).ok().flatten()?;
     let bot = w.history.db().ok().and_then(|db| crate::bots::one(&db, &owner).ok().flatten())?;
-    let mut agents = w.core.agents().await.ok()?;
-    let index = crate::bots::desk::agent_of(&w.history, core, &agents, &bot)?;
-    let agent = agents.swap_remove(index);
-    w.history.follow_routine(item.id, core, &owner, &agent).ok().flatten()
+    let mut found = crate::bots::desk::sessions_of(w, &bot).await.ok()?;
+    // The session the bot has now can be one that the holder did not list.
+    if !found.holder_listed {
+        return None;
+    }
+    let index = crate::bots::desk::agent_of(&w.history, &found.core_id, &found.agents, &bot)?;
+    let agent = found.agents.swap_remove(index);
+    w.history.follow_routine(item.id, &found.core_id, &owner, &agent).ok().flatten()
+}
+
+/// The routine's session, from the backend that runs it.
+async fn target_agent(w: &Workspace, item: &Routine) -> Result<Terminal, Failure> {
+    let agent = w.agent(&item.target.address, item.target.created_ms).await?;
+    Ok(w.with_turn_status(agent))
 }
 
 /// How long a due run waits for an agent that is working or at a prompt, and how often it looks.
@@ -732,30 +726,40 @@ const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 const BUSY_POLL: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn deliver(w: &Workspace, item: &Routine, run: i64, event: Option<&str>, patient: bool) -> Settlement {
-    let Ok(hello) = w.core.identify().await else {
-        return undelivered("not_sent", "Cannot reach a compatible Herdr Core.");
-    };
     // A routine follows its bot: when the session it was made for has ended, or Core was restarted, it goes
     // to the session the bot has now.
-    let gone = hello.core.id != item.core
-        || !w
-            .core
-            .agent(&item.target.address, item.target.created_ms)
-            .await
-            .is_ok_and(|agent| agent.require_live().is_ok());
-    let followed = if gone { follow_bot(w, item, &hello.core.id).await } else { None };
-    let item = followed.as_ref().unwrap_or(item);
-    if hello.core.id != item.core {
-        return undelivered(
-            "not_sent",
-            "This routine belongs to a different Herdr Core.",
-        );
-    }
+    let core = w.bound_core(&item.target.address, item.target.created_ms).await;
+    let gone = match &core {
+        Ok(core) if *core == item.core => match target_agent(w, item).await {
+            Ok(agent) => agent.require_live().is_err(),
+            // The holder keeps a session that it cannot show now, so the routine stays with it.
+            Err(Failure::Missing) => true,
+            Err(_) => !crate::sessions::is_holder_session(
+                &w.history, &item.target.address, item.target.created_ms,
+            ).await,
+        },
+        // Without Core the bot can still have moved to a session in the holder.
+        _ => true,
+    };
+    let followed = if gone { follow_bot(w, item).await } else { None };
+    let item = match &followed {
+        Some(moved) => moved,
+        None => match core {
+            Ok(core) if core == item.core => item,
+            Ok(_) => {
+                return undelivered(
+                    "not_sent",
+                    "This routine belongs to a different Herdr Core.",
+                );
+            }
+            Err(_) => return undelivered("not_sent", "Cannot reach a compatible Herdr Core."),
+        },
+    };
     // A scheduled run that comes due while the agent is busy waits for it instead of being lost: most
     // turns end within minutes. The turn lock is taken only once the agent looks free, so chat is never held up.
     let waited = std::time::Instant::now();
     while patient {
-        match w.core.agent(&item.target.address, item.target.created_ms).await {
+        match target_agent(w, item).await {
             Ok(agent) if agent.require_live().is_ok() => {
                 let busy = agent.status.as_ref().map(|status| status.state.as_str())
                     .filter(|state| matches!(*state, "working" | "blocked"));
@@ -776,11 +780,7 @@ async fn deliver(w: &Workspace, item: &Routine, run: i64, event: Option<&str>, p
         tokio::time::sleep(BUSY_POLL).await;
     }
     let _turn = crate::task_turn(w, &item.target.address, item.target.created_ms).await;
-    let agent = match w
-        .core
-        .agent(&item.target.address, item.target.created_ms)
-        .await
-    {
+    let agent = match target_agent(w, item).await {
         Ok(agent) if agent.require_live().is_ok() => agent,
         _ => {
             return undelivered(
@@ -797,6 +797,10 @@ async fn deliver(w: &Workspace, item: &Routine, run: i64, event: Option<&str>, p
     }
     if crate::bot_agent_settings::delivery(w, &agent, Some(&item.core), None).is_err() {
         return undelivered("not_sent", crate::bot_agent_settings::ROLE_UNAVAILABLE);
+    }
+    if let Err(error) = w.takes_tasks(&agent, Some(&item.core)) {
+        let (_, detail) = delivery_failure(&error);
+        return undelivered("not_sent", detail.unwrap_or("The workspace could not read this session."));
     }
     let source = format!("Routine: {}", item.name);
     let suffix = event.map_or_else(String::new, |event| format!(
@@ -889,5 +893,143 @@ mod github_tests {
         let odd = json!({"action":"opened","repository":{"full_name":"acme/api"},"sender":{"login":"a b"},
             "issue":{"number":1,"title":"t"}});
         assert!(normalize_github(&odd, "issues", "issue").unwrap().get("sender").is_none());
+    }
+}
+
+#[cfg(test)]
+mod holder_tests {
+    use super::*;
+    use crate::{
+        core::Core,
+        dispatch::structured::{self, Protocol, Wire},
+        sessions::{
+            SessionBackendKind,
+            bound::testing::{core_calls, recorded, start},
+            set_bot_session_backend,
+        },
+        staging_tests::{Desk, desk},
+    };
+    use tokio::sync::mpsc;
+
+    struct FakeProvider(mpsc::Sender<Value>, mpsc::Receiver<Value>);
+    impl Wire for FakeProvider {
+        async fn send(&mut self, frame: Value) -> std::io::Result<()> {
+            self.0.send(frame).await.map_err(std::io::Error::other)
+        }
+        async fn recv(&mut self) -> std::io::Result<Value> {
+            self.1.recv().await.ok_or_else(|| std::io::ErrorKind::UnexpectedEof.into())
+        }
+    }
+
+    async fn routine_for(desk: &Desk, agent: &Terminal) -> Routine {
+        let body = Create {
+            name: "Report".into(),
+            task: "Write the report".into(),
+            schedule: Schedule::Interval { minutes: 60 },
+            target: Target { address: agent.address.clone(), created_ms: agent.created_ms },
+        };
+        assert!(create(State(desk.w.clone()), Json(body)).await.is_ok());
+        desk.w.history.routines().unwrap().remove(0)
+    }
+
+    async fn run(w: &Workspace, routine: Routine) -> Settlement {
+        let dispatch = w.history.claim_test(routine).unwrap().unwrap();
+        deliver(w, &dispatch.routine, dispatch.run, None, false).await
+    }
+
+    #[tokio::test]
+    async fn a_routine_reaches_a_structured_holder_session_without_core() {
+        let desk = desk().await;
+        let agent = recorded(&desk, "earlier-core").await;
+        let key = agent.launch_key().unwrap().to_owned();
+        let history = desk.w.history.clone();
+        Protocol::Codex.pin(&history.db().unwrap(), &key).unwrap();
+        let routine = routine_for(&desk, &agent).await;
+        assert_eq!(routine.core, "earlier-core");
+
+        let (out, mut frames) = mpsc::channel(8);
+        let (replies, input) = mpsc::channel(8);
+        let provider = structured::serve(FakeProvider(out, input), Protocol::Codex, history.file(), &key, "root");
+        let delivery = async {
+            structured::bind(&history, &agent, &key).await.unwrap();
+            let turn = async {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame["method"], "turn/start");
+                replies.send(json!({"id":frame["id"],"result":{"turn":{"id":"t"}}})).await.unwrap();
+                replies
+                    .send(json!({"method":"turn/started","params":{"threadId":"root","turn":{"id":"t"}}}))
+                    .await
+                    .unwrap();
+                frame["params"]["input"][0]["text"].as_str().unwrap().to_owned()
+            };
+            let (settled, prompt) = tokio::join!(run(&desk.w, routine), turn);
+            assert_eq!(settled.state, "sent", "{:?}", settled.detail);
+            assert!(prompt.contains("Write the report"), "{prompt}");
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::select! {
+                exit = provider => panic!("the provider ended first: {:?}", exit.err()),
+                () = delivery => {}
+            }
+        })
+        .await
+        .expect("the structured session did not answer");
+
+        assert!(core_calls(&desk).is_empty());
+        desk.w.end_agent(&agent).await.unwrap();
+        desk.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_routine_of_a_holder_session_that_cannot_take_it_is_not_sent_and_core_is_not_asked() {
+        let desk = desk().await;
+        let agent = recorded(&desk, "core").await;
+        let routine = routine_for(&desk, &agent).await;
+
+        let id = routine.id;
+        let settled = run(&desk.w, routine).await;
+        assert_eq!((settled.state, settled.detail.as_deref()), ("not_sent", Some(crate::HOLDER_UNSTRUCTURED)));
+        assert!(settled.task.is_none(), "nothing was recorded");
+
+        desk.w.end_agent(&agent).await.unwrap();
+        let routine = desk.w.history.routine(id).unwrap().unwrap();
+        let settled = deliver(&desk.w, &routine, 1, None, false).await;
+        assert_eq!(settled.state, "not_sent");
+        assert_eq!(settled.detail.as_deref(), Some("The routine's agent session is no longer running."));
+        assert!(core_calls(&desk).is_empty());
+        desk.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_routine_follows_its_bot_into_the_holder_while_core_is_away() {
+        let desk = desk().await;
+        let history = &desk.w.history;
+        let bot = crate::bots::testing::bot(history, "Builder");
+        let owned = |key: &str| {
+            history
+                .db()
+                .unwrap()
+                .execute("UPDATE journal SET parent_bot_id=?1 WHERE launch_key=?2", rusqlite::params![bot.id, key])
+                .unwrap();
+        };
+        owned(desk.on_core.launch_key().unwrap());
+        let routine = routine_for(&desk, &desk.on_core).await;
+
+        set_bot_session_backend(&history.db().unwrap(), &bot.id, SessionBackendKind::Holder, false).unwrap();
+        let (record, key) =
+            history.start_launch("core", &bot.agent_name, "Hello", None, "{}", "").unwrap().unwrap();
+        owned(&key);
+        let agent = start(&desk, record, &key, &bot.agent_name).await;
+
+        let mut w = desk.w.clone();
+        w.core = Core(history.file().with_file_name("no-core.sock"));
+        let settled = deliver(&w, &routine, 1, None, false).await;
+        // It was looked up in the holder: that session has no transport to take the task.
+        assert_eq!(settled.detail.as_deref(), Some(crate::HOLDER_UNSTRUCTURED));
+        let moved = history.routine(routine.id).unwrap().unwrap();
+        assert_eq!(moved.target.address, agent.address);
+        assert_eq!(moved.core, "core");
+        desk.w.end_agent(&agent).await.unwrap();
+        desk.close().await;
     }
 }

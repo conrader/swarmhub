@@ -280,10 +280,10 @@ fn view(w: &Workspace, session: &Session) -> Result<Status, ApiError> {
 }
 
 async fn live_launch(w: &Workspace, session: &Session) -> Result<String, ApiError> {
-    if w.core.identify().await?.core.id != session.core {
-        return Err(ApiError::Conflict("The active Herdr Core changed."));
-    }
-    let agent = w.core.agent(&session.address, session.created).await?;
+    let agent = w
+        .session_under(&session.core, &session.address, session.created)
+        .await?
+        .ok_or(ApiError::Conflict("The active Herdr Core changed."))?;
     agent.require_live()?;
     agent
         .launch_key()
