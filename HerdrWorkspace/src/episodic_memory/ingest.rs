@@ -1247,6 +1247,66 @@ fn rotations_since(db: &Connection, cutoff: i64) -> rusqlite::Result<Vec<Rotatio
 const BACKFILL_STEP: usize = 8;
 const BACKFILL_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 
+/// Selects un-ingested reply journal ids belonging to `target_ids`, using the same launch/agent
+/// resolution and synthetic-reply filter as `ingest_journal_reply_inner` so non-pilot replies are
+/// skipped on the reader snapshot before ever acquiring `History::db()`.
+pub(super) fn pilot_reply_ids_since(
+    db: &Connection,
+    cutoff: i64,
+    target_ids: &std::collections::HashSet<String>,
+) -> rusqlite::Result<Vec<i64>> {
+    let mut launch_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut agent_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut replies = Vec::new();
+    let mut stmt = db.prepare(
+        "SELECT id, reply_for, agent, detail FROM journal
+         WHERE kind = 'reply' AND state = 'received' AND at_ms >= ?1
+           AND id NOT IN (SELECT source_journal_id FROM bot_episodes WHERE source_journal_id IS NOT NULL)
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([cutoff], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, reply_for, agent, detail) = row?;
+        if is_synthetic_reply(detail.as_deref()) {
+            continue;
+        }
+        let is_target = if let Some(lk) = reply_for {
+            match launch_cache.get(&lk) {
+                Some(&keep) => keep,
+                None => {
+                    let keep = match bots::of_launch(db, &lk)? {
+                        Who::Bot(b) => target_ids.contains(&b.id),
+                        Who::Helper | Who::Nobody => false,
+                    };
+                    launch_cache.insert(lk, keep);
+                    keep
+                }
+            }
+        } else {
+            match agent_cache.get(&agent) {
+                Some(&keep) => keep,
+                None => {
+                    let keep = bots::of_agent(db, &agent)?
+                        .is_some_and(|b| target_ids.contains(&b.id));
+                    agent_cache.insert(agent, keep);
+                    keep
+                }
+            }
+        };
+        if is_target {
+            replies.push(id);
+        }
+    }
+    Ok(replies)
+}
+
 /// The backfill of `backfill_recent_days` for the running server. That one goes through two weeks of replies on
 /// one connection; under the workspace's writer mutex it kept every delivery waiting until it was done. This one
 /// looks for what is missing on a reader and takes the mutex for a few rows at a time.
@@ -1264,12 +1324,7 @@ pub(crate) fn backfill_beside_requests(history: &History, now_ms: i64, days: i64
         if target_ids.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        let replies: Vec<i64> = db.prepare(
-            "SELECT id FROM journal
-             WHERE kind = 'reply' AND state = 'received' AND at_ms >= ?1
-               AND id NOT IN (SELECT source_journal_id FROM bot_episodes WHERE source_journal_id IS NOT NULL)
-             ORDER BY id ASC",
-        )?.query_map([cutoff], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let replies = pilot_reply_ids_since(db, cutoff, &target_ids)?;
         let rotations = rotations_since(db, cutoff)?
             .into_iter()
             .filter(|(_, bot, _, _, _)| target_ids.contains(bot))

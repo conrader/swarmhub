@@ -86,7 +86,7 @@ static WORKER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static BOT_STORAGE_CAP_COUNTERS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
     OnceLock::new();
 
-fn worker_notify() -> &'static Notify {
+pub(super) fn worker_notify() -> &'static Notify {
     WORKER_NOTIFY.get_or_init(Notify::new)
 }
 
@@ -960,16 +960,35 @@ pub(crate) async fn work_once(
     let yielded = Worked { yielded: true, ..Worked::default() };
     match backlog.next(pending, flushed_lately) {
         Step::New => match drain_one_batch(history, emb, DEFAULT_BATCH_CHUNKS, max_bot_bytes).await {
-            Ok(stats) if stats.embed_error.is_some() => failed,
+            Ok(stats) if stats.embed_error.is_some() => {
+                if let Some(err) = stats.embed_error {
+                    eprintln!(
+                        "SwarmHub episodic memory: batch embed failed ({}): {err}",
+                        err.degraded_code()
+                    );
+                }
+                failed
+            }
             Ok(stats) if stats.yielded_to_foreground => yielded,
             Ok(stats) => {
                 backlog.new_done(&stats);
                 Worked { flushed: true, ..Worked::default() }
             }
-            Err(_) => failed,
+            Err(err) => {
+                eprintln!("SwarmHub episodic memory: batch embed drain failed: {err}");
+                failed
+            }
         },
         Step::OwnWords(before) => match drain_own_words(history, emb, before, DEFAULT_BATCH_CHUNKS, max_bot_bytes).await {
-            Ok((stats, _)) if stats.embed_error.is_some() => failed,
+            Ok((stats, _)) if stats.embed_error.is_some() => {
+                if let Some(err) = stats.embed_error {
+                    eprintln!(
+                        "SwarmHub episodic memory: own-words embed failed ({}): {err}",
+                        err.degraded_code()
+                    );
+                }
+                failed
+            }
             Ok((stats, _)) if stats.yielded_to_foreground => yielded,
             Ok((stats, next)) => {
                 if stats.no_room > 0 {
@@ -981,7 +1000,10 @@ pub(crate) async fn work_once(
                 }
                 Worked::default()
             }
-            Err(_) => failed,
+            Err(err) => {
+                eprintln!("SwarmHub episodic memory: own-words embed drain failed: {err}");
+                failed
+            }
         },
         Step::Rest => Worked::default(),
     }
@@ -1007,10 +1029,84 @@ pub(super) async fn store_missed(history: &History, days: i64) {
     .await;
 }
 
+/// Spawns the startup backfill task and notifies `worker_notify()` on completion so an idle
+/// embedding loop wakes up for newly inserted rows.
+pub(super) fn spawn_startup_backfill<F, Fut>(run: F) -> tokio::task::JoinHandle<()>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        run().await;
+        worker_notify().notify_one();
+    })
+}
+
+async fn run_startup_backfill(history: History) {
+    let h_bf = history.clone();
+    match tokio::task::spawn_blocking(move || {
+        ingest::backfill_beside_requests(&h_bf, history::now(), DEFAULT_BACKFILL_DAYS)
+    })
+    .await
+    {
+        Ok(Ok(0)) => {}
+        Ok(Ok(inserted)) => {
+            eprintln!("SwarmHub episodic memory: startup backfill added {inserted} episodes.");
+        }
+        Ok(Err(err)) => {
+            eprintln!("SwarmHub episodic memory: startup backfill failed: {err}");
+        }
+        Err(err) => {
+            eprintln!("SwarmHub episodic memory: startup backfill task failed: {err}");
+        }
+    }
+    store_missed(&history, DEFAULT_BACKFILL_DAYS).await;
+}
+
+/// Runs startup repairs, launches `startup_backfill` in a separate background task (without
+/// waiting on it), and returns the initial embedding `Backlog` so pending episodes start draining
+/// immediately.
+pub(super) async fn prepare_worker_after_repairs<F, Fut>(
+    history: &History,
+    startup_backfill: F,
+) -> Backlog
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    // Before anything is read, embedded or added: episodes an earlier version stored with a secret in them.
+    let h_sec = history.clone();
+    match tokio::task::spawn_blocking(move || repair::hide_stored_secrets(&h_sec)).await {
+        Ok(Ok(0)) => {}
+        Ok(Ok(hidden)) => eprintln!("SwarmHub episodic memory: took secrets out of {hidden} stored episodes."),
+        _ => eprintln!("SwarmHub episodic memory: the look for secrets in stored episodes did not finish."),
+    }
+
+    // Then the notes of SwarmHub that an earlier version took for something that was said.
+    let h_notes = history.clone();
+    match tokio::task::spawn_blocking(move || repair::clean_stored_notes(&h_notes)).await {
+        Ok(Ok(0)) => {}
+        Ok(Ok(cleaned)) => eprintln!("SwarmHub episodic memory: took SwarmHub's notes out of {cleaned} stored episodes."),
+        _ => eprintln!("SwarmHub episodic memory: the look for SwarmHub's notes in stored episodes did not finish."),
+    }
+
+    // One-time idempotent 14-day startup backfill and initial missed-message scan run in a
+    // separate task so already-pending episodes begin embedding immediately.
+    spawn_startup_backfill(startup_backfill);
+
+    let h_init = history.clone();
+    let initial_pending = tokio::task::spawn_blocking(move || {
+        h_init.read_snapshot(pending_count).unwrap_or(0)
+    })
+    .await
+    .unwrap_or(0);
+    Backlog::new(initial_pending)
+}
+
 /// Spawns the single background worker handling:
 /// 0. At startup, secrets and SwarmHub's notes that an earlier version stored.
-/// 1. Idempotent startup 14-day pilot backfill (after short delay, never blocking boot), and the
-///    messages that got no reply, then and every ten minutes.
+/// 1. Idempotent startup 14-day pilot backfill (in a separate task so it never blocks embedding
+///    of already-pending episodes), and the messages that got no reply, then and every ten minutes.
 /// 2. Periodic + threshold-triggered `bge-m3` batch embedding with foreground yield & backoff.
 /// 3. Index cards for the person's messages, one at a time, when nothing is left to embed (`cards`).
 /// 4. Periodic 90-day TTL pruning.
@@ -1021,40 +1117,10 @@ pub(crate) fn start_background_worker(history: History) {
             return;
         }
 
-        // Before anything is read, embedded or added: episodes an earlier version stored with a secret in them.
-        let h_sec = history.clone();
-        match tokio::task::spawn_blocking(move || repair::hide_stored_secrets(&h_sec)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(hidden)) => eprintln!("SwarmHub episodic memory: took secrets out of {hidden} stored episodes."),
-            _ => eprintln!("SwarmHub episodic memory: the look for secrets in stored episodes did not finish."),
-        }
-
-        // Then the notes of SwarmHub that an earlier version took for something that was said.
-        let h_notes = history.clone();
-        match tokio::task::spawn_blocking(move || repair::clean_stored_notes(&h_notes)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(cleaned)) => eprintln!("SwarmHub episodic memory: took SwarmHub's notes out of {cleaned} stored episodes."),
-            _ => eprintln!("SwarmHub episodic memory: the look for SwarmHub's notes in stored episodes did not finish."),
-        }
-
-        // One-time idempotent 14-day startup backfill for pilot bots.
         let h_bf = history.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = ingest::backfill_beside_requests(&h_bf, history::now(), DEFAULT_BACKFILL_DAYS);
-        })
-        .await;
-
-        store_missed(&history, DEFAULT_BACKFILL_DAYS).await;
+        let mut backlog = prepare_worker_after_repairs(&history, move || run_startup_backfill(h_bf)).await;
         let mut last_unanswered = tokio::time::Instant::now();
-
         let mut consecutive_failures: u32 = 0;
-        let h_init = history.clone();
-        let initial_pending = tokio::task::spawn_blocking(move || {
-            h_init.read_snapshot(pending_count).unwrap_or(0)
-        })
-        .await
-        .unwrap_or(0);
-        let mut backlog = Backlog::new(initial_pending);
         let writer = cards::configured_writer();
         let mut cards = cards::Cards::new();
         let mut yielded_recently = false;

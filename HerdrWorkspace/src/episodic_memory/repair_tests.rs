@@ -514,3 +514,86 @@ fn the_backfill_of_the_running_server_stores_what_is_missing_once() {
     assert_eq!(ingest::backfill_beside_requests(&history, T0 + 1000, 14).unwrap(), 20);
     assert_eq!(ingest::backfill_beside_requests(&history, T0 + 1000, 14).unwrap(), 0);
 }
+
+#[test]
+fn backfill_filters_non_pilot_helper_and_synthetic_replies_on_reader() {
+    let (_dir, history) = setup();
+    let expected_ids = {
+        let db = history.db().unwrap();
+        // 1. Pilot reply resolved via launch_key (`bots.noted_launch`), even with a stale agent name.
+        let t_launch = insert_launch(&db, "lk-noted", "c", "a-noted", 1, "stale-leon", "Question via noted launch?", T0 + 1);
+        db.execute("UPDATE bots SET noted_launch = 'lk-noted' WHERE id = 'bot-leon'", []).unwrap();
+        let r_launch = insert_reply(&db, "lk-noted", "c", "a-noted", 1, "stale-leon", "Answer resolved through noted launch_key.", T0 + 20, Some(t_launch));
+
+        // 2. Pilot reply resolved via exact agent_name (no reply_for).
+        db.execute(
+            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms)
+             VALUES ('c', 'a-exact', 1, 'leon-1', 'reply', 'received', 'Answer resolved through exact agent name.', ?1)",
+            [T0 + 21],
+        ).unwrap();
+        let r_exact = db.last_insert_rowid();
+
+        // 3. Pilot reply resolved via renamed agent suffix (no reply_for). Use a unique suffix
+        // so `bots::of_agent` does not depend on sort order between `leon-1` and `other-1`.
+        insert_bot(&db, "bot-oskar", "Oskar", "oskar-7");
+        db.execute(
+            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms)
+             VALUES ('c', 'a-renamed', 1, 'renamed-7', 'reply', 'received', 'Answer resolved through renamed agent suffix.', ?1)",
+            [T0 + 22],
+        ).unwrap();
+        let r_renamed = db.last_insert_rowid();
+
+        // 4. Non-pilot reply with launch_key -> must be filtered out before History::db().
+        let _ = insert_launch(&db, "lk-other", "c", "a-other", 1, "other-1", "Non-pilot question?", T0 + 2);
+        insert_reply(&db, "lk-other", "c", "a-other", 1, "other-1", "Non-pilot answer that must be skipped.", T0 + 23, None);
+
+        // 5. Non-pilot reply with agent only (no reply_for) -> must be filtered out.
+        db.execute(
+            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms)
+             VALUES ('c', 'a-other2', 1, 'other-1', 'reply', 'received', 'Another non-pilot answer to skip.', ?1)",
+            [T0 + 24],
+        ).unwrap();
+
+        // 6. Helper reply launched by pilot bot -> must be filtered out.
+        let helper_launch = insert_launch(&db, "lk-helper", "c", "a-helper", 1, "helper-9", "Helper task", T0 + 3);
+        db.execute(
+            "INSERT INTO helpers (launch, parent_key, name, difficulty, template, model)
+             VALUES (?1, 'lk-noted', 'h1', 'easy', 't', 'm')",
+            [helper_launch],
+        ).unwrap();
+        insert_reply(&db, "lk-helper", "c", "a-helper", 1, "helper-9", "Helper answer that must not become a bot episode.", T0 + 25, Some(helper_launch));
+
+        // 7. Synthetic reply for pilot bot -> must be filtered out.
+        db.execute(
+            "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+             VALUES ('lk-noted', 'c', 'a-noted', 1, 'leon-1', 'reply', 'received', 'Synthetic card message from SwarmHub.', 'fast_desk', ?1)",
+            [T0 + 26],
+        ).unwrap();
+
+        vec![r_launch, r_exact, r_renamed]
+    };
+
+    let selected = history
+        .read_snapshot(|db| {
+            let target_ids: std::collections::HashSet<String> = bots::all(db)?
+                .into_iter()
+                .filter(is_pilot_bot)
+                .map(|b| b.id)
+                .collect();
+            ingest::pilot_reply_ids_since(db, T0, &target_ids)
+        })
+        .unwrap();
+    assert_eq!(selected, expected_ids);
+
+    assert_eq!(ingest::backfill_beside_requests(&history, T0 + 1000, 14).unwrap(), 3);
+    assert_eq!(ingest::backfill_beside_requests(&history, T0 + 1000, 14).unwrap(), 0);
+    let db = history.db().unwrap();
+    let stored: Vec<i64> = db
+        .prepare("SELECT source_journal_id FROM bot_episodes WHERE archived_ms IS NULL ORDER BY source_journal_id ASC")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(stored, expected_ids);
+}
