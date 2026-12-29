@@ -155,6 +155,21 @@ enum TurnKey {
     static let agent = "agent"
     static let acceptedAt = "herdrAcceptedAt"
     static let deliveryRetryTarget = "herdrDeliveryRetryTarget"
+    /// "1" on a row that says why a Claude turn failed (`HerdrClient.Item.isClaudeError`).
+    static let claudeError = "herdrClaudeError"
+}
+
+extension ChatMessage {
+    /// The row is the workspace's note of a failed Claude turn, not an answer of the bot.
+    var isClaudeError: Bool { role == .assistant && metadata[TurnKey.claudeError] != nil }
+
+    /// Returns whether the mark is new. The part of a split reply before the person's follow-up carries the journal
+    /// key of the whole reply, but its text is what the bot wrote: it is never marked.
+    @discardableResult func markClaudeError() -> Bool {
+        guard metadata[TurnKey.claudeError] == nil, metadata[TurnKey.part] != "1" else { return false }
+        metadata[TurnKey.claudeError] = "1"
+        return true
+    }
 }
 
 /// An app-only line about a message the restart left in doubt. It is shown in the chat and never sent as history.

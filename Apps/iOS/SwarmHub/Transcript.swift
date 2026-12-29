@@ -38,6 +38,8 @@ struct ChatLine: Identifiable, Equatable, Sendable {
     var replyToIDs: [Int] = []
     /// The finished plan of the work this line answers, or of a message that got no answer.
     var plan: TurnPlan? = nil
+    /// The line says why a Claude turn failed; it is no answer of the bot.
+    var isClaudeError: Bool = false
     var displayID: String { localID ?? id }
 
     struct Choices: Equatable, Sendable {
@@ -142,6 +144,14 @@ enum Transcript {
         case "reply":
             let replyToID = item.replyToId ?? item.replyToIds?.first
             let replyToIDs = item.replyToIds ?? []
+            if item.isClaudeError {
+                // Shown as it is: an error can quote a request, and nothing in it is a card of the bot.
+                let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return [] }
+                return [ChatLine(id: id, role: .bot, text: text, atMs: item.atMs,
+                                 journalID: item.id, replyToID: replyToID, replyToExcerpt: item.replyToExcerpt,
+                                 replyToIDs: replyToIDs, plan: finishedPlan(of: item), isClaudeError: true)]
+            }
             if let draftState = item.emailDraft?.trimmingCharacters(in: .whitespacesAndNewlines), !draftState.isEmpty {
                 let (parsedText, choices) = reply(item.text)
                 let cleanedText = parsedText == "An email draft was suggested." ? "" : parsedText

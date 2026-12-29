@@ -2310,7 +2310,9 @@ import SwiftUI
                 agent = now
             }
             if agent.status?.state == "blocked" {
-                throw WorkspaceAPI.Failure.http(409, "\(bot.name) is waiting at a question in its terminal. Answer it on the Mac or in the browser workspace first.")
+                throw WorkspaceAPI.Failure.http(409, agent.hasTerminal
+                    ? "\(bot.name) is waiting at a question in its terminal. Answer it on the Mac or in the browser workspace first."
+                    : "\(bot.name) is waiting for a decision. Its session has no terminal: answer it under Approvals first.")
             }
             if agent.status?.state == "working" {
                 throw WorkspaceAPI.Failure.http(409, "\(bot.name) is still working on its last turn. Try again when it has answered.")

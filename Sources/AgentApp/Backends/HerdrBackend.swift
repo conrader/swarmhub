@@ -41,6 +41,7 @@ struct HerdrBackend: AgentBackend {
         let serverID: String
         let replyToId: Int?
         let replyToExcerpt: String?
+        var isClaudeError = false
     }
     private let accepted = LockedValue<AcceptedRun?>(nil)
     private let replyCorrelations = ReplyCorrelationBox()
@@ -417,9 +418,10 @@ struct HerdrBackend: AgentBackend {
                     if let server = backend.serverID, !reply.ids.isEmpty {
                         continuation.yield(.journal(server, reply.ids))
                     }
-                    if let server = backend.serverID, reply.replyToId != nil || reply.replyToExcerpt != nil {
+                    if let server = backend.serverID, reply.replyToId != nil || reply.replyToExcerpt != nil || reply.isClaudeError {
                         backend.replyCorrelations.set(
-                            ReplyCorrelation(serverID: server, replyToId: reply.replyToId, replyToExcerpt: reply.replyToExcerpt),
+                            ReplyCorrelation(serverID: server, replyToId: reply.replyToId, replyToExcerpt: reply.replyToExcerpt,
+                                             isClaudeError: reply.isClaudeError),
                             sessionID: sessionID
                         )
                     }

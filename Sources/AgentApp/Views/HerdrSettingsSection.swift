@@ -605,6 +605,11 @@ struct HerdrAgentControls: View {
         return terminalModelSwitchPrograms.contains(modelAgent)
     }
 
+    /// What a model change means for a session without a terminal, where no model command can be typed.
+    nonisolated static func renewNote(model: String?) -> String {
+        "\(model ?? "The new choice") is saved. This session runs without a terminal, so the change takes effect when the session renews: with your next message, once it is idle."
+    }
+
     nonisolated static func restartNote(closed: Bool, starting: Bool) -> String {
         HerdrAgentControlsBody.restartNote(closed: closed, starting: starting)
     }
@@ -723,7 +728,7 @@ private struct HerdrAgentControlsBody: View {
                     if reading?.session != nil, reading?.activeTemplate == effective?.name,
                        HerdrAgentControls.supportsLiveModelSwitch(effective?.modelAgent),
                        reading?.pendingLine != nil || reading?.running == .unknown || !note.isEmpty && reading?.confirmed != true {
-                        Button("Switch the running session now…") { Task { await switchCurrentModel() } }
+                        Button(reading?.hasTerminal == false ? "Renew the session with this model" : "Switch the running session now…") { Task { await switchCurrentModel() } }
                             .disabled(switching || store.isAnswering(bot))
                     }
                     SettingBlock(title: "New conversation", detail: GrokHandoffCopy.newConversation(bot.name, readsHistory: store.grokHandoffIsOn(for: bot))) {
@@ -876,6 +881,12 @@ private struct HerdrAgentControlsBody: View {
                     note = "Switched to \(label) in this conversation."
                 }
                 await store.refreshHerdrAgentReading(for: bot)
+            } else if !reading.hasTerminal {
+                // The next message ends the idle session, starts one on the saved choice and carries the chat over
+                // (`prepareDirectModel`). A session nobody has written to yet is replaced at once.
+                store.markModelSwitch(bot)
+                await applyChoice()
+                note = HerdrAgentControls.renewNote(model: reading.model.map(HerdrAgentReading.name))
             } else if let program = runtime.modelAgent, HerdrAgentControls.supportsTerminalModelPicker(program), let selected = reading.model {
                 let record = HerdrModelConfirmation(server: server.id, core: core, address: session.address, created: session.createdMs, id: selected.id, label: HerdrAgentReading.name(selected))
                 switchTarget = HerdrPickerTarget(record: record, agent: session, program: program)

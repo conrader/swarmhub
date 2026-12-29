@@ -566,6 +566,7 @@ extension AppStore {
         }
         if outcome.state == .finished, let herdr = activeBackend as? HerdrBackend,
            let correlation = herdr.takeReplyCorrelation(sessionID: turnSessionID(in: conversation, bot: bot)) {
+            if correlation.isClaudeError { assistant.markClaudeError() }
             if Self.applyHerdrReplyCorrelation(
                 to: firstAssistant,
                 replyToId: correlation.replyToId,

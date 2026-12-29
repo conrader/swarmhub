@@ -1393,7 +1393,9 @@ struct LineView: View, Equatable {
                             replyToHeader(quote: quoteText)
                         }
                     }
-                    if !line.text.isEmpty {
+                    if line.isClaudeError {
+                        ClaudeErrorNotice(text: line.text)
+                    } else if !line.text.isEmpty {
                         let blocks = TranscriptRenderCache.shared.renderedBlocks(lineID: line.id, text: line.text)
                         VStack(alignment: .leading, spacing: 6) {
                             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
@@ -1449,6 +1451,26 @@ struct LineView: View, Equatable {
 }
 
 /// Interactive single- or multi-choice card that locks synchronously on first tap and closes once answered.
+/// Why a Claude turn ended without an answer, in the server's masked words.
+struct ClaudeErrorNotice: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(L10n.tr("Claude Code error")).font(.subheadline.weight(.semibold))
+                Text(verbatim: text).font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 16))
+        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.red.opacity(0.35), lineWidth: 1) }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("line.claudeError")
+    }
+}
+
 struct ChoiceCardView: View {
     let choices: ChatLine.Choices
     let state: MobileStore.Chat.ChoiceState

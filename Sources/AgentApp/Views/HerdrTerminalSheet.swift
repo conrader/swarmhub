@@ -31,12 +31,14 @@ struct HerdrTerminalSheet: View {
     var target: HerdrPickerTarget? = nil
     var didConfirm: (() -> Void)? = nil
     @State private var terminal: (url: URL, token: String)?
+    /// Set when the session runs without a terminal: its activity is shown, and nothing is attached.
+    @State private var structured: StructuredSession?
     @State private var error: String?
 
     var body: some View {
         let heading = title ?? bot.name
         TerminalSheetLayout(heading: heading) {
-            if store.herdrPrompt(for: bot, in: group)?.agent == agent,
+            if structured == nil, store.herdrPrompt(for: bot, in: group)?.agent == agent,
                let fallback = store.herdrPromptAnswer(for: bot, in: group) {
                 Button(fallback.button) {
                     if !store.answerHerdrPrompt(for: bot, in: group) { error = "The external terminal could not be opened." }
@@ -49,7 +51,9 @@ struct HerdrTerminalSheet: View {
                     .font(.callout)
             }
             if let error { Text(error).foregroundStyle(AppColor.caution).textSelection(.enabled) }
-            if let terminal {
+            if let structured {
+                StructuredSessionActivity(server: store.herdrServer(for: bot), session: structured)
+            } else if let terminal {
                 TerminalSurface(url: terminal.url, token: terminal.token, agent: agent, name: heading, target: target, confirmed: {
                     guard let target else { return }
                     store.rememberModel(target.record, for: bot)
@@ -65,11 +69,17 @@ struct HerdrTerminalSheet: View {
                 if let target {
                     let workspace = try await connection.workspace()
                     let current = connection.liveAgent(named: bot.herdrAgentName, in: workspace)
+                    if let current, !current.hasTerminal { throw BackendError.unavailable(HerdrAgentControls.renewNote(model: target.record.label)) }
                     guard target.record.matches(server: server.id, core: workspace.core, agent: current?.ref),
                           workspace.templates.first(where: { $0.name == current?.template })?.modelAgent == target.program,
                           current?.status?.state != "working", current?.status?.state != "blocked" else {
                         throw BackendError.unavailable("The session changed or is busy. Try the model switch when it is ready.")
                     }
+                } else if let workspace = try? await connection.workspace(useCache: true),
+                          let session = workspace.agents.first(where: { $0.ref == agent }), !session.hasTerminal {
+                    try Task.checkCancellation()
+                    structured = StructuredSession(agent: session, core: workspace.core)
+                    return
                 }
                 let url = try await connection.connectedBaseURL().appendingPathComponent("chat-terminal")
                 try Task.checkCancellation()

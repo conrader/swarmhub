@@ -164,6 +164,11 @@ struct HerdrTurnFollower: Sendable {
     // MARK: What it means
 
     var replyIDs: [Int] { (replies + memoryProposals + emailDrafts).map(\.id).sorted() }
+    /// Nothing but the workspace's note of why the Claude turn failed was saved: the text is no answer of the bot.
+    var endedInClaudeError: Bool {
+        let replies = replies
+        return !replies.isEmpty && replies.allSatisfy(\.isClaudeError)
+    }
     var replyModel: (String, RunSummary.ModelSource)? {
         let items = replies
         guard items.contains(where: { $0.codexModel != nil }) else { return nil }

@@ -45,6 +45,8 @@ struct HerdrAgentReading: Equatable, Sendable {
     private(set) var launchedProgramName: String?
     var confirmed = false
     var autoRestartPending = false
+    /// False when the running session has no terminal to type a model command into.
+    var hasTerminal = true
     var reviewDescription: String?
 
     /// The template a bot starts from: its own, else the one chosen for new bots, else the server's first usable one.
@@ -77,6 +79,7 @@ struct HerdrAgentReading: Equatable, Sendable {
         guard let agent else { return }
         codexSessionModel = agent.codexSessionModel
         autoRestartPending = agent.autoRestartPending == true
+        hasTerminal = agent.hasTerminal
         reviewDescription = agent.reviewDescription
         self.session = agent.ref; activeTemplate = agent.template
         let session = profiles.lazy.flatMap { $0.sessions ?? [] }.first { (core == nil || $0.core == nil || core == $0.core) && $0.address == agent.address && $0.createdMs == agent.createdMs }

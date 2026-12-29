@@ -659,6 +659,10 @@ struct MessageRowView: View, @MainActor Equatable {
             }
             // Work that ended without an answer.
             if let plan = message.turnPlan { MessagePlanView(plan: plan) }
+        } else if message.isClaudeError, !message.isStreaming {
+            ClaudeErrorNotice(text: message.content.trimmingCharacters(in: .whitespacesAndNewlines))
+            // What it did before it failed.
+            ActivityRow(message: message, expanded: stepsExpanded)
         } else if showsAssistantBody {
             OrderedReply(message: message, actionTarget: actionTarget, stepsExpanded: stepsExpanded)
             // Below the answer: it arrives a moment later and must not move what is being read.
@@ -667,6 +671,31 @@ struct MessageRowView: View, @MainActor Equatable {
     }
     private var literalBody: some View {
         TranscriptRunView(run: .init(value: AttributedString(message.content), offset: 0), style: .caption)
+    }
+}
+
+/// Why a Claude turn ended without an answer, in the workspace's masked words. They are shown as they are: an error can
+/// quote a request, and nothing in it is a card or a link of the bot.
+struct ClaudeErrorNotice: View {
+    var title = "Claude Code error"
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 14)).foregroundStyle(AppColor.failure)
+                .padding(.top, 1).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.callout.weight(.semibold))
+                Text(verbatim: text).font(.callout).foregroundStyle(AppColor.secondaryText)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppColor.failure.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(AppColor.failure.opacity(0.35), lineWidth: 1) }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("message.claudeError")
     }
 }
 
