@@ -999,17 +999,20 @@ pub(crate) fn untouched_welcome(screen: &str) -> bool {
     }
     // With a long folder name the account, model and folder stand below the title instead of beside the logo.
     let mut details = if is_art(lines[title_idx].trim()) { 0 } else { 3 };
-    // A framed block is an announcement only when it ends with its dismiss hint.
-    let mut open_frame = false;
+    // A framed block is an announcement only when it uses one border glyph contiguously and ends with its dismiss hint.
+    let mut open_frame: Option<char> = None;
     for raw in &lines[title_idx + 1..prompt_idx] {
         let line = raw.trim();
-        if line.starts_with(['┃', '│']) {
+        if let Some(ch) = line.chars().next().filter(|c| matches!(c, '┃' | '│')) {
+            if open_frame.is_some_and(|prev| prev != ch) {
+                return false;
+            }
             details = 0;
-            open_frame = !is_dismiss_hint(line);
+            open_frame = if is_dismiss_hint(line) { None } else { Some(ch) };
+        } else if open_frame.is_some() {
+            return false;
         } else if line.is_empty() {
             details = 0;
-        } else if open_frame {
-            return false;
         } else if is_art(line) || crate::core::is_horizontal_rule(line) {
             details = 0;
         } else if details > 0 && !line.starts_with(['>', '❯']) {
@@ -1018,7 +1021,7 @@ pub(crate) fn untouched_welcome(screen: &str) -> bool {
             return false;
         }
     }
-    !open_frame
+    open_frame.is_none()
 }
 
 /// A line that says only that Escape closes something, so prose that mentions the key does not count.
@@ -7202,6 +7205,8 @@ How's the CLI experience so far? Help us improve:\n\
             }
             // A turn runs, a draft is in the box, or there is no box yet.
             assert!(!untouched_welcome(&screen(header, auto, "esc to cancel")));
+            assert!(!untouched_welcome(&screen(&format!("{header}\n│ hello │\n\n{NOTICE}"), auto, idle)));
+            assert!(!untouched_welcome(&screen(&format!("{header}\n┃ hello\n\n{NOTICE}"), auto, idle)));
             assert!(!untouched_welcome(&screen(&format!("{header}\n⠋ Thinking...\n"), ">", idle)));
             assert!(!untouched_welcome(&screen(header, "> my draft", idle)));
             assert!(!untouched_welcome(header));
