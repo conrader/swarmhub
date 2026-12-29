@@ -237,9 +237,10 @@ impl Workspace {
         if let Some(templates) = core_rest::templates(&self.history) {
             return Ok(templates);
         }
+        let before_hello = core_rest::of(&self.history).map(|rest| rest.hello);
         let stamp = service::templates_stamp();
         let templates = self.core.templates().await?;
-        core_rest::keep_templates(&self.history, &templates, stamp);
+        core_rest::keep_templates(&self.history, &templates, stamp, before_hello.as_ref());
         Ok(templates)
     }
 

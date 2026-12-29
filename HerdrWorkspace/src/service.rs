@@ -316,8 +316,14 @@ pub(crate) fn templates_stamp() -> String {
         .map(PathBuf::from)
         .filter(|folder| folder.is_absolute())
         .or_else(|| setting("HOME").map(|home| PathBuf::from(home).join(".config")));
-    let mut files: Vec<String> = config
-        .and_then(|config| fs::read_dir(config.join("herdr-core/templates")).ok())
+    config
+        .map(|config| templates_stamp_in(&config.join("herdr-core/templates")))
+        .unwrap_or_default()
+}
+
+fn templates_stamp_in(dir: &Path) -> String {
+    let mut files: Vec<String> = fs::read_dir(dir)
+        .ok()
         .into_iter()
         .flatten()
         .flatten()
@@ -3300,5 +3306,24 @@ mod tests {
         assert_eq!(version_of(false).as_deref(), Some("0.179.0"));
         // Next cached read must NOT revert to stale 0.177.3.
         assert_eq!(version_of(true).as_deref(), Some("0.179.0"));
+    }
+
+    #[test]
+    fn templates_stamp_changes_on_create_modify_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = templates_stamp_in(dir.path());
+        assert_eq!(empty, "");
+
+        let file = dir.path().join("claude.toml");
+        fs::write(&file, "name = \"claude\"\n").unwrap();
+        let created = templates_stamp_in(dir.path());
+        assert_ne!(created, empty);
+
+        fs::write(&file, "name = \"claude\"\ncommand = \"claude --auto\"\n").unwrap();
+        let modified = templates_stamp_in(dir.path());
+        assert_ne!(modified, created);
+
+        fs::remove_file(&file).unwrap();
+        assert_eq!(templates_stamp_in(dir.path()), empty);
     }
 }

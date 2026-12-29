@@ -58,9 +58,17 @@ struct Templates {
     stamp: String,
 }
 
-static RESTS: LazyLock<Mutex<HashMap<PathBuf, Rest>>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct Store {
+    rests: HashMap<PathBuf, Rest>,
+    /// Monotonic counter bumped whenever an entry is invalidated or replaced, preventing an in-flight `of()`
+    /// from resurrecting an entry evicted while it was querying SQLite.
+    gen: u64,
+}
 
-fn rests() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Rest>> {
+static RESTS: LazyLock<Mutex<Store>> = LazyLock::new(Default::default);
+
+fn rests() -> std::sync::MutexGuard<'static, Store> {
     RESTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -110,10 +118,16 @@ fn save(history: &History, rest: &Rest) {
 /// Core's last answer, while it still holds.
 pub(crate) fn of(history: &History) -> Option<Rest> {
     if !holder_active_for(history) {
-        rests().remove(history.file());
+        let mut store = rests();
+        if store.rests.remove(history.file()).is_some() {
+            store.gen = store.gen.wrapping_add(1);
+        }
         return None;
     }
-    let kept = rests().get(history.file()).cloned();
+    let (gen, kept) = {
+        let store = rests();
+        (store.gen, store.rests.get(history.file()).cloned())
+    };
     let rest = match kept {
         Some(rest) => rest,
         None => saved(history)?,
@@ -123,15 +137,20 @@ pub(crate) fn of(history: &History) -> Option<Rest> {
         let row = newest(&db).ok()?;
         (!launched_on_core(&db, rest.row, &rest.hello.core.id).ok()?).then_some(row)
     });
-    let mut all = rests();
+    let mut store = rests();
     match checked {
         Some(row) => {
-            let kept = all.entry(history.file().to_owned()).or_insert_with(|| rest.clone());
+            // A concurrent `met()`, `note()`, or invalidation changed state while we queried SQLite.
+            if store.gen != gen {
+                return None;
+            }
+            let kept = store.rests.entry(history.file().to_owned()).or_insert_with(|| rest.clone());
             kept.row = kept.row.max(row);
             Some(rest)
         }
         None => {
-            all.remove(history.file());
+            store.rests.remove(history.file());
+            store.gen = store.gen.wrapping_add(1);
             None
         }
     }
@@ -141,7 +160,10 @@ pub(crate) fn of(history: &History) -> Option<Rest> {
 /// `row` is the `newest_row` from before Core was asked.
 pub(crate) fn note(history: &History, hello: &Hello, agents: &[Terminal], row: i64, at: i64) {
     if !holder_active_for(history) {
-        rests().remove(history.file());
+        let mut store = rests();
+        if store.rests.remove(history.file()).is_some() {
+            store.gen = store.gen.wrapping_add(1);
+        }
         return;
     }
     if agents.iter().any(|a| !a.is_holder() && a.require_live().is_ok()) {
@@ -157,31 +179,36 @@ pub(crate) fn note(history: &History, hello: &Hello, agents: &[Terminal], row: i
     let ended: Vec<Terminal> = agents.iter().filter(|a| !a.is_holder()).cloned().collect();
     let rest = Rest { hello: hello.clone(), ended, templates: None, row };
     {
-        let mut all = rests();
+        let mut store = rests();
         // The answer that is kept already came back here: nothing new to save.
-        if let Some(kept) = all.get_mut(history.file())
+        if let Some(kept) = store.rests.get_mut(history.file())
             && kept.hello == rest.hello
         {
             kept.ended = rest.ended;
             kept.row = kept.row.max(row);
             return;
         }
-        all.insert(history.file().to_owned(), rest.clone());
+        store.rests.insert(history.file().to_owned(), rest.clone());
+        store.gen = store.gen.wrapping_add(1);
     }
     save(history, &rest);
 }
 
 /// Core answered a launch. A kept answer of another Core, or of this one before an update, is out of date.
 pub(crate) fn met(history: &History, hello: &Hello) {
-    let kept = rests().get(history.file()).cloned();
+    let kept = rests().rests.get(history.file()).cloned();
     let Some(rest) = kept.or_else(|| saved(history)) else { return };
     if rest.hello == *hello {
         return;
     }
-    rests().remove(history.file());
+    {
+        let mut store = rests();
+        store.rests.remove(history.file());
+        store.gen = store.gen.wrapping_add(1);
+    }
     if rest.hello.core.id == hello.core.id {
-        // It is checked against the journal when it is read again.
-        save(history, &Rest { hello: hello.clone(), templates: None, ..rest });
+        // An in-place Core upgrade/restart clears cached templates and stale ended terminals.
+        save(history, &Rest { hello: hello.clone(), ended: Vec::new(), templates: None, ..rest });
     } else if let Ok(db) = history.db() {
         let _ = db.execute("DELETE FROM bot_state WHERE key=?1", [SAVED]);
     }
@@ -193,14 +220,20 @@ pub(crate) fn templates(history: &History) -> Option<Vec<Template>> {
     (kept.stamp == crate::service::templates_stamp()).then_some(kept.list)
 }
 
-/// Keeps the templates Core listed. `stamp` is `service::templates_stamp` from before it was asked.
-pub(crate) fn keep_templates(history: &History, list: &[Template], stamp: String) {
-    if of(history).is_none() {
+/// Keeps the templates Core listed. `stamp` is `service::templates_stamp` from before it was asked, and
+/// `expected_hello` is the resting `Hello` observed before the RPC so an in-place Core upgrade cannot attach
+/// pre-upgrade templates to the new Core.
+pub(crate) fn keep_templates(history: &History, list: &[Template], stamp: String, expected_hello: Option<&Hello>) {
+    let Some(expected) = expected_hello else { return };
+    if of(history).is_none_or(|rest| rest.hello != *expected) {
         return;
     }
     let rest = {
-        let mut all = rests();
-        let Some(kept) = all.get_mut(history.file()) else { return };
+        let mut store = rests();
+        let Some(kept) = store.rests.get_mut(history.file()) else { return };
+        if kept.hello != *expected {
+            return;
+        }
         kept.templates = Some(Templates { list: list.to_vec(), stamp });
         kept.clone()
     };
@@ -210,7 +243,9 @@ pub(crate) fn keep_templates(history: &History, list: &[Template], stamp: String
 /// Forgets what is only in memory, as a restart of the workspace does.
 #[cfg(test)]
 pub(crate) fn restart(history: &History) {
-    rests().remove(history.file());
+    let mut store = rests();
+    store.rests.remove(history.file());
+    store.gen = store.gen.wrapping_add(1);
 }
 
 #[cfg(test)]
@@ -315,7 +350,7 @@ mod tests {
             "name": "fixture", "description": "test", "error": null, "command": "/bin/fixture --run",
         })).unwrap();
         note(&history, &hello("1", "core"), &[ended], newest_row(&history).unwrap(), now_ms);
-        keep_templates(&history, &[template], crate::service::templates_stamp());
+        keep_templates(&history, &[template], crate::service::templates_stamp(), Some(&hello("1", "core")));
 
         restart(&history);
         let rest = of(&history).unwrap();
@@ -325,9 +360,18 @@ mod tests {
         assert_eq!(templates(&history).unwrap()[0].command, "/bin/fixture --run");
 
         // Templates read before a template file changed are not used.
-        keep_templates(&history, &[], "earlier".into());
+        keep_templates(&history, &[], "earlier".into(), Some(&hello("1", "core")));
         assert!(templates(&history).is_none());
         assert!(of(&history).is_some());
+
+        // Templates bound to an older Hello are ignored after an in-place upgrade.
+        met(&history, &hello("2", "core"));
+        restart(&history);
+        let upgraded = of(&history).unwrap();
+        assert_eq!(upgraded.hello.version, "2");
+        assert!(upgraded.ended.is_empty());
+        keep_templates(&history, &[], crate::service::templates_stamp(), Some(&hello("1", "core")));
+        assert!(templates(&history).is_none());
 
         // A launch voids the answer, also a saved one, until it is known to be in the holder.
         launch("second", now_ms);
@@ -337,10 +381,7 @@ mod tests {
         in_holder("second");
         assert!(of(&history).is_some());
 
-        // An updated Core keeps its id. Another Core does not have the answer of this one.
-        met(&history, &hello("2", "core"));
-        restart(&history);
-        assert_eq!(of(&history).unwrap().hello.version, "2");
+        // Another Core does not have the answer of this one.
         met(&history, &hello("2", "other"));
         assert!(of(&history).is_none());
         restart(&history);

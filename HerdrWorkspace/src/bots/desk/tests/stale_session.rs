@@ -1063,7 +1063,10 @@ async fn load_roster(w: &Workspace) -> Value {
     let mut counts = None;
     for _ in 0..20 {
         // It gives up after a short time, which a busy computer can need for the holder's answer.
-        counts = counts.or(crate::active_counts_fast(w).await);
+        if let Some(found) = crate::active_counts_fast(w).await {
+            counts = Some(found);
+            break;
+        }
     }
     assert!(counts.is_some());
     let mut roster = Value::Null;
