@@ -410,7 +410,10 @@ impl Cards {
                     .query_map(params![before, FORMAT, LOOK], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
                 let mut asked = None;
-                for &id in ids.iter().filter(|id| !skipped.contains(*id)) {
+                for &id in &ids {
+                    if skipped.contains(&id) {
+                        continue;
+                    }
                     asked = prepare(db, id)?;
                     if asked.is_some() {
                         break;
@@ -487,7 +490,7 @@ impl Cards {
 /// `false`: the episode changed while its card was written. It is looked at again once its new text is embedded.
 fn store(history: &History, asked: &Asked, model: &str, card: &str) -> Result<bool, String> {
     let failed = |e: rusqlite::Error| format!("storing a card failed: {e}");
-    let mut db = history.db().map_err(|e| format!("could not open the database for a card: {e}"))?;
+    let mut db = history.db().map_err(|_| "could not open the database for a card".to_owned())?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(failed)?;
     let same: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_episodes

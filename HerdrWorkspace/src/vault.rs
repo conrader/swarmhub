@@ -919,7 +919,7 @@ async fn recover_session(State(w): State<Workspace>, body: Result<Json<Recovery>
     // A helper that the holder did not list can still be working for this session.
     if !holder_listed { return Err(conflict()); }
     {
-        let db = w.history.reader()?;
+        let db = w.history.reader().map_err(StoreError::from)?;
         if has_live_helper_for_parent(&db, &body.core, &body.target.address, body.target.created_ms, &agents)
             .map_err(StoreError::from)?
         {

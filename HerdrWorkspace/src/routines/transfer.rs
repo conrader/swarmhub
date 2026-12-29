@@ -36,7 +36,7 @@ pub(crate) async fn handle(State(w): State<Workspace>, Path(token): Path<String>
             w.bound_core(&target.address, target.created_ms).await?,
         _ => {
             let receipt_target: Option<(String, u64)> = {
-                let db = w.history.reader()?;
+                let db = w.history.reader().map_err(StoreError::from)?;
                 db.query_row(
                     "SELECT r.address, r.created_ms FROM routine_transfers t JOIN routines r ON r.id=t.routine WHERE t.token=?1",
                     [&token],
