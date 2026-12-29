@@ -626,7 +626,7 @@ mod tests {
         let Err(SendError::Core(error)) = send_file(&desk, &desk.on_holder).await else {
             panic!("a holder session cannot take a group message");
         };
-        assert!(matches!(error, Failure::Missing));
+        assert!(matches!(error, Failure::Input(HOLDER_MEMBER)));
         assert!(matches!(delivery_failure(&error).0, crate::history::State::NotSent));
         assert!(desk.puts.lock().unwrap().is_empty());
 
