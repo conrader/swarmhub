@@ -3252,13 +3252,14 @@ impl TaskStatus {
             if let Some(agent) = known {
                 self.observe(&w, &agent);
             } else if probe {
-                // Core reads are off the dispatch path. Never infer activity
+                // Core and holder reads are off the dispatch path. Never infer activity
                 // from an old session_active_task pointer alone.
                 let _ = tokio::time::timeout_at(arrival + Duration::from_secs(1), async {
-                    let (hello, agents) =
-                        tokio::try_join!(w.core.identify(), w.core.agents()).ok()?;
+                    let bot = bots::one(&*w.history.reader().ok()?, &self.bot).ok()??;
+                    let bots::desk::Sessions { core_id, agents, .. } =
+                        bots::desk::sessions_of(&w, &bot).await.ok()?;
                     if let bots::desk::CompletionLaunch::Current(i) =
-                        bots::desk::completion_launch(&w, &hello.core.id, &agents, &self.bot)
+                        bots::desk::completion_launch(&w, &core_id, &agents, &self.bot)
                             .ok()?
                     {
                         self.busy |= active(&agents[i]);

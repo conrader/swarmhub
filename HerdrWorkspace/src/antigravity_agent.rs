@@ -2551,11 +2551,10 @@ pub(crate) fn start_quota_probe(workspace: crate::Workspace) {
 }
 
 async fn probe_all_accounts(workspace: &crate::Workspace) {
-    let Ok(hello) = workspace.core.identify().await else {
+    let Ok(core) = workspace.core_id().await else {
         return;
     };
     let journal = workspace.history.file().to_path_buf();
-    let core = hello.core.id;
     let _ = tokio::task::spawn_blocking(move || {
         let now_ms = history::now();
         if let Ok(real_home) = crate::ai_accounts::agy_real_home()

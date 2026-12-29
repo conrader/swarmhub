@@ -851,6 +851,58 @@ pub(crate) fn reconcile_terminals(history: &History, agents: &mut [Terminal]) {
     }
 }
 
+/// `reconcile_terminals` for the holder's sessions alone. The holder reports no status of its own; Core does, so a
+/// session in Core keeps the status it was listed with.
+pub(crate) fn reconcile_holder(history: &History, agents: &mut [Terminal]) {
+    for agent in agents.iter_mut().filter(|agent| agent.is_holder()) {
+        *agent = reconcile_terminal(history, agent.clone());
+    }
+}
+
+impl Direct<'_> {
+    /// Adds a note of the workspace itself to the turn that runs now. It is no message: nothing is written to the
+    /// journal, so it is not in the chat and no reply is matched to it. ACP takes nothing during a turn. A wrapper
+    /// from before this command answers that it did not take it.
+    pub(crate) async fn nudge(&self, a: &Terminal, text: &str) -> Result<(), Failure> {
+        if self.protocol == Protocol::Acp {
+            return Err(Failure::Rejected("acp_no_steer".into(), "ACP cannot steer mid-turn.".into()));
+        }
+        if a.launch_key() != Some(self.key.as_str()) {
+            return Err(Failure::Missing);
+        }
+        a.require_live()?;
+        crate::person_profile::validate_prompt(text)?;
+        let not_working = || Failure::Rejected("not_working".into(), "No turn of this session took the note.".into());
+        let (endpoint, session) = self.endpoint(a).map_err(|_| Failure::Unreachable)?;
+        private_socket(Path::new(&endpoint)).map_err(|_| Failure::Unreachable)?;
+        let target: Option<String> = self
+            .history
+            .reader()
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT active_logical FROM structured_launches WHERE launch_key=?1",
+                    [&self.key],
+                    |r| r.get(0),
+                )
+            })
+            .map_err(|_| Failure::Unreachable)?;
+        let target = target.ok_or_else(not_working)?;
+        let frame = json!({"op":"nudge","session":session,"target":target,"text":text});
+        let result = timeout(CALL_TIMEOUT, async {
+            let mut stream = UnixStream::connect(&endpoint).await?;
+            stream.write_all(format!("{frame}\n").as_bytes()).await?;
+            stream.read_u8().await
+        })
+        .await;
+        match result {
+            Ok(Ok(1)) => Ok(()),
+            Ok(Ok(0)) => Err(not_working()),
+            Ok(Ok(STEER_REFUSED)) => Err(Failure::Input("The provider rejected the steer.")),
+            _ => Err(Failure::Uncertain),
+        }
+    }
+}
+
 impl TurnTransport for Direct<'_> {
     async fn submit(
         &self,
@@ -2743,6 +2795,8 @@ async fn run(
     // A turn may finish before the steer RPC. Keep its original turn ID
     // until the response or the end of the caller's response window.
     let mut steer_deadline = None;
+    // The newest `Direct::nudge`, with the turn it was sent into. An older one that got no answer is given up.
+    let mut nudge: Option<(u64, UnixStream, String)> = None;
     let mut cancel: Option<(u64, UnixStream)> = None;
     let mut read_deadline = None;
     let mut acp_probe_deadline: Option<Instant> = None;
@@ -2840,6 +2894,14 @@ async fn run(
                         steer=Some((pending,turn));
                         steer_deadline=Some(Instant::now()+CALL_TIMEOUT);
                     }
+                    Some("nudge") if p == Protocol::Codex && cancel.is_none() && f["text"].is_string()
+                        && active.as_ref().is_some_and(|t|
+                            f["target"] == t.receipt.logical && t.client.is_none() && t.receipt.turn.is_some()) =>
+                    {
+                        let turn = active.as_ref().and_then(|t| t.receipt.turn.clone()).ok_or_else(invalid)?;
+                        wire.write_frame(json!({"id":seq,"method":"turn/steer","params":{"threadId":session,"expectedTurnId":turn,"input":[{"type":"text","text":f["text"]}]}})).await?;
+                        nudge = Some((seq, client, turn));
+                    }
                     Some("submit") if !f["guard"].is_null() && f["guard"] != "working" && active.is_some() => {
                         let _ = client.write_u8(STATUS_MISMATCH).await;
                     }
@@ -2935,6 +2997,16 @@ async fn run(
                         }
                         continue;
                     }
+                }
+                if nudge.as_ref().is_some_and(|(id, ..)| f["id"] == *id)
+                    && let Some((_, mut c, turn)) = nudge.take()
+                {
+                    if f.get("error").is_some() {
+                        let _ = c.write_u8(STEER_REFUSED).await;
+                    } else if f["result"]["turnId"] == turn.as_str() {
+                        let _ = c.write_u8(1).await;
+                    }
+                    continue;
                 }
                 if let Some((request,turn))=steer.as_mut() && f["id"]==request.id{
                     if f.get("error").is_some() {
@@ -3162,6 +3234,31 @@ mod tests {
                 assert!(frames.is_empty());
             }).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_nudge_reaches_the_running_turn_and_leaves_no_delivery() {
+        with_writer(Protocol::Codex, async |d, a, mut frames, replies| {
+            assert!(matches!(d.nudge(a, "early").await, Err(Failure::Rejected(kind, _)) if kind == "not_working"));
+            start_codex(&d, a, &mut frames, &replies).await;
+            let attempts = || -> i64 {
+                d.history.db().unwrap().query_row("SELECT count(*) FROM dispatch_attempts", [], |r| r.get(0)).unwrap()
+            };
+            let before = attempts();
+            for (id, reply, taken) in [
+                (4, json!({"id":4,"result":{"turnId":"t"}}), true),
+                (5, json!({"id":5,"error":{"code":-32600,"message":"no"}}), false),
+            ] {
+                let provider = async {
+                    assert_eq!(frames.recv().await.unwrap(), json!({"id":id,"method":"turn/steer","params":{
+                        "threadId":"root","expectedTurnId":"t","input":[{"type":"text","text":"Wrap up."}]}}));
+                    replies.send(reply).await.unwrap();
+                };
+                assert_eq!(tokio::join!(d.nudge(a, "Wrap up."), provider).0.is_ok(), taken);
+            }
+            assert_eq!(attempts(), before, "a nudge is no delivery");
+            assert!(d.busy(a).unwrap(), "the turn goes on");
+        }).await;
     }
 
     #[tokio::test]

@@ -924,3 +924,202 @@ async fn a_completion_goes_to_a_holder_session_through_its_transport_without_cor
     assert_eq!((state.as_str(), blocker.as_deref()), ("pending", Some(Blocker::Changed.text())));
     assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
 }
+
+/// Long enough after the launches of the fixture that Core lists them or they failed.
+fn later() -> i64 {
+    now() + 10 * 60_000
+}
+
+impl Desk {
+    /// The desk has looked at all sessions once and found none in Core. Then Core goes away.
+    async fn all_in_holder(&mut self, seen: &mut Seen) -> Arc<AtomicUsize> {
+        watch_at(&self.w, seen, later()).await;
+        self.without_core()
+    }
+
+    /// A check-in runs in the old session over `protocol`, and a person has waited behind it. Returns the commands
+    /// its transport gets, each of which it takes, and the check-in's task.
+    fn person_waits_behind_a_checkin(&mut self, protocol: Protocol) -> (Arc<Mutex<Vec<Value>>>, i64) {
+        let endpoint = self.endpoint.as_ref().unwrap().with_file_name("guard");
+        let turns = bind_private_socket(&endpoint).unwrap();
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let got = frames.clone();
+        self.tasks.push(tokio::spawn(async move {
+            while let Ok((stream, _)) = turns.accept().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                let _ = stream.read_line(&mut line).await;
+                if line.is_empty() {
+                    continue;
+                }
+                got.lock().unwrap().push(serde_json::from_str(&line).unwrap());
+                let _ = stream.write_u8(1).await;
+            }
+        }));
+        let db = self.history.db().unwrap();
+        let (address, created) = (&self.old.address, self.old.created_ms);
+        db.execute(
+            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES('core',?1,?2,?3,'task','sent','Daily check-in',?4)",
+            params![address, created, self.bot.agent_name, now()],
+        ).unwrap();
+        let checkin = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO bot_outbox(bot,cause,text,state,task,created_ms,give_up_ms)
+             VALUES(?1,'checkin','Daily check-in','typed',?2,?3,?3+9999999)",
+            params![self.bot.id, checkin, now()],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+             VALUES('core',?1,?2,?3,'task','pending','Are you there?',?4,'user')",
+            params![address, created, self.bot.agent_name, now()],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms,preempt_after_ms)
+             VALUES(?1,'core',?2,?3,?4,'Are you there?',?5,?5)",
+            params![self.bot.id, address, created, db.last_insert_rowid(), now() - 60_000],
+        ).unwrap();
+        db.execute(
+            "UPDATE structured_launches SET turn_transport=?2,endpoint=?3,active_logical=?4 WHERE launch_key=?1",
+            params![self.old_key, protocol.name(), endpoint.to_str().unwrap(), format!("task:{checkin}")],
+        ).unwrap();
+        (frames, checkin)
+    }
+
+    /// A helper of the bot's session that runs in the holder.
+    async fn holder_helper(&self) {
+        self.history.db().unwrap().execute_batch(&format!(
+            "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES('helper-launch','core','t9',42,'helper','task','sent','work',{});
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+             VALUES(last_insert_rowid(),'{}','sub','easy','claude','default');", now(), self.old_key,
+        )).unwrap();
+        let started = self.holder.as_ref().unwrap()
+            .spawn_direct("helper".into(), "helper-launch".into(), "/bin/sh".into(), vec!["-c".into(), "sleep 120".into()],
+                None, BTreeMap::new(), SessionMode::Pipe, BTreeMap::new())
+            .await
+            .unwrap();
+        self.history.db().unwrap().execute(
+            "UPDATE journal SET address=?1,created_ms=?2 WHERE launch_key='helper-launch'",
+            params![started.address, started.created_ms],
+        ).unwrap();
+    }
+
+    async fn helpers(&self) -> Vec<Value> {
+        let parent = crate::helpers::ParentRef { address: self.old.address.clone(), created_ms: self.old.created_ms };
+        let listing = crate::helpers::listing(&self.w, "core".into(), &self.old_key, parent, true).await;
+        let Ok(listing) = listing else { panic!("the helpers could not be listed") };
+        serde_json::to_value(listing).unwrap()["helpers"].as_array().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn the_watch_leaves_core_alone_while_every_session_runs_in_the_holder() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    let mut seen = Seen::default();
+    let calls = d.all_in_holder(&mut seen).await;
+    for _ in 0..4 {
+        watch_at(&d.w, &mut seen, later()).await;
+    }
+    assert_eq!(d.w.core_id().await.unwrap(), "core");
+    let agents = d.w.agents().await.unwrap();
+    assert!(agents.iter().any(|agent| agent.address == d.old.address));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+
+    // A launch that may have gone to Core: it is asked again at once.
+    d.history.db().unwrap().execute(
+        "INSERT INTO journal(launch_key,core_id,agent,kind,state,text,at_ms)
+         VALUES('typed-launch','core','typed','task','pending','work',?1)", [now()],
+    ).unwrap();
+    assert!(d.w.agents().await.is_err());
+    assert!(d.w.core_id().await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn the_watch_keeps_asking_core_while_a_session_runs_there_or_a_launch_is_fresh() {
+    let d = desk(Wrapper::Refuses, false).await;
+    // The main bot's launch is only a moment old, so it may still come up in Core.
+    watch_at(&d.w, &mut Seen::default(), now()).await;
+    assert!(crate::core_rest::of(&d.history).is_none());
+    // Its session runs in Core.
+    d.terminals.lock().unwrap().push(json!({
+        "address": "t1", "created_ms": 42, "name": "chief", "state": "live", "template": OLD, "turn": 1,
+        "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": d.chief_key},
+        "status": {"state": "idle", "app": "antigravity", "msg": ""}, "test_screen": BOX,
+    }));
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    assert!(crate::core_rest::of(&d.history).is_none());
+    // A workspace whose bots all run in Core never stops asking it.
+    let legacy = core_desk(json!(BOX)).await;
+    legacy.terminals.lock().unwrap().clear();
+    watch_at(&legacy.w, &mut Seen::default(), later()).await;
+    assert!(crate::core_rest::of(&legacy.history).is_none());
+}
+
+#[tokio::test]
+async fn a_waiting_person_gets_a_note_into_a_background_turn_in_the_holder() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    let calls = d.without_core();
+    let (frames, checkin) = d.person_waits_behind_a_checkin(Protocol::Codex);
+    use crate::bots::turn_guard::preempt_background_turn_if_working as preempt;
+    assert!(preempt(&d.w, "core", &d.old).await);
+    assert!(!preempt(&d.w, "core", &d.old).await, "once for each turn");
+    let frames = frames.lock().unwrap().clone();
+    assert_eq!(frames.len(), 1);
+    assert_eq!((&frames[0]["op"], &frames[0]["target"]), (&json!("nudge"), &json!(format!("task:{checkin}"))));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_background_turn_that_takes_no_note_is_stopped_for_a_waiting_person() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    let calls = d.without_core();
+    let (frames, checkin) = d.person_waits_behind_a_checkin(Protocol::Acp);
+    use crate::bots::turn_guard::{nudge_human_turn_if_working, preempt_background_turn_if_working as preempt};
+    assert!(!nudge_human_turn_if_working(&d.w, "core", &d.bot.id, &d.old).await);
+    assert!(preempt(&d.w, "core", &d.old).await);
+    for _ in 0..100 {
+        if !frames.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let frames = frames.lock().unwrap().clone();
+    assert_eq!(frames.len(), 1);
+    assert_eq!((&frames[0]["op"], &frames[0]["target"]), (&json!("interrupt"), &json!(format!("task:{checkin}"))));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn nobody_looks_for_a_dialog_in_a_holder_session() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    // Without its transport nothing but the backend tells that the session has no screen.
+    d.history.db().unwrap().execute("DELETE FROM structured_launches", []).unwrap();
+    let calls = d.without_core();
+    let mut agent = d.old.clone();
+    agent.status = Some(crate::core::Status { state: "blocked".into(), ..Default::default() });
+    crate::bots::dialogs::refresh(&d.w, &[agent], now()).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn helpers_in_the_holder_are_listed_and_kept_without_core() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    d.holder_helper().await;
+    let calls = d.all_in_holder(&mut Seen::default()).await;
+    let helpers = d.helpers().await;
+    assert_eq!(helpers.len(), 1);
+    assert_eq!(helpers[0]["name"], "sub");
+    crate::helpers::stop_answered(&d.w).await;
+    assert_eq!(d.helpers().await.len(), 1, "it has not answered yet");
+
+    // The holder does not list its sessions. Nothing shows that the helper ended.
+    d.relay_holder(&[true; 3]);
+    crate::helpers::stop_answered(&d.w).await;
+    assert_eq!(d.helpers().await.len(), 1);
+    let saved: i64 = d.history.db().unwrap()
+        .query_row("SELECT count(*) FROM journal WHERE reply_for='helper-launch'", [], |r| r.get(0)).unwrap();
+    assert_eq!(saved, 0, "no answer is saved for a helper that may run");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}

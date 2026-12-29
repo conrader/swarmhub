@@ -524,6 +524,8 @@ pub(crate) async fn refresh(w: &Workspace, agents: &[Terminal], at: i64) {
             let signs_in = agent.status.as_ref().and_then(|status| status.kind.as_deref()) == Some("auth");
             !signs_in
                 && (state == "blocked" || known.contains(key) || own.contains(key) || (helpers.contains(key) && agent.at_rest()))
+                // Nor has a session in the holder: what it printed can quote a dialog of another program.
+                && !agent.is_holder()
                 // A structured session has no screen to read: its questions are approvals.
                 && !matches!(crate::dispatch::structured::route(&w.history, agent, None), Ok(Some(_)))
         })
@@ -619,7 +621,7 @@ fn owns(db: &Connection, caller: &str, open: &Open) -> rusqlite::Result<bool> {
 
 /// `helper prompts`: the open dialogs of the caller's own helpers.
 pub(crate) async fn list_for(w: &Workspace, caller: &str) -> Result<String, String> {
-    let agents = w.core.agents().await.map_err(|_| "Herdr Core did not answer. Try again.")?;
+    let agents = w.agents().await.map_err(|_| "Herdr Core did not answer. Try again.")?;
     let at = now();
     refresh(w, &agents, at).await;
     let broken = |_| "The workspace could not use its saved history.".to_owned();
@@ -739,8 +741,9 @@ pub(crate) async fn choose(w: &Workspace, id: i64, wanted: &str, reason: Option<
         let screen = w.core.dialog_screen(agent).await.ok()?;
         Some(screen.and_then(|screen| parse(&screen, &w.drafts.open_commands(&open.launch))))
     };
-    let agent = match w.core.agent(&open.address, open.created_ms as u64).await {
-        Ok(agent) if agent.launch_key() == Some(open.launch.as_str()) && agent.require_live().is_ok() => agent,
+    let agent = match w.agent(&open.address, open.created_ms as u64).await {
+        // A holder session has no screen to compare and no keys to press.
+        Ok(agent) if !agent.is_holder() && agent.launch_key() == Some(open.launch.as_str()) && agent.require_live().is_ok() => agent,
         _ => {
             finish("changed", "The session was gone. Nothing was pressed.");
             return Err(GONE.into());
@@ -860,7 +863,7 @@ pub(crate) fn routes() -> Router<Workspace> {
 
 async fn list(State(w): State<Workspace>) -> Response {
     let at = now();
-    if let Ok(agents) = w.core.agents().await {
+    if let Ok(agents) = w.agents().await {
         refresh(&w, &agents, at).await;
     }
     match w.history.reader().map(|db| cards(&db, at)) {

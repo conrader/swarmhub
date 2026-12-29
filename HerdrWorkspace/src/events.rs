@@ -81,8 +81,12 @@ async fn follow(
     let permit = OPEN.try_acquire().map_err(|_| {
         ApiError::TooMany("Too many live connections are open. Close one, or read the session with the history routes.")
     })?;
-    let hello = w.core.identify().await?;
-    let agent = w.core.agent(&address, created).await?;
+    let hello = if crate::sessions::is_holder_session(&w.history, &address, created).await {
+        core::Hello::recorded(w.session_core_id(&address, created).await?)
+    } else {
+        w.core.identify().await?
+    };
+    let agent = w.agent(&address, created).await?;
     // Fast read-only check via `reader()`: when the launch is already recovered and linked
     // (the 99.9% hot path), skip the global SQLite writer mutex completely. If recovery or
     // linking is actually needed, run it in the background so SSE headers flush immediately.
@@ -567,7 +571,11 @@ impl Stream {
 
     /// Sends the agent when its state or status changed. `false` once its program has ended.
     async fn agent(&mut self) -> Result<bool, Over> {
-        let agent = match self.w.core.agent(&self.address, self.created).await {
+        let agent = match self.w.agent(&self.address, self.created).await {
+            // The holder reports no status. The session's transport knows whether a turn runs.
+            Ok(agent) if agent.is_holder() => {
+                crate::dispatch::structured::reconcile_terminal(&self.w.history, agent)
+            }
             Ok(agent) => agent,
             Err(Failure::Missing) => return self.end("gone").await.map(|()| false),
             Err(Failure::Rejected(kind, _)) if kind == "not_found" => {

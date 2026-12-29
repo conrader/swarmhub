@@ -2052,6 +2052,12 @@ unanswered calls count too. The numbers are kept in memory, so a restart of the
 server starts them again: a soak of seven days without Core calls has passed
 only when `total` is 0 and `since_ms` is at least seven days ago.
 
+In a workspace with holder sessions the watch asks Core after a start until it
+has listed no running session and no launch that may have gone there is less
+than five minutes old. From then on it does not ask Core for its sessions until
+the journal shows such a launch. So `total` is not 0 after a start; `last_ms`
+shows when the calls stopped.
+
 Keep live canaries disabled until independent installed-provider checks cover
 model and hook support, approval behavior, context, files, usage, helpers and
 interrupts. Disposable wire fixtures do not certify a particular CLI build.

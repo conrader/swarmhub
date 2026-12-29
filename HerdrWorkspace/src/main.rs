@@ -30,6 +30,7 @@ mod bots;
 mod browser_box;
 mod codex_agent;
 mod core;
+mod core_rest;
 mod desktop;
 mod dispatch;
 mod drive_access;
@@ -196,10 +197,13 @@ impl Workspace {
     /// `agents`, and whether the holder listed its sessions too. After `false` a holder session that is missing
     /// from the list can still run.
     pub(crate) async fn listed_agents(&self) -> Result<(Vec<core::Terminal>, bool), Failure> {
-        let mut agents = self.core.agents().await?;
         if !sessions::holder::holder_active_for(&self.history) {
-            return Ok((agents, true));
+            return Ok((self.core.agents().await?, true));
         }
+        let mut agents = match core_rest::of(&self.history) {
+            Some(rest) => rest.ended,
+            None => self.core.agents().await?,
+        };
         let Ok(Ok(holder_agents)) = tokio::time::timeout(
             HOLDER_LOOKUP_TIMEOUT,
             sessions::holder_for(&self.history).list(),
@@ -217,6 +221,51 @@ impl Workspace {
             }
         }
         Ok((agents, true))
+    }
+
+    /// Core's id. Core is not asked while no session runs in it (`core_rest`).
+    pub(crate) async fn core_id(&self) -> Result<String, Failure> {
+        Ok(self.core_id_and_events().await?.0)
+    }
+
+    /// `core_id`, and whether Core reports the events of its sessions. While none runs in it, it has none to report.
+    pub(crate) async fn core_id_and_events(&self) -> Result<(String, bool), Failure> {
+        if let Some(rest) = core_rest::of(&self.history) {
+            return Ok((rest.core_id, false));
+        }
+        let hello = self.core.identify().await?;
+        let events = hello.supports("events.subscribe");
+        Ok((hello.core.id, events))
+    }
+
+    /// The Core id that the launch with this key is recorded under. A launch in the holder keeps the one it was
+    /// recorded with, so Core is not asked. Any other launch belongs to the Core that runs now.
+    pub(crate) async fn launch_core_id(&self, key: &str) -> Result<String, Failure> {
+        match self.holder_launch_core_id("s.launch_key=?1 AND ?2 IS NULL", key, None) {
+            Some(id) => Ok(id),
+            None => self.core_id().await,
+        }
+    }
+
+    /// `launch_core_id` for a session by its address and start time.
+    pub(crate) async fn session_core_id(&self, address: &str, created: u64) -> Result<String, Failure> {
+        match self.holder_launch_core_id("s.address=?1 AND s.created_ms=?2", address, Some(created)) {
+            Some(id) => Ok(id),
+            None => self.core_id().await,
+        }
+    }
+
+    fn holder_launch_core_id(&self, which: &str, id: &str, created: Option<u64>) -> Option<String> {
+        let db = self.history.reader().ok()?;
+        db.query_row(
+            &format!(
+                "SELECT j.core_id FROM session_launches s JOIN journal j ON j.launch_key=s.launch_key
+                 WHERE s.backend='holder' AND {which} AND j.core_id!='' LIMIT 1"
+            ),
+            rusqlite::params![id, created],
+            |row| row.get(0),
+        )
+        .ok()
     }
 
     /// False when this workspace has holder sessions and the holder does not list them, so that a session

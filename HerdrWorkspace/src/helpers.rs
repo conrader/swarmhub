@@ -378,20 +378,26 @@ pub(crate) fn start_serving(w: Workspace) {
 /// Stops each helper whose time is up under the policy: it answered a while ago and is idle, or it has gone too
 /// long without answering. It goes by the saved tasks and replies and Core's terminal list alone, so a workspace
 /// restart changes nothing.
+///
+/// A helper in the holder is looked up and ended there. While the holder does not list its sessions, its helpers
+/// count as running wherever a missing one would count as ended.
 pub(crate) async fn stop_answered(w: &Workspace) {
     if !record::any(&w.history).unwrap_or(false) {
         return;
     }
-    let Ok(hello) = w.core.identify().await else {
+    let Ok(core_id) = w.core_id().await else {
         return;
     };
     let followups = crate::bots::helper_followups::pending(&w.history).unwrap_or_default();
     let todos = w.history.db().ok()
-        .and_then(|db| crate::bots::todos::helper_todo_candidates(&db, &hello.core.id).ok())
+        .and_then(|db| crate::bots::todos::helper_todo_candidates(&db, &core_id).ok())
         .unwrap_or_default();
-    let open_metrics = crate::session_metrics::open_helper_candidates(&w.history, &hello.core.id)
+    let open_metrics = crate::session_metrics::open_helper_candidates(&w.history, &core_id)
         .unwrap_or_default();
-    let Ok(agents) = w.core.agents().await else {
+    let Ok((agents, holder_listed)) = sessions(w).await else {
+        return;
+    };
+    let Ok(maybe_running) = with_unlisted(&w.history, &agents, holder_listed) else {
         return;
     };
     let answered = Policy::delays(w.history.file()).0;
@@ -400,7 +406,7 @@ pub(crate) async fn stop_answered(w: &Workspace) {
         crate::history::now()
             .saturating_sub(i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX))
     };
-    match record::ended_unanswered(&w.history, &hello.core.id, &agents) {
+    match record::ended_unanswered(&w.history, &core_id, &maybe_running) {
         Ok(ended) => {
             for (helper, task) in ended {
                 save_closed_output(w, helper, task).await;
@@ -414,21 +420,21 @@ pub(crate) async fn stop_answered(w: &Workspace) {
         let _ = crate::bots::todos::reconcile_gone_helpers(
             &db,
             todos,
-            &agents,
+            &maybe_running,
             crate::history::now(),
         );
     }
-    if let Err(error) = crate::bots::helper_followups::check(&w.history, &hello.core.id, &agents, followups) {
+    if let Err(error) = crate::bots::helper_followups::check(&w.history, &core_id, &maybe_running, followups) {
         eprintln!("Could not queue a helper follow-up: {error:?}");
     }
-    spawn_chained_reviews(w, &hello.core.id, &agents).await;
-    if let Err(error) = crate::session_metrics::close_ended_helpers(&w.history, &agents, &w.drafts, open_metrics) {
+    spawn_chained_reviews(w, &core_id, &maybe_running).await;
+    if let Err(error) = crate::session_metrics::close_ended_helpers(&w.history, &maybe_running, &w.drafts, open_metrics) {
         eprintln!("Could not record how long a helper ran: {error:?}");
     }
-    let hard_stopped = enforce_antigravity_budgets(w, &hello.core.id, &agents).await;
+    let hard_stopped = enforce_antigravity_budgets(w, &core_id, &agents).await;
     let Ok(due) = record::overdue(
         &w.history,
-        &hello.core.id,
+        &core_id,
         &agents,
         &w.drafts,
         before(answered),
@@ -446,14 +452,58 @@ pub(crate) async fn stop_answered(w: &Workspace) {
         }
         if let Some((task, hard)) = item.unanswered_task {
             save_last_output(w, item.terminal, task, if hard { unanswered_hard } else { unanswered }).await;
-        } else if item.antigravity && !item.past_unanswered_limit {
+        } else if item.antigravity && !item.past_unanswered_limit && !item.terminal.is_holder() {
+            // Only a screen in Core shows this footer. In the holder the transport says whether a turn runs.
             match w.core.output(item.terminal).await {
                 Ok(screen) if !crate::antigravity_agent::has_running_tasks_footer(&screen.text) => {}
                 Ok(_) | Err(_) => continue,
             }
         }
-        let _ = w.core.end(item.terminal).await;
+        let _ = w.end_agent(item.terminal).await;
     }
+}
+
+/// The sessions helpers are looked up in, and whether the holder listed its own. The transport of a holder session
+/// says whether it works.
+async fn sessions(w: &Workspace) -> Result<(Vec<Terminal>, bool), Failure> {
+    let (mut agents, holder_listed) = w.listed_agents().await?;
+    crate::dispatch::structured::reconcile_holder(&w.history, &mut agents);
+    Ok((agents, holder_listed))
+}
+
+/// `agents` for a check that takes a missing helper for an ended one. While the holder does not list its sessions,
+/// each helper launched there stands in as running: nothing shows that it ended.
+fn with_unlisted(
+    history: &crate::history::History,
+    agents: &[Terminal],
+    holder_listed: bool,
+) -> rusqlite::Result<Vec<Terminal>> {
+    let mut all = agents.to_vec();
+    if holder_listed {
+        return Ok(all);
+    }
+    let db = history.reader()?;
+    let mut rows = db.prepare_cached(
+        "SELECT s.address,s.created_ms,s.launch_key FROM session_launches s
+         JOIN journal j ON j.launch_key=s.launch_key JOIN helpers h ON h.launch=j.id
+         WHERE s.backend='holder'",
+    )?;
+    let held = rows
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?, r.get::<_, String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (address, created_ms, key) in held {
+        if !all.iter().any(|agent| agent.launch_key() == Some(key.as_str())) {
+            all.push(Terminal::from_holder(
+                address, created_ms, 0, true, None, None, None, None, None, None, key, Default::default(),
+            ));
+        }
+    }
+    Ok(all)
+}
+
+/// Why a caller was not found among the running sessions.
+fn not_running(holder_listed: bool, otherwise: &str) -> String {
+    if holder_listed { otherwise.into() } else { "The session holder did not answer. Try again.".into() }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -567,7 +617,7 @@ async fn enforce_antigravity_budgets(
         match action {
             BudgetAction::None => {}
             BudgetAction::SoftWarn(steer) => {
-                let sent = w.core.send_if_working(item.terminal, &steer).await;
+                let sent = crate::bots::turn_guard::nudge_turn(w, item.terminal, &steer).await;
                 // Not typed because of an open dialog: warn again on the next look.
                 if matches!(sent, Err(Failure::Rejected(kind, _)) if kind == "blocked") {
                     SOFT_WARNED.lock().unwrap_or_else(|e| e.into_inner()).remove(item.key);
@@ -599,7 +649,7 @@ async fn enforce_antigravity_budgets(
                         eprintln!("Could not save a budget-stopped helper's last output: {error:?}");
                     }
                 }
-                let _ = w.core.end(item.terminal).await;
+                let _ = w.end_agent(item.terminal).await;
                 let mut warned = SOFT_WARNED.lock().unwrap_or_else(|e| e.into_inner());
                 warned.remove(item.key);
                 hard_stopped.insert(item.key.to_owned());
@@ -632,7 +682,11 @@ async fn collect_salvage(
             }
             names
         });
-    let screen = w.core.output(helper).await.ok().map(|output| output.text);
+    // A holder session has raw frames instead of a screen. The draft has what the helper wrote.
+    let screen = match helper.is_holder() {
+        true => None,
+        false => w.core.output(helper).await.ok().map(|output| output.text),
+    };
     let saved = salvage::saved_files(&w.history, key, task).unwrap_or_default();
     (draft, screen, saved, edited)
 }
@@ -950,7 +1004,7 @@ async fn registered_for(w: &Workspace, key: &str, own_delivery: bool) -> Result<
     if key.len() != 32 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(UNREGISTERED.into());
     }
-    let core_id = w.core.identify().await.map_err(explain)?.core.id;
+    let core_id = w.launch_core_id(key).await.map_err(explain)?;
     let role: Option<bool> = stored(w.history.db())?
         .query_row(
             "SELECT document_read_only FROM journal WHERE launch_key=?1 AND core_id=?2",
@@ -993,7 +1047,8 @@ async fn manage(
     pending: Option<crate::fast_desk::PendingAction<'_>>,
 ) -> Result<Reply, String> {
     let core_id = registered(w, &key).await?;
-    let agents = w.core.agents().await.map_err(explain)?;
+    let (agents, holder_listed) = sessions(w).await.map_err(explain)?;
+    let agents = with_unlisted(&w.history, &agents, holder_listed).map_err(|_| STORAGE)?;
     let bot_agent = if matches!(action, Action::List | Action::Read { .. }) {
         let db = stored(w.history.db())?;
         match crate::bots::of_launch(&db, &key).map_err(|_| STORAGE)? {
@@ -1065,10 +1120,10 @@ async fn manage(
                         .find(|agent| {
                             agent.address == helper.address && agent.created_ms == helper.created_ms
                         })
-                        .ok_or("This helper's terminal is no longer in Herdr Core.")?;
+                        .ok_or("This helper's terminal is gone.")?;
                     Some((
                         lines.clamp(1, SCREEN_LINES),
-                        w.core.output(terminal).await.map_err(explain)?.text,
+                        w.output(terminal).await.map_err(explain)?.text,
                     ))
                 }
                 None => None,
@@ -1162,7 +1217,7 @@ async fn manage(
             }
             let terminal = terminal_of(agents, &helper)?;
             check_fast_desk_waiting(w, pending)?;
-            w.core.end(&terminal).await.map_err(explain)?;
+            w.end_agent(&terminal).await.map_err(explain)?;
             if !helper.answered
                 && let Ok(db) = w.history.db()
             {
@@ -2788,11 +2843,11 @@ async fn start(
         Some((gate, pending)) => (Some(gate), Some(pending)),
         None => (None, None),
     };
-    let agents = w.core.agents().await.map_err(explain)?;
+    let (agents, holder_listed) = w.listed_agents().await.map_err(explain)?;
     let parent = agents
         .iter()
         .find(|agent| agent.launch_key() == Some(key.as_str()) && agent.require_live().is_ok())
-        .ok_or("Only a running SwarmHub agent can start helpers.")?;
+        .ok_or_else(|| not_running(holder_listed, "Only a running SwarmHub agent can start helpers."))?;
     let parent_turn = match parent_gate {
         Some((address, created_ms, gate))
             if address == parent.address && created_ms == parent.created_ms => gate,
@@ -2802,10 +2857,11 @@ async fn start(
         }
     };
     // Recovery may have ended this parent while we waited for its gate.
-    let agents = w.core.agents().await.map_err(explain)?;
+    let (agents, holder_listed) = w.listed_agents().await.map_err(explain)?;
     let parent = agents.iter().find(|candidate| candidate.address == parent.address
         && candidate.created_ms == parent.created_ms && candidate.launch_key() == Some(key.as_str())
-        && candidate.require_live().is_ok()).ok_or("The parent session ended before the helper could start.")?;
+        && candidate.require_live().is_ok())
+        .ok_or_else(|| not_running(holder_listed, "The parent session ended before the helper could start."))?;
     check_fast_desk_waiting(w, pending)?;
     let live: HashSet<&str> = agents
         .iter()
@@ -3592,7 +3648,7 @@ async fn list(
     Path((id, created)): Path<(String, u64)>,
     Query(query): Query<ListingQuery>,
 ) -> Result<Json<Listing>, ApiError> {
-    let current = w.core.identify().await?.core.id;
+    let current = w.session_core_id(&id, created).await?;
     let core_id = query.core.unwrap_or_else(|| current.clone());
     let key = crate::live_reply::launch_key(&w.history, &core_id, &id, created)?
         .ok_or(Failure::Missing)?;
@@ -3635,7 +3691,9 @@ pub(crate) async fn listing(
     };
     let mut threads = load_threads()?;
     let native_work = threads.iter().any(|c| c["state"] == "working");
-    let agents = if (any || native_work) && current_core { w.core.agents().await? } else { Vec::new() };
+    let (agents, holder_listed) =
+        if (any || native_work) && current_core { sessions(w).await? } else { (Vec::new(), true) };
+    let agents = with_unlisted(&w.history, &agents, holder_listed).map_err(StoreError::from)?;
     let owner = agents.iter().find(|agent| agent.state == "live" && agent.launch_key() == Some(key));
     let owner_live = owner.is_some();
     let owner_waits = owner.is_some_and(|agent| agent.status.as_ref().is_some_and(|status| status.state == "blocked"));
@@ -3650,7 +3708,8 @@ pub(crate) async fn listing(
         crate::agent::claude_children::refresh_live(w.history.file(), key, owner_waits).await;
         threads = load_threads()?;
     }
-    if native_work && !owner_live {
+    // An owner the holder did not list can still run.
+    if native_work && !owner_live && holder_listed {
         for thread in &mut threads {
             if thread["state"] == "working" {
                 thread["state"] = "stopped".into();

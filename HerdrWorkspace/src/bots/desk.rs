@@ -1038,25 +1038,25 @@ async fn tick(
             .is_ok_and(|db| super::coalesce::needs_live_check(&db).unwrap_or(false))
         {
             if let Some(list) = agents.as_deref() {
-                w.core.identify().await.ok().map(|hello| {
+                w.core_id().await.ok().map(|core_id| {
                     let keys = list
                         .iter()
                         .filter(|a| a.state == "live")
                         .filter_map(Terminal::launch_key)
                         .map(str::to_owned)
                         .collect();
-                    (hello.core.id, keys)
+                    (core_id, keys)
                 })
             } else {
-                match (w.core.identify().await, w.agents().await) {
-                    (Ok(hello), Ok(list)) => {
+                match (w.core_id().await, w.agents().await) {
+                    (Ok(core_id), Ok(list)) => {
                         let keys = list
                             .iter()
                             .filter(|a| a.state == "live")
                             .filter_map(Terminal::launch_key)
                             .map(str::to_owned)
                             .collect();
-                        Some((hello.core.id, keys))
+                        Some((core_id, keys))
                     }
                     _ => None,
                 }
@@ -1919,16 +1919,16 @@ pub(crate) async fn observe_turns(
                 None => Ok(None),
             };
             if matches!(held, Ok(None)) && on_core.is_none() {
-                let (hello, mut agents) = tokio::join!(w.core.identify(), w.agents());
+                let (core, mut agents) = tokio::join!(w.core_id_and_events(), w.agents());
                 if let Ok(list) = &mut agents {
                     crate::dispatch::structured::reconcile_terminals(&w.history, list);
                 }
-                on_core = Some((hello, agents));
+                on_core = Some((core, agents));
             }
             let (known, agent) = match (&held, &on_core) {
                 (Ok(Some((_, agent))), _) => (true, Some(agent)),
-                (Ok(None), Some((Ok(hello), Ok(agents)))) => {
-                    let index = bot.as_ref().and_then(|bot| agent_of(&w.history, &hello.core.id, agents, bot));
+                (Ok(None), Some((Ok((core_id, _)), Ok(agents)))) => {
+                    let index = bot.as_ref().and_then(|bot| agent_of(&w.history, core_id, agents, bot));
                     (true, index.map(|index| &agents[index]))
                 }
                 _ => (false, None),
@@ -1974,7 +1974,7 @@ pub(crate) async fn observe_turns(
                 Ok(())
             })?;
             if matches!(turn, Turn::Working | Turn::Prompt)
-                && matches!(&on_core, Some((Ok(hello), _)) if hello.supports("events.subscribe"))
+                && matches!(&on_core, Some((Ok((_, true)), _)))
                 && let Some(agent) = agent.filter(|agent| !agent.is_holder())
             {
                 watching.insert(agent.address.clone());
@@ -3146,7 +3146,7 @@ pub(crate) async fn sessions_of(w: &Workspace, bot: &Bot) -> Result<Sessions, cr
     if let Some((core_id, agent)) = holder_session_of(w, bot).await? {
         return Ok(Sessions { core_id, agents: vec![agent], holder_listed: true });
     }
-    let core_id = w.core.identify().await?.core.id;
+    let core_id = w.core_id().await?;
     let (agents, holder_listed) = w.listed_agents().await?;
     Ok(Sessions { core_id, agents, holder_listed })
 }
@@ -3419,11 +3419,11 @@ async fn deliver_completion(w: &Workspace, item: &Waiting) {
 /// `PATCH /api/bots/{id}` or `bot_settings_set` updates `template`).
 pub(crate) fn rotate_idle_templates_now(w: Workspace) {
     tokio::spawn(async move {
-        let (Ok(hello), Ok(mut agents)) = (w.core.identify().await, w.agents().await) else {
+        let (Ok(core_id), Ok(mut agents)) = (w.core_id().await, w.agents().await) else {
             return;
         };
         crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
-        retired_gemini(&w, &hello.core.id, &agents).await;
+        retired_gemini(&w, &core_id, &agents).await;
     });
 }
 
@@ -3525,7 +3525,11 @@ async fn still_idle(
     bot: &str,
     agent: &Terminal,
 ) -> Result<(Bot, Terminal), &'static str> {
-    let mut agents = w.agents().await.map_err(|_| SESSION_CHANGED)?;
+    let (mut agents, holder_listed) = w.listed_agents().await.map_err(|_| SESSION_CHANGED)?;
+    // A helper in the holder may work without being in the list.
+    if !holder_listed {
+        return Err(SESSION_CHANGED);
+    }
     crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
     let live = agents
         .iter()
@@ -5859,7 +5863,8 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     let mut recovered_any =
         retry_pending_recovery_bookkeeping(&w.history, &mut seen.pending_recovery_bookkeeping);
     let snapshot_at = at;
-    let Ok(hello) = w.core.identify().await else {
+    let newest_row = crate::core_rest::newest_row(&w.history);
+    let Ok(core_id) = w.core_id().await else {
         if let Ok(db) = w.history.db()
             && crate::history::reconcile_stale_active_tasks(&db).unwrap_or(0) > 0
         {
@@ -5877,7 +5882,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     let (helper_cursor, helper_candidates) = w
         .history
         .db()
-        .map(|db| snapshot_helper_watch(&db, &hello.core.id))
+        .map(|db| snapshot_helper_watch(&db, &core_id))
         .unwrap_or((i64::MAX, Vec::new()));
     let stale_metric_candidates = if seen.round.is_multiple_of(3) {
         Some(match crate::session_metrics::stale_helper_candidates(&w.history, at) {
@@ -5901,6 +5906,10 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         }
         return;
     };
+    // Nothing runs in Core: the next looks need no answer from it.
+    if holder_listed && let Some(row) = newest_row {
+        crate::core_rest::note(&w.history, &core_id, &agents, row, at);
+    }
     crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
     if let Ok(db) = w.history.db() {
         // Without the holder's list nothing shows that one of its sessions ended.
@@ -5943,14 +5952,14 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         }
     }
     if seen.round.is_multiple_of(3) {
-        refresh_background(w, &hello.core.id, &agents, snapshot_at, &mut seen.background);
+        refresh_background(w, &core_id, &agents, snapshot_at, &mut seen.background);
     }
     let person_waiting_bots = w.history.db().ok()
         .and_then(|db| due_people(&db, at).ok()).unwrap_or_default();
     let _ = super::turn_guard::tick_and_steer(
         w,
         &mut seen.turn_guard,
-        &hello.core.id,
+        &core_id,
         &agents,
         &person_waiting_bots,
     )
@@ -5961,7 +5970,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         {
             crate::antigravity_agent::recover_footer_if_free(w, agent).await;
         } else if super::rotation::ready(agent) {
-            let _ = super::rotation::rotate_if_due(w, &hello.core.id, agent).await;
+            let _ = super::rotation::rotate_if_due(w, &core_id, agent).await;
         }
     }
     let mut held_windows: Vec<(usize, String)> = Vec::new();
@@ -6213,7 +6222,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
                 }
             }
             if let Ok(db) = w.history.db() {
-                match helper_answered(&db, row.launch, &hello.core.id) {
+                match helper_answered(&db, row.launch, &core_id) {
                     Ok(true) => {
                         if unbroken {
                             passed = row.launch;
@@ -6354,7 +6363,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     let back = super::write(&w.history, |ctx| super::quota_fallback::due_back(ctx, &working)).unwrap_or_default();
     for id in &back {
         if let Ok(Some(bot)) = w.history.db().map(|db| super::one(&db, id)).unwrap_or(Ok(None))
-            && let Some(index) = agent_of(&w.history, &hello.core.id, &agents, &bot)
+            && let Some(index) = agent_of(&w.history, &core_id, &agents, &bot)
             && w.end_agent(&agents[index]).await.is_ok()
         {
             replaced_session(w, &bot);
@@ -6363,7 +6372,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     if !back.is_empty() {
         kick();
     }
-    retired_gemini(w, &hello.core.id, &agents).await;
+    retired_gemini(w, &core_id, &agents).await;
 
     // Recover Gemini CLI sessions stuck working after a cancelled/refused turn, or detect mid-session expired auth.
     for (idx, key, owned) in gemini_probes {
@@ -6408,10 +6417,10 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
 
     // Project servers, idle Antigravity reaping, and stale session_metrics reconciliation, every third look.
     if seen.round.is_multiple_of(3) {
-        crate::antigravity_reaper::reap_idle(w, &hello.core.id, &agents).await;
+        crate::antigravity_reaper::reap_idle(w, &core_id, &agents).await;
         if let Err(error) = crate::session_metrics::reconcile_stale_rows_with_candidates(
             &w.history,
-            Some(hello.core.id.as_str()),
+            Some(core_id.as_str()),
             Some(agents.as_slice()),
             Some(&w.drafts),
             at,

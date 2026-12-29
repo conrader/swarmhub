@@ -412,8 +412,8 @@ async fn answer(
     let Some((launch, mac, body)) = unseal(bytes) else {
         return (None, refusal(GARBLED), None);
     };
-    let agents = match w.core.agents().await {
-        Ok(agents) => agents,
+    let (agents, holder_listed) = match w.listed_agents().await {
+        Ok(listed) => listed,
         Err(error) => return (None, refusal(explain(error)), None),
     };
     // Only a running agent can be asking, so only their keys are tried.
@@ -424,7 +424,7 @@ async fn answer(
         .find(|key| launch_id(key) == launch)
         .map(str::to_owned)
     else {
-        return (None, refusal(UNREGISTERED), None);
+        return (None, refusal(super::not_running(holder_listed, UNREGISTERED)), None);
     };
     let accepted = match seen.lock() {
         Ok(mut seen) => accept(&key, nonce, mac, body, now(), &mut seen),

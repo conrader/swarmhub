@@ -51,10 +51,10 @@ impl Child {
         address: &str,
         created: u64,
     ) -> Result<bool, ApiError> {
-        if w.core.identify().await?.core.id != core {
+        if w.session_core_id(address, created).await? != core {
             return Ok(false);
         }
-        match w.core.agent(address, created).await {
+        match w.agent(address, created).await {
             Ok(agent) => Ok(agent.state == "live" && agent.launch_key() == Some(&self.launch_key)),
             Err(Failure::Missing) => Ok(false),
             Err(error) => Err(error.into()),

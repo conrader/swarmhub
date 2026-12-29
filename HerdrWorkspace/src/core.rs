@@ -83,6 +83,12 @@ pub struct Hello {
 pub(crate) const HOLDER_COMPLETIONS: bool = cfg!(any(test, feature = "fleet-test-fixture"));
 
 impl Hello {
+    /// Stands in for Core's answer where a session in the holder is shown: the Core id its launch is recorded under,
+    /// and none of Core's methods.
+    pub(crate) fn recorded(core_id: String) -> Self {
+        Self { generation: 1, version: String::new(), methods: Vec::new(), core: Identity { id: core_id } }
+    }
+
     pub fn supports(&self, method: &str) -> bool {
         self.methods.iter().any(|name| name == method)
     }

@@ -1129,8 +1129,57 @@ pub(crate) fn observe_main_bot(
     Ok(rows.pop())
 }
 
+/// How the workspace gets a word into the running turn of a session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reach {
+    /// Core types into its terminal.
+    Typed,
+    /// Its structured transport adds a note to the turn.
+    Nudge,
+    /// Its structured transport takes nothing during a turn and can only stop it.
+    Interrupt,
+}
+
+/// `None`: the turn is left alone. That is also so for a structured session in a Core terminal, as before.
+fn reach(w: &Workspace, agent: &Terminal) -> Option<Reach> {
+    use crate::dispatch::structured::{Protocol, route};
+    match route(&w.history, agent, None) {
+        Ok(None) if !agent.is_holder() => Some(Reach::Typed),
+        Ok(Some(direct)) if agent.is_holder() => Some(match direct.protocol {
+            Protocol::Codex => Reach::Nudge,
+            Protocol::Acp => Reach::Interrupt,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether the session reports a running turn. The holder reports none, so its transport says it there.
+fn reports_work(w: &Workspace, agent: &Terminal) -> bool {
+    if agent.is_holder() {
+        return matches!(crate::dispatch::structured::route(&w.history, agent, None),
+            Ok(Some(direct)) if direct.busy(agent).unwrap_or(false));
+    }
+    agent.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
+}
+
+/// Adds `text` to the running turn of `agent` on the backend that runs it. Never typed into an idle session.
+pub(crate) async fn nudge_turn(w: &Workspace, agent: &Terminal, text: &str) -> Result<(), crate::core::Failure> {
+    use crate::core::Failure;
+    if agent.is_holder() {
+        return match crate::dispatch::structured::route(&w.history, agent, None)? {
+            Some(direct) => direct.nudge(agent, text).await,
+            None => Err(Failure::Rejected("no_steer".into(), "This session takes no messages.".into())),
+        };
+    }
+    let sent = w.core.send_if_working(agent, text).await?;
+    if sent.delivery.started == Some(false) {
+        return Err(Failure::Rejected("not_working".into(), "The session did not take the message.".into()));
+    }
+    Ok(())
+}
+
 /// Runs one watchdog tick for all live bot main-chat sessions and sends any triggered mid-turn
-/// steer via `core.send_if_working`.
+/// steer to the backend that runs the session (`nudge_turn`).
 pub(crate) async fn tick_and_steer(
     w: &Workspace,
     guard: &mut TurnGuard,
@@ -1179,8 +1228,11 @@ pub(crate) async fn tick_and_steer(
             }
             // Serialise with dispatch, then re-read Core and the journal. A quick
             // reply or a new turn may have landed while handling another bot.
+            // A session that takes nothing during its turn is left alone.
+            if !matches!(reach(w, terminal), Some(Reach::Typed | Reach::Nudge)) { continue; }
             let _gate = crate::task_turn(w, &terminal.address, terminal.created_ms).await;
-            let Ok(live) = w.core.agents().await else { continue };
+            let Ok(mut live) = w.agents().await else { continue };
+            crate::dispatch::structured::reconcile_holder(&w.history, &mut live);
             let Some(current) = live.iter().find(|agent| {
                 agent.address == terminal.address && agent.created_ms == terminal.created_ms
                     && agent.launch_key() == terminal.launch_key() && agent.turn() == terminal.turn()
@@ -1197,11 +1249,9 @@ pub(crate) async fn tick_and_steer(
                 rows.pop()
             });
             // Internal only. Even a read, non-notifying bot_history notice appears in chat.
-            if matches!(crate::dispatch::structured::route(&w.history, current, None), Ok(None))
-                && fresh.is_some_and(|current_obs| steer.still_applicable(&current_obs, &w.drafts))
+            if fresh.is_some_and(|current_obs| steer.still_applicable(&current_obs, &w.drafts))
                 && !crate::antigravity_agent::reply_finished(&w.history, current)
-                && w.core.send_if_working(current, &steer.message).await
-                    .is_ok_and(|sent| sent.delivery.started != Some(false))
+                && nudge_turn(w, current, &steer.message).await.is_ok()
             {
                 if steer.reason == NudgeReason::HumanWaitingOnHumanTurn
                     && let Ok(db) = w.history.db()
@@ -1398,6 +1448,17 @@ fn interruptible_agy_turn(
     if !crate::antigravity_agent::working(agent) {
         return Ok(None);
     }
+    interruptible_turn(db, core_id, bot_id, agent, key)
+}
+
+/// The background turn of `agent` that may be stopped for the person waiting behind it. The caller knows that it runs.
+fn interruptible_turn(
+    db: &Connection,
+    core_id: &str,
+    bot_id: &str,
+    agent: &Terminal,
+    key: &str,
+) -> rusqlite::Result<Option<(i64, ActiveTurnKind)>> {
     if due_waiter(db, core_id, bot_id, agent)?.is_none() {
         return Ok(None);
     }
@@ -1527,10 +1588,45 @@ async fn finish_agy_preemption(
     }
 }
 
-/// Immediately injects a high-priority preemption steer via `core.send_if_working` when a human
-/// message arrives while the bot is mid-turn on background work.
+/// Stops a background turn in the holder that cannot be told to wrap up. It had the same grace as an Antigravity
+/// turn in Core. Everything is read again under the turn gate: the turn, its approvals and the person who waits.
+async fn stop_held_background_turn(
+    w: &Workspace,
+    core_id: &str,
+    bot_id: &str,
+    original: &Terminal,
+    turn_id: i64,
+) {
+    let _gate = crate::task_turn(w, &original.address, original.created_ms).await;
+    let Ok(current) = w.refresh_agent(original).await else { return };
+    let Some(key) = current.launch_key().filter(|key| Some(*key) == original.launch_key()) else { return };
+    if current.require_live().is_err() || !approval_clear(w, &current) {
+        return;
+    }
+    if !reports_work(w, &current) {
+        super::desk::kick();
+        return;
+    }
+    let still_waiting = w.history.db().is_ok_and(|db| {
+        matches!(interruptible_turn(&db, core_id, bot_id, &current, key), Ok(Some((id, _))) if id == turn_id)
+    });
+    if !still_waiting {
+        return;
+    }
+    if let Ok(Some(direct)) = crate::dispatch::structured::route(&w.history, &current, None) {
+        use crate::dispatch::TurnTransport;
+        if let Err(error) = direct.interrupt_turn(&current).await {
+            eprintln!("Could not stop a background turn for a waiting person: {error:?}");
+        }
+    }
+    super::desk::kick();
+}
+
+/// Immediately injects a high-priority preemption steer (`nudge_turn`) when a human
+/// message arrives while the bot is mid-turn on background work. A holder session that takes nothing
+/// during a turn is stopped instead, after `AGY_PREEMPT_GRACE`.
 /// No-ops on human-initiated turns, non-working agents, or already-preempted
-/// turns. Returns `true` when a preemption steer was sent.
+/// turns. Returns `true` when a preemption steer was sent or the stop is due.
 pub(crate) async fn preempt_background_turn_if_working(
     w: &Workspace,
     core_id: &str,
@@ -1545,26 +1641,20 @@ async fn preempt_background_turn(
     agent: &Terminal,
     expected_turn: Option<i64>,
 ) -> bool {
-    if agent.require_live().is_err() || !matches!(crate::dispatch::structured::route(&w.history, agent, None), Ok(None)) {
+    let Some(reach) = reach(w, agent).filter(|_| agent.require_live().is_ok()) else { return false };
+    if !reports_work(w, agent) {
         return false;
     }
-    let working = agent
-        .status
-        .as_ref()
-        .is_some_and(|status| matches!(status.state.as_str(), "working" | "running"));
-    if !working {
-        return false;
-    }
-    let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
-    let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else { return false };
+    let turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
+    let Ok(current) = w.refresh_agent(agent).await else { return false };
     if current.launch_key() != agent.launch_key() || current.turn() != agent.turn()
-        || !current.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
+        || !reports_work(w, &current)
         || !super::desk::effectively_working(w, &current).await
         || crate::antigravity_agent::reply_finished(&w.history, &current)
     {
         return false;
     }
-    let message = {
+    let (message, bot_id, turn_id, waiting_since) = {
         let Ok(db) = w.history.db() else { return false };
         // Legacy Core can omit the label. Permit a nudge only for a unique journal
         // incarnation and a session-bound waiter. Never use this fallback for Escape.
@@ -1582,9 +1672,9 @@ async fn preempt_background_turn(
         };
         if w.approvals.waits_on(key).unwrap_or(true) { return false; }
         let Ok(super::Who::Bot(bot)) = super::of_launch(&db, key) else { return false };
-        if !matches!(due_waiter_for_launch(&db, core_id, &bot.id, &current, key), Ok(Some(_))) {
+        let Ok(Some((_, waiting_since))) = due_waiter_for_launch(&db, core_id, &bot.id, &current, key) else {
             return false;
-        }
+        };
         let Ok((turn_id, started_ms, kind)) = active_turn_kind(
             &db, core_id, &current.address, current.created_ms, Some(key),
         ) else { return false };
@@ -1605,10 +1695,23 @@ async fn preempt_background_turn(
         ).ok() != Some(1) {
             return false;
         }
-        message
+        (message, bot.id, turn_id, waiting_since)
     };
-    w.core.send_if_working(&current, message).await
-        .is_ok_and(|sent| sent.delivery.started != Some(false))
+    if reach != Reach::Interrupt {
+        return nudge_turn(w, &current, message).await.is_ok();
+    }
+    drop(turn);
+    let waited = crate::history::now().saturating_sub(waiting_since).max(0) as u64;
+    let deadline = tokio::time::Instant::now()
+        + AGY_PREEMPT_GRACE.saturating_sub(
+            std::time::Duration::from_millis(waited).min(crate::fast_desk::BUSY_TRIAGE_TIMEOUT),
+        );
+    let (w, core_id) = (w.clone(), core_id.to_owned());
+    tokio::spawn(async move {
+        tokio::time::sleep_until(deadline).await;
+        stop_held_background_turn(&w, &core_id, &bot_id, &current, turn_id).await;
+    });
+    true
 }
 
 /// Immediately nudges an active human turn on `desk::kick()` (0s) when a non-`queue_only`
@@ -1620,22 +1723,18 @@ pub(crate) async fn nudge_human_turn_if_working(
     bot_id: &str,
     agent: &Terminal,
 ) -> bool {
-    if agent.require_live().is_err() || !matches!(crate::dispatch::structured::route(&w.history, agent, None), Ok(None)) {
-        return false;
-    }
-    let working = agent
-        .status
-        .as_ref()
-        .is_some_and(|status| matches!(status.state.as_str(), "working" | "running"));
-    if !working {
+    if agent.require_live().is_err()
+        || !matches!(reach(w, agent), Some(Reach::Typed | Reach::Nudge))
+        || !reports_work(w, agent)
+    {
         return false;
     }
     let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
-    let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else { return false };
+    let Ok(current) = w.refresh_agent(agent).await else { return false };
     if current.launch_key() != agent.launch_key()
         || current.turn() != agent.turn()
         || !approval_clear(w, &current)
-        || !current.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "running"))
+        || !reports_work(w, &current)
         || !super::desk::effectively_working(w, &current).await
         || crate::antigravity_agent::reply_finished(&w.history, &current)
     {
@@ -1649,8 +1748,7 @@ pub(crate) async fn nudge_human_turn_if_working(
     }) else {
         return false;
     };
-    let sent = w.core.send_if_working(&current, HUMAN_WAITING_ON_HUMAN_TURN_STEER).await
-        .is_ok_and(|sent| sent.delivery.started != Some(false));
+    let sent = nudge_turn(w, &current, HUMAN_WAITING_ON_HUMAN_TURN_STEER).await.is_ok();
     if sent && let Ok(db) = w.history.db() {
         mark_human_turn_nudged(&db, turn_id);
     }
