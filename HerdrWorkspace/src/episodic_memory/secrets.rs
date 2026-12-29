@@ -397,22 +397,23 @@ mod tests {
             let clean = left("Sign in with the OTP", token);
             assert!(!clean.contains("2026") && clean.contains(HIDDEN_CODE), "{token} -> {clean}");
         }
-        for (phrase, number) in [
-            ("kod do 1984", "1984"), ("PIN from 1984", "1984"), ("passcode in 2026", "2026"),
-            ("kod z 1984", "1984"), ("PIN in 2026", "2026"),
+        for (phrase, reply, number) in [
+            ("kod do 1984", "Kod SMS przyjęty.", "1984"), ("PIN from 1984", "Done.", "1984"),
+            ("passcode in 2026", "Done.", "2026"), ("kod z 1984", "Kod SMS przyjęty.", "1984"),
+            ("PIN in 2026", "Done.", "2026"),
         ] {
-            let clean = left(phrase, "Done.");
+            let clean = left(phrase, reply);
             assert!(!clean.contains(number) && clean.contains(HIDDEN_CODE), "{phrase} -> {clean}");
         }
-        for text in [
-            "The 2FA rollout happened in 1984.",
-            "passcode in January 2026",
-            "kod do 28 grudnia 2026",
-            "kod z 28 grudnia 2026",
-            "PIN from 2026 r.",
-            "The OTP rule is tracked in todo-7273.",
+        for (text, reply) in [
+            ("The 2FA rollout happened in 1984.", "Noted."),
+            ("passcode in January 2026", "Noted."),
+            ("kod do 28 grudnia 2026", "Kod SMS przyjęty."),
+            ("kod z 28 grudnia 2026", "Kod SMS przyjęty."),
+            ("PIN from 2026 r.", "Noted."),
+            ("The OTP rule is tracked in todo-7273.", "Noted."),
         ] {
-            assert_eq!(left(text, "Noted."), format!("Request:\n{text}\n\nReply:\nNoted."), "{text}");
+            assert_eq!(left(text, reply), format!("Request:\n{text}\n\nReply:\n{reply}"), "{text}");
         }
     }
 }
