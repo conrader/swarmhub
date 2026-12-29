@@ -256,7 +256,10 @@ const MAX_NAME_CHARS: usize = 40;
 /// The question a message answers, without the name of the bot, and what the person said to it. The app wrote the
 /// line around the question: its words are in every such message, so they must not count as a subject in common.
 fn split_quote(said: &str) -> (&str, &str) {
-    let Some((quoted, own)) = said.strip_prefix(QUOTE_LEAD).and_then(|rest| rest.split_once("”\n")) else {
+    let Some(rest) = said.strip_prefix(QUOTE_LEAD) else {
+        return ("", said);
+    };
+    let Some((quoted, own)) = rest.split_once("”\r\n").or_else(|| rest.split_once("”\n")) else {
         return ("", said);
     };
     let question = match quoted.split_once(": ") {
@@ -267,8 +270,38 @@ fn split_quote(said: &str) -> (&str, &str) {
 }
 
 /// A text without its questions: "Is that our number? This is wrong" decides nothing about numbers.
+/// Keeps internal periods (e.g. domains like `hotel.com`, decimals, versions) attached to their sentence so a
+/// question containing a dot does not leak its prefix into the statement.
 fn stated(said: &str) -> String {
-    said.split_inclusive(['.', '!', '?', '\n']).filter(|part| !part.ends_with('?')).collect()
+    let mut out = String::with_capacity(said.len());
+    let mut start = 0;
+    let bytes = said.as_bytes();
+    for (idx, ch) in said.char_indices() {
+        let next = idx + ch.len_utf8();
+        let at_boundary = match ch {
+            '\n' => true,
+            '.' | '!' | '?' => {
+                next >= bytes.len()
+                    || bytes[next].is_ascii_whitespace()
+                    || matches!(bytes[next], b'"' | b'\'' | b')' | b']')
+            }
+            _ => false,
+        };
+        if at_boundary {
+            let part = &said[start..next];
+            if !part
+                .trim_end_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']') || c.is_whitespace())
+                .ends_with('?')
+            {
+                out.push_str(part);
+            }
+            start = next;
+        }
+    }
+    if start < said.len() {
+        out.push_str(&said[start..]);
+    }
+    out
 }
 
 /// The words that say what a text is about, cut to their stem: `models` and `modele` are one subject.
@@ -313,14 +346,16 @@ pub(super) fn settles(later: &Reaction, earlier: &str, query: &[String], closene
     let asked = shared(&question, &known);
     let answers = shared(&subject(later.answers), &known) >= 2;
     known.extend(subject(&query.join(" ")));
+    // When the message explicitly quotes a substantive question, that quoted question decides which turn it is about
+    // so an answer to a different question cannot settle `earlier` by coincidental word overlap.
+    if !question.is_empty() {
+        return (asked >= 2 && asked * 2 >= question.len()) || (asked == 1 && question.len() <= 2);
+    }
     // One word in common says little when there are several others: "3D models" and "AI video models". Neither do
     // two among many: a long reply holds a few words of nearly everything.
     let same = shared(&own, &known);
     if (same >= 2 && same * 3 >= own.len()) || (same == 1 && own.len() <= 2) {
         return true;
-    }
-    if !quoted.is_empty() {
-        return asked >= 2 && asked * 2 >= question.len();
     }
     if !later.next || said.trim().chars().count() > SHORT_REACTION_CHARS {
         return false;
@@ -339,7 +374,10 @@ pub(super) fn settles(later: &Reaction, earlier: &str, query: &[String], closene
 pub(super) fn revises(said: &str, earlier: &str, query: &[String]) -> bool {
     let (quoted, own) = split_quote(said);
     let statement = stated(own);
-    is_decision(own) && is_decision(&statement) && same_subject(query, &format!("{quoted}\n{statement}"), earlier)
+    let earlier_clean = earlier.replacen(QUOTE_LEAD, "", 1);
+    is_decision(own)
+        && is_decision(&statement)
+        && same_subject(query, &format!("{quoted}\n{statement}"), &earlier_clean)
 }
 
 /// Whether both texts hold the same two words of the query, or its only one.
@@ -498,6 +536,13 @@ mod tests {
         let desk = "In reply to “RunStage: Keep the two columns of the Director Desk?”\nNo, three";
         assert!(settles(desk, false, None), "it answers a question about this very turn");
         assert!(revises(desk, answer, &query), "also on another day");
+        // Single-word quoted question (e.g. "Which hotel?") still settles the matching turn.
+        let hotel_answer = "Request:\nBook the Lisbon hotel.\n\nReply:\nBooked.";
+        let hotel_reply = "In reply to “Leon: Which hotel?”\nNo, cancel it";
+        assert!(super::settles(&Reaction { said: hotel_reply, answers: "", next: false, similarity: None }, hotel_answer, &content_words(&tokens("Lisbon hotel")), None));
+        // An explicit reply to a different quoted question does not settle `answer` even with coincidental words.
+        let other_q = "In reply to “RunStage: Pick a font for invoices?”\nStart with the working two columns";
+        assert!(!settles(other_q, true, Some(0.9)));
         assert_eq!(split_quote("In reply to nobody"), ("", "In reply to nobody"));
     }
 
@@ -511,6 +556,8 @@ mod tests {
         };
         let asks = "do we have phone number +49??? This is wrong";
         assert_eq!(stated(asks), " This is wrong");
+        assert_eq!(stated("Did we book hotel.com? This is wrong"), " This is wrong");
+        assert_eq!(stated("Check https://a.com/x?foo=1. Use DMT."), "Check https://a.com/x?foo=1. Use DMT.");
         assert!(!settles(asks, None) && !settles(asks, Some(0.9)) && !revises(asks, answer, &tokens("number")));
         let decides = "No, register the number to me. OK";
         assert!(settles(decides, None) && revises(decides, answer, &tokens("number")));
