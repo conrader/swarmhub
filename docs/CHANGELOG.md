@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.275 (build 307)
+
+Server 0.2.195 · iOS 0.8.275 (build 42).
+
+- Prepares main `swarmhub-claude` bots for the upgrade-surviving session holder over `claude_stream`: persists and surfaces masked API/rate-limit/auth/billing error rows cleanly in chat (clearing stale errors on clean turn completion, keeping `credits_required` separate from permanent `BILLING_HOLD`, stripping `ANTHROPIC_BASE_URL`, fast refused-handshake propagation), tracks self-started turns (`self:<uuid>`) and held pre-replay interrupts, sweeps stale `active_logical` only on confirmed holder exit, and opens `bot_turn_transports` / `POST /api/bots/{id}/turn-transport` to `claude_stream` strictly for the built-in Claude wrapper (#todo-2521 P1.3 Step 9d-1).
+- Streams main-thread partial text deltas as live reply drafts via `--include-partial-messages` and `DraftFeed` (Stop hook remains sole final reply writer), reports main-thread context usage and `rate_limit_event` five-hour/weekly quota windows, and gates automatic context rotation/nudges off for `claude_stream` during canary (#todo-2521 P1.3 Step 9d-2).
+- Adds backward-compatible `turn_transport` / `interactive` decoding, a read-only `StructuredSessionActivity` view for non-terminal sessions, save-and-renew model switching, and styled Claude error notices across macOS and iOS (#todo-2521 P1.3 Step 9d-3).
+
 ## 0.8.274 (build 306)
 
 Server 0.2.194 · iOS 0.8.274 (build 41).

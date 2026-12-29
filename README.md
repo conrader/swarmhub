@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.274`)
+## At a Glance (`v0.8.275`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,10 +76,11 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.274](docs/releases/v0.8.274.md) *(build 306)*
-- Runs plain Claude background helpers and Claude code-review helpers of holder bots inside the upgrade-surviving session holder over structured stream-json, with strict subscription-only login checks and zero pay-as-you-go API billing.
+### [SwarmHub 0.8.275](docs/releases/v0.8.275.md) *(build 307)*
+- Prepares main Claude bots for the upgrade-surviving session holder over `claude_stream`: surfaces API, rate-limit, auth, and billing errors cleanly in chat, tracks self-started turns and early interrupts, streams live reply drafts, and reports context and account-limit usage.
+- Adds a read-only structured activity view, non-terminal model-switch handling, and clear Claude error notices in the macOS and iOS apps for background sessions that run without a terminal.
 
-[Everything in 0.8.274](docs/releases/v0.8.274.md)
+[Everything in 0.8.275](docs/releases/v0.8.275.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)
