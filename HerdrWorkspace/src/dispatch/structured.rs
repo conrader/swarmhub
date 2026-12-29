@@ -26,7 +26,7 @@ use tokio::{
 pub(crate) enum Protocol {
     Codex,
     Acp,
-    /// Claude Code over stream-json pipes. Only helpers of holder bots get it (`helpers::HelperRoute`).
+    /// Claude Code over stream-json pipes, in the session holder only (`launch_route`, `helpers::HelperRoute`).
     Claude,
 }
 #[derive(Debug, PartialEq)]
@@ -219,7 +219,7 @@ fn parse(name: &str) -> rusqlite::Result<Option<Protocol>> {
         _ => Err(rusqlite::Error::InvalidQuery),
     }
 }
-/// Lets `structured_launches` of an older version take `claude_stream`. Every row stays as it is: sessions in the
+/// Lets `structured_launches` and `bot_turn_transports` of an older version take `claude_stream` and its errors. Every row stays as it is: sessions in the
 /// holder go on over an update, and their wrappers look themselves up here.
 pub(crate) fn allow_claude_stream(db: &Connection) -> rusqlite::Result<()> {
     let allowed: bool = db.query_row(
@@ -230,12 +230,37 @@ pub(crate) fn allow_claude_stream(db: &Connection) -> rusqlite::Result<()> {
     if !allowed {
         db.execute_batch(include_str!("../migrate-claude-stream-transport.sql"))?;
     }
+    for (column, kind) in [("error_kind", "TEXT"), ("error_text", "TEXT"), ("error_ms", "INTEGER")] {
+        let there: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('structured_launches') WHERE name=?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !there {
+            db.execute_batch(&format!("ALTER TABLE structured_launches ADD COLUMN {column} {kind}"))?;
+        }
+    }
+    let settable: bool = db.query_row(
+        "SELECT instr(sql,'claude_stream')>0 FROM sqlite_schema WHERE type='table' AND name='bot_turn_transports'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !settable {
+        db.execute_batch(include_str!("../migrate-bot-turn-transports.sql"))?;
+    }
     Ok(())
 }
-/// The transports a bot can be set to. `claude_stream` is none of them: only helpers get it.
+/// The transports a bot can be set to. `claude_stream` also needs the plain Claude template (`bots::routes`).
 pub(crate) fn valid_transport_name(name: &str) -> bool {
-    matches!(name, "core" | "codex_rpc" | "agy_acp")
+    matches!(name, "core" | "codex_rpc" | "agy_acp" | "claude_stream")
 }
+
+/// The main sessions of bot `?1` that would be billed per use. No session starts for it by itself after one
+/// (`launch_route`), until a person saves the bot's transport again (`set_bot_transport`).
+const BILLING_REFUSED: &str = "turn_transport='claude_stream' AND error_kind='billing_error' AND launch_key IN (
+    SELECT launch_key FROM journal j
+    WHERE (j.parent_bot_id=?1 OR j.agent=(SELECT agent_name FROM bots WHERE id=?1))
+      AND NOT EXISTS(SELECT 1 FROM helpers h WHERE h.launch=j.id))";
 
 pub(crate) fn get_bot_transport(db: &Connection, bot: &str) -> rusqlite::Result<String> {
     Ok(db
@@ -260,6 +285,10 @@ pub(crate) fn set_bot_transport(
         "INSERT INTO bot_turn_transports(bot,turn_transport) VALUES(?1,?2)
          ON CONFLICT(bot) DO UPDATE SET turn_transport=excluded.turn_transport",
         params![bot, transport],
+    )?;
+    db.execute(
+        &format!("UPDATE structured_launches SET error_kind=NULL,error_text=NULL,error_ms=NULL WHERE {BILLING_REFUSED}"),
+        [bot],
     )?;
     Ok(())
 }
@@ -297,24 +326,40 @@ pub(crate) struct LaunchRoute {
 }
 
 pub(crate) const STRICT_HOLDER_UNFIT: &str = "This bot is pinned to the session holder, which cannot take messages for its new program. Set its session backend to core.";
-pub(crate) const STRICT_HOLDER_TYPED: &str = "This bot is pinned to the session holder, which only takes messages over a structured turn transport. Set the transport that fits its program (codex_rpc for Codex, agy_acp for Antigravity), or set its session backend to core.";
+pub(crate) const STRICT_HOLDER_TYPED: &str = "This bot is pinned to the session holder, which only takes messages over a structured turn transport. Set the transport that fits its program (codex_rpc for Codex, agy_acp for Antigravity, claude_stream for Claude with its built-in template), or set its session backend to core.";
+pub(crate) const BILLING_HOLD: &str = "The last Claude session of this bot ended because it would have been billed per use. No new one starts by itself. Sign in to Claude Code with the subscription, then save the bot's turn transport again, or choose another one.";
 
 /// A bot keeps its transport override when its program changes. An override made for another program is
 /// skipped for the launch, not refused: a refusal would hold every message of the bot until it expires. The
 /// override stays saved and applies again when the bot returns to that program. A session without a
 /// structured transport is typed into through Core only, so it never starts in the holder: its first message
-/// would arrive and every later one would fail. A strict holder bot is refused instead.
+/// would arrive and every later one would fail. A strict holder bot is refused instead. `command` is that of the
+/// template: Claude speaks stream-json only from the plain one, and only in the holder.
 pub(crate) fn launch_route(
     db: &Connection,
     bot: Option<&str>,
     target: Option<&crate::runtimes::ModelTarget>,
+    command: &str,
 ) -> rusqlite::Result<Result<LaunchRoute, &'static str>> {
     let backend = crate::sessions::effective_session_backend(db, bot)?;
     let configured = configured(db, bot)?;
-    if let Some(protocol) = configured.filter(|protocol| protocol.fits(target)) {
+    let holder = backend.session_backend == crate::sessions::SessionBackendKind::Holder;
+    if let Some(protocol) = configured.filter(|protocol| {
+        protocol.fits(target)
+            && (*protocol != Protocol::Claude || (holder && crate::runtimes::own_claude_wrapper(command)))
+    }) {
+        if protocol == Protocol::Claude
+            && db.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM structured_launches WHERE {BILLING_REFUSED})"),
+                [bot],
+                |row| row.get(0),
+            )?
+        {
+            return Ok(Err(BILLING_HOLD));
+        }
         return Ok(Ok(LaunchRoute { transport: Some(protocol), backend }));
     }
-    if backend.session_backend == crate::sessions::SessionBackendKind::Holder && backend.strict {
+    if holder && backend.strict {
         return Ok(Err(if configured.is_some() { STRICT_HOLDER_UNFIT } else { STRICT_HOLDER_TYPED }));
     }
     Ok(Ok(LaunchRoute { transport: None, backend: Default::default() }))
@@ -665,6 +710,9 @@ pub(crate) async fn bind(h: &History, a: &Terminal, key: &str) -> Result<(), Fai
             if route(h, a, None)?.is_some_and(|d| d.endpoint(a).is_ok()) {
                 return Ok(());
             }
+            if let Some(why) = start_failure(h, key) {
+                return Err(Failure::Input(why));
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -685,6 +733,112 @@ pub(crate) async fn bind(h: &History, a: &Terminal, key: &str) -> Result<(), Fai
         return Ok(());
     }
     Err(Failure::Input("The structured provider did not start."))
+}
+
+/// Why the wrapper ended before it could take a message (`save_start_failure`).
+fn start_failure(h: &History, key: &str) -> Option<&'static str> {
+    let kind: Option<String> = h
+        .reader()
+        .ok()?
+        .query_row(
+            "SELECT error_kind FROM structured_launches WHERE launch_key=?1 AND endpoint IS NULL",
+            [key],
+            |r| r.get(0),
+        )
+        .ok()?;
+    kind.map(|kind| claude_stream::not_started(&kind))
+}
+
+const ERROR_TEXT_CHARS: usize = 2_000;
+
+/// Errors can quote a request, so they are masked before they are saved.
+fn set_error(db: &Connection, key: &str, error: &claude_stream::TurnError) -> rusqlite::Result<String> {
+    let text: String = crate::secret_mask::mask(&error.text).chars().take(ERROR_TEXT_CHARS).collect();
+    db.execute(
+        "UPDATE structured_launches SET error_kind=?2,error_text=?3,error_ms=?4 WHERE launch_key=?1",
+        params![key, error.kind, text, now()],
+    )?;
+    Ok(text)
+}
+
+/// Saved before the wrapper exits, so that `bind` answers at once.
+pub(crate) fn save_start_failure(path: &Path, key: &str, error: &claude_stream::TurnError) -> Result<(), Error> {
+    set_error(&history::connection(path)?, key, error)?;
+    Ok(())
+}
+
+/// Keeps why a Claude turn failed and tells the person once in the chat, at the message that got no answer. The row is
+/// no reply of the bot (`history::CLAUDE_ERROR_DETAIL`). Returns whether it is new.
+fn save_claude_error(
+    db: &mut Connection,
+    key: &str,
+    session: &str,
+    turn: &str,
+    logical: Option<&str>,
+    error: &claude_stream::TurnError,
+) -> rusqlite::Result<bool> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let text = set_error(&tx, key, error)?;
+    let task: Option<i64> = match logical {
+        Some(logical) => tx
+            .query_row(
+                "SELECT task FROM dispatch_sections WHERE logical_delivery=?1 ORDER BY position LIMIT 1",
+                [logical],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    let saved = tx.execute(
+        "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,detail,at_ms,event_key,in_reply_to)
+         SELECT launch_key,core_id,address,created_ms,agent,'reply','received',?2,?3,?4,?5,?6
+         FROM journal WHERE launch_key=?1
+         ON CONFLICT(reply_for, event_key) WHERE event_key IS NOT NULL DO NOTHING",
+        params![
+            key,
+            format!("Claude Code ended this turn with an error ({}): {text}", error.kind),
+            history::CLAUDE_ERROR_DETAIL,
+            now(),
+            format!("claude-error:{session}:{turn}"),
+            task,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(saved == 1)
+}
+
+const SELF_STARTED: &str = "self:";
+
+/// Frees the sessions that the holder itself reports as exited. Their wrapper can have died without doing so, and nobody
+/// else writes to them. A session that is only missing, or a holder that does not answer, says nothing.
+pub(crate) fn clear_exited(history: &History, agents: &[Terminal]) -> rusqlite::Result<usize> {
+    let mut cleared = 0;
+    for agent in agents.iter().filter(|agent| agent.is_holder() && agent.state == "exited") {
+        let Some(key) = agent.launch_key() else { continue };
+        let active: Option<String> = history
+            .reader()?
+            .query_row(
+                "SELECT active_logical FROM structured_launches WHERE launch_key=?1 AND address=?2 AND created_ms=?3",
+                params![key, agent.address, agent.created_ms],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(logical) = active else { continue };
+        let mut db = history::connection(history.file())?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let freed = tx.execute(
+            "UPDATE structured_launches SET active_logical=NULL
+             WHERE launch_key=?1 AND address=?2 AND created_ms=?3 AND active_logical=?4",
+            params![key, agent.address, agent.created_ms, logical],
+        )?;
+        if freed == 1 && !logical.starts_with(SELF_STARTED) {
+            clear_session_active_task_on(&tx, key, &logical)?;
+        }
+        tx.commit()?;
+        cleared += freed;
+    }
+    Ok(cleared)
 }
 
 const STEER_REFUSED: u8 = 2;
@@ -870,11 +1024,41 @@ impl Direct<'_> {
         private_socket(Path::new(&endpoint)).map_err(|_| Failure::Uncertain)?;
         let mut current = a.clone();
         let working = self.busy(a).map_err(|_| Failure::Uncertain)?;
-        current.status = Some(crate::core::Status {
-            state: if working { "working" } else { "idle" }.into(),
-            ..Default::default()
+        let stopped = if working { None } else { self.account_error().map_err(|_| Failure::Uncertain)? };
+        current.status = Some(match stopped {
+            // `bots::desk::quota_error` reads the kind.
+            Some((kind, msg)) => crate::core::Status {
+                state: "error".into(),
+                kind: Some(kind),
+                app: self.protocol.name().into(),
+                msg,
+            },
+            None => crate::core::Status {
+                state: if working { "working" } else { "idle" }.into(),
+                ..Default::default()
+            },
         });
+        current.turn_transport = Some(self.protocol.name().into());
         Ok(current)
+    }
+
+    /// The error after which the account of a Claude session cannot go on. One that resets by itself counts until then.
+    fn account_error(&self) -> rusqlite::Result<Option<(String, String)>> {
+        if self.protocol != Protocol::Claude {
+            return Ok(None);
+        }
+        let (kind, text, at): (Option<String>, Option<String>, Option<i64>) = self.history.reader()?.query_row(
+            "SELECT error_kind,error_text,error_ms FROM structured_launches WHERE launch_key=?1",
+            [&self.key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let (text, at) = (text.unwrap_or_default(), at.unwrap_or_default());
+        Ok(kind
+            .filter(|kind| claude_stream::stops_account(kind))
+            .filter(|kind| {
+                !claude_stream::resets(kind) || now() < crate::bots::quota_fallback::limit_until(&text, at)
+            })
+            .map(|kind| (kind, text)))
     }
 }
 
@@ -882,22 +1066,19 @@ impl Direct<'_> {
 /// structured launch (`agy_acp` or `codex_rpc`). Non-structured launches are returned
 /// unchanged; structured launches whose endpoint is missing or unreadable fail closed
 /// by preserving the original `agent` (`status: None`).
-pub(crate) fn reconcile_terminal(history: &History, agent: Terminal) -> Terminal {
-    if let Ok(Some(direct)) = route(history, &agent, None)
-        && let Ok(updated) = direct.reconcile_sync(&agent)
-    {
-        return updated;
+pub(crate) fn reconcile_terminal(history: &History, mut agent: Terminal) -> Terminal {
+    if let Ok(Some(direct)) = route(history, &agent, None) {
+        if let Ok(updated) = direct.reconcile_sync(&agent) {
+            return updated;
+        }
+        agent.turn_transport = Some(direct.protocol.name().into());
     }
     agent
 }
 
 pub(crate) fn reconcile_terminals(history: &History, agents: &mut [Terminal]) {
     for agent in agents {
-        if let Ok(Some(direct)) = route(history, agent, None)
-            && let Ok(updated) = direct.reconcile_sync(agent)
-        {
-            *agent = updated;
-        }
+        *agent = reconcile_terminal(history, agent.clone());
     }
 }
 
@@ -2338,7 +2519,7 @@ fn take(
     // same write transaction as the intent revision and idle-to-busy change.
     if f["op"] == "submit"
         && tx.execute(
-            "UPDATE structured_launches SET active_logical=?1 WHERE launch_key=?2
+            "UPDATE structured_launches SET active_logical=?1,error_kind=NULL,error_text=NULL,error_ms=NULL WHERE launch_key=?2
          AND provider_session=?3 AND active_logical IS NULL AND (?4 IS NULL OR ?4='idle')",
             params![logical, key, session, f["guard"].as_str()],
         )? != 1
@@ -2835,7 +3016,18 @@ async fn serve_with_approval_socket_and_probe(
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(logical) = active_logical {
+    // A refusal for billing in the middle of a session is the last thing the person hears of it.
+    if p == Protocol::Claude
+        && let Err(error) = &result
+        && let Some(why) = claude_stream::refusal(&**error)
+    {
+        let turn = active_logical.as_deref().unwrap_or("end");
+        if let Err(unsaved) = save_claude_error(&mut db, key, session, turn, active_logical.as_deref(), &why) {
+            eprintln!("The reason could not be saved: {unsaved}");
+        }
+        crate::live_reply::notify_reply(path, key);
+    }
+    if let Some(logical) = active_logical.filter(|logical| !logical.starts_with(SELF_STARTED)) {
         clear_session_active_task(&mut db, key, &logical);
     }
     db.execute(
@@ -2844,6 +3036,14 @@ async fn serve_with_approval_socket_and_probe(
         params![key, session],
     )?;
     result
+}
+
+fn end_own_turn(db: &Connection, key: &str, name: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE structured_launches SET active_logical=NULL WHERE launch_key=?1 AND active_logical=?2",
+        params![key, name],
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2865,7 +3065,12 @@ async fn run(
     // ACP reserves ids 3 and 4 for model and thought_level.
     let mut seq = if p == Protocol::Acp { 4 } else { 2 };
     let mut active: Option<Pending> = None;
-    let mut acp_stream = AcpStream::new(db_path, feed_path);
+    // A turn that Claude Code started by itself, as `active_logical` names it while no message has the session.
+    let mut own: Option<String> = None;
+    let mut turn_error: Option<claude_stream::TurnError> = None;
+    // An interrupt of a message that Claude Code has not started on yet.
+    let mut held: Option<UnixStream> = None;
+    let mut acp_stream = AcpStream::new(db_path.clone(), feed_path);
     let mut steer: Option<(Pending, String)> = None;
     // A turn may finish before the steer RPC. Keep its original turn ID
     // until the response or the end of the caller's response window.
@@ -2955,10 +3160,18 @@ async fn run(
                         let current=active.as_ref().unwrap();
                         let turn=match (p,current.receipt.turn.as_deref()){
                             // An interrupt stops only what already runs. A message that still waits would run after it.
-                            (Protocol::Codex | Protocol::Claude,None)=>continue,
+                            (Protocol::Claude,None)=>{
+                                if held.is_none() { held=Some(client); } else { let _=client.write_u8(0).await; }
+                                continue
+                            }
+                            (Protocol::Codex,None)=>continue,
                             (_,t)=>t.unwrap_or_default()
                         };
                         wire.write_frame(p.cancel(seq,session,turn)).await?;
+                        cancel=Some((seq,client));
+                    }
+                    Some("interrupt") if own.as_ref().is_some_and(|own| f["target"] == *own) && active.is_none() && cancel.is_none()=>{
+                        wire.write_frame(p.cancel(seq,session,"")).await?;
                         cancel=Some((seq,client));
                     }
                     Some("steer") if p==Protocol::Codex && steer.is_none() && cancel.is_none() && active.as_ref().is_some_and(|t|
@@ -2989,6 +3202,8 @@ async fn run(
                 let mut f = match message {
                     Ok(frame) => frame,
                     Err(error) => {
+                        // Nothing more can be read of a Claude process, and `error` can be a refusal.
+                        if p == Protocol::Claude { return Err(error.into()) }
                         // A read can confirm only a previously accepted turn.
                         // Never issue a new turn or choose a loaded thread here.
                         let Some(t) = active.as_mut() else { return Err(error.into()) };
@@ -3057,6 +3272,38 @@ async fn run(
                             continue;
                         }
                         _ => {}
+                    }
+                    claude_stream::note_error(&mut turn_error, &f);
+                    if claude_stream::is_init(&f, session) {
+                        turn_error = None;
+                        // The turn before has ended, whatever became of its result.
+                        if let Some(last) = own.take() {
+                            end_own_turn(db, key, &last)?;
+                            if let Some((_, mut c)) = cancel.take() { let _ = c.write_u8(1).await; }
+                        }
+                        // With a message on its way the session is busy already, in the name of that message.
+                        if active.is_none() && let Some(id) = claude_stream::self_started(&f, session) {
+                            let name = format!("{SELF_STARTED}{id}");
+                            if db.execute("UPDATE structured_launches SET active_logical=?2 WHERE launch_key=?1 AND active_logical IS NULL", params![key, name])? == 1 {
+                                own = Some(name);
+                            }
+                        }
+                        continue;
+                    }
+                    let unnamed = f["type"] == "result" && f["session_id"] == session && !claude_stream::names_message(&f);
+                    if unnamed && active.as_ref().is_none_or(|t| t.receipt.phase != "acknowledged") {
+                        let id = f["uuid"].as_str().unwrap_or("turn").to_owned();
+                        let turn = own.as_deref().and_then(|own| own.strip_prefix(SELF_STARTED)).unwrap_or(&id);
+                        if let Some(error) = claude_stream::turn_error(&f, turn_error.take())
+                            && save_claude_error(db, key, session, turn, None, &error)?
+                        {
+                            crate::live_reply::notify_reply(&db_path, key);
+                        }
+                        if let Some(last) = own.take() {
+                            end_own_turn(db, key, &last)?;
+                            if let Some((_, mut c)) = cancel.take() { let _ = c.write_u8(1).await; }
+                        }
+                        continue;
                     }
                 }
                 if p == Protocol::Codex && cancel.as_ref().is_some_and(|(id,_)| f["id"] == *id) {
@@ -3148,7 +3395,13 @@ async fn run(
                 {
                     t.ack(db, &active_turn).await?;
                 }
-                let (turn, interrupted) = match p.event(&f,session,t.id){
+                let event = p.event(&f,session,t.id);
+                if p == Protocol::Claude && matches!(event, Event::Started(_)) && let Some(client) = held.take() {
+                    seq += 1;
+                    wire.write_frame(p.cancel(seq,session,"")).await?;
+                    cancel = Some((seq,client));
+                }
+                let (turn, interrupted) = match event {
                     Event::Accepted(turn)=>{
                         t.evidence(db,&turn,EvidenceKind::Acceptance,"accepted")?;
                         t.record_accept_ms(db, frame_elapsed_ms);
@@ -3187,10 +3440,11 @@ async fn run(
                         (turn, f["result"]["stopReason"]=="cancelled")
                     }
                     Event::Completed(turn) if p == Protocol::Claude => {
-                        // The end of a turn that Claude Code started by itself, before it came to this message.
-                        if t.receipt.phase != "acknowledged" && !claude_stream::names_message(&f) { continue; }
-                        if f["is_error"] == true {
-                            eprintln!("Claude Code ended the turn with an error: {} {}", f["subtype"], f["result"]);
+                        if let Some(error) = claude_stream::turn_error(&f, turn_error.take()) {
+                            eprintln!("Claude Code ended the turn with an error: {} {}", f["subtype"], error.kind);
+                            if save_claude_error(db, key, session, &turn, Some(t.receipt.logical.as_str()), &error)? {
+                                crate::live_reply::notify_reply(&db_path, key);
+                            }
                         }
                         // The Stop hook saves the reply. The text in this frame is the same one.
                         (turn, claude_stream::aborted(&f))
@@ -3239,6 +3493,7 @@ async fn run(
                     // "stopped" describes the terminal state, not who ended the turn.
                     let _=c.write_u8(1).await;
                 }
+                if let Some(mut c)=held.take() { let _=c.write_u8(1).await; }
                 active=None;
                 if disconnected {return Err(io::Error::from(io::ErrorKind::NotConnected).into())}
             }
@@ -3444,10 +3699,167 @@ mod tests {
             .unwrap();
         assert_eq!(left, 0);
 
-        // No bot can be set to it.
-        assert!(!valid_transport_name("claude_stream"));
-        assert!(set_bot_transport(&db, "bot", "claude_stream").is_err());
-        assert!(db.execute("INSERT INTO bot_turn_transports(bot,turn_transport) VALUES('bot','claude_stream')", []).is_err());
+    }
+
+    #[test]
+    fn transports_of_the_older_table_stay_when_a_bot_can_be_set_to_the_claude_stream() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE bot_turn_transports (bot TEXT PRIMARY KEY, turn_transport TEXT NOT NULL DEFAULT 'core'
+                CHECK(turn_transport IN ('core','codex_rpc','agy_acp')));
+             INSERT INTO bot_turn_transports VALUES('a','core'),('b','codex_rpc'),('c','agy_acp');",
+        )
+        .unwrap();
+        let set = "INSERT INTO bot_turn_transports VALUES('d','claude_stream')";
+        assert!(db.execute(set, []).is_err());
+        let before = list_bot_transports(&db).unwrap();
+        for _ in 0..2 {
+            db.execute_batch(include_str!("../migrate-dispatch-attempts.sql")).unwrap();
+            allow_claude_stream(&db).unwrap();
+            assert_eq!(list_bot_transports(&db).unwrap(), before);
+        }
+        db.execute(set, []).unwrap();
+        assert!(db.execute("INSERT INTO bot_turn_transports VALUES('e','other')", []).is_err());
+        assert!(valid_transport_name("claude_stream"));
+        db.query_row("SELECT count(error_kind)+count(error_text)+count(error_ms) FROM structured_launches", [], |r| r.get::<_, i64>(0)).unwrap();
+    }
+
+    fn claude_errors(d: &Direct<'_>) -> Vec<(String, Option<i64>)> {
+        let db = history::connection(d.history.file()).unwrap();
+        let mut rows = db.prepare("SELECT event_key,in_reply_to FROM journal WHERE detail='Claude Code error' ORDER BY id").unwrap();
+        rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[tokio::test]
+    async fn each_failed_claude_turn_is_told_once_and_only_an_account_error_stops_the_session() {
+        for (name, state) in [
+            ("rate_limit", "error"), ("authentication_failed", "error"), ("billing_error", "error"),
+            ("account_on_hold", "error"), ("server_error", "idle"), ("overloaded", "idle"),
+        ] {
+            with_writer(Protocol::Claude, async |d, a, mut frames, replies| {
+                let id = start_claude(&d, a, &mut frames, &replies).await;
+                replies.send(json!({"type":"assistant","parent_tool_use_id":null,"session_id":"root","error":name,
+                    "message":{"content":[{"type":"text","text":"It failed."}]}})).await.unwrap();
+                replies.send(json!({"type":"result","subtype":"success","is_error":true,"result":"It failed.",
+                    "session_id":"root","user_message_uuid":id})).await.unwrap();
+                idle(&d, a).await;
+                let row = (format!("claude-error:root:{id}"), d.task);
+                assert_eq!(claude_errors(&d), [row.clone()], "{name}");
+                let mut db = history::connection(d.history.file()).unwrap();
+                let again = claude_stream::TurnError { kind: "server_error", text: "x".into() };
+                assert!(!save_claude_error(&mut db, &d.key, "root", &id, None, &again).unwrap());
+                assert_eq!(claude_errors(&d), [row]);
+                let answers: i64 = db.query_row("SELECT count(*) FROM helper_replies WHERE reply_for=?1", [&d.key], |r| r.get(0)).unwrap();
+                assert_eq!(answers, 0, "nobody takes it for an answer");
+                let kept = claude_stream::TurnError { kind: if state == "error" { name_of(name) } else { "server_error" }, text: "It failed.".into() };
+                set_error(&db, &d.key, &kept).unwrap();
+                let status = d.reconcile_sync(a).unwrap();
+                assert_eq!(status.turn_transport.as_deref(), Some("claude_stream"));
+                let status = status.status.unwrap();
+                assert_eq!(status.state, state, "{name}");
+                if state == "error" {
+                    assert_eq!((status.kind.as_deref(), status.msg.as_str()), (Some(name), "It failed."));
+                    let event = crate::bots::quota_fallback::kind_event("swarmhub-claude", name, &status.msg, now());
+                    assert_eq!(event.unwrap().provider, "Claude");
+                }
+            })
+            .await;
+        }
+    }
+
+    fn name_of(name: &str) -> &'static str {
+        ["rate_limit", "authentication_failed", "billing_error", "account_on_hold"].into_iter().find(|kind| *kind == name).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_before_the_turn_waits_for_it_and_leaves_no_error() {
+        with_writer(Protocol::Claude, async |d, a, mut frames, replies| {
+            let p = Protocol::Claude;
+            let id = claude_stream::message_uuid("root", 3);
+            let provider = async {
+                assert_eq!(frames.recv().await.unwrap(), p.prompt(3, "root", "first"));
+                // Stop is pressed while the message still waits.
+                let stop = async {
+                    assert!(timeout(Duration::from_millis(200), frames.recv()).await.is_err(), "nothing runs yet");
+                    replies.send(json!({"type":"user","isReplay":true,"uuid":id,"session_id":"root"})).await.unwrap();
+                    assert_eq!(frames.recv().await.unwrap()["request"]["subtype"], "interrupt");
+                    replies.send(json!({"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"root",
+                        "terminal_reason":"aborted_streaming","user_message_uuid":id})).await.unwrap();
+                };
+                assert_eq!(tokio::join!(d.interrupt_turn(a), stop).0.unwrap(), "stopped");
+            };
+            tokio::join!(d.submit(a, "first", Some("idle")), provider).0.unwrap();
+            idle(&d, a).await;
+            assert!(claude_errors(&d).is_empty());
+            assert_eq!(d.reconcile_sync(a).unwrap().status.unwrap().state, "idle");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_claude_starts_by_itself_keeps_the_session_busy_and_can_be_stopped() {
+        with_writer(Protocol::Claude, async |d, a, mut frames, replies| {
+            let init = json!({"type":"system","subtype":"init","session_id":"root","uuid":"wake","apiKeySource":"none"});
+            replies.send(init).await.unwrap();
+            while !d.busy(a).unwrap() { tokio::time::sleep(Duration::from_millis(5)).await; }
+            assert_eq!(d.reconcile_sync(a).unwrap().status.unwrap().state, "working", "no renewal may end it");
+            assert!(d.submit(a, "first", Some("idle")).await.is_err(), "the message waits");
+            let stops = async {
+                assert_eq!(frames.recv().await.unwrap()["request"]["subtype"], "interrupt");
+                replies.send(json!({"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"root",
+                    "terminal_reason":"aborted_streaming"})).await.unwrap();
+            };
+            assert_eq!(tokio::join!(d.interrupt_turn(a), stops).0.unwrap(), "stopped");
+            assert!(!d.busy(a).unwrap());
+            assert!(claude_errors(&d).is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_start_is_reported_at_once_and_only_a_confirmed_exit_frees_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (_, key) = history.start_launch("core", "bot", "first", None, "{}", "").unwrap().unwrap();
+        let terminal = |live: bool| Terminal::from_holder("h1".into(), 12, 1, live, None, None, None, None,
+            Some("bot".into()), Some("swarmhub-claude".into()), key.clone(), Default::default());
+        let db = history.db().unwrap();
+        Protocol::Claude.pin(&db, &key).unwrap();
+        save_start_failure(history.file(), &key, &claude_stream::TurnError { kind: "billing_error", text: "no".into() }).unwrap();
+        let bound = timeout(Duration::from_secs(5), bind(&history, &terminal(true), &key)).await.expect("no wait for the deadline");
+        assert!(matches!(bound, Err(Failure::Input(why)) if why == claude_stream::not_started("billing_error")));
+
+        db.execute("UPDATE structured_launches SET active_logical='self:wake'", []).unwrap();
+        // A list without the session, as after a holder that did not answer, and a live session free nothing.
+        assert_eq!(clear_exited(&history, &[]).unwrap(), 0);
+        assert_eq!(clear_exited(&history, &[terminal(true)]).unwrap(), 0);
+        assert_eq!(clear_exited(&history, &[terminal(false)]).unwrap(), 1);
+        assert_eq!(clear_exited(&history, &[terminal(false)]).unwrap(), 0);
+    }
+
+    #[test]
+    fn only_the_plain_claude_template_in_the_holder_gets_the_stream_and_a_billed_bot_does_not_start_again() {
+        use crate::{runtimes::{ModelAgent, ModelTarget}, sessions::{SessionBackendKind, set_bot_session_backend}};
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (_, key) = history.start_launch("core", "b", "first", None, "{}", "").unwrap().unwrap();
+        let db = history.db().unwrap();
+        db.execute("UPDATE journal SET parent_bot_id='b' WHERE launch_key=?1", [&key]).unwrap();
+        set_bot_transport(&db, "b", "claude_stream").unwrap();
+        let own = format!("{} run-claude", std::env::current_exe().unwrap().display());
+        let target = ModelTarget::Builtin(ModelAgent::Claude);
+        let route = |command: &str| launch_route(&db, Some("b"), Some(&target), command).unwrap();
+        assert_eq!(route(&own).unwrap().transport, None, "Core has a terminal to type into");
+        set_bot_session_backend(&db, "b", SessionBackendKind::Holder, false).unwrap();
+        assert_eq!(route(&own).unwrap().transport, Some(Protocol::Claude));
+        for custom in [format!("{own} --model opus"), format!("env A=b {own}"), "claude".into()] {
+            assert_eq!(route(&custom).unwrap().transport, None, "{custom}");
+        }
+        Protocol::Claude.pin(&db, &key).unwrap();
+        set_error(&db, &key, &claude_stream::TurnError { kind: "billing_error", text: "no".into() }).unwrap();
+        assert_eq!(route(&own), Err(BILLING_HOLD));
+        set_bot_transport(&db, "b", "claude_stream").unwrap();
+        assert!(route(&own).is_ok(), "a person decided");
     }
 
     fn receipt(d: &Direct<'_>) -> Receipt {
@@ -4061,7 +4473,7 @@ mod tests {
         let history = History::open_at(&dir.path().join("workspace")).unwrap();
         let db = history.db().unwrap();
         let on = |agent| Some(ModelTarget::Builtin(agent));
-        let route = |target: Option<ModelTarget>| launch_route(&db, Some("b"), target.as_ref()).unwrap();
+        let route = |target: Option<ModelTarget>| launch_route(&db, Some("b"), target.as_ref(), "claude").unwrap();
         let holder = |strict| {
             set_bot_session_backend(&db, "b", SessionBackendKind::Holder, strict).unwrap();
             BotSessionBackend { session_backend: SessionBackendKind::Holder, strict }
@@ -4100,7 +4512,7 @@ mod tests {
             Some(ModelTarget::Environment),
             None,
         ];
-        let route = |target: &Option<ModelTarget>| launch_route(&db, Some("b"), target.as_ref()).unwrap();
+        let route = |target: &Option<ModelTarget>| launch_route(&db, Some("b"), target.as_ref(), "claude").unwrap();
         let typed = LaunchRoute { transport: None, backend: BotSessionBackend::default() };
 
         // No transport row, and a row that says `core`, are the same.

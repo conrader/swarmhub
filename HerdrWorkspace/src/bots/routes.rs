@@ -238,26 +238,44 @@ async fn get_turn_transport(State(w): State<Workspace>, Path(id): Path<String>) 
     })())
 }
 
+fn streams_claude(template: &crate::core::Template) -> bool {
+    crate::runtimes::own_claude_wrapper(&template.command)
+}
+
 async fn set_turn_transport(
     State(w): State<Workspace>,
     Path(id): Path<String>,
     bytes: Bytes,
 ) -> Response {
+    // Without the list no template can be checked, and `claude_stream` is refused. The others need none.
+    let templates = if String::from_utf8_lossy(&bytes).contains("claude_stream") {
+        w.templates().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     answered((|| {
         let req: TurnTransportBody = body(
             &bytes,
-            r#"Send {"transport":"core"|"codex_rpc"|"agy_acp"}."#,
+            r#"Send {"transport":"core"|"codex_rpc"|"agy_acp"|"claude_stream"}."#,
         )?;
         let transport = req.transport.trim();
         if !crate::dispatch::structured::valid_transport_name(transport) {
             return Err(invalid(
-                "Choose one of 'core', 'codex_rpc', or 'agy_acp' for transport.",
+                "Choose one of 'core', 'codex_rpc', 'agy_acp', or 'claude_stream' for transport.",
             ));
         }
         let db = w.history.db().map_err(storage)?;
         let bot = super::one(&db, &id.to_ascii_lowercase())
             .map_err(storage)?
             .ok_or_else(unknown)?;
+        if transport == "claude_stream" {
+            let catalog = crate::runtimes::Catalog::load(w.history.file());
+            if !super::desk::configured_template(&bot.template, &templates, &catalog).is_some_and(streams_claude) {
+                return Err(invalid(
+                    "Only a bot on the built-in Claude template can use 'claude_stream'. A template with its own command needs a terminal.",
+                ));
+            }
+        }
         crate::dispatch::structured::set_bot_transport(&db, &bot.id, transport)
             .map_err(storage)?;
         Ok(Json(json!({
@@ -2399,6 +2417,18 @@ mod tests {
     use super::*;
     use crate::bots::{plans::When, testing};
     use rusqlite::params;
+
+    #[test]
+    fn only_the_built_in_claude_template_can_be_set_to_the_claude_stream() {
+        let own = std::env::current_exe().unwrap().display().to_string();
+        let streams = |command: String| {
+            super::streams_claude(&crate::core::Template { name: "claude".into(), description: String::new(), error: None, command })
+        };
+        assert!(streams(format!("{own} run-claude")));
+        for custom in [format!("{own} run-claude --model opus"), format!("{own} run-codex"), "claude".into(), String::new()] {
+            assert!(!streams(custom.clone()), "{custom}");
+        }
+    }
 
     #[test]
     fn the_directory_carries_each_bots_newest_conversation_line_for_the_phone() {

@@ -3066,7 +3066,7 @@ async fn launch_agent(
         }
     }
     let route = dispatch::structured::launch_route(
-        &*w.history.reader().map_err(StoreError::from)?, owner.as_deref(), catalog.model_target(&template).as_ref(),
+        &*w.history.reader().map_err(StoreError::from)?, owner.as_deref(), catalog.model_target(&template).as_ref(), &template.command,
     ).map_err(StoreError::from)?.map_err(ApiError::Conflict)?;
     let transport = route.transport;
     // A strict holder route never falls back to Core (`launch_with_canary`).

@@ -180,6 +180,12 @@ pub struct Terminal {
     pub exit_code: Option<i32>,
     pub reason: Option<String>,
     pub first_message: Option<FirstMessage>,
+    /// How messages reach a session that is not typed into (`dispatch::structured::Protocol`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_transport: Option<String>,
+    /// Whether the session has a terminal to attach to. Only the holder has sessions without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<bool>,
     /// Whether the program ever reported its status. Core types a launch's first task only after that.
     #[serde(default, skip_serializing)]
     reported: bool,
@@ -3284,6 +3290,8 @@ impl Terminal {
             exit_code,
             reason,
             first_message: None,
+            turn_transport: None,
+            interactive: None,
             reported: false,
             turn: 0,
             labels: extra_labels,

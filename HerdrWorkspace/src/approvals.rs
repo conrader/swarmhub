@@ -1394,26 +1394,37 @@ fn supported(request: &HookRequest) -> bool {
 /// A hook failure or timeout returns no decision, leaving the provider's flow intact.
 pub fn permission_hook(provider: Provider) {
     let answer = read_hook().and_then(|hook| ask_desk(provider, "PermissionRequest", hook));
-    if let Ok(Some((byte, mut stream))) = answer {
-        let reason = if byte == b'D' {
-            // It comes with the answer or not at all, and without it the denial stands.
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            read_reason(&mut stream)
-        } else {
-            None
-        };
-        if let Some(output) = permission_output(byte, reason.as_deref()) {
-            println!("{output}");
+    let terminal = std::env::var_os(crate::agent::claude_stream::ENV).is_none();
+    let (byte, reason) = match answer {
+        Ok(Some((byte, mut stream))) => {
+            let reason = if byte == b'D' {
+                // It comes with the answer or not at all, and without it the denial stands.
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                read_reason(&mut stream)
+            } else {
+                None
+            };
+            (Some(byte), reason)
         }
+        _ => (None, None),
+    };
+    if let Some(output) = permission_output(byte, reason.as_deref(), terminal) {
+        println!("{output}");
     }
 }
 
-/// What the agent's `PermissionRequest` hook prints. `message` is what the agent reads about a denial.
-fn permission_output(byte: u8, reason: Option<&str>) -> Option<serde_json::Value> {
+/// What the agent's `PermissionRequest` hook prints. `message` is what the agent reads about a denial. `byte` is `None`
+/// when nobody answered in time. Without output the agent asks in its terminal, so a session that has none
+/// (`terminal`) gets a denial that says why.
+fn permission_output(byte: Option<u8>, reason: Option<&str>, terminal: bool) -> Option<serde_json::Value> {
     let decision = match byte {
-        b'A' => json!({"behavior": "allow"}),
-        b'D' => json!({"behavior": "deny", "message": reason.unwrap_or("SwarmHub did not approve this tool call.")}),
-        _ => return None,
+        Some(b'A') => json!({"behavior": "allow"}),
+        Some(b'D') => json!({"behavior": "deny", "message": reason.unwrap_or("SwarmHub did not approve this tool call.")}),
+        _ if terminal => return None,
+        Some(b'T') => json!({"behavior": "deny",
+            "message": "SwarmHub did not approve this tool call; this session has no terminal to review it in."}),
+        _ => json!({"behavior": "deny",
+            "message": "SwarmHub got no approval for this tool call in time, and this session has no terminal to ask in."}),
     };
     Some(json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}))
 }
@@ -2485,7 +2496,7 @@ mod helper_auto_tests {
         let reason = read_reason(&mut &sent[1..]);
         assert_eq!(reason.as_deref(), Some("Zażółć: use the worktree"));
         assert_eq!(
-            permission_output(sent[0], reason.as_deref()),
+            permission_output(Some(sent[0]), reason.as_deref(), true),
             Some(json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
                 "decision": {"behavior": "deny", "message": "Zażółć: use the worktree"}}}))
         );
@@ -2501,12 +2512,21 @@ mod helper_auto_tests {
         for mut rest in cut {
             assert_eq!(read_reason(&mut rest), None);
         }
-        let plain = permission_output(b'D', None).unwrap();
+        let plain = permission_output(Some(b'D'), None, true).unwrap();
         assert_eq!(plain["hookSpecificOutput"]["decision"]["behavior"], "deny");
         assert_eq!(plain["hookSpecificOutput"]["decision"]["message"], "SwarmHub did not approve this tool call.");
-        let allowed = permission_output(b'A', None).unwrap();
+        let allowed = permission_output(Some(b'A'), None, true).unwrap();
         assert_eq!(allowed["hookSpecificOutput"]["decision"], json!({"behavior": "allow"}));
-        assert_eq!(permission_output(b'T', None), None);
+        assert_eq!(permission_output(Some(b'T'), None, true), None);
+        assert_eq!(permission_output(None, None, true), None);
+        // Without a terminal nobody could answer there, so the agent reads why it may not go on.
+        for (byte, why) in [(Some(b'T'), "no terminal to review it in"), (None, "in time")] {
+            let denied = permission_output(byte, None, false).unwrap();
+            let decision = &denied["hookSpecificOutput"]["decision"];
+            assert_eq!(decision["behavior"], "deny");
+            assert!(decision["message"].as_str().unwrap().contains(why), "{decision}");
+        }
+        assert_eq!(permission_output(Some(b'A'), None, false).unwrap(), allowed);
         // Only a parent bot's denial carries one: the person's page has no such choice.
         assert!(serde_json::from_str::<Decision>(r#"{"deny_with":"x"}"#).is_err());
         assert_eq!(serde_json::from_str::<Decision>(r#""deny""#).unwrap(), Decision::Deny);

@@ -25,4 +25,4 @@ SELECT j.id, j.reply_for, j.text, j.detail, j.at_ms,
 FROM journal j
 LEFT JOIN journal_reply_boundaries b ON b.reply_id=j.id
 LEFT JOIN journal_reply_captures c ON c.reply_id=j.id
-WHERE j.kind='reply';
+WHERE j.kind='reply' AND coalesce(j.detail,'')!='Claude Code error';

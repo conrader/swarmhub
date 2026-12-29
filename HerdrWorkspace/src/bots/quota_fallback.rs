@@ -139,6 +139,27 @@ pub(crate) fn quota_event(template: &str, text: &str, now_ms: i64) -> Option<Quo
     Some(QuotaEvent { provider: quota_scope(template)?.to_owned(), until_ms, stated: reset.is_some() })
 }
 
+/// Until when a session waits that stopped on a limit at `at_ms`: the reset its message names, else an hour.
+pub(crate) fn limit_until(text: &str, at_ms: i64) -> i64 {
+    reset_at(text, at_ms)
+        .filter(|until| *until > at_ms)
+        .unwrap_or(at_ms.saturating_add(DEFAULT_MS))
+        .min(at_ms.saturating_add(MAX_MS))
+}
+
+/// The event of a Claude session without a terminal (`dispatch::structured`). Claude Code named the kind of its error
+/// there, so the wording does not matter. An account that is signed out or on hold cannot work either.
+pub(crate) fn kind_event(template: &str, kind: &str, text: &str, now_ms: i64) -> Option<QuotaEvent> {
+    if program(template)? != ModelAgent::Claude || !crate::agent::claude_stream::stops_account(kind) {
+        return None;
+    }
+    Some(QuotaEvent {
+        provider: quota_scope(template)?.to_owned(),
+        until_ms: limit_until(text, now_ms),
+        stated: reset_at(text, now_ms).is_some_and(|until| until > now_ms),
+    })
+}
+
 /// An agent in `error` status: the quota event its message names, or, when the message says nothing we know,
 /// a saved usage reading at 100 % for its provider (until that window resets). Not for Claude: its reading can
 /// be full while extra usage keeps it working, and it may belong to another account, so only Claude's own
