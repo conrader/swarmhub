@@ -310,6 +310,27 @@ impl Places {
     }
 }
 
+/// Changes whenever a file changes in the folder that Core reads its templates from (`Places::templates`).
+pub(crate) fn templates_stamp() -> String {
+    let config = setting("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|folder| folder.is_absolute())
+        .or_else(|| setting("HOME").map(|home| PathBuf::from(home).join(".config")));
+    let mut files: Vec<String> = config
+        .and_then(|config| fs::read_dir(config.join("herdr-core/templates")).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let meta = fs::metadata(entry.path()).ok()?;
+            let changed = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some(format!("{}:{}:{}", entry.file_name().to_string_lossy(), meta.len(), changed.as_nanos()))
+        })
+        .collect();
+    files.sort();
+    files.join("\n")
+}
+
 /// Herdr Core's socket, by Core's own rule: `HC_SOCKET`; else `<session>.sock` in `$XDG_RUNTIME_DIR/herdr-core`,
 /// in `/run/user/<uid>/herdr-core` where that folder exists, or in the session's state folder (macOS).
 fn core_socket(

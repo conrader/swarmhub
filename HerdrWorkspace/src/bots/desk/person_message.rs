@@ -237,7 +237,7 @@ impl Request {
                     if !configured_mismatch {
                         return Ok(agent);
                     }
-                    let Ok(templates) = w.core.templates().await else {
+                    let Ok(templates) = w.templates().await else {
                         return Ok(agent);
                     };
                     let catalog = crate::runtimes::Catalog::load(w.history.file());
@@ -252,8 +252,7 @@ impl Request {
                 } else {
                     // Validate the replacement before retiring a usable launch. Re-read the exact
                     // incarnation under the same lock used by task delivery and /end-if-idle.
-                    w.core
-                        .templates()
+                    w.templates()
                         .await
                         .map_err(|_| hold("Waiting for model information."))?
                 };

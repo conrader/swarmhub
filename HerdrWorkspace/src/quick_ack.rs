@@ -720,7 +720,7 @@ async fn resolve_bot(w: &Workspace, id: &str) -> Result<Option<Resolved>, ApiErr
 }
 
 async fn resolve_bot_with_mode(w: &Workspace, id: &str, prefer_fast: bool) -> Result<Option<Resolved>, ApiError> {
-    match w.core.templates().await {
+    match w.templates().await {
         Ok(templates) => resolve(w, &templates, id, prefer_fast),
         Err(_) => {
             let db = w.history.db()?;

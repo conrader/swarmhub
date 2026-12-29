@@ -1003,7 +1003,9 @@ async fn recover_artifact_footer(w: &crate::Workspace, agent: &crate::core::Term
 /// and re-verifies terminal identity/turn immediately before sending key `0` (Skip).
 async fn recover_feedback_survey(w: &crate::Workspace, agent: &crate::core::Terminal) -> Option<crate::core::Terminal> {
     let key = agent.launch_key()?;
-    if !working(agent)
+    // The holder keeps no screen, and only Core presses the key.
+    if agent.is_holder()
+        || !working(agent)
         || w.approvals.waits_on(key).unwrap_or(true)
         || w.drafts.has_agent_draft(key).unwrap_or(true)
     {

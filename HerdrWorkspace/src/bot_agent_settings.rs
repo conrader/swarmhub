@@ -796,7 +796,7 @@ async fn choices(
     let eligible: Vec<_> = bots.into_iter().filter(|b| b.id != owner).collect();
     let mut options = Vec::new();
     if !eligible.is_empty()
-        && let Ok(templates) = w.core.templates().await
+        && let Ok(templates) = w.templates().await
     {
         let catalog = Catalog::load(w.history.file());
         let defaults = bots::Settings::load(&*w.history.db()?).map_err(StoreError::from)?.default_models;
@@ -892,9 +892,9 @@ async fn save(
     let optional_templates = matches!(&body, Edit::Effort(edit) if edit.needs_validation())
         || matches!(&body, Edit::Model(edit) if matches!(edit.helper_reasoning_effort, Some(Some(_))));
     let templates = if requires_templates {
-        w.core.templates().await?
+        w.templates().await?
     } else if optional_templates {
-        w.core.templates().await.unwrap_or_default()
+        w.templates().await.unwrap_or_default()
     } else {
         Vec::new()
     };
