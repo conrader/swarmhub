@@ -107,9 +107,12 @@ struct ChatStanding: Equatable {
 }
 
 extension ChatStanding {
+    /// Safety bound so a delivered task that never enters `working` or replies never stays stuck on "Waking up…".
+    static let wakingTimeout: TimeInterval = 120
+
     /// What the bot on the message box says: the one place in its chat that tells what it does now. The sentence of its
     /// plan comes before the single step it is at; a trouble comes before both.
-    func status(of name: String, sleeping: Bool, plan: TurnPlan? = nil, lineMatters: Bool = false) -> String {
+    func status(of name: String, sleeping: Bool, plan: TurnPlan? = nil, lineMatters: Bool = false, waking: Bool = false) -> String {
         if place != .needsYou, let plan, plan.isShownLive, !(place == .working && lineMatters) {
             if plan.isWaiting { return plan.waitingLabel(locale: L10n.renderLocale) }
             if place == .working, let intro = plan.intro { return intro }
@@ -117,7 +120,12 @@ extension ChatStanding {
         return switch place {
         case .needsYou: L10n.tr("%@ waits for you", name)
         case .working: sentence
-        case .finished, .resting, .sleeping: sleeping ? L10n.tr("%@ is asleep and wakes when you write", name) : L10n.tr("%@ is ready", name)
+        case .finished, .resting, .sleeping:
+            if waking {
+                L10n.tr("Waking up…")
+            } else {
+                sleeping ? L10n.tr("%@ is asleep and wakes when you write", name) : L10n.tr("%@ is ready", name)
+            }
         }
     }
 }

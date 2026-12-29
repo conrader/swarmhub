@@ -361,6 +361,11 @@ textarea { resize:vertical; width:100%; }
 #profile-first-compose .compose-actions { flex-wrap:wrap; }
 .blocked-agent { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:0 2px 8px; }
 .blocked-agent p { flex:1 1 210px; margin:0; }
+.waking-status { display:flex; align-items:center; gap:7px; padding:4px 8px 6px; color:var(--muted); font-size:.86rem; font-weight:500; }
+.waking-status[hidden] { display:none; }
+.waking-dot { width:7px; height:7px; border-radius:999px; background:var(--accent); flex:none; animation:waking-pulse 1.2s ease-in-out infinite; }
+@keyframes waking-pulse { 0%, 100% { opacity:.35; transform:scale(.88); } 50% { opacity:1; transform:scale(1); } }
+@media (prefers-reduced-motion: reduce) { .waking-dot { animation:none; opacity:.8; } }
 .compose-actions,.details-header { justify-content:space-between; }
 .compose-tools { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 .details { border-left:1px solid var(--line); width:240px; }

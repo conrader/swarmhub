@@ -1001,6 +1001,26 @@ struct HerdrClient: Sendable {
         let taskId: Int
         let revision, state, text: String
         let final: Bool
+        var delivery: String? = nil
+        var cancellable: Bool? = nil
+        var waking: Bool? = nil
+        var deliveredMs: Int64? = nil
+
+        /// True when the server reports this task as delivered (non-cancellable) and still awaiting turn start.
+        func isWaking(at now: Date, timeout: TimeInterval = ChatStanding.wakingTimeout) -> Bool {
+            guard !final, state == "received" else { return false }
+            let active: Bool
+            if let waking {
+                active = waking
+            } else {
+                active = delivery == "sent" && cancellable != true
+            }
+            guard active else { return false }
+            if let deliveredMs, deliveredMs > 0 {
+                return now.timeIntervalSince1970 * 1000 - Double(deliveredMs) < timeout * 1000
+            }
+            return true
+        }
     }
 
     struct QueueStatus: Decodable {

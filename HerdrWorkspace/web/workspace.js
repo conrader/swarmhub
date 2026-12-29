@@ -242,6 +242,59 @@ function renderRoster() {
   window.groupWorkspace?.renderRoster(filter);
 }
 
+const WAKING_TIMEOUT_MS = 120000;
+let wakingTimer = null;
+
+function noteBotDelivered(botId, taskId, nowMs = Date.now()) {
+  if (!botId) return;
+  if (!app.deliveredByBot) app.deliveredByBot = new Map();
+  app.deliveredByBot.set(botId, { taskId, atMs: nowMs });
+  renderState();
+}
+
+function clearBotDelivered(botId, taskId = null) {
+  const entry = app.deliveredByBot?.get(botId);
+  if (!entry) return;
+  if (taskId == null || entry.taskId === taskId) app.deliveredByBot.delete(botId);
+}
+
+function isBotWaking(bot, agent, taskStatuses, deliveredByBot, nowMs = Date.now()) {
+  if (!bot) return false;
+  const agentState = agent?.status?.state;
+  if (agentState === "working" || agentState === "running" || agentState === "blocked" || agentState === "error") {
+    return false;
+  }
+  const rows = (taskStatuses || []).filter((s) => s.bot === bot.id && !s.final);
+  for (const row of rows) {
+    const active = row.state === "received" && (row.waking === true || (row.waking == null && row.delivery === "sent" && row.cancellable !== true));
+    if (active) {
+      if (row.delivered_ms > 0 && nowMs - row.delivered_ms >= WAKING_TIMEOUT_MS) continue;
+      return true;
+    }
+  }
+  const local = deliveredByBot?.get(bot.id);
+  if (local && nowMs - local.atMs >= 0 && nowMs - local.atMs < WAKING_TIMEOUT_MS) {
+    const row = rows.find((s) => s.task_id === local.taskId);
+    if (row && (row.cancellable === true || row.state === "queued_behind_active_work" || row.state === "awaiting_approval" || row.state === "working")) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function scheduleWakingExpiry(bot, agent, taskStatuses, deliveredByBot, nowMs = Date.now()) {
+  if (wakingTimer) { clearTimeout(wakingTimer); wakingTimer = null; }
+  if (!isBotWaking(bot, agent, taskStatuses, deliveredByBot, nowMs)) return;
+  let remaining = WAKING_TIMEOUT_MS;
+  for (const row of (taskStatuses || []).filter((s) => s.bot === bot.id && !s.final && s.state === "received" && s.waking === true)) {
+    if (row.delivered_ms > 0) remaining = Math.min(remaining, Math.max(250, WAKING_TIMEOUT_MS - (nowMs - row.delivered_ms)));
+  }
+  const local = deliveredByBot?.get(bot.id);
+  if (local) remaining = Math.min(remaining, Math.max(250, WAKING_TIMEOUT_MS - (nowMs - local.atMs)));
+  wakingTimer = setTimeout(() => { wakingTimer = null; renderState(); }, remaining);
+}
+
 function renderState() {
   $("demo-banner").hidden = !app.authorized || !app.demo;
   const agent = active();
@@ -260,9 +313,16 @@ function renderState() {
   $("first").hidden = connected && !available();
   $("title").textContent = profile?.name || title(agent);
   window.agentProfiles.avatar($("badge"), profile?.name || (agent ? title(agent) : "S"), profile?.avatar, profile?.id, profile?.avatar_key);
-  const sessionStatus = connected && agent ? status(agent) : noSession ? "Ready to start" : profile ? "Saved session" : "";
+  const waking = connected && isBotWaking(botTarget(), agent, app.taskStatuses, app.deliveredByBot);
+  if (agent?.status?.state === "working" || agent?.status?.state === "running" || agent?.status?.state === "blocked" || agent?.status?.state === "error") {
+    if (botTarget()) clearBotDelivered(botTarget().id);
+  }
+  const sessionStatus = waking ? "Waking up…" : connected && agent ? status(agent) : noSession ? "Ready to start" : profile ? "Saved session" : "";
   $("headline").textContent = [profile?.subtitle, sessionStatus].filter(Boolean).join(" · ")
     || (agent ? status(agent) : "Give an agent a task");
+  const wakingEl = $("waking-status");
+  if (wakingEl) wakingEl.hidden = !waking;
+  scheduleWakingExpiry(botTarget(), agent, app.taskStatuses, app.deliveredByBot);
   $("welcome").hidden = hasSelection;
   $("welcome-copy").textContent = connected && !available()
     ? "Create an agent and draft a task now. Add a Herdr template when you’re ready to send it."
@@ -869,6 +929,14 @@ async function readHistory(older = false) {
     if (!history.older || older) history.before = page.before;
     if (older) history.older = true;
     history.first = false;
+    if (!older) {
+      const bot = botTarget();
+      const entry = bot && app.deliveredByBot?.get(bot.id);
+      if (entry && page.items.some((item) => item.kind === "reply" && (item.id > entry.taskId || (item.reply_to_id != null && item.reply_to_id >= entry.taskId)))) {
+        clearBotDelivered(bot.id, entry.taskId);
+        renderState();
+      }
+    }
     show("history-error", "");
     showEntries();
     renderDraft();
@@ -965,6 +1033,7 @@ async function refresh() {
     app.attachments = Boolean(state.attachments);
     app.botQueue = Boolean(state.bot_message_queue);
     app.bots = state.bot_targets || [];
+    app.taskStatuses = Array.isArray(state.task_statuses) ? state.task_statuses : [];
     app.asyncIngest = Boolean(state.async_message_ingest && state.message_idempotency);
     app.connectedFiles = Boolean(state.connected_files);
     app.terminalAttach = Boolean(state.terminal_attach);
@@ -2273,7 +2342,12 @@ async function refreshBotReceipts() {
       const status = await api(path).catch(() => null);
       if (!current()) return;
       if (status && status.state !== "pending") {
-        if (status.state !== "sent") show("notice", status.detail || "Delivery unconfirmed. Check the conversation.");
+        if (status.state === "sent") {
+          if (typeof noteBotDelivered === "function") noteBotDelivered(bot.id, item.task);
+        } else {
+          if (typeof clearBotDelivered === "function") clearBotDelivered(bot.id, item.task);
+          show("notice", status.detail || "Delivery unconfirmed. Check the conversation.");
+        }
         saveTabDraft("queued", key.slice("queued:".length), null);
         return;
       }
