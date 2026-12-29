@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.271 (build 303)
+
+Server 0.2.191 (unchanged) · iOS 0.8.271 (build 38).
+
+- Raises `HerdrAboutYou.limit` 5× from 800 to 4,000 characters (with a 5,000-byte UTF-8 ceiling that fits whole inside the server's 12 KiB registered-instructions cap even beside a maximum-length persona) across **Remember** cards, **Settings → General**, and the live counter (#todo-7603).
+- Budgets "About you" dynamically inside first messages and handoff rooms so long profiles never crowd out messages or attachments, delivering the full profile on the next turn when a first message is tight (#todo-7603).
+
 ## 0.8.270 (build 302)
 
 Server 0.2.191 · iOS 0.8.270 (build 37).

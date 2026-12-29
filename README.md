@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.270`)
+## At a Glance (`v0.8.271`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,11 +76,11 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.270](docs/releases/v0.8.270.md) *(build 302)*
-- Prevents long-running Claude Code sessions from accumulating deleted binary copies on disk by disabling background auto-updates while sessions are active (updates continue through SwarmHub's AI updater).
-- Isolates each background helper's temporary files in its own directory and cleans them up automatically when helpers finish, expire, or become orphaned, preventing scratch-disk growth on busy hosts.
+### [SwarmHub 0.8.271](docs/releases/v0.8.271.md) *(build 303)*
+- Raises the "About you" profile limit 5× from 800 to 4,000 characters (5,000 bytes UTF-8) across **Remember** cards, **Settings → General**, and its live counter, so you can save many more preferences without hitting a full-profile error.
+- Budgets "About you" dynamically inside first messages so long profiles never cause a message to be refused or drop attachments, delivering the full text on the next turn whenever the first message is crowded.
 
-[Everything in 0.8.270](docs/releases/v0.8.270.md)
+[Everything in 0.8.271](docs/releases/v0.8.271.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)
