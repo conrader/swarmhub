@@ -4269,8 +4269,8 @@ async fn steer_once(
             SteerRecord::New(record) => record,
             SteerRecord::Known(task) => return Ok(steer_kept(task)),
         };
-        if transport.protocol == dispatch::structured::Protocol::Acp {
-            // No ACP steer. Queue against the exact session, never a successor bot.
+        if !transport.protocol.steers() {
+            // No steer over ACP or a Claude stream. Queue against the exact session, never a successor bot.
             // Store raw `&text` (not playbook-prefixed `&prompt`) because `deliver_person`
             // injects Standing Rules / matched playbooks at dequeue time via `warm::send`.
             if let Err(error) = w.history.enqueue_person_pending_with_triage(

@@ -27,6 +27,8 @@ const NEW: &str = "swarmhub-claude";
 const CODEX: &str = "codex";
 /// Antigravity as the workspace's own wrapper, which reviews need too.
 const AGY: &str = "agy";
+/// Claude as the workspace's own wrapper. `NEW` is that of another installation, so it keeps its terminal in Core.
+const CLAUDE: &str = "claude-own";
 const TEXT: &str = "Please check the build of the sample project.";
 /// A dialog Core reports as an idle session.
 const DIALOG: &str = "● Done.\n\n────────────────\n  Teach auto mode about your environment?\n\n  ❯ 1. Yes\n    2. Not now\n";
@@ -98,6 +100,8 @@ fn core(
                             {"name":CODEX,"description":"test","command":format!("{} run-codex",
                                 std::env::current_exe().unwrap().canonicalize().unwrap().display())},
                             {"name":AGY,"description":"test","command":format!("{} run-antigravity",
+                                std::env::current_exe().unwrap().canonicalize().unwrap().display())},
+                            {"name":CLAUDE,"description":"test","command":format!("{} run-claude --workspace-approvals --workspace-preview",
                                 std::env::current_exe().unwrap().canonicalize().unwrap().display())}]})),
                         "terminal.list" => Ok(json!({"terminals": terminals.lock().unwrap().clone()})),
                         "terminal.get" => {
@@ -1340,7 +1344,7 @@ async fn helpers_in_the_holder_are_listed_and_kept_without_core() {
 
 /// Sessions of the structured programs run `sleep` in this holder. A review still starts its own program.
 async fn keep_running(holder: &HolderBackend) {
-    for template in [OLD, CODEX, AGY] {
+    for template in [OLD, CODEX, AGY, CLAUDE] {
         holder.register_template_command(template, vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]).await;
     }
 }
@@ -1457,6 +1461,15 @@ impl Desk {
             "medium": {"template": NEW, "model": "sonnet"},
             "hard": {"template": CODEX, "model": "gpt-5.4"},
         }, "review": {"template": template, "model": model}});
+        std::fs::write(self.history.file().with_file_name("helper-policy.json"), policy.to_string()).unwrap();
+    }
+
+    /// Medium helpers and reviews run Claude with the workspace's own template.
+    fn claude_policy(&self) {
+        let claude = json!({"template": CLAUDE, "model": "sonnet"});
+        let policy = json!({"max_running": 3, "difficulties": {
+            "easy": {"template": OLD, "model": "gemini-test"}, "medium": claude, "hard": {"template": NEW, "model": "sonnet"},
+        }, "review": claude});
         std::fs::write(self.history.file().with_file_name("helper-policy.json"), policy.to_string()).unwrap();
     }
 
@@ -2031,6 +2044,106 @@ async fn a_chained_antigravity_review_of_a_pinned_bot_starts_without_core() {
     let (key, state, in_holder) = d.helper_launch(&name.unwrap());
     assert_eq!((state.as_str(), in_holder), ("sent", true));
     assert_eq!(d.transport(&key), Some(Protocol::Acp));
+    assert_eq!(d.phases(), ["acknowledged"]);
+    assert_eq!(
+        crate::codex_agent::launch_role(d.history.file(), &key),
+        crate::codex_agent::LaunchRole::ReviewHelper
+    );
+    assert!(checkout.join("change").is_file(), "the reviewed worktree stays");
+    assert!(d.terminals.lock().unwrap().is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_claude_helper_of_a_pinned_bot_starts_works_and_stops_without_core() {
+    use crate::helpers::{Action, fixture::act};
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.claude_policy();
+    d.next_sessions_publish().await;
+    let calls = d.core_goes_away().await;
+
+    let started = d.start_helper("medium", "claude").await.unwrap();
+    assert!(started.starts_with("Started helper"), "{started}");
+    let (key, state, in_holder) = d.helper_launch("claude");
+    assert_eq!((state.as_str(), in_holder), ("sent", true));
+    assert_eq!(d.transport(&key), Some(Protocol::Claude));
+    let session = d.w.launched_session(&key).await.unwrap().unwrap();
+    assert!(session.is_holder());
+    assert_eq!(session.template.as_deref(), Some(CLAUDE));
+    assert!(crate::helpers::tmp::path_for(d.history.file(), &key).unwrap().is_dir(), "it has a temporary folder of its own");
+
+    let sent = act(&d.w, &d.old_key, Action::Send { name: "claude".into(), text: "And the tests?".into() }).await.unwrap();
+    assert!(sent.starts_with("Sent to"), "{sent}");
+    assert_eq!(d.phases(), ["acknowledged", "acknowledged"]);
+    let stopped = act(&d.w, &d.old_key, Action::Stop { name: "claude".into() }).await.unwrap();
+    assert!(stopped.starts_with("Stopped"), "{stopped}");
+    assert!(d.left_in_holder(&key).await.is_empty());
+    assert!(d.terminals.lock().unwrap().is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_claude_helper_with_a_custom_template_still_starts_in_core() {
+    let d = desk(Wrapper::Accepts, true).await;
+    d.claude_policy();
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    d.w.templates().await.unwrap();
+
+    let started = d.start_helper("hard", "typed").await.unwrap();
+    assert!(started.starts_with("Started helper"), "{started}");
+    let (key, _, in_holder) = d.helper_launch("typed");
+    assert!(!in_holder);
+    assert_eq!(d.transport(&key), None);
+    let terminals = d.terminals.lock().unwrap();
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0]["template"], NEW);
+}
+
+#[tokio::test]
+async fn a_claude_review_of_a_pinned_bot_starts_without_core() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.claude_policy();
+    d.next_sessions_publish().await;
+    let calls = d.core_goes_away().await;
+
+    let started = d.start_review("review").await.unwrap();
+    assert!(started.starts_with("Started helper"), "{started}");
+    let (key, state, in_holder) = d.helper_launch("review");
+    assert_eq!((state.as_str(), in_holder), ("sent", true));
+    assert_eq!(d.transport(&key), Some(Protocol::Claude));
+    assert_eq!(d.phases(), ["acknowledged"], "the brief goes over the transport, once");
+    // The launch keeps the marks that make its wrapper start read-only, in the folder with the masked diff.
+    assert_eq!(
+        crate::codex_agent::launch_role(d.history.file(), &key),
+        crate::codex_agent::LaunchRole::ReviewHelper
+    );
+    assert_eq!(d.review_folders(), 1);
+    assert!(d.terminals.lock().unwrap().is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_chained_claude_review_of_a_pinned_bot_starts_without_core() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.claude_policy();
+    d.next_sessions_publish().await;
+    let calls = d.core_goes_away().await;
+    let root = d.endpoint.as_ref().unwrap().parent().unwrap();
+    let (coder, checkout) =
+        crate::helpers::fixture::coder_to_review(&d.history, &d.bot.id, &d.old_key, CODEX, root);
+
+    let agents = d.w.agents().await.unwrap();
+    crate::helpers::spawn_chained_reviews(&d.w, "core", &agents).await;
+
+    let (review, name, state) = d.chained(coder);
+    assert_eq!(state, "running");
+    assert!(review.is_some());
+    let (key, state, in_holder) = d.helper_launch(&name.unwrap());
+    assert_eq!((state.as_str(), in_holder), ("sent", true));
+    assert_eq!(d.transport(&key), Some(Protocol::Claude));
     assert_eq!(d.phases(), ["acknowledged"]);
     assert_eq!(
         crate::codex_agent::launch_role(d.history.file(), &key),

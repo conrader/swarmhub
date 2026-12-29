@@ -1433,15 +1433,25 @@ fn read_reason(stream: &mut impl Read) -> Option<String> {
 
 /// A single PreToolUse call waits for its own decision even for tools Claude normally runs without asking.
 pub fn claude_tool_hook() {
-    let answer = hook_answer(Provider::ClaudeTool, "PreToolUse");
+    let answer = hook_answer(Provider::ClaudeTool, "PreToolUse").map_err(|_| ());
+    let terminal = std::env::var_os(crate::agent::claude_stream::ENV).is_none();
+    println!("{}", claude_tool_output(answer, terminal));
+}
+
+/// `terminal` is whether somebody can answer in the terminal of this session.
+fn claude_tool_output(answer: Result<Option<u8>, ()>, terminal: bool) -> serde_json::Value {
     let (decision, reason) = match answer {
         Ok(Some(b'A')) => ("allow", "Approved once in SwarmHub."),
-        Ok(Some(b'T')) => ("ask", "Review this tool call in the terminal."),
+        Ok(Some(b'T')) if terminal => ("ask", "Review this tool call in the terminal."),
+        Ok(Some(b'T')) => (
+            "deny",
+            "SwarmHub did not approve this tool call; this session has no terminal to review it in.",
+        ),
         Ok(Some(b'D')) => ("deny", "SwarmHub did not approve this tool call."),
         _ => ("deny", "SwarmHub could not obtain approval for this tool call."),
     };
-    println!("{}", json!({"hookSpecificOutput":{"hookEventName":"PreToolUse",
-        "permissionDecision":decision,"permissionDecisionReason":reason}}));
+    json!({"hookSpecificOutput":{"hookEventName":"PreToolUse",
+        "permissionDecision":decision,"permissionDecisionReason":reason}})
 }
 
 fn codex_tool_outcome(answer: Option<u8>) -> (serde_json::Value, Option<&'static str>, i32) {
@@ -2761,6 +2771,17 @@ mod helper_auto_tests {
             assert_eq!(antigravity_tool_output(Ok(Some(b'D')), terminal)["decision"], "deny");
             assert_eq!(antigravity_tool_output(Ok(None), terminal)["decision"], "deny");
             assert_eq!(antigravity_tool_output(Err(()), terminal)["decision"], "deny");
+        }
+
+        // The same for Claude over stream-json.
+        let claude = |answer, terminal| claude_tool_output(answer, terminal)["hookSpecificOutput"]["permissionDecision"].clone();
+        assert_eq!(claude(Ok(Some(b'T')), true), "ask");
+        assert_eq!(claude(Ok(Some(b'T')), false), "deny");
+        for terminal in [true, false] {
+            assert_eq!(claude(Ok(Some(b'A')), terminal), "allow");
+            assert_eq!(claude(Ok(Some(b'D')), terminal), "deny");
+            assert_eq!(claude(Ok(None), terminal), "deny");
+            assert_eq!(claude(Err(()), terminal), "deny");
         }
 
         // The hook of a review leaves reading to the CLI's own rules, and refuses everything else.

@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS bot_session_backends (
 );
 CREATE TABLE IF NOT EXISTS structured_launches (
     launch_key TEXT PRIMARY KEY,
-    turn_transport TEXT NOT NULL CHECK(turn_transport IN ('codex_rpc','agy_acp')),
+    turn_transport TEXT NOT NULL CHECK(turn_transport IN ('codex_rpc','agy_acp','claude_stream')),
     provider_session TEXT,
     endpoint TEXT,
     active_logical TEXT,

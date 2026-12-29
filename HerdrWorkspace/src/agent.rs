@@ -18,6 +18,7 @@ use std::{
 pub(crate) mod claude_preview;
 pub(crate) mod claude_children;
 pub(crate) mod claude_control;
+pub(crate) mod claude_stream;
 mod claude_missed;
 pub(crate) mod child_output;
 pub(crate) mod process_guard;
@@ -583,6 +584,15 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         return Err("run-claude reserves --settings for its reply hook. Use Claude's normal config files for other settings.".into());
     }
     let plain = args.is_empty();
+    // The id of the session, when this launch speaks stream-json instead of having a terminal.
+    let stream = {
+        use crate::dispatch::structured::{Protocol, pinned};
+        match pinned(&history::connection(&journal)?, &launch_key)? {
+            Some(Protocol::Claude) if plain => Some(claude_stream::random_uuid()?),
+            Some(_) => return Err("Incompatible Claude stream launch.".into()),
+            None => None,
+        }
+    };
     let claude_agent = crate::runtimes::ModelAgent::Claude;
     let has_env_model = claude_agent.env_model()?.is_some();
     claude_agent.add_model_arg(&mut args)?;
@@ -675,7 +685,8 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     let mut command =
         crate::service::agent_command("claude", "SWARMHUB_CLAUDE_BIN");
     claude_preview::configure(
-        preview,
+        // The preview is for a terminal, and names the session itself.
+        preview && stream.is_none(),
         executable,
         &launch_key,
         &mut settings,
@@ -695,15 +706,20 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         command.args(["--mcp-config", &claude_mcp_config(executable, browser)]);
     }
     pass_status_line(&mut command, theirs);
-    Err(command
+    command
         .env("SWARMHUB_CLAUDE_CHILD_HOOKS", "1")
         .env(claude_control::ENABLED, "1")
-        .env(CLAUDE_ROOT_PID_ENV, std::process::id().to_string())
         .env_remove(crate::runtimes::MODEL_ENV)
         .env_remove(crate::runtimes::EFFORT_ENV)
         .env_remove(crate::TOKEN_ENV)
         .args(["--settings", &settings.to_string()])
-        .args(args)
+        .args(args);
+    if let Some(session) = stream {
+        command.args(claude_stream::args(&session));
+        return claude_stream::launch(&command, &journal, &launch_key, &session);
+    }
+    Err(command
+        .env(CLAUDE_ROOT_PID_ENV, std::process::id().to_string())
         .exec()
         .into())
 }

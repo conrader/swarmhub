@@ -2,6 +2,7 @@
 //! writer. Core never receives a prompt, even on a failed handshake.
 use super::{TurnTransport, attempts::*};
 use crate::{
+    agent::claude_stream,
     core::{Failure, Terminal, TerminalSend},
     history::{self, History, now},
 };
@@ -25,6 +26,8 @@ use tokio::{
 pub(crate) enum Protocol {
     Codex,
     Acp,
+    /// Claude Code over stream-json pipes. Only helpers of holder bots get it (`helpers::HelperRoute`).
+    Claude,
 }
 #[derive(Debug, PartialEq)]
 pub(crate) enum Event {
@@ -39,7 +42,12 @@ impl Protocol {
         match self {
             Self::Codex => "codex_rpc",
             Self::Acp => "agy_acp",
+            Self::Claude => "claude_stream",
         }
+    }
+    /// Whether a running turn takes another message. The others take it when they are idle again.
+    pub(crate) fn steers(self) -> bool {
+        self == Self::Codex
     }
     #[cfg(test)]
     pub(crate) fn open(self, id: u64, cwd: &str, model: Option<&str>) -> Value {
@@ -59,6 +67,10 @@ impl Protocol {
             Self::Acp => {
                 json!({"jsonrpc":"2.0","id":id,"method":"session/new","params":{"cwd":cwd,"mcpServers":mcp_servers}})
             }
+            // Its session, folder, model and servers come from its arguments (`agent::claude_stream`).
+            Self::Claude => {
+                json!({"type":"control_request","request_id":claude_stream::request_id(id),"request":{"subtype":"initialize"}})
+            }
         }
     }
     pub(crate) fn prompt(self, id: u64, s: &str, text: &str) -> Value {
@@ -70,6 +82,9 @@ impl Protocol {
             Self::Acp => {
                 json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":s,"prompt":parts}})
             }
+            Self::Claude => {
+                json!({"type":"user","message":{"role":"user","content":parts},"parent_tool_use_id":null,"session_id":s,"uuid":claude_stream::message_uuid(s, id)})
+            }
         }
     }
     pub(crate) fn cancel(self, id: u64, s: &str, t: &str) -> Value {
@@ -80,9 +95,21 @@ impl Protocol {
             Self::Acp => {
                 json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":s}})
             }
+            Self::Claude => {
+                json!({"type":"control_request","request_id":claude_stream::request_id(id),"request":{"subtype":"interrupt"}})
+            }
         }
     }
     pub(crate) fn deny(self, f: &Value) -> Value {
+        if self == Self::Claude {
+            let request = &f["request_id"];
+            return if f["request"]["subtype"] == "can_use_tool" {
+                json!({"type":"control_response","response":{"subtype":"success","request_id":request,
+                    "response":{"behavior":"deny","message":"SwarmHub did not approve this tool call."}}})
+            } else {
+                json!({"type":"control_response","response":{"subtype":"error","request_id":request,"error":"Unsupported request"}})
+            };
+        }
         let id = &f["id"];
         match (self, f["method"].as_str()) {
             (Self::Acp, Some("session/request_permission")) => {
@@ -123,6 +150,9 @@ impl Protocol {
     }
     pub(crate) fn event(self, f: &Value, s: &str, id: u64) -> Event {
         use Event::*;
+        if self == Self::Claude {
+            return claude_stream::event(f, s, id);
+        }
         if self == Self::Acp && f["jsonrpc"] != "2.0" {
             return Failed;
         }
@@ -185,9 +215,24 @@ fn parse(name: &str) -> rusqlite::Result<Option<Protocol>> {
         "core" => Ok(None),
         "codex_rpc" => Ok(Some(Protocol::Codex)),
         "agy_acp" => Ok(Some(Protocol::Acp)),
+        "claude_stream" => Ok(Some(Protocol::Claude)),
         _ => Err(rusqlite::Error::InvalidQuery),
     }
 }
+/// Lets `structured_launches` of an older version take `claude_stream`. Every row stays as it is: sessions in the
+/// holder go on over an update, and their wrappers look themselves up here.
+pub(crate) fn allow_claude_stream(db: &Connection) -> rusqlite::Result<()> {
+    let allowed: bool = db.query_row(
+        "SELECT instr(sql,'claude_stream')>0 FROM sqlite_schema WHERE type='table' AND name='structured_launches'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !allowed {
+        db.execute_batch(include_str!("../migrate-claude-stream-transport.sql"))?;
+    }
+    Ok(())
+}
+/// The transports a bot can be set to. `claude_stream` is none of them: only helpers get it.
 pub(crate) fn valid_transport_name(name: &str) -> bool {
     matches!(name, "core" | "codex_rpc" | "agy_acp")
 }
@@ -293,11 +338,12 @@ impl Protocol {
             (self, target),
             (Self::Codex, Some(Builtin(ModelAgent::Codex)))
                 | (Self::Acp, Some(Builtin(ModelAgent::Antigravity)))
+                | (Self::Claude, Some(Builtin(ModelAgent::Claude)))
         )
     }
     /// The protocol that a session of this program speaks, if it has one.
     pub(crate) fn of(target: &crate::runtimes::ModelTarget) -> Option<Self> {
-        [Self::Codex, Self::Acp].into_iter().find(|protocol| protocol.fits(Some(target)))
+        [Self::Codex, Self::Acp, Self::Claude].into_iter().find(|protocol| protocol.fits(Some(target)))
     }
     pub(crate) fn pin(self, db: &Connection, key: &str) -> rusqlite::Result<()> {
         db.execute(
@@ -868,8 +914,9 @@ impl Direct<'_> {
     /// journal, so it is not in the chat and no reply is matched to it. ACP takes nothing during a turn. A wrapper
     /// from before this command answers that it did not take it.
     pub(crate) async fn nudge(&self, a: &Terminal, text: &str) -> Result<(), Failure> {
-        if self.protocol == Protocol::Acp {
-            return Err(Failure::Rejected("acp_no_steer".into(), "ACP cannot steer mid-turn.".into()));
+        if !self.protocol.steers() {
+            let why = if self.protocol == Protocol::Acp { "ACP cannot steer mid-turn." } else { "This session takes nothing mid-turn." };
+            return Err(Failure::Rejected("acp_no_steer".into(), why.into()));
         }
         if a.launch_key() != Some(self.key.as_str()) {
             return Err(Failure::Missing);
@@ -918,10 +965,12 @@ impl TurnTransport for Direct<'_> {
         Ok(TerminalSend::confirmed())
     }
     async fn steer(&self, a: &Terminal, text: &str) -> Result<TerminalSend, Failure> {
-        if self.protocol == Protocol::Acp {
-            return Err(Failure::Input(
-                "ACP cannot steer. Queue this message for the next turn.",
-            ));
+        if !self.protocol.steers() {
+            return Err(Failure::Input(if self.protocol == Protocol::Acp {
+                "ACP cannot steer. Queue this message for the next turn."
+            } else {
+                "This session takes no message during a turn. Queue it for the next turn."
+            }));
         }
         self.call(a, "steer", text, None).await?;
         Ok(TerminalSend::confirmed())
@@ -1096,6 +1145,9 @@ fn is_delta(p: Protocol, f: &Value, session: &str, active_turn: Option<&str>) ->
                     params["update"]["sessionUpdate"].as_str(),
                     Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call")
                 )
+        }
+        Protocol::Claude => {
+            f["type"] == "assistant" && f["session_id"] == session && f["parent_tool_use_id"].is_null()
         }
     }
 }
@@ -1725,7 +1777,7 @@ pub(crate) fn denies_readonly_core_files_frame(
     }
     let mutating = match p {
         Protocol::Acp => is_mutating_acp_call(tool, f["params"]["toolCall"]["kind"].as_str()),
-        Protocol::Codex => is_mutating_tool(tool),
+        Protocol::Codex | Protocol::Claude => is_mutating_tool(tool),
     };
     if !mutating {
         return false;
@@ -2902,7 +2954,8 @@ async fn run(
                     Some("interrupt") if active.as_ref().is_some_and(|t| f["target"] == t.receipt.logical) && cancel.is_none()=>{
                         let current=active.as_ref().unwrap();
                         let turn=match (p,current.receipt.turn.as_deref()){
-                            (Protocol::Codex,None)=>continue,
+                            // An interrupt stops only what already runs. A message that still waits would run after it.
+                            (Protocol::Codex | Protocol::Claude,None)=>continue,
                             (_,t)=>t.unwrap_or_default()
                         };
                         wire.write_frame(p.cancel(seq,session,turn)).await?;
@@ -2986,6 +3039,25 @@ async fn run(
                         });
                     }
                     continue;
+                }
+                if p == Protocol::Claude {
+                    match f["type"].as_str() {
+                        Some("control_request") => {
+                            wire.write_frame(p.deny(&f)).await?;
+                            continue;
+                        }
+                        Some("control_response") => {
+                            // A success still needs the result of the turn as evidence.
+                            if f["response"]["subtype"] == "error"
+                                && cancel.as_ref().is_some_and(|(id, _)| f["response"]["request_id"] == claude_stream::request_id(*id).as_str())
+                                && let Some((_, mut c)) = cancel.take()
+                            {
+                                let _ = c.write_u8(INTERRUPT_REFUSED).await;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 if p == Protocol::Codex && cancel.as_ref().is_some_and(|(id,_)| f["id"] == *id) {
                     // Keep processing notifications while the read is outstanding.
@@ -3099,6 +3171,12 @@ async fn run(
                             }
                             t.record_accept_ms(db, frame_elapsed_ms);
                         }
+                        if p == Protocol::Claude {
+                            if t.receipt.turn.is_none() {
+                                t.evidence(db,&turn,EvidenceKind::Acceptance,"accepted")?;
+                            }
+                            t.record_accept_ms(db, frame_elapsed_ms);
+                        }
                         if t.receipt.turn.as_ref()==Some(&turn){t.ack(db,&turn).await?}
                         else if t.started.as_deref() == Some(turn.as_str()) {}
                         else if t.started.replace(turn).is_some(){return Err(invalid().into())}
@@ -3107,6 +3185,15 @@ async fn run(
                     Event::Completed(turn) if p == Protocol::Acp => {
                         t.acp_probe = None;
                         (turn, f["result"]["stopReason"]=="cancelled")
+                    }
+                    Event::Completed(turn) if p == Protocol::Claude => {
+                        // The end of a turn that Claude Code started by itself, before it came to this message.
+                        if t.receipt.phase != "acknowledged" && !claude_stream::names_message(&f) { continue; }
+                        if f["is_error"] == true {
+                            eprintln!("Claude Code ended the turn with an error: {} {}", f["subtype"], f["result"]);
+                        }
+                        // The Stop hook saves the reply. The text in this frame is the same one.
+                        (turn, claude_stream::aborted(&f))
                     }
                     Event::Completed(turn) => {
                         let interrupted = f["params"]["turn"]["status"]=="interrupted";
@@ -3126,6 +3213,7 @@ async fn run(
                 };
                 if t.receipt.phase != "acknowledged"
                     && (p == Protocol::Codex
+                        || (p == Protocol::Claude && f["is_error"] == false)
                         || (f["result"]["stopReason"] == "end_turn" && !t.transcript_confirmed(db)?))
                 {
                     t.evidence(db,&turn,EvidenceKind::Consumed,"completed")?;
@@ -3147,7 +3235,7 @@ async fn run(
                 }
                 read_deadline = None;
                 acp_probe_deadline = None;
-                if let Some((_,mut c))=cancel.take() && (interrupted || p == Protocol::Codex) {
+                if let Some((_,mut c))=cancel.take() && (interrupted || p != Protocol::Acp) {
                     // "stopped" describes the terminal state, not who ended the turn.
                     let _=c.write_u8(1).await;
                 }
@@ -3199,6 +3287,167 @@ mod tests {
         .await
         .unwrap();
         assert!(exit.is_err());
+    }
+
+    /// Hands Claude the first message and lets it start on it. Returns the id of the message.
+    async fn start_claude(
+        d: &Direct<'_>,
+        a: &Terminal,
+        frames: &mut Receiver<Value>,
+        replies: &Sender<Value>,
+    ) -> String {
+        let p = Protocol::Claude;
+        let id = claude_stream::message_uuid("root", 3);
+        let provider = async {
+            assert_eq!(frames.recv().await.unwrap(), p.prompt(3, "root", "first"));
+            // The end of a turn that Claude started by itself is not the end of this one.
+            replies
+                .send(json!({"type":"result","subtype":"success","is_error":false,"result":"The build ended.","session_id":"root"}))
+                .await
+                .unwrap();
+            replies
+                .send(json!({"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash"}}))
+                .await
+                .unwrap();
+            let answer = frames.recv().await.unwrap();
+            assert_eq!(answer["response"]["request_id"], "r1");
+            assert_eq!(answer["response"]["response"]["behavior"], "deny");
+            replies.send(json!({"type":"user","isReplay":true,"uuid":id,"session_id":"root"})).await.unwrap();
+        };
+        tokio::join!(d.submit(a, "first", Some("idle")), provider).0.unwrap();
+        assert_eq!(receipt(d).phase, "acknowledged");
+        assert!(d.busy(a).unwrap());
+        id
+    }
+
+    async fn idle(d: &Direct<'_>, a: &Terminal) {
+        while d.busy(a).unwrap() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claude_turn_ends_with_its_result_and_its_reply_is_stored_once() {
+        with_writer(Protocol::Claude, async |d, a, mut frames, replies| {
+            let id = start_claude(&d, a, &mut frames, &replies).await;
+            // No message goes into a running turn.
+            assert!(matches!(d.steer(a, "more").await, Err(Failure::Input(_))));
+            assert!(matches!(d.nudge(a, "more").await, Err(Failure::Rejected(kind, _)) if kind == "acp_no_steer"));
+
+            let rows = || -> i64 {
+                d.history.db().unwrap().query_row("SELECT count(*) FROM journal", [], |r| r.get(0)).unwrap()
+            };
+            let hook = || {
+                history::publish_reply(d.history.file(), &d.key, "Claude Code", "OK", Some("claude:root:prompt:ok")).unwrap()
+            };
+            let before = rows();
+            // The Stop hook runs before the result comes, and may run again after a lost answer.
+            assert!(hook());
+            let saved = rows();
+            assert_eq!(saved, before + 1);
+            replies
+                .send(json!({"type":"result","subtype":"success","is_error":false,"result":"OK","session_id":"root",
+                    "terminal_reason":"completed","user_message_uuid":id,"user_message_uuids":[id]}))
+                .await
+                .unwrap();
+            idle(&d, a).await;
+            hook();
+            assert_eq!(rows(), saved, "the result frame is no second reply");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_of_claude_waits_for_the_end_of_the_turn() {
+        with_writer(Protocol::Claude, async |d, a, mut frames, replies| {
+            let p = Protocol::Claude;
+            let id = start_claude(&d, a, &mut frames, &replies).await;
+            let answer = |id: u64, subtype: &str| {
+                json!({"type":"control_response","response":{"subtype":subtype,"request_id":claude_stream::request_id(id)}})
+            };
+            let refuses = async {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame, p.cancel(4, "root", ""));
+                assert_eq!(frame["request"]["subtype"], "interrupt");
+                replies.send(answer(4, "error")).await.unwrap();
+            };
+            assert!(matches!(tokio::join!(d.interrupt_turn(a), refuses).0, Err(Failure::Input(_))));
+            assert!(d.busy(a).unwrap(), "a refused interrupt ends nothing");
+            let stops = async {
+                assert_eq!(frames.recv().await.unwrap(), p.cancel(5, "root", ""));
+                replies.send(answer(5, "success")).await.unwrap();
+                replies
+                    .send(json!({"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"root",
+                        "terminal_reason":"aborted_streaming","user_message_uuid":id}))
+                    .await
+                    .unwrap();
+            };
+            assert_eq!(tokio::join!(d.interrupt_turn(a), stops).0.unwrap(), "stopped");
+            assert!(!d.busy(a).unwrap());
+        })
+        .await;
+    }
+
+    #[test]
+    fn launches_of_the_older_table_stay_when_it_learns_the_claude_stream() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE structured_launches (
+                launch_key TEXT PRIMARY KEY,
+                turn_transport TEXT NOT NULL CHECK(turn_transport IN ('codex_rpc','agy_acp')),
+                provider_session TEXT, endpoint TEXT, active_logical TEXT, address TEXT, created_ms INTEGER
+            );
+            INSERT INTO structured_launches VALUES
+                ('live','codex_rpc','thread','/tmp/a/turn','task:7','h1',12),
+                ('gone','codex_rpc',NULL,NULL,NULL,NULL,NULL),
+                ('starting','agy_acp',NULL,NULL,NULL,'h2',13);
+            DELETE FROM structured_launches WHERE launch_key='gone';",
+        )
+        .unwrap();
+        type Row = (i64, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>);
+        let rows = |db: &Connection| -> Vec<Row> {
+            db.prepare(
+                "SELECT rowid,launch_key,turn_transport,provider_session,endpoint,active_logical,address,created_ms
+                 FROM structured_launches ORDER BY rowid",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        };
+        let before = rows(&db);
+        assert_eq!(before.len(), 2);
+        assert!(Protocol::Claude.pin(&db, "claude").is_err(), "the older table refuses it");
+        let migrate = || {
+            // As in `history::migrate`.
+            let metadata = db.unchecked_transaction().unwrap();
+            metadata.execute_batch(include_str!("../migrate-dispatch-attempts.sql")).unwrap();
+            allow_claude_stream(&metadata).unwrap();
+            metadata.commit().unwrap();
+        };
+        migrate();
+        assert_eq!(rows(&db), before);
+        Protocol::Claude.pin(&db, "claude").unwrap();
+        // Later starts copy nothing.
+        migrate();
+        assert_eq!(rows(&db).len(), 3);
+        assert_eq!(pinned(&db, "claude").unwrap(), Some(Protocol::Claude));
+        assert_eq!(pinned(&db, "live").unwrap(), Some(Protocol::Codex));
+        assert_eq!(pinned(&db, "starting").unwrap(), Some(Protocol::Acp));
+        assert!(Protocol::Codex.pin(&db, "live").is_err(), "a launch still has one row");
+        assert!(db.execute("INSERT INTO structured_launches(launch_key,turn_transport) VALUES('x','other')", []).is_err());
+        let left: i64 = db
+            .query_row("SELECT count(*) FROM sqlite_schema WHERE name='structured_launches_next'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+
+        // No bot can be set to it.
+        assert!(!valid_transport_name("claude_stream"));
+        assert!(set_bot_transport(&db, "bot", "claude_stream").is_err());
+        assert!(db.execute("INSERT INTO bot_turn_transports(bot,turn_transport) VALUES('bot','claude_stream')", []).is_err());
     }
 
     fn receipt(d: &Direct<'_>) -> Receipt {

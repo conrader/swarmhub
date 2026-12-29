@@ -2735,26 +2735,31 @@ struct HelperRoute {
 
 impl HelperRoute {
     /// A helper of a holder bot starts in the holder when its own program speaks a structured transport, whatever its
-    /// parent's session speaks. Claude, OpenCode, Gemini and custom programs do not. They start in Core: the holder
-    /// can neither tell when their message box is ready nor type a later message into it.
+    /// parent's session speaks. OpenCode, Gemini and custom programs do not, and neither does Claude with a template
+    /// other than the plain one. They start in Core: the holder can neither tell when their message box is ready nor
+    /// type a later message into it.
     fn new(
         parent: &ParentRoute,
         target: &crate::runtimes::ModelTarget,
+        command: &str,
         is_review: bool,
         review_every_tool: bool,
     ) -> Self {
         // Codex takes the read-only sandbox of a review and the hook for each tool call from the settings of its app
         // server. For Antigravity its wrapper refuses each permission request of a review, whose private home denies
         // the rest, and asks before each tool call of the others (`antigravity_agent::launch`).
-        let own = Protocol::of(target);
+        // Claude gets the same arguments, settings and hooks as in a terminal (`agent::launch_claude`).
+        let own = Protocol::of(target)
+            .filter(|own| *own != Protocol::Claude || crate::runtimes::own_claude_wrapper(command));
         if own.is_some() && parent.backend.session_backend == SessionBackendKind::Holder {
             return Self { protocol: own, backend: parent.backend };
         }
         Self {
             // In Core an ordinary helper follows its parent's pinned protocol, and a review is typed into. So is an
-            // Antigravity helper whose tool calls are all reviewed: its terminal can show the question.
+            // Antigravity helper whose tool calls are all reviewed: its terminal can show the question. Claude always is.
             protocol: own.filter(|own| {
                 !is_review
+                    && *own != Protocol::Claude
                     && !(review_every_tool && *own == Protocol::Acp)
                     && parent.protocol == Some(*own)
             }),
@@ -3117,7 +3122,7 @@ async fn start(
     if review_every_tool && !crate::runtimes::supports_tool_review(&template.command) {
         return Err("This bot requires each helper tool call to be reviewed. Choose a standard Claude helper template.".into());
     }
-    let route = HelperRoute::new(&parent_route, &target, is_review, review_every_tool);
+    let route = HelperRoute::new(&parent_route, &target, &template.command, is_review, review_every_tool);
     let live;
     let listed = if parent_route.may_skip_core() && !route.holder_only() {
         live = live_templates(w, template).await?;
@@ -3812,7 +3817,7 @@ async fn spawn_one_chained_review(
     if review_every_tool && !crate::runtimes::supports_tool_review(&template.command) {
         return Err("reviewer template does not support tool review".into());
     }
-    let route = HelperRoute::new(&parent_route, &target, true, review_every_tool);
+    let route = HelperRoute::new(&parent_route, &target, &template.command, true, review_every_tool);
     let live;
     let listed = if parent_route.may_skip_core() && !route.holder_only() {
         live = live_templates(w, template).await?;
@@ -5928,8 +5933,13 @@ mod tests {
         let strict = BotSessionBackend { session_backend: SessionBackendKind::Holder, strict: true };
         let route = |backend: BotSessionBackend, parent: Option<Protocol>, target: ModelTarget, review: bool, each: bool| {
             let parent = ParentRoute { protocol: parent, backend, bot: None };
-            HelperRoute::new(&parent, &target, review, each)
+            HelperRoute::new(&parent, &target, "", review, each)
         };
+        let claude = |backend: BotSessionBackend, parent: Option<Protocol>, command: &str, review: bool, each: bool| {
+            let parent = ParentRoute { protocol: parent, backend, bot: None };
+            HelperRoute::new(&parent, &ModelTarget::Builtin(ModelAgent::Claude), command, review, each)
+        };
+        let plain = review_command("run-claude --workspace-approvals --workspace-preview");
         let typed = || HelperRoute { protocol: None, backend: core };
         let codex = ModelTarget::Builtin(ModelAgent::Codex);
         let antigravity = ModelTarget::Builtin(ModelAgent::Antigravity);
@@ -5945,8 +5955,16 @@ mod tests {
                         assert_eq!(own.holder_only(), backend.strict);
                     }
                 }
+                for (review, each) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let own = claude(backend, parent, &plain, review, each);
+                    assert_eq!(own, HelperRoute { protocol: Some(Protocol::Claude), backend });
+                    assert_eq!(own.holder_only(), backend.strict);
+                    // A template of the person's own keeps its terminal.
+                    for custom in [review_command("run-claude --model opus"), "/usr/bin/claude".into(), "/usr/bin/swarmhub-herdr run-claude".into()] {
+                        assert_eq!(claude(backend, parent, &custom, review, each), typed(), "{custom}");
+                    }
+                }
                 for other in [
-                    ModelTarget::Builtin(ModelAgent::Claude),
                     ModelTarget::Builtin(ModelAgent::OpenCode),
                     ModelTarget::Builtin(ModelAgent::Gemini),
                     ModelTarget::Environment,
@@ -5959,6 +5977,11 @@ mod tests {
         }
 
         // A bot in Core keeps its ways: an ordinary helper follows its parent's transport, all others are typed into.
+        // So is Claude, also below a helper that still runs in the holder.
+        for parent in [None, Some(Protocol::Codex), Some(Protocol::Claude)] {
+            assert_eq!(claude(core, parent, &plain, false, false), typed());
+            assert_eq!(claude(core, parent, &plain, true, false), typed());
+        }
         assert_eq!(
             route(core, Some(Protocol::Codex), codex, false, false),
             HelperRoute { protocol: Some(Protocol::Codex), backend: core }

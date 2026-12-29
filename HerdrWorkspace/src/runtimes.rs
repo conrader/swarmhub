@@ -1096,9 +1096,26 @@ pub(crate) fn review_wrapper(command: &str) -> bool {
     let Some((program, _)) = verified_wrapper_executable(command) else {
         return false;
     };
+    is_running_executable(program)
+}
+
+fn is_running_executable(program: &str) -> bool {
     let path = std::path::Path::new(program);
     path.is_absolute() && std::env::current_exe().ok().is_some_and(|exe|
         path.canonicalize().ok().zip(exe.canonicalize().ok()).is_some_and(|(path, exe)| path == exe))
+}
+
+/// Whether `command` is the plain Claude wrapper of the running workspace, which can speak stream-json. A template
+/// with arguments or variables of its own, a shell command and another installation's wrapper need a terminal.
+pub(crate) fn own_claude_wrapper(command: &str) -> bool {
+    if model_agent(command) != Some(ModelAgent::Claude) {
+        return false;
+    }
+    let Some(words) = literal_words(command) else {
+        return false;
+    };
+    let mut words = words.peekable();
+    skip_managed_account_env(&mut words, ModelAgent::Claude, None) && words.next().is_some_and(is_running_executable)
 }
 
 fn model_agent(command: &str) -> Option<ModelAgent> {
@@ -1195,6 +1212,29 @@ mod tests {
         ] {
             assert_eq!(super::tool_review_program(command), None, "{command}");
             assert!(!super::supports_tool_review(command));
+        }
+    }
+
+    #[test]
+    fn only_the_plain_claude_wrapper_of_this_workspace_speaks_the_stream() {
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let exe = exe.display();
+        for args in ["", " --workspace-approvals", " --workspace-preview", " --workspace-approvals --workspace-preview"] {
+            assert!(super::own_claude_wrapper(&format!("{exe} run-claude{args}")), "{args}");
+        }
+        for command in [
+            "/usr/bin/swarmhub-herdr run-claude".to_owned(),
+            "claude".to_owned(),
+            "/usr/bin/claude --model opus".to_owned(),
+            format!("{exe} run-codex"),
+            format!("{exe} run-claude --model opus"),
+            format!("{exe} run-claude --dangerously-skip-permissions"),
+            format!("ANTHROPIC_API_KEY=key {exe} run-claude"),
+            format!("{exe} run-claude; true"),
+            format!("sh -c '{exe} run-claude'"),
+            String::new(),
+        ] {
+            assert!(!super::own_claude_wrapper(&command), "{command}");
         }
     }
 

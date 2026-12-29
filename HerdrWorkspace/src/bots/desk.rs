@@ -4692,10 +4692,10 @@ async fn deliver_trigger_steer(
     let send_result = if let Some(role) = reviewed {
         w.core.send_reviewed(&role, &current, &steer_text, Some("working")).await.and_then(crate::refuse_blocked)
     } else if let Ok(Some(mut transport)) = crate::dispatch::structured::route(&w.history, &current, None) {
-        if transport.protocol == crate::dispatch::structured::Protocol::Acp {
+        if !transport.protocol.steers() {
             Err(Failure::Rejected(
                 "acp_no_steer".into(),
-                "ACP cannot steer mid-turn; will deliver on idle.".into(),
+                "The session cannot be steered mid-turn; will deliver on idle.".into(),
             ))
         } else {
             transport.task = Some(record);
@@ -12150,6 +12150,7 @@ Done — finished background check-in.\n\
                     };
                     let id = frame["id"].as_u64().unwrap();
                     match protocol {
+                        Protocol::Claude => unreachable!("not in this fixture"),
                         Protocol::Acp => {
                             assert_eq!(frame["method"], "session/prompt");
                             replies
