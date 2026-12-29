@@ -201,6 +201,25 @@ fn a_newer_decision_on_the_same_subject_comes_before_the_older_answer() {
 }
 
 #[test]
+fn an_unrelated_newer_message_does_not_take_the_first_place_and_a_real_change_does() {
+    let (_dir, history) = temp_history();
+    let db = history.db().unwrap();
+    let bot = "recall-quote";
+    insert_bot(&db, bot, "RunStage", "runstage-quote");
+    let source = turn(&db, bot, "user", "In reply to “RunStage: How do you want to start the new Director Desk?”\nBuild the working desk with two columns at once",
+        "Both tasks are running.", T0, [1.0, 0.0]);
+    let script = turn(&db, bot, "user", "In reply to “RunStage: Shall I rewrite the three flagship scripts for production?”\nStart with only the strongest: “Cliff” (no bunkers, no sliders)",
+        "The script is ready.", T0 + 21 * MIN, [1.0, 0.3]);
+    let query = "Do we build the director desk in stages or at once?";
+    let hits = find(&db, bot, query, T0 + 2 * DAY);
+    assert_eq!(ids(&hits), [source, script], "it was said soon after, but answers another question");
+
+    let change = turn(&db, bot, "user", "No, build the director desk in stages.", "Understood.", T0 + DAY, [1.0, 0.6]);
+    let hits = find(&db, bot, query, T0 + 2 * DAY);
+    assert_eq!(ids(&hits)[..2], [change, source], "{:?}", ids(&hits));
+}
+
+#[test]
 fn the_best_hit_of_one_method_alone_stays_in_the_answer() {
     let (_dir, history) = temp_history();
     let db = history.db().unwrap();

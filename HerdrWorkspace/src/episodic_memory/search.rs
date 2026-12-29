@@ -48,6 +48,8 @@ const MAX_LIFTED: usize = 2;
 const REACTION_MS: i64 = 60 * 60_000;
 /// A later decision among the hits must be at least this strong next to the earlier answer.
 const LIFT_FROM: f64 = 0.6;
+/// The evidence of a hit that both methods found.
+const HYBRID: &str = "hybrid";
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct VectorCoverage {
@@ -908,23 +910,27 @@ fn best_first(scored: &mut [Scored]) {
 
 /// Combining two orders can push out what one method alone placed first or second. Such hits take the
 /// last places of the answer when their score does not reach it; two places always go by score.
+///
+/// A hit that only one method found does not pass one that both found: there the score already weighed more than a
+/// single place, and the lower hit has nothing to add to it.
 fn keep_strongest(scored: &mut Vec<Scored>, limit: usize) {
-    let strong: Vec<i64> =
-        scored.iter().filter(|hit| hit.strong).take(limit.saturating_sub(2)).map(|hit| hit.id).collect();
-    let mut room = limit - strong.len();
-    let (mut first, mut rest) = (Vec::with_capacity(scored.len()), Vec::new());
-    for hit in scored.drain(..) {
-        if strong.contains(&hit.id) {
-            first.push(hit);
-        } else if room > 0 {
-            room -= 1;
-            first.push(hit);
-        } else {
-            rest.push(hit);
+    let strong: Vec<usize> = scored.iter().enumerate()
+        .filter(|(_, hit)| hit.strong)
+        .take(limit.saturating_sub(2))
+        .map(|(at, _)| at)
+        .collect();
+    let mut kept: Vec<usize> = (0..limit.min(scored.len())).collect();
+    for &at in strong.iter().filter(|at| **at >= limit) {
+        let Some(last) = kept.iter().rposition(|place| !strong.contains(place)) else { break };
+        if scored[kept[last]].evidence == HYBRID && scored[at].evidence != HYBRID {
+            continue;
         }
+        kept.remove(last);
+        kept.push(at);
     }
-    first.append(&mut rest);
-    *scored = first;
+    let (first, rest): (Vec<_>, Vec<_>) =
+        scored.drain(..).enumerate().partition(|(at, _)| kept.contains(at));
+    scored.extend(first.into_iter().chain(rest).map(|(_, hit)| hit));
 }
 
 /// A search finds the words of an answer, not the "no, always at once" the person wrote after it. So
@@ -933,7 +939,8 @@ fn keep_strongest(scored: &mut Vec<Scored>, limit: usize) {
 ///
 /// Only an episode that the search itself found can move up. What the person says within an hour of an answer
 /// is often about something else, and a decision word in it does not change that: `ranking::settles` asks for
-/// the same subject. `whole` and `own`: how close the episodes, and the person's words in them, are to the query.
+/// the same subject. A decision far weaker than the answer (`LIFT_FROM`) stays where it is. `whole` and `own`: how
+/// close the episodes, and the person's words in them, are to the query.
 fn lift_later_decisions(
     db: &Connection,
     bot_id: &str,
@@ -965,7 +972,8 @@ fn lift_later_decisions(
             let mut next = true;
             for later in after {
                 let Some(body) = read_body(db, bot_id, later)? else { continue };
-                let found = scored.iter().find(|hit| hit.id == later && hit.voice.is_person());
+                let found = scored.iter()
+                    .find(|hit| hit.id == later && hit.voice.is_person() && hit.score >= score * LIFT_FROM);
                 let reaction = ranking::Reaction {
                     said: steers::said(&body), answers: steers::context(&body), next,
                     similarity: own.get(&later).map(|own| own.similarity),
@@ -985,8 +993,7 @@ fn lift_later_decisions(
                 continue;
             }
             let Some(body) = read_body(db, bot_id, hit.id)? else { continue };
-            let said = steers::said(&body);
-            if ranking::is_decision(said) && ranking::same_subject(words, said, &answer) {
+            if ranking::revises(steers::said(&body), &answer, words) {
                 newest = Some((hit.created_ms, hit.id));
             }
         }
@@ -1339,7 +1346,7 @@ fn rank_on_db(
         hit.score = score * closeness_of(hit.id).map_or(1.0, |closeness| ranking::closeness_factor(closeness, closest));
         hit.strong = ranking::is_strong(at, hit.voice);
         hit.evidence = match (at.text, at.meaning.or(at.own)) {
-            (Some(_), Some(_)) => "hybrid",
+            (Some(_), Some(_)) => HYBRID,
             (Some(_), None) => "lexical",
             _ => "semantic",
         };
@@ -1446,6 +1453,33 @@ mod tests {
     /// An index of `rows` vectors of 1,024 dimensions, all zero.
     fn rows(rows: usize) -> BotVectorIndex {
         BotVectorIndex { dim: 1024, episode_ids: vec![0; rows], own_words: vec![false; rows], f16_data: vec![0; rows * 1024] }
+    }
+
+    #[test]
+    fn a_hit_of_one_method_does_not_push_out_one_that_both_methods_found() {
+        // Best score first, as (episode, among the first of one method, evidence).
+        let order = |hits: &[(i64, bool, &'static str)], limit: usize| -> Vec<i64> {
+            let mut scored: Vec<Scored> = hits.iter().enumerate().map(|(at, &(id, strong, evidence))| Scored {
+                id, kind: "turn_pair".into(), source_journal_id: None, task_origin: None, created_ms: 0,
+                title: String::new(), voice: Voice::Turn, score: 1.0 - at as f64 / 100.0, strong, evidence,
+            }).collect();
+            keep_strongest(&mut scored, limit);
+            assert_eq!(scored.len(), hits.len(), "nothing gets lost");
+            scored.iter().map(|hit| hit.id).collect()
+        };
+        // Question 8 of set D: the source was fifth of 12, and out of the default five.
+        let fifth = |evidence| [(1, true, "semantic"), (2, true, "semantic"), (3, false, "semantic"),
+            (4, false, "semantic"), (56822, false, evidence), (4210, true, "semantic"), (7, false, "semantic")];
+        assert_eq!(order(&fifth("hybrid"), 5), [1, 2, 3, 4, 56822, 4210, 7]);
+        assert_eq!(order(&fifth("hybrid"), 12), [1, 2, 3, 4, 56822, 4210, 7]);
+        // What one method alone found gives way, as before.
+        assert_eq!(order(&fifth("semantic"), 5), [1, 2, 3, 4, 4210, 56822, 7]);
+        // One that both methods found, and one of them first, still takes a place from any other.
+        let both = [(1, false, "hybrid"), (2, false, "hybrid"), (3, false, "hybrid"), (4, true, "lexical"), (5, true, "hybrid")];
+        assert_eq!(order(&both, 3), [1, 2, 3, 4, 5], "one place, and the first strong hit may not have it");
+        assert_eq!(order(&both, 4), [1, 2, 4, 5, 3]);
+        assert_eq!(order(&both, 1), [1, 2, 3, 4, 5]);
+        assert!(order(&[], 5).is_empty());
     }
 
     #[test]

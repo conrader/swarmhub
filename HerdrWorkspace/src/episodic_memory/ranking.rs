@@ -247,6 +247,30 @@ pub(super) fn is_decision(said: &str) -> bool {
         }
 }
 
+/// How the app starts a message that answers one of the bot's questions: `In reply to “Leon: Which hotel?”`, and
+/// the person's own words on the next line.
+const QUOTE_LEAD: &str = "In reply to “";
+/// Longest name of a bot in front of the question.
+const MAX_NAME_CHARS: usize = 40;
+
+/// The question a message answers, without the name of the bot, and what the person said to it. The app wrote the
+/// line around the question: its words are in every such message, so they must not count as a subject in common.
+fn split_quote(said: &str) -> (&str, &str) {
+    let Some((quoted, own)) = said.strip_prefix(QUOTE_LEAD).and_then(|rest| rest.split_once("”\n")) else {
+        return ("", said);
+    };
+    let question = match quoted.split_once(": ") {
+        Some((name, question)) if name.chars().count() <= MAX_NAME_CHARS => question,
+        _ => quoted,
+    };
+    (question, own.trim())
+}
+
+/// A text without its questions: "Is that our number? This is wrong" decides nothing about numbers.
+fn stated(said: &str) -> String {
+    said.split_inclusive(['.', '!', '?', '\n']).filter(|part| !part.ends_with('?')).collect()
+}
+
 /// The words that say what a text is about, cut to their stem: `models` and `modele` are one subject.
 fn subject(text: &str) -> HashSet<String> {
     words(text)
@@ -275,32 +299,51 @@ pub(super) struct Reaction<'a> {
 /// Whether `later` decides what the turn `earlier` was about. `closeness`: of that turn to the query.
 ///
 /// That it was said soon after, and has a "no" in it, is not enough: the person goes from one subject to the next
-/// within minutes. Either it shares the subject, or it names none of its own and answers that very turn.
+/// within minutes. Either it shares the subject, or it names none of its own and answers that very turn. When it
+/// quotes the question it answers, that question tells which turn it is about.
 pub(super) fn settles(later: &Reaction, earlier: &str, query: &[String], closeness: Option<f32>) -> bool {
-    if !is_decision(later.said) {
+    let (quoted, said) = split_quote(later.said);
+    let statement = stated(said);
+    if !is_decision(said) || !is_decision(&statement) {
         return false;
     }
-    let (own, mut known) = (subject(later.said), subject(earlier));
+    let (own, mut known) = (subject(&statement), subject(&earlier.replacen(QUOTE_LEAD, "", 1)));
     let shared = |one: &HashSet<String>, other: &HashSet<String>| one.intersection(other).count();
+    let question = subject(quoted);
+    let asked = shared(&question, &known);
     let answers = shared(&subject(later.answers), &known) >= 2;
     known.extend(subject(&query.join(" ")));
-    // One word in common says little when there are several others: "3D models" and "AI video models".
+    // One word in common says little when there are several others: "3D models" and "AI video models". Neither do
+    // two among many: a long reply holds a few words of nearly everything.
     let same = shared(&own, &known);
-    if same >= 2 || (same == 1 && own.len() <= 2) {
+    if (same >= 2 && same * 3 >= own.len()) || (same == 1 && own.len() <= 2) {
         return true;
     }
-    if !later.next || later.said.trim().chars().count() > SHORT_REACTION_CHARS {
+    if !quoted.is_empty() {
+        return asked >= 2 && asked * 2 >= question.len();
+    }
+    if !later.next || said.trim().chars().count() > SHORT_REACTION_CHARS {
         return false;
     }
-    let near = later.similarity.filter(|similarity| *similarity >= SAME_SUBJECT_SIMILARITY);
+    // With a question in it, the message can be close to the query for what it asks, not for what it decides.
+    let near = later.similarity
+        .filter(|similarity| *similarity >= SAME_SUBJECT_SIMILARITY && statement.len() == said.len());
     if own.len() <= BARE_REACTION_WORDS {
         return answers || near.is_some();
     }
     near.zip(closeness).is_some_and(|(later, earlier)| later >= earlier)
 }
 
+/// Whether `said`, at any later time, decides what the query and the turn `earlier` are both about. A question it
+/// quotes counts, since "Yes" means nothing without it; one that the person asks does not.
+pub(super) fn revises(said: &str, earlier: &str, query: &[String]) -> bool {
+    let (quoted, own) = split_quote(said);
+    let statement = stated(own);
+    is_decision(own) && is_decision(&statement) && same_subject(query, &format!("{quoted}\n{statement}"), earlier)
+}
+
 /// Whether both texts hold the same two words of the query, or its only one.
-pub(super) fn same_subject(query: &[String], one: &str, other: &str) -> bool {
+fn same_subject(query: &[String], one: &str, other: &str) -> bool {
     let (one, other) = (words(one), words(other));
     let holds = |text: &HashSet<String>, token: &str| {
         text.iter().any(|word| word == token || (token.chars().count() >= 3 && word.starts_with(token)))
@@ -436,6 +479,44 @@ mod tests {
         assert!(!settles("No, the invoice goes to Berlin", None), "without vectors only words count");
         assert!(settles("Only open source objects, never paid ones", None));
         assert!(settles("Never buy models", None), "one word in common, and hardly another");
+    }
+
+    #[test]
+    fn a_quoted_question_tells_what_a_message_is_about_and_the_line_around_it_does_not() {
+        // Question 6 of the test of 0.2.187: both messages answer a question of the same bot, not the same question.
+        let answer = "Request:\nIn reply to “RunStage: How do you want to start the new Director Desk?”\n\
+            Build the working desk with two columns at once\n\nReply:\nBoth tasks are running.";
+        let query = content_words(&tokens("Do we build the director desk in stages or at once?"));
+        let settles = |said, next, similarity| {
+            super::settles(&Reaction { said, answers: "", next, similarity }, answer, &query, Some(0.6))
+        };
+        let script = "In reply to “RunStage: Shall I rewrite the three flagship scripts for production?”\n\
+            Start with only the strongest: “Cliff” (no bunkers, no sliders)";
+        assert_eq!(split_quote(script).0, "Shall I rewrite the three flagship scripts for production?");
+        assert!(!settles(script, true, Some(0.9)), "it answers another question, however close it is");
+        assert!(!revises(script, answer, &query));
+        let desk = "In reply to “RunStage: Keep the two columns of the Director Desk?”\nNo, three";
+        assert!(settles(desk, false, None), "it answers a question about this very turn");
+        assert!(revises(desk, answer, &query), "also on another day");
+        assert_eq!(split_quote("In reply to nobody"), ("", "In reply to nobody"));
+    }
+
+    #[test]
+    fn what_the_person_only_asks_about_is_not_the_subject_of_a_decision() {
+        // Question 20 of the test of 0.2.187.
+        let answer = "Request:\nRegister the number after buying the starter\n\nReply:\nI will register the number for the company.";
+        let query = content_words(&tokens("Who is the number registered to?"));
+        let settles = |said, similarity| {
+            super::settles(&Reaction { said, answers: "", next: true, similarity }, answer, &query, Some(0.6))
+        };
+        let asks = "do we have phone number +49??? This is wrong";
+        assert_eq!(stated(asks), " This is wrong");
+        assert!(!settles(asks, None) && !settles(asks, Some(0.9)) && !revises(asks, answer, &tokens("number")));
+        let decides = "No, register the number to me. OK";
+        assert!(settles(decides, None) && revises(decides, answer, &tokens("number")));
+        let long = "Not now: company lunch on Friday, invoices from Berlin, printer paper, garage keys, \
+            train tickets, and the number of chairs";
+        assert!(!settles(long, None), "two words in common among many others");
     }
 
     #[test]
