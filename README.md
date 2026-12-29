@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.265`)
+## At a Glance (`v0.8.266`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,11 +76,11 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.265](docs/releases/v0.8.265.md) *(build 297)*
-- Improves per-bot episodic memory recall, speed, and hygiene: boosts short-message and steer recall without extra backfill, raises the in-memory vector cache to 128 MiB so switching between bots stays warm, strips additional workspace launch notes on startup, and blocks email one-time codes while keeping ordinary years, issue IDs, line numbers, and ports readable.
-- Moves more bot session lookup, delivery, recovery, settings renewal, approval liveness, and context rotation onto the upgrade-surviving session holder.
+### [SwarmHub 0.8.266](docs/releases/v0.8.266.md) *(build 298)*
+- Improves per-bot episodic memory recall for short and cross-lingual replies by generating local bilingual index cards in the background, yielding immediately to foreground searches while keeping secrets redacted.
+- Moves remaining bot routes, routines, Vault recovery, warm session sweeps, launch capacity checks, and turn status tracking onto the upgrade-surviving session holder so live bot sessions stay responsive without waiting on legacy Core polling.
 
-[Everything in 0.8.265](docs/releases/v0.8.265.md)
+[Everything in 0.8.266](docs/releases/v0.8.266.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)

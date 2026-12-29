@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.266 (build 298)
+
+Server 0.2.187 · iOS 0.8.266 (build 33).
+
+- Adds background local-model bilingual index cards for episodic memory (`bot_episode_cards`, folded into `bot_episodes_fts` without modifying episode bodies): short and cross-lingual user messages are indexed in English and Polish with preceding context using local/Tailscale Ollama only (no PAYG, `.no_proxy()`, secret-gated before Ollama and before indexing), yielding within ~25 ms to foreground searches so query-time latency stays unaffected (#todo-7309, #todo-6812).
+- Completes P1.3 Steps 4–6 for the upgrade-surviving session holder: routes turn guard, dialogs, helpers, events, fast desk, stop/end/send/steer/snapshot, routines, transfers, groups, Vault recovery, pages, skills, Drive/GitHub/WebDAV/desktop/projects/jobs, warm session sweeps, and launch capacity checks through the holder without requiring legacy Core calls when the holder owns the session (#todo-2521).
+
 ## 0.8.265 (build 297)
 
 Server 0.2.186 · iOS 0.8.265 (build 32).
