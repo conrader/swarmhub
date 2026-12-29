@@ -7,7 +7,7 @@ use crate::{
     core::{Failure, Terminal},
     history::History,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 impl Workspace {
     /// The Core id of a session, which can have ended. `Missing` when no launch of a holder session is recorded.
@@ -104,10 +104,42 @@ fn recorded_core(history: &History, address: &str, created: u64) -> Result<Optio
     .map_err(|_| Failure::Uncertain)
 }
 
+/// Notes that a launch can only start in the session holder: its bot is pinned there, so it never falls back to Core.
+/// Call it in the transaction that records the launch. Then nobody takes the launch for one that may run in Core,
+/// neither before its session is recorded in `session_launches` nor after it failed. `core_rest` reads the notes too.
+///
+/// A recorded session says the same as its note, so the notes of those launches are removed here. The note of a
+/// failed launch stays, as its journal row does.
+pub(crate) fn mark_holder_only(db: &Connection, key: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "DELETE FROM bot_state WHERE key GLOB 'holder_launch:*' AND EXISTS(
+             SELECT 1 FROM session_launches s
+             WHERE s.backend='holder' AND s.launch_key=substr(bot_state.key,length('holder_launch:')+1))",
+        [],
+    )?;
+    db.execute("INSERT OR REPLACE INTO bot_state(key,value) VALUES('holder_launch:'||?1,'1')", [key])?;
+    Ok(())
+}
+
+/// The Core id of a launch that only the holder may start, also while its session is not recorded yet.
+pub(crate) fn holder_only_core(history: &History, key: &str) -> Option<String> {
+    history
+        .reader()
+        .ok()?
+        .query_row(
+            "SELECT core_id FROM journal WHERE launch_key=?1 AND core_id!=''
+               AND EXISTS(SELECT 1 FROM bot_state WHERE key='holder_launch:'||?1)",
+            [key],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
 fn launched_in_holder(history: &History, key: &str) -> Result<bool, Failure> {
     let db = history.reader().map_err(|_| Failure::Uncertain)?;
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session_launches WHERE backend='holder' AND launch_key=?1)",
+        "SELECT EXISTS(SELECT 1 FROM session_launches WHERE backend='holder' AND launch_key=?1)
+             OR EXISTS(SELECT 1 FROM bot_state WHERE key='holder_launch:'||?1)",
         [key],
         |row| row.get(0),
     )
@@ -189,6 +221,35 @@ mod tests {
         assert_eq!(w.bound_core(id, created).await.unwrap(), "earlier-core");
         assert!(w.launched_session(key).await.unwrap().is_none());
         assert!(core_calls(&desk).is_empty());
+        desk.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_launch_pinned_to_the_holder_is_not_looked_for_in_core_before_its_session_is_recorded() {
+        let desk = desk().await;
+        let w = &desk.w;
+        let launch = |pinned: bool| {
+            let start = if pinned { History::start_launch_in_holder } else { History::start_launch };
+            start(&w.history, "earlier-core", "pinned", "Hello", None, "{}", "").unwrap().unwrap()
+        };
+        let (record, key) = launch(true);
+        assert_eq!(w.launch_core_id(&key).await.unwrap(), "earlier-core");
+        assert!(w.launched_session(&key).await.unwrap().is_none());
+        let agent = start(&desk, record, &key, "pinned").await;
+        assert!(w.launched_session(&key).await.unwrap().is_some());
+        assert!(core_calls(&desk).is_empty());
+
+        // The recorded session replaces the note. A launch that failed keeps its own.
+        let (_, failed) = launch(true);
+        let (_, latest) = launch(true);
+        let noted = |key: &str| holder_only_core(&w.history, key).is_some();
+        assert_eq!((noted(&key), noted(&failed), noted(&latest)), (false, true, true));
+
+        // Any other launch may run in Core.
+        let (_, other) = launch(false);
+        assert!(w.launched_session(&other).await.unwrap().is_none());
+        assert!(!core_calls(&desk).is_empty());
+        w.end_agent(&agent).await.unwrap();
         desk.close().await;
     }
 

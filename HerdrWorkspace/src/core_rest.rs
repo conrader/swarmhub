@@ -2,6 +2,8 @@
 //! runs?" cannot change by itself: only a launch adds a session, and every launch is in the journal before it starts.
 //! So once Core has listed no running session, its answer is kept here until the journal shows a launch that may have
 //! gone to Core. A workspace without holder sessions never keeps one and asks Core as before.
+//! A launch of a bot that is pinned to the holder never goes to Core, whether it starts or fails
+//! (`sessions::bound::mark_holder_only`).
 //!
 //! The answer is also saved in the journal's database, so that it holds over a restart of the workspace. A saved one is
 //! checked against the journal like any other: a launch that may have gone to Core since then makes it void.
@@ -27,14 +29,16 @@ const LAUNCH_SETTLE_MS: i64 = 5 * 60_000;
 const LAUNCHED_ON_CORE: &str = "SELECT EXISTS(SELECT 1 FROM journal j
     WHERE j.id>?1 AND j.launch_key IS NOT NULL
       AND (j.core_id!=?2 OR NOT EXISTS(
-          SELECT 1 FROM session_launches s WHERE s.launch_key=j.launch_key AND s.backend='holder')))";
+          SELECT 1 FROM session_launches s WHERE s.launch_key=j.launch_key AND s.backend='holder')
+        AND NOT EXISTS(SELECT 1 FROM bot_state b WHERE b.key='holder_launch:'||j.launch_key)))";
 
 /// Whether any launch after row `?1` or with `at_ms > ?3` may have gone to Core, or was recorded under another
 /// Core than `?2`. Checking `at_ms` directly avoids assuming `at_ms` is monotonic with `id` (clock skew / backdating).
 const UNSETTLED_OR_NEW_LAUNCH: &str = "SELECT EXISTS(SELECT 1 FROM journal j
     WHERE (j.id>?1 OR j.at_ms>?3) AND j.launch_key IS NOT NULL
       AND (j.core_id!=?2 OR NOT EXISTS(
-          SELECT 1 FROM session_launches s WHERE s.launch_key=j.launch_key AND s.backend='holder')))";
+          SELECT 1 FROM session_launches s WHERE s.launch_key=j.launch_key AND s.backend='holder')
+        AND NOT EXISTS(SELECT 1 FROM bot_state b WHERE b.key='holder_launch:'||j.launch_key)))";
 
 /// The key of the saved answer in `bot_state`.
 const SAVED: &str = "core_rest";
@@ -385,6 +389,70 @@ mod tests {
         met(&history, &hello("2", "other"));
         assert!(of(&history).is_none());
         restart(&history);
+        assert!(of(&history).is_none());
+    }
+
+    #[test]
+    fn a_launch_pinned_to_the_holder_keeps_the_answer_while_it_starts_and_after_it_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO session_launches(workspace_id,session_id,created_ms,backend,launch_key,address)
+                 VALUES('ws','h1',1,'holder','earlier','h1')",
+                [],
+            )
+            .unwrap();
+        let now_ms = crate::history::now();
+        let hello = Hello::recorded("core".into());
+        note(&history, &hello, &[], newest_row(&history).unwrap(), now_ms);
+        assert!(of(&history).is_some());
+
+        // Nothing has recorded a session of these launches.
+        let (task, _) =
+            history.start_launch_in_holder("core", "bot", "work", None, "{}", "").unwrap().unwrap();
+        assert!(of(&history).is_some());
+        let (warm, _) =
+            crate::warm::start_in_holder(&history, "core", "bot", None, "{}", "", &[]).unwrap().unwrap();
+        assert!(of(&history).is_some());
+        history.finish(task, crate::history::State::NotSent, None, None).unwrap();
+        history.finish(warm, crate::history::State::Unconfirmed, None, None).unwrap();
+        restart(&history);
+        assert!(of(&history).is_some(), "the saved answer holds too");
+        // A fresh one does not have to be old before Core's next answer is kept.
+        history.db().unwrap().execute("DELETE FROM bot_state WHERE key=?1", [SAVED]).unwrap();
+        restart(&history);
+        assert!(of(&history).is_none());
+        note(&history, &hello, &[], newest_row(&history).unwrap(), now_ms);
+        assert!(of(&history).is_some());
+
+        // A launch that may fall back to Core makes the answer void, also when it failed.
+        let (other, _) = history.start_launch("core", "bot", "work", None, "{}", "").unwrap().unwrap();
+        assert!(of(&history).is_none());
+        history.finish(other, crate::history::State::NotSent, None, None).unwrap();
+        restart(&history);
+        assert!(of(&history).is_none());
+    }
+
+    #[test]
+    fn a_pinned_launch_under_another_core_makes_the_answer_void() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO session_launches(workspace_id,session_id,created_ms,backend,launch_key,address)
+                 VALUES('ws','h1',1,'holder','earlier','h1')",
+                [],
+            )
+            .unwrap();
+        let hello = Hello::recorded("core".into());
+        note(&history, &hello, &[], newest_row(&history).unwrap(), crate::history::now());
+        assert!(of(&history).is_some());
+        history.start_launch_in_holder("other", "bot", "work", None, "{}", "").unwrap().unwrap();
         assert!(of(&history).is_none());
     }
 }

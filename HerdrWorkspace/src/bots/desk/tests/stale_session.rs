@@ -1313,3 +1313,104 @@ async fn helpers_in_the_holder_are_listed_and_kept_without_core() {
     assert_eq!(saved, 0, "no answer is saved for a helper that may run");
     assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
 }
+
+impl Desk {
+    /// The next sessions of the old program run `sleep`, and their wrapper listens where the old session's did.
+    async fn next_sessions_publish(&mut self) {
+        self.holder.as_ref().unwrap()
+            .register_template_command(OLD, vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()])
+            .await;
+        let (history, endpoint) = (self.history.clone(), self.endpoint.clone().unwrap());
+        self.tasks.push(tokio::spawn(async move {
+            loop {
+                let _ = history.db().unwrap().execute(
+                    "UPDATE structured_launches SET endpoint=?1,provider_session='new-session' WHERE endpoint IS NULL",
+                    [endpoint.to_str().unwrap()],
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }));
+    }
+
+    /// The holder's socket is gone.
+    fn without_holder(&self) {
+        let missing = self.endpoint.as_ref().unwrap().with_file_name("missing.sock");
+        set_holder_for_test(&self.history, HolderBackend::new(missing, 1, "ws-stale", Some(self.history.clone())));
+    }
+
+    fn launches(&self) -> i64 {
+        self.history.db().unwrap()
+            .query_row("SELECT count(*) FROM journal WHERE launch_key IS NOT NULL", [], |r| r.get(0)).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_bot_pinned_to_the_holder_gets_its_next_session_without_core() {
+    let mut d = desk(Wrapper::Refuses, true).await;
+    d.next_sessions_publish().await;
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    d.w.templates().await.unwrap();
+    let calls = d.without_core();
+
+    d.w.end_agent(&d.old).await.unwrap();
+    let item = crate::history::PersonPending {
+        id: 1, bot: Some(d.bot.id.clone()), core_id: "core".into(), address: String::new(), created_ms: 0,
+        task: 1, prompt: TEXT.into(),
+    };
+    let (core_id, hello) = person_core(&d.w, &item).await.unwrap();
+    assert_eq!(core_id, "core");
+    assert!(hello.is_some_and(|hello| hello.supports("terminal.put")), "Core's methods are still known");
+    let next = resolve_bot_agent_for_person(&d.w, &core_id, &d.bot.id).await.unwrap().unwrap();
+    assert!(next.is_holder());
+    assert_ne!(next.address, d.old.address);
+
+    assert_eq!(d.w.core_id().await.unwrap(), "core");
+    assert!(d.w.agents().await.unwrap().iter().any(|agent| agent.address == next.address));
+    crate::core_rest::restart(&d.history);
+    assert!(crate::core_rest::templates(&d.history).is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+    d.w.end_agent(&next).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_launch_of_a_pinned_bot_does_not_make_the_workspace_ask_core() {
+    let mut d = desk(Wrapper::Refuses, true).await;
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    d.w.templates().await.unwrap();
+    let calls = d.without_core();
+    d.without_holder();
+
+    let before = d.launches();
+    assert!(start(&d.w, &d.bot, None).await.is_err());
+    assert_eq!(d.launches(), before + 1, "the launch is in the journal");
+    assert_eq!(d.w.core_id().await.unwrap(), "core");
+    crate::core_rest::restart(&d.history);
+    assert_eq!(d.w.core_id().await.unwrap(), "core");
+    assert!(d.w.agents().await.is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_bot_that_may_fall_back_to_core_still_asks_it_for_each_launch() {
+    // Core is asked although its last answer is kept.
+    let mut d = desk(Wrapper::Refuses, false).await;
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    d.w.templates().await.unwrap();
+    let calls = d.without_core();
+    assert!(start(&d.w, &d.bot, None).await.is_err());
+    assert!(calls.load(Ordering::SeqCst) > 0);
+
+    // The holder is gone, so the session starts in Core. The kept answer is void, also after a restart.
+    let mut d = desk(Wrapper::Refuses, false).await;
+    d.next_sessions_publish().await;
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    d.w.templates().await.unwrap();
+    assert!(crate::core_rest::of(&d.history).is_some());
+    d.without_holder();
+    let started = start(&d.w, &d.bot, None).await.unwrap();
+    assert!(!started.is_holder());
+    assert_eq!(d.terminals.lock().unwrap().len(), 1);
+    assert!(crate::core_rest::of(&d.history).is_none());
+    crate::core_rest::restart(&d.history);
+    assert!(crate::core_rest::of(&d.history).is_none());
+}

@@ -337,6 +337,33 @@ pub(crate) fn start(
     instructions: &str,
     hints: &[&str],
 ) -> Result<Option<(i64, String)>, StoreError> {
+    record_start(history, core_id, name, profile, runtime, instructions, hints, false)
+}
+
+/// `start` for a launch that only the session holder may start (`sessions::bound::mark_holder_only`).
+pub(crate) fn start_in_holder(
+    history: &History,
+    core_id: &str,
+    name: &str,
+    profile: Option<i64>,
+    runtime: &str,
+    instructions: &str,
+    hints: &[&str],
+) -> Result<Option<(i64, String)>, StoreError> {
+    record_start(history, core_id, name, profile, runtime, instructions, hints, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_start(
+    history: &History,
+    core_id: &str,
+    name: &str,
+    profile: Option<i64>,
+    runtime: &str,
+    instructions: &str,
+    hints: &[&str],
+    holder_only: bool,
+) -> Result<Option<(i64, String)>, StoreError> {
     let hints = serde_json::to_string(hints).map_err(|_| StoreError)?;
     let mut db = history.db()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -357,11 +384,14 @@ pub(crate) fn start(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some((id, _)) = &launch {
+    if let Some((id, key)) = &launch {
         tx.execute(
             "INSERT INTO warm_launches (launch, started_ms, instructions, hints) VALUES (?1, ?2, ?3, ?4)",
             params![id, at, instructions, hints],
         )?;
+        if holder_only {
+            crate::sessions::bound::mark_holder_only(&tx, key)?;
+        }
     }
     tx.commit()?;
     Ok(launch)

@@ -244,6 +244,32 @@ impl Workspace {
         Ok(templates)
     }
 
+    /// Whether this bot's sessions start in the session holder or not at all. False when that cannot be read, so that
+    /// Core is asked.
+    pub(crate) fn holder_only(&self, bot: &str) -> bool {
+        self.history
+            .reader()
+            .ok()
+            .and_then(|db| sessions::effective_session_backend(&db, Some(bot)).ok())
+            .is_some_and(|backend| backend.strict)
+    }
+
+    /// Core's hello for a launch. A launch that may start in Core always asks it. One that is `holder_only` needs
+    /// nothing from Core, so the kept answer is enough.
+    async fn launch_hello(&self, holder_only: bool) -> Result<core::Hello, Failure> {
+        if holder_only && let Some(rest) = core_rest::of(&self.history) {
+            return Ok(rest.hello);
+        }
+        let hello = self.core.identify().await?;
+        core_rest::met(&self.history, &hello);
+        Ok(hello)
+    }
+
+    /// Core's templates for a launch, by the same rule as `launch_hello`.
+    pub(crate) async fn launch_templates(&self, holder_only: bool) -> Result<Vec<core::Template>, Failure> {
+        if holder_only { self.templates().await } else { self.core.templates().await }
+    }
+
     /// `Core::probe_blocked_window`. A session in the holder has no window that could hold a message back.
     pub(crate) async fn probe_blocked_window(
         &self,
@@ -283,7 +309,11 @@ impl Workspace {
     pub(crate) async fn launch_core_id(&self, key: &str) -> Result<String, Failure> {
         match self.holder_launch_core_id("s.launch_key=?1 AND ?2 IS NULL", key, None) {
             Some(id) => Ok(id),
-            None => self.core_id().await,
+            // Its program can ask before the holder's answer to the launch is recorded.
+            None => match sessions::bound::holder_only_core(&self.history, key) {
+                Some(id) => Ok(id),
+                None => self.core_id().await,
+            },
         }
     }
 
@@ -2719,8 +2749,14 @@ async fn launch_agent(
     }
     let first_instructions =
         profiles::validate_instructions(body.standing_instructions.as_deref().unwrap_or(""))?;
-    let hello = w.core.identify().await?;
-    core_rest::met(&w.history, &hello);
+    // The owner is resolved again below, together with everything else that is saved for it.
+    let pinned_to_holder = {
+        let db = w.history.reader().map_err(StoreError::from)?;
+        resolve_launch_owner(&db, body.workspace_id.as_deref(), None, &body.name)
+            .map_err(StoreError::from)?
+            .is_some_and(|owner| w.holder_only(&owner))
+    };
+    let hello = w.launch_hello(pinned_to_holder).await?;
     if body.expected_core.as_ref().is_some_and(|core| *core != hello.core.id) {
         return Err(ApiError::Conflict("Herdr Core changed. The task was not sent."));
     }
@@ -2747,7 +2783,7 @@ async fn launch_agent(
             }
         }
     }
-    let templates = w.core.templates().await?;
+    let templates = w.launch_templates(pinned_to_holder).await?;
     let catalog = runtimes::Catalog::load(w.history.file());
     let connected_ais = catalog.connected_programs(&templates);
     let template = templates
@@ -3010,6 +3046,12 @@ async fn launch_agent(
         &*w.history.reader().map_err(StoreError::from)?, owner.as_deref(), catalog.model_target(&template).as_ref(),
     ).map_err(StoreError::from)?.map_err(ApiError::Conflict)?;
     let transport = route.transport;
+    // A strict route never falls back to Core (`launch_with_canary`).
+    let holder_only = route.backend.strict;
+    // The bot was pinned to the holder a moment ago and no longer is: Core may start it, so Core has to answer.
+    if pinned_to_holder && !holder_only && w.launch_hello(false).await?.core.id != hello.core.id {
+        return Err(ApiError::Conflict("Herdr Core changed. The task was not sent."));
+    }
     if transport.is_some() && (reviewed.is_some() || fixture.is_some()) {
         return Err(ApiError::Conflict("The selected turn transport requires a compatible built-in template."));
     }
@@ -3069,7 +3111,8 @@ async fn launch_agent(
         }
     }
     let started = if body.warm {
-        warm::start(
+        let start = if holder_only { warm::start_in_holder } else { warm::start };
+        start(
             &w.history,
             &hello.core.id,
             &body.name,
@@ -3080,7 +3123,9 @@ async fn launch_agent(
         )?
     } else {
         // The agent is launched with the real task; the saved copy hides secret-shaped text (`secret_mask`).
-        w.history.start_launch(
+        let start = if holder_only { History::start_launch_in_holder } else { History::start_launch };
+        start(
+            &w.history,
             &hello.core.id,
             &body.name,
             &secret_mask::mask(&body.task),

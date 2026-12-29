@@ -2713,6 +2713,8 @@ async fn person_core(
     w: &Workspace,
     item: &crate::history::PersonPending,
 ) -> Result<(String, Option<crate::core::Hello>), crate::core::Failure> {
+    // The next session of a bot that is pinned to the holder needs nothing from Core.
+    let mut holder_only = false;
     let held: Option<String> = if !item.address.is_empty() && item.created_ms != 0 {
         if crate::sessions::is_holder_session(&w.history, &item.address, item.created_ms).await {
             w.history.reader().ok().and_then(|db| {
@@ -2730,14 +2732,17 @@ async fn person_core(
         let bot = item.bot.as_deref()
             .and_then(|id| w.history.reader().ok().and_then(|db| super::one(&db, id).ok().flatten()));
         match &bot {
-            Some(bot) => holder_session_of(w, bot).await?.map(|(core_id, _)| core_id),
+            Some(bot) => {
+                holder_only = w.holder_only(&bot.id);
+                holder_session_of(w, bot).await?.map(|(core_id, _)| core_id)
+            }
             None => None,
         }
     };
     if let Some(core_id) = held {
         return Ok((core_id, None));
     }
-    let hello = w.core.identify().await?;
+    let hello = if holder_only { w.core_hello().await? } else { w.core.identify().await? };
     Ok((hello.core.id.clone(), Some(hello)))
 }
 
@@ -3375,7 +3380,8 @@ async fn deliver_completion(w: &Workspace, item: &Waiting) {
         }
         (core_id, vec![agent], false)
     } else {
-        let Ok(hello) = w.core.identify().await else {
+        let asked = if w.holder_only(&bot.id) { w.core_hello().await } else { w.core.identify().await };
+        let Ok(hello) = asked else {
             return defer(Blocker::Core);
         };
         if !hello.supports_completion_send() {
@@ -3800,7 +3806,7 @@ async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result
 }
 
 async fn start_configured(w: &Workspace, bot: &Bot, fixture_core: Option<String>, pinned_model: bool) -> Result<Terminal, String> {
-    let templates = w.core.templates().await.map_err(crate::helpers::explain)?;
+    let templates = w.launch_templates(w.holder_only(&bot.id)).await.map_err(crate::helpers::explain)?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
     // During a quota fallback the agent starts on the fallback's template and model; the saved ones stay.
     let (template, model_id, expected_tool_review, reviewed, effort) = {

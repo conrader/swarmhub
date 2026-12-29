@@ -572,7 +572,39 @@ impl History {
         runtime: &str,
         instructions: &str,
     ) -> Result<Option<(i64, String)>, StoreError> {
-        Ok(self.db()?.query_row(
+        Ok(Self::insert_launch(&*self.db()?, core_id, name, task, profile, runtime, instructions)?)
+    }
+
+    /// `start_launch` for a launch that only the session holder may start (`sessions::bound::mark_holder_only`).
+    pub(crate) fn start_launch_in_holder(
+        &self,
+        core_id: &str,
+        name: &str,
+        task: &str,
+        profile: Option<i64>,
+        runtime: &str,
+        instructions: &str,
+    ) -> Result<Option<(i64, String)>, StoreError> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let launch = Self::insert_launch(&tx, core_id, name, task, profile, runtime, instructions)?;
+        if let Some((_, key)) = &launch {
+            crate::sessions::bound::mark_holder_only(&tx, key)?;
+        }
+        tx.commit()?;
+        Ok(launch)
+    }
+
+    fn insert_launch(
+        db: &Connection,
+        core_id: &str,
+        name: &str,
+        task: &str,
+        profile: Option<i64>,
+        runtime: &str,
+        instructions: &str,
+    ) -> rusqlite::Result<Option<(i64, String)>> {
+        db.query_row(
             "INSERT INTO journal (launch_key, core_id, agent, kind, state, text, at_ms, profile_id, launch_runtime, launch_instructions, task_origin)
              SELECT lower(hex(randomblob(16))), ?1, ?2, 'task', 'pending', ?3, ?4, ?5, ?6, NULLIF(?7,''), ?8
              WHERE ?5 IS NULL OR NOT EXISTS (
@@ -583,7 +615,7 @@ impl History {
             params![core_id, name, task, now(), profile, runtime, instructions,
                 crate::bots::rotation::background_marker(task).map(|_| "system")],
             |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?)
+        ).optional()
     }
 
     pub fn save_launch_files(&self, task: i64, files: &[crate::groups::Upload]) -> Result<(), StoreError> {
