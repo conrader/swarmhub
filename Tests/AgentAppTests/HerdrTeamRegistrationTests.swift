@@ -102,7 +102,7 @@ struct HerdrTeamRegistrationTests {
         let main = team[15]
         store.bots = team
         store.setCanManageBots(main, true)
-        store.aboutYou = String(repeating: "雪", count: 800)
+        store.aboutYou = String(repeating: "雪", count: HerdrAboutYou.byteLimit / 3)
         store.removedBots[server.id] = ["another-installation"]
         var backend = try store.herdrBackend(for: main)
         backend.messageNote = nil
@@ -120,6 +120,7 @@ struct HerdrTeamRegistrationTests {
         // Capped, trimmed as the server saves it, and the bot's own part before the notes marker (`TeamSync`).
         #expect(instructions.utf8.count <= 12 * 1024 && instructions.contains(TeamSync.notesMarker))
         #expect(TeamSync.persona(of: instructions) == HerdrClient.plain(persona, bytes: HerdrClient.instructionsBytes - 2).trimmingCharacters(in: .whitespacesAndNewlines))
+        #expect(instructions.contains(HerdrAboutYou.note(store.aboutYou)), "a full About you is registered whole, also under the longest persona")
         #expect(sent.first?["main"] as? Bool == true && team.allSatisfy { store.bridgeCoordinates($0) })
         #expect(calls(host) == ["GET /api/bots", "GET /api/workspace"] + Array(repeating: "POST /api/bots", count: bodies.count))
         #expect(main.persona == persona)

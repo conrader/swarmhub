@@ -289,7 +289,7 @@ extension AppStore {
     }
 
     func groupMessageBudget(_ backend: HerdrBackend, hasFiles: Bool) -> Int {
-        HerdrClient.firstMessageBudget(instructions: backend.launchInstructions, hasFiles: hasFiles)
+        HerdrClient.firstMessageBudget(instructions: backend.standingInstructions, hasFiles: hasFiles)
     }
 
     /// Starts the round answering `message`, which is already the group's last user row.

@@ -62,7 +62,7 @@ The app says **bot** everywhere. The agent program a bot runs on is its **AI** a
 
 - The main bot opens ready for your first task. Choose **Draft release notes** to edit an example, or **Get to know me** in the composer’s **+** menu for an optional introduction.
 - After the first exchange, the main bot offers the introduction above its composer. **Start** sends the request and **Not now** dismisses the offer.
-- **About you** is a text of at most 800 characters that the app keeps (**Settings → General**) and gives to every bot's agent with its instructions. You can read and edit all of it.
+- **About you** is a text of at most 4,000 characters that the app keeps (**Settings → General**) and gives to every bot's agent with its instructions. You can read and edit all of it.
 - Only a main bot proposes additions, at most four per reply, each one sentence. Each shows above the composer with **Remember** and **Don’t save**; nothing joins the text until **Remember** is pressed. When the text is full, the app says so and the addition stays offered.
 
 ## Messages between bots
