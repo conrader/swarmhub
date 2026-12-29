@@ -2612,19 +2612,23 @@ fn parent_route(db: &rusqlite::Connection, key: &str) -> rusqlite::Result<Parent
 /// Records that a helper got no task and does not run. Returns what its parent reads.
 fn abandon_start(w: &Workspace, record: i64, defer: bool, why: &str) -> String {
     // A deferred command already acknowledged the follow-up. Its caller cannot see this error, so let the sweep
-    // deliver the failure.
-    if !defer && let Ok(db) = w.history.db() {
-        let _ = crate::bots::helper_followups::cancel_for_launch(&db, record);
-    }
-    let _ = w.history.finish(record, DeliveryState::NotSent, Some(why), None);
-    if let Ok(db) = w.history.db() {
+    // deliver the failure. Cancel any non-deferred follow-up before finishing the journal record so a concurrent
+    // sweep cannot race and deliver a duplicate failure.
+    if let Ok(mut db) = w.history.db()
+        && let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+    {
+        if !defer {
+            let _ = crate::bots::helper_followups::cancel_for_launch(&tx, record);
+        }
         let _ = crate::bots::todos::on_helper_failed(
-            &db,
+            &tx,
             record,
             &format!("Could not start: {why}"),
             crate::history::now(),
         );
+        let _ = tx.commit();
     }
+    let _ = w.history.finish(record, DeliveryState::NotSent, Some(why), None);
     format!("The helper could not be started: {why}")
 }
 
@@ -2688,7 +2692,10 @@ async fn start(
         .and_then(|db| parent_route(&db, &key))
         .map_err(|_| STORAGE)?;
     // Core starts every review and every helper of a parent without a structured transport, so it has to answer.
-    let may_skip_core = review.is_none() && parent_route.protocol.is_some() && parent_route.backend.strict;
+    let may_skip_core = review.is_none()
+        && parent_route.protocol.is_some()
+        && parent_route.backend.session_backend == SessionBackendKind::Holder
+        && parent_route.backend.strict;
     let templates = w.launch_templates(may_skip_core).await.map_err(explain)?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
     let loaded_policy = match Policy::load(w.history.file()) {
@@ -2935,8 +2942,15 @@ async fn start(
     // Review helpers retain their separately verified read-only launch contract.
     let ParentRoute { protocol: parent_protocol, backend: parent_backend, bot: parent_bot } = parent_route;
     let direct = review_program.is_none() && parent_protocol.is_some_and(|protocol| protocol.fits(Some(&target)));
-    let backend = if direct { parent_backend } else { BotSessionBackend::default() };
-    let in_holder = backend.session_backend == SessionBackendKind::Holder;
+    let in_holder = direct && parent_backend.session_backend == SessionBackendKind::Holder;
+    let backend = if in_holder {
+        parent_backend
+    } else {
+        BotSessionBackend {
+            session_backend: SessionBackendKind::Core,
+            strict: false,
+        }
+    };
     // A strict holder launch never falls back to Core (`launch_with_canary`).
     let holder_only = in_holder && backend.strict;
     if may_skip_core && !holder_only {
@@ -3085,10 +3099,12 @@ async fn start(
         .ok()
         .and_then(|labels| labels["harness"].as_str().map(str::to_owned))
         .is_some_and(|harness| harness.to_ascii_lowercase().contains("claude"));
-    // It reads the first screen in Core. A holder session has no screen there.
+    // It reads the first screen in Core. A holder session has no screen there, but a non-strict canary launch can
+    // still fall back to Core, so keep a clone for that case.
     if !in_holder {
         crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
     }
+    let canary_watch_template = (in_holder && !holder_only).then(|| template.clone());
     let stays = format!(
         "It is stopped {} seconds after it answers unless you send it a follow-up first, or after {} seconds without an answer; an answer stays readable.",
         policy.stop_after_seconds, policy.unanswered_after(difficulty)
@@ -3171,6 +3187,9 @@ async fn start(
         };
         match launched {
             Ok(mut terminal) => {
+                if !terminal.is_holder() && let Some(watch_template) = canary_watch_template {
+                    crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, &watch_template);
+                }
                 if let Some(text) = first {
                     use crate::dispatch::{structured, TurnTransport};
                     let result = async {
@@ -3223,17 +3242,31 @@ async fn start(
                 Ok::<_, String>((terminal.address, undelivered, uncertain))
             }
             Err(error) if holder_only => {
-                // The task is sent only after the session has started, so it was not sent. The session itself can
-                // run although its start was answered with an error.
-                if let Ok(Some(left)) = w.launched_session(&helper_key).await {
-                    let _ = w.end_agent(&left).await;
-                }
-                let why = match error {
-                    Failure::Unreachable | Failure::Protocol | Failure::Uncertain => {
-                        "The session holder did not confirm the start.".to_owned()
+                // The task is sent only after the session has started, so it was not sent. On an ambiguous holder
+                // error, confirm no orphan session remains live before marking the launch `NotSent`; otherwise keep
+                // it `Unconfirmed` so the background sweep tracks and reaps it.
+                let ambiguous = matches!(error, Failure::Unreachable | Failure::Protocol | Failure::Uncertain);
+                let confirmed_gone = if ambiguous {
+                    match w.launched_session(&helper_key).await {
+                        Ok(None) => true,
+                        Ok(Some(left)) => matches!(w.end_agent(&left).await, Ok(_) | Err(Failure::Missing)),
+                        Err(_) => false,
                     }
-                    error => explain(error),
+                } else {
+                    if let Ok(Some(left)) = w.launched_session(&helper_key).await {
+                        let _ = w.end_agent(&left).await;
+                    }
+                    true
                 };
+                let why = if ambiguous {
+                    "The session holder did not confirm the start.".to_owned()
+                } else {
+                    explain(error)
+                };
+                if !confirmed_gone {
+                    let _ = w.history.finish(record, DeliveryState::Unconfirmed, Some(&why), None);
+                    return Err(why);
+                }
                 Err(abandon_start(&w, record, defer, &why))
             }
             Err(error) => {
