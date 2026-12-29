@@ -1,7 +1,7 @@
 //! Looks up a session together with the Core id that the journal keeps it under. A session in the holder has that id
 //! from its launch, so neither it nor its id needs Core. Every other session belongs to the Core that runs now.
 
-use super::{holder::holder_active_for, holder_for, is_holder_session};
+use super::{SessionBackend, holder::holder_active_for, holder_for, is_holder_session};
 use crate::{
     Workspace,
     core::{Failure, Terminal},
@@ -72,6 +72,23 @@ impl Workspace {
             .await?
             .into_iter()
             .find(|agent| agent.launch_key() == Some(key) && agent.require_live().is_ok()))
+    }
+
+    /// Ends what a launch left in the holder although its start was answered with an error. True when none of its
+    /// sessions runs any more, false when nobody can tell. A session whose start was not answered is recorded nowhere,
+    /// so the holder's own list decides.
+    pub(crate) async fn end_left_in_holder(&self, key: &str) -> bool {
+        let listed = tokio::time::timeout(crate::HOLDER_LOOKUP_TIMEOUT, holder_for(&self.history).list()).await;
+        let Ok(Ok(sessions)) = listed else { return false };
+        for left in &sessions {
+            if left.launch_key() == Some(key)
+                && left.require_live().is_ok()
+                && !matches!(self.end_agent(left).await, Ok(_) | Err(Failure::Missing))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Refuses a holder session that a task cannot reach, before the task is recorded: the text would go to Core,

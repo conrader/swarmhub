@@ -619,11 +619,15 @@ mod tests {
         assert!(!has_commits_on_plan(&plan, "main"));
     }
 
-    /// Code outside `#[cfg(test)] mod …` blocks.
+    /// Code outside `#[cfg(test)] [pub(crate)] mod …` blocks.
     fn without_tests(source: &str) -> String {
         let mut code = String::new();
         let mut rest = source;
-        while let Some(at) = rest.find("#[cfg(test)]\nmod ") {
+        while let Some(at) = ["#[cfg(test)]\nmod ", "#[cfg(test)]\npub(crate) mod "]
+            .into_iter()
+            .filter_map(|pat| rest.find(pat))
+            .min()
+        {
             code.push_str(&rest[..at]);
             let open = at + rest[at..].find('{').unwrap();
             let mut depth = 0;
@@ -662,6 +666,7 @@ mod tests {
             ("helpers/salvage.rs", include_str!("salvage.rs")),
             ("helpers/settings.rs", include_str!("settings.rs")),
             ("helpers/spool.rs", include_str!("spool.rs")),
+            ("helpers/tmp.rs", include_str!("tmp.rs")),
         ];
         // Every file in helpers/ is scanned, also one added later.
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/helpers");
@@ -685,6 +690,8 @@ mod tests {
             ("helpers/cli.rs", "} else if name.starts_with(\"review-\") && meta.is_some_and(|m| m.is_dir()) && std::fs::remove_dir_all(entry.path()).is_ok() {"),
             ("helpers/cli.rs", "let _ = std::fs::remove_file(&self.path);"),
             ("helpers/cli.rs", "let _ = std::fs::remove_dir(&self.dir);"),
+            // Per-helper validated `helper-tmp/<id>` directory cleanup inside the workspace state dir (`tmp.rs`).
+            ("helpers/tmp.rs", "match fs::remove_dir_all(child) {"),
         ];
         let forbidden = [
             "Command::new",
