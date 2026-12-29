@@ -801,12 +801,12 @@ impl HolderBackend {
             labels.insert("swarmhub.helper_parent".into(), helper.parent.to_owned());
         }
 
-        let cwd = env
-            .helper
-            .as_ref()
-            .and_then(|h| h.cwd)
-            .or(env.workspace)
-            .map(str::to_owned);
+        // The same default as in `Core::launch`. Without it the session would start in the holder's own folder.
+        let cwd = match env.helper.as_ref().and_then(|h| h.cwd).or(env.workspace) {
+            Some(path) => Some(path.to_owned()),
+            None => crate::core::agent_cwd()
+                .map_err(|_| Failure::Input(crate::core::AGENT_CWD_ERROR))?,
+        };
 
         let req = SpawnRequest {
             launch_key: env.key.to_owned(),

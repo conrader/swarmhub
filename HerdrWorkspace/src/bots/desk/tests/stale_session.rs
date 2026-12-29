@@ -35,6 +35,8 @@ enum Wrapper {
     Refuses,
     /// Takes the message, so it may reach the provider, then hangs up without an acknowledgement.
     TakesAndDies,
+    /// Takes the message, and the provider starts on it.
+    Accepts,
 }
 
 struct Desk {
@@ -221,6 +223,15 @@ async fn desk(wrapper: Wrapper, strict: bool) -> Desk {
                     params![frame["logical"].as_str(), frame["revision"].as_i64()],
                 );
                 assert_eq!(taken.unwrap(), 1);
+            }
+            if wrapper == Wrapper::Accepts {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let accepted = journal.db().unwrap().execute(
+                    "UPDATE dispatch_attempts SET phase='acknowledged',revision=revision+1
+                     WHERE logical_delivery=?1 AND revision=?2 AND phase='submitting'",
+                    params![frame["logical"].as_str(), frame["revision"].as_i64()],
+                );
+                assert_eq!(accepted.unwrap(), 1);
             }
         }
     }));
@@ -1413,4 +1424,152 @@ async fn a_bot_that_may_fall_back_to_core_still_asks_it_for_each_launch() {
     assert!(crate::core_rest::of(&d.history).is_none());
     crate::core_rest::restart(&d.history);
     assert!(crate::core_rest::of(&d.history).is_none());
+}
+
+impl Desk {
+    /// Easy helpers run the program of "Worker", so they speak its transport. Medium ones run another program.
+    fn helper_policy(&self) {
+        let policy = json!({"max_running": 3, "difficulties": {
+            "easy": {"template": OLD, "model": "gemini-test"},
+            "medium": {"template": NEW, "model": "sonnet"},
+        }});
+        std::fs::write(self.history.file().with_file_name("helper-policy.json"), policy.to_string()).unwrap();
+    }
+
+    async fn start_helper(&self, difficulty: &str, name: &str) -> Result<String, String> {
+        // A folder of the test, so that nothing notes a folder of this computer as trusted.
+        let folder = self.endpoint.as_ref().unwrap().parent().unwrap();
+        let start = crate::helpers::Action::Start {
+            difficulty: difficulty.into(),
+            name: Some(name.into()),
+            task: TEXT.into(),
+            cwd: Some(folder.to_str().unwrap().into()),
+            review: false,
+            diff: None,
+            fingerprint: None,
+            worktree: None,
+            after: None,
+            chain_review: None,
+        };
+        crate::helpers::fixture::act(&self.w, &self.old_key, start).await
+    }
+
+    /// The launch key and the delivery state of a helper, and whether its session was recorded in the holder.
+    fn helper_launch(&self, name: &str) -> (String, String, bool) {
+        self.history.db().unwrap()
+            .query_row(
+                "SELECT j.launch_key,j.state,
+                        EXISTS(SELECT 1 FROM session_launches s WHERE s.backend='holder' AND s.launch_key=j.launch_key)
+                 FROM helpers h JOIN journal j ON j.id=h.launch WHERE h.name=?1",
+                [name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    /// Core's answer is kept, also over a restart, with its templates.
+    fn assert_core_rests(&self) {
+        crate::core_rest::restart(&self.history);
+        assert!(crate::core_rest::of(&self.history).is_some());
+        assert!(crate::core_rest::templates(&self.history).is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_direct_helper_of_a_pinned_bot_starts_works_and_stops_without_core() {
+    use crate::helpers::{Action, fixture::act};
+    // The longest name a helper can have, next to the long id of its parent's holder session.
+    let name = "a-name-of-twenty-chr";
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.helper_policy();
+    d.next_sessions_publish().await;
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    d.w.templates().await.unwrap();
+    let calls = d.without_core();
+
+    let started = d.start_helper("easy", name).await.unwrap();
+    assert!(started.starts_with("Started helper"), "{started}");
+    let (key, state, in_holder) = d.helper_launch(name);
+    assert_eq!((state.as_str(), in_holder), ("sent", true));
+    let session = d.w.launched_session(&key).await.unwrap().unwrap();
+    assert!(session.is_holder());
+    assert_eq!(d.phases(), ["acknowledged"]);
+    d.assert_core_rests();
+
+    let sent = act(&d.w, &d.old_key, Action::Send { name: name.into(), text: "And the tests?".into() }).await.unwrap();
+    assert!(sent.starts_with("Sent to"), "{sent}");
+    assert_eq!(d.phases(), ["acknowledged", "acknowledged"]);
+    crate::helpers::stop_answered(&d.w).await;
+    let listed = act(&d.w, &d.old_key, Action::List).await.unwrap();
+    assert!(listed.contains(name), "{listed}");
+    assert_eq!(d.helpers().await.len(), 1);
+
+    let stopped = act(&d.w, &d.old_key, Action::Stop { name: name.into() }).await.unwrap();
+    assert!(stopped.starts_with("Stopped"), "{stopped}");
+    assert!(d.w.launched_session(&key).await.unwrap().is_none());
+    assert!(d.helpers().await.is_empty());
+    assert!(d.old_runs().await, "its parent goes on");
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_direct_helper_that_does_not_get_its_task_is_ended_without_core() {
+    let mut d = desk(Wrapper::Refuses, true).await;
+    d.helper_policy();
+    d.next_sessions_publish().await;
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    d.w.templates().await.unwrap();
+    let calls = d.without_core();
+
+    let refused = d.start_helper("easy", "sub").await.unwrap_err();
+    assert!(refused.starts_with("The helper could not be started"), "{refused}");
+    let (key, state, _) = d.helper_launch("sub");
+    assert_eq!(state, "not_sent");
+    assert!(d.w.launched_session(&key).await.unwrap().is_none(), "no session without a task is left");
+    assert!(d.helpers().await.is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_failed_start_of_a_direct_helper_neither_falls_back_to_core_nor_makes_it_be_asked() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.helper_policy();
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    d.w.templates().await.unwrap();
+    let calls = d.without_core();
+    // The parent is looked up twice. Then the holder is gone.
+    d.relay_holder(&[false, false, true, true, true, true]);
+
+    let failed = d.start_helper("easy", "sub").await.unwrap_err();
+    assert!(failed.starts_with("The helper could not be started"), "{failed}");
+    let (_, state, in_holder) = d.helper_launch("sub");
+    assert_eq!((state.as_str(), in_holder), ("not_sent", false));
+    assert!(d.terminals.lock().unwrap().is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_helper_with_another_program_than_its_pinned_parent_still_starts_in_core() {
+    let d = desk(Wrapper::Accepts, true).await;
+    d.helper_policy();
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    d.w.templates().await.unwrap();
+    assert!(crate::core_rest::of(&d.history).is_some());
+
+    let started = d.start_helper("medium", "typed").await.unwrap();
+    assert!(started.starts_with("Started helper"), "{started}");
+    let (key, _, in_holder) = d.helper_launch("typed");
+    assert!(!in_holder);
+    assert!(crate::sessions::bound::holder_only_core(&d.history, &key).is_none(), "it is not pinned to the holder");
+    {
+        let terminals = d.terminals.lock().unwrap();
+        assert_eq!(terminals.len(), 1);
+        assert_eq!(terminals[0]["template"], NEW);
+        assert_eq!(terminals[0]["labels"]["swarmhub.launch"], key.as_str());
+    }
+    assert!(d.phases().is_empty(), "its task is typed");
+    assert!(crate::core_rest::of(&d.history).is_none(), "Core has a session now");
 }

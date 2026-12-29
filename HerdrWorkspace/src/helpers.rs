@@ -12,7 +12,9 @@
 use crate::{
     ApiError, Workspace,
     core::{self, Failure, Terminal},
+    dispatch::structured::Protocol,
     history::{State as DeliveryState, StoreError},
+    sessions::{BotSessionBackend, SessionBackendKind},
 };
 use axum::{
     Json, Router,
@@ -65,6 +67,12 @@ pub(crate) mod fixture {
     pub(crate) fn read_ended(history: &crate::history::History, core_id: &str, key: &str, agent: &str, name: &str) -> Option<String> {
         let helpers = bot_helpers(history, core_id, key, agent, &[], Some(name)).ok().unwrap();
         helpers.iter().find(|helper| helper.name == name).map(|helper| read_text(helper, None, 1800))
+    }
+
+    /// Does what a session asks about its helpers, and waits for a launch.
+    pub(crate) async fn act(w: &Workspace, launch: &str, action: Action) -> Result<String, String> {
+        let request = Request { launch: launch.to_owned(), action };
+        perform(w, request, false, None).await.map(|(reply, _)| reply.text)
     }
 
     pub(crate) async fn ask(dir: &std::path::Path, launch: &str, action: Action) -> Result<String, String> {
@@ -2574,6 +2582,52 @@ fn author_provider(
     Ok(template_name.and_then(|t| effective_provider(t, model_id, templates, catalog)))
 }
 
+/// What a helper takes over from its parent's session.
+struct ParentRoute {
+    /// The structured transport that the parent's session is pinned to.
+    protocol: Option<Protocol>,
+    /// Where the sessions of the parent's bot start.
+    backend: BotSessionBackend,
+    bot: Option<String>,
+}
+
+fn parent_route(db: &rusqlite::Connection, key: &str) -> rusqlite::Result<ParentRoute> {
+    let owner: Option<String> =
+        db.query_row("SELECT parent_bot_id FROM journal WHERE launch_key=?1", [key], |row| row.get(0))?;
+    let bot = match owner {
+        Some(id) => Some(id),
+        // Older sessions, as in `bot_agent_settings::for_launch`.
+        None => match crate::bots::of_launch(db, key)? {
+            crate::bots::Who::Bot(bot) => Some(bot.id),
+            _ => None,
+        },
+    };
+    Ok(ParentRoute {
+        protocol: crate::dispatch::structured::pinned(db, key)?,
+        backend: crate::sessions::effective_session_backend(db, bot.as_deref())?,
+        bot,
+    })
+}
+
+/// Records that a helper got no task and does not run. Returns what its parent reads.
+fn abandon_start(w: &Workspace, record: i64, defer: bool, why: &str) -> String {
+    // A deferred command already acknowledged the follow-up. Its caller cannot see this error, so let the sweep
+    // deliver the failure.
+    if !defer && let Ok(db) = w.history.db() {
+        let _ = crate::bots::helper_followups::cancel_for_launch(&db, record);
+    }
+    let _ = w.history.finish(record, DeliveryState::NotSent, Some(why), None);
+    if let Ok(db) = w.history.db() {
+        let _ = crate::bots::todos::on_helper_failed(
+            &db,
+            record,
+            &format!("Could not start: {why}"),
+            crate::history::now(),
+        );
+    }
+    format!("The helper could not be started: {why}")
+}
+
 type ParentTurn = (String, u64, tokio::sync::OwnedRwLockWriteGuard<()>);
 
 fn check_fast_desk_waiting(
@@ -2628,7 +2682,14 @@ async fn start(
         "SELECT launch_tool_review FROM journal WHERE launch_key=?1", [&key], |row| row.get(0)
     ).map_err(|_| STORAGE)?;
     let review_every_tool = settings.review_every_tool || parent_review;
-    let templates = w.core.templates().await.map_err(explain)?;
+    let parent_route = w
+        .history
+        .reader()
+        .and_then(|db| parent_route(&db, &key))
+        .map_err(|_| STORAGE)?;
+    // Core starts every review and every helper of a parent without a structured transport, so it has to answer.
+    let may_skip_core = review.is_none() && parent_route.protocol.is_some() && parent_route.backend.strict;
+    let templates = w.launch_templates(may_skip_core).await.map_err(explain)?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
     let loaded_policy = match Policy::load(w.history.file()) {
         Ok(policy) => Some(policy),
@@ -2869,6 +2930,25 @@ async fn start(
     let message = build_helper_message(&task, None);
     core::validate_task(&message).map_err(explain)?;
 
+    // A compatible ordinary helper follows its parent's pinned protocol, and starts where the sessions of the
+    // parent's bot do. Every other helper is typed into, which only Core can do.
+    // Review helpers retain their separately verified read-only launch contract.
+    let ParentRoute { protocol: parent_protocol, backend: parent_backend, bot: parent_bot } = parent_route;
+    let direct = review_program.is_none() && parent_protocol.is_some_and(|protocol| protocol.fits(Some(&target)));
+    let backend = if direct { parent_backend } else { BotSessionBackend::default() };
+    let in_holder = backend.session_backend == SessionBackendKind::Holder;
+    // A strict holder launch never falls back to Core (`launch_with_canary`).
+    let holder_only = in_holder && backend.strict;
+    if may_skip_core && !holder_only {
+        // Core starts this one after all, and the templates may be the ones kept from its last answer.
+        let live = w.launch_templates(false).await.map_err(explain)?;
+        if !live.iter().any(|live| {
+            live.name == template.name && live.error.is_none() && live.command == template.command
+        }) {
+            return Err("Herdr Core templates changed. Start the helper again.".into());
+        }
+    }
+
     if !is_review && let Some(vault) = &w.vault {
         vault.ensure_session_signer(w.history.file()).await?;
     }
@@ -2905,13 +2985,6 @@ async fn start(
         .filter(|agent| agent.require_live().is_ok())
         .filter_map(Terminal::launch_key)
         .collect();
-    // A compatible ordinary helper follows its parent's pinned protocol.
-    // Review helpers retain their separately verified read-only launch contract.
-    let parent_protocol = crate::dispatch::structured::pinned(&*stored(w.history.db())?, &key)
-        .map_err(|_| STORAGE)?;
-    let direct = review_program.is_none() && matches!((parent_protocol, target),
-        (Some(crate::dispatch::structured::Protocol::Codex), crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex)) |
-        (Some(crate::dispatch::structured::Protocol::Acp), crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity)));
     let admitted = stored(record::admit_with_options(
         &mut *stored(w.history.db())?,
         &policy,
@@ -2931,6 +3004,7 @@ async fn start(
         },
         review_check.is_some(),
         chain_review.as_deref(),
+        holder_only,
     ))??;
     drop(parent_turn);
     let Admitted {
@@ -3001,6 +3075,7 @@ async fn start(
         }
     }
     let template_name = template.name.clone();
+    let template_command = template.command.clone();
     let effort = helper_effort(&catalog, target, &settings, &policy, difficulty, tier, is_review);
     let codex_helper = matches!(target, crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex));
     let claude_helper = matches!(
@@ -3010,7 +3085,10 @@ async fn start(
         .ok()
         .and_then(|labels| labels["harness"].as_str().map(str::to_owned))
         .is_some_and(|harness| harness.to_ascii_lowercase().contains("claude"));
-    crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
+    // It reads the first screen in Core. A holder session has no screen there.
+    if !in_holder {
+        crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
+    }
     let stays = format!(
         "It is stopped {} seconds after it answers unless you send it a follow-up first, or after {} seconds without an answer; an answer stays readable.",
         policy.stop_after_seconds, policy.unanswered_after(difficulty)
@@ -3053,35 +3131,44 @@ async fn start(
         if !direct {
             crate::antigravity_agent::record_launch_dispatch(&w.history, &helper_key, record, &message);
         }
-        let launched = w
-            .core
-            .launch(
-                terminal_name,
-                match review_program {
-                    Some(program) => core::LaunchSource::Review(template_name, program, message),
-                    None if direct => core::LaunchSource::Warm(template_name),
-                    None if codex_helper => core::LaunchSource::CodexHelper(template_name, message),
-                    None => core::LaunchSource::Template(template_name, message),
-                },
-                core::LaunchEnv {
-                    key: &helper_key,
-                    auto_mode: if is_review_helper { false } else { auto_mode },
-                    review_every_tool,
-                    journal,
-                    approval_socket: approval_socket.to_str().unwrap_or_default(),
-                    vault_session,
-                    model: Some(&model),
-                    effort: effort.as_deref(),
-                    results: None,
-                    opencode_first_task: None,
-                    workspace: None,
-                    helper: Some(core::HelperOf {
-                        parent: &parent_address,
-                        cwd: cwd.as_deref(),
-                    }),
-                },
-            )
-            .await;
+        let source = match review_program {
+            Some(program) => core::LaunchSource::Review(template_name, program, message),
+            None if direct => core::LaunchSource::Warm(template_name),
+            None if codex_helper => core::LaunchSource::CodexHelper(template_name, message),
+            None => core::LaunchSource::Template(template_name, message),
+        };
+        let env = core::LaunchEnv {
+            key: &helper_key,
+            auto_mode: if is_review_helper { false } else { auto_mode },
+            review_every_tool,
+            journal,
+            approval_socket: approval_socket.to_str().unwrap_or_default(),
+            vault_session,
+            model: Some(&model),
+            effort: effort.as_deref(),
+            results: None,
+            opencode_first_task: None,
+            workspace: None,
+            helper: Some(core::HelperOf {
+                parent: &parent_address,
+                cwd: cwd.as_deref(),
+            }),
+        };
+        let launched = if in_holder {
+            crate::sessions::holder_for(&w.history)
+                .launch_with_canary(
+                    &w.core,
+                    backend,
+                    parent_bot.as_deref(),
+                    terminal_name,
+                    source,
+                    &template_command,
+                    env,
+                )
+                .await
+        } else {
+            w.core.launch(terminal_name, source, env).await
+        };
         match launched {
             Ok(mut terminal) => {
                 if let Some(text) = first {
@@ -3103,6 +3190,15 @@ async fn start(
                     Some(first) => (DeliveryState::NotSent, first.reason.as_deref()),
                     None => (DeliveryState::Unconfirmed, None),
                 };
+                // Nobody can type the task into a holder session later, and one whose transport did not start takes
+                // no follow-up either. A Core session stays, so that its parent can look at it.
+                if terminal.is_holder()
+                    && matches!(state, DeliveryState::NotSent)
+                    && matches!(w.end_agent(&terminal).await, Ok(_) | Err(Failure::Missing))
+                {
+                    let why = detail.unwrap_or("Its program did not take the task.");
+                    return Err(abandon_start(&w, record, defer, why));
+                }
                 let uncertain = (direct || is_review_helper || codex_helper) && matches!(state, DeliveryState::Unconfirmed);
                 let undelivered = matches!(state, DeliveryState::NotSent).then(|| {
                     detail
@@ -3125,6 +3221,20 @@ async fn start(
                     stored(noted)?;
                 }
                 Ok::<_, String>((terminal.address, undelivered, uncertain))
+            }
+            Err(error) if holder_only => {
+                // The task is sent only after the session has started, so it was not sent. The session itself can
+                // run although its start was answered with an error.
+                if let Ok(Some(left)) = w.launched_session(&helper_key).await {
+                    let _ = w.end_agent(&left).await;
+                }
+                let why = match error {
+                    Failure::Unreachable | Failure::Protocol | Failure::Uncertain => {
+                        "The session holder did not confirm the start.".to_owned()
+                    }
+                    error => explain(error),
+                };
+                Err(abandon_start(&w, record, defer, &why))
             }
             Err(error) => {
                 // A lost receipt can leave a live helper. Keep its input, todo and saved
@@ -3574,6 +3684,7 @@ async fn spawn_one_chained_review(
         },
         true,
         None,
+        false,
     ))??;
     let Admitted {
         record,
@@ -7434,6 +7545,7 @@ mod tests {
             },
             false,
             None,
+            false,
         )
         .unwrap();
         assert!(admitted.is_err(), "concurrency cap must count active unlisted holder helpers");

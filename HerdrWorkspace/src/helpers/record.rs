@@ -227,6 +227,16 @@ pub(super) struct Wanted<'a> {
     pub(super) review_check: Option<(&'a str, &'a str)>,
 }
 
+/// The part of the parent's address that goes into the name of a helper's terminal. The id of a holder session
+/// (`h_` and 24 digits) would leave five of the 32 characters for the helper's own name, so only its end is used.
+fn address_tail(address: &str) -> &str {
+    const DIGITS: usize = 10;
+    address
+        .strip_prefix("h_")
+        .and_then(|id| id.get(id.len().checked_sub(DIGITS)?..))
+        .unwrap_or(address)
+}
+
 /// Counts this agent's running helpers and records one more, in one transaction. `live` holds the launch keys of
 /// the terminals Core reports as running; a launch that is still being started counts as running too.
 pub(super) fn admit(
@@ -235,11 +245,12 @@ pub(super) fn admit(
     live: &HashSet<&str>,
     wanted: &Wanted<'_>,
 ) -> Result<Result<Admitted, String>, StoreError> {
-    admit_with_options(db, policy, live, wanted, wanted.review_check.is_some(), None)
+    admit_with_options(db, policy, live, wanted, wanted.review_check.is_some(), None, false)
 }
 
 /// Like `admit`, with explicit `is_review` (used for automatic `--chain-review` helpers that review a
-/// worktree directly) and optional persisted `chain_review_base`.
+/// worktree directly) and optional persisted `chain_review_base`. `holder_only` says that only the session holder may
+/// start this helper (`sessions::bound::mark_holder_only`).
 pub(super) fn admit_with_options(
     db: &mut Connection,
     policy: &Policy,
@@ -247,6 +258,7 @@ pub(super) fn admit_with_options(
     wanted: &Wanted<'_>,
     is_review: bool,
     chain_review_base: Option<&str>,
+    holder_only: bool,
 ) -> Result<Result<Admitted, String>, StoreError> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mine: Vec<(String, String, String)> = tx
@@ -277,7 +289,7 @@ pub(super) fn admit_with_options(
         )));
     }
     // The parent's address comes last, so the name never looks like another agent's.
-    let terminal = format!("{name}-{}", wanted.parent_address);
+    let terminal = format!("{name}-{}", address_tail(wanted.parent_address));
     if !core::valid_name(&terminal) {
         return Ok(Err("Choose a shorter helper name.".into()));
     }
@@ -302,6 +314,9 @@ pub(super) fn admit_with_options(
             chain_review_base
         ],
     )?;
+    if holder_only {
+        crate::sessions::bound::mark_holder_only(&tx, &key)?;
+    }
     if let Some((fingerprint, folder)) = wanted.review_check {
         super::save_check(&tx, &key, fingerprint, folder)?;
     } else if !is_review {
