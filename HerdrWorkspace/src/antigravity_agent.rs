@@ -956,18 +956,69 @@ pub(crate) fn has_startup_notice(screen: &str) -> bool {
     let Some(prompt_idx) = find_idle_composer_index(&tail) else {
         return false;
     };
-    let cancellable = tail.iter().any(|raw| {
-        let lower = raw.to_ascii_lowercase();
-        lower.contains("esc to cancel") || lower.contains("esc to interrupt")
-    });
     // The hint closes the notice. Allow a tip line between it and the message box.
-    !cancellable
+    !shows_cancel_hint(&tail)
         && tail[..prompt_idx]
             .iter()
             .rev()
             .filter(|raw| raw.chars().any(char::is_alphanumeric))
             .take(3)
             .any(|raw| is_dismiss_hint(raw))
+}
+
+fn shows_cancel_hint(lines: &[&str]) -> bool {
+    lines.iter().any(|raw| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("esc to cancel") || lower.contains("esc to interrupt")
+    })
+}
+
+/// Whether the screen still is what Antigravity CLI opens with: its header, at most announcements, and an empty
+/// message box. Version 1.6.5 can report `working` while it loads, so Core counts a turn before anybody typed.
+/// This tells that count from a turn that ran, which leaves its prompt and reply between the header and the box.
+/// Any line it does not know there fails closed.
+pub(crate) fn untouched_welcome(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.trim_end().lines().collect();
+    let Some(prompt_idx) = find_idle_composer_index(&lines) else {
+        return false;
+    };
+    if shows_cancel_hint(&lines) {
+        return false;
+    }
+    let is_art = |line: &str| line.starts_with(['▀', '▄', '█']);
+    let Some(title_idx) = lines[..prompt_idx].iter().position(|raw| {
+        raw.trim()
+            .trim_start_matches(|c: char| matches!(c, '▀' | '▄' | '█') || c.is_whitespace())
+            .starts_with("Antigravity CLI ")
+    }) else {
+        return false;
+    };
+    // Nothing but the logo is above the title.
+    if !lines[..title_idx].iter().map(|raw| raw.trim()).all(|line| line.is_empty() || is_art(line)) {
+        return false;
+    }
+    // With a long folder name the account, model and folder stand below the title instead of beside the logo.
+    let mut details = if is_art(lines[title_idx].trim()) { 0 } else { 3 };
+    // A framed block is an announcement only when it ends with its dismiss hint.
+    let mut open_frame = false;
+    for raw in &lines[title_idx + 1..prompt_idx] {
+        let line = raw.trim();
+        if line.starts_with(['┃', '│']) {
+            details = 0;
+            open_frame = !is_dismiss_hint(line);
+        } else if line.is_empty() {
+            details = 0;
+        } else if open_frame {
+            return false;
+        } else if is_art(line) || crate::core::is_horizontal_rule(line) {
+            details = 0;
+        } else if details > 0 && !line.starts_with(['>', '❯']) {
+            details -= 1;
+        } else {
+            return false;
+        }
+    }
+    !open_frame
 }
 
 /// A line that says only that Escape closes something, so prose that mentions the key does not count.
@@ -7123,6 +7174,41 @@ How's the CLI experience so far? Help us improve:\n\
         assert!(!has_startup_notice(&screen("Ready.", auto, idle)));
         assert!(!has_startup_notice(&screen("The dialog says esc to dismiss.", auto, idle)));
         assert!(!has_startup_notice(helium));
+    }
+
+    #[test]
+    fn untouched_welcome_is_told_from_a_session_that_ran_a_turn() {
+        const RULE: &str = "────────────────────────────────────────────────────────────────────────────────────────────────────";
+        const BESIDE: &str = "      ▄▀▀▄        Antigravity CLI 1.6.5\n     ▀▀▀▀▀▀       person@example.com (Google AI Ultra)\n    ▀▀▀▀▀▀▀▀      Gemini Neon (High)\n   ▄▀▀    ▀▀▄     ~/.local/state/swarmhub-herdr/reviews/review-1\n  ▄▀▀      ▀▀▄\n";
+        const BELOW: &str = "      ▄▀▀▄\n     ▀▀▀▀▀▀\n    ▀▀▀▀▀▀▀▀\n   ▄▀▀    ▀▀▄\n  ▄▀▀      ▀▀▄\n  Antigravity CLI 1.6.0\n  person@example.com (Google AI Ultra)\n  Gemini 4 Neon (High)\n  ~/a/long/folder\n";
+        const NOTICE: &str = "\n\n ┃ Introducing Gemini Helium\n ┃ The next evolution of Gemini models for efficient, fast tasks.\n ┃ esc to dismiss\n";
+        let screen = |above: &str, input: &str, footer: &str| {
+            format!("{above}{RULE}\n{input}\n{RULE}\n{footer}      auto · Gemini Neon · high\n")
+        };
+        let auto = "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+        let idle = "? for shortcuts";
+
+        for header in [BESIDE, BELOW] {
+            let noticed = screen(&format!("{header}{NOTICE}"), auto, idle);
+            assert!(untouched_welcome(&noticed), "{noticed}");
+            assert!(has_startup_notice(&noticed), "{noticed}");
+            assert!(untouched_welcome(&screen(&format!("{header}{NOTICE}{NOTICE}"), auto, idle)));
+            assert!(untouched_welcome(&screen(&format!("{header}\n"), ">", idle)));
+
+            // A turn ran, with and without the notice still above it.
+            for turn in ["\n> hello\n\n  Hi there.\n", "\n  Hi there.\n", "\n│ hello │\n\n  Hi there.\n", "\n│ hello │\n"] {
+                assert!(!untouched_welcome(&screen(&format!("{header}{turn}"), auto, idle)), "{turn}");
+                assert!(!untouched_welcome(&screen(&format!("{header}{NOTICE}{turn}"), auto, idle)), "{turn}");
+            }
+            // A turn runs, a draft is in the box, or there is no box yet.
+            assert!(!untouched_welcome(&screen(header, auto, "esc to cancel")));
+            assert!(!untouched_welcome(&screen(&format!("{header}\n⠋ Thinking...\n"), ">", idle)));
+            assert!(!untouched_welcome(&screen(header, "> my draft", idle)));
+            assert!(!untouched_welcome(header));
+        }
+        // The header scrolled away.
+        assert!(!untouched_welcome(&screen(NOTICE, auto, idle)));
+        assert!(!untouched_welcome(""));
     }
 
     #[tokio::test]

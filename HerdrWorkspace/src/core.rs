@@ -1202,12 +1202,15 @@ impl Core {
 
     /// How many startup announcements are closed before the first message is typed anyway.
     const MAX_STARTUP_NOTICES: u32 = 3;
+    /// How long a counted turn may stay unexplained by the screen before the first message is given up.
+    const STARTUP_TURN_GRACE: Duration = Duration::from_secs(10);
 
     async fn deliver_review_helper(&self, terminal: &mut Terminal, task: &str) {
         let until = Instant::now() + Duration::from_secs(75);
         let mut auth_blocked_since: Option<Instant> = None;
         let mut failures = 0;
         let mut notices = 0;
+        let mut unexplained_turn_since: Option<Instant> = None;
         let reason = loop {
             if terminal.first_message.is_some() {
                 return;
@@ -1215,8 +1218,19 @@ impl Core {
             if terminal.require_live().is_err() {
                 break "The helper process exited before delivery.";
             }
-            if terminal.turn() != 0 {
-                return; // A turn has already run. Its provenance is unknown.
+            // Antigravity CLI can report `working` while it loads, which Core counts as a turn. Its untouched
+            // welcome screen shows that nothing ran. That screen can also still be on its way.
+            let untouched = terminal.turn() == 0 || self.antigravity_untouched(terminal).await;
+            if untouched {
+                unexplained_turn_since = None;
+            } else {
+                let now = Instant::now();
+                let since = *unexplained_turn_since.get_or_insert(now);
+                if !terminal.status.as_ref().is_some_and(|s| s.app == "antigravity")
+                    || now.duration_since(since) >= Self::STARTUP_TURN_GRACE
+                {
+                    return; // A turn has already run. Its provenance is unknown.
+                }
             }
             if Instant::now() >= until {
                 break "The helper terminal did not become ready.";
@@ -1224,7 +1238,7 @@ impl Core {
             if let Some(reason) = Self::blocked_helper_reason(terminal.status.as_ref(), &mut auth_blocked_since) {
                 break reason;
             }
-            if terminal.status.as_ref().is_some_and(|s| s.state == "idle") {
+            if untouched && terminal.status.as_ref().is_some_and(|s| s.state == "idle") {
                 // A new CLI version can open with announcements above its message box, one after another.
                 let dismissed =
                     notices < Self::MAX_STARTUP_NOTICES && self.dismiss_antigravity_notice(terminal).await;
@@ -2146,25 +2160,29 @@ impl Core {
         }
     }
 
+    /// Whether an idle Antigravity session still shows the screen it opened with, so no turn has run in it.
+    async fn antigravity_untouched(&self, agent: &Terminal) -> bool {
+        agent.antigravity_idle()
+            && matches!(timeout(FIRST_LOOK, self.read_screen(agent)).await,
+                Ok(Ok(screen)) if screen.is_complete()
+                    && crate::antigravity_agent::untouched_welcome(&screen.text))
+    }
+
     /// Presses Escape once to close an announcement that Antigravity CLI shows above its empty message box
     /// at startup. Returns whether it was pressed. Escape also cancels a turn, so this acts only before the
-    /// first turn, on an idle session whose screen shows no sign of one, and checks the session again directly
-    /// before the key.
+    /// first turn (none counted, or the welcome screen is untouched), on an idle session whose screen shows no
+    /// sign of one, and checks the session again directly before the key.
     async fn dismiss_antigravity_notice(&self, agent: &Terminal) -> bool {
-        let before_first_turn = |terminal: &Terminal| {
-            terminal.turn() == 0
-                && terminal
-                    .status
-                    .as_ref()
-                    .is_some_and(|s| s.app == "antigravity" && s.state == "idle")
-        };
-        if !before_first_turn(agent) {
+        if !agent.antigravity_idle() {
             return false;
         }
         let Ok(Ok(screen)) = timeout(FIRST_LOOK, self.read_screen(agent)).await else {
             return false;
         };
-        if !screen.is_complete() || !crate::antigravity_agent::has_startup_notice(&screen.text) {
+        if !screen.is_complete()
+            || !crate::antigravity_agent::has_startup_notice(&screen.text)
+            || (agent.turn() != 0 && !crate::antigravity_agent::untouched_welcome(&screen.text))
+        {
             return false;
         }
         if !matches!(
@@ -2176,7 +2194,7 @@ impl Core {
         let Some(current) = self.live_same_launch(agent).await else {
             return false;
         };
-        if !before_first_turn(&current) {
+        if !current.antigravity_idle() || current.turn() != agent.turn() {
             return false;
         }
         self.rpc::<serde::de::IgnoredAny>(
@@ -3111,6 +3129,10 @@ impl Terminal {
         self.status.as_ref().is_some_and(|s| {
             s.state == "idle" && matches!(s.app.as_str(), "" | "codex")
         })
+    }
+
+    fn antigravity_idle(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.app == "antigravity" && s.state == "idle")
     }
 
     pub(crate) fn at_rest(&self) -> bool {
@@ -5968,6 +5990,9 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini Neon · high\n";
 
+    /// The whole screen of a review helper that Core already counted one turn for, before anything was typed.
+    const AGY_1_6_5_WELCOME: &str = "      ▄▀▀▄        Antigravity CLI 1.6.5\n     ▀▀▀▀▀▀       person@example.com (Google AI Ultra)\n    ▀▀▀▀▀▀▀▀      Gemini Neon (High)\n   ▄▀▀    ▀▀▄     ~/.local/state/swarmhub-herdr/reviews/review-f611643d2be02891d7c9593ecca1a2cb\n  ▄▀▀      ▀▀▄\n\n\n";
+
     /// Runs the first delivery against a scripted CLI. `screen` gets the number of reads, key presses and sends
     /// so far, `start` says whether the n-th send starts a turn, `state_on_get` is what Core reports after the
     /// launch. Returns the receipt, the keys pressed and the number of sends.
@@ -5976,7 +6001,17 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
         start: impl Fn(usize) -> bool + Send + 'static,
         state_on_get: &'static str,
     ) -> (Option<FirstMessage>, Vec<Value>, usize) {
-        let mut initial = terminal("idle", 0);
+        review_delivery_after(0, screen, start, state_on_get).await
+    }
+
+    /// The same, when Core counted `turn` turns before the delivery.
+    async fn review_delivery_after(
+        turn: u64,
+        screen: impl Fn(usize, usize, usize) -> String + Send + 'static,
+        start: impl Fn(usize) -> bool + Send + 'static,
+        state_on_get: &'static str,
+    ) -> (Option<FirstMessage>, Vec<Value>, usize) {
+        let mut initial = terminal("idle", turn);
         initial["status"]["app"] = json!("antigravity");
         let mut agent: Terminal = serde_json::from_value(initial.clone()).unwrap();
         let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
@@ -6007,9 +6042,9 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
                         assert_eq!(req["params"]["if"], "idle");
                         assert_eq!(req["params"]["text"], PROMPT);
                         if start(sends) {
-                            json!({"status": "working", "started": true, "turn": 1})
+                            json!({"status": "working", "started": true, "turn": turn + 1})
                         } else {
-                            json!({"status": "idle", "started": false, "turn": 0})
+                            json!({"status": "idle", "started": false, "turn": turn})
                         }
                     }
                     _ => hello(true),
@@ -6036,6 +6071,52 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
             assert!(receipt.unwrap().sent);
             assert_eq!(keys, vec![json!(["esc"]); notices]);
             assert_eq!(sends, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn deliver_review_helper_delivers_when_the_startup_was_counted_as_a_turn() {
+        // The CLI reported working while it loaded: idle, turn 1, nothing typed, the notice open.
+        let (receipt, keys, sends) = review_delivery_after(
+            1,
+            |_, escapes, _| format!("{AGY_1_6_5_WELCOME}{}", if escapes == 0 { AGY_1_6_5_NOTICE } else { AGY_READY }),
+            |_| true,
+            "idle",
+        )
+        .await;
+        assert!(receipt.unwrap().sent);
+        assert_eq!(keys, vec![json!(["esc"])]);
+        assert_eq!(sends, 1);
+
+        // The same start, with the welcome screen not drawn at the first looks.
+        let (receipt, keys, sends) = review_delivery_after(
+            1,
+            |reads, _, _| if reads <= 2 { String::new() } else { format!("{AGY_1_6_5_WELCOME}{AGY_READY}") },
+            |_| true,
+            "idle",
+        )
+        .await;
+        assert!(receipt.unwrap().sent);
+        assert!(keys.is_empty());
+        assert_eq!(sends, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deliver_review_helper_types_nothing_after_a_turn_that_ran() {
+        for above in ["", "> hello\n\n  Hi there.\n\n"] {
+            let (receipt, keys, sends) = review_delivery_after(
+                1,
+                move |_, _, _| {
+                    let header = if above.is_empty() { "" } else { AGY_1_6_5_WELCOME };
+                    format!("{header}{above}{AGY_1_6_5_NOTICE}")
+                },
+                |_| true,
+                "idle",
+            )
+            .await;
+            assert!(receipt.is_none());
+            assert!(keys.is_empty());
+            assert_eq!(sends, 0);
         }
     }
 
