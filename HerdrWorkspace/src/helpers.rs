@@ -3420,7 +3420,7 @@ async fn start(
                 }
                 Ok::<_, String>((terminal.address, undelivered, uncertain))
             }
-            Err(error) if holder_only => {
+            Err(error) if holder_only || (in_holder && matches!(error, Failure::Uncertain)) => {
                 let (none_left, why) = settle_holder_failure(&w, &helper_key, error).await;
                 if !none_left {
                     let _ = w.history.finish(record, DeliveryState::Unconfirmed, Some(&why), None);
@@ -4016,13 +4016,14 @@ async fn spawn_one_chained_review(
                 && matches!(state, DeliveryState::NotSent)
                 && matches!(w.end_agent(&terminal).await, Ok(_) | Err(Failure::Missing))
             {
+                let _ = tmp::remove_for_key_async(w.history.file().to_path_buf(), helper_key.clone()).await;
                 let why = detail.unwrap_or("Its program did not take the task.");
                 w.history.finish(record, state, Some(why), None)
             } else {
                 w.history.finish(record, state, detail, Some(&terminal))
             }
         }
-        Err(error) if route.holder_only() => {
+        Err(error) if route.holder_only() || (route.in_holder() && matches!(error, Failure::Uncertain)) => {
             let (none_left, why) = settle_holder_failure(w, &helper_key, error).await;
             let state = if none_left {
                 let _ = tmp::remove_for_key_async(w.history.file().to_path_buf(), helper_key.clone()).await;

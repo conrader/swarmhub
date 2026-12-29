@@ -662,6 +662,7 @@ mod tests {
             ("helpers/salvage.rs", include_str!("salvage.rs")),
             ("helpers/settings.rs", include_str!("settings.rs")),
             ("helpers/spool.rs", include_str!("spool.rs")),
+            ("helpers/tmp.rs", include_str!("tmp.rs")),
         ];
         // Every file in helpers/ is scanned, also one added later.
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/helpers");
@@ -685,6 +686,8 @@ mod tests {
             ("helpers/cli.rs", "} else if name.starts_with(\"review-\") && meta.is_some_and(|m| m.is_dir()) && std::fs::remove_dir_all(entry.path()).is_ok() {"),
             ("helpers/cli.rs", "let _ = std::fs::remove_file(&self.path);"),
             ("helpers/cli.rs", "let _ = std::fs::remove_dir(&self.dir);"),
+            // Per-helper validated `helper-tmp/<id>` directory cleanup inside the workspace state dir (`tmp.rs`).
+            ("helpers/tmp.rs", "match fs::remove_dir_all(child) {"),
         ];
         let forbidden = [
             "Command::new",

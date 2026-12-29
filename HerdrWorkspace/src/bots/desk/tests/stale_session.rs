@@ -1898,9 +1898,7 @@ async fn a_start_that_the_holder_did_not_answer_is_not_repeated_in_core() {
 
     d.start_helper("hard", "sub").await.unwrap_err();
     let (key, state, _) = d.helper_launch("sub");
-    assert_eq!(state, "unconfirmed");
+    assert_eq!(state, "not_sent");
     assert!(d.terminals.lock().unwrap().is_empty(), "Core got no second session of the same launch");
-    let left = d.left_in_holder(&key).await;
-    assert_eq!(left.len(), 1);
-    d.holder.as_ref().unwrap().end_session(&left[0]).await.unwrap();
+    assert!(d.left_in_holder(&key).await.is_empty(), "canary orphan without a task is found and ended");
 }
