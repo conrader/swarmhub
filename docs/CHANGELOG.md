@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.272 (build 304)
+
+Server 0.2.192 · iOS 0.8.272 (build 39).
+
+- Routes cross-provider Codex and Antigravity helpers plus direct and chained Codex `--review` helpers of holder bots into the upgrade-surviving session holder by each helper's own structured transport, preserving read-only review wrappers and zero-Core `core_rest` invariants for strict holder bots (#todo-2521 P1.3 Step 9b).
+- Treats lost session-holder start responses (`ClientError::Io`) as `Failure::Uncertain` in `spawn_prepared`, preventing duplicate Core launches on non-strict bots and settling/ending stranded task-less helper sessions cleanly in both strict and canary holder modes (#todo-2521).
+
 ## 0.8.271 (build 303)
 
 Server 0.2.191 (unchanged) · iOS 0.8.271 (build 38).
