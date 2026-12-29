@@ -220,6 +220,7 @@ pub struct LaunchEnv<'a> {
 pub struct HelperOf<'a> {
     pub parent: &'a str,
     pub cwd: Option<&'a str>,
+    pub tmp_dir: Option<&'a str>,
 }
 
 pub enum LaunchSource {
@@ -945,6 +946,9 @@ impl Core {
             // and reaps finished helpers via `stop_after_seconds`. Core's own notes stay
             // off: they would be typed into the parent as if a person had written them.
             let _ = helper.parent;
+            if let Some(tmp_dir) = helper.tmp_dir {
+                params["env"][crate::helpers::tmp::ENV] = tmp_dir.into();
+            }
             params["no_notify"] = true.into();
         }
         // Check the composer against the same directory we give Core, including
@@ -4181,6 +4185,10 @@ mod tests {
                     "terminal.run" => {
                         assert_eq!(call["params"]["argv"], json!(["swarmhub-codex"]));
                         assert_eq!(call["params"]["cwd"], "/Users/example/project");
+                        assert_eq!(
+                            call["params"]["env"][crate::helpers::tmp::ENV],
+                            "/fixture/helper-tmp/fixture"
+                        );
                         agent["labels"] = call["params"]["labels"].clone();
                         agent.clone()
                     }
@@ -4216,7 +4224,11 @@ mod tests {
                 auto_mode: false, review_every_tool: false, key: "fixture", journal: "/fixture/journal",
                 approval_socket: "/fixture/socket", vault_session: None,
                 model: None, effort: None, results: None, opencode_first_task: None,
-                helper: Some(HelperOf { parent: "t1", cwd: None }),
+                helper: Some(HelperOf {
+                    parent: "t1",
+                    cwd: None,
+                    tmp_dir: Some("/fixture/helper-tmp/fixture"),
+                }),
                 workspace: Some("/Users/example/project"),
             })).await.unwrap();
         assert_eq!(server.await.unwrap(), 1);

@@ -596,6 +596,11 @@ pub(crate) fn stock_ai_environment(template: &str) -> Option<(String, &'static s
 
 pub(crate) fn agent_command(name: &str, setting_name: &str) -> std::process::Command {
     let mut command = found_agent_command(name, setting_name);
+    if name == "claude" {
+        // Prevent Claude Code from silently replacing/unlinking its binary while
+        // live sessions hold open inodes. Explicit updates go through `ai_versions`.
+        command.env("DISABLE_AUTOUPDATER", "1");
+    }
     if name == "opencode" && env::var_os("SWARMHUB_MANAGED_OPENCODE_HOME").is_some() {
         // Provider plugins can introduce additional keys after template creation.
         for (key, _) in env::vars_os() {
@@ -3325,5 +3330,26 @@ mod tests {
 
         fs::remove_file(&file).unwrap();
         assert_eq!(templates_stamp_in(dir.path()), empty);
+    }
+
+    #[test]
+    fn agent_command_disables_claude_autoupdater_only_for_claude() {
+        let claude = agent_command("claude", "SWARMHUB_CLAUDE_BIN");
+        let claude_env: Vec<_> = claude.get_envs().collect();
+        assert!(
+            claude_env
+                .iter()
+                .any(|(k, v)| *k == std::ffi::OsStr::new("DISABLE_AUTOUPDATER")
+                    && *v == Some(std::ffi::OsStr::new("1"))),
+            "expected DISABLE_AUTOUPDATER=1 on claude agent_command"
+        );
+
+        let codex = agent_command("codex", "SWARMHUB_CODEX_BIN");
+        assert!(
+            !codex
+                .get_envs()
+                .any(|(k, _)| k == std::ffi::OsStr::new("DISABLE_AUTOUPDATER")),
+            "did not expect DISABLE_AUTOUPDATER on codex agent_command"
+        );
     }
 }

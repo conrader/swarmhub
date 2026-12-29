@@ -45,6 +45,7 @@ mod native_threads;
 mod salvage;
 mod settings;
 mod spool;
+pub(crate) mod tmp;
 pub(crate) mod worktree;
 
 use record::{
@@ -373,6 +374,7 @@ pub(crate) fn start_serving(w: Workspace) {
             cli::sweep_reviews(&reviews, Duration::from_secs(24 * 3600));
         }
     });
+    let sweep_w = w.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(SWEEP);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -381,6 +383,34 @@ pub(crate) fn start_serving(w: Workspace) {
             stop_answered(&w).await;
         }
     });
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(tmp::ORPHAN_GRACE);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            sweep_orphan_tmp(&sweep_w).await;
+        }
+    });
+}
+
+async fn sweep_orphan_tmp(w: &Workspace) {
+    let Ok(core_id) = w.core_id().await else {
+        return;
+    };
+    let Ok((agents, holder_listed)) = sessions(w).await else {
+        return;
+    };
+    let Ok(maybe_running) = with_unlisted(&w.history, &core_id, &agents, holder_listed) else {
+        return;
+    };
+    let active_keys: HashSet<&str> = maybe_running
+        .iter()
+        .filter_map(Terminal::launch_key)
+        .collect();
+    let removed = tmp::sweep_orphans(w.history.file(), &active_keys, tmp::ORPHAN_GRACE);
+    if removed > 0 {
+        eprintln!("Swept {removed} orphaned helper temp dir(s).");
+    }
 }
 
 /// Stops each helper whose time is up under the policy: it answered a while ago and is idle, or it has gone too
@@ -418,6 +448,9 @@ pub(crate) async fn stop_answered(w: &Workspace) {
         Ok(ended) => {
             for (helper, task) in ended {
                 save_closed_output(w, helper, task).await;
+                if let Some(key) = helper.launch_key() {
+                    let _ = tmp::remove_for_key(w.history.file(), key);
+                }
             }
         }
         Err(error) => {
@@ -467,7 +500,12 @@ pub(crate) async fn stop_answered(w: &Workspace) {
                 Ok(_) | Err(_) => continue,
             }
         }
-        let _ = w.end_agent(item.terminal).await;
+        let item_key = item.terminal.launch_key().map(str::to_owned);
+        if matches!(w.end_agent(item.terminal).await, Ok(_) | Err(Failure::Missing))
+            && let Some(key) = item_key
+        {
+            let _ = tmp::remove_for_key(w.history.file(), &key);
+        }
     }
 }
 
@@ -690,7 +728,9 @@ async fn enforce_antigravity_budgets(
                         eprintln!("Could not save a budget-stopped helper's last output: {error:?}");
                     }
                 }
-                let _ = w.end_agent(item.terminal).await;
+                if matches!(w.end_agent(item.terminal).await, Ok(_) | Err(Failure::Missing)) {
+                    let _ = tmp::remove_for_key(w.history.file(), item.key);
+                }
                 let mut warned = SOFT_WARNED.lock().unwrap_or_else(|e| e.into_inner());
                 warned.remove(item.key);
                 hard_stopped.insert(item.key.to_owned());
@@ -1259,6 +1299,7 @@ async fn manage(
             let terminal = terminal_of(agents, &helper)?;
             check_fast_desk_waiting(w, pending)?;
             w.end_agent(&terminal).await.map_err(explain)?;
+            let _ = tmp::remove_for_key(w.history.file(), helper.launch_key());
             if !helper.answered
                 && let Ok(db) = w.history.db()
             {
@@ -3153,6 +3194,13 @@ async fn start(
             None if codex_helper => core::LaunchSource::CodexHelper(template_name, message),
             None => core::LaunchSource::Template(template_name, message),
         };
+        let helper_tmp = match tmp::create(w.history.file(), &helper_key) {
+            Ok(path) => path.into_os_string().into_string().ok(),
+            Err(error) => {
+                eprintln!("Could not create helper temp dir for {helper_key}: {error}");
+                None
+            }
+        };
         let env = core::LaunchEnv {
             key: &helper_key,
             auto_mode: if is_review_helper { false } else { auto_mode },
@@ -3168,6 +3216,7 @@ async fn start(
             helper: Some(core::HelperOf {
                 parent: &parent_address,
                 cwd: cwd.as_deref(),
+                tmp_dir: helper_tmp.as_deref(),
             }),
         };
         let launched = if in_holder {
@@ -3215,6 +3264,7 @@ async fn start(
                     && matches!(state, DeliveryState::NotSent)
                     && matches!(w.end_agent(&terminal).await, Ok(_) | Err(Failure::Missing))
                 {
+                    let _ = tmp::remove_for_key(w.history.file(), &helper_key);
                     let why = detail.unwrap_or("Its program did not take the task.");
                     return Err(abandon_start(&w, record, defer, why));
                 }
@@ -3267,6 +3317,7 @@ async fn start(
                     let _ = w.history.finish(record, DeliveryState::Unconfirmed, Some(&why), None);
                     return Err(why);
                 }
+                let _ = tmp::remove_for_key(w.history.file(), &helper_key);
                 Err(abandon_start(&w, record, defer, &why))
             }
             Err(error) => {
@@ -3279,6 +3330,7 @@ async fn start(
                 if let Some(file) = &review_file {
                     file.remove();
                 }
+                let _ = tmp::remove_for_key(w.history.file(), &helper_key);
                 // A deferred command already acknowledged the follow-up. Its caller
                 // cannot see this error, so let the sweep deliver the failure.
                 if !defer && let Ok(db) = w.history.db() {
@@ -3765,6 +3817,13 @@ async fn spawn_one_chained_review(
         );
     }
     let approval_socket = crate::approvals::socket_path(&w.history);
+    let helper_tmp = match tmp::create(w.history.file(), &helper_key) {
+        Ok(path) => path.into_os_string().into_string().ok(),
+        Err(error) => {
+            eprintln!("Could not create helper temp dir for {helper_key}: {error}");
+            None
+        }
+    };
     crate::antigravity_agent::record_launch_dispatch(&w.history, &helper_key, record, &message);
     let launched = w
         .core
@@ -3786,6 +3845,7 @@ async fn spawn_one_chained_review(
                 helper: Some(core::HelperOf {
                     parent: &parent_address,
                     cwd: Some(isolated),
+                    tmp_dir: helper_tmp.as_deref(),
                 }),
             },
         )
@@ -3801,7 +3861,12 @@ async fn spawn_one_chained_review(
             };
             w.history.finish(record, state, detail, Some(&terminal))
         }
-        Err(error) => crate::record_failure(&w.history, record, &error),
+        Err(error) => {
+            if !matches!(crate::delivery_failure(&error).0, DeliveryState::Unconfirmed) {
+                let _ = tmp::remove_for_key(w.history.file(), &helper_key);
+            }
+            crate::record_failure(&w.history, record, &error)
+        }
     };
     if let Err(error) = saved {
         eprintln!("Could not save chained review launch {record}: {error:?}");

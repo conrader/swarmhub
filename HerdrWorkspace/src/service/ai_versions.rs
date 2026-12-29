@@ -1400,4 +1400,15 @@ mod tests {
             Some("0.179.0")
         );
     }
+
+    #[test]
+    fn cli_env_does_not_disable_explicit_claude_updater() {
+        let env = cli_env("/usr/bin:/bin");
+        assert!(!env.iter().any(|(k, _)| *k == "DISABLE_AUTOUPDATER"));
+        assert!(env.iter().any(|(k, v)| *k == "AGY_RAW" && *v == "1"));
+        assert!(
+            env.iter()
+                .any(|(k, v)| *k == "BROWSER" && *v == "/usr/bin/true")
+        );
+    }
 }
