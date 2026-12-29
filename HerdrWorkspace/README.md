@@ -688,6 +688,14 @@ The vectors of the bots searched last stay in memory, up to 128 MiB for all bots
 `SWARMHUB_EPISODIC_CACHE_MAX_BYTES` (1 MiB to 4 GiB, in bytes) before the server starts. A bot that does not fit is read
 from disk at each search.
 
+Each message of the person also gets an index card: what it says in full sentences, in English and in Polish, with what
+"yes" or "the second one" stood for. The text search reads its words together with the message. A small local model writes
+the cards in the background on the Ollama that makes the vectors, one message at a time and never while a search runs.
+Secrets are taken out before the model sees anything, and the card itself is not kept. The model has to be there, or
+searches go on without cards: `ollama pull hf.co/MaziyarPanahi/gemma-3-4b-it-GGUF:Q4_K_M` (2.5 GB).
+`SWARMHUB_EPISODIC_CARD_MODEL` names another model of that Ollama, or `off`. `SWARMHUB_EPISODIC_CARD_URL` names another
+local `/api/chat` address. `memory status` shows how many messages have a card (`cards`).
+
 ### Planned check-ins
 
 A check-in is the workspace typing "you planned this" into the bot's agent at the planned time, starting the agent if none runs. No client has to be connected.

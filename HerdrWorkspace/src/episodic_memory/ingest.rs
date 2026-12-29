@@ -2,7 +2,7 @@
 //! per-bot `<= 32 MiB/bot` LRU storage cap, 90-day TTL pruning, and 14-day idempotent backfill.
 
 use super::{
-    secrets, steers,
+    cards, secrets, steers,
     DEFAULT_MAX_BOT_STORAGE_BYTES, DEFAULT_RETENTION_DAYS, embed, is_feature_enabled, is_pilot_bot,
     search,
 };
@@ -542,7 +542,8 @@ pub(super) fn is_synthetic_reply(detail: Option<&str>) -> bool {
     detail.is_some_and(|detail| IGNORED_REPLY_DETAILS.iter().any(|ignored| ignored.eq_ignore_ascii_case(detail)))
 }
 
-fn clean_reply(raw: &str) -> String {
+/// A reply in full, without tool output and SwarmHub's notes.
+pub(super) fn clean_reply(raw: &str) -> String {
     let mut lines: Vec<&str> = Vec::new();
     let mut skipping_tool_block = false;
     for line in raw.lines() {
@@ -711,6 +712,19 @@ fn insert_row(
         return Ok(Some(ep_id));
     }
     Ok(None)
+}
+
+/// Writes the full-text row of one episode again: its title and text, and behind them the words of its index card, if it
+/// has one (`cards`). The table keeps no text and has no update trigger for it.
+pub(super) fn index_text(db: &Connection, id: i64, card: &str) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM bot_episodes_fts WHERE rowid=?1", [id])?;
+    db.execute(
+        "INSERT INTO bot_episodes_fts(rowid,bot_id,title,body)
+         SELECT id, bot_id, replace(replace(title,'ł','l'),'Ł','l'), replace(replace(body || char(10) || ?2,'ł','l'),'Ł','l')
+           FROM bot_episodes WHERE id=?1 AND archived_ms IS NULL AND embed_state!='skipped_secret'",
+        params![id, card],
+    )?;
+    Ok(())
 }
 
 // Both sums come from an index that holds the sizes (`super::INDEXES`). They run for every stored reply,
@@ -1299,6 +1313,8 @@ pub(crate) struct BotMemoryStatus {
     pub(crate) chunks_total: usize,
     /// Episodes whose words of the person have a vector beside the one of the whole episode.
     pub(crate) own_words_vectors: usize,
+    /// Episodes whose words of the person have an index card, which the text search reads with them.
+    pub(crate) cards: usize,
     pub(crate) storage_bytes: usize,
     pub(crate) storage_cap_bytes: usize,
 }
@@ -1339,6 +1355,7 @@ pub(crate) fn status_report(
             episodes_pending: pending.max(0) as usize,
             chunks_total: chunks.max(0) as usize,
             own_words_vectors: own_words.max(0) as usize,
+            cards: cards::count(db, &bot.id)?.max(0) as usize,
             storage_bytes,
             storage_cap_bytes: DEFAULT_MAX_BOT_STORAGE_BYTES,
         });
