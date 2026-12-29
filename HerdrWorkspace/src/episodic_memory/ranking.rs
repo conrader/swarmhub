@@ -31,6 +31,12 @@ const STRONG_COVERAGE: f64 = 0.5;
 /// methods found mediocre pass the best hit of either one.
 const AGREEMENT: f64 = 0.2;
 
+/// How much closeness in meaning moves a score, and the most it takes away (`closeness_factor`). In a replay of 117
+/// questions the right answers moved up with any weight from 1 to 5. The limit is what protects the rest: without one,
+/// a pile of close reports passes an exact text match, and the short message whose bot reply was about something else.
+const CLOSENESS_WEIGHT: f64 = 2.0;
+const CLOSENESS_LIMIT: f64 = 0.12;
+
 /// The first two of each method stay in the answer (`search::keep_strongest`).
 const STRONG_PLACE: usize = 2;
 
@@ -172,6 +178,14 @@ pub(super) fn score(at: Places, voice: Voice, decay: f64) -> Option<f64> {
     let meaning = part(WEIGHT_VEC, at.meaning).max(part(WEIGHT_OWN, at.own));
     let found = text.max(meaning) + AGREEMENT * text.min(meaning);
     Some(found * voice.weight() * voice.age(decay))
+}
+
+/// What an episode keeps of its score for its closeness to the query, next to the closest one found: from 0.89 to 1.
+///
+/// A place tells that an episode is third, but not whether it is nearly as close as the first or far behind it. And
+/// `score` counts only the better of the person's words and the whole episode, while here they confirm each other.
+pub(super) fn closeness_factor(closeness: f32, closest: f32) -> f64 {
+    (CLOSENESS_WEIGHT * f64::from(closeness - closest)).clamp(-CLOSENESS_LIMIT, 0.0).exp()
 }
 
 /// Whether one method alone is sure enough of an episode to keep it in the answer.
@@ -336,6 +350,19 @@ mod tests {
         assert_eq!(score(Places::default(), Voice::Turn, 1.0), None);
         assert!(is_strong(Some(2), None, Voice::Turn) && is_strong(Some(40), Some(1), Voice::Background));
         assert!(!is_strong(Some(3), Some(3), Voice::Turn) && !is_strong(Some(1), Some(1), Voice::Notice));
+    }
+
+    #[test]
+    fn closeness_decides_between_neighbours_and_no_further() {
+        assert_eq!((closeness_factor(0.6, 0.6), closeness_factor(0.7, 0.6)), (1.0, 1.0));
+        assert!(closeness_factor(0.58, 0.6) > closeness_factor(0.56, 0.6));
+        assert_eq!(closeness_factor(0.3, 0.6), closeness_factor(-1.0, 0.6), "there is a limit");
+        let at = |place, closeness| {
+            score(Places { own: Some(place), ..Places::default() }, Voice::Turn, 1.0).unwrap() * closeness_factor(closeness, 0.6)
+        };
+        assert!(at(2, 0.6) > at(1, 0.5), "the second is clearly closer than the first");
+        assert!(at(1, 0.59) > at(2, 0.6), "a small difference does not turn the order over");
+        assert!(at(1, 0.0) > at(4, 0.6), "and a large one is worth two places, not three");
     }
 
     #[test]

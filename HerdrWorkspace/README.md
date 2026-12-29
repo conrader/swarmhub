@@ -678,7 +678,15 @@ swarmhub-herdr memory search --bot Leon --query "Which account pays the supplier
   own searches, so real use and tests can be told apart.
 
 Keys and passcodes are taken out before an episode is stored. At every start the server also takes them out of
-episodes an earlier version stored; `memory repair` does the same.
+episodes an earlier version stored; `memory repair` does the same. In an episode about a passcode every number of 4 to 8
+digits goes, unless the text beside it says that it is a year or the number of a task, a message or a line.
+
+At every start the server also takes its own launch notes out of stored episodes. It reads what was said from the
+journal again and gives the changed episodes new vectors.
+
+The vectors of the bots searched last stay in memory, up to 128 MiB for all bots together. To change that, set
+`SWARMHUB_EPISODIC_CACHE_MAX_BYTES` (1 MiB to 4 GiB, in bytes) before the server starts. A bot that does not fit is read
+from disk at each search.
 
 ### Planned check-ins
 

@@ -89,6 +89,25 @@ fn secrets_stay_out_on_every_way_into_the_memory() {
     assert_no_secret(&db);
 }
 
+#[test]
+fn the_start_hides_a_code_of_wait_code_and_leaves_years_and_message_numbers() {
+    let (_dir, history) = temp_history();
+    let said = "Request:\nSign in to the store for todo-7230\n\nReply:\nOn 9 December 2026";
+    {
+        let db = history.db().unwrap();
+        insert_bot(&db, "bot-op", "Operator", "op-1");
+        let id = ingest::insert_episode(&db, "bot-op", "turn_pair", None, None, Some("user"), 1000, None, "Sign in", "Request:\nSign in", CAP).unwrap().unwrap();
+        as_before(&db, id, "Sign in", &format!("{said} `sb-mail wait-code` gave `000913`, see msg 12345."));
+    }
+    assert_eq!(repair::hide_stored_secrets(&history).unwrap(), 1);
+    let db = history.db().unwrap();
+    let body: String = db.query_row("SELECT body FROM bot_episodes", [], |r| r.get(0)).unwrap();
+    assert_eq!(body, format!("{said} `sb-mail wait-code` gave `[secret hidden: passcode]`, see msg 12345."));
+    assert!(!texts(&db).contains("000913"));
+    drop(db);
+    assert_eq!(repair::hide_stored_secrets(&history).unwrap(), 0);
+}
+
 struct Plane;
 
 impl Embedder for Plane {

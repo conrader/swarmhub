@@ -387,6 +387,9 @@ pub(crate) fn grant_prepared_launch(
     Ok(true)
 }
 
+/// How `launch_hint` starts. Episodic memory takes the hint out of what it stores.
+pub(crate) const LAUNCH_HINT_LEAD: &str = "You may work on these projects:";
+
 /// One sentence for a new agent's first task: which projects it has and where to learn the rest.
 pub(crate) fn launch_hint(projects: &[Project]) -> Option<String> {
     if projects.is_empty() {
@@ -397,7 +400,7 @@ pub(crate) fn launch_hint(projects: &[Project]) -> Option<String> {
         .map(|project| format!("{} (on {})", project.name, project.host()))
         .collect();
     Some(format!(
-        "You may work on these projects: {}. Run `swarmhub-herdr project list` to see them and how to run commands and edit files there.",
+        "{LAUNCH_HINT_LEAD} {}. Run `swarmhub-herdr project list` to see them and how to run commands and edit files there.",
         names.join(", ")
     ))
 }

@@ -247,32 +247,48 @@ fn gated(title: &str, body: &str) -> (String, String) {
 }
 
 /// Takes secrets out of episodes that an earlier version stored, before the server backfills or embeds anything.
-/// Runs at every start: the gate can learn a new kind of secret with any version. Reads beside requests and takes
-/// the writer for one row at a time. The row stays, so no backfill reads the message from the journal again.
+/// Runs at every start: the gate can learn a new kind of secret with any version. The row stays, so no backfill reads
+/// the message from the journal again.
 pub(super) fn hide_stored_secrets(history: &History) -> Result<usize, String> {
+    each_stored(history, |title, body, _| ingest::holds_secret(title, body), hide_in_row)
+}
+
+/// Takes SwarmHub's own notes out of episodes that an earlier version stored, at every start for the same reason. What
+/// was said is read from the journal again, which keeps the original; an episode with nothing else in it is archived.
+/// The changed ones get new vectors from the embedder.
+pub(super) fn clean_stored_notes(history: &History) -> Result<usize, String> {
+    each_stored(history, |title, body, archived| !archived && noted(title, body), clean_row)
+}
+
+/// Looks at every stored episode (title, body, whether it is archived) and changes those that `wants` picks. Reads
+/// beside requests and takes the writer for one row at a time. Returns how many were changed.
+fn each_stored(
+    history: &History, wants: impl Fn(&str, &str, bool) -> bool, change: impl Fn(&mut Connection, i64) -> rusqlite::Result<bool>,
+) -> Result<usize, String> {
     const STEP: i64 = 100;
-    let (mut after, mut hidden) = (0i64, 0);
+    let (mut after, mut changed) = (0i64, 0);
     loop {
         let (last, found) = history.read_snapshot(|db| {
             let mut rows = db.prepare_cached(
-                "SELECT id, title, body FROM bot_episodes WHERE id>?1 AND embed_state!='skipped_secret' ORDER BY id LIMIT ?2",
+                "SELECT id, title, body, archived_ms IS NOT NULL FROM bot_episodes
+                  WHERE id>?1 AND embed_state!='skipped_secret' ORDER BY id LIMIT ?2",
             )?;
             let mut rows = rows.query([after, STEP])?;
             let (mut last, mut found) = (None, Vec::new());
             while let Some(row) = rows.next()? {
                 let id: i64 = row.get(0)?;
                 last = Some(id);
-                if ingest::holds_secret(row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?) {
+                if wants(row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?, row.get(3)?) {
                     found.push(id);
                 }
             }
             Ok((last, found))
         }).map_err(|e| e.to_string())?;
-        let Some(last) = last else { return Ok(hidden) };
+        let Some(last) = last else { return Ok(changed) };
         after = last;
         for id in found {
             let mut db = history.db().map_err(|_| "database unavailable".to_owned())?;
-            hidden += usize::from(hide_in_row(&mut db, id).map_err(|e| e.to_string())?);
+            changed += usize::from(change(&mut db, id).map_err(|e| e.to_string())?);
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -302,39 +318,61 @@ fn hide_in_row(db: &mut Connection, id: i64) -> rusqlite::Result<bool> {
     Ok(true)
 }
 
+/// Writes one episode without SwarmHub's notes.
+fn clean_row(db: &mut Connection, id: i64) -> rusqlite::Result<bool> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Read again: the row may have changed or gone since it was looked at.
+    let row: Option<(String, Episode)> = tx.query_row(
+        "SELECT bot_id, id, kind, source_journal_id, title, body, source_task_id IS NOT NULL AND source_task_id IS source_journal_id
+           FROM bot_episodes WHERE id=?1 AND archived_ms IS NULL AND embed_state!='skipped_secret'",
+        [id], |r| Ok((r.get(0)?, Episode {
+            id: r.get(1)?, kind: r.get(2)?, source: r.get(3)?, title: r.get(4)?, body: r.get(5)?, own: r.get(6)?,
+        })),
+    ).optional()?;
+    let Some((bot, ep)) = row.filter(|(_, ep)| noted(&ep.title, &ep.body)) else { return Ok(false) };
+    let text = wanted(&tx, &ep)?.map(|(title, body)| gated(&title, &body));
+    if text.as_ref().is_some_and(|(title, body)| *title == ep.title && *body == ep.body) {
+        return Ok(false);
+    }
+    write_change(&tx, &(id, text.map(|(title, body)| (ep.kind, title, body))), history::now())?;
+    tx.commit()?;
+    search::update_bot_cache(&bot, &[id], &[]);
+    Ok(true)
+}
+
 /// One short transaction for a few rows.
 fn apply(db: &mut Connection, changes: &[Change], now_ms: i64) -> rusqlite::Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    for (id, change) in changes {
-        match change {
-            Some((kind, title, body)) => {
-                write_text(&tx, *id, title, body, &ingest::episode_body_hash(kind, title, body), state_of(body))?;
-            }
-            None => {
-                // If an emptied episode also carried a secret, scrub title/body/hash before archiving.
-                let row: Option<(String, String, String)> = tx.query_row(
-                    "SELECT kind, title, body FROM bot_episodes WHERE id=?1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                ).optional()?;
-                if let Some((kind, old_title, old_body)) = row
-                    && ingest::holds_secret(&old_title, &old_body)
-                {
-                    let (title, body) = gated(&old_title, &old_body);
-                    let hash = ingest::episode_body_hash(&kind, &title, &body);
-                    tx.execute(
-                        "UPDATE bot_episodes SET archived_ms=?2, title=?3, body=?4, body_hash=?5, embed_state=?6 WHERE id=?1",
-                        params![id, now_ms, title, body, hash, state_of(&body)],
-                    )?;
-                } else {
-                    tx.execute("UPDATE bot_episodes SET archived_ms=?2 WHERE id=?1", params![id, now_ms])?;
-                }
-                // The backup holds its vectors; left here they count as searchable.
-                tx.execute("DELETE FROM bot_episode_chunks WHERE episode_id=?1", [id])?;
-            }
-        }
+    for change in changes {
+        write_change(&tx, change, now_ms)?;
     }
     tx.commit()
+}
+
+fn write_change(db: &Connection, (id, change): &Change, now_ms: i64) -> rusqlite::Result<()> {
+    if let Some((kind, title, body)) = change {
+        return write_text(db, *id, title, body, &ingest::episode_body_hash(kind, title, body), state_of(body)).map(|_| ());
+    }
+    // If an emptied episode also carried a secret, scrub title/body/hash before archiving.
+    let row: Option<(String, String, String)> = db.query_row(
+        "SELECT kind, title, body FROM bot_episodes WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?;
+    if let Some((kind, old_title, old_body)) = row
+        && ingest::holds_secret(&old_title, &old_body)
+    {
+        let (title, body) = gated(&old_title, &old_body);
+        let hash = ingest::episode_body_hash(&kind, &title, &body);
+        db.execute(
+            "UPDATE bot_episodes SET archived_ms=?2, title=?3, body=?4, body_hash=?5, embed_state=?6 WHERE id=?1",
+            params![id, now_ms, title, body, hash, state_of(&body)],
+        )?;
+    } else {
+        db.execute("UPDATE bot_episodes SET archived_ms=?2 WHERE id=?1", params![id, now_ms])?;
+    }
+    // Left here, its vectors count as searchable. The backup of `memory repair` holds them.
+    db.execute("DELETE FROM bot_episode_chunks WHERE episode_id=?1", [id]).map(|_| ())
 }
 
 pub(super) fn run(
