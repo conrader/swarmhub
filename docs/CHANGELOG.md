@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.270 (build 302)
+
+Server 0.2.191 · iOS 0.8.270 (build 37).
+
+- Sets `DISABLE_AUTOUPDATER=1` on Claude Code bot and helper launches (`run-claude` and direct session-holder launches) so live sessions no longer hold open unlinked `claude` binary inodes on disk while SwarmHub's AI updater remains explicit (#todo-7517).
+- Assigns each background helper a validated per-helper `CLAUDE_CODE_TMPDIR` under the workspace `helper-tmp/` root, removes it on stop/expiry/start-failure via non-blocking cleanup, and periodically sweeps orphaned directories past the grace window (#todo-7517).
+
 ## 0.8.269 (build 301)
 
 Server 0.2.190 · iOS 0.8.269 (build 36).
