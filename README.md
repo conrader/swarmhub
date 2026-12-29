@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.267`)
+## At a Glance (`v0.8.268`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,11 +76,11 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.267](docs/releases/v0.8.267.md) *(build 299)*
-- Dismisses Antigravity CLI 1.6.5 startup notice banners automatically before delivering the first task to review and coding helpers so helper launches no longer stall waiting for dismissal.
-- Eliminates steady-state, launch, rotation, and direct helper polling against legacy Core when bots run in the upgrade-surviving session holder, and fixes holder helper terminal naming and default working-directory inheritance.
+### [SwarmHub 0.8.268](docs/releases/v0.8.268.md) *(build 300)*
+- Fixes episodic memory ranking so hybrid vector-and-lexical matches are kept in top results and later-decision lifting only promotes follow-up messages about the same topic.
+- Delivers the first task reliably to Antigravity CLI 1.6.5 review and coding helpers when a startup notice banner is dismissed before the initial turn.
 
-[Everything in 0.8.267](docs/releases/v0.8.267.md)
+[Everything in 0.8.268](docs/releases/v0.8.268.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)

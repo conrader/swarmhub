@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.268 (build 300)
+
+Server 0.2.189 · iOS 0.8.268 (build 35).
+
+- Fixes two episodic memory ranking bugs: `keep_strongest` preserves rank-5 hybrid matches instead of evicting them behind single-method hits, and `later_decision` lifting is restricted to follow-up statements/revisions on the same subject with sentence-boundary parsing and quoted-question precedence (#todo-7378).
+- Fixes Antigravity CLI 1.6.5 helper first-task delivery when startup notice dismissal registers a `working` turn before the prompt is sent, tightening `untouched_welcome` frame detection (#todo-7325).
+
 ## 0.8.267 (build 299)
 
 Server 0.2.188 · iOS 0.8.267 (build 34).
