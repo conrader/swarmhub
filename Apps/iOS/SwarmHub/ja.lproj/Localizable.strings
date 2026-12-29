@@ -344,3 +344,4 @@
 "Bots that may ask to use this card" = "このカードの使用を依頼できるボット";
 "A bot that is turned on can ask you to use this card. It can never read the number." = "オンにしたボットは、このカードの使用をあなたに依頼できます。番号を読み取ることはできません。";
 "This card cannot be opened. Replace or delete it." = "このカードを開けません。置き換えるか削除してください。";
+"Waking up…" = "起動中…";

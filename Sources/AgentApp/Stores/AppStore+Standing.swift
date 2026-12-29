@@ -22,6 +22,44 @@ extension AppStore {
         switch chat { case .bot(let bot): isWorking(bot); case .group(let group): isStreaming(in: group) }
     }
 
+    /// True after a human message is delivered (non-cancellable) while the bot has not yet entered working/busy,
+    /// stopped, errored, replied, or timed out (#todo-7428).
+    func isWakingUp(_ bot: Bot, now date: Date = .now) -> Bool {
+        guard bot.backend == .herdr, !bot.isReadOnlyArchive,
+              !isWorking(bot), !herdrStoppingBots.contains(bot.id),
+              need(of: .bot(bot)) == nil else { return false }
+        let messages = bot.messages
+        guard let lastUserIndex = messages.lastIndex(where: { $0.role == .user }) else { return false }
+        let user = messages[lastUserIndex]
+        guard OutgoingMessageReceipt.isHumanOutgoing(user),
+              !OutgoingMessageReceipt.isFailed(user),
+              !user.workspaceRetired,
+              user.turnState != .stopped,
+              user.turnState != .notSent else { return false }
+        // Any assistant reply after this user message with real content, activity, finish, stop, or error ends waking.
+        for message in messages[(lastUserIndex + 1)...] where message.role == .assistant {
+            if message.turnState == .finished || message.turnState == .stopped || message.turnState == .notSent {
+                return false
+            }
+            if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || message.activity != nil || message.publishedResults != nil || !message.attachments.isEmpty {
+                return false
+            }
+        }
+        // Authoritative server task status when present.
+        if let status = user.workspaceStatus {
+            if status.state != "received" { return false }
+            return status.isWaking(at: date)
+        }
+        // Zero-gap client fallback right after delivery before the next roster poll.
+        guard let delivery = HerdrMessageDelivery(user), delivery == .sent || delivery == .delivered else {
+            return false
+        }
+        let anchor = user.workspaceConfirmedAt ?? user.createdAt
+        let elapsed = date.timeIntervalSince(anchor)
+        return elapsed >= 0 && elapsed < ChatStanding.wakingTimeout
+    }
+
     func listPlace(of chat: SidebarChat) -> ListPlace {
         ChatStanding.place(need: need(of: chat) != nil, works: works(chat), unread: chat.isUnread, sleeping: sleeps(chat))
     }

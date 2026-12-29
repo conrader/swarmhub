@@ -164,7 +164,7 @@ struct PooledChatView: View {
                     store.editFromChatHeader(bot, source: "chat_header_title")
                 }
                 if bot.backend == .herdr, !answering, let readiness = store.herdrReadiness[bot.id],
-                   readiness != .ready || store.herdrPresence(for: bot)?.isActive != true {
+                   readiness != .ready || (store.herdrPresence(for: bot)?.isActive != true && !store.isWakingUp(bot)) {
                     HerdrReadinessMark(readiness: readiness, reduceMotion: reduceMotion)
                 }
                 if let members = bot.archivedMembers { Text("Archived group · \(members.joined(separator: ", "))").font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }

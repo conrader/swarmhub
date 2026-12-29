@@ -165,6 +165,66 @@ import Testing
         #expect(!empty.canSubmit)
     }
 
+    @Test func wakingUpReplacesReadyAfterDeliveryAndNeverGetsStuck() {
+        let store = AppStore(storeURL: scratchURL(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        store.launchWorkEnabled = false
+        let bot = Bot(name: "Quill", backend: .herdr)
+        let other = Bot(name: "Fern", backend: .herdr)
+        store.bots = [bot, other]
+        let server = store.herdrServer(for: bot)
+
+        // Pure standing copy checks
+        #expect(ChatStanding(ChatFacts()).status(of: "Quill", sleeping: false, waking: false) == L10n.tr("%@ is ready", "Quill"))
+        #expect(ChatStanding(ChatFacts()).status(of: "Quill", sleeping: false, waking: true) == L10n.tr("Waking up…"))
+        #expect(ChatStanding(ChatFacts()).status(of: "Quill", sleeping: true, waking: true) == L10n.tr("Waking up…"))
+        #expect(ChatStanding(ChatFacts(works: true, workingLine: "Running a tool")).status(of: "Quill", sleeping: false, waking: true) == "Running a tool")
+
+        // Queued (cancellable): NOT waking yet.
+        let user = ChatMessage(role: .user, content: "hi", createdAt: now, metadata: [AppStore.herdrTaskIDKey: "\(server.id):10", HerdrMessageDelivery.key: HerdrMessageDelivery.queued.rawValue])
+        bot.messages = [user]
+        let pendingStatus = HerdrClient.TaskStatus(
+            bot: bot.id.uuidString.lowercased(), clientId: user.id.uuidString, taskId: 10,
+            revision: "r1", state: "received", text: "Message received.", final: false,
+            delivery: "pending", cancellable: true, waking: false, deliveredMs: nil
+        )
+        user.projectWorkspaceStatus(pendingStatus, task: 10, bot: bot.id, server: server.id, started: .now)
+        #expect(!store.isWakingUp(bot, now: now.addingTimeInterval(2)))
+        #expect(!store.isWakingUp(other, now: now.addingTimeInterval(2)))
+
+        // Delivered (non-cancellable) awaiting turn: waking == true (bot switch isolated).
+        let wakingStatus = HerdrClient.TaskStatus(
+            bot: bot.id.uuidString.lowercased(), clientId: user.id.uuidString, taskId: 10,
+            revision: "r1", state: "received", text: "Message received.", final: false,
+            delivery: "sent", cancellable: false, waking: true, deliveredMs: Int64(now.timeIntervalSince1970 * 1000)
+        )
+        user.projectWorkspaceStatus(wakingStatus, task: 10, bot: bot.id, server: server.id, started: .now)
+        #expect(store.isWakingUp(bot, now: now.addingTimeInterval(5)))
+        #expect(!store.isWakingUp(other, now: now.addingTimeInterval(5)))
+
+        // Timeout safety bound: never stuck forever.
+        #expect(!store.isWakingUp(bot, now: now.addingTimeInterval(ChatStanding.wakingTimeout + 1)))
+
+        // Fast reply skipping working clears waking immediately.
+        let reply = ChatMessage(role: .assistant, content: "Done!", createdAt: now.addingTimeInterval(3), turnState: .finished)
+        bot.messages.append(reply)
+        #expect(!store.isWakingUp(bot, now: now.addingTimeInterval(4)))
+
+        // Error / stop / abort recovery clears waking.
+        bot.messages = [user]
+        user.metadata[HerdrMessageDelivery.key] = HerdrMessageDelivery.failed.rawValue
+        #expect(!store.isWakingUp(bot, now: now.addingTimeInterval(5)))
+
+        // Multiple messages: newer queued message behind waking or newer delivered message.
+        user.metadata[HerdrMessageDelivery.key] = HerdrMessageDelivery.sent.rawValue
+        let second = ChatMessage(role: .user, content: "follow-up", createdAt: now.addingTimeInterval(1), metadata: [HerdrMessageDelivery.key: HerdrMessageDelivery.queued.rawValue])
+        bot.messages.append(second)
+        #expect(!store.isWakingUp(bot, now: now.addingTimeInterval(5)))
+        second.metadata[HerdrMessageDelivery.key] = HerdrMessageDelivery.sent.rawValue
+        #expect(store.isWakingUp(bot, now: now.addingTimeInterval(5)))
+        store.herdrStoppingBots.insert(bot.id)
+        #expect(!store.isWakingUp(bot, now: now.addingTimeInterval(5)))
+    }
+
     private func scratchURL() -> URL { FileManager.default.temporaryDirectory.appending(path: "standing-\(UUID().uuidString)/store.json") }
 }
 

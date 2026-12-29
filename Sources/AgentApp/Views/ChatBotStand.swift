@@ -36,9 +36,17 @@ struct ChatBotStand: View {
             SidebarTicking { tick in
                 let now = fixedNow ?? tick, facts = store.facts(for: chat, draft: "", now: now)
                 let plan = box.livePlan ?? TurnPlan(box.liveSteps)
-                let line = ChatStanding(facts).status(of: bot.name, sleeping: sleeping, plan: plan, lineMatters: facts.workingLineMatters)
-                let speaks = works || needsYou || plan?.isShownLive == true
+                let waking = !works && !needsYou && store.isWakingUp(bot, now: now)
+                let line = ChatStanding(facts).status(of: bot.name, sleeping: sleeping, plan: plan, lineMatters: facts.workingLineMatters, waking: waking)
+                let speaks = works || needsYou || waking || plan?.isShownLive == true
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if waking && !works && !needsYou && plan?.isShownLive != true {
+                        if reduceMotion {
+                            Image(systemName: "clock").font(.system(size: 10)).foregroundStyle(AppColor.secondaryText).accessibilityHidden(true)
+                        } else {
+                            ProgressView().controlSize(.mini).accessibilityHidden(true)
+                        }
+                    }
                     // One line, so that the stand keeps its height; the whole sentence is in the tooltip.
                     Text(verbatim: line).font(.system(size: 12)).foregroundStyle(speaks ? AppColor.text : AppColor.secondaryText)
                         .lineLimit(1).truncationMode(.tail)

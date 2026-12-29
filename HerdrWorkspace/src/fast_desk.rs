@@ -3540,6 +3540,10 @@ pub(crate) fn steer_accepted(history: &History, task: i64) {
     }
 }
 
+/// Upper bound (ms) for exposing `waking: true` after a message becomes non-cancellable
+/// without Core observing `working` or a reply arriving, so a stale task never stays stuck.
+pub(crate) const WAKING_TIMEOUT_MS: i64 = 120_000;
+
 pub(crate) fn statuses(
     db: &Connection,
     task: Option<i64>,
@@ -3552,8 +3556,14 @@ pub(crate) const TASK_STATUSES: &str =
     "SELECT s.bot,s.client_id,s.task,s.revision,s.state,s.ack,j.state,
             (SELECT a.launch_key FROM session_active_task a CROSS JOIN journal l ON l.launch_key=a.launch_key
              WHERE +l.core_id=j.core_id AND l.address=j.address AND l.created_ms=j.created_ms
-             AND a.task_id=coalesce((SELECT lead FROM person_turn_members WHERE task=j.id),j.id)),s.observed_launch
-         FROM task_status s JOIN journal j ON j.id=s.task";
+             AND a.task_id=coalesce((SELECT lead FROM person_turn_members WHERE task=j.id),j.id)),
+            s.observed_launch,
+            p.state,
+            coalesce(p.effects_started,0),
+            coalesce(p.finished_ms,p.dispatch_ms,p.claimed_at_ms,j.at_ms)
+         FROM task_status s
+         JOIN journal j ON j.id=s.task
+         LEFT JOIN person_pending p ON p.task=s.task";
 
 fn project(
     db: &Connection,
@@ -3561,8 +3571,17 @@ fn project(
     drafts: Option<&Drafts>,
     approvals: Option<&crate::approvals::Desk>,
 ) -> rusqlite::Result<Vec<Value>> {
-    let mut sql = String::from(
-        TASK_STATUSES);
+    project_at(db, task, drafts, approvals, now())
+}
+
+fn project_at(
+    db: &Connection,
+    task: Option<i64>,
+    drafts: Option<&Drafts>,
+    approvals: Option<&crate::approvals::Desk>,
+    now_ms: i64,
+) -> rusqlite::Result<Vec<Value>> {
+    let mut sql = String::from(TASK_STATUSES);
     if task.is_some() {
         sql.push_str(" WHERE s.task=?1");
     }
@@ -3574,6 +3593,14 @@ fn project(
         let ack: Option<String> = row.get(5)?;
         let delivery: String = row.get(6)?;
         let launch: Option<String> = row.get(7)?;
+        let pending_state: Option<String> = row.get(9)?;
+        let effects_started: i64 = row.get(10)?;
+        let delivered_at_ms: i64 = row.get(11)?;
+        if delivery == "not_sent"
+            || matches!(pending_state.as_deref(), Some("failed" | "cancelled"))
+        {
+            continue;
+        }
         if let (Some(key), Some(drafts)) = (&launch, drafts)
             && drafts
                 .preview(key)
@@ -3600,6 +3627,18 @@ fn project(
             }
             _ => ("received", "Message received."),
         };
+        let is_pending_cancellable = delivery == "pending"
+            && pending_state.as_deref().unwrap_or("pending") == "pending"
+            && effects_started == 0;
+        let is_delivered_non_cancellable = delivery == "sent"
+            || matches!(pending_state.as_deref(), Some("delivering" | "delivered"))
+            || effects_started != 0;
+        let delivered_ms = is_delivered_non_cancellable
+            .then_some(delivered_at_ms)
+            .filter(|&ms| ms > 0);
+        let waking = state == "received"
+            && is_delivered_non_cancellable
+            && delivered_ms.is_some_and(|ms| now_ms.saturating_sub(ms) < WAKING_TIMEOUT_MS);
         let line = match (&ack, state) {
             (Some(a), "received") => a.clone(),
             (Some(a), _) => format!("{a} {text}"),
@@ -3608,7 +3647,9 @@ fn project(
         result.push(
             json!({"bot":row.get::<_,String>(0)?,"client_id":row.get::<_,String>(1)?,
             "task_id":row.get::<_,i64>(2)?,"revision":row.get::<_,String>(3)?,
-            "state":state,"text":line,"final":false,"model_ack":ack.is_some()}),
+            "state":state,"text":line,"final":false,"model_ack":ack.is_some(),
+            "delivery":delivery,"cancellable":is_pending_cancellable,
+            "waking":waking,"delivered_ms":delivered_ms}),
         );
     }
     Ok(result)
@@ -5122,6 +5163,57 @@ mod status_tests {
         assert!(project(&db, None, Some(&drafts), None).unwrap().is_empty());
         assert_eq!(crate::history::unanswered_user_questions(&db, &key).unwrap()[0].id, task);
         assert_eq!(current(&h)[0]["model_ack"], false);
+    }
+
+    #[test]
+    fn waking_status_tracks_queued_to_delivered_working_timeout_and_cancel() {
+        let (_dir, h, s) = fixture(false);
+        let t0 = 1_700_000_000_000_i64;
+        {
+            let db = h.db().unwrap();
+            db.execute("UPDATE journal SET at_ms=?2 WHERE id=?1", params![s.task, t0]).unwrap();
+        }
+        // Still pending/cancellable: not waking.
+        let pending = project_at(&h.reader().unwrap(), Some(s.task), None, None, t0 + 1_000).unwrap();
+        assert_eq!(pending[0]["delivery"], "pending");
+        assert_eq!(pending[0]["cancellable"], true);
+        assert_eq!(pending[0]["waking"], false);
+        assert!(pending[0]["delivered_ms"].is_null());
+
+        // Delivered (non-cancellable) before working observed: waking == true.
+        {
+            let db = h.db().unwrap();
+            db.execute("UPDATE journal SET state='sent' WHERE id=?1", [s.task]).unwrap();
+        }
+        let waking = project_at(&h.reader().unwrap(), Some(s.task), None, None, t0 + 2_000).unwrap();
+        assert_eq!(waking[0]["delivery"], "sent");
+        assert_eq!(waking[0]["cancellable"], false);
+        assert_eq!(waking[0]["waking"], true);
+        assert_eq!(waking[0]["delivered_ms"], t0);
+
+        // Past timeout bound: never stuck on waking.
+        let expired = project_at(
+            &h.reader().unwrap(),
+            Some(s.task),
+            None,
+            None,
+            t0 + WAKING_TIMEOUT_MS,
+        )
+        .unwrap();
+        assert_eq!(expired[0]["waking"], false);
+
+        // Working observed: waking == false.
+        observed_start(&h, s.task);
+        let working = project_at(&h.reader().unwrap(), Some(s.task), None, None, t0 + 3_000).unwrap();
+        assert_eq!(working[0]["state"], "working");
+        assert_eq!(working[0]["waking"], false);
+
+        // Failed/not_sent: removed/omitted cleanly.
+        {
+            let db = h.db().unwrap();
+            db.execute("UPDATE journal SET state='not_sent' WHERE id=?1", [s.task]).unwrap();
+        }
+        assert!(project_at(&h.reader().unwrap(), Some(s.task), None, None, t0 + 4_000).unwrap().is_empty());
     }
 
     #[tokio::test]

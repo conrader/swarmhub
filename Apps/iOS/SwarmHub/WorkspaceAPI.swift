@@ -805,6 +805,38 @@ struct Workspace: Decodable, Sendable, Equatable {
     /// The AI accounts' usage limits and the server's load, from a workspace that sends them.
     var aiQuota: [AIQuota]? = nil
     var serverLoad: ServerLoadSnapshot? = nil
+    /// Active non-final task receipts from the server (optional for older servers).
+    var taskStatuses: [TaskStatus]? = nil
+
+    struct TaskStatus: Decodable, Sendable, Equatable {
+        let bot: String
+        let clientId: String
+        let taskId: Int
+        let revision: String
+        let state: String
+        let text: String
+        let final: Bool
+        var delivery: String? = nil
+        var cancellable: Bool? = nil
+        var waking: Bool? = nil
+        var deliveredMs: Int64? = nil
+
+        /// True when the server reports this task as delivered (non-cancellable) and awaiting turn start.
+        func isWaking(at now: Date, timeout: TimeInterval = ChatStandLine.wakingTimeout) -> Bool {
+            guard !final, state == "received" else { return false }
+            let active: Bool
+            if let waking {
+                active = waking
+            } else {
+                active = delivery == "sent" && cancellable != true
+            }
+            guard active else { return false }
+            if let deliveredMs, deliveredMs > 0 {
+                return now.timeIntervalSince1970 * 1000 - Double(deliveredMs) < timeout * 1000
+            }
+            return true
+        }
+    }
 
     /// Without the readings that change at every poll (`ServerStatus` keeps those): two polls of an idle server are equal.
     var withoutReadings: Workspace {

@@ -2234,6 +2234,29 @@ extension ChatFixture {
     let plan = TurnPlan(intro: "Moving the models", steps: [TodoStep(title: "Move", status: .inProgress)])
     #expect(line(.working, plan: plan).text == "Moving the models")
     #expect(line(.needsYou, plan: plan).text == "Apex waits for you", "a need comes before the plan")
+    #expect(ChatStandLine.make(name: "Apex", place: .resting, sleeping: false, waking: true, locale: "en")
+        == ChatStandLine(text: "Waking up…", speaks: true, since: nil, waking: true))
+    #expect(ChatStandLine.make(name: "Apex", place: .resting, sleeping: false, waking: true, locale: "pl").text == "Budzi się…")
+    #expect(ChatStandLine.make(name: "Apex", place: .working, sleeping: false, waking: true, locale: "en").text == "Working")
+
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+    let pendingStatus = Workspace.TaskStatus(bot: "a", clientId: "c1", taskId: 10, revision: "r1", state: "received", text: "Message received.", final: false, delivery: "pending", cancellable: true, waking: false, deliveredMs: nil)
+    let wakingStatus = Workspace.TaskStatus(bot: "a", clientId: "c1", taskId: 10, revision: "r1", state: "received", text: "Message received.", final: false, delivery: "sent", cancellable: false, waking: true, deliveredMs: nowMs)
+    let queuedLine = ChatLine(id: "u1", role: .person, text: "hi", atMs: nowMs, pending: false, delivery: .queued, journalID: 10)
+    let deliveredLine = ChatLine(id: "u2", role: .person, text: "hi", atMs: nowMs, pending: false, delivery: .accepted, journalID: 10)
+    let replyLine = ChatLine(id: "b1", role: .bot, text: "ok", atMs: nowMs + 1000, journalID: 11)
+    let failedLine = ChatLine(id: "u3", role: .person, text: "hi", atMs: nowMs, pending: false, delivery: .failed("err"), journalID: 10)
+
+    #expect(!ChatStandLine.isWakingUp(botID: "a", place: .resting, stopping: false, taskStatuses: [pendingStatus], lines: [queuedLine], now: now.addingTimeInterval(2)))
+    #expect(ChatStandLine.isWakingUp(botID: "a", place: .resting, stopping: false, taskStatuses: [wakingStatus], lines: [deliveredLine], now: now.addingTimeInterval(5)))
+    #expect(!ChatStandLine.isWakingUp(botID: "other", place: .resting, stopping: false, taskStatuses: [wakingStatus], lines: [], now: now.addingTimeInterval(5)))
+    #expect(!ChatStandLine.isWakingUp(botID: "a", place: .resting, stopping: false, taskStatuses: [wakingStatus], lines: [deliveredLine], now: now.addingTimeInterval(ChatStandLine.wakingTimeout + 1)))
+    #expect(!ChatStandLine.isWakingUp(botID: "a", place: .resting, stopping: true, taskStatuses: [wakingStatus], lines: [deliveredLine], now: now.addingTimeInterval(2)))
+    #expect(!ChatStandLine.isWakingUp(botID: "a", place: .resting, stopping: false, taskStatuses: nil, lines: [deliveredLine, replyLine], now: now.addingTimeInterval(2)))
+    #expect(!ChatStandLine.isWakingUp(botID: "a", place: .resting, stopping: false, taskStatuses: nil, lines: [failedLine], now: now.addingTimeInterval(2)))
+    #expect(ChatStandLine.isWakingUp(botID: "a", place: .resting, stopping: false, taskStatuses: nil, lines: [deliveredLine], now: now.addingTimeInterval(5)))
+    #expect(!ChatStandLine.isWakingUp(botID: "a", place: .resting, stopping: false, taskStatuses: nil, lines: [deliveredLine], now: now.addingTimeInterval(ChatStandLine.wakingTimeout + 1)))
 }
 
 @Test func theServersReadingsAreTakenOutOfTheWorkspace() throws {
