@@ -595,7 +595,9 @@ impl HolderBackend {
                 })
             }
             LaunchSource::Review(template, program, task) => {
-                crate::person_profile::validate_prompt(task)?;
+                if let Some(task) = task {
+                    crate::person_profile::validate_prompt(task)?;
+                }
                 let (argv, publisher) = program.checked_argv()?;
                 let Some((prog, rest)) = argv.split_first() else {
                     return Err(Failure::Input("Review program argv was empty."));
@@ -606,7 +608,7 @@ impl HolderBackend {
                     template: template.clone(),
                     program: prog.clone(),
                     args: rest.to_vec(),
-                    task: Some(task.clone()),
+                    task: task.clone(),
                     extra_labels: labels,
                     extra_env: BTreeMap::new(),
                     publisher_override: Some(publisher.to_owned()),
@@ -822,7 +824,12 @@ impl HolderBackend {
             spool_max_bytes: None,
         };
         let mut client = self.connect_writer().await?;
-        let resp = client.spawn(&req).await.map_err(map_client_error)?;
+        let resp = client.spawn(&req).await.map_err(|error| match error {
+            // The holder was there and may have taken the request, so the session can run although its answer was
+            // lost. `Unreachable` would start a second one in Core, or report that nothing was started.
+            ClientError::Io(_) => Failure::Uncertain,
+            error => map_client_error(error),
+        })?;
 
         self.registry.write().await.upsert(resp.session.clone());
         self.persist_launch(&resp.session)?;

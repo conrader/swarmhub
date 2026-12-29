@@ -23,6 +23,8 @@ use tokio::{
 
 const OLD: &str = "swarmhub-antigravity";
 const NEW: &str = "swarmhub-claude";
+/// Its command is this test program, because a review starts only the workspace's own wrapper.
+const CODEX: &str = "codex";
 const TEXT: &str = "Please check the build of the sample project.";
 /// A dialog Core reports as an idle session.
 const DIALOG: &str = "● Done.\n\n────────────────\n  Teach auto mode about your environment?\n\n  ❯ 1. Yes\n    2. Not now\n";
@@ -90,7 +92,9 @@ fn core(
                             "terminal.send","terminal.interrupt","terminal.kill","terminal.keys","terminal.put"]})),
                         "templates.list" => Ok(json!({"templates":[
                             {"name":OLD,"description":"test","command":"/usr/bin/swarmhub-herdr run-antigravity"},
-                            {"name":NEW,"description":"test","command":"/usr/bin/swarmhub-herdr run-claude"}]})),
+                            {"name":NEW,"description":"test","command":"/usr/bin/swarmhub-herdr run-claude"},
+                            {"name":CODEX,"description":"test","command":format!("{} run-codex",
+                                std::env::current_exe().unwrap().canonicalize().unwrap().display())}]})),
                         "terminal.list" => Ok(json!({"terminals": terminals.lock().unwrap().clone()})),
                         "terminal.get" => {
                             let list = terminals.lock().unwrap();
@@ -108,9 +112,14 @@ fn core(
                         }
                         "terminal.run" => {
                             let mut list = terminals.lock().unwrap();
+                            // A review runs a program of its own. Only its label has the template.
+                            let template = match params["labels"]["swarmhub.review-template"].is_null() {
+                                true => params["argv"][0].clone(),
+                                false => Value::Null,
+                            };
                             let started = json!({
                                 "address": format!("t{}", list.len() + 11), "created_ms": now(),
-                                "name": params["name"], "state": "live", "template": params["argv"][0],
+                                "name": params["name"], "state": "live", "template": template,
                                 "turn": 0, "labels": params["labels"],
                                 "status": {"state": "idle", "app": "claude", "msg": ""}
                             });
@@ -1325,12 +1334,17 @@ async fn helpers_in_the_holder_are_listed_and_kept_without_core() {
     assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
 }
 
+/// Sessions of the structured programs run `sleep` in this holder. A review still starts its own program.
+async fn keep_running(holder: &HolderBackend) {
+    for template in [OLD, CODEX] {
+        holder.register_template_command(template, vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]).await;
+    }
+}
+
 impl Desk {
-    /// The next sessions of the old program run `sleep`, and their wrapper listens where the old session's did.
+    /// The next sessions of the structured programs run `sleep`, and their wrapper listens where the old session's did.
     async fn next_sessions_publish(&mut self) {
-        self.holder.as_ref().unwrap()
-            .register_template_command(OLD, vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()])
-            .await;
+        keep_running(self.holder.as_ref().unwrap()).await;
         let (history, endpoint) = (self.history.clone(), self.endpoint.clone().unwrap());
         self.tasks.push(tokio::spawn(async move {
             loop {
@@ -1427,12 +1441,14 @@ async fn a_bot_that_may_fall_back_to_core_still_asks_it_for_each_launch() {
 }
 
 impl Desk {
-    /// Easy helpers run the program of "Worker", so they speak its transport. Medium ones run another program.
+    /// Easy helpers run the program of "Worker", medium ones Claude, which has no structured transport, and hard ones
+    /// Codex, as reviews do.
     fn helper_policy(&self) {
         let policy = json!({"max_running": 3, "difficulties": {
             "easy": {"template": OLD, "model": "gemini-test"},
             "medium": {"template": NEW, "model": "sonnet"},
-        }});
+            "hard": {"template": CODEX, "model": "gpt-5.4"},
+        }, "review": {"template": CODEX, "model": "gpt-5.4"}});
         std::fs::write(self.history.file().with_file_name("helper-policy.json"), policy.to_string()).unwrap();
     }
 
@@ -1452,6 +1468,90 @@ impl Desk {
             chain_review: None,
         };
         crate::helpers::fixture::act(&self.w, &self.old_key, start).await
+    }
+
+    async fn start_review(&self, name: &str) -> Result<String, String> {
+        let checkout = self.endpoint.as_ref().unwrap().parent().unwrap();
+        let start = crate::helpers::Action::Start {
+            difficulty: "easy".into(),
+            name: Some(name.into()),
+            task: "main".into(),
+            cwd: Some(checkout.to_str().unwrap().into()),
+            review: true,
+            diff: Some("diff --git a/x b/x\n+one line\n".into()),
+            fingerprint: Some("head=abc123".into()),
+            worktree: None,
+            after: None,
+            chain_review: None,
+        };
+        crate::helpers::fixture::act(&self.w, &self.old_key, start).await
+    }
+
+    /// Core has listed no session and all templates, and is gone from now on. Counts the calls it still gets.
+    async fn core_goes_away(&mut self) -> Arc<AtomicUsize> {
+        watch_at(&self.w, &mut Seen::default(), later()).await;
+        self.w.templates().await.unwrap();
+        self.without_core()
+    }
+
+    fn transport(&self, key: &str) -> Option<Protocol> {
+        structured::pinned(&self.history.db().unwrap(), key).unwrap()
+    }
+
+    fn review_folders(&self) -> usize {
+        std::fs::read_dir(crate::helpers::cli::reviews_dir(self.history.file())).map(|all| all.count()).unwrap_or(0)
+    }
+
+    /// The holder takes the next start, but its answer is lost. With `gone` it answers nothing after that.
+    async fn lose_the_next_start(&mut self, gone: bool) {
+        let dir = self.endpoint.as_ref().unwrap().parent().unwrap().to_owned();
+        let (front, back) = (dir.join("lossy.sock"), dir.join("h.sock"));
+        let listener = bind_private_socket(&front).unwrap();
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.tasks.push(tokio::spawn(async move {
+            while let Ok((near, _)) = listener.accept().await {
+                if gone && lost.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let (from_holder, mut to_holder) =
+                    tokio::net::UnixStream::connect(&back).await.unwrap().into_split();
+                let (from_workspace, mut to_workspace) = near.into_split();
+                let lost = lost.clone();
+                tokio::spawn(async move {
+                    let mut requests = BufReader::new(from_workspace).lines();
+                    let mut answers = BufReader::new(from_holder).lines();
+                    while let Ok(Some(request)) = requests.next_line().await {
+                        to_holder.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+                        let Ok(Some(answer)) = answers.next_line().await else { return };
+                        if request.contains("session.spawn") && !lost.swap(true, Ordering::SeqCst) {
+                            return;
+                        }
+                        let _ = to_workspace.write_all(format!("{answer}\n").as_bytes()).await;
+                    }
+                });
+            }
+        }));
+        let holder = HolderBackend::new(front, 1, "ws-stale", Some(self.history.clone()));
+        keep_running(&holder).await;
+        set_holder_for_test(&self.history, holder);
+    }
+
+    /// The live sessions of a launch, as the holder itself lists them.
+    async fn left_in_holder(&self, key: &str) -> Vec<Terminal> {
+        let mut sessions = self.holder.as_ref().unwrap().list().await.unwrap();
+        sessions.retain(|session| session.launch_key() == Some(key) && session.require_live().is_ok());
+        sessions
+    }
+
+    /// The launch and the name of the chained review of `coder`, once it has one, and the state of the chain.
+    fn chained(&self, coder: i64) -> (Option<i64>, Option<String>, String) {
+        self.history.db().unwrap()
+            .query_row(
+                "SELECT review_launch,review_name,state FROM helper_review_chains WHERE source_launch=?1",
+                [coder],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
     }
 
     /// The launch key and the delivery state of a helper, and whether its session was recorded in the holder.
@@ -1552,7 +1652,7 @@ async fn a_failed_start_of_a_direct_helper_neither_falls_back_to_core_nor_makes_
 }
 
 #[tokio::test]
-async fn a_helper_with_another_program_than_its_pinned_parent_still_starts_in_core() {
+async fn a_helper_without_a_structured_transport_still_starts_in_core() {
     let d = desk(Wrapper::Accepts, true).await;
     d.helper_policy();
     watch_at(&d.w, &mut Seen::default(), later()).await;
@@ -1572,4 +1672,235 @@ async fn a_helper_with_another_program_than_its_pinned_parent_still_starts_in_co
     }
     assert!(d.phases().is_empty(), "its task is typed");
     assert!(crate::core_rest::of(&d.history).is_none(), "Core has a session now");
+}
+
+#[tokio::test]
+async fn a_helper_of_another_provider_than_its_pinned_parent_runs_without_core() {
+    use crate::helpers::{Action, fixture::act};
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.helper_policy();
+    d.next_sessions_publish().await;
+    let calls = d.core_goes_away().await;
+
+    let started = d.start_helper("hard", "codex").await.unwrap();
+    assert!(started.starts_with("Started helper"), "{started}");
+    let (key, state, in_holder) = d.helper_launch("codex");
+    assert_eq!((state.as_str(), in_holder), ("sent", true));
+    assert_eq!(d.transport(&d.old_key), Some(Protocol::Acp));
+    assert_eq!(d.transport(&key), Some(Protocol::Codex), "it speaks its own transport, not its parent's");
+    let session = d.w.launched_session(&key).await.unwrap().unwrap();
+    assert!(session.is_holder());
+    assert_eq!(session.template.as_deref(), Some(CODEX));
+    d.assert_core_rests();
+
+    let sent = act(&d.w, &d.old_key, Action::Send { name: "codex".into(), text: "And the tests?".into() }).await.unwrap();
+    assert!(sent.starts_with("Sent to"), "{sent}");
+    assert_eq!(d.phases(), ["acknowledged", "acknowledged"]);
+    // Its frames come from the holder. There is no screen to ask Core for.
+    let read = act(&d.w, &d.old_key, Action::Read { name: "codex".into(), lines: Some(10) }).await;
+    assert!(read.is_ok(), "{read:?}");
+    crate::helpers::stop_answered(&d.w).await;
+    let stopped = act(&d.w, &d.old_key, Action::Stop { name: "codex".into() }).await.unwrap();
+    assert!(stopped.starts_with("Stopped"), "{stopped}");
+    assert!(d.left_in_holder(&key).await.is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn an_antigravity_helper_of_a_pinned_codex_bot_runs_without_core() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.history.db().unwrap()
+        .execute(
+            "UPDATE structured_launches SET turn_transport=?2 WHERE launch_key=?1",
+            params![d.old_key, Protocol::Codex.name()],
+        )
+        .unwrap();
+    d.helper_policy();
+    d.next_sessions_publish().await;
+    let calls = d.core_goes_away().await;
+
+    let started = d.start_helper("easy", "agy").await.unwrap();
+    assert!(started.starts_with("Started helper"), "{started}");
+    let (key, state, in_holder) = d.helper_launch("agy");
+    assert_eq!((state.as_str(), in_holder), ("sent", true));
+    assert_eq!(d.transport(&key), Some(Protocol::Acp));
+    assert_eq!(d.left_in_holder(&key).await.len(), 1);
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_codex_review_of_a_pinned_bot_starts_without_core() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.helper_policy();
+    d.next_sessions_publish().await;
+    let calls = d.core_goes_away().await;
+
+    let started = d.start_review("review").await.unwrap();
+    assert!(started.starts_with("Started helper"), "{started}");
+    let (key, state, in_holder) = d.helper_launch("review");
+    assert_eq!((state.as_str(), in_holder), ("sent", true));
+    assert_eq!(d.transport(&key), Some(Protocol::Codex));
+    assert_eq!(d.phases(), ["acknowledged"], "the brief goes over the transport, once");
+    // The launch keeps the marks that make its wrapper start read-only, in the folder with the masked diff.
+    assert_eq!(
+        crate::codex_agent::launch_role(d.history.file(), &key),
+        crate::codex_agent::LaunchRole::ReviewHelper
+    );
+    assert_eq!(d.review_folders(), 1);
+    assert!(d.terminals.lock().unwrap().is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_review_that_does_not_get_its_brief_is_ended_and_leaves_no_diff() {
+    let mut d = desk(Wrapper::Refuses, true).await;
+    d.helper_policy();
+    d.next_sessions_publish().await;
+    let calls = d.core_goes_away().await;
+
+    let refused = d.start_review("review").await.unwrap_err();
+    assert!(refused.starts_with("The helper could not be started"), "{refused}");
+    let (key, state, _) = d.helper_launch("review");
+    assert_eq!(state, "not_sent");
+    assert!(d.left_in_holder(&key).await.is_empty());
+    assert_eq!(d.review_folders(), 0);
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_review_of_a_bot_that_may_fall_back_to_core_is_not_typed_there() {
+    let mut d = desk(Wrapper::Accepts, false).await;
+    d.helper_policy();
+    d.next_sessions_publish().await;
+    // The parent is looked up twice. Then the holder is gone.
+    d.relay_holder(&[false, false, true]);
+
+    let started = d.start_review("review").await.unwrap();
+    assert!(started.starts_with("Started helper"), "{started}");
+    let (key, state, in_holder) = d.helper_launch("review");
+    assert_eq!((state.as_str(), in_holder), ("sent", false));
+    assert_eq!(d.transport(&key), Some(Protocol::Codex));
+    {
+        let terminals = d.terminals.lock().unwrap();
+        assert_eq!(terminals.len(), 1);
+        assert_eq!(terminals[0]["labels"]["swarmhub.review-template"], CODEX);
+    }
+    assert!(d.sends.lock().unwrap().is_empty(), "its brief goes over the transport only");
+    assert_eq!(d.phases(), ["acknowledged"]);
+}
+
+#[tokio::test]
+async fn a_chained_review_of_a_pinned_bot_starts_without_core() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.helper_policy();
+    d.next_sessions_publish().await;
+    let calls = d.core_goes_away().await;
+    let root = d.endpoint.as_ref().unwrap().parent().unwrap();
+    let (coder, checkout) =
+        crate::helpers::fixture::coder_to_review(&d.history, &d.bot.id, &d.old_key, OLD, root);
+
+    let agents = d.w.agents().await.unwrap();
+    crate::helpers::spawn_chained_reviews(&d.w, "core", &agents).await;
+    // A chain that has its review is not started again.
+    crate::helpers::spawn_chained_reviews(&d.w, "core", &agents).await;
+
+    let (review, name, state) = d.chained(coder);
+    assert_eq!(state, "running");
+    assert!(review.is_some());
+    let (key, state, in_holder) = d.helper_launch(&name.unwrap());
+    assert_eq!((state.as_str(), in_holder), ("sent", true));
+    assert_eq!(d.transport(&key), Some(Protocol::Codex));
+    assert_eq!(d.phases(), ["acknowledged"]);
+    assert_eq!(
+        crate::codex_agent::launch_role(d.history.file(), &key),
+        crate::codex_agent::LaunchRole::ReviewHelper
+    );
+    assert!(checkout.join("change").is_file(), "the reviewed worktree stays");
+    assert!(d.terminals.lock().unwrap().is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_chained_review_that_the_holder_cannot_start_is_reported_once_without_core() {
+    use crate::bots::helper_followups::{check, pending};
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.helper_policy();
+    let calls = d.core_goes_away().await;
+    let root = d.endpoint.as_ref().unwrap().parent().unwrap();
+    let (coder, _) = crate::helpers::fixture::coder_to_review(&d.history, &d.bot.id, &d.old_key, OLD, root);
+    d.without_holder();
+
+    crate::helpers::spawn_chained_reviews(&d.w, "core", &[]).await;
+    let (review, name, _) = d.chained(coder);
+    assert!(review.is_some());
+    let (_, state, in_holder) = d.helper_launch(&name.unwrap());
+    assert_eq!((state.as_str(), in_holder), ("not_sent", false));
+    assert!(d.terminals.lock().unwrap().is_empty());
+
+    for _ in 0..2 {
+        let left = pending(&d.history).unwrap();
+        check(&d.history, "core", &[], left).unwrap();
+    }
+    let told: Vec<String> = d.history.db().unwrap()
+        .prepare("SELECT text FROM bot_outbox WHERE bot=?1").unwrap()
+        .query_map([&d.bot.id], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("Merge if PASS"), "{told:?}");
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_helper_whose_start_was_not_answered_is_found_in_the_holder_and_ended() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.helper_policy();
+    let calls = d.core_goes_away().await;
+    d.lose_the_next_start(false).await;
+
+    let failed = d.start_helper("hard", "sub").await.unwrap_err();
+    assert!(failed.starts_with("The helper could not be started"), "{failed}");
+    let (key, state, _) = d.helper_launch("sub");
+    assert_eq!(state, "not_sent");
+    assert!(d.left_in_holder(&key).await.is_empty(), "no session without a task is left");
+    assert!(d.terminals.lock().unwrap().is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_helper_that_may_run_is_not_reported_as_not_started() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.helper_policy();
+    let calls = d.core_goes_away().await;
+    d.lose_the_next_start(true).await;
+
+    let failed = d.start_helper("hard", "sub").await.unwrap_err();
+    assert_eq!(failed, "The session holder did not confirm the start.");
+    let (key, state, _) = d.helper_launch("sub");
+    assert_eq!(state, "unconfirmed", "the sweep still has to look for it");
+    let left = d.left_in_holder(&key).await;
+    assert_eq!(left.len(), 1, "it runs");
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+    d.holder.as_ref().unwrap().end_session(&left[0]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_start_that_the_holder_did_not_answer_is_not_repeated_in_core() {
+    let mut d = desk(Wrapper::Accepts, false).await;
+    d.helper_policy();
+    d.lose_the_next_start(false).await;
+
+    d.start_helper("hard", "sub").await.unwrap_err();
+    let (key, state, _) = d.helper_launch("sub");
+    assert_eq!(state, "unconfirmed");
+    assert!(d.terminals.lock().unwrap().is_empty(), "Core got no second session of the same launch");
+    let left = d.left_in_holder(&key).await;
+    assert_eq!(left.len(), 1);
+    d.holder.as_ref().unwrap().end_session(&left[0]).await.unwrap();
 }

@@ -227,7 +227,8 @@ pub enum LaunchSource {
     Template(String, String),
     CodexHelper(String, String),
     /// A pinned private review wrapper executable for any verified review provider (Codex, Antigravity, Claude).
-    Review(String, crate::helpers::ReviewProgram, String),
+    /// Without a task nothing is typed: the session gets it over its structured transport.
+    Review(String, crate::helpers::ReviewProgram, Option<String>),
     /// The template's program alone: nothing is typed (`warm`).
     Warm(String),
     FixtureWarm { template: String, core: String },
@@ -843,11 +844,13 @@ impl Core {
         let mut reviewed = None;
         let (template, task, line, fixture_core) = match source {
             LaunchSource::Review(template, program, task) => {
-                crate::person_profile::validate_prompt(&task)?;
-                if program.is_codex() {
-                    codex_task = Some(task);
-                } else {
-                    review_task = Some(task);
+                if let Some(task) = task {
+                    crate::person_profile::validate_prompt(&task)?;
+                    if program.is_codex() {
+                        codex_task = Some(task);
+                    } else {
+                        review_task = Some(task);
+                    }
                 }
                 review_program = Some(program);
                 (template, None, None, None)
@@ -995,6 +998,13 @@ impl Core {
             && (terminal.launch_key() != Some(env.key)
                 || terminal.template.as_deref() != Some(role.template.as_str())
                 || terminal.labels.get(REVIEWED_LABEL) != Some(&role.command_sha256))
+        {
+            return Err(Failure::Uncertain);
+        }
+        // A review that gets its task over a structured transport is checked here, as the typed ones are below.
+        if review_program.is_some() && codex_task.is_none() && review_task.is_none()
+            && (terminal.launch_key() != Some(env.key)
+                || terminal.template.as_deref() != Some(template.as_str()))
         {
             return Err(Failure::Uncertain);
         }
@@ -5846,7 +5856,7 @@ You can press ↑/↓ to navigate · space to toggle · esc to cancel when the d
                     LaunchSource::Review(
                         "swarmhub-antigravity".into(),
                         program,
-                        "Review the sanitized diff.".into(),
+                        Some("Review the sanitized diff.".into()),
                     ),
                     LaunchEnv {
                         key: "review-key-1",

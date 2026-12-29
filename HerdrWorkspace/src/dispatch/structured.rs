@@ -295,6 +295,10 @@ impl Protocol {
                 | (Self::Acp, Some(Builtin(ModelAgent::Antigravity)))
         )
     }
+    /// The protocol that a session of this program speaks, if it has one.
+    pub(crate) fn of(target: &crate::runtimes::ModelTarget) -> Option<Self> {
+        [Self::Codex, Self::Acp].into_iter().find(|protocol| protocol.fits(Some(target)))
+    }
     pub(crate) fn pin(self, db: &Connection, key: &str) -> rusqlite::Result<()> {
         db.execute(
             "INSERT INTO structured_launches(launch_key,turn_transport) VALUES(?1,?2)",
