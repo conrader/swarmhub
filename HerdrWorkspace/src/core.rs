@@ -1247,7 +1247,7 @@ impl Core {
                     }
                     Some(Err(_)) => false,
                 };
-                if settling {
+                if settling && Instant::now() < until {
                     sleep(Duration::from_millis(250)).await;
                     match self.agent(&terminal.address, terminal.created_ms).await {
                         Ok(current)
@@ -1270,13 +1270,16 @@ impl Core {
                 }
                 let result = match result {
                     Some(Ok(sent)) if sent.delivery.blocked_before_send => {
-                        // A window is open, so nothing was typed: a definite refusal, not a lost receipt.
-                        break WINDOW_OPEN;
+                        if sent.delivery.blocked_window.as_ref().is_some_and(BlockedWindow::is_window) {
+                            // A window is open, so nothing was typed: a definite refusal, not a lost receipt.
+                            break WINDOW_OPEN;
+                        }
+                        break "The helper terminal did not become ready.";
                     }
                     // A startup screen can swallow the paste. Look once more, as every other send does.
                     Some(Ok(sent)) => self.recover_send(terminal, task, task, sent, || false, |_| true).await,
                     Some(Err(error)) => Err(error),
-                    None => continue,
+                    None => break "The helper terminal did not become ready.",
                 };
                 terminal.first_message = match result {
                     Ok(delivery) if delivery.started == Some(false) => None,
