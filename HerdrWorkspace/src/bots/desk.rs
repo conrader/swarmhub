@@ -4694,6 +4694,9 @@ async fn deliver_trigger_steer(
             ))
         } else {
             transport.task = Some(record);
+            // The wrapper takes no steer that names no turn. The scope of the running turn was checked above, and
+            // `_turn` keeps SwarmHub from starting another one.
+            transport.reference = Some(crate::CURRENT_TURN.into());
             transport.steer(&current, &steer_text).await.map(|s| s.delivery)
         }
     } else if current.uses_opencode_api() {
@@ -13688,6 +13691,138 @@ Done — finished background check-in.\n\
         assert!(steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_no_chat).unwrap());
         assert!(!steer_matches_active_turn(&db, "core", "t5", 42, Some(&launch_key), inc_with_chat).unwrap());
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn trigger_steer_joins_the_running_turn_of_a_structured_codex_session() {
+        use crate::dispatch::structured::{self, Protocol, Wire};
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::mpsc;
+
+        struct TestWire(mpsc::Sender<serde_json::Value>, mpsc::Receiver<serde_json::Value>);
+        impl Wire for TestWire {
+            async fn send(&mut self, v: serde_json::Value) -> std::io::Result<()> {
+                self.0.send(v).await.map_err(std::io::Error::other)
+            }
+            async fn recv(&mut self) -> std::io::Result<serde_json::Value> {
+                self.1.recv().await.ok_or_else(|| std::io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+
+        let (scratch, history) = testing::journal(&["Comms"]);
+        let bot = testing::bot(&history, "Comms");
+        let key = testing::session(&history, "Comms", "t6");
+        let now_ms = crate::history::now();
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE bots SET noted_launch=?1 WHERE id=?2", params![&key, &bot.id])
+            .unwrap();
+        Protocol::Codex.pin(&history.db().unwrap(), &key).unwrap();
+        let raw = json!({
+            "address": "t6", "created_ms": 42, "name": bot.agent_name, "state": "live", "template": "fixture",
+            "turn": 1, "status": null, "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": &key}
+        });
+        let terminal: Terminal = serde_json::from_value(raw.clone()).unwrap();
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("core-steer-codex.sock");
+        let server = spawn_mock_error_core(
+            socket.clone(),
+            Arc::new(Mutex::new(vec![raw])),
+            Arc::new(Mutex::new(Vec::new())),
+            sends.clone(),
+        );
+        let w = test_workspace(&history, socket);
+        let (trigger, _) = crate::triggers::create(
+            &history.db().unwrap(),
+            &crate::triggers::CreateTrigger {
+                name: "Codex hook".into(),
+                owner_bot: "Comms".into(),
+                source_kind: "webhook".into(),
+                config_json: r#"{"steer":true}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            now_ms,
+        )
+        .unwrap()
+        .unwrap();
+        let fire = |at: i64, dedupe: &str, summary: &str| {
+            testing::at(&history, at, &Settings::default(), |ctx| {
+                crate::triggers::fire_event(
+                    ctx,
+                    trigger.id,
+                    dedupe,
+                    "normal",
+                    summary,
+                    &json!({"chatId": "codex@g.us", "quiet": true}),
+                )
+            })
+            .unwrap();
+            let mut ready = ready_outbox_at(&history.db().unwrap(), at + 1);
+            assert_eq!(ready.len(), 1);
+            ready.remove(0)
+        };
+
+        let (out, mut frames) = mpsc::channel(8);
+        let (replies, input) = mpsc::channel(8);
+        let provider = structured::serve(TestWire(out, input), Protocol::Codex, history.file(), &key, "root");
+        let desk = async {
+            structured::bind(&history, &terminal, &key).await.unwrap();
+            let first = fire(now_ms, "codex-1", "First event");
+            let start = async {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame["method"], "turn/start");
+                replies.send(json!({"id": frame["id"], "result": {"turn": {"id": "t"}}})).await.unwrap();
+                replies
+                    .send(json!({"method": "turn/started", "params": {"threadId": "root", "turn": {"id": "t"}}}))
+                    .await
+                    .unwrap();
+            };
+            let (outcome, ()) = tokio::join!(deliver(&w, &first), start);
+            assert!(matches!(outcome, Outcome::Typed), "{outcome:?}");
+
+            let second = fire(now_ms + 10, "codex-2", "Second event");
+            assert!(second.trigger_steer);
+            let accept = async {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame["method"], "turn/steer");
+                assert_eq!(frame["params"]["expectedTurnId"], "t");
+                let text = frame["params"]["input"][0]["text"].as_str().unwrap();
+                assert!(text.contains("Second event"), "{text}");
+                replies.send(json!({"id": frame["id"], "result": {"turnId": "t"}})).await.unwrap();
+            };
+            // Without a reference the wrapper refuses the steer, and no frame ever comes.
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::join!(deliver(&w, &second), accept)
+            })
+            .await
+            .expect("the wrapper refused the trigger steer");
+            assert!(matches!(outcome, Outcome::Typed), "{outcome:?}");
+            let (state, receipt): (String, Option<String>) = history
+                .db()
+                .unwrap()
+                .query_row("SELECT state,delivery_receipt FROM bot_outbox WHERE id=?1", [second.id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!((state.as_str(), receipt.as_deref()), ("typed", Some("acknowledged")));
+            assert!(sends.lock().unwrap().is_empty(), "nothing is typed through Core");
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::select! {
+                exit = provider => panic!("the provider ended first: {:?}", exit.err()),
+                () = desk => {}
+            }
+        })
+        .await
+        .expect("the structured session did not answer");
         server.abort();
     }
 
