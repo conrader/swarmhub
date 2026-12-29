@@ -397,7 +397,7 @@ pub(crate) async fn stop_answered(w: &Workspace) {
     let Ok((agents, holder_listed)) = sessions(w).await else {
         return;
     };
-    let Ok(maybe_running) = with_unlisted(&w.history, &agents, holder_listed) else {
+    let Ok(maybe_running) = with_unlisted(&w.history, &core_id, &agents, holder_listed) else {
         return;
     };
     let answered = Policy::delays(w.history.file()).0;
@@ -472,9 +472,12 @@ async fn sessions(w: &Workspace) -> Result<(Vec<Terminal>, bool), Failure> {
 }
 
 /// `agents` for a check that takes a missing helper for an ended one. While the holder does not list its sessions,
-/// each helper launched there stands in as running: nothing shows that it ended.
+/// each unended helper launched there for `core_id` stands in as running: nothing shows that it ended.
+/// Historical helpers that were never sent, were closed in `session_metrics`, or already answered/stopped on their
+/// latest task are skipped so they are never synthesized as live.
 fn with_unlisted(
     history: &crate::history::History,
+    core_id: &str,
     agents: &[Terminal],
     holder_listed: bool,
 ) -> rusqlite::Result<Vec<Terminal>> {
@@ -484,12 +487,42 @@ fn with_unlisted(
     }
     let db = history.reader()?;
     let mut rows = db.prepare_cached(
-        "SELECT s.address,s.created_ms,s.launch_key FROM session_launches s
-         JOIN journal j ON j.launch_key=s.launch_key JOIN helpers h ON h.launch=j.id
-         WHERE s.backend='holder'",
+        "SELECT s.address,s.created_ms,s.launch_key
+         FROM session_launches s
+         JOIN journal j ON j.launch_key=s.launch_key
+         JOIN helpers h ON h.launch=j.id
+         WHERE s.backend='holder'
+           AND j.core_id=?1
+           AND j.state!='not_sent'
+           AND NOT EXISTS(
+               SELECT 1 FROM session_metrics m
+               WHERE m.kind='helper' AND m.ref=CAST(j.id AS TEXT) AND m.ended_ms IS NOT NULL
+           )
+           AND NOT EXISTS(
+               SELECT 1 FROM helper_replies r
+               WHERE r.reply_for=s.launch_key
+                 AND r.id>coalesce((
+                     SELECT max(id) FROM (
+                         SELECT id FROM journal WHERE id=j.id AND kind='task'
+                         UNION ALL
+                         SELECT max(id) FROM journal
+                         WHERE core_id=j.core_id AND address=s.address AND created_ms=s.created_ms AND kind='task'
+                     )
+                 ), j.id)
+                 AND r.boundary>=coalesce((
+                     SELECT max(id) FROM (
+                         SELECT id FROM journal WHERE id=j.id AND kind='task'
+                         UNION ALL
+                         SELECT max(id) FROM journal
+                         WHERE core_id=j.core_id AND address=s.address AND created_ms=s.created_ms AND kind='task'
+                     )
+                 ), j.id)
+           )",
     )?;
     let held = rows
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?, r.get::<_, String>(2)?)))?
+        .query_map([core_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?, r.get::<_, String>(2)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (address, created_ms, key) in held {
         if !all.iter().any(|agent| agent.launch_key() == Some(key.as_str())) {
@@ -1048,7 +1081,7 @@ async fn manage(
 ) -> Result<Reply, String> {
     let core_id = registered(w, &key).await?;
     let (agents, holder_listed) = sessions(w).await.map_err(explain)?;
-    let agents = with_unlisted(&w.history, &agents, holder_listed).map_err(|_| STORAGE)?;
+    let agents = with_unlisted(&w.history, &core_id, &agents, holder_listed).map_err(|_| STORAGE)?;
     let bot_agent = if matches!(action, Action::List | Action::Read { .. }) {
         let db = stored(w.history.db())?;
         match crate::bots::of_launch(&db, &key).map_err(|_| STORAGE)? {
@@ -2863,7 +2896,11 @@ async fn start(
         && candidate.require_live().is_ok())
         .ok_or_else(|| not_running(holder_listed, "The parent session ended before the helper could start."))?;
     check_fast_desk_waiting(w, pending)?;
-    let live: HashSet<&str> = agents
+    let parent_address = parent.address.clone();
+    // Include active unlisted holder helpers so concurrency and duplicate-name checks see them when the holder is down.
+    let live_agents =
+        with_unlisted(&w.history, &core_id, &agents, holder_listed).map_err(|_| STORAGE)?;
+    let live: HashSet<&str> = live_agents
         .iter()
         .filter(|agent| agent.require_live().is_ok())
         .filter_map(Terminal::launch_key)
@@ -2883,7 +2920,7 @@ async fn start(
             review_every_tool,
             core: &core_id,
             parent_key: &key,
-            parent_address: &parent.address,
+            parent_address: &parent_address,
             name: name.as_deref(),
             difficulty,
             template: &template.name,
@@ -2896,7 +2933,6 @@ async fn start(
         chain_review.as_deref(),
     ))??;
     drop(parent_turn);
-    let parent_address = parent.address.clone();
     let Admitted {
         record,
         key: helper_key,
@@ -3693,7 +3729,7 @@ pub(crate) async fn listing(
     let native_work = threads.iter().any(|c| c["state"] == "working");
     let (agents, holder_listed) =
         if (any || native_work) && current_core { sessions(w).await? } else { (Vec::new(), true) };
-    let agents = with_unlisted(&w.history, &agents, holder_listed).map_err(StoreError::from)?;
+    let agents = with_unlisted(&w.history, &core_id, &agents, holder_listed).map_err(StoreError::from)?;
     let owner = agents.iter().find(|agent| agent.state == "live" && agent.launch_key() == Some(key));
     let owner_live = owner.is_some();
     let owner_waits = owner.is_some_and(|agent| agent.status.as_ref().is_some_and(|status| status.state == "blocked"));
@@ -7252,5 +7288,152 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn with_unlisted_filters_historical_holder_helpers_and_counts_active_ones_for_start() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = crate::history::History::open_at(&scratch.path().join("workspace")).unwrap();
+        let now_ms = crate::history::now();
+        let parent_key = "11111111111111111111111111111111";
+
+        let insert_holder_helper =
+            |db: &rusqlite::Connection, key: &str, core_id: &str, addr: &str, created: u64, state: &str, name: &str| {
+                db.execute(
+                    "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                     VALUES(?1,?2,?3,?4,?5,'task',?6,'work',?7)",
+                    params![key, core_id, addr, created, name, state, now_ms],
+                )
+                .unwrap();
+                let launch = db.last_insert_rowid();
+                db.execute(
+                    "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                     VALUES(?1,?2,?3,'easy','claude','default')",
+                    params![launch, parent_key, name],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO session_launches(workspace_id,session_id,created_ms,backend,launch_key,address)
+                     VALUES('ws',?1,?2,'holder',?3,?1)",
+                    params![addr, created, key],
+                )
+                .unwrap();
+                launch
+            };
+
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES(?1,'core','t1',10,'parent','task','sent','root',?2)",
+                params![parent_key, now_ms],
+            )
+            .unwrap();
+
+            // 1. Active unended holder helper on current core -> MUST be included.
+            insert_holder_helper(&db, "active_key_000000000000000000001", "core", "h1", 101, "sent", "active-one");
+
+            // 2. Helper on a different core_id -> MUST be excluded.
+            insert_holder_helper(&db, "other_core_000000000000000000002", "other", "h2", 102, "sent", "other-core");
+
+            // 3. Helper whose launch was never sent -> MUST be excluded.
+            insert_holder_helper(&db, "not_sent_00000000000000000000003", "core", "h3", 103, "not_sent", "not-sent");
+
+            // 4. Helper closed in session_metrics -> MUST be excluded.
+            let closed_launch = insert_holder_helper(&db, "closed_key_000000000000000000004", "core", "h4", 104, "sent", "closed-one");
+            db.execute(
+                "INSERT INTO session_metrics(kind,\"ref\",bot,name,started_ms,ended_ms)
+                 VALUES('helper',?1,NULL,'closed-one',?2,?3)",
+                params![closed_launch.to_string(), now_ms - 10_000, now_ms - 1_000],
+            )
+            .unwrap();
+
+            // 5. Helper that already answered its latest task -> MUST be excluded.
+            insert_holder_helper(&db, "answered_key_0000000000000000005", "core", "h5", 105, "sent", "answered-one");
+            db.execute(
+                "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES('answered_key_0000000000000000005','core','h5',105,'answered-one','reply','received','done',?1)",
+                params![now_ms + 1],
+            )
+            .unwrap();
+
+            // 6. Helper salvaged as stopped/closed -> MUST be excluded.
+            insert_holder_helper(&db, "stopped_key_00000000000000000006", "core", "h6", 106, "sent", "stopped-one");
+            db.execute(
+                "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,detail,at_ms)
+                 VALUES('stopped_key_00000000000000000006','core','h6',106,'stopped-one','reply','received','salvage',?1,?2)",
+                params![STOPPED_SOURCE, now_ms + 2],
+            )
+            .unwrap();
+
+            // 7. Helper that answered its first task and received an unanswered follow-up -> MUST be included.
+            insert_holder_helper(&db, "followup_key_0000000000000000007", "core", "h7", 107, "sent", "followup-one");
+            db.execute(
+                "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES('followup_key_0000000000000000007','core','h7',107,'followup-one','reply','received','first',?1)",
+                params![now_ms + 3],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES('core','h7',107,'followup-one','task','sent','second',?1)",
+                params![now_ms + 4],
+            )
+            .unwrap();
+        }
+
+        let core_parent: Terminal = serde_json::from_value(serde_json::json!({
+            "address": "t1", "created_ms": 10, "name": "parent", "state": "live", "template": "claude",
+            "labels": { "swarmhub.launch": parent_key }
+        }))
+        .unwrap();
+
+        // When holder_listed is true, nothing is synthesized.
+        let listed = with_unlisted(&history, "core", &[core_parent.clone()], true).unwrap();
+        assert_eq!(listed.len(), 1);
+
+        // When holder_listed is false, only active-one and followup-one are synthesized alongside the Core parent.
+        let merged = with_unlisted(&history, "core", &[core_parent], false).unwrap();
+        let mut keys: Vec<&str> = merged.iter().filter_map(Terminal::launch_key).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                parent_key,
+                "active_key_000000000000000000001",
+                "followup_key_00000000000000000007",
+            ]
+        );
+
+        // Concurrency check (matching helpers::start) sees both active unlisted holder helpers and refuses a 3rd.
+        let policy = Policy::parse(br#"{"max_running": 2, "difficulties": {}}"#).unwrap();
+        let live: HashSet<&str> = merged
+            .iter()
+            .filter(|a| a.require_live().is_ok())
+            .filter_map(Terminal::launch_key)
+            .collect();
+        let mut db = history.db().unwrap();
+        let admitted = record::admit_with_options(
+            &mut db,
+            &policy,
+            &live,
+            &Wanted {
+                review_every_tool: false,
+                core: "core",
+                parent_key,
+                parent_address: "t1",
+                name: Some("third"),
+                difficulty: Difficulty::Easy,
+                template: "claude",
+                model: "default",
+                runtime: "{}",
+                task: "extra",
+                review_check: None,
+            },
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(admitted.is_err(), "concurrency cap must count active unlisted holder helpers");
     }
 }

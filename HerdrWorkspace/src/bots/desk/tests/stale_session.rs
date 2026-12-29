@@ -1092,6 +1092,101 @@ async fn a_background_turn_that_takes_no_note_is_stopped_for_a_waiting_person() 
 }
 
 #[tokio::test]
+async fn a_failed_held_interrupt_does_not_mark_turn_preempted_and_retries() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    let calls = d.without_core();
+    let (frames, checkin) = d.person_waits_behind_a_checkin(Protocol::Acp);
+    let good_endpoint: String = d
+        .history
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT endpoint FROM structured_launches WHERE launch_key=?1",
+            [&d.old_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let bad_endpoint = d.endpoint.as_ref().unwrap().with_file_name("guard-fail");
+    let failing = bind_private_socket(&bad_endpoint).unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen_attempts = attempts.clone();
+    d.tasks.push(tokio::spawn(async move {
+        while let Ok((stream, _)) = failing.accept().await {
+            seen_attempts.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    }));
+    d.history
+        .db()
+        .unwrap()
+        .execute(
+            "UPDATE structured_launches SET endpoint=?2 WHERE launch_key=?1",
+            params![d.old_key, bad_endpoint.to_str().unwrap()],
+        )
+        .unwrap();
+
+    use crate::bots::turn_guard::preempt_background_turn_if_working as preempt;
+    assert!(preempt(&d.w, "core", &d.old).await);
+    for _ in 0..100 {
+        if attempts.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(attempts.load(Ordering::SeqCst) >= 1, "expected failing interrupt attempt");
+    // Give stop_held_background_turn a moment to finish dropping its in-memory guard.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let marked: i64 = d
+        .history
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM bot_state WHERE key LIKE 'bg_preempted:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(marked, 0, "failed interrupt must not permanently mark turn preempted in SQLite");
+
+    // Restore a healthy endpoint and verify preemption retries and succeeds.
+    d.history
+        .db()
+        .unwrap()
+        .execute(
+            "UPDATE structured_launches SET endpoint=?2 WHERE launch_key=?1",
+            params![d.old_key, good_endpoint],
+        )
+        .unwrap();
+    assert!(preempt(&d.w, "core", &d.old).await, "preemption must retry after error");
+    for _ in 0..100 {
+        if !frames.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let frames = frames.lock().unwrap().clone();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        (&frames[0]["op"], &frames[0]["target"]),
+        (&json!("interrupt"), &json!(format!("task:{checkin}")))
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let marked: i64 = d
+        .history
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM bot_state WHERE key LIKE 'bg_preempted:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(marked, 1, "successful interrupt must mark turn preempted in SQLite");
+    assert!(!preempt(&d.w, "core", &d.old).await, "must not interrupt same turn twice");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
 async fn nobody_looks_for_a_dialog_in_a_holder_session() {
     let mut d = desk(Wrapper::Refuses, false).await;
     // Without its transport nothing but the backend tells that the session has no screen.

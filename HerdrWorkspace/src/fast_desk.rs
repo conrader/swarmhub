@@ -3256,8 +3256,11 @@ impl TaskStatus {
                 // from an old session_active_task pointer alone.
                 let _ = tokio::time::timeout_at(arrival + Duration::from_secs(1), async {
                     let bot = bots::one(&*w.history.reader().ok()?, &self.bot).ok()??;
-                    let bots::desk::Sessions { core_id, agents, .. } =
+                    let bots::desk::Sessions { core_id, mut agents, .. } =
                         bots::desk::sessions_of(&w, &bot).await.ok()?;
+                    // Reconcile holder sessions via structured transport before checking activity:
+                    // the holder reports no status of its own.
+                    crate::dispatch::structured::reconcile_holder(&w.history, &mut agents);
                     if let bots::desk::CompletionLaunch::Current(i) =
                         bots::desk::completion_launch(&w, &core_id, &agents, &self.bot)
                             .ok()?
@@ -6633,6 +6636,49 @@ for line in sys.stdin:
         assert!(
             !pool.invalidate_if_idle(),
             "second invalidate_if_idle must be a no-op once worker is dropped"
+        );
+    }
+
+    #[test]
+    fn reconcile_holder_marks_busy_structured_holder_session_active_before_fast_desk_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("data")).unwrap();
+        let sock = dir.path().join("holder-turn.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO structured_launches(launch_key,turn_transport,endpoint,active_logical,address,created_ms)
+                 VALUES(?1,'agy_acp',?2,'task:1','h1',100)",
+                params![key, sock.to_str().unwrap()],
+            )
+            .unwrap();
+
+        let mut agents = vec![crate::core::Terminal::from_holder(
+            "h1".into(),
+            100,
+            0,
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            key.into(),
+            Default::default(),
+        )];
+        assert!(!active(&agents[0]), "holder terminal reports no status on its own");
+        crate::dispatch::structured::reconcile_holder(&history, &mut agents);
+        assert!(
+            active(&agents[0]),
+            "reconcile_holder must populate working status from structured transport before active()"
         );
     }
 }

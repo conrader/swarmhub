@@ -1588,8 +1588,35 @@ async fn finish_agy_preemption(
     }
 }
 
+static PENDING_HELD_INTERRUPTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<(std::path::PathBuf, i64)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+struct PendingHeldInterrupt(std::path::PathBuf, i64);
+
+impl PendingHeldInterrupt {
+    fn claim(history: &crate::history::History, turn_id: i64) -> Option<Self> {
+        let key = (history.file().to_owned(), turn_id);
+        let mut set = PENDING_HELD_INTERRUPTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.insert(key.clone()).then_some(Self(key.0, key.1))
+    }
+}
+
+impl Drop for PendingHeldInterrupt {
+    fn drop(&mut self) {
+        let mut set = PENDING_HELD_INTERRUPTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.remove(&(self.0.clone(), self.1));
+    }
+}
+
 /// Stops a background turn in the holder that cannot be told to wrap up. It had the same grace as an Antigravity
 /// turn in Core. Everything is read again under the turn gate: the turn, its approvals and the person who waits.
+/// `bg_preempt_state_key(turn_id)` is only recorded in SQLite once `interrupt_turn` succeeds, so errors, approvals,
+/// or a restart during grace leave preemption retryable.
 async fn stop_held_background_turn(
     w: &Workspace,
     core_id: &str,
@@ -1608,15 +1635,42 @@ async fn stop_held_background_turn(
         return;
     }
     let still_waiting = w.history.db().is_ok_and(|db| {
-        matches!(interruptible_turn(&db, core_id, bot_id, &current, key), Ok(Some((id, _))) if id == turn_id)
+        let already_marked: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key IN (?1,?2,?3))",
+                params![
+                    bg_preempt_state_key(turn_id),
+                    format!("person_steered:{turn_id}"),
+                    format!("agy_preempt:{turn_id}"),
+                ],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        !already_marked
+            && matches!(interruptible_turn(&db, core_id, bot_id, &current, key), Ok(Some((id, _))) if id == turn_id)
     });
     if !still_waiting {
         return;
     }
     if let Ok(Some(direct)) = crate::dispatch::structured::route(&w.history, &current, None) {
         use crate::dispatch::TurnTransport;
-        if let Err(error) = direct.interrupt_turn(&current).await {
-            eprintln!("Could not stop a background turn for a waiting person: {error:?}");
+        match direct.interrupt_turn(&current).await {
+            Ok(_) => {
+                if let Ok(db) = w.history.db() {
+                    let _ = db.execute(
+                        "INSERT OR IGNORE INTO bot_state(key,value) SELECT ?1,'1'
+                         WHERE NOT EXISTS(SELECT 1 FROM bot_state WHERE key IN (?2,?3))",
+                        params![
+                            bg_preempt_state_key(turn_id),
+                            format!("person_steered:{turn_id}"),
+                            format!("agy_preempt:{turn_id}"),
+                        ],
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("Could not stop a background turn for a waiting person: {error:?}");
+            }
         }
     }
     super::desk::kick();
@@ -1654,7 +1708,8 @@ async fn preempt_background_turn(
     {
         return false;
     }
-    let (message, bot_id, turn_id, waiting_since) = {
+    let is_interrupt = reach == Reach::Interrupt;
+    let (message, bot_id, turn_id, waiting_since, pending_interrupt) = {
         let Ok(db) = w.history.db() else { return false };
         // Legacy Core can omit the label. Permit a nudge only for a unique journal
         // incarnation and a session-bound waiter. Never use this fallback for Escape.
@@ -1685,21 +1740,45 @@ async fn preempt_background_turn(
         if expected_turn.is_some_and(|expected| expected != turn_id) {
             return false;
         }
-        // Claim before the RPC. A timeout or crash after the write cannot prove
-        // non-delivery, so never retry that signal on this turn.
-        if db.execute(
-            "INSERT OR IGNORE INTO bot_state(key,value) SELECT ?1,'1'
-             WHERE NOT EXISTS(SELECT 1 FROM bot_state WHERE key IN (?2,?3))",
-            params![bg_preempt_state_key(turn_id), format!("person_steered:{turn_id}"),
-                    format!("agy_preempt:{turn_id}")],
-        ).ok() != Some(1) {
-            return false;
-        }
-        (message, bot.id, turn_id, waiting_since)
+        let pending_interrupt = if is_interrupt {
+            // Do not permanently mark SQLite before AGY_PREEMPT_GRACE completes and interrupt_turn succeeds.
+            let already_marked: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key IN (?1,?2,?3))",
+                    params![
+                        bg_preempt_state_key(turn_id),
+                        format!("person_steered:{turn_id}"),
+                        format!("agy_preempt:{turn_id}"),
+                    ],
+                    |r| r.get(0),
+                )
+                .unwrap_or(true);
+            if already_marked {
+                return false;
+            }
+            let Some(guard) = PendingHeldInterrupt::claim(&w.history, turn_id) else {
+                return false;
+            };
+            Some(guard)
+        } else {
+            // Claim before the RPC. A timeout or crash after the write cannot prove
+            // non-delivery, so never retry that signal on this turn.
+            if db.execute(
+                "INSERT OR IGNORE INTO bot_state(key,value) SELECT ?1,'1'
+                 WHERE NOT EXISTS(SELECT 1 FROM bot_state WHERE key IN (?2,?3))",
+                params![bg_preempt_state_key(turn_id), format!("person_steered:{turn_id}"),
+                        format!("agy_preempt:{turn_id}")],
+            ).ok() != Some(1) {
+                return false;
+            }
+            None
+        };
+        (message, bot.id, turn_id, waiting_since, pending_interrupt)
     };
-    if reach != Reach::Interrupt {
+    if !is_interrupt {
         return nudge_turn(w, &current, message).await.is_ok();
     }
+    let Some(pending_interrupt) = pending_interrupt else { return false };
     drop(turn);
     let waited = crate::history::now().saturating_sub(waiting_since).max(0) as u64;
     let deadline = tokio::time::Instant::now()
@@ -1708,6 +1787,7 @@ async fn preempt_background_turn(
         );
     let (w, core_id) = (w.clone(), core_id.to_owned());
     tokio::spawn(async move {
+        let _pending = pending_interrupt;
         tokio::time::sleep_until(deadline).await;
         stop_held_background_turn(&w, &core_id, &bot_id, &current, turn_id).await;
     });
