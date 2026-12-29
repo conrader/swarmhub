@@ -105,7 +105,7 @@ pub(super) struct HttpWriter {
 
 impl HttpWriter {
     pub(super) fn new(url: String, model: String) -> Option<Self> {
-        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().ok()?;
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().build().ok()?;
         Some(Self { url, model, client })
     }
 
@@ -234,8 +234,9 @@ fn one_line(text: &str) -> String {
 ///
 /// The gate sees the whole texts, laid out as in an episode: half a key at a cut is not recognised as one, and what
 /// gives a passcode away can stand in another part than its digits.
-pub(super) fn request(title: &str, said: &str, before: &str, after: &str) -> Option<(String, String)> {
-    let before = before.replace("\nReply:", "\n Reply:");
+pub(super) fn request(title: &str, said: &str, before: &str, after: &str) -> Option<String> {
+    let said = said.replace(steers::CONTEXT_LEAD, "\n\n Answering:\n").replace("\n\nReply:\n", "\n\n Reply:\n");
+    let before = before.replace("\n\nReply:\n", "\n\n Reply:\n");
     let whole = format!("Request:\n{said}{}{before}\n\nReply:\n{after}", steers::CONTEXT_LEAD);
     let (_, clean) = ingest::sanitize_episode(title, &whole);
     if clean.fail_closed {
@@ -243,16 +244,16 @@ pub(super) fn request(title: &str, said: &str, before: &str, after: &str) -> Opt
     }
     let (said, rest) = clean.text.strip_prefix("Request:\n")?.split_once(steers::CONTEXT_LEAD)?;
     let (before, after) = rest.split_once("\n\nReply:\n").unwrap_or((rest, ""));
-    if HIDDEN.replace_all(said, "").chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+    if HIDDEN.replace_all(said, "").chars().filter(|c| c.is_alphanumeric()).count() < 1 {
         return None;
     }
     let (said, before, after) = (first(said.trim(), MAX_SAID_CHARS), ends(&one_line(before), MAX_BEFORE_CHARS), one_line(after));
     let subject = format!("BEFORE: {}\nMESSAGE: {said}", if before.is_empty() { "(nothing)" } else { before.as_str() });
     let after = first(&after, MAX_AFTER_CHARS);
-    let request = if after.is_empty() { subject.clone() } else { format!("{subject}\nAFTER: {after}") };
+    let request = if after.is_empty() { subject } else { format!("{subject}\nAFTER: {after}") };
     // Putting lines together must not have made a new one.
     let last = ingest::sanitize_text(&request);
-    (!last.fail_closed).then_some((last.text, subject))
+    (!last.fail_closed).then_some(last.text)
 }
 
 /// The words of a card for the index. `None`: the answer is not a card.
@@ -304,9 +305,8 @@ pub(super) fn count(db: &Connection, bot_id: &str) -> rusqlite::Result<i64> {
 struct Asked {
     episode_id: i64,
     bot_id: String,
+    source_task_id: Option<i64>,
     body_hash: String,
-    /// The message and what it answers, as the model sees them. The same for every reply to it.
-    subject: String,
     request: String,
 }
 
@@ -326,10 +326,13 @@ fn prepare(db: &Connection, id: i64) -> rusqlite::Result<Option<Asked>> {
         Some(task) => steers::answered_in_full(db, task, true)?,
         None => None,
     };
-    let before = before.map(|raw| ingest::clean_reply(&raw)).unwrap_or_else(|| steers::context(&body).to_owned());
-    let after = body.split_once("\nReply:").map_or("", |(_, reply)| reply).trim();
+    let before = before
+        .map(|raw| ingest::clean_reply(&raw))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| steers::context(&body).to_owned());
+    let after = body.split_once("\n\nReply:\n").map_or("", |(_, reply)| reply).trim();
     Ok(request(&title, steers::said(&body), &before, after)
-        .map(|(request, subject)| Asked { episode_id: id, bot_id, body_hash, subject, request }))
+        .map(|request| Asked { episode_id: id, bot_id, source_task_id: task, body_hash, request }))
 }
 
 /// Returns as soon as a search is running.
@@ -353,7 +356,7 @@ pub(super) enum Round {
 #[derive(Debug)]
 struct Twin {
     bot_id: String,
-    subject: String,
+    source_task_id: i64,
     card: String,
 }
 
@@ -412,13 +415,10 @@ impl Cards {
                     if asked.is_some() {
                         break;
                     }
+                    skipped.insert(id);
                 }
                 Ok((asked, ids))
             });
-            // Whatever was looked at without a result has nothing to write about.
-            if let Ok((None, ids)) = &found {
-                skipped.extend(ids);
-            }
             (skipped, found.map(|(asked, ids)| (asked, ids.last().copied())).map_err(|e| e.to_string()))
         });
         let Ok((skipped, found)) = look.await else { return self.failed("reading the episodes failed") };
@@ -434,7 +434,9 @@ impl Cards {
         let id = asked.episode_id;
         // This one again, until it is done.
         self.before = Some(id.saturating_add(1));
-        let twin = self.twins.iter().find(|twin| twin.bot_id == asked.bot_id && twin.subject == asked.subject);
+        let twin = asked.source_task_id.and_then(|task| {
+            self.twins.iter().find(|twin| twin.bot_id == asked.bot_id && twin.source_task_id == task)
+        });
         let card = match twin.map(|twin| twin.card.clone()) {
             Some(card) => card,
             None => {
@@ -457,8 +459,10 @@ impl Cards {
                     self.skip(id);
                     return Round::Nothing;
                 };
-                self.twins.truncate(TWINS_KEPT - 1);
-                self.twins.push_front(Twin { bot_id: asked.bot_id.clone(), subject: asked.subject.clone(), card: card.text.clone() });
+                if let Some(task) = asked.source_task_id {
+                    self.twins.truncate(TWINS_KEPT - 1);
+                    self.twins.push_front(Twin { bot_id: asked.bot_id.clone(), source_task_id: task, card: card.text.clone() });
+                }
                 card.text
             }
         };
@@ -483,7 +487,7 @@ impl Cards {
 /// `false`: the episode changed while its card was written. It is looked at again once its new text is embedded.
 fn store(history: &History, asked: &Asked, model: &str, card: &str) -> Result<bool, String> {
     let failed = |e: rusqlite::Error| format!("storing a card failed: {e}");
-    let mut db = history.db().map_err(|_| "could not open the database for a card".to_owned())?;
+    let mut db = history.db().map_err(|e| format!("could not open the database for a card: {e}"))?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(failed)?;
     let same: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_episodes

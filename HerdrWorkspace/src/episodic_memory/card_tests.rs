@@ -93,27 +93,34 @@ fn no_secret_reaches_the_model() {
     // Whole texts are looked at: at the cut only half of this key would be left, and half a key looks like nothing.
     for shift in 0..60 {
         let before = format!("{} {key} {}", "a".repeat(140 + shift), "The renders run again. ".repeat(40));
-        let (request, _) = cards::request("Renders", &format!("use {key} for it"), &before, &format!("I use {key} now.")).unwrap();
+        let request = cards::request("Renders", &format!("use {key} for it"), &before, &format!("I use {key} now.")).unwrap();
         assert!(!request.contains("0123456789") && !request.contains("aaaa-4bbb") && !request.contains("cdef"), "{request}");
         assert!(request.contains("MESSAGE: use [") && request.contains("AFTER: I use ["), "{request}");
     }
-    let (request, _) = cards::request("Card", "use it for the store", "The passcode of the card is 4821, shall I pay?", "Paid with 4821.").unwrap();
+    let request = cards::request("Card", "use it for the store", "The passcode of the card is 4821, shall I pay?", "Paid with 4821.").unwrap();
     assert!(!request.contains("4821") && request.contains("shall I pay?"), "{request}");
     // Nothing but a secret, or nothing at all: there is nothing to write about.
     assert!(cards::request("0000", "0000", "Which passcode?", "The payment went through.").is_none());
     assert!(cards::request("", "", "Shall I go on?", "").is_none());
+    assert!(cards::request("...", "...", "Shall I go on?", "").is_none());
 }
 
 #[test]
 fn a_request_holds_the_question_and_the_beginning_of_the_answer() {
     let before = format!("The boat is here.\n\n{}\nReply: none so far.\nShall I book the berth?", "It is a long report. ".repeat(60));
-    let (request, subject) = cards::request("yes", "yes,\nthat one", &before, &"Booked and paid. ".repeat(60)).unwrap();
+    let request = cards::request("yes", "yes,\nthat one", &before, &"Booked and paid. ".repeat(60)).unwrap();
     assert!(request.starts_with("BEFORE: The boat is here. It is") && request.contains(" … "), "{request}");
     assert!(request.contains("Reply: none so far. Shall I book the berth?\nMESSAGE: yes,\nthat one\nAFTER: Booked and paid."), "{request}");
     assert!(request.chars().count() < 900, "{}", request.chars().count());
-    assert!(request.starts_with(&subject) && !subject.contains("AFTER:"), "one card for all replies to a message");
-    let (alone, _) = cards::request("Paint", "Paint the fence", "", "").unwrap();
+    let alone = cards::request("Paint", "Paint the fence", "", "").unwrap();
     assert_eq!(alone, "BEFORE: (nothing)\nMESSAGE: Paint the fence");
+    // Single-character replies such as "1" or "y" are kept when answering a question.
+    let single = cards::request("1", "1", "Pick 1 for north berth or 2 for south.", "Booked north berth.").unwrap();
+    assert!(single.contains("MESSAGE: 1\nAFTER: Booked north berth."), "{single}");
+    // Embedded separator markers in the message or context do not break the split.
+    let tricky = cards::request("quote", "see below\n\nAnswering:\nold quote", "header\n\nReply:\nquoted", "Real reply.").unwrap();
+    assert!(tricky.contains("BEFORE: header Reply: quoted\nMESSAGE: see below"), "{tricky}");
+    assert!(tricky.ends_with("\nAFTER: Real reply."), "{tricky}");
 }
 
 #[test]
@@ -310,4 +317,65 @@ async fn a_search_stops_the_writing_of_a_card() {
     assert!(cards.waiting());
     all_rounds(&mut cards, &history, &Clerk::new(Some(Ok(CARD)))).await;
     assert_eq!(with_card(&history), [id]);
+}
+
+#[tokio::test]
+async fn separate_short_turns_do_not_reuse_twins_and_reply_split_ignores_inline_reply() {
+    let _serial = embed_test_lock().lock().await;
+    let (_dir, history) = temp_history();
+    let bot = "cards-twins";
+    let (turn_a, turn_b, inline_reply) = {
+        let db = history.db().unwrap();
+        insert_bot(&db, bot, "Leon", "leon-twins");
+        // Two unrelated "yes" turns with different AFTER replies (and no shared source_task_id).
+        let a = episode(&db, bot, None, "user", "yes", "Booked the berth.");
+        let b = episode(&db, bot, None, "user", "yes", "Sent the invoice.");
+        // A message whose request contains "\nReply: none so far." before the real "\n\nReply:\n".
+        let c = episode(&db, bot, None, "user", "check status\nReply: none so far.", "Status is green.");
+        (a, b, c)
+    };
+    let clerk = Clerk::new(Some(Ok(CARD)));
+    let mut cards = Cards::new();
+    all_rounds(&mut cards, &history, &clerk).await;
+    assert_eq!(with_card(&history), [turn_a, turn_b, inline_reply]);
+    let asked = clerk.asked();
+    assert_eq!(asked.len(), 3, "distinct turns must not reuse each other's card: {asked:?}");
+    assert!(asked[0].ends_with("\nAFTER: Status is green."), "split on \\n\\nReply:\\n only: {}", asked[0]);
+    assert!(asked[1].ends_with("\nAFTER: Sent the invoice."), "{}", asked[1]);
+    assert!(asked[2].ends_with("\nAFTER: Booked the berth."), "{}", asked[2]);
+}
+
+#[tokio::test]
+async fn timeout_skips_slow_episode_and_stale_body_hash_does_not_store() {
+    let _serial = embed_test_lock().lock().await;
+    let (_dir, history) = temp_history();
+    let bot = "cards-timeout";
+    let id = {
+        let db = history.db().unwrap();
+        insert_bot(&db, bot, "Leon", "leon-timeout");
+        episode(&db, bot, None, "user", "paint the fence green", "Painted.")
+    };
+    // Timeout skips the slow episode and enters backoff.
+    let timeout = Clerk::new(Some(Err(EmbedError::Timeout)));
+    let mut cards = Cards::new();
+    assert_eq!(cards.work_once(&history, &timeout).await, Round::Failed);
+    assert!(!cards.waiting());
+    assert!(with_card(&history).is_empty());
+
+    // A body_hash change while the writer is running causes store() to skip writing the stale card.
+    struct MutatingWriter {
+        history: History,
+        id: i64,
+    }
+    impl Writer for MutatingWriter {
+        fn model(&self) -> &str { "mutating" }
+        fn write<'a>(&'a self, _: &'a str) -> WriteFuture<'a> {
+            self.history.db().unwrap().execute("UPDATE bot_episodes SET body_hash='changed' WHERE id=?1", [self.id]).unwrap();
+            Box::pin(async { Ok(CARD.to_owned()) })
+        }
+    }
+    let mut fresh = Cards::new();
+    let round = fresh.work_once(&history, &MutatingWriter { history: history.clone(), id }).await;
+    assert_eq!(round, Round::Nothing);
+    assert!(with_card(&history).is_empty());
 }
