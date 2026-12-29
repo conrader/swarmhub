@@ -1190,7 +1190,7 @@ import AppKit
         try HerdrClient.TaskFile.validate(attachments.map(attachmentEncoder.taskFile(for:)))
         if let bot, bot.messages.allSatisfy({ $0.role != .assistant }), let backend = try? herdrBackend(for: bot) {
             try HerdrClient.validateMessage(text, limit: HerdrClient.firstMessageBudget(
-                instructions: backend.launchInstructions, hasFiles: !attachments.isEmpty))
+                instructions: backend.standingInstructions, hasFiles: !attachments.isEmpty))
         }
     }
 

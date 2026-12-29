@@ -9,22 +9,48 @@ import Foundation
 enum HerdrAboutYou {
     static let op = "about_you"
     /// The whole text, one addition, and how many additions one reply may carry.
-    static let limit = 800, lineLimit = 200, perReply = 4
+    static let limit = 4_000, lineLimit = 200, perReply = 4
+    /// The most UTF-8 the text may take, for a script with several bytes to a character. With its lead it must fit
+    /// what a running agent is given in front of one message (`HerdrClient.instructionsBytes`): a text that never fit
+    /// there would be told again, cut, with every message.
+    static let byteLimit = 6_000
     /// Only the note that explains the block (and a block that follows it) contains it: a running agent reads it once.
     static let marker = "\"op\":\"\(op)\""
     /// How every version of the text an agent is given starts (`HerdrClient.notes`' `changing`).
     static let lead = "About the person you work for (SwarmHub keeps this, and they can edit it):"
 
-    /// The text as the app keeps it: trimmed, no control characters, at most `limit` characters.
+    /// The text as the app keeps it: trimmed, no control characters, at most `limit` characters
+    /// and `byteLimit` bytes.
     static func clean(_ text: String) -> String {
         let plain = String(String.UnicodeScalarView(text.replacingOccurrences(of: "\r\n", with: "\n").unicodeScalars.filter { $0 == "\n" || $0.properties.generalCategory != .control }))
-        return String(plain.trimmingCharacters(in: .whitespacesAndNewlines).prefix(limit))
+        return capped(plain.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    /// As much of the text as the app keeps. The editor in Settings and `clean` both cut with it.
+    static func capped(_ text: String) -> String { start(of: String(text.prefix(limit)), bytes: byteLimit) }
+
+    /// Whether the app keeps all of `text`.
+    static func fits(_ text: String) -> Bool { text.count <= limit && text.utf8.count <= byteLimit }
+
     /// What every bot's agent is given: the lead and the text. Nothing while the text is empty.
-    static func note(_ text: String) -> String {
-        let text = clean(text)
+    /// `bytes`: the room there is for all of it. A text that does not fit is cut after a whole line, or a whole word.
+    static func note(_ text: String, bytes: Int = .max) -> String {
+        let text = excerpt(clean(text), bytes: bytes - lead.utf8.count - 1)
         return text.isEmpty ? "" : "\(lead)\n\(text)"
+    }
+
+    /// The start of `text` that fits `bytes`, ending with a whole line or, within its first line, a whole word.
+    static func excerpt(_ text: String, bytes: Int) -> String {
+        guard text.utf8.count > bytes else { return text }
+        let kept = start(of: text, bytes: bytes)
+        let end = kept.lastIndex(of: "\n") ?? kept.lastIndex(of: " ") ?? kept.endIndex
+        return kept[..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func start(of text: String, bytes: Int) -> String {
+        guard text.utf8.count > bytes else { return text }
+        var used = 0
+        return String(text.prefix { used += $0.utf8.count; return used <= bytes })
     }
 
     /// The additions a reply proposes, in order: one line each, trimmed, none twice. A fence that is not valid JSON,
@@ -53,7 +79,7 @@ enum HerdrAboutYou {
         let current = clean(text)
         if current.components(separatedBy: "\n").contains(where: { $0.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(line) == .orderedSame }) { return current }
         let next = current.isEmpty ? line : current + "\n" + line
-        return next.count > limit ? nil : next
+        return fits(next) ? next : nil
     }
 
     /// What a server's main bot is told, after its standing instructions and once to a running agent: how to propose
@@ -87,6 +113,9 @@ enum HerdrIntro {
     /// How the note starts: it says who wrote it, like the messages the app passes on between bots.
     static var lead: String { "[From \(AppConstants.name), the app the person is chatting from. The person did not write this.]" }
 
+    /// The note is a first message beside full instructions, so it quotes only the start of a long "About you".
+    static let aboutBytes = 1_200
+
     /// `name`: the bot's. `about`: what "About you" holds now (empty: nothing). `projects`: where in the app the
     /// person adds a project server, or nil when this server cannot add any. `connectedAIs`: distinct AI programs
     /// available on this server (e.g. `["Claude", "Codex"]`). `again`: the person asked for the introduction later.
@@ -95,7 +124,9 @@ enum HerdrIntro {
         let opening = again
             ? "The person asked you to get to know them (again). Open with one friendly line, then go on with the questions below."
             : "The person has just finished setting you up and has not written anything yet. Open the conversation yourself: greet them in one line as \(HerdrBotMessage.line(name)), then say in two short sentences what you can do for them here: work with them on this computer (files, commands, research, writing), set up other bots, and proactively suggest workflow improvements."
-        let have = known.isEmpty ? "\"About you\" is empty so far." : "\"About you\" already says:\n\(known)\nDo not ask what it already answers."
+        let quoted = HerdrAboutYou.excerpt(known, bytes: aboutBytes)
+        let more = quoted == known ? "" : "\n(This is only its beginning.)"
+        let have = known.isEmpty ? "\"About you\" is empty so far." : "\"About you\" already says:\n\(quoted)\(more)\nDo not ask what it already answers."
         let servers = projects.map { "you cannot connect a server yourself, so if they have one, tell them to add it under \($0), and that they then choose which projects you may use" }
             ?? "you cannot connect a server yourself; if they have one, say that this server cannot add project servers yet"
         let distinctAIs = Array(Set(connectedAIs.map { HerdrBotMessage.line($0) }.filter { !$0.isEmpty })).sorted()

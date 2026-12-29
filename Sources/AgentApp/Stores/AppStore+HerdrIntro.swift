@@ -5,7 +5,12 @@ enum AboutYouCopy {
     static let title = "About you"
     static let detail = "What your bots should know about you. Every bot reads it, so none has to ask again. Your main bot may suggest additions; nothing is added without your OK."
     static let prompt = "For example: what to call you, what you work on, how you like answers."
-    static func count(_ used: Int) -> String { "\(used) of \(HerdrAboutYou.limit) characters" }
+    /// Counts whichever limit the text reaches first; only a script with several bytes to a character is counted in bytes.
+    static func count(_ text: String) -> String {
+        let characters = text.count, bytes = text.utf8.count
+        return bytes * HerdrAboutYou.limit > characters * HerdrAboutYou.byteLimit
+            ? "\(bytes) of \(HerdrAboutYou.byteLimit) bytes" : "\(characters) of \(HerdrAboutYou.limit) characters"
+    }
 
     static func cardTitle(_ bot: String) -> String { "\(bot) would like to remember this about you" }
     static let save = "Remember", dismiss = "Don’t save"

@@ -344,7 +344,9 @@ extension AppStore {
             // server compares by the bot's own part (`TeamSync.persona(of:)`). The bridge limits decoded instructions
             // independently of its JSON body limit; it saves them trimmed.
             let own = HerdrClient.plain(backend.instructions ?? "", bytes: HerdrClient.instructionsBytes - 2)
-            let notes = HerdrClient.plain((backend.notes.map(\.note) + backend.rosters.map(\.note)).joined(separator: "\n\n"), bytes: HerdrClient.notesBytes)
+            // "About you" goes first: a cut to the server's limit takes the end of the app's notes, not the person's text.
+            let standing = HerdrClient.plain(backend.notes.map(\.note).joined(separator: "\n\n"), bytes: HerdrClient.notesBytes)
+            let notes = [backend.aboutYou ?? "", standing].filter { !$0.isEmpty }.joined(separator: "\n\n")
             let instructions = HerdrClient.plain(TeamSync.instructions(persona: own, notes: notes), bytes: TeamSync.instructionsLimit)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             // A legacy Mac selection may preserve a grant the workspace already reported.

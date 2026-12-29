@@ -192,9 +192,25 @@ struct HerdrBackend: AgentBackend {
     }
 
     /// What a new agent is told once: the bot's own instructions, then the notes. The notes have their own room
-    /// (`HerdrClient.notesBytes`), so they never shorten the bot's instructions.
-    var launchInstructions: String? {
-        let told = HerdrClient.plain((notes.map(\.note) + rosters.map(\.note)).joined(separator: "\n\n"), bytes: HerdrClient.notesBytes)
+    /// (`HerdrClient.notesBytes`), so they never shorten the bot's instructions. "About you" comes last, in the room
+    /// that is left (`launchInstructions(besideMessage:hasFiles:)`).
+    var launchInstructions: String? { launchInstructions(besideMessage: 0, hasFiles: false) }
+
+    /// `launchInstructions` for a first message of `message` bytes. "About you" gives way to the message: what does
+    /// not fit is left out, and the agent gets the whole text with its next message, because the task it has read
+    /// does not hold this version of it (`HerdrClient.notes`' `changing`).
+    func launchInstructions(besideMessage message: Int, hasFiles: Bool) -> String? {
+        guard let aboutYou, !aboutYou.isEmpty else { return standingInstructions }
+        let before = standingInstructions.map { $0 + "\n\n" } ?? ""
+        let text = aboutYou.hasPrefix(HerdrAboutYou.lead) ? String(aboutYou.dropFirst(HerdrAboutYou.lead.count)) : aboutYou
+        let note = HerdrAboutYou.note(text, bytes: HerdrClient.firstTaskRoom(after: before, message: message, hasFiles: hasFiles))
+        return note.isEmpty ? standingInstructions : before + note
+    }
+
+    /// What a new agent is always told: `launchInstructions` without "About you". A first message is measured
+    /// against this, so a long "About you" never makes the app refuse a message.
+    var standingInstructions: String? {
+        let told = HerdrClient.plain((notes.map(\.note) + [roster ?? ""].filter { !$0.isEmpty }).joined(separator: "\n\n"), bytes: HerdrClient.notesBytes)
         guard !told.isEmpty else { return instructions }
         let own = HerdrClient.plain(instructions ?? "", bytes: HerdrClient.instructionsBytes - 2).trimmingCharacters(in: .whitespacesAndNewlines)
         return own.isEmpty ? told : own + "\n\n" + told
@@ -312,7 +328,7 @@ struct HerdrBackend: AgentBackend {
                         _ = backend.preparingSession.swap(sessionID)
                         let submitContext = context
                         @Sendable func submit(_ payload: String, _ attachments: [HerdrClient.TaskFile]) async throws -> HerdrClient.Turn {
-                            try await backend.client.deliver(payload, name: name, template: backend.template, model: backend.model, instructions: backend.launchInstructions,
+                            try await backend.client.deliver(payload, name: name, template: backend.template, model: backend.model, instructions: backend.launchInstructions(besideMessage: payload.utf8.count, hasFiles: !attachments.isEmpty),
                                                                     reminder: backend.managementReminder(for: text),
                                                                     once: backend.notes, changing: backend.rosters,
                                                                     projects: backend.projects, files: attachments, workspaceID: backend.botID, resync: backend.projectsChanged, synced: { backend.onProjectsSynced?() },

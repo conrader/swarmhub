@@ -16,6 +16,68 @@ import Testing
     #expect(HerdrAboutYou.additions(in: HerdrAboutYou.how).count == 1 && HerdrAboutYou.how.contains(HerdrAboutYou.marker), "the how-to's own example parses")
 }
 
+@Test func aLongAboutYouIsKeptUpToTheRaisedLimit() {
+    #expect(HerdrAboutYou.limit == 4_000 && HerdrAboutYou.byteLimit == 6_000)
+    // Far past the old 800 characters an addition still joins the text; the new ceiling holds to the character.
+    let long = String(repeating: "a", count: 3_900)
+    #expect(HerdrAboutYou.clean(long) == long && HerdrAboutYou.adding("Likes tea.", to: long) == long + "\nLikes tea.")
+    #expect(HerdrAboutYou.adding(String(repeating: "b", count: 99), to: long)?.count == HerdrAboutYou.limit, "exactly full")
+    #expect(HerdrAboutYou.adding(String(repeating: "b", count: 100), to: long) == nil, "one character too many")
+    #expect(HerdrAboutYou.capped(String(repeating: "a", count: 5_000)).count == HerdrAboutYou.limit)
+    // A script with several bytes to a character reaches the byte ceiling first, on a character boundary.
+    let snow = HerdrAboutYou.clean(String(repeating: "雪", count: 4_000))
+    #expect(snow == String(repeating: "雪", count: 2_000) && HerdrAboutYou.adding("x", to: snow) == nil)
+    #expect(HerdrAboutYou.note(snow).utf8.count <= HerdrClient.instructionsBytes, "a running agent can be told all of it at once")
+    // The counter in Settings names the ceiling that is reached first.
+    #expect(AboutYouCopy.count("") == "0 of 4000 characters" && AboutYouCopy.count(long) == "3900 of 4000 characters" && AboutYouCopy.count(snow) == "6000 of 6000 bytes")
+    // Cut to a smaller room, the text ends with a whole line or a whole word.
+    #expect(HerdrAboutYou.excerpt("Goes by Sam.\nLikes tea.", bytes: 18) == "Goes by Sam." && HerdrAboutYou.excerpt("Goes by Sam.", bytes: 9) == "Goes by" && HerdrAboutYou.excerpt("Goes", bytes: -1) == "")
+    #expect(HerdrAboutYou.note("Goes by Sam.", bytes: 20) == "", "no lead without text")
+    let intro = HerdrIntro.note(name: "Robin", about: Array(repeating: "Likes short answers.", count: 190).joined(separator: "\n"), again: true)
+    #expect(intro.contains("only its beginning") && intro.utf8.count < 2_800 + HerdrIntro.aboutBytes + 200, "a long text leaves the introduction small (\(intro.utf8.count) bytes)")
+}
+
+@MainActor @Test func rememberWorksPastTheOldLimitAndALongTextNeverCrowdsOutAMessage() throws {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { _ in MockBackend() }, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let main = Bot(name: "Robin", persona: String(repeating: "x", count: 1_000), backend: .herdr); main.canManageBots = true
+    store.bots = [main]
+    store.setHerdrToken("t", for: store.herdrServers[0])
+    let long = (100..<140).map { "Fact \($0): " + String(repeating: "a", count: 80) }.joined(separator: "\n")
+    store.aboutYou = long
+    #expect(store.aboutYou == long && long.count > 3_600)
+    main.messages = [ChatMessage(role: .assistant, content: "Noted.\n\n```swarmhub\n{\"op\":\"about_you\",\"add\":\"Likes tea.\"}\n```")]
+    let pending = try #require(store.pendingAboutYou(for: main).first)
+    #expect(store.acceptAboutYou(pending) && store.aboutYou == long + "\nLikes tea." && store.pendingAboutYou(for: main).isEmpty)
+
+    // A new agent reads all of it beside a short message. A message that needs the room gets it: the task stays
+    // within what the server takes, and the agent is told the whole text with its next message.
+    let backend = try store.herdrBackend(for: main)
+    let standing = try #require(backend.standingInstructions), note = try #require(backend.aboutYou)
+    #expect(note.hasSuffix("Likes tea.") && backend.launchInstructions == standing + "\n\n" + note)
+    for hasFiles in [false, true] {
+        let most = HerdrClient.firstMessageBudget(instructions: standing, hasFiles: hasFiles)
+        #expect(most > 0)
+        for size in [2, most / 2, most] {
+            let text = String(repeating: "m", count: size)
+            let instructions = try #require(backend.launchInstructions(besideMessage: size, hasFiles: hasFiles))
+            let task = HerdrClient.firstTask(text, instructions: instructions)
+            #expect(task.utf8.count <= (hasFiles ? 12 * 1024 : HerdrClient.taskBytes) && instructions.hasPrefix(standing) && task.hasSuffix(text))
+            #expect(size <= HerdrClient.firstMessageBudget(instructions: instructions, hasFiles: hasFiles), "the message is not refused")
+            let later = HerdrClient.notes(reminder: nil, once: [], tasks: [task], changing: [(HerdrAboutYou.lead, note)])
+            #expect(later == (task.contains(note) ? [] : [note]))
+        }
+    }
+    let crowded = HerdrClient.firstMessageBudget(instructions: standing, hasFiles: true)
+    #expect(backend.launchInstructions(besideMessage: crowded, hasFiles: true) == standing)
+
+    // At the new ceiling Remember still says that the text is full, and the addition stays offered.
+    store.aboutYou = String(repeating: "a", count: 5_000)
+    #expect(store.aboutYou.count == HerdrAboutYou.limit)
+    main.messages.append(ChatMessage(role: .assistant, content: "Also.\n\n```swarmhub\n{\"op\":\"about_you\",\"add\":\"Likes jam.\"}\n```"))
+    let refused = try #require(store.pendingAboutYou(for: main).first)
+    #expect(!store.acceptAboutYou(refused) && store.aboutYou.count == HerdrAboutYou.limit && store.pendingAboutYou(for: main) == [refused])
+}
+
 @Test func theKickOffNoteAsksForAGreetingAndOneQuestionAtATime() {
     let note = HerdrIntro.note(name: "Robin", projects: "Settings → Servers → Projects")
     #expect(note.hasPrefix(HerdrIntro.lead) && note.contains("Robin") && note.contains("Settings → Servers → Projects") && note.contains("ONE per reply") && note.contains("skip"))

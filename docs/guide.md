@@ -104,7 +104,7 @@ A finished live reply shows time spent on the successful attempt and the number 
 
 Choose **Get to know me** in the main bot’s **+** menu whenever you want to introduce yourself. The bot asks a few short questions, one per reply.
 
-When an answer tells the bot something lasting about you, a card above the composer says "Jarvis would like to remember this about you", with **Remember** and **Don’t save**. What you keep goes into **About you**, a short text (up to 800 characters) that every bot is given with its instructions, so no bot has to ask again. Read and edit it under **Settings → General**. Only a main bot suggests additions, and nothing is added without your OK.
+When an answer tells the bot something lasting about you, a card above the composer says "Jarvis would like to remember this about you", with **Remember** and **Don’t save**. What you keep goes into **About you**, a text (up to 4,000 characters) that every bot is given with its instructions, so no bot has to ask again. Read and edit it under **Settings → General**. Only a main bot suggests additions, and nothing is added without your OK.
 
 After its first exchange, a main bot can also offer the introduction above its composer.
 
