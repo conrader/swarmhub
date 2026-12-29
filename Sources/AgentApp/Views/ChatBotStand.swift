@@ -40,7 +40,7 @@ struct ChatBotStand: View {
                 let line = ChatStanding(facts).status(of: bot.name, sleeping: sleeping, plan: plan, lineMatters: facts.workingLineMatters, waking: waking)
                 let speaks = works || needsYou || waking || plan?.isShownLive == true
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if waking && !works && !needsYou && plan?.isShownLive != true {
+                    if waking && !works && !needsYou && plan?.isWaiting != true {
                         if reduceMotion {
                             Image(systemName: "clock").font(.system(size: 10)).foregroundStyle(AppColor.secondaryText).accessibilityHidden(true)
                         } else {

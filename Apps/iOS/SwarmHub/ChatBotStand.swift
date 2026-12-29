@@ -50,22 +50,24 @@ struct ChatStandLine: Equatable {
         timeout: TimeInterval = wakingTimeout
     ) -> Bool {
         guard place != .needsYou, place != .working, !stopping else { return false }
-        let matchingStatuses = taskStatuses?.filter {
-            $0.bot.caseInsensitiveCompare(botID) == .orderedSame && !$0.final
+        let lastNonSystem = lines.last(where: { $0.role != .system })
+        // If a reply is already rendered after the latest person message, never show "Waking up…" over it.
+        if let last = lastNonSystem, last.role != .person { return false }
+        let allBotStatuses = taskStatuses?.filter {
+            $0.bot.caseInsensitiveCompare(botID) == .orderedSame
         } ?? []
-        if matchingStatuses.contains(where: { $0.isWaking(at: now, timeout: timeout) }) {
+        if let last = lastNonSystem, let journalID = last.journalID,
+           let status = allBotStatuses.first(where: { $0.taskId == journalID }) {
+            return !status.final && status.isWaking(at: now, timeout: timeout)
+        }
+        if allBotStatuses.contains(where: { !$0.final && $0.isWaking(at: now, timeout: timeout) }) {
             return true
         }
-        guard let last = lines.last(where: { $0.role != .system }),
+        guard let last = lastNonSystem,
               last.role == .person,
               !last.pending else { return false }
         if let delivery = last.delivery {
             guard delivery == .accepted else { return false }
-        }
-        // Respect authoritative server state for this specific task when available.
-        if let journalID = last.journalID,
-           let status = matchingStatuses.first(where: { $0.taskId == journalID }) {
-            return status.isWaking(at: now, timeout: timeout)
         }
         guard last.atMs > 0 else { return false }
         let elapsedMs = now.timeIntervalSince1970 * 1000 - Double(last.atMs)
@@ -101,16 +103,16 @@ struct ChatBotStand: View {
             taskStatuses: store.workspace?.taskStatuses, lines: chat.lines
         )
         let since = ChatStandLine.turnStart(in: chat.lines)
-        HStack(alignment: .center, spacing: 8) {
-            BotMark(botID: bot.id, avatar: store.avatar(of: bot), size: Self.size, working: activity != .idle || initialWaking,
-                    pose: .of(isWaiting: place == .needsYou, isWorking: place == .working || initialWaking, isAsleep: place == .sleeping && !initialWaking))
-            TimelineView(.periodic(from: .now, by: initialWaking ? 1 : 60)) { context in
-                let waking = ChatStandLine.isWakingUp(
-                    botID: bot.id, place: place, stopping: stopping,
-                    taskStatuses: store.workspace?.taskStatuses, lines: chat.lines, now: context.date
-                )
-                let line = ChatStandLine.make(name: bot.name, place: place, sleeping: bot.sleeping, plan: plan,
-                                              helpersOnly: helpersOnly, since: since, waking: waking)
+        TimelineView(.periodic(from: .now, by: (place == .working || initialWaking) ? 1 : 60)) { context in
+            let waking = ChatStandLine.isWakingUp(
+                botID: bot.id, place: place, stopping: stopping,
+                taskStatuses: store.workspace?.taskStatuses, lines: chat.lines, now: context.date
+            )
+            let line = ChatStandLine.make(name: bot.name, place: place, sleeping: bot.sleeping, plan: plan,
+                                          helpersOnly: helpersOnly, since: since, waking: waking)
+            HStack(alignment: .center, spacing: 8) {
+                BotMark(botID: bot.id, avatar: store.avatar(of: bot), size: Self.size, working: activity != .idle || waking,
+                        pose: .of(isWaiting: place == .needsYou, isWorking: place == .working || waking, isAsleep: place == .sleeping && !waking))
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     if line.waking {
                         if reduceMotion {
@@ -134,8 +136,8 @@ struct ChatBotStand: View {
                             .fill(place == .needsYou ? AnyShapeStyle(Color.orange.opacity(0.18)) : AnyShapeStyle(HierarchicalShapeStyle.quaternary.opacity(0.65)))
                     }
                 }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
         }
         .padding(.horizontal, 14).padding(.vertical, 3)
         .accessibilityElement(children: .combine)
