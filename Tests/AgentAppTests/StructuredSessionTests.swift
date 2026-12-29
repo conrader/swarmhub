@@ -55,6 +55,19 @@ import Testing
         #expect(StructuredSessionActivity.recent(log, limit: 2).map(\.id) == [2, 3], "an empty row is left out")
     }
 
+    @Test func theRenewNoteSaysWhatHappenedToTheSession() throws {
+        let stream = try agent(#","turn_transport":"claude_stream","interactive":false"#)
+        func note(_ agent: HerdrClient.Agent?, core: String = "c1") -> String {
+            var after = HerdrAgentReading(templates: [], ownTemplate: nil, sharedTemplate: nil, ownModel: nil, offered: [], agent: agent)
+            after.core = core
+            return HerdrAgentControls.renewedNote(model: "Opus", session: stream.ref, core: "c1", after: after)
+        }
+        let waits = HerdrAgentControls.renewNote(model: "Opus")
+        #expect(note(stream) == waits, "the kept session renews with the next message")
+        #expect(note(stream, core: "c2") != waits && note(nil) != waits && note(nil) != note(stream, core: "c2"))
+        #expect(HerdrAgentControls.renewedNote(model: "Opus", session: stream.ref, core: "c1", after: nil) != waits, "nothing is promised unread")
+    }
+
     @Test func aClaudeErrorRowIsToldApartFromAReply() throws {
         let row = try decode(HerdrClient.Item.self, #"{"id":2,"kind":"reply","text":"x","state":"received","detail":"Claude Code error"}"#)
         #expect(row.isClaudeError)

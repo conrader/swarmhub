@@ -69,17 +69,25 @@ struct HerdrTerminalSheet: View {
                 if let target {
                     let workspace = try await connection.workspace()
                     let current = connection.liveAgent(named: bot.herdrAgentName, in: workspace)
-                    if let current, !current.hasTerminal { throw BackendError.unavailable(HerdrAgentControls.renewNote(model: target.record.label)) }
+                    if let current, !current.hasTerminal {
+                        try Task.checkCancellation()
+                        // The picker was opened on an older reading. The next message renews the session, as the note says.
+                        store.markModelSwitch(bot)
+                        throw BackendError.unavailable(HerdrAgentControls.renewNote(model: target.record.label))
+                    }
                     guard target.record.matches(server: server.id, core: workspace.core, agent: current?.ref),
                           workspace.templates.first(where: { $0.name == current?.template })?.modelAgent == target.program,
                           current?.status?.state != "working", current?.status?.state != "blocked" else {
                         throw BackendError.unavailable("The session changed or is busy. Try the model switch when it is ready.")
                     }
-                } else if let workspace = try? await connection.workspace(useCache: true),
-                          let session = workspace.agents.first(where: { $0.ref == agent }), !session.hasTerminal {
+                } else {
+                    // Read now, not from the cache: a session without a terminal must never get one attached.
+                    let workspace = try await connection.workspace()
                     try Task.checkCancellation()
-                    structured = StructuredSession(agent: session, core: workspace.core)
-                    return
+                    if let session = workspace.agents.first(where: { $0.ref == agent }), !session.hasTerminal {
+                        structured = StructuredSession(agent: session, core: workspace.core)
+                        return
+                    }
                 }
                 let url = try await connection.connectedBaseURL().appendingPathComponent("chat-terminal")
                 try Task.checkCancellation()

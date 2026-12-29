@@ -1450,7 +1450,6 @@ struct LineView: View, Equatable {
     }
 }
 
-/// Interactive single- or multi-choice card that locks synchronously on first tap and closes once answered.
 /// Why a Claude turn ended without an answer, in the server's masked words.
 struct ClaudeErrorNotice: View {
     let text: String
@@ -1471,6 +1470,7 @@ struct ClaudeErrorNotice: View {
     }
 }
 
+/// Interactive single- or multi-choice card that locks synchronously on first tap and closes once answered.
 struct ChoiceCardView: View {
     let choices: ChatLine.Choices
     let state: MobileStore.Chat.ChoiceState

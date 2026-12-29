@@ -610,6 +610,16 @@ struct HerdrAgentControls: View {
         "\(model ?? "The new choice") is saved. This session runs without a terminal, so the change takes effect when the session renews: with your next message, once it is idle."
     }
 
+    /// What renewing `session` came to, from a reading taken after the choice was applied (nil: it could not be read).
+    /// Only a session that is still running waits for the next message; one nobody had written to is replaced at once.
+    nonisolated static func renewedNote(model: String?, session: HerdrClient.AgentRef, core: String, after: HerdrAgentReading?) -> String {
+        let choice = model ?? "The new choice"
+        guard let after else { return "\(choice) is saved, but the running session couldn’t be checked." }
+        if after.session == session, after.core == core { return renewNote(model: model) }
+        return after.session == nil ? "\(choice) is saved. No session is running now; one starts with your next message."
+            : "\(choice) is saved. A new session has replaced the earlier one."
+    }
+
     nonisolated static func restartNote(closed: Bool, starting: Bool) -> String {
         HerdrAgentControlsBody.restartNote(closed: closed, starting: starting)
     }
@@ -886,7 +896,9 @@ private struct HerdrAgentControlsBody: View {
                 // (`prepareDirectModel`). A session nobody has written to yet is replaced at once.
                 store.markModelSwitch(bot)
                 await applyChoice()
-                note = HerdrAgentControls.renewNote(model: reading.model.map(HerdrAgentReading.name))
+                let after = await store.refreshHerdrAgentReading(for: bot, requireFresh: true)
+                guard choice == store.herdrModel(for: bot), server == store.herdrServer(for: bot) else { return }
+                note = HerdrAgentControls.renewedNote(model: reading.model.map(HerdrAgentReading.name), session: session, core: core, after: after)
             } else if let program = runtime.modelAgent, HerdrAgentControls.supportsTerminalModelPicker(program), let selected = reading.model {
                 let record = HerdrModelConfirmation(server: server.id, core: core, address: session.address, created: session.createdMs, id: selected.id, label: HerdrAgentReading.name(selected))
                 switchTarget = HerdrPickerTarget(record: record, agent: session, program: program)

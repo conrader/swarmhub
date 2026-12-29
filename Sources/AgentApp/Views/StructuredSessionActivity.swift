@@ -20,6 +20,13 @@ struct StructuredSessionActivity: View {
     nonisolated static let note = "This session runs without a terminal. Read it and write to it in the chat; approvals appear in SwarmHub."
     nonisolated private static let shownTools = 12, shownMessages = 4
 
+    /// What is followed: another server, Core run or session starts over, also when SwiftUI keeps this view for it.
+    private struct Followed: Hashable {
+        let server: HerdrServer.ID
+        let core: String?
+        let agent: HerdrClient.AgentRef
+    }
+
     private var agent: HerdrClient.Agent { latest ?? session.agent }
 
     var body: some View {
@@ -55,10 +62,14 @@ struct StructuredSessionActivity: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .accessibilityElement(children: .contain).accessibilityIdentifier("session.activity")
-        .task(id: session.agent.ref) { await follow() }
+        .task(id: Followed(server: server.id, core: session.core, agent: session.agent.ref)) { await follow() }
     }
 
     private func follow() async {
+        latest = nil
+        log = nil
+        ended = false
+        problem = nil
         let ref = session.agent.ref
         while !Task.isCancelled {
             do {
@@ -72,12 +83,16 @@ struct StructuredSessionActivity: View {
                 let live = roster.core == session.core ? roster.agents.first { $0.ref == ref && $0.isLive } : nil
                 if let live { latest = live }
                 ended = live == nil
-                if let core = session.core ?? roster.core {
-                    let read = try await client.helperLog(core: core, helper: ref, includeScreen: false)
+                let core = session.core ?? roster.core
+                if let core {
+                    // An ended session is read once more. Its log may be gone by then, which is no reason to keep asking.
+                    let read: HerdrClient.HelperLog?
+                    if ended { read = try? await client.helperLog(core: core, helper: ref, includeScreen: false) }
+                    else { read = try await client.helperLog(core: core, helper: ref, includeScreen: false) }
                     try Task.checkCancellation()
-                    log = read
+                    if let read { log = read }
                 }
-                problem = nil
+                problem = log == nil ? Self.unreadNote(hasCore: core != nil) : nil
                 if ended { return }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -85,6 +100,12 @@ struct StructuredSessionActivity: View {
             }
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
         }
+    }
+
+    /// Said in place of the log when there is none to wait for.
+    nonisolated static func unreadNote(hasCore: Bool) -> String {
+        hasCore ? "The session has ended, and its activity could not be read."
+            : "This workspace does not share the session’s activity. Read the session in the chat."
     }
 
     nonisolated static func statusLine(_ agent: HerdrClient.Agent, ended: Bool) -> String {

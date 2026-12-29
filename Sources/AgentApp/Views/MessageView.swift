@@ -663,6 +663,7 @@ struct MessageRowView: View, @MainActor Equatable {
             ClaudeErrorNotice(text: message.content.trimmingCharacters(in: .whitespacesAndNewlines))
             // What it did before it failed.
             ActivityRow(message: message, expanded: stepsExpanded)
+            if let plan = message.turnPlan { MessagePlanView(plan: plan) }
         } else if showsAssistantBody {
             OrderedReply(message: message, actionTarget: actionTarget, stepsExpanded: stepsExpanded)
             // Below the answer: it arrives a moment later and must not move what is being read.
