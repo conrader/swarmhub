@@ -641,6 +641,15 @@ pub(super) const WITHOUT_OWN_WORDS_SQL: &str = concat!(
          ORDER BY e.id DESC
          LIMIT ?3");
 
+/// Episodes of the person with no index card of this format (`cards`), newest first. Looks at the same flags.
+pub(super) const WITHOUT_CARD_SQL: &str = concat!(
+    "SELECT e.id FROM bot_episodes e INDEXED BY bot_episodes_search_meta
+         WHERE e.id < ?1 AND e.archived_ms IS NULL AND e.embed_state = 'embedded'
+           AND ", from_person!(), "
+           AND NOT EXISTS (SELECT 1 FROM bot_episode_cards c WHERE c.episode_id = e.id AND c.format = ?2)
+         ORDER BY e.id DESC
+         LIMIT ?3");
+
 const SAID_AFTER_SQL: &str = concat!(
     "SELECT e.id FROM bot_episodes e
          WHERE e.bot_id = ?1 AND e.archived_ms IS NULL AND e.created_ms > ?2 AND e.created_ms <= ?3

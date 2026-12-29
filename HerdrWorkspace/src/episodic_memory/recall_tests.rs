@@ -313,6 +313,8 @@ fn stored_replies_and_the_look_for_unanswered_messages_read_no_whole_table() {
     assert!(steers.contains("INDEX journal_steers_by_agent (agent=? AND at_ms>?)"), "{steers}");
     let own_words = plan(search::WITHOUT_OWN_WORDS_SQL, &[&9_i64, &embed::OWN_WORDS_CHUNK, &40_i64]);
     assert!(own_words.contains("USING COVERING INDEX bot_episodes_search_meta (id<?)") && !own_words.contains("TEMP B-TREE"), "{own_words}");
+    let cards = plan(search::WITHOUT_CARD_SQL, &[&9_i64, &"card-1", &40_i64]);
+    assert!(cards.contains("USING COVERING INDEX bot_episodes_search_meta (id<?)") && !cards.contains("TEMP B-TREE"), "{cards}");
     let turns = plan(telemetry::CONTEXT_SQL, &[&"key", &"b", &1_i64]);
     assert!(turns.contains("journal_session_task_times (core_id=? AND address=? AND created_ms=? AND at_ms>? AND at_ms<?)"), "{turns}");
     // An older database gets the indexes at the next start, without a new version.

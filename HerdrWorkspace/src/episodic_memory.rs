@@ -4,6 +4,7 @@
 //! snapshot memory (`bots/memory.rs`), providing hybrid FTS5 + `bge-m3` recall across natural
 //! session rotations and past sessions without touching `500k/300k/10m` rotation thresholds.
 
+mod cards;
 pub(crate) mod embed;
 mod handoff;
 pub(crate) mod ingest;
@@ -64,8 +65,10 @@ pub(crate) const INDEXES: &str =
      CREATE INDEX IF NOT EXISTS journal_steers_by_agent ON journal(agent, at_ms, state)
          WHERE kind='task' AND detail='steer';";
 
-/// `reader_bot_id` marks a search in another bot's memory. Added like the indexes and not by a numbered migration.
-pub(crate) fn add_columns(db: &Connection) -> rusqlite::Result<()> {
+/// `bot_episode_cards`, and `reader_bot_id`, which marks a search in another bot's memory. Added like the indexes and
+/// not by a numbered migration.
+pub(crate) fn add_tables_and_columns(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(cards::TABLE)?;
     let known = db.prepare("SELECT 1 FROM pragma_table_info('bot_episode_search_events') WHERE name='reader_bot_id'")?.exists([])?;
     match (!known).then(|| db.execute_batch("ALTER TABLE bot_episode_search_events ADD COLUMN reader_bot_id TEXT")) {
         // Another process that opened the database at the same moment was first.
@@ -831,6 +834,8 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod card_tests;
 #[cfg(test)]
 mod gate_tests;
 #[cfg(test)]

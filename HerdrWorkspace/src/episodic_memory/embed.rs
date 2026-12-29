@@ -11,7 +11,7 @@
 
 use super::{
     DEFAULT_BACKFILL_DAYS, DEFAULT_MAX_BOT_STORAGE_BYTES, DEFAULT_RETENTION_DAYS, ENV_EMBED_MODEL,
-    ENV_EMBED_QUERY_TIMEOUT_MS, ENV_EMBED_URL, ingest, is_allowed_local_or_tailscale_url,
+    ENV_EMBED_QUERY_TIMEOUT_MS, ENV_EMBED_URL, cards, ingest, is_allowed_local_or_tailscale_url,
     is_feature_enabled, ranking::Voice, repair, search, steers,
 };
 use crate::{
@@ -1012,7 +1012,8 @@ pub(super) async fn store_missed(history: &History, days: i64) {
 /// 1. Idempotent startup 14-day pilot backfill (after short delay, never blocking boot), and the
 ///    messages that got no reply, then and every ten minutes.
 /// 2. Periodic + threshold-triggered `bge-m3` batch embedding with foreground yield & backoff.
-/// 3. Periodic 90-day TTL pruning.
+/// 3. Index cards for the person's messages, one at a time, when nothing is left to embed (`cards`).
+/// 4. Periodic 90-day TTL pruning.
 pub(crate) fn start_background_worker(history: History) {
     tokio::spawn(async move {
         tokio::time::sleep(STARTUP_BACKFILL_DELAY).await;
@@ -1054,6 +1055,8 @@ pub(crate) fn start_background_worker(history: History) {
         .await
         .unwrap_or(0);
         let mut backlog = Backlog::new(initial_pending);
+        let writer = cards::configured_writer();
+        let mut cards = cards::Cards::new();
         let mut yielded_recently = false;
         // Nothing can be embedded for now: wait the long interval, whatever is left to do.
         let mut paused = false;
@@ -1061,7 +1064,8 @@ pub(crate) fn start_background_worker(history: History) {
         let mut last_prune = tokio::time::Instant::now();
 
         loop {
-            match plan_worker_wait(consecutive_failures, backlog.waiting() && !paused, yielded_recently) {
+            let more = backlog.waiting() || (writer.is_some() && cards.waiting());
+            match plan_worker_wait(consecutive_failures, more && !paused, yielded_recently) {
                 WorkerWait::Backoff(dur) => {
                     tokio::time::sleep(dur).await;
                 }
@@ -1124,6 +1128,13 @@ pub(crate) fn start_background_worker(history: History) {
             }
             if done.flushed {
                 last_flush = tokio::time::Instant::now();
+                cards.look_again();
+            }
+            // Vectors first: they take a hundredth of the time, and embedding is what clears a new episode of secrets.
+            if let Some(writer) = writer
+                && !done.failed && !done.yielded && !backlog.waiting()
+            {
+                yielded_recently = cards.work_once(&history, writer).await == cards::Round::Yielded;
             }
         }
     });

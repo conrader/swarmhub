@@ -24,7 +24,7 @@ pub(super) const REPLY_WAIT_MS: i64 = 30 * 60_000;
 const DELIVERY_WAIT_MS: i64 = 10 * 60_000;
 /// So much of an ordinary message proves that a turn holds it: turns clip long requests.
 const PROOF_CHARS: usize = 200;
-const CONTEXT_LEAD: &str = "\n\nAnswering:\n";
+pub(super) const CONTEXT_LEAD: &str = "\n\nAnswering:\n";
 
 struct Message {
     text: String,
@@ -92,8 +92,14 @@ fn covered(db: &Connection, id: i64, message: &Message) -> rusqlite::Result<bool
     Ok(false)
 }
 
-/// What a message answers: the words the person quoted, or for a short one what the bot last said.
+/// What a message answers, cut to what an episode keeps of it.
 fn answered(db: &Connection, id: i64, short: bool) -> rusqlite::Result<Option<String>> {
+    Ok(answered_in_full(db, id, short)?.map(|said| ingest::context_text(&said)).filter(|said| !said.is_empty()))
+}
+
+/// What a message answers: the words the person quoted, or for a short one what the bot last said. As the journal has
+/// it: whoever sends it on must put it through the secret gate first.
+pub(super) fn answered_in_full(db: &Connection, id: i64, short: bool) -> rusqlite::Result<Option<String>> {
     let row: Option<(String, i64, Option<String>)> = db.query_row(
         "SELECT agent, at_ms, nullif(reply_excerpt,'') FROM journal WHERE id=?1",
         [id],
@@ -117,7 +123,7 @@ fn answered(db: &Connection, id: i64, short: bool) -> rusqlite::Result<Option<St
             }
         }
     }
-    Ok(said.map(|said| ingest::context_text(&said)).filter(|said| !said.is_empty()))
+    Ok(said)
 }
 
 /// Title and body of the episode of one message whose cleaned text is `text`.

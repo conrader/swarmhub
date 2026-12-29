@@ -7,7 +7,7 @@
 //! continues where it was and a finished one changes nothing. The original rows and vectors are
 //! kept in a separate file first; `--undo` puts them back.
 
-use super::{DEFAULT_MAX_BOT_STORAGE_BYTES, ingest, is_pilot_bot, steers};
+use super::{DEFAULT_MAX_BOT_STORAGE_BYTES, cards, ingest, is_pilot_bot, steers};
 use super::search;
 use crate::{bots, history::{self, History}, project_notes::chunker};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -185,7 +185,7 @@ fn keep_original(db: &Connection, backup: &mut Connection, ids: &[i64]) -> rusql
     tx.commit()
 }
 
-/// The full-text table has no update trigger for text, so its row is written again here.
+/// The full-text row is written again too, without the index card, which was about the old text.
 fn write_text(db: &Connection, id: i64, title: &str, body: &str, hash: &str, state: &str) -> rusqlite::Result<bool> {
     if db.execute(
         "UPDATE bot_episodes SET title=?2, body=?3, body_hash=?4, embed_state=?5, archived_ms=NULL WHERE id=?1",
@@ -194,13 +194,8 @@ fn write_text(db: &Connection, id: i64, title: &str, body: &str, hash: &str, sta
         return Ok(false);
     }
     db.execute("DELETE FROM bot_episode_chunks WHERE episode_id=?1", [id])?;
-    db.execute("DELETE FROM bot_episodes_fts WHERE rowid=?1", [id])?;
-    db.execute(
-        "INSERT INTO bot_episodes_fts(rowid,bot_id,title,body)
-         SELECT id, bot_id, replace(replace(title,'ł','l'),'Ł','l'), replace(replace(body,'ł','l'),'Ł','l')
-           FROM bot_episodes WHERE id=?1 AND embed_state!='skipped_secret'",
-        [id],
-    )?;
+    ingest::index_text(db, id, "")?;
+    cards::forget(db, id)?;
     Ok(true)
 }
 
