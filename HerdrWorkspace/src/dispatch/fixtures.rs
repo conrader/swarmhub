@@ -1773,3 +1773,103 @@ fn recorded_claude_stream_frames_start_end_and_stop_a_turn() {
     assert!(crate::agent::claude_stream::aborted(&stopped));
     assert_eq!(event(stopped), Event::Completed(id));
 }
+
+/// One turn as Claude Code 2.1.358 writes it with `--include-partial-messages` (shapes of 2026-12-29, short texts): a
+/// message that starts a sub-agent, the sub-agent's own frames, the limits of the account, the last message and the
+/// result, which names the message `id`.
+pub(crate) fn claude_partial_turn(session: &str, id: &str) -> Vec<Value> {
+    const MODEL: &str = "claude-opus-5-6";
+    let stream = |parent: Value, event: Value| {
+        json!({"type":"stream_event","event":event,"session_id":session,"parent_tool_use_id":parent,"uuid":"f0000000-0000-4000-8000-000000000001"})
+    };
+    let main = |event: Value| stream(Value::Null, event);
+    let start = |message: &str, usage: &Value| {
+        main(json!({"type":"message_start","message":{"id":message,"type":"message","role":"assistant","model":MODEL,"content":[],"usage":usage}}))
+    };
+    let block = |index: u64| main(json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}));
+    let text = |text: &str| json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}});
+    let assistant = |parent: Value, message: &str, content: Value, usage: &Value| {
+        json!({"type":"assistant","message":{"id":message,"type":"message","role":"assistant","model":MODEL,"content":content,"usage":usage},
+            "parent_tool_use_id":parent,"session_id":session})
+    };
+    let first = json!({"input_tokens":10,"cache_creation_input_tokens":1000,"cache_read_input_tokens":5000,"output_tokens":5});
+    let agent = json!({"input_tokens":3,"cache_creation_input_tokens":90000,"cache_read_input_tokens":0,"output_tokens":7});
+    let last = json!({"input_tokens":12,"cache_creation_input_tokens":200,"cache_read_input_tokens":6000,"output_tokens":20});
+    let tool = json!([{"type":"tool_use","id":"toolu_1","name":"Agent","input":{}}]);
+    vec![
+        start("msg_1", &first),
+        block(0),
+        main(text("Let me")),
+        main(text(" look.")),
+        assistant(Value::Null, "msg_1", json!([{"type":"text","text":"Let me look."}]), &first),
+        main(json!({"type":"content_block_stop","index":0})),
+        main(json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}})),
+        // A second block of the same message repeats its usage.
+        assistant(Value::Null, "msg_1", tool, &first),
+        main(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":first})),
+        main(json!({"type":"message_stop"})),
+        stream(json!("toolu_1"), json!({"type":"message_start","message":{"id":"msg_agent","model":MODEL,"usage":agent}})),
+        stream(json!("toolu_1"), text("SUB-AGENT")),
+        assistant(json!("toolu_1"), "msg_agent", json!([{"type":"text","text":"SUB-AGENT"}]), &agent),
+        json!({"type":"rate_limit_event","session_id":session,"rate_limit_info":{"status":"allowed","resetsAt":4_000_000_000_i64,
+            "rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,
+            "unifiedWindows":{"five_hour":{"utilization":0.125,"resetsAt":4_000_000_000_i64},"seven_day":{"utilization":0.29,"resetsAt":4_000_500_000_i64}}}}),
+        start("msg_2", &last),
+        block(0),
+        main(text("Do")),
+        main(text("ne.")),
+        assistant(Value::Null, "msg_2", json!([{"type":"text","text":"Done."}]), &last),
+        main(json!({"type":"content_block_stop","index":0})),
+        main(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":last})),
+        main(json!({"type":"message_stop"})),
+        // `usage` adds up the calls of the turn.
+        json!({"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","terminal_reason":"completed","result":"Done.",
+            "session_id":session,"user_message_uuid":id,"user_message_uuids":[id],
+            "usage":{"input_tokens":22,"cache_creation_input_tokens":1200,"cache_read_input_tokens":11000,"output_tokens":25},
+            "modelUsage":{"claude-haiku-5-5":{"inputTokens":9,"outputTokens":1,"contextWindow":100_000},
+                "claude-opus-5-6[1m]":{"inputTokens":22,"outputTokens":25,"contextWindow":1_000_000}}}),
+    ]
+}
+
+#[test]
+fn partial_frames_of_the_main_thread_give_the_text_and_no_other_frame_does() {
+    use crate::agent::claude_stream::{Partial, partial};
+    let turn = claude_partial_turn("root", "mine");
+    let parts: Vec<_> = turn.iter().filter_map(|frame| partial(frame, "root")).collect();
+    assert_eq!(
+        parts,
+        [
+            Partial::Message(Some("msg_1")),
+            Partial::Text("Let me"),
+            Partial::Text(" look."),
+            Partial::Message(Some("msg_2")),
+            Partial::Text("Do"),
+            Partial::Text("ne."),
+        ]
+    );
+    assert!(turn.iter().all(|frame| partial(frame, "another").is_none()));
+}
+
+#[test]
+fn the_context_is_that_of_the_last_call_on_the_main_thread_and_not_the_sum_of_the_result() {
+    let mut meter = crate::agent::claude_stream::ContextMeter::default();
+    let readings: Vec<_> = claude_partial_turn("root", "mine").iter().filter_map(|frame| meter.note(frame, "root")).collect();
+    let seen: Vec<_> = readings.iter().map(|usage| (usage.context_tokens, usage.window_tokens, usage.total_tokens)).collect();
+    assert_eq!(seen, [(Some(6_015), None, 6_015), (Some(6_232), None, 12_247), (Some(6_232), Some(1_000_000), 12_247)]);
+    let last = readings.last().unwrap();
+    assert_eq!(
+        (last.input_tokens, last.uncached_input_tokens, last.cache_read_tokens, last.output_tokens, last.model.as_deref()),
+        (Some(6_212), Some(212), Some(6_000), Some(20), Some("claude-opus-5-6"))
+    );
+    let assistant = |model: &str, input: u64| {
+        json!({"type":"assistant","session_id":"root","parent_tool_use_id":null,
+            "message":{"id":format!("{model}-{input}"),"model":model,"usage":{"input_tokens":input,"output_tokens":0}}})
+    };
+    // Claude Code's own messages count nothing. The known window stays, also when a result leaves it out.
+    assert_eq!(meter.note(&assistant("<synthetic>", 0), "root"), None);
+    assert_eq!(meter.note(&json!({"type":"result","session_id":"root"}), "root"), None);
+    assert_eq!(meter.note(&assistant("claude-opus-5-6", 50), "root").unwrap().window_tokens, Some(1_000_000));
+    // Another model has its own window: from its name, or none.
+    assert_eq!(meter.note(&assistant("claude-haiku-5-5", 50), "root").unwrap().window_tokens, None);
+    assert_eq!(meter.note(&assistant("claude-sonnet-5-6[1m]", 50), "root").unwrap().window_tokens, Some(1_000_000));
+}

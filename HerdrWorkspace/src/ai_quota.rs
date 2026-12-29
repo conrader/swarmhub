@@ -359,6 +359,54 @@ pub(crate) fn save_claude(journal: &Path, launch: &str, status: &Value, who: &Cl
     upsert_on(&mut db, launch, &key("Claude", who.account.as_deref()), |current| merge_claude(current, who, limits, now))
 }
 
+/// The windows of a `rate_limit_event` of Claude Code over stream-json, as the status line gives them. An event tells
+/// `utilization` as a fraction (0 to 1, above 1 past the limit) and `resetsAt` in Unix seconds. The fields beside
+/// `unifiedWindows` are about the one window that `rateLimitType` names. Windows with other names are left out.
+fn claude_event_limits(info: &Value) -> Value {
+    let mut limits = serde_json::Map::new();
+    for name in ["five_hour", "seven_day"] {
+        let window = &info["unifiedWindows"][name];
+        let named = (info["rateLimitType"] == name).then_some(info);
+        let Some(used) = window["utilization"].as_f64().or_else(|| named?["utilization"].as_f64()).filter(|used| *used >= 0.0) else {
+            continue;
+        };
+        // 0.29 * 100 is a little less than 29, which `claude_window` would floor to 28.
+        let percent = (used * 100.0 * 1e6).round() / 1e6;
+        let resets_at = seconds(&window["resetsAt"]).or_else(|| seconds(&named?["resetsAt"]));
+        limits.insert(name.into(), serde_json::json!({"used_percentage": percent, "resets_at": resets_at}));
+    }
+    Value::Object(limits)
+}
+
+/// `merge_claude` for an event. A window that comes without its reset keeps the saved one until then.
+fn merge_claude_event(current: Option<&Quota>, who: &ClaudeAccount, limits: &Value, now_ms: i64) -> Option<Quota> {
+    let mut limits = limits.clone();
+    let earlier = current.filter(|quota| quota.account_id == who.account);
+    for (name, saved) in [
+        ("five_hour", earlier.and_then(|quota| quota.primary.as_ref())),
+        ("seven_day", earlier.and_then(|quota| quota.secondary.as_ref())),
+    ] {
+        if let Some(window) = limits.get_mut(name)
+            && window["resets_at"].is_null()
+            && let Some(at) = saved.and_then(|saved| saved.resets_at).filter(|at| at.saturating_mul(1000) > now_ms)
+        {
+            window["resets_at"] = at.into();
+        }
+    }
+    merge_claude(current, who, &limits, now_ms)
+}
+
+/// Saves the `rate_limit_info` of one `rate_limit_event` for this launch's core. A stream has no status line.
+pub(crate) fn save_claude_event(journal: &Path, launch: &str, info: &Value, who: &ClaudeAccount) -> Result<(), Box<dyn std::error::Error>> {
+    let limits = claude_event_limits(info);
+    if limits.as_object().is_none_or(serde_json::Map::is_empty) {
+        return Ok(());
+    }
+    let mut db = crate::history::connect(journal, STATUS_LINE_WAIT)?;
+    let now = crate::history::now();
+    upsert_on(&mut db, launch, &key("Claude", who.account.as_deref()), |current| merge_claude_event(current, who, &limits, now))
+}
+
 /// "5-hour 12% · weekly 48%": what SwarmHub's Claude status line shows when the person has none of their own.
 pub(crate) fn claude_summary(status: &Value) -> Option<String> {
     let limits = &status["rate_limits"];
@@ -1184,6 +1232,40 @@ mod tests {
         assert!(merge_claude(None, &ClaudeAccount::default(), &json!({"spend_limit":{"used_percentage":63}}), 1).is_none());
         assert_eq!(claude_summary(&json!({"rate_limits":both})).as_deref(), Some("Claude usage: 5-hour 23% · weekly 99%"));
         assert_eq!(claude_summary(&json!({})), None);
+    }
+
+    #[test]
+    fn a_claude_rate_limit_event_fills_the_windows_it_names_and_keeps_the_rest() {
+        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let launch = crate::bots::testing::session(&history, "Agent", "t1");
+        let (soon, later) = (4_000_000_000_i64, 4_000_500_000_i64);
+        let save = |info: Value| {
+            save_claude_event(history.file(), &launch, &info, &who("U1", false)).unwrap();
+            let saved = readings(&history.db().unwrap(), "core").unwrap();
+            assert!(saved.len() <= 1);
+            saved.into_iter().next()
+        };
+        let window = |used_percent, mins, at| Some(Window { used_percent, window_mins: Some(mins), resets_at: Some(at) });
+        // Nothing that can be named: no windows, an unknown one, or no number.
+        for nothing in [
+            Value::Null,
+            json!({"status":"allowed","resetsAt":soon,"rateLimitType":"five_hour","isUsingOverage":false}),
+            json!({"rateLimitType":"overage","utilization":0.5,"unifiedWindows":{"seven_day_new":{"utilization":0.5}}}),
+            json!({"unifiedWindows":{"five_hour":{"utilization":null},"seven_day":{"utilization":-1.0}}}),
+        ] {
+            assert_eq!(save(nothing), None);
+        }
+        // Fractions become whole percents. The reset beside the windows is that of the named one.
+        let first = save(json!({"status":"allowed","resetsAt":later,"rateLimitType":"seven_day","isUsingOverage":false,
+            "unifiedWindows":{"five_hour":{"utilization":0.995,"resetsAt":soon},"seven_day":{"utilization":0.29}}})).unwrap();
+        assert_eq!((first.provider.as_str(), first.account_id.as_deref()), ("Claude", Some("U1")));
+        assert_eq!((first.primary, first.secondary), (window(99, FIVE_HOURS, soon), window(29, WEEK, later)));
+        // A sparse event changes one window and takes neither its reset nor the other window away.
+        let next = save(json!({"rateLimitType":"five_hour","resetsAt":soon,"unifiedWindows":{"seven_day":{"utilization":0.31}}})).unwrap();
+        assert_eq!((next.primary, next.secondary), (window(99, FIVE_HOURS, soon), window(31, WEEK, later)));
+        // Past the limit is full. Without `unifiedWindows` the fields of the event are about the window it names.
+        let full = save(json!({"status":"rejected","rateLimitType":"five_hour","utilization":1.2,"resetsAt":soon})).unwrap();
+        assert_eq!((full.primary, full.secondary), (window(100, FIVE_HOURS, soon), window(31, WEEK, later)));
     }
 
     #[test]

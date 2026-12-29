@@ -1338,7 +1338,9 @@ fn is_delta(p: Protocol, f: &Value, session: &str, active_turn: Option<&str>) ->
                 )
         }
         Protocol::Claude => {
-            f["type"] == "assistant" && f["session_id"] == session && f["parent_tool_use_id"].is_null()
+            (f["type"] == "assistant" || (f["type"] == "stream_event" && f["event"]["type"] == "content_block_delta"))
+                && f["session_id"] == session
+                && f["parent_tool_use_id"].is_null()
         }
     }
 }
@@ -2656,11 +2658,112 @@ fn acp_usage(v: &Value) -> Option<crate::session_usage::SessionUsage> {
     })
 }
 
+/// The reply so far, shown live over `replies.sock` until it is cleared. It is never saved as a reply.
+struct DraftFeed {
+    path: std::path::PathBuf,
+    sock: Option<UnixStream>,
+    draft: String,
+}
+
+impl DraftFeed {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path, sock: None, draft: String::new() }
+    }
+
+    /// Takes the draft back: the workspace drops it when the connection closes.
+    fn clear(&mut self) {
+        self.sock = None;
+        self.draft.clear();
+    }
+
+    async fn push(&mut self, key: &str, id: &str, chunk: &str) {
+        if push_bounded(&mut self.draft, chunk, ACP_DRAFT_LIMIT)
+            && !self.draft.trim().is_empty()
+            && let Ok(mut line) = serde_json::to_vec(&json!({"key": key, "id": id, "text": self.draft}))
+        {
+            line.push(b'\n');
+            let write = async {
+                if self.sock.is_none() {
+                    self.sock = Some(UnixStream::connect(&self.path).await?);
+                }
+                match &mut self.sock {
+                    Some(sock) => sock.write_all(&line).await,
+                    None => Ok(()),
+                }
+            };
+            if !matches!(timeout(ACP_FEED_WAIT, write).await, Ok(Ok(()))) {
+                self.sock = None;
+            }
+        }
+    }
+}
+
+/// What a Claude session shows while it works: the message it is writing, how full its context is, and the limits of
+/// its account. It saves no reply. Only the Stop hook does.
+struct ClaudeLive {
+    journal: std::path::PathBuf,
+    feed: DraftFeed,
+    /// The id of the message that is being written.
+    message: String,
+    /// A message began and has no text yet. The one before it stays until then.
+    replaces: bool,
+    context: claude_stream::ContextMeter,
+}
+
+impl ClaudeLive {
+    fn new(journal: std::path::PathBuf, feed_path: std::path::PathBuf) -> Self {
+        Self {
+            journal,
+            feed: DraftFeed::new(feed_path),
+            message: "claude-message".into(),
+            replaces: false,
+            context: Default::default(),
+        }
+    }
+
+    async fn on_frame(&mut self, db: &Connection, key: &str, session: &str, f: &Value) {
+        match claude_stream::partial(f, session) {
+            Some(claude_stream::Partial::Message(id)) => {
+                self.message = id
+                    .map(|id| format!("claude-{id}"))
+                    .filter(|id| crate::opencode_agent::valid_reply_id(id))
+                    .unwrap_or_else(|| "claude-message".into());
+                self.replaces = true;
+            }
+            Some(claude_stream::Partial::Text(text)) if !text.is_empty() => {
+                if std::mem::take(&mut self.replaces) {
+                    self.feed.draft.clear();
+                }
+                self.feed.push(key, &self.message, text).await;
+            }
+            _ => {}
+        }
+        if let Some(usage) = self.context.note(f, session) {
+            let _ = crate::session_usage::Change::Report(session.to_owned(), usage).save_to(db, key);
+        }
+        if f["type"] == "rate_limit_event" {
+            self.save_limits(key, &f["rate_limit_info"]);
+        }
+        // Every turn ends with a `result`, a stopped one too, and the next one begins with an `init`. The Stop hook has
+        // saved the reply by then.
+        if (f["type"] == "result" && f["session_id"] == session) || claude_stream::is_init(f, session) {
+            self.feed.clear();
+        }
+    }
+
+    fn save_limits(&self, key: &str, info: &Value) {
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return };
+        let who = crate::ai_quota::cached_claude_account(
+            &self.journal.with_file_name("claude-account.json"),
+            &crate::first_time::claude_file(&home),
+        );
+        let _ = crate::ai_quota::save_claude_event(&self.journal, key, info, &who);
+    }
+}
+
 struct AcpStream {
     db_path: std::path::PathBuf,
-    feed_path: std::path::PathBuf,
-    feed_sock: Option<UnixStream>,
-    draft: String,
+    feed: DraftFeed,
     full_reply: String,
     turn_id: Option<u64>,
 }
@@ -2702,17 +2805,14 @@ impl AcpStream {
     fn new(db_path: std::path::PathBuf, feed_path: std::path::PathBuf) -> Self {
         Self {
             db_path,
-            feed_path,
-            feed_sock: None,
-            draft: String::new(),
+            feed: DraftFeed::new(feed_path),
             full_reply: String::new(),
             turn_id: None,
         }
     }
 
     fn reset(&mut self) {
-        self.feed_sock = None;
-        self.draft.clear();
+        self.feed.clear();
         self.full_reply.clear();
         self.turn_id = None;
     }
@@ -2738,28 +2838,7 @@ impl AcpStream {
             && !chunk.is_empty()
         {
             push_bounded(&mut self.full_reply, &chunk, ACP_REPLY_LIMIT);
-            if push_bounded(&mut self.draft, &chunk, ACP_DRAFT_LIMIT)
-                && !self.draft.trim().is_empty()
-                && let Ok(mut line) = serde_json::to_vec(&json!({
-                    "key": key,
-                    "id": format!("acp-{turn_id}"),
-                    "text": self.draft,
-                }))
-            {
-                line.push(b'\n');
-                let write = async {
-                    if self.feed_sock.is_none() {
-                        self.feed_sock = Some(UnixStream::connect(&self.feed_path).await?);
-                    }
-                    match &mut self.feed_sock {
-                        Some(sock) => sock.write_all(&line).await,
-                        None => Ok(()),
-                    }
-                };
-                if !matches!(timeout(ACP_FEED_WAIT, write).await, Ok(Ok(()))) {
-                    self.feed_sock = None;
-                }
-            }
+            self.feed.push(key, &format!("acp-{turn_id}"), &chunk).await;
         }
         if let Some(usage) = acp_usage(update).or_else(|| acp_usage(&f["params"])) {
             let _ = crate::session_usage::Change::Report(session.to_owned(), usage).save_to(db, key);
@@ -2849,9 +2928,8 @@ impl AcpStream {
         if committed {
             crate::live_reply::notify_reply(&self.db_path, key);
         }
-        self.feed_sock = None;
+        self.feed.clear();
         self.turn_id = None;
-        self.draft.clear();
     }
 }
 
@@ -3080,7 +3158,8 @@ async fn run(
     let mut turn_error: Option<claude_stream::TurnError> = None;
     // An interrupt of a message that Claude Code has not started on yet.
     let mut held: Option<UnixStream> = None;
-    let mut acp_stream = AcpStream::new(db_path.clone(), feed_path);
+    let mut acp_stream = AcpStream::new(db_path.clone(), feed_path.clone());
+    let mut claude_live = ClaudeLive::new(db_path.clone(), feed_path);
     let mut steer: Option<(Pending, String)> = None;
     // A turn may finish before the steer RPC. Keep its original turn ID
     // until the response or the end of the caller's response window.
@@ -3283,6 +3362,7 @@ async fn run(
                         }
                         _ => {}
                     }
+                    claude_live.on_frame(db, key, session, &f).await;
                     claude_stream::note_error(&mut turn_error, &f);
                     if claude_stream::is_init(&f, session) {
                         turn_error = None;
@@ -3622,6 +3702,87 @@ mod tests {
             idle(&d, a).await;
             hook();
             assert_eq!(rows(), saved, "the result frame is no second reply");
+        })
+        .await;
+    }
+
+    /// The lines of the first connection to `replies.sock`, once it is closed.
+    fn drafts_of(history: &History) -> tokio::task::JoinHandle<Vec<Value>> {
+        let feed = UnixListener::bind(history.file().with_file_name("replies.sock")).unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = feed.accept().await.unwrap();
+            let mut lines = BufReader::new(sock).lines();
+            let mut drafts = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                drafts.push(serde_json::from_str(&line).unwrap());
+            }
+            drafts
+        })
+    }
+
+    #[tokio::test]
+    async fn a_claude_turn_shows_its_text_live_and_only_the_stop_hook_saves_the_reply() {
+        with_writer(Protocol::Claude, async |d, a, mut frames, replies| {
+            let feed = drafts_of(d.history);
+            let id = start_claude(&d, a, &mut frames, &replies).await;
+            for frame in crate::dispatch::fixtures::claude_partial_turn("root", &id) {
+                replies.send(frame).await.unwrap();
+            }
+            idle(&d, a).await;
+            // The connection is closed although the session goes on: the end of the turn took the draft back.
+            let drafts = timeout(Duration::from_secs(5), feed).await.unwrap().unwrap();
+            assert!(drafts.iter().all(|draft| draft["key"] == d.key.as_str()));
+            let shown: Vec<_> = drafts.iter().map(|draft| (draft["id"].as_str().unwrap(), draft["text"].as_str().unwrap())).collect();
+            assert_eq!(
+                shown,
+                [("claude-msg_1", "Let me"), ("claude-msg_1", "Let me look."), ("claude-msg_2", "Do"), ("claude-msg_2", "Done.")]
+            );
+
+            let db = d.history.db().unwrap();
+            let saved = || -> i64 {
+                db.query_row("SELECT count(*) FROM journal WHERE reply_for=?1 AND kind='reply'", [&d.key], |r| r.get(0)).unwrap()
+            };
+            assert_eq!(saved(), 0, "neither the partial text nor the result is a reply");
+            let hook = || {
+                history::publish_reply(d.history.file(), &d.key, "Claude Code", "Done.", Some("claude:root:prompt:done")).unwrap()
+            };
+            assert!(hook());
+            hook();
+            assert_eq!(saved(), 1);
+
+            let usage: String =
+                db.query_row("SELECT session_usage FROM journal WHERE launch_key=?1", [&d.key], |r| r.get(0)).unwrap();
+            let usage: Value = serde_json::from_str(&usage).unwrap();
+            assert_eq!((&usage["context_tokens"], &usage["window_tokens"]), (&json!(6_232), &json!(1_000_000)));
+            let quota: String = db.query_row("SELECT reading FROM codex_quota", [], |r| r.get(0)).unwrap();
+            let quota: Value = serde_json::from_str(&quota).unwrap();
+            assert_eq!(quota["provider"], "Claude");
+            assert_eq!((&quota["primary"]["used_percent"], &quota["secondary"]["used_percent"]), (&json!(12), &json!(29)));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_stopped_claude_turn_takes_its_draft_back_and_saves_nothing() {
+        with_writer(Protocol::Claude, async |d, a, mut frames, replies| {
+            let feed = drafts_of(d.history);
+            let id = start_claude(&d, a, &mut frames, &replies).await;
+            // Up to the first text of the turn.
+            for frame in crate::dispatch::fixtures::claude_partial_turn("root", &id).into_iter().take(3) {
+                replies.send(frame).await.unwrap();
+            }
+            replies
+                .send(json!({"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"root",
+                    "terminal_reason":"aborted_streaming","user_message_uuid":id}))
+                .await
+                .unwrap();
+            idle(&d, a).await;
+            let drafts = timeout(Duration::from_secs(5), feed).await.unwrap().unwrap();
+            assert_eq!(drafts.len(), 1);
+            assert_eq!(drafts[0]["text"], "Let me");
+            let saved: i64 = d.history.db().unwrap()
+                .query_row("SELECT count(*) FROM journal WHERE reply_for=?1", [&d.key], |r| r.get(0)).unwrap();
+            assert_eq!(saved, 0);
         })
         .await;
     }
