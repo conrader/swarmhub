@@ -1344,7 +1344,7 @@ async fn helpers_in_the_holder_are_listed_and_kept_without_core() {
 
 /// Sessions of the structured programs run `sleep` in this holder. A review still starts its own program.
 async fn keep_running(holder: &HolderBackend) {
-    for template in [OLD, CODEX, AGY] {
+    for template in [OLD, CODEX, AGY, CLAUDE] {
         holder.register_template_command(template, vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]).await;
     }
 }

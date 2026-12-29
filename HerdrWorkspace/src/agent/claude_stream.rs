@@ -5,7 +5,7 @@
 //! These sessions run on the login of a Claude subscription only. Whatever would be billed per use ends the session.
 use super::CLAUDE_ROOT_PID_ENV;
 use crate::dispatch::structured::{self, Event, Protocol, Wire};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read},
@@ -225,6 +225,7 @@ pub(super) fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::{ffi::OsStr, time::Duration};
 
     const SESSION: &str = "695ac250-81d3-4d44-b106-925f0b54a6de";
