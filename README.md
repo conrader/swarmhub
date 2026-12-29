@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.272`)
+## At a Glance (`v0.8.273`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,11 +76,11 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.272](docs/releases/v0.8.272.md) *(build 304)*
-- Routes cross-provider Codex and Antigravity background helpers and Codex code-review helpers into the upgrade-surviving session holder, eliminating redundant legacy session calls and keeping reviews alive across server updates.
-- Prevents duplicate launches and cleans up stranded helper sessions cleanly whenever a session-holder start response is interrupted.
+### [SwarmHub 0.8.273](docs/releases/v0.8.273.md) *(build 305)*
+- Runs Antigravity code-review and per-tool-reviewed helpers inside the upgrade-surviving session holder with strict fail-closed read-only isolation in a private per-launch directory.
+- Keeps only the newest pre-upgrade database backup by default (configurable via `SWARMHUB_UPDATE_BACKUPS_KEPT`), preventing multi-gigabyte backup pileups across rapid server updates while preserving one-click rollback.
 
-[Everything in 0.8.272](docs/releases/v0.8.272.md)
+[Everything in 0.8.273](docs/releases/v0.8.273.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.273 (build 305)
+
+Server 0.2.193 · iOS 0.8.273 (build 40).
+
+- Routes direct and chained Antigravity `--review` helpers and `review_every_tool` Antigravity helpers of holder bots into the upgrade-surviving session holder over ACP (requiring Antigravity CLI ≥1.5.30), isolating reviews in a private `0700` per-launch `agy-home` under `helper-tmp/<key>` with fail-closed `review-antigravity-read-only` hook, `review_only` ACP permission denial, and terminal-less `T` → deny handling (#todo-2521 P1.3 Step 9c-1).
+- Lowers pre-upgrade journal backup retention in `update.rs` from `3` to `1` by default (always preserving the newest pre-upgrade backup unconditionally; configurable via `SWARMHUB_UPDATE_BACKUPS_KEPT >= 1`) to prevent multi-GiB `workspace-before-*.sqlite3` pileups across rapid releases (#todo-7659).
+
 ## 0.8.272 (build 304)
 
 Server 0.2.192 · iOS 0.8.272 (build 39).
