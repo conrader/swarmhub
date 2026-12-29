@@ -37,7 +37,7 @@ On the Mac, use Activity for pending decisions, the bot’s routines panel for s
 - The bridge delivers messages between registered bots and tracks handoffs while the Mac app is closed. Creating a new bot from a proposal still requires the Mac app.
 - PR watches support public GitHub Checks. They end after the first observed failure, a closed PR, or seven days. [Bot communication](bot-communication.md)
 - All agents on a server run as the same account. The projects a bot may use, and whether it is told about helpers, are not isolation ([Trust and security](architecture.md#trust-and-security)).
-- "About you" is one text for all bots on all servers, at most 4,000 characters (6,000 bytes). Only a main bot suggests additions, and the first conversation's rules (one question per reply, no other work until asked) are instructions to the bot, not something the app enforces.
+- "About you" is one text for all bots on all servers, at most 4,000 characters (5,000 bytes). Only a main bot suggests additions, and the first conversation's rules (one question per reply, no other work until asked) are instructions to the bot, not something the app enforces.
 
 ## Helpers
 

@@ -102,7 +102,7 @@ struct HerdrTeamRegistrationTests {
         let main = team[15]
         store.bots = team
         store.setCanManageBots(main, true)
-        store.aboutYou = String(repeating: "a", count: HerdrAboutYou.limit)
+        store.aboutYou = String(repeating: "雪", count: HerdrAboutYou.byteLimit / 3)
         store.removedBots[server.id] = ["another-installation"]
         var backend = try store.herdrBackend(for: main)
         backend.messageNote = nil

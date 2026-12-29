@@ -17,7 +17,7 @@ import Testing
 }
 
 @Test func aLongAboutYouIsKeptUpToTheRaisedLimit() {
-    #expect(HerdrAboutYou.limit == 4_000 && HerdrAboutYou.byteLimit == 6_000)
+    #expect(HerdrAboutYou.limit == 4_000 && HerdrAboutYou.byteLimit == 5_000)
     // Far past the old 800 characters an addition still joins the text; the new ceiling holds to the character.
     let long = String(repeating: "a", count: 3_900)
     #expect(HerdrAboutYou.clean(long) == long && HerdrAboutYou.adding("Likes tea.", to: long) == long + "\nLikes tea.")
@@ -26,10 +26,10 @@ import Testing
     #expect(HerdrAboutYou.capped(String(repeating: "a", count: 5_000)).count == HerdrAboutYou.limit)
     // A script with several bytes to a character reaches the byte ceiling first, on a character boundary.
     let snow = HerdrAboutYou.clean(String(repeating: "雪", count: 4_000))
-    #expect(snow == String(repeating: "雪", count: 2_000) && HerdrAboutYou.adding("x", to: snow) == nil)
+    #expect(snow == String(repeating: "雪", count: 1_666) && HerdrAboutYou.adding("xxx", to: snow) == nil)
     #expect(HerdrAboutYou.note(snow).utf8.count <= HerdrClient.instructionsBytes, "a running agent can be told all of it at once")
     // The counter in Settings names the ceiling that is reached first.
-    #expect(AboutYouCopy.count("") == "0 of 4000 characters" && AboutYouCopy.count(long) == "3900 of 4000 characters" && AboutYouCopy.count(snow) == "6000 of 6000 bytes")
+    #expect(AboutYouCopy.count("") == "0 of 4000 characters" && AboutYouCopy.count(long) == "3900 of 4000 characters" && AboutYouCopy.count(snow) == "4998 of 5000 bytes")
     // Cut to a smaller room, the text ends with a whole line or a whole word.
     #expect(HerdrAboutYou.excerpt("Goes by Sam.\nLikes tea.", bytes: 18) == "Goes by Sam." && HerdrAboutYou.excerpt("Goes by Sam.", bytes: 9) == "Goes by" && HerdrAboutYou.excerpt("Goes", bytes: -1) == "")
     #expect(HerdrAboutYou.note("Goes by Sam.", bytes: 20) == "", "no lead without text")
@@ -69,6 +69,14 @@ import Testing
     }
     let crowded = HerdrClient.firstMessageBudget(instructions: standing, hasFiles: true)
     #expect(backend.launchInstructions(besideMessage: crowded, hasFiles: true) == standing)
+
+    // An oversized persona without app notes or roster stays capped so firstMessageBudget is never exhausted.
+    let solo = Bot(name: "Solo", persona: String(repeating: "p", count: 20_000), backend: .herdr)
+    var soloBackend = try store.herdrBackend(for: solo)
+    soloBackend.notes = []
+    soloBackend.roster = nil
+    #expect((soloBackend.standingInstructions?.utf8.count ?? 0) <= HerdrClient.instructionsBytes - 2)
+    #expect(HerdrClient.firstMessageBudget(instructions: soloBackend.standingInstructions, hasFiles: true) > 4_000)
 
     // At the new ceiling Remember still says that the text is full, and the addition stays offered.
     store.aboutYou = String(repeating: "a", count: 5_000)

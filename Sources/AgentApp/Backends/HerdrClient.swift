@@ -1365,9 +1365,13 @@ struct HerdrClient: Sendable {
 
     /// The first task of a new agent: the bot's standing instructions (with the app's notes after them), then the
     /// message. A running agent already has them.
+    private static let firstTaskPrefixHead = "Standing instructions for this whole conversation:\n"
+    private static let firstTaskPrefixTail = "\n\nMy first message:\n"
+
     private static func firstTaskPrefix(_ instructions: String?) -> String {
-        let rules = plain(instructions ?? "", bytes: taskBytes).trimmingCharacters(in: .whitespacesAndNewlines)
-        return rules.isEmpty ? "" : "Standing instructions for this whole conversation:\n\(rules)\n\nMy first message:\n"
+        let maxRules = max(0, taskBytes - firstTaskPrefixHead.utf8.count - firstTaskPrefixTail.utf8.count)
+        let rules = plain(instructions ?? "", bytes: maxRules).trimmingCharacters(in: .whitespacesAndNewlines)
+        return rules.isEmpty ? "" : "\(firstTaskPrefixHead)\(rules)\(firstTaskPrefixTail)"
     }
 
     static func firstMessageBudget(instructions: String?, hasFiles: Bool) -> Int {

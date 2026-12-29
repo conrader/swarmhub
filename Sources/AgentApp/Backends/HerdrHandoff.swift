@@ -269,10 +269,11 @@ extension HerdrBackend {
             let sendsInstructions = liveAgent == nil
                 || (liveAgent?.warm == true && session?.rows.contains(where: \.reachedAgent) != true)
             func room(_ hasFiles: Bool) -> Int {
-                // The history fills the room it is given. Leave "About you" its place while enough remains.
+                // The history fills the room it is given. Leave "About you" its place while enough remains
+                // after the current message text and delivery reference.
                 let beside = HerdrClient.firstMessageBudget(instructions: launchInstructions, hasFiles: hasFiles)
                 let limit = !sendsInstructions ? HerdrClient.messageBytes
-                    : beside >= 2_000 ? beside : HerdrClient.firstMessageBudget(instructions: standingInstructions, hasFiles: hasFiles)
+                    : beside - context.text.utf8.count - 64 >= 2_000 ? beside : HerdrClient.firstMessageBudget(instructions: standingInstructions, hasFiles: hasFiles)
                 return limit - context.text.utf8.count - 64
             }
             if attach && room(true) < 256 { attach = false }

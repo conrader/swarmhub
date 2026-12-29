@@ -210,9 +210,9 @@ struct HerdrBackend: AgentBackend {
     /// What a new agent is always told: `launchInstructions` without "About you". A first message is measured
     /// against this, so a long "About you" never makes the app refuse a message.
     var standingInstructions: String? {
-        let told = HerdrClient.plain((notes.map(\.note) + [roster ?? ""].filter { !$0.isEmpty }).joined(separator: "\n\n"), bytes: HerdrClient.notesBytes)
-        guard !told.isEmpty else { return instructions }
         let own = HerdrClient.plain(instructions ?? "", bytes: HerdrClient.instructionsBytes - 2).trimmingCharacters(in: .whitespacesAndNewlines)
+        let told = HerdrClient.plain((notes.map(\.note) + [roster ?? ""].filter { !$0.isEmpty }).joined(separator: "\n\n"), bytes: HerdrClient.notesBytes)
+        if told.isEmpty { return own.isEmpty ? nil : own }
         return own.isEmpty ? told : own + "\n\n" + told
     }
 

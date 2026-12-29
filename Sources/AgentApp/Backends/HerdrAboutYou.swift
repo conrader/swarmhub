@@ -11,9 +11,9 @@ enum HerdrAboutYou {
     /// The whole text, one addition, and how many additions one reply may carry.
     static let limit = 4_000, lineLimit = 200, perReply = 4
     /// The most UTF-8 the text may take, for a script with several bytes to a character. With its lead it must fit
-    /// what a running agent is given in front of one message (`HerdrClient.instructionsBytes`): a text that never fit
-    /// there would be told again, cut, with every message.
-    static let byteLimit = 6_000
+    /// both what a running agent is given in front of one message (`HerdrClient.instructionsBytes`) and the server's
+    /// registered-instructions cap (`TeamSync.instructionsLimit`) even beside a maximum-length persona.
+    static let byteLimit = 5_000
     /// Only the note that explains the block (and a block that follows it) contains it: a running agent reads it once.
     static let marker = "\"op\":\"\(op)\""
     /// How every version of the text an agent is given starts (`HerdrClient.notes`' `changing`).
