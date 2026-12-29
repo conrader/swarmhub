@@ -5,7 +5,8 @@ use crate::browser_box::lifecycle_tests::{fake_cleanup_db, fake_cli};
 use std::{collections::HashMap, sync::{Arc, Mutex}};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// `start` leaves a program listening on the Docker socket, as the VM's port forwarding does, until `stop`.
+/// `start` leaves a program on the Docker socket that answers `/_ping` and `/info`, as the VM's port forwarding
+/// does, until `stop`.
 const COLIMA: &str = r#"#!/usr/bin/env python3
 import json, os, socket, subprocess, sys, time
 root = os.path.dirname(os.environ["COLIMA_HOME"])
@@ -13,8 +14,15 @@ at = os.environ["COLIMA_HOME"] + "/default/docker.sock"
 if sys.argv[1] == "listen":
     s = socket.socket(socket.AF_UNIX); s.bind(at); s.listen(64); s.settimeout(0.05)
     while os.path.exists(at):
-        try: s.accept()[0].close()
+        try: c = s.accept()[0]
+        except OSError: continue
+        try:
+            c.settimeout(2)
+            asked = c.recv(4096)
+            body = b'{"ID":"fixture","SecurityOptions":[],"NCPU":2}' if asked.startswith(b"GET /info ") else b"OK"
+            if asked: c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
         except OSError: pass
+        c.close()
     sys.exit()
 with open(root + "/calls", "a") as f: f.write(json.dumps({"args": sys.argv[1:], "env": dict(os.environ)}) + "\n")
 if sys.argv[1] == "start":
