@@ -1840,4 +1840,19 @@ fn whatsapp_route_sender_phone_and_thread_id_normalization() {
         "body": "Hi", "timestamp_ms": T0 + 4,
     });
     assert_eq!(matched(&fleet.post(T0 + 4, &thread_miss)), ("none", None, None));
+
+    // Group message with empty sender_jid and spoofed phone display name must NOT match bare-phone route.
+    let group_spoof = json!({
+        "source": "whatsapp", "quiet": true, "account_id": "wa-1", "message_id": "wa-group-spoof",
+        "chat_jid": "120363000000000101@g.us", "chat_name": "Random Group", "is_group": true,
+        "sender_jid": "", "sender_name": "+48 500 100 200", "media_type": null,
+        "body": "Spoofed phone display name", "timestamp_ms": T0 + 5,
+    });
+    assert_eq!(matched(&fleet.post(T0 + 5, &group_spoof)), ("none", None, None));
+
+    // Malformed JIDs (extra '@', empty or non-numeric ':device' suffix) must be rejected.
+    assert!(!classify::same_whatsapp_jid("foo@bar@c.us", "foo@bar@s.whatsapp.net"));
+    assert!(!classify::same_whatsapp_jid("48500100200:@s.whatsapp.net", "48500100200@s.whatsapp.net"));
+    assert!(!classify::same_whatsapp_jid("48500100200:abc@s.whatsapp.net", "48500100200@s.whatsapp.net"));
+    assert!(classify::same_whatsapp_jid("48500100200:12@c.us", "48500100200@s.whatsapp.net"));
 }

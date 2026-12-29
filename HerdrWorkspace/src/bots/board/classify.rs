@@ -117,14 +117,22 @@ fn whatsapp_id(id: &str) -> bool {
 /// `48500100200:2@s.whatsapp.net` -> `48500100200@s.whatsapp.net`). Returns `None` for non-WhatsApp ids.
 fn whatsapp_jid(id: &str) -> Option<String> {
     let (user, server) = id.trim().rsplit_once('@')?;
-    if user.is_empty() || user.contains(char::is_whitespace) {
+    if user.is_empty() || user.contains('@') || user.contains(char::is_whitespace) {
         return None;
     }
     let server = server.to_ascii_lowercase();
     if !matches!(server.as_str(), "g.us" | "lid" | "s.whatsapp.net" | "c.us") {
         return None;
     }
-    let base = user.split(':').next().unwrap_or(user);
+    let base = match user.split_once(':') {
+        Some((base, device)) => {
+            if base.is_empty() || device.is_empty() || !device.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            base
+        }
+        None => user,
+    };
     if base.is_empty() {
         return None;
     }
@@ -589,6 +597,23 @@ pub(crate) fn sender_is(message: &Message, pattern: &str) -> bool {
     if wanted.is_empty() {
         return false;
     }
+    // Check WhatsApp bare-phone routes before raw `sender_address == wanted`, so a spoofed phone
+    // display name cannot bypass the JID anti-impersonation guard on group/LID/mismatched chats.
+    if !wanted.contains('@')
+        && family(&message.channel) == "whatsapp"
+        && let Some(digits) = phone_digits(&wanted)
+    {
+        if whatsapp_phone_digits(&message.sender_address).as_deref() == Some(digits.as_str())
+            || (message.direct_chat
+                && whatsapp_phone_digits(&message.thread_id).as_deref() == Some(digits.as_str()))
+        {
+            return true;
+        }
+        if whatsapp_id(&message.sender_address) || whatsapp_id(&message.thread_id) {
+            return false;
+        }
+        return phone_digits(&message.sender_address).as_deref() == Some(digits.as_str());
+    }
     if message.sender_address == wanted {
         return true;
     }
@@ -603,21 +628,6 @@ pub(crate) fn sender_is(message: &Message, pattern: &str) -> bool {
             && canonical_whatsapp_jid(&message.thread_id).as_deref() == Some(wanted_jid.as_str());
     }
     if !wanted.contains('@') {
-        if family(&message.channel) == "whatsapp"
-            && let Some(digits) = phone_digits(&wanted)
-        {
-            if whatsapp_phone_digits(&message.sender_address).as_deref() == Some(digits.as_str())
-                || (message.direct_chat
-                    && whatsapp_phone_digits(&message.thread_id).as_deref() == Some(digits.as_str()))
-            {
-                return true;
-            }
-            // Do not let a display name impersonate a phone number when a real WhatsApp JID is present.
-            if whatsapp_id(&message.sender_address) || whatsapp_id(&message.thread_id) {
-                return false;
-            }
-            return phone_digits(&message.sender_address).as_deref() == Some(digits.as_str());
-        }
         return message.sender.trim().to_lowercase() == wanted;
     }
     false
