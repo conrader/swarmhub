@@ -619,11 +619,15 @@ mod tests {
         assert!(!has_commits_on_plan(&plan, "main"));
     }
 
-    /// Code outside `#[cfg(test)] mod …` blocks.
+    /// Code outside `#[cfg(test)] [pub(crate)] mod …` blocks.
     fn without_tests(source: &str) -> String {
         let mut code = String::new();
         let mut rest = source;
-        while let Some(at) = rest.find("#[cfg(test)]\nmod ") {
+        while let Some(at) = ["#[cfg(test)]\nmod ", "#[cfg(test)]\npub(crate) mod "]
+            .into_iter()
+            .filter_map(|pat| rest.find(pat))
+            .min()
+        {
             code.push_str(&rest[..at]);
             let open = at + rest[at..].find('{').unwrap();
             let mut depth = 0;
