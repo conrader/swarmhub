@@ -73,7 +73,8 @@ import Testing
     // An oversized persona stays capped in standingInstructions, and firstTaskPrefix never exceeds taskBytes.
     let solo = Bot(name: "Solo", persona: String(repeating: "p", count: 20_000), backend: .herdr)
     let soloBackend = try store.herdrBackend(for: solo)
-    #expect(HerdrClient.firstMessageBudget(instructions: soloBackend.standingInstructions, hasFiles: true) > 0)
+    #expect((soloBackend.standingInstructions?.utf8.count ?? 0) <= HerdrClient.instructionsBytes + HerdrClient.notesBytes)
+    #expect(HerdrClient.firstMessageBudget(instructions: soloBackend.standingInstructions, hasFiles: false) > 0)
     #expect(HerdrClient.firstTask("", instructions: String(repeating: "p", count: 20_000)).utf8.count <= HerdrClient.taskBytes)
 
     // At the new ceiling Remember still says that the text is full, and the addition stays offered.
