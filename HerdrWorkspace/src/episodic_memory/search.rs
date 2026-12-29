@@ -277,11 +277,18 @@ impl BotVectorIndex {
         Centre::new(mean, query)
     }
 
-    /// How close each episode as a whole is to the query, seen from the mean of all of them. Its best part counts.
-    fn whole_closeness(&self, query: &[f32]) -> HashMap<i64, f32> {
-        let mut closest = HashMap::new();
+    /// How close each candidate episode in `ids` (sorted ascending) is to the query as a whole, seen from the mean of
+    /// all whole-episode vectors. Its best part counts.
+    fn whole_closeness(&self, query: &[f32], ids: &[i64]) -> HashMap<i64, f32> {
+        debug_assert!(ids.windows(2).all(|pair| pair[0] <= pair[1]));
+        let mut closest = HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return closest;
+        }
         let Some(centre) = self.centre(query, false) else { return closest };
-        for at in (0..self.own_words.len()).filter(|at| !self.own_words[*at]) {
+        for at in (0..self.own_words.len())
+            .filter(|at| !self.own_words[*at] && ids.binary_search(&self.episode_ids[*at]).is_ok())
+        {
             let closeness = centre.closeness(self.row(at));
             closest.entry(self.episode_ids[at])
                 .and_modify(|best: &mut f32| *best = best.max(closeness))
@@ -761,6 +768,9 @@ fn vector_arm(
 /// The vector of the person's own words, which comes before those of the whole episode, or else the first of these.
 const OWN_VECTOR_SQL: &str = "SELECT vector, chunk_index FROM bot_episode_chunks WHERE episode_id = ?1 AND dim = ?2
          ORDER BY chunk_index LIMIT 1";
+/// Remaining chunks for multi-chunk `Voice::Message` episodes without a separate own-words vector.
+const REST_VECTORS_SQL: &str = "SELECT vector FROM bot_episode_chunks WHERE episode_id = ?1 AND dim = ?2
+         AND chunk_index > ?3 ORDER BY chunk_index";
 
 /// How close the person's own words in an episode are to the query.
 #[derive(Debug, Clone, Copy)]
@@ -784,14 +794,31 @@ fn own_similarity(
         .optional()?;
     let Some((blob, chunk)) = first.filter(|(blob, _)| blob.len() == query.len() * 2) else { return Ok(None) };
     let row = f16_row(&blob);
-    let similarity = if chunk == OWN_WORDS_CHUNK {
+    let Some(similarity) = (if chunk == OWN_WORDS_CHUNK {
         Some(dot_f16(query, &row)).filter(|dot| dot.is_finite())
     } else {
         whole.filter(|_| hit.voice == Voice::Message)
+    }) else {
+        return Ok(None);
     };
-    Ok(similarity.map(|similarity| OwnWords {
-        similarity, closeness: centre.map_or(similarity, |centre| centre.closeness(&row)),
-    }))
+    let closeness = match centre {
+        None => similarity,
+        Some(centre) => {
+            let mut best = centre.closeness(&row);
+            if chunk != OWN_WORDS_CHUNK {
+                let mut rest = db.prepare_cached(REST_VECTORS_SQL)?;
+                let rows = rest.query_map(params![hit.id, query.len() as i64, chunk], |r| r.get::<_, Vec<u8>>(0))?;
+                for extra in rows {
+                    let blob = extra?;
+                    if blob.len() == query.len() * 2 {
+                        best = best.max(centre.closeness(&f16_row(&blob)));
+                    }
+                }
+            }
+            best
+        }
+    };
+    Ok(Some(OwnWords { similarity, closeness }))
 }
 
 /// How close an episode is by the person's words in it and as a whole, both without what all of them share. `None`: it
@@ -1254,16 +1281,16 @@ fn rank_on_db(
     let mut whole: HashMap<i64, f32> = HashMap::new();
     let mut best = 0.0;
     let mut centre = None;
-    let mut whole_closeness: HashMap<i64, f32> = HashMap::new();
+    let mut vec_index = None;
     let vec_arm = if let Some(qv) = query_vec {
         let (index, cached) = get_or_load_bot_vectors(db, bot_id, qv.len())?;
         warm = cached;
         centre = index.centre(qv, true);
-        whole_closeness = index.whole_closeness(qv);
         let scores = index.cosine_scores(qv);
         let (arm, filtered_best) = vector_arm(db, bot_id, &scores, kind_sql, since_ms)?;
         best = filtered_best;
         whole.extend(scores);
+        vec_index = Some(index);
         arm
     } else {
         Arm::default()
@@ -1272,6 +1299,10 @@ fn rank_on_db(
     let mut all_ids: Vec<i64> = text_arm.places.ids().chain(vec_arm.ids()).collect();
     all_ids.sort_unstable();
     all_ids.dedup();
+    let whole_closeness = match (query_vec, vec_index.as_deref()) {
+        (Some(qv), Some(index)) => index.whole_closeness(qv, &all_ids),
+        _ => HashMap::new(),
+    };
 
     let mut scored: Vec<Scored> = Vec::with_capacity(all_ids.len());
     let mut own: HashMap<i64, OwnWords> = HashMap::new();
@@ -1485,17 +1516,19 @@ mod tests {
             }
         }
         assert!(index(true, 40).centre(&[1.0, 0.0], true).is_none(), "another vector size");
-        assert!(index(false, 40).whole_closeness(&[1.0, 0.0]).is_empty());
+        assert!(index(false, 40).whole_closeness(&[1.0, 0.0], &[0, 90]).is_empty());
+        assert!(index(false, 40).whole_closeness(&query, &[]).is_empty());
         let broken = BotVectorIndex { dim: 4, episode_ids: vec![1; 40], own_words: vec![true; 40], f16_data: vec![0x7c00; 160] };
         assert!(broken.centre(&query, true).is_none(), "vectors that are none");
 
-        // An episode counts by its best part, and its own-words row is left to the other order.
+        // An episode counts by its best part, its own-words row is left to the other order, and non-candidates are skipped.
         let mut parts = index(false, 40);
         let row = |own: bool, vector| (90, own, unit(vector));
         assert!(parts.patch(&[], &[row(false, [0.93, 0.25, 0.2, 0.15]), row(false, [0.55, 0.6, 0.55, 0.0]), row(true, [0.7, 0.7, 0.0, 0.0])]));
-        let whole = parts.whole_closeness(&query);
+        let whole = parts.whole_closeness(&query, &[0, 90]);
         let centre = parts.centre(&query, false).expect("a centre");
-        assert_eq!((whole.len(), whole[&90]), (41, centre.closeness(&apart)));
+        assert_eq!((whole.len(), whole[&90]), (2, centre.closeness(&apart)));
+        assert!(!whole.contains_key(&1));
         assert!(whole[&90] > whole[&0] + 0.2);
 
         let words = |closeness| OwnWords { similarity: 0.9, closeness };

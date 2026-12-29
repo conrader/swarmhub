@@ -46,8 +46,10 @@ const FILLER: &[&str] = &[
     "wpisz", "mój", "moj",
 ];
 const MAX_FILLER: usize = 3;
-/// Words after which even `#4821` is a code and not the number of a task.
-const LABELS: &[&str] = &["pin", "passcode", "code", "otp", "kod"];
+/// Words after which even `#4821` is a code and not the number of a task, or a prefixed token (`totp-482913`) is a code.
+const LABELS: &[&str] = &[
+    "pin", "passcode", "password", "code", "otp", "totp", "2fa", "mfa", "sms", "kod", "haslo", "hasło",
+];
 
 // What tells an ordinary number from a passcode. All of these look only at the text right beside the number.
 
@@ -55,9 +57,9 @@ const LABELS: &[&str] = &["pin", "passcode", "code", "otp", "kod"];
 const BESIDE_CHARS: usize = 80;
 /// `the code is`, `kod z tej wiadomości:`, `` wait-code ` ``: a label, and nothing after it that is about something else.
 static LABELLED: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
-    r"(?i)\b(?:pass[ -]?codes?|passwords?|codes?|pins?|t?otps?|2fa|mfa|sms|kod(?:u|em|y|ów)?|has[lł](?:o|a|em))\b",
-    r#"(?:[\s:=>→–—"'`*(-]|\b(?:is|was|are|to|jest|był|by|from|in|via|the|this|that|new|now|my|your|message|msg|e?-?mail|sms"#,
-    r"|z|ze|w|tej|tego|nowy|teraz|mój|twój|wiadomo[sś]ci|maila)\b)*",
+    r"(?i)\b(?:pass[ -]?codes?|passwords?|codes?|pins?|t?otps?|2fa|mfa|sms|kod(?:u|em|y|ów)?|has[lł](?:o|a|em)|wait[-_]codes?)\b",
+    r#"(?:[\s:=>→–—"'`*(-]|\b(?:is|was|are|gave|returned|got|printed|to|jest|był|by|from|in|via|the|this|that|new|now|my|your|message|msg|e?-?mail|sms"#,
+    r"|z|ze|do|w|tej|tego|nowy|teraz|mój|twój|wiadomo[sś]ci|maila)\b)*",
     // `kod do Revoluta to`, `the PIN for the card is`.
     r#"(?:[ \t]+(?:for|to|do)[ \t]+(?:\w+[ \t]+){0,2}?[\w.-]+[ \t]*(?:\b(?:is|was|to|jest)\b|[:=–—-])[\s"'`*]*)?$"#,
 )).unwrap());
@@ -65,9 +67,9 @@ static LABELLED: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
 static NAMED_AFTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
     r#"(?i)^["'`*]*[ \t]+(?:is|was|as|to|jest|jako)[ \t]+(?:\w+[ \t]+){0,4}?(?:pass[ -]?code|password|code|pin|t?otp|kod|has[lł]o)\b"#,
 ).unwrap());
-/// `use 2026`, `wpisz 2026`: somebody types it.
+/// `use 2026`, `wpisz 2026`, `gave 2026`: somebody types it or a command printed it.
 static TYPED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\b(?:enter\w*|typed?|used?|with|wpis\w*|poda\w*)[ \t]+["'`*]*$"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"(?i)\b(?:enter\w*|typed?|used?|with|gave|returned|got|printed|wpis\w*|poda\w*)[ \t]+["'`*]*$"#).unwrap());
 /// `msg 12345`, `todos 7230, 7231 and`, `wiadomość nr`.
 static NUMBERED: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
     r"(?i)\b(?:todos?|tasks?|msgs?|messages?|issues?|tickets?|prs?|mrs?|episodes?|hand-?offs?|events?|jobs?|commits?|builds?",
@@ -78,13 +80,17 @@ static NUMBERED: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
 static GLUED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([^\W_]{2,})[-/]$").unwrap());
 /// `search.rs:1048`, `example.com:8443`, `localhost:8080`.
 static PLACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:[./][\w-]*[^\W\d_][\w-]*|\blocalhost):$").unwrap());
-/// `28 December`, `Dec 28, `, `since`, `od`: a year follows.
+/// `28 December`, `Dec 28, `, `Q4 `, `year `: an explicit date right in front of a year.
 static DATE_BEFORE: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
     r"(?i)\b(?:(?:jan|feb|mar|apr|may|june?|july?|aug|sept?|oct|nov|dec)(?:uary|ruary|ch|il|ust|ember|ober)?\.?",
     r"|stycz\w*|lut(?:y|ego)|mar(?:zec|ca)|kwie\w*|maja?|czerw\w*|lip(?:iec|ca)|sierp\w*|wrze\w*|pa[zź]dz\w*|listopad\w*|grud\w*",
-    r"|q[1-4]|in|since|until|till|by|from|of|during|before|after|year|rok|roku|w|od|do|z|ze|przed|po)",
+    r"|q[1-4]|year|rok|roku)",
     r"(?:[ \t]+[0-9]{1,2}(?:st|nd|rd|th)?)?,?[ \t]+$",
 )).unwrap());
+/// `in 2026`, `since 2025`, `od 2024`: a bare preposition in front of a year, only trusted when not directly labelled.
+static PREP_BEFORE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"(?i)\b(?:in|since|until|till|by|from|of|during|before|after|w|od|do|z|ze|przed|po)[ \t]+$",
+).unwrap());
 static DATE_AFTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[ \t]*(?:r\.|roku?\b|year\b)").unwrap());
 /// Years people write about without a date around them: "the 2026 budget". A birth year is a common PIN and not here.
 const YEARS_NOW: std::ops::RangeInclusive<u32> = 2010..=2039;
@@ -199,6 +205,9 @@ fn ordinary(text: &str, code: &Range<usize>) -> bool {
     }
     if LABELLED.is_match(before) {
         return false;
+    }
+    if year.is_some_and(|year| YEARS.contains(&year)) && PREP_BEFORE.is_match(before) {
+        return true;
     }
     NUMBERED.is_match(before) || PLACE.is_match(before)
         || (year.is_some_and(|year| YEARS_NOW.contains(&year)) && !TYPED.is_match(before))
@@ -366,5 +375,44 @@ mod tests {
         assert!(clean.contains("todo-7230 of 28 December 2026 is [secret hidden: passcode]") && clean.contains("msg 12345"), "{clean}");
         // Nothing beside it says what it is.
         assert!(!left("The 2FA page shows 54321", "I see it.").contains("54321"));
+    }
+
+    #[test]
+    fn year_like_wait_codes_prefixed_codes_and_labelled_years_are_hidden() {
+        for reply in [
+            "wait_code: 2026", "`sb-mail wait-code` gave `2026`", "wait-code returned 2026",
+            "wait_code got 2026", "sb-mail wait-code printed 2026", "The PIN returned 2026",
+        ] {
+            let clean = left("Sign in", reply);
+            assert!(!clean.contains("2026") && clean.contains(HIDDEN_CODE), "{reply} -> {clean}");
+        }
+        for token in [
+            "totp-482913", "2fa-482913", "mfa-482913", "sms-482913", "password-482913",
+            "haslo-482913", "hasło-482913", "wait-code-482913", "wait_code-482913",
+        ] {
+            let clean = left("Sign in with the OTP", token);
+            assert!(!clean.contains("482913") && clean.contains(HIDDEN_CODE), "{token} -> {clean}");
+        }
+        for token in ["totp-2026", "wait-code-2026", "wait_code-2026"] {
+            let clean = left("Sign in with the OTP", token);
+            assert!(!clean.contains("2026") && clean.contains(HIDDEN_CODE), "{token} -> {clean}");
+        }
+        for (phrase, number) in [
+            ("kod do 1984", "1984"), ("PIN from 1984", "1984"), ("passcode in 2026", "2026"),
+            ("kod z 1984", "1984"), ("PIN in 2026", "2026"),
+        ] {
+            let clean = left(phrase, "Done.");
+            assert!(!clean.contains(number) && clean.contains(HIDDEN_CODE), "{phrase} -> {clean}");
+        }
+        for text in [
+            "The 2FA rollout happened in 1984.",
+            "passcode in January 2026",
+            "kod do 28 grudnia 2026",
+            "kod z 28 grudnia 2026",
+            "PIN from 2026 r.",
+            "The OTP rule is tracked in todo-7273.",
+        ] {
+            assert_eq!(left(text, "Noted."), format!("Request:\n{text}\n\nReply:\nNoted."), "{text}");
+        }
     }
 }

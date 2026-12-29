@@ -39,7 +39,7 @@ pub(crate) const DEFAULT_MAX_BOT_STORAGE_BYTES: usize = 32 * 1024 * 1024;
 /// This holds nine bots like them with room to grow.
 pub(crate) const DEFAULT_VECTOR_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 /// Less than this holds hardly any bot, and more is a slip of the finger.
-const VECTOR_CACHE_BYTES_ALLOWED: std::ops::RangeInclusive<usize> = 1024 * 1024..=4 * 1024 * 1024 * 1024;
+const VECTOR_CACHE_BYTES_ALLOWED: std::ops::RangeInclusive<u64> = 1024 * 1024..=4 * 1024 * 1024 * 1024;
 
 /// Default TTL retention for episodic rows (`90 days`).
 pub(crate) const DEFAULT_RETENTION_DAYS: i64 = 90;
@@ -123,7 +123,7 @@ pub(crate) fn vector_cache_max_bytes() -> usize {
 /// The default for everything that is not a sensible number of bytes.
 pub(crate) fn vector_cache_max_bytes_value(raw: Option<&str>) -> usize {
     raw.and_then(|raw| raw.trim().parse::<usize>().ok())
-        .filter(|bytes| VECTOR_CACHE_BYTES_ALLOWED.contains(bytes))
+        .filter(|&bytes| VECTOR_CACHE_BYTES_ALLOWED.contains(&(bytes as u64)))
         .unwrap_or(DEFAULT_VECTOR_CACHE_MAX_BYTES)
 }
 
