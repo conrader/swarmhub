@@ -1359,7 +1359,14 @@ mod tests {
 
     fn project(db: &Connection, name: &str, machine: &str) -> i64 {
         db.query_row(
-            "INSERT INTO projects (name, machine, folder, note, created_ms) VALUES (?1, ?2, '/srv/' || ?1, '', 1)
+            "INSERT INTO projects (id, name, machine, folder, note, created_ms)
+             VALUES (
+                 max(
+                     coalesce((SELECT max(id) FROM projects), 0),
+                     coalesce((SELECT max(id) FROM retired_project_ids), 0)
+                 ) + 1,
+                 ?1, ?2, '/srv/' || ?1, '', 1
+             )
              RETURNING id",
             params![name, machine],
             |row| row.get(0),
