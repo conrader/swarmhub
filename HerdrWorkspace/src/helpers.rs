@@ -7341,12 +7341,14 @@ mod tests {
 
             // 4. Helper closed in session_metrics -> MUST be excluded.
             let closed_launch = insert_holder_helper(&db, "closed_key_000000000000000000004", "core", "h4", 104, "sent", "closed-one");
-            db.execute(
-                "INSERT INTO session_metrics(kind,\"ref\",bot,name,started_ms,ended_ms)
-                 VALUES('helper',?1,NULL,'closed-one',?2,?3)",
-                params![closed_launch.to_string(), now_ms - 10_000, now_ms - 1_000],
-            )
-            .unwrap();
+            // The session_metrics_helper trigger inserts the open row on helper creation; close that row.
+            let closed_rows = db
+                .execute(
+                    "UPDATE session_metrics SET started_ms=?2, ended_ms=?3 WHERE kind='helper' AND \"ref\"=?1",
+                    params![closed_launch.to_string(), now_ms - 10_000, now_ms - 1_000],
+                )
+                .unwrap();
+            assert_eq!(closed_rows, 1, "expected session_metrics_helper trigger row to exist");
 
             // 5. Helper that already answered its latest task -> MUST be excluded.
             insert_holder_helper(&db, "answered_key_0000000000000000005", "core", "h5", 105, "sent", "answered-one");

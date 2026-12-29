@@ -6643,7 +6643,10 @@ for line in sys.stdin:
     fn reconcile_holder_marks_busy_structured_holder_session_active_before_fast_desk_check() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let history = History::open_at(&dir.path().join("data")).unwrap();
         let sock = dir.path().join("holder-turn.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
@@ -6654,8 +6657,8 @@ for line in sys.stdin:
             .db()
             .unwrap()
             .execute(
-                "INSERT INTO structured_launches(launch_key,turn_transport,endpoint,active_logical,address,created_ms)
-                 VALUES(?1,'agy_acp',?2,'task:1','h1',100)",
+                "INSERT INTO structured_launches(launch_key,turn_transport,provider_session,endpoint,active_logical,address,created_ms)
+                 VALUES(?1,'agy_acp','sess-1',?2,'task:1','h1',100)",
                 params![key, sock.to_str().unwrap()],
             )
             .unwrap();
