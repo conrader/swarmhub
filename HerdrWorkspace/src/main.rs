@@ -3505,7 +3505,8 @@ fn recorded_holder_core(history: &History, address: &str, created: u64) -> Optio
     let db = history.reader().ok()?;
     db.query_row(
         "SELECT j.core_id FROM session_launches s JOIN journal j ON j.launch_key=s.launch_key
-         WHERE s.backend='holder' AND s.address=?1 AND s.created_ms=?2 AND j.core_id!='' LIMIT 1",
+         WHERE s.backend='holder' AND s.address=?1 AND s.created_ms=?2 AND s.launch_key!='' AND j.core_id!=''
+         ORDER BY j.id DESC LIMIT 1",
         rusqlite::params![address, created],
         |row| row.get(0),
     )
@@ -8161,6 +8162,7 @@ mod holder_message_tests {
         })
         .await
         .expect("the structured session did not answer");
+        desk.close().await;
     }
 
     #[tokio::test]
