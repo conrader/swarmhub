@@ -161,6 +161,21 @@ struct HerdrClient: Sendable {
         var backgroundOnly: Bool? = nil
         /// The shell commands a bot's agent has running in the background. They are no helpers and no work of the bot.
         var backgroundCommands: [BackgroundCommand]? = nil
+        /// How messages reach a session that is not typed into ("claude_stream", "agy_acp", "codex_rpc").
+        var turnTransport: String? = nil
+        /// False for a session that runs without a terminal. Older workspaces send nothing, and theirs all have one.
+        var interactive: Bool? = nil
+        var hasTerminal: Bool { interactive != false }
+        /// The transport in words, for a badge.
+        var transportLabel: String { Self.transportLabel(turnTransport) }
+        static func transportLabel(_ transport: String?) -> String {
+            switch transport {
+            case "claude_stream": "Claude stream (background)"
+            case "agy_acp": "Antigravity ACP (background)"
+            case "codex_rpc": "Codex app server (background)"
+            default: "Background session"
+            }
+        }
         var isLive: Bool { state == "live" }
         var ref: AgentRef { AgentRef(address: address, createdMs: createdMs) }
         /// It is at a turn, not only kept `working` by a command that outlives one.
@@ -324,6 +339,10 @@ struct HerdrClient: Sendable {
         var isMemoryProposal: Bool { kind == "reply" && memoryProposal != nil }
         /// An email-draft placeholder row inserted by `swarmhub-herdr propose-email`.
         var isEmailDraft: Bool { kind == "reply" && emailDraft != nil }
+        /// Why a Claude turn failed, saved by the workspace as a reply row (`history::CLAUDE_ERROR_DETAIL`). It is no
+        /// answer of the bot.
+        static let claudeErrorDetail = "Claude Code error"
+        var isClaudeError: Bool { kind == "reply" && detail == Self.claudeErrorDetail }
         /// A task that was never typed into the agent.
         var wasNotSent: Bool { kind == "task" && state == "not_sent" }
         /// The bridge tried to type the task and saw no turn start.
@@ -1662,15 +1681,15 @@ struct HerdrClient: Sendable {
     func replyWithActivity(to turn: Turn, quietLimit: Duration = .seconds(45), status: @Sendable (HerdrTurnStatus) -> Void,
                            tool: @Sendable (ToolCall, Bool) -> Void, partial: @Sendable (String) -> Void,
                            live: @Sendable (LiveNote) -> Void, published: @Sendable (HerdrPublishedResult) -> Void = { _ in },
-                           steps onSteps: @Sendable ([HerdrTodoStep]) -> Void = { _ in }) async throws -> (text: String, tools: Int, ids: [Int], model: (String, RunSummary.ModelSource)?, replyToId: Int?, replyToExcerpt: String?) {
+                           steps onSteps: @Sendable ([HerdrTodoStep]) -> Void = { _ in }) async throws -> (text: String, tools: Int, ids: [Int], model: (String, RunSummary.ModelSource)?, replyToId: Int?, replyToExcerpt: String?, isClaudeError: Bool) {
         if let reply = turn.recoveredReply {
             return (reply.text, 0, [reply.id], reply.codexModel.map { ($0, reply.codexRerouted == true ? .rerouted : .configured) },
-                    turn.taskID, reply.replyToExcerpt)
+                    turn.taskID, reply.replyToExcerpt, reply.isClaudeError)
         }
         if turn.personQueued {
             let reply = try await followPersonMessage(turn, quietLimit: quietLimit, status: status)
             return (reply.text, 0, [reply.id], reply.codexModel.map { ($0, reply.codexRerouted == true ? .rerouted : .configured) },
-                    turn.taskID, reply.replyToExcerpt)
+                    turn.taskID, reply.replyToExcerpt, reply.isClaudeError)
         }
         var follower = HerdrTurnFollower(after: turn.after, afterTool: turn.afterTool, quietLimit: quietLimit,
                                         program: turn.program, starting: turn.starting, submittedText: turn.submittedText)
@@ -1691,7 +1710,7 @@ struct HerdrClient: Sendable {
         }
         defer { live(.following(false)) }
         if following == .stream, let reply = try await streamedReply(to: turn, follower: &follower, emit: emit, live: live) {
-            return (reply, follower.toolCount, follower.replyIDs, follower.replyModel, turn.taskID, nil)
+            return (reply, follower.toolCount, follower.replyIDs, follower.replyModel, turn.taskID, nil, follower.endedInClaudeError)
         }
         live(.following(false))
         var seenByID: [Int: Item] = [:]
@@ -1701,7 +1720,7 @@ struct HerdrClient: Sendable {
         let matched = follower.replyIDs.compactMap { seenByID[$0] }.first { $0.replyToId != nil || $0.replyToExcerpt != nil || $0.answerTo != nil || $0.replyTo != nil }
         let replyToId = matched?.replyToId ?? matched?.answerTo?.id ?? matched?.replyTo?.id ?? turn.taskID
         let replyToExcerpt = matched?.replyToExcerpt
-        return (reply, follower.toolCount, follower.replyIDs, follower.replyModel, replyToId, replyToExcerpt)
+        return (reply, follower.toolCount, follower.replyIDs, follower.replyModel, replyToId, replyToExcerpt, follower.endedInClaudeError)
     }
 
     /// A busy agent's previous reply and preview can arrive after this task was queued.

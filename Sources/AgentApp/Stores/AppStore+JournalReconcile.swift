@@ -214,6 +214,8 @@ extension AppStore {
                 let replyToTaskIDs = item.replyToIds ?? (replyToId.map { [$0] } ?? [])
 
                 if let existing = rowIndex.existing(in: bot, entry: nil, journal: journalKey) {
+                    // The bots' feed and a live turn can bring the row before its kind is known.
+                    if item.isClaudeError, existing.markClaudeError() { changed = true }
                     if !artifacts.isEmpty, Self.mergePublishedResults(artifacts, serverID: server.id, onto: existing) {
                         changed = true
                     }
@@ -281,6 +283,7 @@ extension AppStore {
                     in: bot.messages
                 ) {
                     unstamped.metadata["herdrJournal"] = journalKey
+                    if item.isClaudeError { unstamped.markClaudeError() }
                     if !session.core.isEmpty { unstamped.metadata[Submission.journalCore] = session.core }
                     if !artifacts.isEmpty {
                         _ = Self.mergePublishedResults(artifacts, serverID: server.id, onto: unstamped)
@@ -308,6 +311,7 @@ extension AppStore {
                 }
 
                 var metadata = ["herdrJournal": journalKey]
+                if item.isClaudeError { metadata[TurnKey.claudeError] = "1" }
                 if !session.core.isEmpty { metadata[Submission.journalCore] = session.core }
                 let row = ChatMessage(
                     role: .assistant,

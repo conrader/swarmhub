@@ -358,7 +358,8 @@ struct WorkspaceTerminals: View {
                 guard names[root.name] != nil else { return nil }
             }
             let parent = agent.parent.flatMap { byRef[$0] }
-            let detail = [parent.map { "Helper of " + displayName($0) }, agent.status?.state, agent.template]
+            let detail = [parent.map { "Helper of " + displayName($0) }, agent.status?.state, agent.template,
+                          agent.hasTerminal ? nil : agent.transportLabel]
                 .compactMap { $0 }.joined(separator: " · ")
             return LiveTerminal(agent: agent.ref, title: displayName(agent), detail: detail, core: roster.core)
         }
@@ -418,19 +419,23 @@ struct TerminalOutput: View {
     let target: LiveTerminal
     private struct Mirror { let url: URL; let token: String; let ref: HerdrClient.AgentRef; let core: String? }
     @State private var mirror: Mirror?
+    @State private var structured: StructuredSession?
     @State private var output: String?
     @State private var problem: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let problem { Text(problem).font(.callout).foregroundStyle(.secondary) }
-            if let mirror {
+            if let structured {
+                StructuredSessionActivity(server: server, session: structured)
+            } else if let mirror {
                 TerminalMirror(url: mirror.url, token: mirror.token, agent: mirror.ref, core: mirror.core) { problem = $0 }
             } else if let output {
                 TerminalTextGrid(output: output, readable: false)
             } else if problem == nil { ProgressView("Connecting…") }
         }.task {
             mirror = nil
+            structured = nil
             problem = nil
             while !Task.isCancelled {
                 do {
@@ -442,8 +447,13 @@ struct TerminalOutput: View {
                     let client = try store.herdrClient(for: server)
                     let roster = try await client.workspace()
                     try Task.checkCancellation()
-                    guard (target.core == nil || roster.core == target.core), roster.agents.contains(where: { $0.ref == ref && $0.isLive }) else {
+                    guard (target.core == nil || roster.core == target.core), let agent = roster.agents.first(where: { $0.ref == ref && $0.isLive }) else {
                         problem = "This terminal session has ended."
+                        return
+                    }
+                    guard agent.hasTerminal else {
+                        problem = nil
+                        structured = StructuredSession(agent: agent, core: roster.core)
                         return
                     }
                     if roster.terminalPreview == true {

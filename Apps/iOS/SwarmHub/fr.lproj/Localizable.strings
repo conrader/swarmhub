@@ -345,3 +345,4 @@
 "A bot that is turned on can ask you to use this card. It can never read the number." = "Un bot activé peut vous demander d’utiliser cette carte. Il ne peut jamais lire le numéro.";
 "This card cannot be opened. Replace or delete it." = "Impossible d’ouvrir cette carte. Remplacez-la ou supprimez-la.";
 "Waking up…" = "Réveil en cours…";
+"Claude Code error" = "Erreur de Claude Code";

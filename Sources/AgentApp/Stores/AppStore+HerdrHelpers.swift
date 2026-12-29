@@ -150,6 +150,8 @@ struct HerdrAgentPresence: Equatable {
     let program: String?
     let nextTemplate: String?
     let backgroundCommands: [HerdrClient.BackgroundCommand]
+    /// False when the session runs without a terminal: its activity is shown in place of one.
+    let hasTerminal: Bool
 
     init(server: HerdrServer, agent: HerdrClient.Agent?, program: String? = nil, nextTemplate: String? = nil) {
         self.server = server
@@ -157,6 +159,7 @@ struct HerdrAgentPresence: Equatable {
         vaultSessionStale = agent?.vaultSessionStale
         usage = agent?.sessionUsage
         template = agent?.template
+        hasTerminal = agent?.hasTerminal != false
         self.program = program
         self.nextTemplate = nextTemplate
         // Apart from `isActive`: a command that runs on is not the bot's work.
@@ -176,6 +179,7 @@ struct HerdrAgentPresence: Equatable {
             && program == other.program
             && nextTemplate == other.nextTemplate
             && backgroundCommands == other.backgroundCommands
+            && hasTerminal == other.hasTerminal
     }
 
     /// True when two presence snapshots are identical except possibly for `server` auto-populating `directAddress`.

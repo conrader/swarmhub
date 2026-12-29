@@ -345,3 +345,4 @@
 "A bot that is turned on can ask you to use this card. It can never read the number." = "开启后，机器人可以请求你使用此卡，但永远无法读取卡号。";
 "This card cannot be opened. Replace or delete it." = "无法打开此卡。请更换或删除它。";
 "Waking up…" = "正在唤醒…";
+"Claude Code error" = "Claude Code 错误";

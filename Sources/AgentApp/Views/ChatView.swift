@@ -965,13 +965,16 @@ private struct ChatActionsMenu: View {
                 if let session {
                     let server = store.herdrServer(for: bot)
                     let target = LiveTerminal(agent: session, title: bot.name)
+                    let hasTerminal = store.herdrPresence(for: bot)?.hasTerminal != false
                     Divider()
-                    Button("Preview Live Output", systemImage: "sidebar.right") {
+                    Button(hasTerminal ? "Preview Live Output" : "Session Activity", systemImage: "sidebar.right") {
                         store.previewInInspector(.init(server: server, target: target))
                     }
                     .accessibilityIdentifier("chat.terminal")
-                    Button("Open Interactive Terminal…", systemImage: "terminal") {
-                        terminal = HerdrTerminalTarget(agent: session)
+                    if hasTerminal {
+                        Button("Open Interactive Terminal…", systemImage: "terminal") {
+                            terminal = HerdrTerminalTarget(agent: session)
+                        }
                     }
                     Button("Pop Out Floating Window", systemImage: "pip.enter") {
                         openWindow(value: TerminalBrowserRequest(server: server, target: target, floating: true))

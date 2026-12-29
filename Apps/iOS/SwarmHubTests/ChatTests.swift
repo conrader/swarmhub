@@ -2294,3 +2294,27 @@ extension ChatFixture {
     func name(_ mins: Int?) -> String { ServerStatus.windowName(.init(usedPercent: 1, windowMins: mins), locale: "en") }
     #expect([name(10_080), name(20_160), name(1_440), name(300), name(45), name(nil)] == ["Weekly", "2-week", "1-day", "5-hour", "45-minute", "Limit"])
 }
+
+struct StructuredSessionTests {
+    private func agent(_ extra: String) throws -> Agent {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(Agent.self, from: Data(#"{"address":"t1","name":"x","state":"live","created_ms":5\#(extra)}"#.utf8))
+    }
+
+    @Test func anAgentSaysWhetherItHasATerminal() throws {
+        let stream = try agent(#","turn_transport":"claude_stream","interactive":false"#)
+        #expect(stream.turnTransport == "claude_stream" && !stream.hasTerminal)
+        let older = try agent("")
+        #expect(older.turnTransport == nil && older.interactive == nil && older.hasTerminal)
+    }
+
+    @Test func aClaudeErrorRowIsNoOrdinaryReply() {
+        let text = "Claude Code ended this turn with an error (overloaded_error): Overloaded"
+        let failed = Transcript.lines(from: HistoryPage.Item(id: 2, kind: "reply", state: "received", text: text, atMs: 1,
+                                                             detail: "Claude Code error", replyToId: 1))
+        #expect(failed.count == 1 && failed[0].isClaudeError && failed[0].text == text && failed[0].replyToID == 1 && failed[0].choices == nil)
+        let answered = Transcript.lines(from: HistoryPage.Item(id: 3, kind: "reply", state: "received", text: "Done.", atMs: 2))
+        #expect(answered.first?.isClaudeError == false)
+    }
+}

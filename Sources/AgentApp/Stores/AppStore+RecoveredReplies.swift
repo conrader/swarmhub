@@ -296,6 +296,7 @@ extension AppStore {
                $0 !== row && $0.role == .assistant && $0.metadata["herdrJournal"] == journalID
            }) {
             if let journalCore { saved.metadata[Submission.journalCore] = journalCore }
+            if reply.isClaudeError { saved.markClaudeError() }
             if sharedTasks.count > 1 {
                 saved.linkSharedWorkspaceReply(to: sharedTasks, serverID: serverID, in: conversation.messages)
             } else {
@@ -403,6 +404,7 @@ extension AppStore {
         answer.isStreaming = false
         answer.turnState = .finished
         answer.deliveryReceipt = nil
+        if reply.isClaudeError { answer.markClaudeError() }
         if let model = reply.codexModel {
             answer.runSummary = RunSummary(model: model, modelSource: reply.codexRerouted == true ? .rerouted : .configured,
                                            seconds: answer.runSummary?.seconds, tools: answer.runSummary?.tools ?? answer.activity?.total ?? 0)

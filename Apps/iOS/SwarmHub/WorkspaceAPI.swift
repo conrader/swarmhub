@@ -899,6 +899,11 @@ struct Agent: Decodable, Sendable, Equatable {
     var backgroundOnly: Bool? = nil
     /// The shell commands a bot's agent has running in the background: no helpers, and no work of the bot.
     var backgroundCommands: [BackgroundCommand]? = nil
+    /// How messages reach a session that is not typed into ("claude_stream", "agy_acp", "codex_rpc").
+    var turnTransport: String? = nil
+    /// False for a session that runs without a terminal. Older servers send nothing, and theirs all have one.
+    var interactive: Bool? = nil
+    var hasTerminal: Bool { interactive != false }
     struct BackgroundCommand: Decodable, Sendable, Equatable, Identifiable {
         let id: String
         /// The shell command itself. Empty when the bot's program says only that something runs.
@@ -965,6 +970,11 @@ struct HistoryPage: Codable, Sendable, Equatable {
         var emailDraft: String? = nil
         /// The finished plan that belongs to this answer, or to this task when no answer came.
         var plan: TurnPlan? = nil
+
+        /// Why a Claude turn failed, saved by the server as a reply row (`history::CLAUDE_ERROR_DETAIL`). It is no
+        /// answer of the bot.
+        static let claudeErrorDetail = "Claude Code error"
+        var isClaudeError: Bool { kind == "reply" && detail == Self.claudeErrorDetail }
     }
     let items: [Item]
     let before: Int?
