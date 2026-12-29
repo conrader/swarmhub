@@ -1401,6 +1401,9 @@ fn build_holder_env(env: &LaunchEnv<'_>, template: &str) -> BTreeMap<String, Str
     }
     if let Some(helper) = &env.helper {
         map.insert("SWARMHUB_HELPER_PARENT".into(), helper.parent.to_owned());
+        if let Some(tmp_dir) = helper.tmp_dir {
+            map.insert(crate::helpers::tmp::ENV.into(), tmp_dir.to_owned());
+        }
     }
     if let Some((path, override_name, executable)) = crate::service::stock_ai_environment(template)
     {
@@ -2129,6 +2132,7 @@ mod tests {
                     helper: Some(HelperOf {
                         parent: "parent-term-7",
                         cwd: Some(work_canon.to_str().unwrap()),
+                        tmp_dir: None,
                     }),
                     workspace: None,
                 },
@@ -2933,5 +2937,45 @@ mod tests {
 
         let _ = backend.end_session(&other_term).await;
         let _ = shutdown.send(true);
+    }
+
+    #[test]
+    fn build_holder_env_passes_helper_claude_code_tmpdir() {
+        let base = LaunchEnv {
+            auto_mode: false,
+            review_every_tool: false,
+            key: "0123456789abcdef0123456789abcdef",
+            journal: "/tmp/journal",
+            approval_socket: "/tmp/appr.sock",
+            vault_session: None,
+            model: None,
+            effort: None,
+            results: None,
+            opencode_first_task: None,
+            helper: Some(crate::core::HelperOf {
+                parent: "p1",
+                cwd: None,
+                tmp_dir: Some("/tmp/helper-tmp/0123456789abcdef0123456789abcdef"),
+            }),
+            workspace: None,
+        };
+        let with_tmp = build_holder_env(&base, "swarmhub-claude");
+        assert_eq!(
+            with_tmp.get(crate::helpers::tmp::ENV).map(String::as_str),
+            Some("/tmp/helper-tmp/0123456789abcdef0123456789abcdef")
+        );
+
+        let without_tmp = LaunchEnv {
+            helper: Some(crate::core::HelperOf {
+                parent: "p1",
+                cwd: None,
+                tmp_dir: None,
+            }),
+            ..base
+        };
+        assert!(
+            !build_holder_env(&without_tmp, "swarmhub-claude")
+                .contains_key(crate::helpers::tmp::ENV)
+        );
     }
 }

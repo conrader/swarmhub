@@ -481,3 +481,43 @@ fn claude_launch_sets_root_pid_and_capture_claude_reply_ignores_mismatched_root_
         .unwrap();
     assert_eq!(reply_count, 0, "mismatched child claude reply hook must be ignored");
 }
+
+#[test]
+fn run_claude_sets_disable_autoupdater_and_preserves_claude_code_tmpdir() {
+    let root = tempfile::tempdir().unwrap();
+    journal_of(root.path(), "agent-1");
+    let fixture = root.path().join("env-claude");
+    fs::write(
+        &fixture,
+        "#!/bin/sh\nprintf '%s|%s\\n' \"$DISABLE_AUTOUPDATER\" \"$CLAUDE_CODE_TMPDIR\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+    let workspace = root.path().join("bot-ws");
+    let helper_tmp = root.path().join("helper-tmp").join("0123456789abcdef0123456789abcdef");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&helper_tmp).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("DISABLE_AUTOUPDATER", "0")
+        .env("CLAUDE_CODE_TMPDIR", &helper_tmp)
+        .env("SWARMHUB_CLAUDE_BIN", &fixture)
+        .env("SWARMHUB_JOURNAL", root.path().join("journal"))
+        .env("SWARMHUB_LAUNCH_KEY", "0123456789abcdef0123456789abcdef")
+        .current_dir(&workspace)
+        .arg("run-claude")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "run-claude failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = String::from_utf8(out.stdout).unwrap();
+    let (autoupdater, tmpdir) = line.trim().split_once('|').unwrap();
+    assert_eq!(autoupdater, "1");
+    assert_eq!(tmpdir, helper_tmp.to_str().unwrap());
+}

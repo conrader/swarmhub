@@ -431,13 +431,19 @@ impl Workspace {
         &self,
         agent: &core::Terminal,
     ) -> Result<core::Terminal, Failure> {
-        if agent.is_holder()
+        let result = if agent.is_holder()
             || sessions::is_holder_session(&self.history, &agent.address, agent.created_ms).await
         {
             sessions::holder_for(&self.history).end_session(agent).await
         } else {
             self.core.end(agent).await
+        };
+        if matches!(&result, Ok(_) | Err(Failure::Missing))
+            && let Some(key) = agent.launch_key()
+        {
+            let _ = crate::helpers::tmp::remove_for_key_async(self.history.file().to_path_buf(), key.to_owned()).await;
         }
+        result
     }
 
     /// Ends a specific previously-abandoned session identified by exact `(address, created_ms)`.
