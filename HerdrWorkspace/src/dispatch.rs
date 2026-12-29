@@ -133,8 +133,8 @@ const DISPATCH_USAGE: &str = "Structured dispatch operator controls:
   swarmhub-herdr dispatch status
       Inspect phase counts, unresolved attempts, latency percentiles, bot transports, session backends, project transports, and the calls made to Herdr Core.
   swarmhub-herdr dispatch transport <BOT>
-      Show the configured turn transport for a bot (core, codex_rpc, or agy_acp).
-  swarmhub-herdr dispatch transport <BOT> <core|codex_rpc|agy_acp>
+      Show the configured turn transport for a bot (core, codex_rpc, agy_acp, or claude_stream).
+  swarmhub-herdr dispatch transport <BOT> <core|codex_rpc|agy_acp|claude_stream>
       Set a bot's turn transport override for future launches.
   swarmhub-herdr dispatch session-backend <BOT>
       Show the configured session backend for a bot (core or holder).
@@ -168,7 +168,7 @@ fn parse_cli_args(args: &[String]) -> Result<DispatchCli, String> {
             let transport = args[2].trim();
             if !structured::valid_transport_name(transport) {
                 return Err(format!(
-                    "Invalid transport '{transport}'. Choose one of: core, codex_rpc, agy_acp."
+                    "Invalid transport '{transport}'. Choose one of: core, codex_rpc, agy_acp, claude_stream."
                 ));
             }
             Ok(DispatchCli::SetTransport {

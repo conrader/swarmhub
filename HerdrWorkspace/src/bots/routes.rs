@@ -238,34 +238,61 @@ async fn get_turn_transport(State(w): State<Workspace>, Path(id): Path<String>) 
     })())
 }
 
+fn streams_claude(template: &crate::core::Template) -> bool {
+    crate::runtimes::own_claude_wrapper(&template.command)
+}
+
 async fn set_turn_transport(
     State(w): State<Workspace>,
     Path(id): Path<String>,
     bytes: Bytes,
 ) -> Response {
-    answered((|| {
-        let req: TurnTransportBody = body(
-            &bytes,
-            r#"Send {"transport":"core"|"codex_rpc"|"agy_acp"}."#,
-        )?;
-        let transport = req.transport.trim();
-        if !crate::dispatch::structured::valid_transport_name(transport) {
-            return Err(invalid(
-                "Choose one of 'core', 'codex_rpc', or 'agy_acp' for transport.",
-            ));
+    answered(
+        async {
+            let req: TurnTransportBody = body(
+                &bytes,
+                r#"Send {"transport":"core"|"codex_rpc"|"agy_acp"|"claude_stream"}."#,
+            )?;
+            let transport = req.transport.trim();
+            if !crate::dispatch::structured::valid_transport_name(transport) {
+                return Err(invalid(
+                    "Choose one of 'core', 'codex_rpc', 'agy_acp', or 'claude_stream' for transport.",
+                ));
+            }
+            // Only `claude_stream` depends on the template, so the others are saved without Core too.
+            let templates = if transport == "claude_stream" {
+                Some(w.templates().await.map_err(|_| {
+                    refusal(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "templates_unavailable",
+                        "Herdr Core did not list its templates, so the bot's template could not be checked. Nothing was changed. Try again.",
+                    )
+                })?)
+            } else {
+                None
+            };
+            let db = w.history.db().map_err(storage)?;
+            let bot = super::one(&db, &id.to_ascii_lowercase())
+                .map_err(storage)?
+                .ok_or_else(unknown)?;
+            if let Some(templates) = &templates {
+                let catalog = crate::runtimes::Catalog::load(w.history.file());
+                if !super::desk::configured_template(&bot.template, templates, &catalog).is_some_and(streams_claude) {
+                    return Err(invalid(
+                        "Only a bot on the built-in Claude template can use 'claude_stream'. A template with its own command needs a terminal.",
+                    ));
+                }
+            }
+            crate::dispatch::structured::set_bot_transport(&db, &bot.id, transport)
+                .map_err(storage)?;
+            Ok(Json(json!({
+                "bot_id": bot.id,
+                "transport": transport,
+            }))
+            .into_response())
         }
-        let db = w.history.db().map_err(storage)?;
-        let bot = super::one(&db, &id.to_ascii_lowercase())
-            .map_err(storage)?
-            .ok_or_else(unknown)?;
-        crate::dispatch::structured::set_bot_transport(&db, &bot.id, transport)
-            .map_err(storage)?;
-        Ok(Json(json!({
-            "bot_id": bot.id,
-            "transport": transport,
-        }))
-        .into_response())
-    })())
+        .await,
+    )
 }
 
 /// The directory as the app reads it: every bot with its counts, the main bot, the settings.
@@ -2399,6 +2426,76 @@ mod tests {
     use super::*;
     use crate::bots::{plans::When, testing};
     use rusqlite::params;
+
+    #[test]
+    fn only_the_built_in_claude_template_can_be_set_to_the_claude_stream() {
+        let own = std::env::current_exe().unwrap().display().to_string();
+        let streams = |command: String| {
+            super::streams_claude(&crate::core::Template { name: "claude".into(), description: String::new(), error: None, command })
+        };
+        assert!(streams(format!("{own} run-claude")));
+        for custom in [format!("{own} run-claude --model opus"), format!("{own} run-codex"), "claude".into(), String::new()] {
+            assert!(!streams(custom.clone()), "{custom}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_claude_stream_is_checked_against_the_templates_however_its_name_is_written() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (_journal, history) = testing::journal(&["Jarvis"]);
+        history.db().unwrap().execute("UPDATE bots SET template='claude'", []).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let socket = scratch.path().join("core.sock");
+        let w = crate::steer_turn_tests::test_workspace(socket.clone(), history.clone());
+        let set = async |body: &'static str| {
+            let answer = set_turn_transport(State(w.clone()), Path("jarvis-id".into()), Bytes::from_static(body.as_bytes())).await;
+            let status = answer.status();
+            let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+        let saved = || crate::dispatch::structured::get_bot_transport(&history.db().unwrap(), "jarvis-id").unwrap();
+        const PLAIN: &str = r#"{"transport":"claude_stream"}"#;
+        const ESCAPED: &str = r#"{"transport":"claude\u005fstream"}"#;
+
+        // Core is away: that is no fault of the template.
+        for body in [PLAIN, ESCAPED] {
+            let (status, answer) = set(body).await;
+            assert_eq!((status, &answer["kind"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("templates_unavailable")), "{body}");
+            assert_eq!(saved(), "core");
+        }
+        for body in ["{", r#"{"transport":"claude_stream","more":1}"#, r#"{"transport":"claude_streams"}"#] {
+            assert_eq!(set(body).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+        assert_eq!(set(r#"{"transport":"codex_rpc"}"#).await.0, StatusCode::OK, "the others need no templates");
+
+        let own = format!("{} run-claude", std::env::current_exe().unwrap().display());
+        let command = Arc::new(std::sync::Mutex::new(format!("{own} --model opus")));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listed = command.clone();
+        let core = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["method"], "templates.list");
+                let command = listed.lock().unwrap().clone();
+                let answer = json!({"jsonrpc":"2.0","id":1,"result":{"templates":[
+                    {"name":"claude","description":"","command":command}]}});
+                stream.get_mut().write_all(format!("{answer}\n").as_bytes()).await.unwrap();
+            }
+        });
+        for body in [PLAIN, ESCAPED] {
+            let (status, answer) = set(body).await;
+            assert_eq!((status, &answer["kind"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid")), "{body}");
+            assert_eq!(saved(), "codex_rpc");
+        }
+        *command.lock().unwrap() = own;
+        let (status, answer) = set(ESCAPED).await;
+        assert_eq!((status, answer), (StatusCode::OK, json!({"bot_id":"jarvis-id","transport":"claude_stream"})));
+        assert_eq!(saved(), "claude_stream");
+        core.abort();
+    }
 
     #[test]
     fn the_directory_carries_each_bots_newest_conversation_line_for_the_phone() {

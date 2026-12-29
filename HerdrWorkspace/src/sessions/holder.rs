@@ -1442,7 +1442,7 @@ pub(crate) fn session_info_to_terminal(info: &SessionInfo) -> Terminal {
     };
     let name = info.labels.get("swarmhub.name").cloned();
     let template = info.labels.get("swarmhub.template").cloned();
-    Terminal::from_holder(
+    let mut terminal = Terminal::from_holder(
         info.session_id.clone(),
         info.created_ms,
         info.pid,
@@ -1455,7 +1455,9 @@ pub(crate) fn session_info_to_terminal(info: &SessionInfo) -> Terminal {
         template,
         info.launch_key.clone(),
         info.labels.clone(),
-    )
+    );
+    terminal.interactive = Some(!matches!(info.mode, SessionMode::Pipe));
+    terminal
 }
 
 fn wrapper_program_for_subcommand(sub: &str) -> Option<&'static str> {

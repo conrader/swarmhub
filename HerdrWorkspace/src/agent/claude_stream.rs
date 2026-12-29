@@ -22,6 +22,145 @@ use tokio::{
 /// Set for Claude Code and its hooks in such a session, which has no terminal to ask anybody in.
 pub(crate) const ENV: &str = "SWARMHUB_CLAUDE_STREAM";
 const NOT_SUBSCRIPTION: &str = "Claude Code is not signed in with a Claude subscription here. This session never uses an API key, a cloud provider or extra usage. Sign in to Claude Code with the subscription, or set the bot's session backend to core.";
+const NOT_SIGNED_IN: &str = "Claude Code is not signed in here. Sign in to Claude Code with the Claude subscription, then try again.";
+const CREDITS_REQUIRED: &str = "Claude Code asks for paid usage credits. This session never uses them, so it ended. Wait until the limit of the subscription resets, or choose another model.";
+const NOT_STARTED: &str = "The structured provider did not start.";
+
+/// Taken away on top of `ai_accounts::claude_billing_variables`: another address can bill per use. Only a stream
+/// drops it. In a terminal a person can have set it on purpose.
+const STREAM_ONLY: [&str; 1] = ["ANTHROPIC_BASE_URL"];
+
+const BILLING: &str = "billing_error";
+/// The limit of the subscription is used up and only paid credits would go on. The session ends, but unlike after
+/// `BILLING` a new one may start: the login is fine.
+const CREDITS: &str = "credits_required";
+const SIGN_IN: &str = "authentication_failed";
+const RATE_LIMIT: &str = "rate_limit";
+const UNKNOWN: &str = "unknown";
+const KINDS: [&str; 11] = [
+    RATE_LIMIT,
+    SIGN_IN,
+    BILLING,
+    CREDITS,
+    "account_on_hold",
+    "overloaded",
+    "server_error",
+    "invalid_request",
+    "model_not_found",
+    "max_output_tokens",
+    UNKNOWN,
+];
+
+/// Why a turn, or the start of a session, failed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TurnError {
+    pub kind: &'static str,
+    pub text: String,
+}
+
+/// Whether the account cannot go on after such an error. The others pass: the next message is worth a try.
+pub(crate) fn stops_account(kind: &str) -> bool {
+    matches!(kind, RATE_LIMIT | SIGN_IN | BILLING | CREDITS | "account_on_hold")
+}
+
+/// Whether the error ends by itself, when the limit resets.
+pub(crate) fn resets(kind: &str) -> bool {
+    matches!(kind, RATE_LIMIT | CREDITS)
+}
+
+fn known(name: &str) -> &'static str {
+    if name == "oauth_org_not_allowed" {
+        return SIGN_IN;
+    }
+    KINDS.into_iter().find(|kind| *kind == name).unwrap_or(UNKNOWN)
+}
+
+fn status_kind(status: &Value) -> Option<&'static str> {
+    let code = status.as_u64().or_else(|| status.as_str()?.trim().parse().ok())?;
+    Some(match code {
+        401 | 403 => SIGN_IN,
+        402 => BILLING,
+        429 => RATE_LIMIT,
+        529 => "overloaded",
+        500..=599 => "server_error",
+        400..=499 => "invalid_request",
+        _ => return None,
+    })
+}
+
+fn text_kind(text: &str) -> Option<&'static str> {
+    let lower = text.to_lowercase();
+    const WORDS: [(&str, &[&str]); 7] = [
+        (CREDITS, &["credits_required"]),
+        (BILLING, &["billing_error", "credit balance"]),
+        ("account_on_hold", &["account_on_hold", "on hold"]),
+        (RATE_LIMIT, &["rate_limit", "rate limit", "usage limit", "hit your limit", "out of extra usage"]),
+        (SIGN_IN, &["authentication_", "/login", "invalid api key", "oauth token"]),
+        ("overloaded", &["overloaded"]),
+        ("server_error", &["server_error", "internal server error", "api error: 5"]),
+    ];
+    WORDS.into_iter().find(|(_, words)| words.iter().any(|word| lower.contains(word))).map(|(kind, _)| kind)
+}
+
+/// Keeps the error of the newest answer on the main thread. A later answer without one takes it back: Claude Code
+/// tried again by itself. A sub-agent's error is not that of the turn.
+pub(crate) fn note_error(seen: &mut Option<TurnError>, frame: &Value) {
+    if frame["type"] != "assistant" || !frame["parent_tool_use_id"].is_null() {
+        return;
+    }
+    *seen = frame["error"].as_str().map(|name| {
+        let parts = frame["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let text: Vec<_> = parts.iter().filter_map(|part| part["text"].as_str()).collect();
+        TurnError { kind: known(name), text: text.join("\n") }
+    });
+}
+
+/// The error that `result` ends its turn with. What Claude Code names itself comes first, words come last. A turn that
+/// was stopped (`aborted`) has none, although its result says `is_error`.
+pub(crate) fn turn_error(result: &Value, seen: Option<TurnError>) -> Option<TurnError> {
+    if aborted(result) || (result["is_error"] != true && !seen.as_ref().is_some_and(|seen| stops_account(seen.kind))) {
+        return None;
+    }
+    let listed = result["errors"]
+        .as_array()
+        .map(|errors| errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default();
+    let said = result["result"].as_str().unwrap_or_default();
+    let kind = seen
+        .as_ref()
+        .map(|seen| seen.kind)
+        .filter(|kind| *kind != UNKNOWN)
+        .or_else(|| text_kind(&listed))
+        .or_else(|| status_kind(&result["api_error_status"]))
+        .or_else(|| text_kind(said))
+        .or_else(|| text_kind(&seen.as_ref()?.text))
+        .unwrap_or(UNKNOWN);
+    let text = [seen.map(|seen| seen.text).unwrap_or_default(), listed, said.to_owned()]
+        .into_iter()
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| "It gave no reason.".into());
+    Some(TurnError { kind, text: text.trim().to_owned() })
+}
+
+/// The refusal that ended a session, when `error` is one of ours (`refuse`).
+pub(crate) fn refusal(error: &(dyn std::error::Error + 'static)) -> Option<TurnError> {
+    let error = error.downcast_ref::<io::Error>().filter(|error| error.kind() == io::ErrorKind::PermissionDenied)?;
+    let text = error.to_string();
+    [(NOT_SUBSCRIPTION, BILLING), (CREDITS_REQUIRED, CREDITS), (NOT_SIGNED_IN, SIGN_IN)]
+        .into_iter()
+        .find(|(why, _)| text == *why)
+        .map(|(_, kind)| TurnError { kind, text })
+}
+
+/// What a caller reads when the session ended before it took a message, by the kind saved for it.
+pub(crate) fn not_started(kind: &str) -> &'static str {
+    match kind {
+        BILLING => NOT_SUBSCRIPTION,
+        CREDITS => CREDITS_REQUIRED,
+        SIGN_IN => NOT_SIGNED_IN,
+        _ => NOT_STARTED,
+    }
+}
 
 fn uuid(mut bytes: [u8; 16]) -> String {
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -77,6 +216,16 @@ pub(crate) fn event(frame: &Value, session: &str, id: u64) -> Event {
     }
 }
 
+/// The id of a turn that Claude Code starts by itself, for a finished background task: the `init` of such a turn names no
+/// message. Each turn begins with an `init`.
+pub(crate) fn self_started<'a>(frame: &'a Value, session: &str) -> Option<&'a str> {
+    (is_init(frame, session) && !names_message(frame)).then(|| frame["uuid"].as_str().unwrap_or("turn"))
+}
+
+pub(crate) fn is_init(frame: &Value, session: &str) -> bool {
+    frame["type"] == "system" && frame["subtype"] == "init" && frame["session_id"] == session
+}
+
 /// Whether the turn was stopped before its end.
 pub(crate) fn aborted(result: &Value) -> bool {
     result["terminal_reason"].as_str().is_some_and(|reason| reason.starts_with("aborted"))
@@ -89,6 +238,15 @@ fn on_subscription(account: &Value) -> bool {
         && account.get("apiKeySource").is_none_or(|source| source.is_null() || source == "none")
 }
 
+/// Whether the account names no login at all, neither a subscription nor anything that is billed.
+fn signed_out(account: &Value) -> bool {
+    let unset = |key: &str| account[key].is_null() || account[key] == "none";
+    account.is_object()
+        && unset("subscriptionType")
+        && unset("apiKeySource")
+        && (unset("apiProvider") || account["apiProvider"] == "firstParty")
+}
+
 /// What Claude Code says about billing later on. An unknown or missing answer counts as paid.
 fn billed_per_use(frame: &Value) -> bool {
     match frame["type"].as_str() {
@@ -98,8 +256,18 @@ fn billed_per_use(frame: &Value) -> bool {
     }
 }
 
-fn refuse_billing() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, NOT_SUBSCRIPTION)
+fn refuse(why: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, why)
+}
+
+/// Whether Claude Code says that the next answer needs paid credits.
+fn needs_credits(frame: &Value) -> bool {
+    frame["errorCode"] == "credits_required" || frame["rate_limit_info"]["errorCode"] == "credits_required"
+}
+
+/// Extra usage is switched on for the account. Nothing is billed yet, and `billed_per_use` ends the session when it is.
+fn overage_enabled(frame: &Value) -> bool {
+    frame["overageEnabled"] == true || frame["rate_limit_info"]["overageEnabled"] == true
 }
 
 /// `None` for a line that is no frame.
@@ -107,8 +275,11 @@ fn read_frame(line: &str) -> io::Result<Option<Value>> {
     let Some(frame) = serde_json::from_str::<Value>(line).ok().filter(Value::is_object) else {
         return Ok(None);
     };
+    if needs_credits(&frame) {
+        return Err(refuse(CREDITS_REQUIRED));
+    }
     if billed_per_use(&frame) {
-        return Err(refuse_billing());
+        return Err(refuse(NOT_SUBSCRIPTION));
     }
     Ok(Some(frame))
 }
@@ -116,6 +287,7 @@ fn read_frame(line: &str) -> io::Result<Option<Value>> {
 struct StdioWire {
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
+    warned: bool,
 }
 
 impl Wire for StdioWire {
@@ -127,6 +299,10 @@ impl Wire for StdioWire {
         loop {
             let line = self.output.next_line().await?.ok_or(io::ErrorKind::UnexpectedEof)?;
             if let Some(frame) = read_frame(&line)? {
+                if !self.warned && overage_enabled(&frame) {
+                    self.warned = true;
+                    eprintln!("Warning: extra usage is switched on for this Claude account. This session ends as soon as Claude Code uses it.");
+                }
                 return Ok(frame);
             }
         }
@@ -146,8 +322,9 @@ async fn open(wire: &mut impl Wire, deadline: Instant) -> io::Result<()> {
                     if frame["response"]["subtype"] != "success" {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
-                    if !on_subscription(&frame["response"]["response"]["account"]) {
-                        return Err(refuse_billing());
+                    let account = &frame["response"]["response"]["account"];
+                    if !on_subscription(account) {
+                        return Err(refuse(if signed_out(account) { NOT_SIGNED_IN } else { NOT_SUBSCRIPTION }));
                     }
                     return Ok(());
                 }
@@ -190,7 +367,7 @@ fn command(claude: &std::process::Command) -> std::process::Command {
     if let Some(folder) = claude.get_current_dir() {
         command.current_dir(folder);
     }
-    for name in crate::ai_accounts::claude_billing_variables() {
+    for name in crate::ai_accounts::claude_billing_variables().iter().chain(&STREAM_ONLY) {
         command.env_remove(name);
     }
     command.env(ENV, "1");
@@ -216,8 +393,17 @@ pub(super) fn launch(
             let mut wire = StdioWire {
                 input: child.stdin.take().unwrap(),
                 output: BufReader::new(child.stdout.take().unwrap()).lines(),
+                warned: false,
             };
-            open(&mut wire, deadline).await?;
+            if let Err(error) = open(&mut wire, deadline).await {
+                // `structured::bind` waits for this session and reads why there is none.
+                let why = refusal(&error)
+                    .unwrap_or_else(|| TurnError { kind: "start_failed", text: format!("{NOT_STARTED} {error}") });
+                if let Err(unsaved) = structured::save_start_failure(journal, key, &why) {
+                    eprintln!("The reason could not be saved: {unsaved}");
+                }
+                return Err(error.into());
+            }
             structured::serve(wire, Protocol::Claude, journal, key, session).await
         })
 }
@@ -245,7 +431,7 @@ mod tests {
     fn a_stream_never_gets_a_paid_login_and_keeps_the_rest_of_its_environment() {
         let mut claude = crate::service::agent_command("claude", "SWARMHUB_CLAUDE_BIN");
         claude.env(crate::helpers::tmp::ENV, "/tmp/of-this-helper").args(["--model", "haiku"]).args(args(SESSION));
-        for name in crate::ai_accounts::claude_billing_variables() {
+        for name in crate::ai_accounts::claude_billing_variables().iter().chain(&STREAM_ONLY) {
             claude.env(name, "set");
         }
         let stream = command(&claude);
@@ -256,6 +442,7 @@ mod tests {
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_VERTEX",
             "CLAUDE_CODE_USE_FOUNDRY",
+            "ANTHROPIC_BASE_URL",
         ] {
             assert_eq!(value(&stream, name), Some(None), "{name}");
         }
@@ -321,6 +508,8 @@ mod tests {
             r#"{"type":"system","subtype":"init","apiKeySource":"apiKeyHelper"}"#,
             r#"{"type":"system","subtype":"init"}"#,
             r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":true}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","isUsingOverage":false,"errorCode":"credits_required"}}"#,
+            r#"{"type":"result","is_error":true,"errorCode":"credits_required"}"#,
         ] {
             assert_eq!(read_frame(paid).unwrap_err().kind(), io::ErrorKind::PermissionDenied, "{paid}");
         }
@@ -360,6 +549,7 @@ mod tests {
         let mut wire = StdioWire {
             input: child.stdin.take().unwrap(),
             output: BufReader::new(child.stdout.take().unwrap()).lines(),
+            warned: false,
         };
         open(&mut wire, Instant::now() + Duration::from_secs(10)).await
     }
@@ -374,7 +564,96 @@ mod tests {
         ] {
             let error = greeted(paid.clone()).await.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{paid}");
+            // `{}` is no login at all, the others are billed.
+            let kind = if paid == json!({}) { "authentication_failed" } else { "billing_error" };
+            assert_eq!(refusal(&error).unwrap().kind, kind, "{paid}");
         }
+    }
+
+    #[tokio::test]
+    async fn needed_credits_end_the_session_under_their_own_name_and_paid_use_stays_a_billing_error() {
+        let ended_by = async |line: &str| {
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", r#"read -r hello; printf '%s\n' "$1"; read -r rest"#, "sh", line])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut wire = StdioWire {
+                input: child.stdin.take().unwrap(),
+                output: BufReader::new(child.stdout.take().unwrap()).lines(),
+                warned: false,
+            };
+            // The frame comes in the middle of the handshake.
+            let error = open(&mut wire, Instant::now() + Duration::from_secs(10)).await.unwrap_err();
+            refusal(&error).unwrap()
+        };
+        for credits in [
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","errorCode":"credits_required"}}"#,
+            r#"{"type":"result","is_error":true,"errorCode":"credits_required"}"#,
+        ] {
+            let why = ended_by(credits).await;
+            assert_eq!(why, TurnError { kind: "credits_required", text: CREDITS_REQUIRED.into() }, "{credits}");
+            assert_eq!(not_started(why.kind), CREDITS_REQUIRED);
+            assert!(stops_account(why.kind) && resets(why.kind));
+        }
+        for paid in [
+            r#"{"type":"system","subtype":"init","apiKeySource":"ANTHROPIC_API_KEY"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":true}}"#,
+        ] {
+            let why = ended_by(paid).await;
+            assert_eq!(why, TurnError { kind: "billing_error", text: NOT_SUBSCRIPTION.into() }, "{paid}");
+            assert_eq!(not_started(why.kind), NOT_SUBSCRIPTION);
+            assert!(stops_account(why.kind) && !resets(why.kind));
+        }
+    }
+
+    #[test]
+    fn extra_usage_that_is_only_switched_on_is_no_reason_to_end() {
+        let on = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":false,"overageEnabled":true}}"#;
+        assert!(overage_enabled(&read_frame(on).unwrap().unwrap()));
+        assert!(!overage_enabled(&json!({"type":"rate_limit_event","rate_limit_info":{"overageStatus":"rejected"}})));
+    }
+
+    #[test]
+    fn an_error_is_named_by_claude_first_then_by_its_status_and_last_by_its_words() {
+        let error = |name: &str, text: &str| {
+            let mut seen = None;
+            note_error(&mut seen, &json!({"type":"assistant","parent_tool_use_id":null,"error":name,
+                "message":{"content":[{"type":"text","text":text}]}}));
+            seen
+        };
+        let result = |more: Value| {
+            let mut frame = json!({"type":"result","is_error":true,"terminal_reason":"completed"});
+            frame.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            frame
+        };
+        for kind in KINDS {
+            let found = turn_error(&result(json!({"result":"words"})), error(kind, "why")).unwrap();
+            assert_eq!(found, TurnError { kind, text: "why".into() });
+        }
+        let kind = |more: Value, seen| turn_error(&result(more), seen).unwrap().kind;
+        assert_eq!(kind(json!({"api_error_status":500}), error("rate_limit", "")), "rate_limit");
+        assert_eq!(kind(json!({"api_error_status":529}), error("new_name", "")), "overloaded");
+        assert_eq!(kind(json!({"errors":["billing_error: no"],"api_error_status":429}), None), "billing_error");
+        assert_eq!(kind(json!({"errors":["credits_required"],"api_error_status":429}), None), "credits_required");
+        assert_eq!(kind(json!({"result":"Your credit balance is too low"}), None), "billing_error");
+        for (status, name) in [(401, "authentication_failed"), (429, "rate_limit"), (503, "server_error"), (404, "invalid_request")] {
+            assert_eq!(kind(json!({"api_error_status":status,"result":"overloaded"}), None), name);
+        }
+        assert_eq!(kind(json!({"result":"You've hit your limit · resets 3pm"}), None), "rate_limit");
+        assert_eq!(kind(json!({"result":"Please run /login"}), None), "authentication_failed");
+        assert_eq!(turn_error(&result(json!({})), None).unwrap(), TurnError { kind: "unknown", text: "It gave no reason.".into() });
+
+        // Stopped, or ended well after another try, is no error.
+        assert_eq!(turn_error(&result(json!({"terminal_reason":"aborted_tools"})), error("server_error", "x")), None);
+        assert_eq!(turn_error(&json!({"type":"result","is_error":false}), error("max_output_tokens", "x")), None);
+        let mut seen = error("server_error", "x");
+        note_error(&mut seen, &json!({"type":"assistant","parent_tool_use_id":"tool","error":"rate_limit"}));
+        assert_eq!(seen.as_ref().unwrap().kind, "server_error", "a sub-agent's error is not that of the turn");
+        note_error(&mut seen, &json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[]}}));
+        assert_eq!(seen, None);
     }
 
     #[test]

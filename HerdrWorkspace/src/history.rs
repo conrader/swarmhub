@@ -2455,7 +2455,9 @@ pub(crate) fn migrate(
     // Upgrade the original v151 view atomically, retaining its boundary rows.
     let metadata = db.unchecked_transaction()?;
     let old_view: bool = metadata.query_row(
-        "SELECT count(*)>0 AND count(*) FILTER (WHERE name='captured_ns')=0
+        "SELECT (count(*)>0 AND count(*) FILTER (WHERE name='captured_ns')=0)
+             OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='helper_replies'
+                 AND instr(sql,'Claude Code error')=0)
          FROM pragma_table_info('helper_replies')",
         [], |row| row.get(0),
     )?;
@@ -2692,6 +2694,9 @@ pub(crate) struct UnansweredQuestion {
     pub excerpt: String,
 }
 
+/// A chat row that says why a Claude turn failed. It is no answer of the bot, and nobody who waits for one gets it.
+pub(crate) const CLAUDE_ERROR_DETAIL: &str = "Claude Code error";
+
 pub(crate) const NON_TURN_REPLY_DETAILS: &[&str] = &[
     "fast_desk",
     "quota_choice",
@@ -2704,6 +2709,7 @@ pub(crate) const NON_TURN_REPLY_DETAILS: &[&str] = &[
     "Memory suggestion",
     "Routine proposal",
     "Skill proposal",
+    CLAUDE_ERROR_DETAIL,
 ];
 
 pub(crate) fn is_non_turn_reply_detail(detail: Option<&str>) -> bool {
@@ -2778,7 +2784,7 @@ pub(crate) const DROP_STALE_ACTIVE_TASKS: &str =
                AND coalesce(r.detail, '') NOT IN (
                    'fast_desk', 'quota_choice',
                    'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
-                   'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
+                   'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal', 'Claude Code error'
                )
                AND NOT EXISTS (
                    SELECT 1 FROM journal_reply_boundaries b
@@ -3213,7 +3219,7 @@ fn implicit_reply_task(
                                 AND coalesce(r.detail, '') NOT IN (
                                     'fast_desk', 'quota_choice',
                                     'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
-                                    'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
+                                    'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal', 'Claude Code error'
                                 )
                           )
                  FROM journal t

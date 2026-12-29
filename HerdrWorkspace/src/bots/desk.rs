@@ -3134,6 +3134,11 @@ fn explain(error: ApiError) -> String {
 fn quota_error(db: &rusqlite::Connection, bot: &Bot, agent: &Terminal, at: i64) -> Option<super::quota_fallback::QuotaEvent> {
     let status = agent.status.as_ref().filter(|status| status.state == "error")?;
     let template = agent.template.clone().unwrap_or_else(|| super::quota_fallback::launch_as(db, bot).template);
+    if status.app == crate::dispatch::structured::Protocol::Claude.name()
+        && let Some(kind) = status.kind.as_deref()
+    {
+        return super::quota_fallback::kind_event(&template, kind, &status.msg, at);
+    }
     super::quota_fallback::status_event(db, &template, &status.msg, at)
 }
 
@@ -3484,7 +3489,7 @@ async fn rotate_idle_if_template_mismatched(
     // The old session stays when the bot's launch settings cannot start the new program.
     if !w.history.db().is_ok_and(|db| {
         matches!(
-            crate::dispatch::structured::launch_route(&db, Some(&bot.id), catalog.model_target(resolved).as_ref()),
+            crate::dispatch::structured::launch_route(&db, Some(&bot.id), catalog.model_target(resolved).as_ref(), &resolved.command),
             Ok(Ok(_))
         )
     }) {
@@ -5915,6 +5920,8 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
         }
         return;
     };
+    // Only what the holder lists as exited counts, so a holder that did not answer frees nothing.
+    let _ = crate::dispatch::structured::clear_exited(&w.history, &agents);
     // Nothing runs in Core: the next looks need no answer from it.
     if holder_listed && let Some(row) = newest_row {
         crate::core_rest::note(&w.history, &hello, &agents, row, at);

@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS dispatch_evidence (
 CREATE TABLE IF NOT EXISTS bot_turn_transports (
     bot TEXT PRIMARY KEY,
     turn_transport TEXT NOT NULL DEFAULT 'core'
-        CHECK(turn_transport IN ('core','codex_rpc','agy_acp'))
+        CHECK(turn_transport IN ('core','codex_rpc','agy_acp','claude_stream'))
 );
 CREATE TABLE IF NOT EXISTS bot_session_backends (
     bot TEXT PRIMARY KEY,
@@ -88,7 +88,11 @@ CREATE TABLE IF NOT EXISTS structured_launches (
     endpoint TEXT,
     active_logical TEXT,
     address TEXT,
-    created_ms INTEGER
+    created_ms INTEGER,
+    -- Why the last turn or the start of a Claude session failed (`structured::save_claude_error`).
+    error_kind TEXT,
+    error_text TEXT,
+    error_ms INTEGER
 );
 
 -- Per-database writer epoch fencing state (avoids cross-DB/process-global coupling).

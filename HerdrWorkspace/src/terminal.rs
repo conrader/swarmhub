@@ -371,6 +371,9 @@ async fn session(w: Workspace, id: String, created: u64, mut ws: WebSocket) {
     tokio::select! { () = inbound => {}, () = outbound => {} }
 }
 
+/// The program of such a session talks to the workspace over pipes, so there is no screen to show or type into.
+const NO_TERMINAL: &str = "This session has no terminal. Read it and write to it in the chat; approvals appear in SwarmHub.";
+
 async fn session_holder(
     w: Workspace,
     id: String,
@@ -379,6 +382,12 @@ async fn session_holder(
     mut ws: WebSocket,
 ) {
     let holder = crate::sessions::holder_for(&w.history);
+    if let Ok(Ok(agent)) = timeout(Duration::from_secs(8), holder.get(&id, created)).await
+        && agent.interactive == Some(false)
+    {
+        let _ = ws.send(notice("error", NO_TERMINAL)).await;
+        return;
+    }
     let attached = timeout(
         Duration::from_secs(8),
         holder.attach(&id, created, connect.cols, connect.rows, connect.observe),

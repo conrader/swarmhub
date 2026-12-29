@@ -1526,7 +1526,7 @@ const UNCOVERED_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms,
                       AND coalesce(r.detail, '') NOT IN (
                           'fast_desk', 'quota_choice',
                           'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
-                          'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
+                          'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal', 'Claude Code error'
                       )
                 ) AS pre_steer_reply_at
          FROM task_status ts
@@ -1554,7 +1554,7 @@ const UNCOVERED_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms,
                  AND coalesce(r.detail, '') NOT IN (
                      'fast_desk', 'quota_choice',
                      'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
-                     'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
+                     'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal', 'Claude Code error'
                  )
                  AND NOT EXISTS (
                      SELECT 1 FROM journal_reply_boundaries b
@@ -1590,7 +1590,7 @@ const ENDED_SESSION_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms, 0
                      AND coalesce(r.detail, '') NOT IN (
                          'fast_desk', 'quota_choice',
                          'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
-                         'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
+                         'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal', 'Claude Code error'
                      )
                      AND coalesce(r.detail, '') NOT IN (?6, ?7)
                      AND NOT EXISTS (
@@ -1632,7 +1632,7 @@ pub(crate) fn requeued_steer_answered(db: &Connection, task: i64) -> rusqlite::R
                    AND coalesce(r.detail, '') NOT IN (
                        'fast_desk', 'quota_choice',
                        'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
-                       'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal'
+                       'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal', 'Claude Code error'
                    )
                    AND coalesce(r.detail, '') NOT IN (?3, ?4)
                    AND NOT EXISTS (
