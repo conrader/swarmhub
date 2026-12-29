@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.274 (build 306)
+
+Server 0.2.194 · iOS 0.8.274 (build 41).
+
+- Runs plain workspace Claude background helpers and direct/chained Claude `--review` helpers of holder bots inside the upgrade-surviving session holder over `claude_stream` (`claude -p --input-format stream-json --output-format stream-json --verbose --replay-user-messages`), stripping all billing/API-key env vars, verifying flat-rate subscription login before any prompt, aborting immediately on paid API-key or overage signals, preserving Stop-hook reply attribution and root-PID hook ancestry, and denying terminal-less "Review in terminal" prompts (#todo-2521 P1.3 Step 9c-2).
+
 ## 0.8.273 (build 305)
 
 Server 0.2.193 · iOS 0.8.273 (build 40).
