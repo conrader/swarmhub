@@ -335,6 +335,19 @@ pub(crate) fn names_by_machine(
     }).collect())
 }
 
+/// `names_by_machine` for the machines whose projects are reached through Core.
+pub(crate) fn names_by_core_machine(
+    history: &History,
+) -> Result<HashMap<String, Vec<String>>, StoreError> {
+    let mut found = HashMap::<_, Vec<_>>::new();
+    for project in all(&*history.db()?)? {
+        if matches!(project.binding, Binding::Core) && core_target(&project.machine).is_some() {
+            found.entry(project.machine).or_default().push(project.name);
+        }
+    }
+    Ok(found)
+}
+
 pub(crate) fn by_machine(db: &Connection, ignore_case: bool) -> Result<HashMap<String, Vec<Project>>, StoreError> {
     let mut found = HashMap::<_, Vec<_>>::new();
     for project in all(db)? {
@@ -1451,6 +1464,12 @@ mod tests {
         drop(db);
         assert_eq!(
             names_by_machine(&history).unwrap(),
+            HashMap::from([("box".to_owned(), vec!["shop".to_owned()])])
+        );
+        // A project on the workspace's own host is not reached through a machine of Core.
+        project(&history.db().unwrap(), "here", WORKSPACE_HOST);
+        assert_eq!(
+            names_by_core_machine(&history).unwrap(),
             HashMap::from([("box".to_owned(), vec!["shop".to_owned()])])
         );
     }

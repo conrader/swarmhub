@@ -201,7 +201,6 @@ async fn discover(
         return Err(DISABLED);
     }
     let template = w
-        .core
         .templates()
         .await?
         .into_iter()
@@ -210,7 +209,7 @@ async fn discover(
     let agent = Probe::for_template(&catalog, &template)
         .ok_or(DISABLED)?
         .agent;
-    let core = w.core.identify().await?;
+    let core = w.core_hello().await?;
     if !core.supports("machine.exec") {
         return Err(ApiError::Conflict(
             "This version of Herdr cannot run model discovery.",
@@ -283,7 +282,7 @@ pub(crate) async fn discovered_model_ids(
         return None;
     }
     let agent = Probe::for_template(catalog, template)?.agent;
-    let core = w.core.identify().await.ok()?;
+    let core = w.core_hello().await.ok()?;
     if !core.supports("machine.exec") {
         return None;
     }

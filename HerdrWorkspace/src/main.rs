@@ -223,6 +223,46 @@ impl Workspace {
         Ok((agents, true))
     }
 
+    /// What Core says about itself. Core is not asked while no session runs in it (`core_rest`), so do not start or
+    /// type anything on the strength of this answer.
+    pub(crate) async fn core_hello(&self) -> Result<core::Hello, Failure> {
+        match core_rest::of(&self.history) {
+            Some(rest) => Ok(rest.hello),
+            None => self.core.identify().await,
+        }
+    }
+
+    /// Core's templates. While no session runs in Core, it is asked again only when a template file changed.
+    pub(crate) async fn templates(&self) -> Result<Vec<core::Template>, Failure> {
+        if let Some(templates) = core_rest::templates(&self.history) {
+            return Ok(templates);
+        }
+        let before_hello = core_rest::of(&self.history).map(|rest| rest.hello);
+        let stamp = service::templates_stamp();
+        let templates = self.core.templates().await?;
+        core_rest::keep_templates(&self.history, &templates, stamp, before_hello.as_ref());
+        Ok(templates)
+    }
+
+    /// `Core::probe_blocked_window`. A session in the holder has no window that could hold a message back.
+    pub(crate) async fn probe_blocked_window(
+        &self,
+        agent: &core::Terminal,
+    ) -> Result<Option<core::BlockedWindow>, ()> {
+        if agent.is_holder() {
+            return Ok(None);
+        }
+        self.core.probe_blocked_window(agent).await
+    }
+
+    /// `Core::dialog_text`. A session in the holder has no screen to read one from.
+    pub(crate) async fn dialog_text(&self, agent: &core::Terminal) -> Option<String> {
+        if agent.is_holder() {
+            return None;
+        }
+        self.core.dialog_text(agent).await
+    }
+
     /// Core's id. Core is not asked while no session runs in it (`core_rest`).
     pub(crate) async fn core_id(&self) -> Result<String, Failure> {
         Ok(self.core_id_and_events().await?.0)
@@ -231,7 +271,7 @@ impl Workspace {
     /// `core_id`, and whether Core reports the events of its sessions. While none runs in it, it has none to report.
     pub(crate) async fn core_id_and_events(&self) -> Result<(String, bool), Failure> {
         if let Some(rest) = core_rest::of(&self.history) {
-            return Ok((rest.core_id, false));
+            return Ok((rest.hello.core.id, false));
         }
         let hello = self.core.identify().await?;
         let events = hello.supports("events.subscribe");
@@ -2411,9 +2451,9 @@ fn count_active_views(agents: &[AgentView<'_>]) -> (usize, usize) {
 }
 
 async fn active_counts_fast(w: &Workspace) -> Option<(usize, usize)> {
-    let (hello, mut terminals) = tokio::time::timeout(
+    let (core_id, mut terminals) = tokio::time::timeout(
         std::time::Duration::from_millis(150),
-        async { tokio::try_join!(w.core.identify(), w.agents()) },
+        async { tokio::try_join!(w.core_id(), w.agents()) },
     )
     .await
     .ok()?
@@ -2422,7 +2462,7 @@ async fn active_counts_fast(w: &Workspace) -> Option<(usize, usize)> {
     tokio::task::spawn_blocking(move || {
         // The holder reports no status. The transport of a structured session knows whether a turn runs.
         dispatch::structured::reconcile_terminals(&history, &mut terminals);
-        let parents = helpers::parents(&history, &hello.core.id, &terminals).ok()?;
+        let parents = helpers::parents(&history, &core_id, &terminals).ok()?;
         let mut bots = 0usize;
         let mut helpers_count = 0usize;
         for terminal in &terminals {
@@ -2472,8 +2512,8 @@ struct WorkspaceQuery {
 }
 
 async fn workspace_state(State(w): State<Workspace>, Query(query): Query<WorkspaceQuery>) -> Result<Json<serde_json::Value>, ApiError> {
-    let hello = w.core.identify().await?;
-    let (mut agents, templates) = tokio::try_join!(w.agents(), w.core.templates())?;
+    let hello = w.core_hello().await?;
+    let (mut agents, templates) = tokio::try_join!(w.agents(), w.templates())?;
     let mut only_background = OnlyBackground::new();
     for agent in &mut agents {
         if let Some(direct) = dispatch::structured::route(&w.history, agent, None)? {
@@ -2680,6 +2720,7 @@ async fn launch_agent(
     let first_instructions =
         profiles::validate_instructions(body.standing_instructions.as_deref().unwrap_or(""))?;
     let hello = w.core.identify().await?;
+    core_rest::met(&w.history, &hello);
     if body.expected_core.as_ref().is_some_and(|core| *core != hello.core.id) {
         return Err(ApiError::Conflict("Herdr Core changed. The task was not sent."));
     }
@@ -4758,7 +4799,7 @@ async fn send_message_inner(
             let probed = if let Some(ref key) = bot_launch_key
                 && bots::desk::has_blocked_window(&w.history, key)
             {
-                w.core.probe_blocked_window(&agent).await.unwrap_or(Some(core::BlockedWindow::Unreadable))
+                w.probe_blocked_window(&agent).await.unwrap_or(Some(core::BlockedWindow::Unreadable))
             } else {
                 None
             };
@@ -4769,7 +4810,7 @@ async fn send_message_inner(
         if let Some(ref key) = bot_launch_key
             && bots::desk::has_blocked_window(&w.history, key)
         {
-            match w.core.probe_blocked_window(&agent).await {
+            match w.probe_blocked_window(&agent).await {
                 Ok(Some(window)) => {
                     if enqueue_for_blocked(Some(&window)) {
                         return Ok(DirectOutcome::Queued);

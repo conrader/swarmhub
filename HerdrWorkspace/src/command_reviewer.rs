@@ -162,7 +162,7 @@ impl Advice {
         let mut auth = AccountAuth::Ambient;
         if let Some(id) = self.bot_id.as_ref() {
             let candidate = async {
-                let templates = w.core.templates().await.ok()?;
+                let templates = w.templates().await.ok()?;
                 // A reviewer bot on a quota fallback reviews on the fallback's model, or not at all.
                 let (bot, defaults) = {
                     let db = w.history.db().ok()?;

@@ -39,7 +39,7 @@ pub(super) fn routes() -> Router<Workspace> {
 
 /// The first choice in `policy` that could not be started now, in words for the workspace's owner.
 async fn unfit(w: &Workspace, policy: &Policy) -> Result<Option<String>, Failure> {
-    let templates = w.core.templates().await?;
+    let templates = w.templates().await?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
     Ok(policy
         .tiers()

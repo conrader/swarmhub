@@ -1057,6 +1057,101 @@ async fn the_watch_keeps_asking_core_while_a_session_runs_there_or_a_launch_is_f
     assert!(crate::core_rest::of(&legacy.history).is_none());
 }
 
+/// The roster an app loads, twice, and the count of working agents.
+async fn load_roster(w: &Workspace) -> Value {
+    use axum::extract::{Query, State};
+    let mut counts = None;
+    for _ in 0..20 {
+        // It gives up after a short time, which a busy computer can need for the holder's answer.
+        if let Some(found) = crate::active_counts_fast(w).await {
+            counts = Some(found);
+            break;
+        }
+    }
+    assert!(counts.is_some());
+    let mut roster = Value::Null;
+    for _ in 0..2 {
+        let query = Query(crate::WorkspaceQuery::default());
+        let Ok(loaded) = crate::workspace_state(State(w.clone()), query).await else {
+            panic!("the roster did not load")
+        };
+        roster = loaded.0;
+    }
+    roster
+}
+
+#[tokio::test]
+async fn rosters_project_checks_and_template_checks_leave_core_alone_too() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    // This project is on the workspace's own host, which is no machine of Core.
+    d.history.db().unwrap().execute(
+        "INSERT INTO projects(name,machine,folder,created_ms) VALUES('here',?1,'/srv/here',1)",
+        [crate::projects::WORKSPACE_HOST],
+    ).unwrap();
+    let mut seen = Seen::default();
+    watch_at(&d.w, &mut seen, later()).await;
+    let templates = d.w.templates().await.unwrap();
+    let calls = d.without_core();
+
+    let roster = load_roster(&d.w).await;
+    assert_eq!((&roster["core"], &roster["version"]), (&json!("core"), &json!("test")));
+    assert_eq!(roster["attachments"], true, "Core's methods are still known");
+    assert!(!roster["templates"].as_array().unwrap().is_empty());
+    assert!(roster["agents"].as_array().unwrap().iter().any(|agent| agent["address"] == d.old.address.as_str()));
+    for _ in 0..3 {
+        watch_at(&d.w, &mut seen, later()).await;
+    }
+    let kept = d.w.templates().await.unwrap();
+    assert_eq!(kept.len(), templates.len());
+    assert!(kept.iter().zip(&templates).all(|(a, b)| (&a.name, &a.command) == (&b.name, &b.command)));
+
+    // The idle session of the old program is replaced with the templates that are known.
+    d.change_program();
+    assert!(rotate_idle_if_template_mismatched(&d.w, "core", &testing::bot(&d.history, "Worker"), &d.old).await);
+    assert!(!d.old_runs().await);
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_restart_with_every_session_in_the_holder_starts_without_core() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    d.w.templates().await.unwrap();
+    let calls = d.without_core();
+    crate::core_rest::restart(&d.history);
+
+    crate::session_metrics::reconcile_startup(&d.w).await;
+    let mut seen = Seen::default();
+    for _ in 0..3 {
+        watch_at(&d.w, &mut seen, later()).await;
+    }
+    assert_eq!(load_roster(&d.w).await["core"], "core");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+
+    // A launch that may have gone to Core just before a restart: it is asked.
+    d.history.db().unwrap().execute(
+        "INSERT INTO journal(launch_key,core_id,agent,kind,state,text,at_ms)
+         VALUES('typed-launch','core','typed','task','pending','work',?1)", [now()],
+    ).unwrap();
+    crate::core_rest::restart(&d.history);
+    assert!(d.w.agents().await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_window_noted_for_a_holder_session_is_not_looked_for_in_core() {
+    let mut d = desk(Wrapper::Refuses, false).await;
+    let calls = d.without_core();
+    note_blocked_window_for_launch(
+        &d.history, &d.old_key, &d.old.address, &crate::core::BlockedWindow::ClaudeAutoModeSetup, None, None,
+    );
+    assert!(has_blocked_window(&d.history, &d.old_key));
+    assert_eq!(still_held(&d.w, &d.old, &d.old_key, None, None, later()).await, None);
+    assert!(!has_blocked_window(&d.history, &d.old_key), "nothing holds messages back there");
+    assert!(d.w.dialog_text(&d.old).await.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
 #[tokio::test]
 async fn a_waiting_person_gets_a_note_into_a_background_turn_in_the_holder() {
     let mut d = desk(Wrapper::Refuses, false).await;

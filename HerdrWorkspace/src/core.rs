@@ -65,12 +65,12 @@ impl Failure {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Identity {
     pub id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Hello {
     generation: u32,
     pub version: String,
@@ -3083,7 +3083,30 @@ pub(crate) fn is_session_blocked_window(agent: &Terminal, screen: &str) -> Optio
     idle_or_done.then(|| detect_blocked_window(screen)).flatten()
 }
 
+impl Template {
+    /// All fields, for `core_rest`. Serialising a template leaves its command out, as clients must not see it.
+    pub(crate) fn saved(&self) -> Value {
+        json!({"name": self.name, "description": self.description, "error": self.error, "command": self.command})
+    }
+}
+
 impl Terminal {
+    /// All fields, for `core_rest`. Serialising a terminal leaves out what clients must not see.
+    pub(crate) fn saved(&self) -> Value {
+        let mut saved = json!(self);
+        saved["status"] = self.status.as_ref().map_or(Value::Null, |status| json!({
+            "state": status.state, "kind": status.kind, "app": status.app,
+            "msg": status.exposed_error_msg().unwrap_or_default(),
+        }));
+        saved["status_ms"] = json!(self.status_ms);
+        saved["pid"] = json!(self.pid);
+        saved["reported"] = json!(self.reported);
+        saved["turn"] = json!(self.turn);
+        saved["labels"] = json!(self.labels);
+        saved["keep"] = json!(self.keep);
+        saved
+    }
+
     fn codex_idle(&self) -> bool {
         self.status.as_ref().is_some_and(|s| {
             s.state == "idle" && matches!(s.app.as_str(), "" | "codex")

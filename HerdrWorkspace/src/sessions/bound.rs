@@ -147,6 +147,15 @@ pub(crate) mod testing {
         start(desk, record, &key, "recorded").await
     }
 
+    /// Core has answered that no session runs in it, long after the last launch.
+    pub(crate) async fn rest(desk: &Desk) {
+        let history = &desk.w.history;
+        let row = crate::core_rest::newest_row(history).unwrap();
+        let hello = desk.w.core.identify().await.unwrap();
+        crate::core_rest::note(history, &hello, &[], row, crate::history::now() + 10 * 60_000);
+        assert!(crate::core_rest::of(history).is_some());
+    }
+
     /// The methods that Core was asked for since the last look.
     pub(crate) fn core_calls(desk: &Desk) -> Vec<String> {
         std::mem::take(&mut *desk.calls.lock().unwrap()).into_iter().map(|(method, _)| method).collect()

@@ -31,13 +31,17 @@ pub(crate) fn start(workspace: crate::Workspace) {
 }
 
 async fn run_once(workspace: &crate::Workspace) {
-    let Ok(hello) = workspace.core.identify().await else {
-        return;
+    probe(workspace, codex_auth_file()).await;
+}
+
+/// `false` when the Core id to save the readings under is not known.
+async fn probe(workspace: &crate::Workspace, auth_file: Option<PathBuf>) -> bool {
+    let Ok(core) = workspace.core_id().await else {
+        return false;
     };
     let journal = workspace.history.file().to_path_buf();
-    let core = hello.core.id;
     let _ = tokio::task::spawn_blocking(move || {
-        if let Some(auth_file) = codex_auth_file() {
+        if let Some(auth_file) = auth_file {
             let _ = probe_and_save_for_core(
                 &journal, &core, super::executable(), &auth_file, &journal.with_file_name(CLAIM_FILE),
                 crate::history::now(), PROBE_EVERY_MS, PROBE_TIMEOUT,
@@ -59,6 +63,7 @@ async fn run_once(workspace: &crate::Workspace) {
             }
         }
     }).await;
+    true
 }
 
 fn codex_auth_file() -> Option<PathBuf> {
@@ -176,6 +181,20 @@ pub(crate) fn probe_and_save_for_core(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_probe_does_not_ask_core_while_every_session_runs_in_the_holder() {
+        use crate::sessions::bound::testing::core_calls;
+        let desk = crate::staging_tests::desk().await;
+        crate::sessions::bound::testing::rest(&desk).await;
+        core_calls(&desk);
+        for _ in 0..3 {
+            assert!(probe(&desk.w, None).await);
+        }
+        assert!(core_calls(&desk).is_empty());
+        desk.close().await;
+    }
+
     use std::os::unix::fs::PermissionsExt;
 
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
