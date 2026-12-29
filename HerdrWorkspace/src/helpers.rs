@@ -735,7 +735,12 @@ async fn enforce_antigravity_budgets(
     for item in live_agy {
         let metrics = match item.conversation_id.as_deref() {
             Some(conv_id) => crate::antigravity_agent::helper_budget_metrics(
-                &crate::antigravity_agent::account_home(w.history.file(), item.terminal.template.as_deref(), &home),
+                &crate::antigravity_agent::transcript_home(
+                    w.history.file(),
+                    item.terminal.launch_key(),
+                    item.terminal.template.as_deref(),
+                    &home,
+                ),
                 conv_id,
                 item.session_usage_ctx,
             ),
@@ -2739,15 +2744,20 @@ impl HelperRoute {
         review_every_tool: bool,
     ) -> Self {
         // Codex takes the read-only sandbox of a review and the hook for each tool call from the settings of its app
-        // server. ACP has no place for either, and `antigravity_agent::validate_acp_launch` refuses such a session.
-        let own = Protocol::of(target)
-            .filter(|protocol| *protocol == Protocol::Codex || !(is_review || review_every_tool));
+        // server. For Antigravity its wrapper refuses each permission request of a review, whose private home denies
+        // the rest, and asks before each tool call of the others (`antigravity_agent::launch`).
+        let own = Protocol::of(target);
         if own.is_some() && parent.backend.session_backend == SessionBackendKind::Holder {
             return Self { protocol: own, backend: parent.backend };
         }
         Self {
-            // In Core an ordinary helper follows its parent's pinned protocol, and a review is typed into.
-            protocol: own.filter(|own| !is_review && parent.protocol == Some(*own)),
+            // In Core an ordinary helper follows its parent's pinned protocol, and a review is typed into. So is an
+            // Antigravity helper whose tool calls are all reviewed: its terminal can show the question.
+            protocol: own.filter(|own| {
+                !is_review
+                    && !(review_every_tool && *own == Protocol::Acp)
+                    && parent.protocol == Some(*own)
+            }),
             backend: BotSessionBackend { session_backend: SessionBackendKind::Core, strict: false },
         }
     }
@@ -5928,16 +5938,12 @@ mod tests {
             // What the parent's session speaks does not matter.
             for parent in [None, Some(Protocol::Codex), Some(Protocol::Acp)] {
                 for (review, each) in [(false, false), (true, false), (false, true), (true, true)] {
-                    let own = route(backend, parent, codex, review, each);
-                    assert_eq!(own, HelperRoute { protocol: Some(Protocol::Codex), backend });
-                    assert!(own.in_holder());
-                    assert_eq!(own.holder_only(), backend.strict);
-                }
-                let own = route(backend, parent, antigravity, false, false);
-                assert_eq!(own, HelperRoute { protocol: Some(Protocol::Acp), backend });
-                // Its transport can enforce neither a review's deny list nor a question before each tool call.
-                for (review, each) in [(true, false), (false, true), (true, true)] {
-                    assert_eq!(route(backend, parent, antigravity, review, each), typed());
+                    for (target, protocol) in [(codex, Protocol::Codex), (antigravity, Protocol::Acp)] {
+                        let own = route(backend, parent, target, review, each);
+                        assert_eq!(own, HelperRoute { protocol: Some(protocol), backend });
+                        assert!(own.in_holder());
+                        assert_eq!(own.holder_only(), backend.strict);
+                    }
                 }
                 for other in [
                     ModelTarget::Builtin(ModelAgent::Claude),
@@ -5965,6 +5971,17 @@ mod tests {
         ] {
             assert_eq!(route(core, parent, target, review, false), typed());
         }
+        assert_eq!(
+            route(core, Some(Protocol::Acp), antigravity, false, false),
+            HelperRoute { protocol: Some(Protocol::Acp), backend: core }
+        );
+        for (review, each) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(route(core, Some(Protocol::Acp), antigravity, review, each), typed());
+        }
+        assert_eq!(
+            route(core, Some(Protocol::Codex), codex, false, true),
+            HelperRoute { protocol: Some(Protocol::Codex), backend: core }
+        );
     }
 
     #[test]

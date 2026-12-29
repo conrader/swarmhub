@@ -1154,40 +1154,12 @@ pub(crate) async fn stream_triage(
     triage.finish(&config.api_key)
 }
 
-// Copy both formats when present so each agy version can use its own login
-// without loading the real home's hooks, plugins, MCP servers, or instructions.
-// Also copy the 0-byte unified session marker required by agy 1.6+ to recognize
-// antigravity-oauth-token-unified.
+// Holds only the login of the account, without the real home's hooks, plugins, MCP servers, or instructions.
 fn subscription_home(home: &Path) -> Option<tempfile::TempDir> {
     let private_home = tempfile::tempdir().ok()?;
-    let mut copied = false;
-    for name in crate::antigravity_agent::LOGIN_FILES {
-        let source = home.join(name);
-        if !source.symlink_metadata().is_ok_and(|meta| {
-            meta.is_file() && (1..=64 * 1024).contains(&meta.len())
-        }) {
-            continue;
-        }
-        let token = private_home.path().join(name);
-        std::fs::create_dir_all(token.parent()?).ok()?;
-        std::fs::copy(source, token).ok()?;
-        copied = true;
-    }
-    if !copied {
-        return None;
-    }
-    for marker in crate::antigravity_agent::UNIFIED_SESSION_MARKERS {
-        let marker_source = home.join(marker);
-        if marker_source
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.len() <= 64 * 1024)
-        {
-            let marker_dest = private_home.path().join(marker);
-            std::fs::create_dir_all(marker_dest.parent()?).ok()?;
-            std::fs::copy(marker_source, marker_dest).ok()?;
-        }
-    }
-    Some(private_home)
+    crate::antigravity_agent::copy_login(home, private_home.path())
+        .ok()?
+        .then_some(private_home)
 }
 
 #[cfg(test)]
@@ -4162,12 +4134,9 @@ fn warm_acp_command_for_account(
         .env("HOME", private_home)
         .env("AGY_RAW", "1")
         .env("BROWSER", "/usr/bin/true");
-    if managed_account {
+    if crate::antigravity_agent::forces_file_tokens(managed_account) {
         command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
     } else {
-        #[cfg(not(target_os = "macos"))]
-        command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-        #[cfg(target_os = "macos")]
         command.env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
     }
     command

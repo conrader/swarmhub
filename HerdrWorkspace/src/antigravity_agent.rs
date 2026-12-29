@@ -26,6 +26,14 @@ const HELPER_ENV: &str = "SWARMHUB_ANTIGRAVITY_HELPER";
 const HELPER_APPROVALS_ENV: &str = "SWARMHUB_ANTIGRAVITY_HELPER_APPROVALS";
 const HOOK_EXE_ENV: &str = "SWARMHUB_ANTIGRAVITY_HOOK_EXE";
 const LOGS: &str = ".system_generated/logs";
+/// Set for the CLI of an ACP session, and so for its hooks. Nobody sees a terminal of such a session.
+pub(crate) const ACP_ENV: &str = "SWARMHUB_ANTIGRAVITY_ACP";
+/// The home of a review that runs over ACP, in the temporary folder of its helper.
+const REVIEW_HOME: &str = "agy-home";
+const REVIEW_HOOK: &str = "swarmhub-review-read-only";
+type Version = (u64, u64, u64);
+/// Older CLIs ignore the `permissions` of settings.json in an ACP session.
+const ACP_PERMISSIONS_SINCE: Version = (1, 5, 30);
 
 fn resolve_agy_binary(explicit: Option<std::ffi::OsString>, home: Option<&Path>) -> Option<PathBuf> {
     if let Some(bin) = explicit.filter(|v| !v.is_empty()) {
@@ -60,6 +68,61 @@ pub(crate) const UNIFIED_SESSION_MARKERS: [&str; 2] = [
     UNIFIED_SESSION_MARKER,
     FILE_STORAGE_UNIFIED_SESSION_MARKER,
 ];
+
+/// Whether agy has to read its login from files. For the default account of a Mac, agy 1.6+ fails `session/new` with
+/// -32000 (Authentication required) when AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set. A managed account always needs it:
+/// agy would otherwise use the Keychain entry of the default account.
+pub(crate) fn forces_file_tokens(managed_account: bool) -> bool {
+    managed_account || !cfg!(target_os = "macos")
+}
+
+/// Writes a new file that only this user can read, in folders that only this user can open.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?
+        .write_all(bytes)
+}
+
+/// Copies the login of the account in `account` to the private home `home`, and nothing else: no hooks, plugins, MCP
+/// servers or instructions. Returns whether the account has a login file. Copies both formats, so that each agy
+/// version can use its own, and the empty unified session marker that agy 1.6+ needs to recognize
+/// antigravity-oauth-token-unified. Links and files that are too large are skipped.
+pub(crate) fn copy_login(account: &Path, home: &Path) -> std::io::Result<bool> {
+    const LIMIT: u64 = 64 * 1024;
+    let read = |name: &str| -> Option<Vec<u8>> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(account.join(name))
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= LIMIT).then_some(bytes)
+    };
+    let mut signed_in = false;
+    for name in LOGIN_FILES {
+        if let Some(token) = read(name).filter(|token| !token.is_empty()) {
+            write_private(&home.join(name), &token)?;
+            signed_in = true;
+        }
+    }
+    for name in UNIFIED_SESSION_MARKERS {
+        if let Some(marker) = read(name) {
+            write_private(&home.join(name), &marker)?;
+        }
+    }
+    Ok(signed_in)
+}
 
 /// Older CLIs only offer the interactive UI. Never try an unsupported login
 /// option as a status probe: its usage error can also exit with code 1.
@@ -202,8 +265,11 @@ pub fn launch() -> Result<(), Error> {
     let agent = crate::runtimes::ModelAgent::Antigravity;
     let pinned_protocol = crate::dispatch::structured::pinned(&history::connection(&journal)?, &key)?;
     if let Some(protocol) = pinned_protocol {
-        validate_acp_launch(plain, review_helper, every_tool, protocol)?;
+        validate_acp_launch(plain, review_helper, every_tool, protocol, || {
+            cli_version(home.as_deref())
+        })?;
     }
+    let acp_review = review_helper && pinned_protocol.is_some();
     if review_helper {
         if agent.env_model()?.is_none() {
             return Err(crate::helpers::REVIEW_UNVERIFIED.into());
@@ -214,10 +280,25 @@ pub fn launch() -> Result<(), Error> {
     let project_auto = crate::bot_agent_settings::project_auto();
     let auto_mode = plain && project_auto && !review_helper && !every_tool;
     let workspace_approvals = approvals && !auto_mode && !every_tool && !review_helper;
-    if let Some(home) = home.as_deref() {
+    if !acp_review && let Some(home) = home.as_deref() {
         let _ = seed_launch_defaults(home, &folder);
     }
-    if is_helper {
+    // An ACP session takes no `--settings`, so such a review gets a home of its own with its deny list and its hook.
+    // Dropping it at the end of this function deletes the copied login. `helpers::tmp` does so for a wrapper that was
+    // killed.
+    let account = env::var_os("SWARMHUB_AGY_ROOT")
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from);
+    let file_tokens = forces_file_tokens(account.is_some());
+    let private_home = if acp_review {
+        let account = account.as_deref().or(home.as_deref()).ok_or("Missing home directory.")?;
+        Some(private_review_home(&journal, &key, account, file_tokens, &folder, path)?)
+    } else {
+        None
+    };
+    if acp_review {
+        // The hook in its private home replaces the shared ones, which need a journal that a review does not get.
+    } else if is_helper {
         install_helper_hook(home.as_deref().ok_or("Missing home directory.")?)?;
     } else {
         if !crate::gemini_agent::bridge_made(&folder) {
@@ -251,6 +332,15 @@ pub fn launch() -> Result<(), Error> {
             .env_remove(HOOK_EXE_ENV)
             .env_remove(HELPER_APPROVALS_ENV);
     }
+    cmd.env_remove(ACP_ENV);
+    if let Some(private_home) = &private_home {
+        cmd.env("HOME", private_home.path());
+        if file_tokens {
+            cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        } else {
+            cmd.env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
+        }
+    }
     let core_files = crate::service::core_files_directory();
     if pinned_protocol.is_some() {
         let spool = env::var(crate::helpers::SPOOL_ENV)
@@ -274,6 +364,7 @@ pub fn launch() -> Result<(), Error> {
             &journal,
             &key,
             spool.as_deref(),
+            private_home.as_ref().map(|home| home.path()),
         );
         return acp::launch(
             cmd,
@@ -363,9 +454,13 @@ fn acp_policy<'a>(
     journal: &'a Path,
     key: &'a str,
     spool: Option<&'a str>,
+    private_home: Option<&'a Path>,
 ) -> acp::Policy<'a> {
     acp::Policy {
-        core_files,
+        review: review_helper,
+        private_home,
+        // A review reads its own folder only, as without ACP.
+        core_files: core_files.filter(|_| !review_helper),
         auto_mode,
         workspace_approvals,
         mcp_servers,
@@ -379,13 +474,86 @@ fn validate_acp_launch(
     review_helper: bool,
     every_tool: bool,
     protocol: crate::dispatch::structured::Protocol,
+    version: impl FnOnce() -> Option<Version>,
 ) -> Result<(), Error> {
-    // ACP cannot enforce the review helper's --settings deny list or per-tool
-    // review hooks. Keep provider trust defaults and cancel permission requests for other sessions.
-    if !plain || review_helper || every_tool || protocol != crate::dispatch::structured::Protocol::Acp {
+    if !plain || protocol != crate::dispatch::structured::Protocol::Acp {
         return Err("Incompatible ACP launch.".into());
     }
+    // Both promise more than the provider's own defaults. A CLI that does not tell its version may break that promise.
+    if (review_helper || every_tool)
+        && version().is_none_or(|version| version < ACP_PERMISSIONS_SINCE)
+    {
+        let (major, minor, patch) = ACP_PERMISSIONS_SINCE;
+        return Err(format!(
+            "Reviewed Antigravity sessions need Antigravity CLI {major}.{minor}.{patch} or newer. Update it and try again."
+        )
+        .into());
+    }
     Ok(())
+}
+
+/// The first plain `major.minor.patch` in the output of `agy --version`.
+fn parse_version(output: &str) -> Option<Version> {
+    output.split_whitespace().find_map(|word| {
+        let mut parts = word.trim_start_matches('v').split('.').map(|part| part.parse::<u64>().ok());
+        let version = (parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(version)
+    })
+}
+
+fn cli_version(home: Option<&Path>) -> Option<Version> {
+    let mut command = agy_command(home);
+    command.arg("--version").env("BROWSER", "/usr/bin/true");
+    let output = run_bounded(command, std::time::Duration::from_secs(10)).ok()?;
+    parse_version(&String::from_utf8_lossy(&output))
+}
+
+/// The only hook of an ACP review. It needs no journal and no environment, and refuses each tool that does not just
+/// read, also when the program is gone or fails.
+fn review_hooks(exe: &str) -> Value {
+    json!({
+        (REVIEW_HOOK): {
+            "enabled": true,
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": format!("{} review-antigravity-read-only || exit 2", agent::shell_quote(exe)),
+                    "timeout": 10
+                }]
+            }]
+        }
+    })
+}
+
+/// Makes the home of an ACP review: the login of `account`, the deny list of a review as its settings, and the
+/// read-only hook. It is in the temporary folder of the helper `key`, which `helpers::tmp` deletes with the helper.
+/// Without that folder the review does not start, because its copied login could stay behind.
+fn private_review_home(
+    journal: &Path,
+    key: &str,
+    account: &Path,
+    login_required: bool,
+    folder: &Path,
+    exe: &str,
+) -> Result<tempfile::TempDir, Error> {
+    let dir = crate::helpers::tmp::create(journal, key)?.canonicalize()?;
+    let home = tempfile::Builder::new()
+        .prefix(REVIEW_HOME)
+        .rand_bytes(0)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(dir)?;
+    if !copy_login(account, home.path())? && login_required {
+        return Err("The Antigravity account of this review is not signed in.".into());
+    }
+    // It trusts its own folder only, not those that the account trusts.
+    let settings = session_settings(folder, None, false, true, false, None);
+    write_private(&home.path().join(".gemini/antigravity-cli/settings.json"), settings.as_bytes())?;
+    write_private(
+        &home.path().join(".gemini/config/hooks.json"),
+        review_hooks(exe).to_string().as_bytes(),
+    )?;
+    Ok(home)
 }
 
 pub(crate) fn working(agent: &crate::core::Terminal) -> bool {
@@ -2172,6 +2340,15 @@ pub(crate) fn account_home(journal: &Path, template: Option<&str>, home: &Path) 
     template.filter(|name| crate::ai_accounts::stock_template(name) == Some(crate::runtimes::ANTIGRAVITY_TEMPLATE))
         .and_then(|name| crate::ai_accounts::credential_dir(journal, name))
         .unwrap_or_else(|| home.to_owned())
+}
+
+/// The home with the transcripts of a launch: its private one while an ACP review runs, else that of its account.
+pub(crate) fn transcript_home(journal: &Path, key: Option<&str>, template: Option<&str>, home: &Path) -> PathBuf {
+    key.filter(|key| crate::helpers::tmp::valid_id(key))
+        .map(|key| crate::helpers::tmp::root_dir(journal).join(key).join(REVIEW_HOME))
+        .filter(|private| private.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+        .and_then(|private| private.canonicalize().ok())
+        .unwrap_or_else(|| account_home(journal, template, home))
 }
 
 /// Records the initial cold-launch prompt in `antigravity_dispatches` for Antigravity CLI
@@ -4707,7 +4884,8 @@ pub(crate) fn start_step_polling(w: crate::Workspace) {
                 continue;
             }
             let roots: std::collections::HashMap<_, _> = agents.iter().filter_map(|agent| {
-                Some((agent.launch_key()?.to_owned(), account_home(w.history.file(), agent.template.as_deref(), &home)))
+                let key = agent.launch_key()?;
+                Some((key.to_owned(), transcript_home(w.history.file(), Some(key), agent.template.as_deref(), &home)))
             }).collect();
             let history = w.history.clone();
             let drafts = w.drafts.clone();
@@ -8268,7 +8446,7 @@ How's the CLI experience so far? Help us improve:\n\
     }
 
     #[test]
-    fn launch_flags_strip_workspace_approvals_and_reject_extra_args_or_acp_under_every_tool() {
+    fn launch_flags_strip_workspace_approvals_and_reject_extra_args_under_every_tool() {
         let mut standard = vec!["--workspace-approvals".into()];
         assert_eq!(
             super::parse_launch_flags(&mut standard, true, false).unwrap(),
@@ -8286,11 +8464,149 @@ How's the CLI experience so far? Help us improve:\n\
         );
         assert!(review_standard.is_empty());
 
+    }
+
+    #[test]
+    fn a_reviewed_acp_launch_needs_a_cli_that_applies_permissions_over_acp() {
         use crate::dispatch::structured::Protocol;
-        assert!(super::validate_acp_launch(true, false, false, Protocol::Acp).is_ok());
-        assert!(super::validate_acp_launch(true, false, true, Protocol::Acp).is_err());
-        assert!(super::validate_acp_launch(true, true, false, Protocol::Acp).is_err());
-        assert!(super::validate_acp_launch(false, false, false, Protocol::Acp).is_err());
+        for (review, every_tool) in [(true, false), (false, true), (true, true)] {
+            let launch = |version| super::validate_acp_launch(true, review, every_tool, Protocol::Acp, || version);
+            for good in [(1, 5, 30), (1, 6, 0), (2, 0, 0)] {
+                assert!(launch(Some(good)).is_ok(), "{good:?}");
+            }
+            for old in [None, Some((1, 5, 29)), Some((1, 4, 99)), Some((0, 9, 40))] {
+                let refused = launch(old).unwrap_err().to_string();
+                assert!(refused.contains("1.5.30 or newer"), "{refused}");
+            }
+        }
+        for (review, every_tool) in [(false, false), (true, false), (false, true), (true, true)] {
+            let good = || Some((1, 6, 0));
+            assert!(super::validate_acp_launch(false, review, every_tool, Protocol::Acp, good).is_err());
+            assert!(super::validate_acp_launch(true, review, every_tool, Protocol::Codex, good).is_err());
+        }
+        // Other sessions keep the provider's defaults. Their CLI is not even asked.
+        let unasked = || -> Option<super::Version> { panic!("the version does not matter") };
+        assert!(super::validate_acp_launch(true, false, false, Protocol::Acp, unasked).is_ok());
+    }
+
+    #[test]
+    fn a_cli_version_is_read_only_from_a_plain_number() {
+        for (output, version) in [
+            ("1.5.30\n", Some((1, 5, 30))),
+            ("agy v1.6.0 (stable)", Some((1, 6, 0))),
+            ("Antigravity CLI 10.0.2", Some((10, 0, 2))),
+            ("", None),
+            ("agy 1.6", None),
+            ("1.6.0.1", None),
+            ("1.5.30-rc.1", None),
+            ("unknown flag: --version", None),
+        ] {
+            assert_eq!(super::parse_version(output), version, "{output}");
+        }
+    }
+
+    #[test]
+    fn an_acp_review_gets_a_private_home_that_its_helper_cleanup_deletes() {
+        const KEY: &str = "0123456789abcdef0123456789abcdef";
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("journal");
+        let (account, folder) = (root.path().join("account"), root.path().join("review"));
+        fs::create_dir_all(account.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(account.join(".gemini/config")).unwrap();
+        fs::create_dir(&folder).unwrap();
+        let [unified, _] = super::LOGIN_FILES;
+        let own_settings = r#"{"toolPermission":"always-proceed","trustedWorkspaces":["/srv/other"]}"#;
+        let settings_file = ".gemini/antigravity-cli/settings.json";
+        fs::write(account.join(settings_file), own_settings).unwrap();
+        fs::write(account.join(".gemini/config/mcp_config.json"), "{}").unwrap();
+        let make = |required| {
+            super::private_review_home(&journal, KEY, &account, required, &folder, "/opt/it's/swarmhub-herdr")
+        };
+
+        assert!(make(true).is_err(), "an account without a login file");
+        let kept = root.path().join(crate::helpers::tmp::DIR_NAME).join(KEY);
+        assert_eq!(fs::read_dir(&kept).unwrap().count(), 0, "a refused review leaves nothing");
+        fs::write(account.join(unified), "token").unwrap();
+        fs::set_permissions(account.join(unified), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(account.join(super::UNIFIED_SESSION_MARKER), "").unwrap();
+
+        let home = make(true).unwrap();
+        assert_eq!(home.path(), kept.canonicalize().unwrap().join(super::REVIEW_HOME));
+        let mode = |path: &Path| path.symlink_metadata().unwrap().permissions().mode() & 0o777;
+        for dir in ["", ".gemini", ".gemini/antigravity-cli", ".gemini/config"] {
+            assert_eq!(mode(&home.path().join(dir)), 0o700, "{dir}");
+        }
+        let hooks_file = ".gemini/config/hooks.json";
+        for file in [unified, super::UNIFIED_SESSION_MARKER, settings_file, hooks_file] {
+            assert_eq!(mode(&home.path().join(file)), 0o600, "{file}");
+        }
+        assert_eq!(fs::read(home.path().join(unified)).unwrap(), b"token");
+        assert!(!home.path().join(".gemini/config/mcp_config.json").exists(), "only the login is copied");
+
+        let read = |file: &str| -> Value { serde_json::from_slice(&fs::read(home.path().join(file)).unwrap()).unwrap() };
+        let settings = read(settings_file);
+        assert_eq!(settings["toolPermission"], "request-review");
+        assert_eq!(settings["allowNonWorkspaceAccess"], false);
+        assert_eq!(settings["permissions"]["allow"], json!(["read_file(*)"]));
+        for denied in ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"] {
+            assert!(settings["permissions"]["deny"].as_array().unwrap().contains(&json!(denied)), "{denied}");
+        }
+        let trusted = settings["trustedWorkspaces"].as_array().unwrap();
+        assert!(trusted.contains(&json!(folder.to_str().unwrap())) && !trusted.contains(&json!("/srv/other")));
+        let hooks = read(hooks_file);
+        assert_eq!(hooks.as_object().unwrap().len(), 1);
+        let pre = &hooks[super::REVIEW_HOOK]["PreToolUse"];
+        assert_eq!(pre.as_array().unwrap().len(), 1);
+        assert_eq!(pre[0]["matcher"], "*");
+        assert_eq!(
+            pre[0]["hooks"][0]["command"],
+            format!("{} review-antigravity-read-only || exit 2", crate::agent::shell_quote("/opt/it's/swarmhub-herdr"))
+        );
+
+        // The account keeps its own settings, and gets no hooks.
+        assert_eq!(fs::read_to_string(account.join(settings_file)).unwrap(), own_settings);
+        assert!(!account.join(hooks_file).exists());
+
+        // Its transcripts are looked for there. Nothing else can take its place while it is there.
+        let found = |key| super::transcript_home(&journal, Some(key), None, &account);
+        assert_eq!(found(KEY), home.path());
+        assert_eq!(found("another-key"), account);
+        assert_eq!(found("../account"), account);
+        assert!(make(true).is_err());
+
+        // The wrapper was killed. The cleanup of its helper still deletes the copied login.
+        let left = home.keep();
+        assert!(left.join(unified).is_file());
+        assert!(crate::helpers::tmp::remove_for_key(&journal, KEY).unwrap());
+        assert!(!left.exists());
+        assert_eq!(found(KEY), account);
+
+        // The wrapper that ends by itself deletes it at once.
+        let home = make(true).unwrap();
+        let path = home.path().to_owned();
+        drop(home);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_acp_review_without_a_safe_temporary_folder_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let (account, elsewhere) = (root.path().join("account"), root.path().join("elsewhere"));
+        fs::create_dir_all(account.join(".gemini/antigravity-cli")).unwrap();
+        fs::write(account.join(super::LOGIN_FILES[0]), "token").unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        let journal = root.path().join("journal");
+        std::os::unix::fs::symlink(&elsewhere, root.path().join(crate::helpers::tmp::DIR_NAME)).unwrap();
+        for key in ["0123456789abcdef", "../escape", ""] {
+            assert!(super::private_review_home(&journal, key, &account, true, root.path(), "/bin/x").is_err(), "{key}");
+        }
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn only_the_default_account_of_a_mac_may_use_the_keychain() {
+        assert!(super::forces_file_tokens(true));
+        assert_eq!(super::forces_file_tokens(false), !cfg!(target_os = "macos"));
     }
 
     #[test]
@@ -8309,14 +8625,18 @@ How's the CLI experience so far? Help us improve:\n\
 
         let review_policy = super::acp_policy(
             true,
-            None,
+            Some(Path::new("/tmp/core-files")),
             false,
             false,
             &review_mcp,
             journal,
             "launch-key-review",
             Some("/tmp/spool"),
+            Some(Path::new("/tmp/private")),
         );
+        assert!(review_policy.review);
+        assert_eq!(review_policy.private_home, Some(Path::new("/tmp/private")));
+        assert_eq!(review_policy.core_files, None, "a review reads its own folder only");
         assert_eq!(review_policy.session_env, None);
         assert_eq!(review_policy.helper_spool, None);
         assert!(review_policy.mcp_servers.is_empty());
@@ -8359,7 +8679,9 @@ How's the CLI experience so far? Help us improve:\n\
             journal,
             "launch-key-bot",
             Some("/tmp/spool"),
+            None,
         );
+        assert!(!normal_policy.review);
         let normal_cmd = super::acp::command(std::process::Command::new("agy"), normal_policy);
         let normal_envs: std::collections::HashMap<_, _> = normal_cmd
             .get_envs()

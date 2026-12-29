@@ -1525,10 +1525,15 @@ fn antigravity_hook_answer(
     ask(provider, event, parse_antigravity_hook(&read_input(MAX_MESSAGE)?)?)
 }
 
-fn antigravity_tool_output(answer: Result<Option<u8>, ()>) -> serde_json::Value {
+/// `terminal` is whether somebody can answer in the terminal of this session.
+fn antigravity_tool_output(answer: Result<Option<u8>, ()>, terminal: bool) -> serde_json::Value {
     let (decision, reason) = match answer {
         Ok(Some(b'A')) => ("allow", "Approved once in SwarmHub."),
-        Ok(Some(b'T')) => ("force_ask", "Review this tool call in the terminal."),
+        Ok(Some(b'T')) if terminal => ("force_ask", "Review this tool call in the terminal."),
+        Ok(Some(b'T')) => (
+            "deny",
+            "SwarmHub did not approve this tool call; this session has no terminal to review it in.",
+        ),
         Ok(Some(b'D')) => ("deny", "SwarmHub did not approve this tool call."),
         _ => ("deny", "SwarmHub could not obtain approval for this tool call."),
     };
@@ -1551,7 +1556,39 @@ fn antigravity_permission_output(answer: Result<Option<u8>, ()>) -> serde_json::
 /// Fail-closed Antigravity PreToolUse review hook for `SWARMHUB_REVIEW_EVERY_TOOL=1`.
 pub fn antigravity_tool_hook() {
     let answer = antigravity_hook_answer(Provider::AntigravityTool, "PreToolUse").map_err(|_| ());
-    println!("{}", antigravity_tool_output(answer));
+    let terminal = std::env::var_os(crate::antigravity_agent::ACP_ENV).is_none();
+    println!("{}", antigravity_tool_output(answer, terminal));
+}
+
+/// The tools a review may use. They read files in the folders that its settings allow.
+const REVIEW_READ_TOOLS: [&str; 11] = [
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "list_dir",
+    "list_directory",
+    "glob",
+    "grep",
+    "grep_search",
+    "find_by_name",
+    "search_files",
+];
+
+fn antigravity_read_only_output(raw: Result<String, ()>) -> serde_json::Value {
+    let tool = raw.and_then(|raw| parse_antigravity_hook(&raw).map_err(|_| ()));
+    if tool.is_ok_and(|call| {
+        call.hook_event_name == "PreToolUse" && REVIEW_READ_TOOLS.contains(&call.tool_name.as_str())
+    }) {
+        // No decision: the CLI still applies the deny list and the folders of the review's settings.
+        return json!({});
+    }
+    json!({"decision": "deny", "reason": "A SwarmHub review only reads files."})
+}
+
+/// Fail-closed Antigravity PreToolUse hook of a review over ACP. It asks nobody and needs no session.
+pub fn antigravity_read_only_hook() {
+    println!("{}", antigravity_read_only_output(read_input(MAX_MESSAGE).map_err(|_| ())));
 }
 
 /// Antigravity PreToolUse workspace approval hook (`--workspace-approvals`); fails open to `agy`'s flow.
@@ -2716,11 +2753,37 @@ mod helper_auto_tests {
         assert_eq!(null_paths.cwd, "/tmp/ws");
 
         // Strict AntigravityTool hook fails closed and uses force_ask for terminal review.
-        assert_eq!(antigravity_tool_output(Ok(Some(b'A')))["decision"], "allow");
-        assert_eq!(antigravity_tool_output(Ok(Some(b'T')))["decision"], "force_ask");
-        assert_eq!(antigravity_tool_output(Ok(Some(b'D')))["decision"], "deny");
-        assert_eq!(antigravity_tool_output(Ok(None))["decision"], "deny");
-        assert_eq!(antigravity_tool_output(Err(()))["decision"], "deny");
+        assert_eq!(antigravity_tool_output(Ok(Some(b'T')), true)["decision"], "force_ask");
+        // An ACP session has no terminal, so nothing but an approval allows the call.
+        assert_eq!(antigravity_tool_output(Ok(Some(b'T')), false)["decision"], "deny");
+        for terminal in [true, false] {
+            assert_eq!(antigravity_tool_output(Ok(Some(b'A')), terminal)["decision"], "allow");
+            assert_eq!(antigravity_tool_output(Ok(Some(b'D')), terminal)["decision"], "deny");
+            assert_eq!(antigravity_tool_output(Ok(None), terminal)["decision"], "deny");
+            assert_eq!(antigravity_tool_output(Err(()), terminal)["decision"], "deny");
+        }
+
+        // The hook of a review leaves reading to the CLI's own rules, and refuses everything else.
+        let review = |event: &str, tool: &str| {
+            antigravity_read_only_output(Ok(json!({
+                "hookEventName": event, "workspacePaths": ["/tmp/review"],
+                "toolCall": {"name": tool, "args": {"name": "view_file", "toolCall": {"name": "view_file"}}}
+            }).to_string()))
+        };
+        for tool in REVIEW_READ_TOOLS {
+            assert_eq!(review("PreToolUse", tool), json!({}), "{tool}");
+        }
+        for tool in [
+            "run_command", "write_file", "write_to_file", "replace_file_content", "read_url_content", "search_web",
+            "call_mcp_tool", "mcp_swarmhub_bot_list", "some_new_tool", "View_File", "view_file ", "",
+        ] {
+            assert_eq!(review("PreToolUse", tool)["decision"], "deny", "{tool}");
+        }
+        assert_eq!(review("PostToolUse", "view_file")["decision"], "deny");
+        for broken in ["", "{}", "[]", r#"{"hookEventName":"PreToolUse"}"#, r#"{"toolCall":{"name":"view_file"}}"#] {
+            assert_eq!(antigravity_read_only_output(Ok(broken.into()))["decision"], "deny", "{broken}");
+        }
+        assert_eq!(antigravity_read_only_output(Err(()))["decision"], "deny");
 
         // Workspace approval hook returns ask/allow/deny or empty JSON on miss/error.
         assert_eq!(antigravity_permission_output(Ok(Some(b'A')))["decision"], "allow");
