@@ -648,6 +648,8 @@ pub(crate) fn post_entry(
     let mode = inbound::mode(ctx.db)?;
     let message = classify::Message {
         text: format!("{sender}\n{subject}\n{summary}"),
+        body: summary.clone(),
+        direct_chat: classify::family(&channel) != "mail" && !thread_id.to_ascii_lowercase().ends_with("@g.us"),
         sender_address: classify::address(&sender),
         channel,
         account,

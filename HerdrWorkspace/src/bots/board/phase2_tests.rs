@@ -1606,3 +1606,238 @@ fn alimony_wills_sick_leave_and_divorce_are_private_in_polish_and_their_lookalik
         assert!(!classify::looks_private(text), "{text}");
     }
 }
+
+#[test]
+fn whatsapp_route_with_jid_in_sender_matches_display_name_entry_via_thread_id() {
+    const PATRYK_JID: &str = "48500100200@s.whatsapp.net";
+    const OTHER_JID: &str = "48999999999@s.whatsapp.net";
+    const PATRYK_LID: &str = "48500100200@lid";
+    const GROUP_JID: &str = "120363000000000101@g.us";
+    const OTHER_GROUP_JID: &str = "120363000000000202@g.us";
+
+    let fleet = fleet(Mode::Only);
+    fleet
+        .route(RouteRequest {
+            channel: "whatsapp".into(),
+            sender: PATRYK_JID.into(),
+            contains: "boppy|order".into(),
+            bot: "Alpha".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Exact production shape #1: sender_name is a display name, sender_jid is absent/empty, JID is in chat_jid (thread_id).
+    let no_sender_jid = json!({
+        "source": "whatsapp", "quiet": true, "account_id": "wa-1", "message_id": "wa-no-sjid",
+        "chat_jid": PATRYK_JID, "chat_name": "Patryk", "is_group": false,
+        "sender_jid": "", "sender_name": "Patryk", "media_type": null,
+        "body": "Boppy shipment ready", "timestamp_ms": T0,
+    });
+    let entry = fleet.post(T0, &no_sender_jid);
+    assert_eq!(entry.sender, "Patryk");
+    assert_eq!(entry.thread_id, PATRYK_JID);
+    assert_eq!(matched(&entry), ("reserved", Some("route"), Some("alpha-id")));
+    // `sender` ref should store the chat JID rather than colliding on plain display names.
+    assert_eq!(
+        fleet.count(&format!(
+            "SELECT count(*) FROM bot_board_refs WHERE entry={} AND kind='sender' AND value='whatsapp|{PATRYK_JID}'",
+            entry.id
+        )),
+        1
+    );
+
+    // Exact production shape #2: sender_jid is an `@lid`, chat_jid is `@s.whatsapp.net`, sender is display name.
+    let lid_beside_phone = fleet.post(T0 + 1, &wa("wa-lid-phone", PATRYK_JID, "Patryk", "Order update for Boppy", T0 + 1));
+    assert_eq!(lid_beside_phone.sender, "Patryk");
+    assert_eq!(matched(&lid_beside_phone), ("reserved", Some("route"), Some("alpha-id")));
+
+    // `contains` still gates the route: unrelated message in the same chat stays unmatched.
+    let off_topic = fleet.post(T0 + 2, &wa("wa-off-topic", PATRYK_JID, "Patryk", "Coffee later?", T0 + 2));
+    assert_eq!(matched(&off_topic), ("none", None, None));
+
+    // Different JID does NOT match (even with the same display name).
+    let wrong_jid = fleet.post(T0 + 3, &wa("wa-wrong-jid", OTHER_JID, "Patryk", "Boppy shipment ready", T0 + 3));
+    assert_eq!(matched(&wrong_jid), ("none", None, None));
+
+    // Same digits in `@lid` namespace must NEVER match `@s.whatsapp.net`.
+    let mut wrong_ns = json!({
+        "source": "whatsapp", "quiet": true, "account_id": "wa-1", "message_id": "wa-wrong-ns",
+        "chat_jid": PATRYK_LID, "chat_name": "Patryk", "is_group": false,
+        "sender_jid": PATRYK_LID, "sender_name": "Patryk", "media_type": null,
+        "body": "Boppy shipment ready", "timestamp_ms": T0 + 4,
+    });
+    assert_eq!(matched(&fleet.post(T0 + 4, &wrong_ns)), ("none", None, None));
+
+    // Spoofing the JID inside `sender_name` must NEVER match.
+    wrong_ns["message_id"] = json!("wa-spoof");
+    wrong_ns["chat_jid"] = json!(OTHER_JID);
+    wrong_ns["sender_jid"] = json!(OTHER_JID);
+    wrong_ns["sender_name"] = json!(PATRYK_JID);
+    assert_eq!(matched(&fleet.post(T0 + 5, &wrong_ns)), ("none", None, None));
+
+    // Device suffix, uppercase server, and legacy `@c.us` all normalize to the same phone JID.
+    for (idx, jid) in [
+        "48500100200:2@s.whatsapp.net",
+        "48500100200@S.WHATSAPP.NET",
+        "48500100200@c.us",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let payload = json!({
+            "source": "whatsapp", "quiet": true, "account_id": "wa-1", "message_id": format!("wa-norm-{idx}"),
+            "chat_jid": jid, "chat_name": "Patryk", "is_group": false,
+            "sender_jid": "", "sender_name": "Patryk", "media_type": null,
+            "body": "Boppy update", "timestamp_ms": T0 + 10 + idx as i64,
+        });
+        assert_eq!(matched(&fleet.post(T0 + 10 + idx as i64, &payload)), ("reserved", Some("route"), Some("alpha-id")), "{jid}");
+    }
+
+    // Group chat: another participant in a group must NOT match Patryk's individual JID route.
+    let group_other = json!({
+        "source": "whatsapp", "quiet": true, "account_id": "wa-1", "message_id": "wa-grp-other",
+        "chat_jid": GROUP_JID, "chat_name": "Ops", "is_group": true,
+        "sender_jid": OTHER_JID, "sender_name": "Other", "media_type": null,
+        "body": "Boppy note", "timestamp_ms": T0 + 20,
+    });
+    assert_eq!(matched(&fleet.post(T0 + 20, &group_other)), ("none", None, None));
+
+    // Group chat: a route putting a `@g.us` group JID in `sender` matches that group and not another.
+    fleet
+        .route(RouteRequest {
+            channel: "whatsapp".into(),
+            sender: GROUP_JID.into(),
+            bot: "Beta".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let group_match = json!({
+        "source": "whatsapp", "quiet": true, "account_id": "wa-1", "message_id": "wa-grp-match",
+        "chat_jid": GROUP_JID, "chat_name": "Ops", "is_group": true,
+        "sender_jid": OTHER_JID, "sender_name": "Other", "media_type": null,
+        "body": "Status check", "timestamp_ms": T0 + 21,
+    });
+    assert_eq!(matched(&fleet.post(T0 + 21, &group_match)), ("reserved", Some("route"), Some("beta-id")));
+    let other_group = json!({
+        "source": "whatsapp", "quiet": true, "account_id": "wa-1", "message_id": "wa-grp-other2",
+        "chat_jid": OTHER_GROUP_JID, "chat_name": "Other Ops", "is_group": true,
+        "sender_jid": OTHER_JID, "sender_name": "Other", "media_type": null,
+        "body": "Status check", "timestamp_ms": T0 + 22,
+    });
+    assert_eq!(matched(&fleet.post(T0 + 22, &other_group)), ("none", None, None));
+
+    // Hand-posted WhatsApp entry with display name in `sender` and JID in `thread_id` matches the route.
+    let hand = fleet
+        .post_by_hand(
+            T0 + 30,
+            &PostRequest {
+                channel: "whatsapp".into(),
+                account: "wa-1".into(),
+                message_ref: "wa-hand-1".into(),
+                thread_id: PATRYK_JID.into(),
+                sender: "Patryk".into(),
+                subject: "Patryk".into(),
+                summary: "Boppy invoice ready".into(),
+                link: String::new(),
+                urgency: "normal".into(),
+                suggested_bots: Vec::new(),
+                private: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(matched(&hand), ("reserved", Some("route"), Some("alpha-id")));
+
+    // Existing legacy DB entry (only `whatsapp|patryk` in `bot_board_refs`, JID only in `thread_id`)
+    // still opens for Alpha via `may_read` -> `as_message` -> `sender_is`.
+    let legacy_id = {
+        let db = fleet.history.db().unwrap();
+        db.execute(
+            "INSERT INTO bot_board_entries (created_ms,updated_ms,channel,account,message_ref,thread_id,sender,subject,summary,link,urgency,suggested_bots_json,state,posted_by)
+             VALUES (?1,?1,'whatsapp','wa-1','wa-legacy',?2,'Patryk','Patryk','Boppy legacy msg','','normal','[]','open','system')",
+            params![T0 + 40, PATRYK_JID],
+        )
+        .unwrap();
+        let id = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO bot_board_meta(entry,origin,live,private,recipient) VALUES(?1,'server',1,0,'')",
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_board_refs(entry,kind,value) VALUES(?1,'thread',?2)",
+            params![id, format!("whatsapp|{PATRYK_JID}")],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_board_refs(entry,kind,value) VALUES(?1,'sender','whatsapp|patryk')",
+            [id],
+        )
+        .unwrap();
+        id
+    };
+    let db = fleet.history.db().unwrap();
+    assert!(inbound::may_read(&db, legacy_id, "alpha-id").unwrap());
+    assert!(!inbound::may_read(&db, legacy_id, "beta-id").unwrap());
+}
+
+#[test]
+fn whatsapp_route_sender_phone_and_thread_id_normalization() {
+    let fleet = fleet(Mode::Only);
+    fleet
+        .route(RouteRequest {
+            channel: "whatsapp".into(),
+            sender: "+48 500 100 200".into(),
+            bot: "Alpha".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    fleet
+        .route(RouteRequest {
+            channel: "whatsapp".into(),
+            thread_id: "48600200300@s.whatsapp.net".into(),
+            bot: "Beta".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Phone number matches direct chat with `@s.whatsapp.net` JID and display name.
+    let phone_hit = json!({
+        "source": "whatsapp", "quiet": true, "account_id": "wa-1", "message_id": "wa-phone-hit",
+        "chat_jid": "48500100200@s.whatsapp.net", "chat_name": "Patryk", "is_group": false,
+        "sender_jid": "", "sender_name": "Patryk", "media_type": null,
+        "body": "Hello", "timestamp_ms": T0,
+    });
+    assert_eq!(matched(&fleet.post(T0, &phone_hit)), ("reserved", Some("route"), Some("alpha-id")));
+
+    // Phone number must NOT match `@lid` with identical digits, nor be spoofed via display name.
+    let lid_same_digits = json!({
+        "source": "whatsapp", "quiet": true, "account_id": "wa-1", "message_id": "wa-phone-lid",
+        "chat_jid": "48500100200@lid", "chat_name": "+48 500 100 200", "is_group": false,
+        "sender_jid": "48500100200@lid", "sender_name": "+48 500 100 200", "media_type": null,
+        "body": "Hello", "timestamp_ms": T0 + 1,
+    });
+    assert_eq!(matched(&fleet.post(T0 + 1, &lid_same_digits)), ("none", None, None));
+
+    // `thread_id` route matches device suffix and `@c.us`, not a different JID.
+    let thread_device = json!({
+        "source": "whatsapp", "quiet": true, "account_id": "wa-1", "message_id": "wa-thread-dev",
+        "chat_jid": "48600200300:3@s.whatsapp.net", "chat_name": "Vendor", "is_group": false,
+        "sender_jid": "", "sender_name": "Vendor", "media_type": null,
+        "body": "Hi", "timestamp_ms": T0 + 2,
+    });
+    assert_eq!(matched(&fleet.post(T0 + 2, &thread_device)), ("reserved", Some("route"), Some("beta-id")));
+    let thread_cus = json!({
+        "source": "whatsapp", "quiet": true, "account_id": "wa-1", "message_id": "wa-thread-cus",
+        "chat_jid": "48600200300@c.us", "chat_name": "Vendor", "is_group": false,
+        "sender_jid": "", "sender_name": "Vendor", "media_type": null,
+        "body": "Hi", "timestamp_ms": T0 + 3,
+    });
+    assert_eq!(matched(&fleet.post(T0 + 3, &thread_cus)), ("reserved", Some("route"), Some("beta-id")));
+    let thread_miss = json!({
+        "source": "whatsapp", "quiet": true, "account_id": "wa-1", "message_id": "wa-thread-miss",
+        "chat_jid": "48600200301@s.whatsapp.net", "chat_name": "Other", "is_group": false,
+        "sender_jid": "", "sender_name": "Other", "media_type": null,
+        "body": "Hi", "timestamp_ms": T0 + 4,
+    });
+    assert_eq!(matched(&fleet.post(T0 + 4, &thread_miss)), ("none", None, None));
+}

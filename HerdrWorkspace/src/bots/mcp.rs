@@ -1758,7 +1758,7 @@ fn board_tool_definitions() -> Value {
                 "properties": {
                     "channel": {"type": "string"},
                     "recipient": {"type": "string", "description": "Mailbox or account it was sent to: address or *@domain."},
-                    "sender": {"type": "string", "description": "Address, *@domain, chat id or exact name."},
+                    "sender": {"type": "string", "description": "Address, *@domain, WhatsApp JID/phone, chat id or exact name. For WhatsApp, a JID or phone also matches a direct chat's thread_id (use thread_id for group chats)."},
                     "thread_id": {"type": "string", "description": "Conversation or chat id."},
                     "contains": {"type": "string", "description": "Word or phrase in the message, such as a seller, product or order; | between several means any of them. With sender or thread_id, other messages of that person or chat wait unassigned."},
                     "bot": {"type": "string"},

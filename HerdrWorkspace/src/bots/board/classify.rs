@@ -110,11 +110,61 @@ const BODIES: [&str; 7] = ["body", "transcript", "excerpt", "snippet", "text", "
 
 /// WhatsApp ids say so by their form, whatever the event calls its source.
 fn whatsapp_id(id: &str) -> bool {
-    id.rsplit_once('@').is_some_and(|(own, server)| {
-        !own.is_empty()
-            && !own.contains(char::is_whitespace)
-            && ["g.us", "lid", "s.whatsapp.net", "c.us"].iter().any(|known| server.eq_ignore_ascii_case(known))
-    })
+    whatsapp_jid(id).is_some()
+}
+
+/// Normalizes a WhatsApp JID to lowercase with any `:device` suffix stripped (e.g.
+/// `48500100200:2@s.whatsapp.net` -> `48500100200@s.whatsapp.net`). Returns `None` for non-WhatsApp ids.
+fn whatsapp_jid(id: &str) -> Option<String> {
+    let (user, server) = id.trim().rsplit_once('@')?;
+    if user.is_empty() || user.contains(char::is_whitespace) {
+        return None;
+    }
+    let server = server.to_ascii_lowercase();
+    if !matches!(server.as_str(), "g.us" | "lid" | "s.whatsapp.net" | "c.us") {
+        return None;
+    }
+    let base = user.split(':').next().unwrap_or(user);
+    if base.is_empty() {
+        return None;
+    }
+    Some(format!("{base}@{server}").to_ascii_lowercase())
+}
+
+/// Canonical form for comparing WhatsApp JIDs: strips `:device`, lowercases, and folds legacy `@c.us`
+/// into `@s.whatsapp.net`. Never conflates `@lid` with `@s.whatsapp.net`.
+fn canonical_whatsapp_jid(id: &str) -> Option<String> {
+    let norm = whatsapp_jid(id)?;
+    let (user, server) = norm.split_once('@')?;
+    let server = if server == "c.us" { "s.whatsapp.net" } else { server };
+    Some(format!("{user}@{server}"))
+}
+
+/// Whether two strings name the same WhatsApp JID after lowercasing, `:device` stripping, and `@c.us` folding.
+pub(crate) fn same_whatsapp_jid(a: &str, b: &str) -> bool {
+    matches!((canonical_whatsapp_jid(a), canonical_whatsapp_jid(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// Numeric user part of a phone-based WhatsApp JID (`@s.whatsapp.net` or `@c.us`), never `@lid` or `@g.us`.
+fn whatsapp_phone_digits(jid: &str) -> Option<String> {
+    let norm = canonical_whatsapp_jid(jid)?;
+    let (user, server) = norm.split_once('@')?;
+    if server != "s.whatsapp.net" || user.is_empty() || !user.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(user.to_owned())
+}
+
+/// Digits of a bare phone number containing only ASCII digits and common phone punctuation.
+fn phone_digits(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || !raw.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | ' ' | '(' | ')' | '.'))
+    {
+        return None;
+    }
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    (digits.len() >= 6).then_some(digits)
 }
 
 /// Seconds, milliseconds or a date with its offset. A date without one says no moment.
@@ -199,13 +249,22 @@ fn message(channel: &str, outer: &Value, value: &Value, fallback_id: &str) -> Me
     let link = if media.is_empty() { text(value, &["link", "url", "permalink"]) } else { "" };
     // A chat id says nothing about the contents, and its digits can pass for a card number.
     let written_by = if whatsapp_id(&sender) { "" } else { sender.as_str() };
+    // In a direct WhatsApp chat without an explicit sender JID, the chat JID identifies the sender
+    // while `sender` keeps the contact's display name for display.
+    let sender_addr = if !from.is_empty() {
+        from
+    } else if !mail && !group && whatsapp_id(&thread) {
+        thread.as_str()
+    } else {
+        sender.as_str()
+    };
     Message {
         channel: tidy(&channel.to_ascii_lowercase(), MAX_CHANNEL_CHARS),
         account: tidy(either(&["account_email", "account_id", "account", "mailbox"]), MAX_ACCOUNT_CHARS),
         message_ref: tidy(if own_id.is_empty() { fallback_id } else { &own_id }, MAX_MESSAGE_REF_CHARS),
         thread_id: tidy(&thread, MAX_THREAD_ID_CHARS),
         sender: tidy(&sender, MAX_SENDER_CHARS),
-        sender_address: tidy(&address(if from.is_empty() { &sender } else { from }), MAX_SENDER_CHARS),
+        sender_address: tidy(&address(sender_addr), MAX_SENDER_CHARS),
         recipient: tidy(&either(&["to", "recipient"]).to_lowercase(), 500),
         subject: tidy(subject, MAX_SUBJECT_CHARS),
         summary: tidy(&shown, MAX_SUMMARY_CHARS),
@@ -517,18 +576,49 @@ pub(crate) fn has_any_phrase(text: &str, contains: &str) -> bool {
     phrases(contains).into_iter().any(|phrase| has_phrase(text, phrase))
 }
 
-/// `ana@example.test`, `Ana <ana@example.test>`, `*@example.test`, a chat id or a name. The address of the sender
-/// decides, never what stands in the name beside it.
+/// `ana@example.test`, `Ana <ana@example.test>`, `*@example.test`, a chat id, a WhatsApp JID/phone or a name.
+/// The address of the sender decides, never what stands in the name beside it. For WhatsApp, a JID (or bare
+/// phone number matching `@s.whatsapp.net`/`@c.us`) also matches a direct chat's `thread_id` (and a `@g.us`
+/// group JID matches `thread_id`), because inbound WhatsApp entries store the contact's display name in
+/// `sender` and may carry the JID in `thread_id`.
 pub(crate) fn sender_is(message: &Message, pattern: &str) -> bool {
     let wanted = address(pattern);
-    match wanted.strip_prefix("*@") {
-        Some(domain) => {
-            !domain.is_empty() && message.sender_address.rsplit_once('@').is_some_and(|(_, own)| own == domain)
-        }
-        None => {
-            !wanted.is_empty()
-                && (message.sender_address == wanted
-                    || (!wanted.contains('@') && message.sender.trim().to_lowercase() == wanted))
-        }
+    if let Some(domain) = wanted.strip_prefix("*@") {
+        return !domain.is_empty() && message.sender_address.rsplit_once('@').is_some_and(|(_, own)| own == domain);
     }
+    if wanted.is_empty() {
+        return false;
+    }
+    if message.sender_address == wanted {
+        return true;
+    }
+    if let Some(wanted_jid) = canonical_whatsapp_jid(&wanted) {
+        if canonical_whatsapp_jid(&message.sender_address).as_deref() == Some(wanted_jid.as_str()) {
+            return true;
+        }
+        // Never match an individual sender JID against a group chat's `@g.us` thread_id.
+        let is_group_jid = wanted_jid.ends_with("@g.us");
+        return family(&message.channel) == "whatsapp"
+            && (message.direct_chat || is_group_jid)
+            && canonical_whatsapp_jid(&message.thread_id).as_deref() == Some(wanted_jid.as_str());
+    }
+    if !wanted.contains('@') {
+        if family(&message.channel) == "whatsapp"
+            && let Some(digits) = phone_digits(&wanted)
+        {
+            if whatsapp_phone_digits(&message.sender_address).as_deref() == Some(digits.as_str())
+                || (message.direct_chat
+                    && whatsapp_phone_digits(&message.thread_id).as_deref() == Some(digits.as_str()))
+            {
+                return true;
+            }
+            // Do not let a display name impersonate a phone number when a real WhatsApp JID is present.
+            if whatsapp_id(&message.sender_address) || whatsapp_id(&message.thread_id) {
+                return false;
+            }
+            return phone_digits(&message.sender_address).as_deref() == Some(digits.as_str());
+        }
+        return message.sender.trim().to_lowercase() == wanted;
+    }
+    false
 }
