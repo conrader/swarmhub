@@ -63,7 +63,7 @@ struct Store {
     rests: HashMap<PathBuf, Rest>,
     /// Monotonic counter bumped whenever an entry is invalidated or replaced, preventing an in-flight `of()`
     /// from resurrecting an entry evicted while it was querying SQLite.
-    gen: u64,
+    epoch: u64,
 }
 
 static RESTS: LazyLock<Mutex<Store>> = LazyLock::new(Default::default);
@@ -120,13 +120,13 @@ pub(crate) fn of(history: &History) -> Option<Rest> {
     if !holder_active_for(history) {
         let mut store = rests();
         if store.rests.remove(history.file()).is_some() {
-            store.gen = store.gen.wrapping_add(1);
+            store.epoch = store.epoch.wrapping_add(1);
         }
         return None;
     }
-    let (gen, kept) = {
+    let (epoch, kept) = {
         let store = rests();
-        (store.gen, store.rests.get(history.file()).cloned())
+        (store.epoch, store.rests.get(history.file()).cloned())
     };
     let rest = match kept {
         Some(rest) => rest,
@@ -141,7 +141,7 @@ pub(crate) fn of(history: &History) -> Option<Rest> {
     match checked {
         Some(row) => {
             // A concurrent `met()`, `note()`, or invalidation changed state while we queried SQLite.
-            if store.gen != gen {
+            if store.epoch != epoch {
                 return None;
             }
             let kept = store.rests.entry(history.file().to_owned()).or_insert_with(|| rest.clone());
@@ -150,7 +150,7 @@ pub(crate) fn of(history: &History) -> Option<Rest> {
         }
         None => {
             store.rests.remove(history.file());
-            store.gen = store.gen.wrapping_add(1);
+            store.epoch = store.epoch.wrapping_add(1);
             None
         }
     }
@@ -162,7 +162,7 @@ pub(crate) fn note(history: &History, hello: &Hello, agents: &[Terminal], row: i
     if !holder_active_for(history) {
         let mut store = rests();
         if store.rests.remove(history.file()).is_some() {
-            store.gen = store.gen.wrapping_add(1);
+            store.epoch = store.epoch.wrapping_add(1);
         }
         return;
     }
@@ -189,7 +189,7 @@ pub(crate) fn note(history: &History, hello: &Hello, agents: &[Terminal], row: i
             return;
         }
         store.rests.insert(history.file().to_owned(), rest.clone());
-        store.gen = store.gen.wrapping_add(1);
+        store.epoch = store.epoch.wrapping_add(1);
     }
     save(history, &rest);
 }
@@ -204,7 +204,7 @@ pub(crate) fn met(history: &History, hello: &Hello) {
     {
         let mut store = rests();
         store.rests.remove(history.file());
-        store.gen = store.gen.wrapping_add(1);
+        store.epoch = store.epoch.wrapping_add(1);
     }
     if rest.hello.core.id == hello.core.id {
         // An in-place Core upgrade/restart clears cached templates and stale ended terminals.
@@ -245,7 +245,7 @@ pub(crate) fn keep_templates(history: &History, list: &[Template], stamp: String
 pub(crate) fn restart(history: &History) {
     let mut store = rests();
     store.rests.remove(history.file());
-    store.gen = store.gen.wrapping_add(1);
+    store.epoch = store.epoch.wrapping_add(1);
 }
 
 #[cfg(test)]
