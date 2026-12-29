@@ -1221,7 +1221,10 @@ fn addressed(route: &Route, message: &Message) -> bool {
     (route.channel.is_empty() || family(&route.channel) == family(&message.channel))
         && (route.recipient.is_empty() || to(&route.recipient.to_lowercase()))
         && (route.sender.is_empty() || sender_is(message, &route.sender))
-        && (route.thread_id.is_empty() || route.thread_id.eq_ignore_ascii_case(&message.thread_id))
+        && (route.thread_id.is_empty()
+            || route.thread_id.eq_ignore_ascii_case(&message.thread_id)
+            || (family(&message.channel) == "whatsapp"
+                && classify::same_whatsapp_jid(&route.thread_id, &message.thread_id)))
 }
 
 pub(crate) fn route_add(ctx: &Ctx<'_>, bot: &Bot, request: &RouteRequest) -> rusqlite::Result<Result<String, String>> {
