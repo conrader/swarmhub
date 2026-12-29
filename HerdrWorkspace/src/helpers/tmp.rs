@@ -461,7 +461,10 @@ mod tests {
                 removed_count += 1;
             }
         }
-        assert_eq!(removed_count, 1);
+        // `std::fs::remove_dir_all` treats concurrent ENOENT as `Ok(())`, so more than one
+        // racing thread may legitimately observe `Ok(true)`.
+        assert!(removed_count >= 1, "at least one concurrent remove must report removal");
         assert!(!path_for(&journal, &target).unwrap().exists());
+        assert!(!remove_for_key(&journal, &target).unwrap());
     }
 }
