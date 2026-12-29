@@ -43,7 +43,10 @@ mod tests {
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
             .collect();
+        assert_eq!(envs.get(super::super::ACP_ENV).map(String::as_str), Some("1"));
         assert_eq!(envs.get(AUTO_MODE_ENV).map(String::as_str), Some("1"));
+        let review = command(std::process::Command::new("agy"), Policy { review: true, ..policy });
+        assert!(review.get_envs().any(|(k, v)| k == AUTO_MODE_ENV && v == Some(std::ffi::OsStr::new("0"))));
         assert_eq!(envs.get(WORKSPACE_APPROVALS_ENV).map(String::as_str), Some("1"));
     }
 
@@ -232,6 +235,10 @@ pub(super) const WORKSPACE_APPROVALS_ENV: &str = "SWARMHUB_ACP_WORKSPACE_APPROVA
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Policy<'a> {
+    /// A review only reads. Every permission request is refused, whatever the other fields say.
+    pub review: bool,
+    /// The home that replaces the account's own for this launch.
+    pub private_home: Option<&'a Path>,
     pub core_files: Option<&'a Path>,
     pub auto_mode: bool,
     pub workspace_approvals: bool,
@@ -281,7 +288,7 @@ pub(super) fn mcp_servers(
 }
 
 pub(super) fn command(mut cmd: std::process::Command, policy: Policy<'_>) -> std::process::Command {
-    cmd.args(["acp", "--stdio"]).env("BROWSER", "/usr/bin/true");
+    cmd.args(["acp", "--stdio"]).env("BROWSER", "/usr/bin/true").env(super::ACP_ENV, "1");
     // Expose SwarmHub's core_files_directory read-only via --add-dir; writes under it are
     // fail-closed denied in dispatch::structured::respond_request. Never pass
     // --dangerously-skip-permissions so ACP permission checks stay enforced.
@@ -302,7 +309,7 @@ pub(super) fn command(mut cmd: std::process::Command, policy: Policy<'_>) -> std
     } else {
         cmd.env_remove(crate::helpers::SPOOL_ENV);
     }
-    cmd.env(AUTO_MODE_ENV, if policy.auto_mode { "1" } else { "0" })
+    cmd.env(AUTO_MODE_ENV, if policy.auto_mode && !policy.review { "1" } else { "0" })
         .env(
             WORKSPACE_APPROVALS_ENV,
             if policy.workspace_approvals { "1" } else { "0" },
@@ -429,6 +436,8 @@ pub(super) fn launch(
                 &session,
                 policy.mcp_servers,
                 policy.auto_mode,
+                policy.review,
+                policy.private_home,
             )
             .await
         })

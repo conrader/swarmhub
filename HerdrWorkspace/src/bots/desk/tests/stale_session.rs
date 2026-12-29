@@ -25,6 +25,8 @@ const OLD: &str = "swarmhub-antigravity";
 const NEW: &str = "swarmhub-claude";
 /// Its command is this test program, because a review starts only the workspace's own wrapper.
 const CODEX: &str = "codex";
+/// Antigravity as the workspace's own wrapper, which reviews need too.
+const AGY: &str = "agy";
 const TEXT: &str = "Please check the build of the sample project.";
 /// A dialog Core reports as an idle session.
 const DIALOG: &str = "● Done.\n\n────────────────\n  Teach auto mode about your environment?\n\n  ❯ 1. Yes\n    2. Not now\n";
@@ -94,6 +96,8 @@ fn core(
                             {"name":OLD,"description":"test","command":"/usr/bin/swarmhub-herdr run-antigravity"},
                             {"name":NEW,"description":"test","command":"/usr/bin/swarmhub-herdr run-claude"},
                             {"name":CODEX,"description":"test","command":format!("{} run-codex",
+                                std::env::current_exe().unwrap().canonicalize().unwrap().display())},
+                            {"name":AGY,"description":"test","command":format!("{} run-antigravity",
                                 std::env::current_exe().unwrap().canonicalize().unwrap().display())}]})),
                         "terminal.list" => Ok(json!({"terminals": terminals.lock().unwrap().clone()})),
                         "terminal.get" => {
@@ -1336,7 +1340,7 @@ async fn helpers_in_the_holder_are_listed_and_kept_without_core() {
 
 /// Sessions of the structured programs run `sleep` in this holder. A review still starts its own program.
 async fn keep_running(holder: &HolderBackend) {
-    for template in [OLD, CODEX] {
+    for template in [OLD, CODEX, AGY] {
         holder.register_template_command(template, vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]).await;
     }
 }
@@ -1444,11 +1448,15 @@ impl Desk {
     /// Easy helpers run the program of "Worker", medium ones Claude, which has no structured transport, and hard ones
     /// Codex, as reviews do.
     fn helper_policy(&self) {
+        self.helper_policy_with_reviewer(CODEX, "gpt-5.4");
+    }
+
+    fn helper_policy_with_reviewer(&self, template: &str, model: &str) {
         let policy = json!({"max_running": 3, "difficulties": {
             "easy": {"template": OLD, "model": "gemini-test"},
             "medium": {"template": NEW, "model": "sonnet"},
             "hard": {"template": CODEX, "model": "gpt-5.4"},
-        }, "review": {"template": CODEX, "model": "gpt-5.4"}});
+        }, "review": {"template": template, "model": model}});
         std::fs::write(self.history.file().with_file_name("helper-policy.json"), policy.to_string()).unwrap();
     }
 
@@ -1565,6 +1573,20 @@ impl Desk {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap()
+    }
+
+    /// "Worker" wants to see each tool call of its helpers first.
+    fn review_every_tool(&self) {
+        self.history.db().unwrap()
+            .execute(
+                "INSERT INTO bot_agent_settings(bot,review_every_tool,auto_mode) VALUES(?1,1,0)
+                 ON CONFLICT(bot) DO UPDATE SET review_every_tool=1,auto_mode=0",
+                [&self.bot.id],
+            )
+            .unwrap();
+        self.history.db().unwrap()
+            .execute("UPDATE journal SET parent_bot_id=?1 WHERE launch_key=?2", params![self.bot.id, self.old_key])
+            .unwrap();
     }
 
     /// Core's answer is kept, also over a restart, with its templates.
@@ -1901,4 +1923,121 @@ async fn a_start_that_the_holder_did_not_answer_is_not_repeated_in_core() {
     assert_eq!(state, "not_sent");
     assert!(d.terminals.lock().unwrap().is_empty(), "Core got no second session of the same launch");
     assert!(d.left_in_holder(&key).await.is_empty(), "canary orphan without a task is found and ended");
+}
+
+#[tokio::test]
+async fn an_antigravity_review_of_a_pinned_bot_starts_without_core() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.helper_policy_with_reviewer(AGY, "gemini-test");
+    d.next_sessions_publish().await;
+    let calls = d.core_goes_away().await;
+
+    let started = d.start_review("review").await.unwrap();
+    assert!(started.starts_with("Started helper"), "{started}");
+    let (key, state, in_holder) = d.helper_launch("review");
+    assert_eq!((state.as_str(), in_holder), ("sent", true));
+    assert_eq!(d.transport(&key), Some(Protocol::Acp));
+    assert_eq!(d.phases(), ["acknowledged"], "the brief goes over the transport, once");
+    // The launch keeps the marks that make its wrapper start read-only, in the folder with the masked diff.
+    assert_eq!(
+        crate::codex_agent::launch_role(d.history.file(), &key),
+        crate::codex_agent::LaunchRole::ReviewHelper
+    );
+    assert_eq!(d.review_folders(), 1);
+    // The folder for its private home is there, and goes with the helper.
+    let private = crate::helpers::tmp::path_for(d.history.file(), &key).unwrap();
+    assert!(private.is_dir());
+    assert!(d.terminals.lock().unwrap().is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn an_antigravity_helper_with_reviewed_tool_calls_runs_without_core() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.helper_policy();
+    d.review_every_tool();
+    d.next_sessions_publish().await;
+    let calls = d.core_goes_away().await;
+
+    let started = d.start_helper("easy", "asks").await.unwrap();
+    assert!(started.starts_with("Started helper"), "{started}");
+    let (key, state, in_holder) = d.helper_launch("asks");
+    assert_eq!((state.as_str(), in_holder), ("sent", true));
+    assert_eq!(d.transport(&key), Some(Protocol::Acp));
+    assert_eq!(d.left_in_holder(&key).await.len(), 1);
+    assert!(d.terminals.lock().unwrap().is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn an_antigravity_review_that_does_not_get_its_brief_is_ended_and_leaves_nothing() {
+    let mut d = desk(Wrapper::Refuses, true).await;
+    d.helper_policy_with_reviewer(AGY, "gemini-test");
+    d.next_sessions_publish().await;
+    let calls = d.core_goes_away().await;
+
+    let refused = d.start_review("review").await.unwrap_err();
+    assert!(refused.starts_with("The helper could not be started"), "{refused}");
+    let (key, state, _) = d.helper_launch("review");
+    assert_eq!(state, "not_sent");
+    assert_eq!(d.transport(&key), Some(Protocol::Acp));
+    assert!(d.left_in_holder(&key).await.is_empty());
+    assert_eq!(d.review_folders(), 0);
+    assert!(!crate::helpers::tmp::path_for(d.history.file(), &key).unwrap().exists(), "no copied login is left");
+    assert!(d.terminals.lock().unwrap().is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn an_antigravity_review_whose_start_was_not_answered_is_ended_and_leaves_nothing() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.helper_policy_with_reviewer(AGY, "gemini-test");
+    let calls = d.core_goes_away().await;
+    d.lose_the_next_start(false).await;
+
+    let failed = d.start_review("review").await.unwrap_err();
+    assert!(failed.starts_with("The helper could not be started"), "{failed}");
+    let (key, state, _) = d.helper_launch("review");
+    assert_eq!(state, "not_sent");
+    assert!(d.left_in_holder(&key).await.is_empty(), "no session without a task is left");
+    assert_eq!(d.review_folders(), 0);
+    assert!(!crate::helpers::tmp::path_for(d.history.file(), &key).unwrap().exists(), "no copied login is left");
+    assert!(d.terminals.lock().unwrap().is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+#[tokio::test]
+async fn a_chained_antigravity_review_of_a_pinned_bot_starts_without_core() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.helper_policy_with_reviewer(AGY, "gemini-test");
+    d.next_sessions_publish().await;
+    let calls = d.core_goes_away().await;
+    let root = d.endpoint.as_ref().unwrap().parent().unwrap();
+    let (coder, checkout) =
+        crate::helpers::fixture::coder_to_review(&d.history, &d.bot.id, &d.old_key, CODEX, root);
+
+    let agents = d.w.agents().await.unwrap();
+    crate::helpers::spawn_chained_reviews(&d.w, "core", &agents).await;
+    // A chain that has its review is not started again.
+    crate::helpers::spawn_chained_reviews(&d.w, "core", &agents).await;
+
+    let (review, name, state) = d.chained(coder);
+    assert_eq!(state, "running");
+    assert!(review.is_some());
+    let (key, state, in_holder) = d.helper_launch(&name.unwrap());
+    assert_eq!((state.as_str(), in_holder), ("sent", true));
+    assert_eq!(d.transport(&key), Some(Protocol::Acp));
+    assert_eq!(d.phases(), ["acknowledged"]);
+    assert_eq!(
+        crate::codex_agent::launch_role(d.history.file(), &key),
+        crate::codex_agent::LaunchRole::ReviewHelper
+    );
+    assert!(checkout.join("change").is_file(), "the reviewed worktree stays");
+    assert!(d.terminals.lock().unwrap().is_empty());
+    d.assert_core_rests();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
 }

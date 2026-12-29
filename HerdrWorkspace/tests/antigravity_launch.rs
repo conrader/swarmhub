@@ -246,6 +246,118 @@ fn helper_launches_work_in_default_here_and_worktree_dirs_without_polluting_cwd(
     assert!(config["mcpServers"].get("swarmhub_browser").is_none());
 }
 
+fn register_review(root: &Path, review_dir: &Path) {
+    let db = rusqlite::Connection::open(root.join("journal")).unwrap();
+    db.execute_batch(
+        r#"CREATE TABLE codex_quota(reading TEXT);
+           ALTER TABLE helpers ADD COLUMN template TEXT;
+           ALTER TABLE helpers ADD COLUMN model TEXT;
+           UPDATE helpers SET is_review=1, template='swarmhub-antigravity', model='gemini-4-neon-high';
+           UPDATE journal SET launch_runtime=
+             '{"harness":"Antigravity CLI","model":"gemini-4-neon-high","model_id":"gemini-4-neon-high"}';"#,
+    )
+    .unwrap();
+    db.execute("INSERT INTO bot_state(key,value) VALUES (?1,'1')", [format!("review_helper:{KEY}")]).unwrap();
+    db.execute("INSERT INTO bot_state(key,value) VALUES (?1,'fp')", [format!("review_check:{KEY}")]).unwrap();
+    db.execute("INSERT INTO bot_state(key,value) VALUES (?1,?2)", [format!("review_dir:{KEY}"), review_dir.to_string_lossy().into_owned()]).unwrap();
+}
+
+/// A CLI of this version. As an ACP server it notes what it was started with, and hangs up.
+fn acp_agy(root: &Path, version: &str) -> std::path::PathBuf {
+    let fixture = root.join("acp-agy");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = --version ]; then echo {version}; exit 0; fi\n\
+         printf '%s\\n' \"$*\" > '{seen}-args'\n\
+         printf '%s' \"$HOME\" > '{seen}-home'\n\
+         printf '%s' \"${{SWARMHUB_JOURNAL:-}}${{SWARMHUB_LAUNCH_KEY:-}}\" > '{seen}-session'\n\
+         cp -R \"$HOME/.gemini\" '{seen}-gemini'\n",
+        seen = root.join("seen").display(),
+    );
+    fs::write(&fixture, script).unwrap();
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+    fixture
+}
+
+fn run_hook(command: &str, payload: &Value) -> (Value, bool) {
+    let mut child = Command::new("/bin/sh")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/")
+        .args(["-c", command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    (serde_json::from_slice(&output.stdout).unwrap_or(Value::Null), output.status.success())
+}
+
+#[test]
+fn an_acp_review_runs_in_a_private_home_and_leaves_the_account_alone() {
+    let root = tempfile::tempdir().unwrap();
+    journal_with_launch(root.path(), true);
+    let review_dir = root.path().join("reviews/review-123");
+    fs::create_dir_all(&review_dir).unwrap();
+    register_review(root.path(), &review_dir);
+    rusqlite::Connection::open(root.path().join("journal"))
+        .unwrap()
+        .execute("INSERT INTO structured_launches(launch_key,turn_transport) VALUES(?1,'agy_acp')", [KEY])
+        .unwrap();
+    let account = root.path().join(".gemini/antigravity-cli");
+    fs::create_dir_all(&account).unwrap();
+    fs::write(account.join("antigravity-oauth-token"), "token").unwrap();
+    let own_settings = r#"{"toolPermission":"always-proceed"}"#;
+    fs::write(account.join("settings.json"), own_settings).unwrap();
+    let launch = |version: &str, every_tool: &str| {
+        let mut command = run_antigravity(root.path(), &review_dir);
+        command
+            .env("SWARMHUB_ANTIGRAVITY_BIN", acp_agy(root.path(), version))
+            .env("SWARMHUB_REVIEW_EVERY_TOOL", every_tool);
+        command.output().unwrap()
+    };
+
+    let old = launch("1.5.29", "");
+    assert!(!old.status.success());
+    assert!(String::from_utf8_lossy(&old.stderr).contains("1.5.30 or newer"), "{old:?}");
+    assert!(!root.path().join("seen-args").exists(), "an old CLI is not started");
+
+    // Also when each tool call of the bot is reviewed, a review gets the read-only hook only.
+    for every_tool in ["", "1"] {
+        assert!(!launch("1.5.30", every_tool).status.success(), "this CLI hangs up");
+        let seen = |name: &str| root.path().join(format!("seen-{name}"));
+        assert!(fs::read_to_string(seen("args")).unwrap().starts_with("acp --stdio"));
+        assert_eq!(fs::read_to_string(seen("session")).unwrap(), "", "a review gets no session");
+        let home = std::path::PathBuf::from(fs::read_to_string(seen("home")).unwrap());
+        assert!(home.ends_with(format!("helper-tmp/{KEY}/agy-home")), "{home:?}");
+        assert!(!home.exists(), "the copied login goes with the wrapper");
+
+        let gemini = seen("gemini");
+        assert_eq!(fs::read(gemini.join("antigravity-cli/antigravity-oauth-token")).unwrap(), b"token");
+        let read = |file: &str| -> Value { serde_json::from_slice(&fs::read(gemini.join(file)).unwrap()).unwrap() };
+        let settings = read("antigravity-cli/settings.json");
+        assert_eq!(settings["toolPermission"], "request-review");
+        assert_eq!(settings["permissions"]["allow"], json!(["read_file(*)"]));
+        let hooks = read("config/hooks.json");
+        assert_eq!(hooks.as_object().unwrap().len(), 1);
+        let command = hooks["swarmhub-review-read-only"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+        let call = |tool: &str| {
+            json!({"hookEventName": "PreToolUse", "cwd": "/tmp", "toolCall": {"name": tool, "args": {}}})
+        };
+        assert_eq!(run_hook(command, &call("view_file")), (json!({}), true));
+        for tool in ["run_command", "write_to_file", "read_url_content", "call_mcp_tool", "some_new_tool"] {
+            assert_eq!(run_hook(command, &call(tool)).0["decision"], "deny", "{tool}");
+        }
+        fs::remove_dir_all(gemini).unwrap();
+    }
+
+    assert_eq!(fs::read_to_string(account.join("settings.json")).unwrap(), own_settings);
+    assert!(!root.path().join(".gemini/config").exists(), "the account gets no hook");
+    assert!(!review_dir.join(".agents").exists());
+}
+
 #[test]
 fn review_helper_runs_in_sanitized_dir_without_auto_permissions() {
     let root = tempfile::tempdir().unwrap();
@@ -262,19 +374,7 @@ fn review_helper_runs_in_sanitized_dir_without_auto_permissions() {
     assert!(!review_dir.join(".agents").exists());
 
     // When registered as a --review helper with its model and checkout, launch fail-closed read-only without prompts.
-    let db = rusqlite::Connection::open(root.path().join("journal")).unwrap();
-    db.execute_batch(
-        r#"CREATE TABLE codex_quota(reading TEXT);
-           ALTER TABLE helpers ADD COLUMN template TEXT;
-           ALTER TABLE helpers ADD COLUMN model TEXT;
-           UPDATE helpers SET is_review=1, template='swarmhub-antigravity', model='gemini-4-neon-high';
-           UPDATE journal SET launch_runtime=
-             '{"harness":"Antigravity CLI","model":"gemini-4-neon-high","model_id":"gemini-4-neon-high"}';"#,
-    )
-    .unwrap();
-    db.execute("INSERT INTO bot_state(key,value) VALUES (?1,'1')", [format!("review_helper:{KEY}")]).unwrap();
-    db.execute("INSERT INTO bot_state(key,value) VALUES (?1,'fp')", [format!("review_check:{KEY}")]).unwrap();
-    db.execute("INSERT INTO bot_state(key,value) VALUES (?1,?2)", [format!("review_dir:{KEY}"), review_dir.to_string_lossy().into_owned()]).unwrap();
+    register_review(root.path(), &review_dir);
     let mut review_cmd = run_antigravity(root.path(), &review_dir);
     review_cmd.env("SWARMHUB_PROJECT_AUTO", "");
     let review_launched = parse_launch(review_cmd.output().unwrap());
