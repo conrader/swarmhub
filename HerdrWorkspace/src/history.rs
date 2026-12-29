@@ -2465,6 +2465,7 @@ pub(crate) fn migrate(
     metadata.execute_batch(include_str!("history/reply-boundaries.sql"))?;
     // Keep the journal layout readable by the previous release on rollback.
     metadata.execute_batch(include_str!("migrate-dispatch-attempts.sql"))?;
+    crate::dispatch::structured::allow_claude_stream(&metadata)?;
     metadata.execute_batch(include_str!("migrate-helper-in-review-cleanup.sql"))?;
     metadata.execute_batch(include_str!("migrate-bot-todo-waits.sql"))?;
     metadata.execute_batch(include_str!("migrate-bot-board.sql"))?;

@@ -101,6 +101,11 @@ const OPENCODE: Supplier = Supplier {
         "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"],
 };
 
+/// The variables that would make Claude Code bill per use, or sign in with something else than its own subscription.
+pub(crate) fn claude_billing_variables() -> &'static [&'static str] {
+    CLAUDE.cleared_variables
+}
+
 pub(crate) fn gemini_oauth_present(home: &FilePath) -> bool {
     let dir = home.join(".gemini");
     home.is_absolute()

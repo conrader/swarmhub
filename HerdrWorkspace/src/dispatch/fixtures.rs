@@ -1043,6 +1043,7 @@ async fn structured_thousand_turn_fixture_confirms_999_per_mille_within_cutoff()
             .unwrap();
         let template = match p {
             Protocol::Codex => "codex",
+            Protocol::Claude => unreachable!("not in this fixture"),
             Protocol::Acp => "antigravity",
         };
         let a: Terminal = serde_json::from_value(json!({
@@ -1127,6 +1128,7 @@ async fn structured_thousand_turn_fixture_confirms_999_per_mille_within_cutoff()
                                     .unwrap();
                             }
                         }
+                        Protocol::Claude => unreachable!("not in this fixture"),
                         Protocol::Acp => {
                             if out_of_order {
                                 replies
@@ -1214,6 +1216,7 @@ async fn run_provider_thousand_turn_fixture(p: structured::Protocol) {
         .unwrap();
     let (template, session_id) = match p {
         Protocol::Codex => ("codex", "cdx-1000-session"),
+        Protocol::Claude => unreachable!("not in this fixture"),
         Protocol::Acp => ("antigravity", "22222222-3333-4444-5555-666666666666"),
     };
     let a: Terminal = serde_json::from_value(json!({
@@ -1461,6 +1464,7 @@ async fn run_provider_thousand_turn_fixture(p: structured::Protocol) {
                                 .await
                                 .unwrap();
                         }
+                        Protocol::Claude => unreachable!("not in this fixture"),
                         Protocol::Acp => {
                             append_acp_user_input(step_for_turn, &prompt_clone);
                             // Wait for probe to accept, then emit delta + completion after steer check.
@@ -1488,6 +1492,7 @@ async fn run_provider_thousand_turn_fixture(p: structured::Protocol) {
                             let sres = steer_direct.steer(&a, &format!("steer-{i}")).await.unwrap();
                             assert_eq!(sres.delivery.started, Some(true));
                         }
+                        Protocol::Claude => unreachable!("not in this fixture"),
                         Protocol::Acp => {
                             let serr = steer_direct.steer(&a, &format!("steer-{i}")).await;
                             assert!(matches!(serr, Err(Failure::Input(_))));
@@ -1540,6 +1545,7 @@ async fn run_provider_thousand_turn_fixture(p: structured::Protocol) {
                                 .await
                                 .unwrap();
                         }
+                        Protocol::Claude => unreachable!("not in this fixture"),
                         Protocol::Acp => {
                             append_acp_user_input(step_for_turn, &prompt_clone);
                             let cancel_frame = frames.recv().await.unwrap();
@@ -1624,6 +1630,7 @@ async fn run_provider_thousand_turn_fixture(p: structured::Protocol) {
                                 .unwrap();
                         }
                     }
+                    Protocol::Claude => unreachable!("not in this fixture"),
                     Protocol::Acp => {
                         if !out_of_order {
                             append_acp_user_input(step_for_turn, &prompt_clone);
@@ -1728,4 +1735,41 @@ async fn codex_rpc_thousand_turn_fixture_suite() {
 #[tokio::test]
 async fn agy_acp_thousand_turn_fixture_suite() {
     run_provider_thousand_turn_fixture(structured::Protocol::Acp).await;
+}
+
+/// Frames that Claude Code 2.1.358 wrote on a subscription login (2026-12-29), without what is not looked at.
+#[test]
+fn recorded_claude_stream_frames_start_end_and_stop_a_turn() {
+    use super::structured::{Event, Protocol};
+    let session = "695ac250-81d3-4d44-b106-925f0b54a6de";
+    let p = Protocol::Claude;
+    let prompt = p.prompt(3, session, "Reply with only OK");
+    let id = prompt["uuid"].as_str().unwrap().to_owned();
+    assert_eq!(
+        prompt,
+        json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"Reply with only OK"}]},
+            "parent_tool_use_id":null,"session_id":session,"uuid":id})
+    );
+    let event = |frame: Value| p.event(&frame, session, 3);
+    for ignored in [
+        json!({"type":"command_lifecycle","command_uuid":id,"state":"started","session_id":session}),
+        json!({"type":"system","subtype":"init","session_id":session,"model":"claude-haiku-5-5","apiKeySource":"none","user_message_uuids":[id]}),
+        json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"OK"}]},"parent_tool_use_id":null,"session_id":session,"user_message_uuid":id}),
+        json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed","overageStatus":"rejected","isUsingOverage":false},"session_id":session}),
+        json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"parent_tool_use_id":null,"session_id":session,"uuid":"bbb90b98-5393-4ee9-87e7-ca7f536f0374"}),
+        json!({"type":"control_response","response":{"subtype":"success","request_id":"int-1","response":{"still_queued":[]}}}),
+    ] {
+        assert_eq!(event(ignored.clone()), Event::Ignore, "{ignored}");
+    }
+    assert_eq!(
+        event(json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"Reply with only OK"}]},"session_id":session,"parent_tool_use_id":null,"uuid":id,"isReplay":true})),
+        Event::Started(id.clone())
+    );
+    assert_eq!(
+        event(json!({"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","terminal_reason":"completed","result":"OK","session_id":session,"user_message_uuid":id,"user_message_uuids":[id]})),
+        Event::Completed(id.clone())
+    );
+    let stopped = json!({"type":"result","subtype":"error_during_execution","is_error":true,"stop_reason":null,"terminal_reason":"aborted_streaming","session_id":session,"user_message_uuid":id,"user_message_uuids":[id]});
+    assert!(crate::agent::claude_stream::aborted(&stopped));
+    assert_eq!(event(stopped), Event::Completed(id));
 }

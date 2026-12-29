@@ -1147,7 +1147,7 @@ fn reach(w: &Workspace, agent: &Terminal) -> Option<Reach> {
         Ok(None) if !agent.is_holder() => Some(Reach::Typed),
         Ok(Some(direct)) if agent.is_holder() => Some(match direct.protocol {
             Protocol::Codex => Reach::Nudge,
-            Protocol::Acp => Reach::Interrupt,
+            Protocol::Acp | Protocol::Claude => Reach::Interrupt,
         }),
         _ => None,
     }
