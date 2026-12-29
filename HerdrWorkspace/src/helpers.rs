@@ -7403,7 +7403,7 @@ mod tests {
             vec![
                 parent_key,
                 "active_key_000000000000000000001",
-                "followup_key_00000000000000000007",
+                "followup_key_0000000000000000007",
             ]
         );
 
