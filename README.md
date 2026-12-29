@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.268`)
+## At a Glance (`v0.8.269`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,11 +76,13 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.268](docs/releases/v0.8.268.md) *(build 300)*
-- Fixes episodic memory ranking so hybrid vector-and-lexical matches are kept in top results and later-decision lifting only promotes follow-up messages about the same topic.
-- Delivers the first task reliably to Antigravity CLI 1.6.5 review and coding helpers when a startup notice banner is dismissed before the initial turn.
+### [SwarmHub 0.8.269](docs/releases/v0.8.269.md) *(build 301)*
+- Shows "Waking up…" above the message composer on Mac, iPhone, and Web after your message is delivered (and can no longer be cancelled) while waiting for the bot to begin working, so you immediately see that something is happening instead of "Ready".
+- Queries the Docker daemon over its local Unix socket directly for Browser Box health checks (avoiding CLI subprocess stalls under host load), adds CPU and memory limits to the Browser Box proxy container, and logs detailed slow-probe timings.
+- Matches WhatsApp Message Board route senders reliably by JID or phone number against direct-chat thread IDs while blocking display-name phone impersonation.
+- Keeps episodic memory embedding responsive on startup by skipping non-pilot replies on the read snapshot and running startup backfill alongside the embed worker.
 
-[Everything in 0.8.268](docs/releases/v0.8.268.md)
+[Everything in 0.8.269](docs/releases/v0.8.269.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)

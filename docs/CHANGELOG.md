@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.269 (build 301)
+
+Server 0.2.190 · iOS 0.8.269 (build 36).
+
+- Shows localized "Waking up…" (`Budzi się…`) above the composer across Mac, iOS, and Web once a user message is delivered (non-cancellable) and awaiting turn start, backed by additive server `task_statuses` fields (`delivery`, `cancellable`, `waking`, `delivered_ms`) with a bounded 120 s timeout (#todo-7428).
+- Replaces Browser Box Go CLI `docker info` subprocess probes with direct Unix-socket `GET /info` and `GET /_ping` liveness checks, adds `--memory 256m --cpus 0.5` caps to `swarmhub-browser-door`, and logs structured per-step timing and timer lateness on slow/timed-out probes (#todo-7426).
+- Fixes Message Board WhatsApp route matching so JID and bare-phone route senders match direct-chat `thread_id` JIDs when inbound entries put the display name in `sender`, while preventing display-name phone impersonation on group/LID/mismatched chats and validating `:device` suffixes (#todo-7460).
+- Filters non-pilot replies on the read snapshot in episodic memory startup backfill (`backfill_beside_requests`), decouples startup backfill from blocking the embedding loop, and logs `work_once` errors (#todo-7476).
+
 ## 0.8.268 (build 300)
 
 Server 0.2.189 · iOS 0.8.268 (build 35).
