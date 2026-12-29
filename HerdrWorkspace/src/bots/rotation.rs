@@ -178,6 +178,18 @@ pub(super) fn is_large_window(
     )
 }
 
+/// CANARY GATE (#todo-2521, step 9d): whether context size may act on sessions over `claude_stream`, here (`due`) and in
+/// `turn_guard`. It stays `false` until a canary with one bot has shown that the `session_usage` of these sessions is
+/// right. Until then the numbers are only shown, and Claude Code compacts its context by itself.
+/// After the canary: set this to `true`, and turn over the expectations of the two `claude_stream` tests.
+const CLAUDE_STREAM_CONTEXT_LIMITS: bool = false;
+
+/// Whether the context size of this launch is only shown and must not end or steer its session.
+pub(super) fn context_only_shown(db: &Connection, key: &str) -> rusqlite::Result<bool> {
+    use crate::dispatch::structured::{Protocol, pinned};
+    Ok(!CLAUDE_STREAM_CONTEXT_LIMITS && pinned(db, key)? == Some(Protocol::Claude))
+}
+
 fn due(
     db: &Connection,
     core: &str,
@@ -186,7 +198,7 @@ fn due(
     set: &Settings,
     now: i64,
 ) -> rusqlite::Result<Option<Bot>> {
-    if !ready(agent) || set.auto_rotate_context_tokens == 0 {
+    if !ready(agent) || set.auto_rotate_context_tokens == 0 || context_only_shown(db, key)? {
         return Ok(None);
     }
     let Some((Some(tokens), window, model, codex_session_model)) = db
@@ -1048,6 +1060,29 @@ mod tests {
             assert_eq!(due(&db, "core", &agent, &key, &settings, now).unwrap().is_some(), expected,
                 "tokens={tokens}, idle_seconds={idle_seconds}");
         }
+    }
+
+    #[test]
+    fn a_claude_stream_is_not_rotated_for_its_context_before_the_canary() {
+        use crate::dispatch::structured::Protocol;
+        let (_dir, history) = super::super::testing::journal(&["Infra"]);
+        let key = super::super::testing::session(&history, "Infra", "t1");
+        let db = history.db().unwrap();
+        db.execute(
+            "UPDATE journal SET session_usage=?1 WHERE launch_key=?2",
+            params![r#"{"context_tokens":950000,"window_tokens":1000000,"total_tokens":950000}"#, key],
+        ).unwrap();
+        let now = 100_000_000;
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "address": "t1", "created_ms": 42, "name": "infra", "state": "live",
+            "status": {"state": "done", "app": "claude", "msg": ""}, "status_ms": now - 90_000_000
+        })).unwrap();
+        let is_due = || due(&db, "core", &agent, &key, &Settings::default(), now).unwrap().is_some();
+        assert!(is_due(), "a session with a terminal");
+        Protocol::Codex.pin(&db, &key).unwrap();
+        assert!(is_due(), "another structured transport");
+        db.execute("UPDATE structured_launches SET turn_transport='claude_stream' WHERE launch_key=?1", [&key]).unwrap();
+        assert!(!is_due(), "not even close to the end of its window");
     }
 
     #[test]

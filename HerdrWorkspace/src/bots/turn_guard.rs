@@ -24,7 +24,7 @@
 
 #![allow(dead_code)]
 
-use super::rotation::{LARGE_WINDOW_CONTEXT_TOKENS, is_large_window};
+use super::rotation::{LARGE_WINDOW_CONTEXT_TOKENS, context_only_shown, is_large_window};
 #[cfg(test)]
 use crate::history::History;
 use crate::{Workspace, core::Terminal, live_reply::Drafts};
@@ -956,6 +956,8 @@ fn observe_bots(
             }
             None => (None, false, None, None, None, None, None, false),
         };
+        // Without a size no context limit is reached. The limits on calls, polls and time stay.
+        let session_usage_ctx = if context_only_shown(db, launch_key)? { None } else { session_usage_ctx };
         let large_window = is_large_window(
             window,
             terminal.template.as_deref().unwrap_or(&bot.template),
@@ -2522,6 +2524,34 @@ mod tests {
             assert_eq!(obs.large_window, expected, "window={window:?}, model={model:?}");
             assert_eq!(obs.context_thresholds(), if expected { (400_000, 500_000) } else { (180_000, 220_000) });
         }
+    }
+
+    #[test]
+    fn a_claude_stream_gets_no_context_nudge_before_the_canary_but_keeps_the_other_limits() {
+        let (_dir, history) = crate::bots::testing::journal(&["Jarvis"]);
+        let key = crate::bots::testing::session(&history, "Jarvis", "t1");
+        let main = crate::bots::testing::bot(&history, "Jarvis");
+        let db = history.db().unwrap();
+        let terminal: Terminal = serde_json::from_value(json!({
+            "address": "t1", "created_ms": 42, "name": main.agent_name, "state": "live",
+            "status": {"state": "working", "app": "claude", "msg": "running"},
+            "labels": {"swarmhub.launch": key}
+        })).unwrap();
+        let usage = json!({"context_tokens": 950_000, "window_tokens": 1_000_000, "total_tokens": 950_000});
+        db.execute("UPDATE journal SET session_usage=?1 WHERE launch_key=?2", params![usage.to_string(), key]).unwrap();
+        let observe = || {
+            observe_main_bot(&db, "core", std::slice::from_ref(&terminal), &HashSet::new()).unwrap().unwrap()
+        };
+        let reasons = |obs: &Observation, calls| {
+            let (_, ceiling) = obs.context_thresholds();
+            ceiling_reasons(calls, obs.context_tokens, obs.consecutive_polls, ceiling).len()
+        };
+        let before = observe();
+        assert_eq!((before.working, before.context_tokens, reasons(&before, 0)), (true, 950_000, 1));
+        crate::dispatch::structured::Protocol::Claude.pin(&db, &key).unwrap();
+        let held = observe();
+        assert_eq!((held.working, held.context_tokens, reasons(&held, 0)), (true, 0, 0));
+        assert_eq!(reasons(&held, MAIN_CEILING_TOOL_CALLS), 1, "the limit on tool calls stays");
     }
 
     #[test]

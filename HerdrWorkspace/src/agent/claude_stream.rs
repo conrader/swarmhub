@@ -4,7 +4,10 @@
 //!
 //! These sessions run on the login of a Claude subscription only. Whatever would be billed per use ends the session.
 use super::CLAUDE_ROOT_PID_ENV;
-use crate::dispatch::structured::{self, Event, Protocol, Wire};
+use crate::{
+    dispatch::structured::{self, Event, Protocol, Wire},
+    session_usage::SessionUsage,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -256,6 +259,117 @@ fn billed_per_use(frame: &Value) -> bool {
     }
 }
 
+/// Whether the frame belongs to the main thread of `session`. A sub-agent's frames name the tool call that started it.
+fn on_main_thread(frame: &Value, session: &str) -> bool {
+    frame["session_id"] == session && frame["parent_tool_use_id"].is_null()
+}
+
+/// What a partial frame of the main thread adds to the answer that is being written.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Partial<'a> {
+    /// A new message begins. The last message of a turn is the one that the Stop hook saves.
+    Message(Option<&'a str>),
+    Text(&'a str),
+}
+
+pub(crate) fn partial<'a>(frame: &'a Value, session: &str) -> Option<Partial<'a>> {
+    if frame["type"] != "stream_event" || !on_main_thread(frame, session) {
+        return None;
+    }
+    let event = &frame["event"];
+    match event["type"].as_str()? {
+        "message_start" => Some(Partial::Message(event["message"]["id"].as_str())),
+        "content_block_delta" if event["delta"]["type"] == "text_delta" => event["delta"]["text"].as_str().map(Partial::Text),
+        _ => None,
+    }
+}
+
+/// How full the context of the main thread is. Its newest model call tells. The `usage` of a `result` does not: it
+/// adds up all calls of the turn, each of which reads the same context again.
+#[derive(Default)]
+pub(crate) struct ContextMeter {
+    /// The message that `usage` is of. Claude Code repeats a message for each of its content blocks.
+    message: Option<String>,
+    /// The tokens of the calls before that message.
+    earlier: i64,
+    usage: SessionUsage,
+    /// The window that a `result` named, with its model.
+    window: Option<(String, i64)>,
+}
+
+impl ContextMeter {
+    /// The new reading, when the frame changes it.
+    pub(crate) fn note(&mut self, frame: &Value, session: &str) -> Option<SessionUsage> {
+        match frame["type"].as_str()? {
+            "assistant" if on_main_thread(frame, session) => self.call(&frame["message"]),
+            "result" if frame["session_id"] == session => self.result(&frame["modelUsage"]),
+            _ => None,
+        }
+    }
+
+    fn call(&mut self, message: &Value) -> Option<SessionUsage> {
+        let count = |name: &str| message["usage"][name].as_i64().filter(|tokens| *tokens >= 0);
+        let cache_read = count("cache_read_input_tokens").unwrap_or(0);
+        let uncached = count("input_tokens")?.saturating_add(count("cache_creation_input_tokens").unwrap_or(0));
+        let input = uncached.saturating_add(cache_read);
+        // Claude Code's own messages, such as errors, count nothing. They leave the context as it was.
+        if input == 0 {
+            return None;
+        }
+        let output = count("output_tokens").unwrap_or(0);
+        let context = input.saturating_add(output);
+        let id = message["id"].as_str();
+        if id.is_none() || id != self.message.as_deref() {
+            self.earlier = self.earlier.saturating_add(self.usage.context_tokens.unwrap_or(0));
+            self.message = id.map(str::to_owned);
+        }
+        let model = message["model"].as_str();
+        self.replace(SessionUsage {
+            context_tokens: Some(context),
+            window_tokens: model.and_then(|model| self.window_of(model)),
+            total_tokens: self.earlier.saturating_add(context),
+            model: model.map(str::to_owned),
+            input_tokens: Some(input),
+            cache_read_tokens: Some(cache_read),
+            uncached_input_tokens: Some(uncached),
+            output_tokens: Some(output),
+            ..SessionUsage::default()
+        })
+    }
+
+    fn result(&mut self, models: &Value) -> Option<SessionUsage> {
+        let model = self.usage.model.clone()?;
+        // The key can carry a variant that the message leaves out: `claude-opus-5-6[1m]`. Other models here are those
+        // of sub-agents and side tasks.
+        let window = models.get(&model).or_else(|| {
+            models.as_object()?.iter().find(|(name, _)| name.split('[').next() == Some(model.as_str())).map(|(_, usage)| usage)
+        });
+        if let Some(tokens) = window.and_then(|usage| usage["contextWindow"].as_i64()).filter(|tokens| *tokens > 0) {
+            self.window = Some((model.clone(), tokens));
+        }
+        let window_tokens = self.window_of(&model);
+        self.replace(SessionUsage { window_tokens, ..self.usage.clone() })
+    }
+
+    /// The window that Claude Code named for the model in this session. Until then only a `[1m]` in the name of the
+    /// model tells it. Any other size would be a guess.
+    fn window_of(&self, model: &str) -> Option<i64> {
+        self.window
+            .as_ref()
+            .filter(|(of, _)| of == model)
+            .map(|(_, tokens)| *tokens)
+            .or_else(|| model.ends_with("[1m]").then_some(1_000_000))
+    }
+
+    fn replace(&mut self, usage: SessionUsage) -> Option<SessionUsage> {
+        if self.usage == usage {
+            return None;
+        }
+        self.usage = usage.clone();
+        Some(usage)
+    }
+}
+
 fn refuse(why: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, why)
 }
@@ -336,7 +450,7 @@ async fn open(wire: &mut impl Wire, deadline: Instant) -> io::Result<()> {
 }
 
 /// The flags that turn a launch into a stream. They go behind the arguments that a review was checked with.
-pub(super) fn args(session: &str) -> [&str; 9] {
+pub(super) fn args(session: &str) -> [&str; 10] {
     [
         "-p",
         "--input-format",
@@ -345,6 +459,7 @@ pub(super) fn args(session: &str) -> [&str; 9] {
         "stream-json",
         "--verbose",
         "--replay-user-messages",
+        "--include-partial-messages",
         "--session-id",
         session,
     ]
@@ -454,6 +569,7 @@ mod tests {
         assert_eq!(words[2], claude.get_program().to_str().unwrap());
         assert_eq!(&words[3..5], ["--model", "haiku"]);
         assert_eq!(&words[5..], args(SESSION));
+        assert!(words.contains(&"--include-partial-messages"));
     }
 
     #[test]
