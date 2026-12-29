@@ -1211,13 +1211,15 @@ async fn launch_live(w: &Workspace, launch: &str) -> bool {
         return false;
     };
     timeout(Duration::from_secs(2), async {
-        let Ok(hello) = w.core.identify().await else {
+        // A holder session is checked with the holder alone: Core does not know it and may be away.
+        if !crate::sessions::is_holder_session(&w.history, &address, created).await
+            && !w.core.identify().await.is_ok_and(|hello| hello.core.id == core)
+        {
             return false;
-        };
-        hello.core.id == core
-            && w.core.agent(&address, created).await.is_ok_and(|terminal| {
-                terminal.launch_key() == Some(launch) && terminal.require_live().is_ok()
-            })
+        }
+        w.agent(&address, created).await.is_ok_and(|terminal| {
+            terminal.launch_key() == Some(launch) && terminal.require_live().is_ok()
+        })
     })
     .await
     .unwrap_or(false)
@@ -1931,6 +1933,32 @@ pub(crate) fn is_sensitive_path(raw: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod launch_live_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_launch_is_checked_with_the_backend_that_runs_it() {
+        let desk = crate::staging_tests::desk().await;
+        let held = desk.on_holder.launch_key().unwrap();
+        let recorded = crate::bots::testing::session(&desk.w.history, "Builder", "t3");
+        desk.w.history.db().unwrap().execute(
+            "UPDATE journal SET launch_key=?1,address=?2,created_ms=?3 WHERE launch_key=?4",
+            rusqlite::params![held, desk.on_holder.address, desk.on_holder.created_ms, recorded],
+        ).unwrap();
+
+        assert!(launch_live(&desk.w, held).await);
+        assert!(desk.calls.lock().unwrap().is_empty(), "Core was asked about a holder session");
+        assert!(launch_live(&desk.w, desk.on_core.launch_key().unwrap()).await);
+        let asked: Vec<String> = desk.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
+        assert_eq!(asked, ["hello", "terminal.get"]);
+
+        desk.close().await;
+        assert!(!launch_live(&desk.w, held).await, "its session has ended");
+        assert!(!launch_live(&desk.w, "unknown").await);
+    }
 }
 
 #[cfg(test)]

@@ -957,6 +957,9 @@ pub(crate) async fn recover_footer_if_free(w: &crate::Workspace, agent: &crate::
 /// Correct Core's own state so its send-time permission gate still protects every send.
 /// Re-read the launch after inspecting the screen. A different prompt or turn wins.
 pub(crate) async fn recover_footer(w: &crate::Workspace, agent: &crate::core::Terminal) -> Option<crate::core::Terminal> {
+    // Both repairs read a screen and go through the terminal. A holder session has neither: its structured
+    // transport says whether it works.
+    if agent.is_holder() { return None; }
     if artifact_footer(agent) {
         return recover_artifact_footer(w, agent).await;
     }
@@ -970,7 +973,7 @@ async fn recover_artifact_footer(w: &crate::Workspace, agent: &crate::core::Term
     let key = agent.launch_key()?;
     if !artifact_footer(agent) || !crate::core::local_address(&agent.address)
         || w.approvals.waits_on(key).ok()? { return None; }
-    let screen = w.core.output(agent).await.ok()?;
+    let screen = w.output(agent).await.ok()?;
     if !idle_artifacts(&screen.text) { return None; }
     let tty: Option<String> = w.history.reader().ok()?.query_row(
         "SELECT tty FROM antigravity_terminals t JOIN journal j ON j.id=t.launch WHERE j.launch_key=?",
@@ -981,12 +984,12 @@ async fn recover_artifact_footer(w: &crate::Workspace, agent: &crate::core::Term
     let path = path.or_else(|| fs::read_link(format!("/proc/{}/fd/1", agent.pid?)).ok());
     let path = path?;
     if !path.starts_with("/dev") || path.components().any(|c| c == std::path::Component::ParentDir) { return None; }
-    let current = w.core.agent(&agent.address, agent.created_ms).await.ok()?;
+    let current = w.refresh_agent(agent).await.ok()?;
     if !artifact_footer(&current) || current.launch_key() != Some(key) || current.turn() != agent.turn()
         || current.pid != agent.pid || w.approvals.waits_on(key).ok()? { return None; }
     crate::gemini_agent::status::write(&path, "done", None).ok()?;
     for _ in 0..5 {
-        let current = w.core.agent(&agent.address, agent.created_ms).await.ok()?;
+        let current = w.refresh_agent(agent).await.ok()?;
         if current.launch_key() != Some(key) { return None; }
         if !artifact_footer(&current) { return Some(current); }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1006,7 +1009,7 @@ async fn recover_feedback_survey(w: &crate::Workspace, agent: &crate::core::Term
     {
         return None;
     }
-    let screen = w.core.output(agent).await.ok()?;
+    let screen = w.output(agent).await.ok()?;
     if !screen.is_complete() || !has_feedback_survey_banner(&screen.text) {
         return None;
     }
@@ -1014,7 +1017,7 @@ async fn recover_feedback_survey(w: &crate::Workspace, agent: &crate::core::Term
     if !hello.supports("terminal.keys") {
         return None;
     }
-    let current = w.core.agent(&agent.address, agent.created_ms).await.ok()?;
+    let current = w.refresh_agent(agent).await.ok()?;
     if !working(&current)
         || current.launch_key() != Some(key)
         || current.turn() != agent.turn()
@@ -1026,7 +1029,7 @@ async fn recover_feedback_survey(w: &crate::Workspace, agent: &crate::core::Term
     }
     w.core.dismiss_antigravity_survey(&current).await.ok()?;
     for _ in 0..5 {
-        let current = w.core.agent(&agent.address, agent.created_ms).await.ok()?;
+        let current = w.refresh_agent(agent).await.ok()?;
         if current.launch_key() != Some(key) {
             return None;
         }
@@ -4592,7 +4595,7 @@ pub(crate) fn start_step_polling(w: crate::Workspace) {
             let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
                 continue;
             };
-            let Ok(agents) = w.core.agents().await else {
+            let Ok(agents) = w.agents().await else {
                 continue;
             };
             let live_keys: std::collections::HashSet<String> = agents

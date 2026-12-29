@@ -164,8 +164,7 @@ impl Request {
         task: i64,
     ) -> Result<Terminal, Hold> {
         let bot = self.current(w, task)?;
-        let mut agents = w
-            .agents()
+        let mut agents = super::agents_of(w, &bot)
             .await
             .map_err(|_| hold("Waiting for Herdr Core."))?;
         match completion_launch(w, core, &agents, &bot.id)
@@ -268,9 +267,7 @@ impl Request {
                     return Err(hold("Waiting for the selected model."));
                 }
                 let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
-                let mut agents = w
-                    .core
-                    .agents()
+                let mut agents = super::agents_of(w, &bot)
                     .await
                     .map_err(|_| hold("Waiting for Herdr Core."))?;
                 crate::dispatch::structured::reconcile_terminals(&w.history, &mut agents);
@@ -324,8 +321,7 @@ impl Request {
                 }
                 let current_bot = self.current(w, task)?;
                 self.begin_effects(w, task)?;
-                w.core
-                    .end(live)
+                w.end_agent(live)
                     .await
                     .map_err(|_| hold("Waiting for the current session to end."))?;
                 w.drafts.clear_steps(key);

@@ -78,6 +78,10 @@ pub struct Hello {
     pub core: Identity,
 }
 
+/// Whether a session in the holder takes completions. Its structured transport sends them, so no Core is asked, but
+/// they stay under the same release gate as `Hello::supports_completion_send`.
+pub(crate) const HOLDER_COMPLETIONS: bool = cfg!(any(test, feature = "fleet-test-fixture"));
+
 impl Hello {
     pub fn supports(&self, method: &str) -> bool {
         self.methods.iter().any(|name| name == method)

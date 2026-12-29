@@ -2,7 +2,7 @@
 //!
 //! When live non-helper Antigravity bot terminals exceed `SWARMHUB_AGY_MAX_IDLE_COUNT` (default 12),
 //! the oldest idle terminals inactive for at least `SWARMHUB_AGY_IDLE_REAP_SECS` (default 2700s = 45m)
-//! are stopped cleanly via Core while preserving conversation resume state and open hand-offs.
+//! are stopped cleanly by the backend that runs them (Core or the holder) while preserving conversation resume state and open hand-offs.
 
 use crate::{
     Workspace,
@@ -212,7 +212,10 @@ where
 
 /// Stops excess idle Antigravity bot terminals cleanly, preserving resume state and open hand-offs.
 pub(crate) async fn reap_idle(w: &Workspace, core_id: &str, agents: &[Terminal]) {
-    let config = Config::from_env();
+    reap(w, core_id, agents, Config::from_env()).await;
+}
+
+pub(crate) async fn reap(w: &Workspace, core_id: &str, agents: &[Terminal], config: Config) {
     let candidates = match w.history.db() {
         Ok(db) => match select_candidates(
             &db,
@@ -256,9 +259,11 @@ pub(crate) async fn reap_idle(w: &Workspace, core_id: &str, agents: &[Terminal])
         else {
             continue;
         };
-        let Ok(current) = w.core.agent(&agent.address, agent.created_ms).await else {
+        let Ok(current) = w.refresh_agent(agent).await else {
             continue;
         };
+        // The holder reports no status. The structured transport of its session has it.
+        let current = crate::dispatch::structured::reconcile_terminal(&w.history, current);
         if current.require_live().is_err()
             || current.launch_key() != Some(candidate.launch_key.as_str())
             || current.turn() != agent.turn()
@@ -272,21 +277,18 @@ pub(crate) async fn reap_idle(w: &Workspace, core_id: &str, agents: &[Terminal])
             .db()
             .ok()
             .and_then(|db| {
-                has_active_work(
-                    &db,
-                    core_id,
-                    &current,
-                    &candidate.launch_key,
-                    &candidate.bot.id,
-                    &live_keys,
-                )
-                .ok()
+                let key = &candidate.launch_key;
+                let busy = has_active_work(&db, core_id, &current, key, &candidate.bot.id, &live_keys).ok()?;
+                // The holder counts no turns, so `turn()` above does not show one that ran in the meantime.
+                let since = current.is_holder()
+                    && last_active_ms(&db, core_id, &current, key).ok()? > candidate.last_active_ms;
+                Some(busy || since)
             })
             .is_some_and(|busy| !busy);
         if !still_free {
             continue;
         }
-        if w.core.end(&current).await.is_ok() {
+        if w.end_agent(&current).await.is_ok() {
             bots::desk::replaced_session(w, &candidate.bot);
         }
     }

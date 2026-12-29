@@ -909,6 +909,21 @@ pub(crate) async fn send_completion(
     let crate::person_profile::Prompt { text: prompt, shown } =
         crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
     Wait::Background { queued: false }.before_write(w, agent)?;
+    if agent.is_holder() {
+        // A reviewed role is checked by Core when it types.
+        if reviewed.is_some() {
+            return Err(Failure::Input(crate::bot_agent_settings::ROLE_UNAVAILABLE));
+        }
+        // Core cannot type into it. Without a structured transport nothing is sent.
+        let direct = crate::dispatch::structured::route(&w.history, agent, Some(record))?
+            .ok_or(Failure::Input(crate::HOLDER_UNSTRUCTURED))?;
+        let sent = direct.submit(agent, &prompt, Some("idle")).await?;
+        shown.delivered(&w.history);
+        if let Some(waiting) = waiting {
+            let _ = mark(&w.history, waiting.launch, "delivered_ms");
+        }
+        return Ok(sent.delivery);
+    }
     let probe = crate::antigravity_agent::Dispatch::begin(&w.history, agent, Some(record), &prompt);
     let mut delivery = if let Some(role) = reviewed {
         w.core.send_reviewed(&role, agent, &prompt, Some("idle")).await?

@@ -1068,17 +1068,22 @@ pub(crate) async fn end_session_stuck_without_auto(w: &Workspace, bot: &str) {
     let Some(bot) = w.history.db().ok().and_then(|db| bots::one(&db, bot).ok().flatten()) else {
         return;
     };
-    let (Ok(hello), Ok(mut agents)) = (w.core.identify().await, w.core.agents().await) else {
+    let Ok(bots::desk::Sessions { core_id, mut agents, .. }) = bots::desk::sessions_of(w, &bot).await else {
         return;
     };
-    let Some(index) = bots::desk::agent_of(&w.history, &hello.core.id, &agents, &bot) else {
+    let Some(index) = bots::desk::agent_of(&w.history, &core_id, &agents, &bot) else {
         return;
     };
     let agent = agents.swap_remove(index);
-    let at_prompt = agent
-        .status
-        .as_ref()
-        .is_some_and(|status| status.state == "blocked" && status.kind.as_deref() == Some("permission"));
+    let at_prompt = if agent.is_holder() {
+        // It has no screen to report a prompt from. Its permission prompts are the open approvals.
+        agent.launch_key().is_some_and(|key| w.approvals.waits_on(key).unwrap_or(false))
+    } else {
+        agent
+            .status
+            .as_ref()
+            .is_some_and(|status| status.state == "blocked" && status.kind.as_deref() == Some("permission"))
+    };
     let without_auto = agent.launch_key().is_some_and(|key| {
         w.history.db().ok().is_some_and(|db| {
             db.query_row("SELECT launch_auto FROM journal WHERE launch_key=?1", [key], |row| {
@@ -1089,7 +1094,7 @@ pub(crate) async fn end_session_stuck_without_auto(w: &Workspace, bot: &str) {
                 == Some(false)
         })
     });
-    if at_prompt && without_auto && w.core.end(&agent).await.is_ok() {
+    if at_prompt && without_auto && w.end_agent(&agent).await.is_ok() {
         // SwarmHub ended it, not the person: its open hand-offs are given back on its next turn.
         bots::ended_at_prompt(w, &agent);
     }
