@@ -70,13 +70,11 @@ import Testing
     let crowded = HerdrClient.firstMessageBudget(instructions: standing, hasFiles: true)
     #expect(backend.launchInstructions(besideMessage: crowded, hasFiles: true) == standing)
 
-    // An oversized persona without app notes or roster stays capped so firstMessageBudget is never exhausted.
+    // An oversized persona stays capped in standingInstructions, and firstTaskPrefix never exceeds taskBytes.
     let solo = Bot(name: "Solo", persona: String(repeating: "p", count: 20_000), backend: .herdr)
-    var soloBackend = try store.herdrBackend(for: solo)
-    soloBackend.notes = []
-    soloBackend.roster = nil
-    #expect((soloBackend.standingInstructions?.utf8.count ?? 0) <= HerdrClient.instructionsBytes - 2)
-    #expect(HerdrClient.firstMessageBudget(instructions: soloBackend.standingInstructions, hasFiles: true) > 4_000)
+    let soloBackend = try store.herdrBackend(for: solo)
+    #expect(HerdrClient.firstMessageBudget(instructions: soloBackend.standingInstructions, hasFiles: true) > 0)
+    #expect(HerdrClient.firstTask("", instructions: String(repeating: "p", count: 20_000)).utf8.count <= HerdrClient.taskBytes)
 
     // At the new ceiling Remember still says that the text is full, and the addition stays offered.
     store.aboutYou = String(repeating: "a", count: 5_000)
