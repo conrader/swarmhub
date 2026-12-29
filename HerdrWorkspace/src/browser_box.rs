@@ -3996,6 +3996,11 @@ exec python3 -S '{fixture}' "$@"
         f.boxes.stop(&f.data(), "ana", false).await.unwrap();
         f.boxes.ensure(&f.data(), "ana").await.unwrap();
         assert_eq!(f.log().iter().filter(|l| l.starts_with("volume create ")).count(), 2);
+        // The door made anew has its limits again.
+        let door = format!("create --name {} ", f.owner("ana").door_name());
+        let doors: Vec<String> = f.log().into_iter().filter(|l| l.starts_with(&door)).collect();
+        assert_eq!(doors.len(), 2);
+        assert!(doors.iter().all(|l| l.contains(" --memory 256m --cpus 0.5 ")), "{doors:#?}");
         assert!(f.present("volume", &f.owner("ana").volume_name()));
         assert!(f.present("volume", &f.owner("ana").files_volume_name()));
     }

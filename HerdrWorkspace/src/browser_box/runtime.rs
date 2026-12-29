@@ -1,5 +1,5 @@
 //! Container runtime adapters. The argv builders are pure; `exec` runs one of them.
-use super::{Secrets, docker_transport::{Ping, Transport, ping}};
+use super::{Secrets, docker_transport::{Ping, Steps, Transport, daemon_info, ping}};
 pub(super) use resources::{CHROME_SESSION, FIRST_ENABLE, first_enable_intent, prepare_first_enable, workspace_marker};
 #[cfg(test)]
 pub(super) use resources::{ID_FILE, initialize_workspace};
@@ -95,9 +95,19 @@ impl DockerSelection {
         self.host.strip_prefix("unix://").map(Path::new)
     }
 
-    /// One try, without a word in the log: callers ask while the daemon is expected to be down.
+    /// The socket that probes ask directly. The endpoints of test fixtures sit right under `/`, where no test can
+    /// listen; there the fake Docker CLI answers.
+    fn probe_socket(&self) -> Option<&Path> {
+        self.socket().filter(|path| !cfg!(test) || path.parent() != Some(Path::new("/")))
+    }
+
+    /// One try, without a word in the log: callers ask while the daemon is expected to be down. It has the patience
+    /// of a whole info probe, because a "no" makes `own_docker::start` stop the VM by force.
     pub(super) async fn answers(&self) -> bool {
-        docker_identity_once(self, PROBE_LIMITS.info).await.is_ok()
+        match self.probe_socket() {
+            Some(socket) => ping(socket, PROBE_LIMITS.info).await == Ping::Answered,
+            None => docker_identity_once(self, PROBE_LIMITS.info, &mut Steps::default()).await.is_ok(),
+        }
     }
 
     pub(super) fn description(&self) -> String {
@@ -191,6 +201,10 @@ const PROBE_ATTEMPTS: u32 = 2;
 const SLOW_PROBE: Duration = Duration::from_secs(3);
 /// A timer that fires this much too late means that this process itself did not run.
 const LATE_TIMER: Duration = Duration::from_secs(2);
+/// The limit for the commands that only ask or change something small.
+const QUICK_COMMAND: Duration = Duration::from_secs(30);
+/// How often a timer checks beside a probe that this process still runs on time.
+const TICK: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy)]
 struct ProbeLimits {
@@ -207,7 +221,17 @@ const BOX_CPUS: f64 = 1.5;
 const BOX_CPUS_ENV: &str = "SWARMHUB_BROWSER_CPUS";
 const BOX_CPUS_BOUNDS: std::ops::RangeInclusive<f64> = 0.5..=4.0;
 
+/// The door only passes bytes on: it was seen at about 22 MiB and 1% of a CPU.
+const DOOR_CPUS: f64 = 0.5;
+const DOOR_MEMORY: &str = "256m";
+
 /// The value for `--cpus`; never more than the daemon has, which Docker refuses.
+fn cpus_within(ncpu: Option<u32>, wanted: f64) -> String {
+    let most = ncpu.filter(|&count| count > 0).map_or(wanted, f64::from);
+    // Docker takes at most nine decimals.
+    ((wanted.min(most) * 100.0).round() / 100.0).to_string()
+}
+
 fn box_cpus(ncpu: Option<u32>, asked: Option<&str>) -> String {
     let default_cpus = match ncpu.filter(|&count| count > 0) {
         Some(count) if count >= 3 => (f64::from(count) - 0.5).min(*BOX_CPUS_BOUNDS.end()),
@@ -217,9 +241,7 @@ fn box_cpus(ncpu: Option<u32>, asked: Option<&str>) -> String {
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|cpus| BOX_CPUS_BOUNDS.contains(cpus))
         .unwrap_or(default_cpus);
-    let most = ncpu.filter(|&count| count > 0).map_or(*BOX_CPUS_BOUNDS.end(), f64::from);
-    // Docker takes at most nine decimals.
-    ((wanted.min(most) * 100.0).round() / 100.0).to_string()
+    cpus_within(ncpu, wanted)
 }
 
 /// Spawns the command, retrying briefly while the program file is busy (ETXTBSY). Linux refuses to
@@ -273,6 +295,10 @@ enum ProbeError {
     Wait,
     TimedOut,
     UnsuccessfulExit,
+    /// The daemon's socket could not be reached, or was closed without an answer.
+    Unreachable,
+    /// The daemon answered with an HTTP error.
+    Refused,
     MalformedOutput,
 }
 
@@ -309,6 +335,8 @@ impl DockerProbeError {
             }
             ProbeError::TimedOut => "timed out",
             ProbeError::UnsuccessfulExit => "exited unsuccessfully",
+            ProbeError::Unreachable => "could not reach the daemon's socket",
+            ProbeError::Refused => "got an error from the daemon",
             ProbeError::MalformedOutput => {
                 return match self {
                     Self::Context(_) => format!("{operation} returned invalid context or endpoint data. {guidance}"),
@@ -321,14 +349,64 @@ impl DockerProbeError {
     }
 }
 
-/// Runs a short read-only query. The child is killed when the timeout drops it.
+/// How long a probe or command took, how late this process's own timers were meanwhile, and its steps.
+struct Wait {
+    took: Duration,
+    late: Duration,
+    steps: String,
+}
+
+impl Wait {
+    /// Whether this process itself did not run for a good part of the time.
+    fn held_up(&self) -> bool {
+        self.late >= LATE_TIMER || self.late * 2 >= self.took
+    }
+
+    fn line(&self, what: &str, outcome: &str) -> String {
+        format!(
+            "{what} {outcome} after {} ms ({}; timers up to {} ms late). Likely {}.",
+            self.took.as_millis(),
+            self.steps,
+            self.late.as_millis(),
+            if self.held_up() { HOST_STALL } else { "runtime stall: this process ran on time and waited for the container runtime" },
+        )
+    }
+}
+
+const HOST_STALL: &str = "host stall: this process was held up too, as under swap paging or CPU starvation";
+
+/// Runs `work` with a timer beside it. Also gives how late that timer fired at worst: a runtime that stands still
+/// leaves it on time, a host that does not let this process run does not.
+async fn with_lateness<T>(work: impl Future<Output = T>) -> (T, Duration) {
+    let mut work = std::pin::pin!(work);
+    let mut worst = Duration::ZERO;
+    loop {
+        let due = Instant::now() + TICK;
+        tokio::select! {
+            biased;
+            out = &mut work => return (out, worst.max(due.elapsed())),
+            () = tokio::time::sleep(TICK) => worst = worst.max(due.elapsed()),
+        }
+    }
+}
+
+/// Runs a short read-only query and logs a slow one. The child is killed when the timeout drops it.
 async fn output_of(
     program: &Path,
     args: &[&str],
     target: Option<&DockerTarget>,
     config: Option<&Path>,
 ) -> Result<Vec<u8>, (ProbeError, String)> {
-    output_within(program, args, target, config, PROBE_LIMITS.info).await
+    let mut steps = Steps::default();
+    let started = Instant::now();
+    let (out, late) = with_lateness(output_within(program, args, target, config, PROBE_LIMITS.info, &mut steps)).await;
+    let wait = Wait { took: started.elapsed(), late, steps: steps.text() };
+    let timed_out = matches!(out, Err((ProbeError::TimedOut, _)));
+    if timed_out || wait.took >= SLOW_PROBE {
+        let what = format!("Container runtime `{}` query", args.first().unwrap_or(&""));
+        eprintln!("{}", wait.line(&what, if timed_out { "timed out" } else { "ended" }));
+    }
+    out
 }
 
 async fn output_within(
@@ -337,6 +415,7 @@ async fn output_within(
     target: Option<&DockerTarget>,
     config: Option<&Path>,
     limit: Duration,
+    steps: &mut Steps,
 ) -> Result<Vec<u8>, (ProbeError, String)> {
     let mut command = tokio::process::Command::new(program);
     command.env_remove(crate::TOKEN_ENV);
@@ -352,13 +431,16 @@ async fn output_within(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    steps.begin("spawn");
     let child = spawn_retrying(command)
         .await
         .map_err(|_| (ProbeError::Spawn, String::new()))?;
+    steps.begin("command");
     let out = tokio::time::timeout(limit, child.wait_with_output())
         .await
         .map_err(|_| (ProbeError::TimedOut, String::new()))?
         .map_err(|_| (ProbeError::Wait, String::new()))?;
+    steps.end();
     if !out.status.success() {
         return Err((
             ProbeError::UnsuccessfulExit,
@@ -488,14 +570,18 @@ async fn docker_identity_within(selection: &DockerSelection, limits: ProbeLimits
     let mut attempt = 1;
     loop {
         let started = Instant::now();
-        let answer = docker_identity_once(selection, limits.info).await;
-        let took = started.elapsed();
+        let mut steps = Steps::default();
+        let (answer, late) = with_lateness(docker_identity_once(selection, limits.info, &mut steps)).await;
+        let wait = Wait { took: started.elapsed(), late, steps: steps.text() };
         if !matches!(answer, Err((DockerProbeError::Info(ProbeError::TimedOut), _))) {
-            if attempt > 1 || took >= SLOW_PROBE {
+            let outcome = if answer.is_ok() { "answered" } else { "failed" };
+            if wait.took >= SLOW_PROBE {
+                let what = format!("Docker daemon info probe (attempt {attempt}/{PROBE_ATTEMPTS})");
+                eprintln!("{}", wait.line(&what, outcome));
+            } else if attempt > 1 {
                 eprintln!(
-                    "Docker daemon info probe {} after {} ms (attempt {attempt}/{PROBE_ATTEMPTS}).",
-                    if answer.is_ok() { "answered" } else { "failed" },
-                    took.as_millis(),
+                    "Docker daemon info probe {outcome} after {} ms (attempt {attempt}/{PROBE_ATTEMPTS}).",
+                    wait.took.as_millis(),
                 );
             }
             return answer;
@@ -507,7 +593,7 @@ async fn docker_identity_within(selection: &DockerSelection, limits: ProbeLimits
         };
         // Without a local socket file there is no local daemon to wait for.
         let again = attempt < PROBE_ATTEMPTS && pinged != Some(Ping::Unreachable(std::io::ErrorKind::NotFound));
-        eprintln!("{}", timeout_line(attempt, took, limits, pinged, asked.elapsed(), again));
+        eprintln!("{}", timeout_line(attempt, &wait, limits, pinged, asked.elapsed(), again));
         if !again {
             return answer;
         }
@@ -518,7 +604,7 @@ async fn docker_identity_within(selection: &DockerSelection, limits: ProbeLimits
 /// The log line for a timed-out info probe: how long it took, and which part stood still.
 fn timeout_line(
     attempt: u32,
-    took: Duration,
+    wait: &Wait,
     limits: ProbeLimits,
     pinged: Option<Ping>,
     ping_took: Duration,
@@ -531,31 +617,82 @@ fn timeout_line(
         Some(Ping::Unreachable(why)) => format!("its socket could not be reached ({why}, {ping_ms} ms)"),
         None => "no local Unix socket probe available (remote/non-socket Docker host)".to_string(),
     };
-    let stalled = if took >= limits.info + LATE_TIMER || (pinged.is_some() && ping_took >= limits.ping + LATE_TIMER) {
-        "host stall: this process was held up too, as under swap paging or CPU starvation"
+    let stalled = if wait.took >= limits.info + LATE_TIMER
+        || wait.held_up()
+        || (pinged.is_some() && ping_took >= limits.ping + LATE_TIMER)
+    {
+        HOST_STALL
     } else {
         match pinged {
-            Some(Ping::Answered) => "runtime stall: the daemon is up, but the Docker CLI or the daemon's info call stood still",
+            Some(Ping::Answered) => "runtime stall: the daemon is up, but its info call stood still",
             Some(Ping::Silent) => "daemon stall: dockerd or its VM does not answer",
             Some(Ping::Unreachable(_)) => "daemon down: nothing accepts connections on the socket",
             None => "remote or runtime stall: Docker CLI timed out against a non-socket host",
         }
     };
     format!(
-        "Docker daemon info probe timed out after {} ms (attempt {attempt}/{PROBE_ATTEMPTS}, limit {} ms); {socket}. Likely {stalled}. {}",
-        took.as_millis(),
+        "Docker daemon info probe timed out after {} ms (attempt {attempt}/{PROBE_ATTEMPTS}, limit {} ms; {}; timers up to {} ms late); {socket}. Likely {stalled}. {}",
+        wait.took.as_millis(),
         limits.info.as_millis(),
+        wait.steps,
+        wait.late.as_millis(),
         if again { "Trying once more." } else { "Giving up." },
     )
 }
 
-async fn docker_identity_once(selection: &DockerSelection, limit: Duration) -> Identity {
+/// Asks the daemon's own socket. The Docker CLI takes a process and several connections for the same answer, and
+/// stood still on hosts where the daemon did not.
+async fn docker_identity_once(selection: &DockerSelection, limit: Duration, steps: &mut Steps) -> Identity {
+    let (id, options, ncpu) = match selection.probe_socket() {
+        Some(socket) => {
+            let (info, _) = tokio::time::timeout(limit, daemon_info(socket, steps))
+                .await
+                .map_err(|_| (DockerProbeError::Info(ProbeError::TimedOut), ProbeIssue::Unavailable))?
+                .map_err(|why| info_error(&selection.host, why.kind()))?;
+            let ncpu = info.ncpu();
+            (info.id, info.security_options, ncpu)
+        }
+        None => cli_info(selection, limit, steps).await?,
+    };
+    if !valid_id(&id) {
+        return Err((DockerProbeError::Info(ProbeError::MalformedOutput), ProbeIssue::Unavailable));
+    }
+    let (rootless, fingerprint) = identity(selection, &id, &options);
+    Ok((rootless, fingerprint, ncpu))
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// What a failed `daemon_info` means for the person.
+fn info_error(host: &str, why: std::io::ErrorKind) -> (DockerProbeError, ProbeIssue) {
+    use std::io::ErrorKind;
+    let host = host.to_owned();
+    let (error, issue) = match why {
+        ErrorKind::InvalidData => (ProbeError::MalformedOutput, ProbeIssue::Unavailable),
+        ErrorKind::Other => (ProbeError::Refused, ProbeIssue::Unavailable),
+        ErrorKind::PermissionDenied => {
+            (ProbeError::Unreachable, ProbeIssue::PermissionDenied { host, user: current_user() })
+        }
+        _ => (ProbeError::Unreachable, ProbeIssue::DaemonNotRunning { host }),
+    };
+    (DockerProbeError::Info(error), issue)
+}
+
+/// `docker info` through the CLI, for a host that is not a Unix socket.
+async fn cli_info(
+    selection: &DockerSelection,
+    limit: Duration,
+    steps: &mut Steps,
+) -> Result<(String, Vec<String>, Option<u32>), (DockerProbeError, ProbeIssue)> {
     let info = output_within(
         &selection.program,
         &["info", "--format", "{{.ID}}{{println}}{{json .SecurityOptions}}{{println}}{{.NCPU}}"],
         Some(&DockerTarget::Host(selection.host.clone())),
         Some(&selection.config),
         limit,
+        steps,
     )
     .await
     .map_err(|(err, stderr)| {
@@ -569,12 +706,8 @@ async fn docker_identity_once(selection: &DockerSelection, limit: Duration) -> I
     let info = std::str::from_utf8(&info).map_err(|_| bad_info())?;
     let (id, details) = info.trim().split_once('\n').ok_or_else(bad_info)?;
     let (options, ncpu) = details.split_once('\n').unwrap_or((details, ""));
-    if id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(bad_info());
-    }
-    let options: Vec<String> = serde_json::from_str(options).map_err(|_| bad_info())?;
-    let (rootless, fingerprint) = identity(selection, id, &options);
-    Ok((rootless, fingerprint, ncpu.trim().parse().ok()))
+    let options = serde_json::from_str(options).map_err(|_| bad_info())?;
+    Ok((id.into(), options, ncpu.trim().parse().ok()))
 }
 
 fn identity(selection: &DockerSelection, id: &str, options: &[String]) -> (bool, String) {
@@ -816,6 +949,10 @@ impl Runtime {
         args.extend(os(&[
             "--network",
             self.default_network(),
+            "--memory",
+            DOOR_MEMORY,
+            "--cpus",
+            &cpus_within(self.docker_ncpu, DOOR_CPUS),
             "--cap-drop",
             "ALL",
             "--security-opt",
@@ -1094,7 +1231,7 @@ impl Runtime {
             let binding = selection.clone();
             let rootless = self.rootless;
             let transport = Transport::start(path.into(), move |id, options| {
-                if id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                if !valid_id(id) {
                     return false;
                 }
                 let (observed_mode, observed) = identity(&binding, id, options);
@@ -1137,7 +1274,7 @@ impl Runtime {
             "run" => 120,
             "stop" | "rm" => 180,
             "network" | "volume" if args.get(1).is_some_and(|a| a != "inspect") => 120,
-            _ => 30,
+            _ => QUICK_COMMAND.as_secs(),
         });
         self.verify_binding().await?;
         let (mut command, _transport) = self.command(env, seen)?;
@@ -1147,9 +1284,13 @@ impl Runtime {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        let started = Instant::now();
+        let mut steps = Steps::default();
+        steps.begin("spawn");
         let mut child = spawn_retrying(command).await.map_err(|e| e.to_string())?;
+        steps.begin("command");
         let stdin = child.stdin.take();
-        let out = tokio::time::timeout(limit, async {
+        let (out, late) = with_lateness(tokio::time::timeout(limit, async {
             let write_fut = async {
                 if let (Some(input), Some(mut stdin)) = (input, stdin) {
                     use tokio::io::AsyncWriteExt;
@@ -1169,10 +1310,20 @@ impl Runtime {
                 write_res?;
             }
             Ok::<_, std::io::Error>(out)
-        })
-        .await
-        .map_err(|_| format!("Docker command timed out after {} seconds.", limit.as_secs()))?
-        .map_err(|e| e.to_string())?;
+        }))
+        .await;
+        if out.is_ok() {
+            steps.end();
+        }
+        let wait = Wait { took: started.elapsed(), late, steps: steps.text() };
+        // Only the quick queries are expected to end within `SLOW_PROBE`.
+        if out.is_err() || limit <= QUICK_COMMAND && wait.took >= SLOW_PROBE {
+            let what = format!("Container runtime `{action}` command");
+            eprintln!("{}", wait.line(&what, if out.is_err() { "timed out" } else { "ended" }));
+        }
+        let out = out
+            .map_err(|_| format!("Docker command timed out after {} seconds.", limit.as_secs()))?
+            .map_err(|e| e.to_string())?;
         if out.status.success() {
             return Ok(out.stdout);
         }
@@ -1427,6 +1578,7 @@ mod tests {
         assert!(has_pair(&a, "-p", "127.0.0.1::7000"));
         assert_eq!(a.iter().filter(|x| *x == "-p").count(), 1);
         assert!(has_pair(&a, "--network", "bridge"));
+        assert!(has_pair(&a, "--memory", "256m"));
         assert!(has_pair(&a, "-e", "SWARMHUB_BOX_HOST=box"));
         assert!(!a.iter().any(|x| x.starts_with("SWARMHUB_DENY_ADDRESSES")));
         assert!(!a.iter().any(|x| x.starts_with("SWARMHUB_ALLOW_LAN_ENDPOINTS")));
@@ -1438,6 +1590,22 @@ mod tests {
                 "/opt/swarmhub/door.mjs".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn the_door_has_a_small_cpu_limit_on_every_daemon() {
+        for ncpu in [None, Some(0), Some(1), Some(2), Some(16)] {
+            // The override is for the box alone.
+            let runtime = Runtime { docker_ncpu: ncpu, box_cpus_override: Some("4".into()), ..rt(Kind::Docker) };
+            let args = strs(&runtime.create_door(&owner(), IMG, &[], ""));
+            assert!(has_pair(&args, "--cpus", "0.5"), "{ncpu:?}: {args:?}");
+            let image = args.iter().position(|arg| arg == IMG).unwrap();
+            for flag in ["--cpus", "--memory"] {
+                assert_eq!(args.iter().filter(|arg| *arg == flag).count(), 1, "{flag}");
+                assert!(args.iter().position(|arg| arg == flag).unwrap() < image, "{flag}");
+            }
+        }
+        assert_eq!(cpus_within(Some(1), 1.5), "1");
     }
 
     #[test]
@@ -1822,95 +1990,179 @@ esac"#,
         .expect("timed-out Docker probe child was still present");
     }
 
-    /// A daemon socket that gives every connection this answer; an empty one never answers.
-    fn daemon_socket(path: &Path, answer: &'static str) -> tokio::task::JoinHandle<()> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::UnixListener::bind(path).unwrap();
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut request = [0; 256];
-                let count = stream.read(&mut request).await.unwrap();
-                assert!(request[..count].starts_with(b"GET /_ping HTTP/1.1\r\n"));
-                if !answer.is_empty() {
-                    stream.write_all(answer.as_bytes()).await.unwrap();
+    const HEALTHY: &str = "HTTP/1.1 200 OK\r\n\r\nOK";
+
+    fn info_answer(body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    /// A daemon on `<dir>/d.sock`. `answer` gets the path that is asked for and how often it was asked for before;
+    /// an empty answer never comes.
+    struct Daemon {
+        task: tokio::task::JoinHandle<()>,
+        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Daemon {
+        fn start(dir: &Path, answer: impl Fn(&str, usize) -> String + Send + 'static) -> Daemon {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::UnixListener::bind(dir.join("d.sock")).unwrap();
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let log = asked.clone();
+            let task = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut request = [0; 256];
+                    let count = stream.read(&mut request).await.unwrap();
+                    let request = String::from_utf8_lossy(&request[..count]).into_owned();
+                    let path = request.strip_prefix("GET ").unwrap().split(' ').next().unwrap().to_string();
+                    let before = {
+                        let mut log = log.lock().unwrap();
+                        let before = log.iter().filter(|asked| **asked == path).count();
+                        log.push(path.clone());
+                        before
+                    };
+                    let reply = answer(&path, before);
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    held.push(stream);
                 }
-                held.push(stream);
-            }
-        })
+            });
+            Daemon { task, asked }
+        }
+
+        fn asked(&self, path: &str) -> usize {
+            self.asked.lock().unwrap().iter().filter(|asked| *asked == path).count()
+        }
     }
 
-    /// `docker info` hangs until it was asked `hangs` times; each call adds a line to `calls`.
-    fn hanging_docker(dir: &Path, hangs: u32) -> DockerSelection {
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// Its Docker CLI does not exist: a probe that needs one fails.
+    fn socket_selection(dir: &Path) -> DockerSelection {
+        DockerSelection::own("/nonexistent/docker".into(), dir.join("config"), &dir.join("d.sock"))
+    }
+
+    const SHORT: ProbeLimits = ProbeLimits { info: Duration::from_secs(1), ping: Duration::from_millis(300) };
+
+    #[tokio::test]
+    async fn the_identity_comes_from_the_daemons_socket_without_the_cli() {
+        for (options, rootless) in [(r#"["name=seccomp","name=rootless"]"#, true), (r#"["name=seccomp"]"#, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let selection = socket_selection(dir.path());
+            let body = format!(r#"{{"ID":"fixture","SecurityOptions":{options},"NCPU":8}}"#);
+            let daemon = Daemon::start(dir.path(), move |_, _| info_answer(&body));
+            let expected = daemon_fingerprint("default", &selection.host, "fixture", rootless);
+            assert_eq!(docker_identity(&selection).await.unwrap(), (rootless, expected, Some(8)));
+            assert_eq!((daemon.asked("/info"), daemon.asked("/_ping")), (1, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unusable_info_answer_gives_no_identity_and_is_not_retried() {
+        for (answer, error) in [
+            (info_answer(r#"{"ID":"","SecurityOptions":[]}"#), ProbeError::MalformedOutput),
+            (info_answer(r#"{"ID":"a b","SecurityOptions":[]}"#), ProbeError::MalformedOutput),
+            (info_answer(r#"{"ID":"fixture","SecurityOptions":null}"#), ProbeError::MalformedOutput),
+            ("HTTP/1.1 500 Internal Server Error\r\n\r\n".into(), ProbeError::Refused),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let daemon = Daemon::start(dir.path(), move |_, _| answer.clone());
+            let why = docker_identity_within(&socket_selection(dir.path()), SHORT).await.unwrap_err();
+            assert_eq!(why, (DockerProbeError::Info(error), ProbeIssue::Unavailable));
+            assert_eq!(daemon.asked("/info"), 1);
+        }
+    }
+
+    #[test]
+    fn a_failed_socket_probe_says_what_the_person_can_do() {
+        use std::io::ErrorKind;
+        let host = "unix:///var/run/docker.sock";
+        for kind in [ErrorKind::NotFound, ErrorKind::ConnectionRefused, ErrorKind::ConnectionReset, ErrorKind::UnexpectedEof] {
+            let (error, issue) = info_error(host, kind);
+            assert_eq!(error, DockerProbeError::Info(ProbeError::Unreachable));
+            assert_eq!(issue, ProbeIssue::DaemonNotRunning { host: host.into() }, "{kind}");
+            // `daemon_unavailable` recognises an outage by these words.
+            assert!(error.message().starts_with("Docker daemon info probe could not reach the daemon's socket."));
+        }
+        assert!(matches!(info_error(host, ErrorKind::PermissionDenied).1, ProbeIssue::PermissionDenied { .. }));
+    }
+
+    #[tokio::test]
+    async fn liveness_is_a_ping_on_the_socket() {
+        for (answer, up) in [(HEALTHY, true), ("HTTP/1.1 500 Internal Server Error\r\n\r\n", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let daemon = Daemon::start(dir.path(), move |_, _| answer.into());
+            assert_eq!(socket_selection(dir.path()).answers().await, up, "{answer:?}");
+            assert_eq!((daemon.asked("/_ping"), daemon.asked("/info")), (1, 0));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!socket_selection(dir.path()).answers().await);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_is_no_unix_socket_is_asked_through_the_cli() {
+        let dir = tempfile::tempdir().unwrap();
         let program = script(
-            dir,
+            dir.path(),
             "docker",
-            &format!(
-                "calls=\"$(dirname \"$0\")/calls\"\necho x >> \"$calls\"\n[ \"$(wc -l < \"$calls\")\" -gt {hangs} ] || exec sleep 600\nprintf 'fixture\\n[\"name=rootless\"]\\n2\\n'"
-            ),
+            "[ \"$1 $DOCKER_HOST\" = 'info tcp://fixture:2375' ] || exit 1\nprintf 'fixture\\n[\"name=rootless\"]\\n2\\n'",
         );
-        DockerSelection::own(program, dir.join("config"), &dir.join("d.sock"))
+        let host = "tcp://fixture:2375".to_string();
+        let selection = DockerSelection { program, config: dir.path().join("config"), context: "default".into(), host };
+        let expected = daemon_fingerprint("default", &selection.host, "fixture", true);
+        assert_eq!(docker_identity(&selection).await.unwrap(), (true, expected, Some(2)));
+        assert!(selection.answers().await);
     }
-
-    fn calls(dir: &Path) -> usize {
-        std::fs::read_to_string(dir.join("calls")).unwrap().lines().count()
-    }
-
-    const SHORT: ProbeLimits = ProbeLimits { info: Duration::from_secs(3), ping: Duration::from_millis(300) };
 
     #[tokio::test]
     async fn a_timed_out_info_probe_is_tried_once_more() {
-        for answer in ["HTTP/1.1 200 OK\r\n\r\nOK", ""] {
+        for pinged in [HEALTHY, ""] {
             let dir = tempfile::tempdir().unwrap();
-            let selection = hanging_docker(dir.path(), 1);
-            let daemon = daemon_socket(&dir.path().join("d.sock"), answer);
-            let (rootless, _, ncpu) = docker_identity_within(&selection, SHORT).await.unwrap();
+            let daemon = Daemon::start(dir.path(), move |path, before| match (path, before) {
+                ("/_ping", _) => pinged.into(),
+                (_, 0) => String::new(),
+                _ => info_answer(r#"{"ID":"fixture","SecurityOptions":["name=rootless"],"NCPU":2}"#),
+            });
+            let (rootless, _, ncpu) = docker_identity_within(&socket_selection(dir.path()), SHORT).await.unwrap();
             assert!(rootless);
             assert_eq!(ncpu, Some(2));
-            assert_eq!(calls(dir.path()), 2);
-            daemon.abort();
+            assert_eq!((daemon.asked("/info"), daemon.asked("/_ping")), (2, 1));
         }
     }
 
     #[tokio::test]
     async fn a_ping_never_stands_in_for_the_daemon_identity() {
         let dir = tempfile::tempdir().unwrap();
-        let selection = hanging_docker(dir.path(), 9);
-        let daemon = daemon_socket(&dir.path().join("d.sock"), "HTTP/1.1 200 OK\r\n\r\nOK");
-        let (error, _) = docker_identity_within(&selection, SHORT).await.unwrap_err();
+        let daemon = Daemon::start(dir.path(), |path, _| if path == "/_ping" { HEALTHY.into() } else { String::new() });
+        let (error, _) = docker_identity_within(&socket_selection(dir.path()), SHORT).await.unwrap_err();
         assert_eq!(error, DockerProbeError::Info(ProbeError::TimedOut));
-        assert_eq!(calls(dir.path()), PROBE_ATTEMPTS as usize);
-        daemon.abort();
+        assert_eq!(daemon.asked("/info"), PROBE_ATTEMPTS as usize);
     }
 
     #[tokio::test]
-    async fn a_missing_socket_or_another_failure_is_not_retried() {
+    async fn a_missing_socket_is_a_daemon_that_is_not_running() {
         let dir = tempfile::tempdir().unwrap();
-        let selection = hanging_docker(dir.path(), 9);
-        assert!(docker_identity_within(&selection, SHORT).await.is_err());
-        assert_eq!(calls(dir.path()), 1);
-
-        let dir = tempfile::tempdir().unwrap();
-        let program = script(dir.path(), "docker", "echo x >> \"$(dirname \"$0\")/calls\"\nexit 1");
-        let selection = DockerSelection::own(program, dir.path().join("config"), &dir.path().join("d.sock"));
-        let (error, _) = docker_identity_within(&selection, SHORT).await.unwrap_err();
-        assert_eq!(error, DockerProbeError::Info(ProbeError::UnsuccessfulExit));
-        assert_eq!(calls(dir.path()), 1);
+        let selection = socket_selection(dir.path());
+        let (error, issue) = docker_identity_within(&selection, SHORT).await.unwrap_err();
+        assert_eq!(error, DockerProbeError::Info(ProbeError::Unreachable));
+        assert_eq!(issue, ProbeIssue::DaemonNotRunning { host: selection.host });
     }
 
     #[tokio::test]
     async fn ping_tells_an_answer_from_silence_and_from_no_daemon() {
         let limit = Duration::from_millis(300);
         for (answer, expected) in [
-            ("HTTP/1.1 200 OK\r\n\r\nOK", Ping::Answered),
+            (HEALTHY, Ping::Answered),
             ("HTTP/1.1 500 Internal Server Error\r\n\r\n", Ping::Silent),
             ("", Ping::Silent),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("d.sock");
-            let daemon = daemon_socket(&socket, answer);
-            assert_eq!(ping(&socket, limit).await, expected, "{answer:?}");
-            daemon.abort();
+            let _daemon = Daemon::start(dir.path(), move |_, _| answer.into());
+            assert_eq!(ping(&dir.path().join("d.sock"), limit).await, expected, "{answer:?}");
         }
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
@@ -1919,31 +2171,63 @@ esac"#,
         );
     }
 
+    fn wait(took: u64, late: u64) -> Wait {
+        Wait {
+            took: Duration::from_millis(took),
+            late: Duration::from_millis(late),
+            steps: "connect 1 ms, answer 9 ms (unfinished)".into(),
+        }
+    }
+
     #[test]
     fn a_timeout_line_has_the_milliseconds_and_the_part_that_stalled() {
         let ms = Duration::from_millis;
         let refused = Ping::Unreachable(std::io::ErrorKind::ConnectionRefused);
-        for (took, pinged, ping_took, stalled) in [
-            (10_004, Some(Ping::Answered), 6, "Likely runtime stall:"),
-            (10_004, Some(Ping::Silent), 2_001, "Likely daemon stall:"),
-            (10_004, Some(refused), 1, "Likely daemon down:"),
+        for (took, late, pinged, ping_took, stalled) in [
+            (10_004, 3, Some(Ping::Answered), 6, "Likely runtime stall:"),
+            (10_004, 3, Some(Ping::Silent), 2_001, "Likely daemon stall:"),
+            (10_004, 3, Some(refused), 1, "Likely daemon down:"),
             // A late timer is the host's doing, whatever the socket says afterwards.
-            (17_250, Some(Ping::Answered), 6, "Likely host stall:"),
-            (10_004, Some(Ping::Silent), 9_000, "Likely host stall:"),
+            (17_250, 3, Some(Ping::Answered), 6, "Likely host stall:"),
+            (10_004, 4_000, Some(Ping::Answered), 6, "Likely host stall:"),
+            (10_004, 3, Some(Ping::Silent), 9_000, "Likely host stall:"),
         ] {
-            let line = timeout_line(1, ms(took), PROBE_LIMITS, pinged, ms(ping_took), true);
+            let line = timeout_line(1, &wait(took, late), PROBE_LIMITS, pinged, ms(ping_took), true);
             assert!(line.starts_with(&format!(
-                "Docker daemon info probe timed out after {took} ms (attempt 1/2, limit 10000 ms); "
+                "Docker daemon info probe timed out after {took} ms (attempt 1/2, limit 10000 ms; connect 1 ms, answer 9 ms (unfinished); timers up to {late} ms late); "
             )), "{line}");
             assert!(line.contains(&format!("{ping_took} ms")), "{line}");
             assert!(line.contains(stalled), "{line}");
             assert!(line.ends_with("Trying once more."), "{line}");
         }
-        let remote = timeout_line(1, ms(10_004), PROBE_LIMITS, None, ms(0), true);
+        let remote = timeout_line(1, &wait(10_004, 0), PROBE_LIMITS, None, ms(0), true);
         assert!(remote.contains("no local Unix socket probe available"), "{remote}");
         assert!(remote.contains("Likely remote or runtime stall:"), "{remote}");
         assert!(!remote.contains("daemon down"), "{remote}");
-        assert!(timeout_line(2, ms(10_000), PROBE_LIMITS, Some(Ping::Silent), ms(2_000), false).ends_with("Giving up."));
+        assert!(timeout_line(2, &wait(10_000, 0), PROBE_LIMITS, Some(Ping::Silent), ms(2_000), false).ends_with("Giving up."));
+    }
+
+    #[test]
+    fn a_slow_line_tells_a_host_stall_from_a_runtime_stall() {
+        assert_eq!(
+            wait(4_000, 12).line("Probe", "answered"),
+            "Probe answered after 4000 ms (connect 1 ms, answer 9 ms (unfinished); timers up to 12 ms late). Likely runtime stall: this process ran on time and waited for the container runtime."
+        );
+        // Most of a slow probe, or two seconds of a long one.
+        for (took, late) in [(3_000, 1_600), (20_000, 2_000)] {
+            assert!(wait(took, late).line("Probe", "answered").contains("Likely host stall:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_process_that_does_not_run_shows_as_late_timers() {
+        let ((), late) = with_lateness(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            // Stands for a host that gives this process no time.
+            std::thread::sleep(TICK * 3);
+        })
+        .await;
+        assert!(late >= TICK, "{late:?}");
     }
 
     #[test]

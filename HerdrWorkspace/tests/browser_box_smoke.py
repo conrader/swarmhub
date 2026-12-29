@@ -442,6 +442,8 @@ def main(hc, bridge):
                 host = obj["HostConfig"]
                 assert host["ReadonlyRootfs"] and not host["Privileged"] and "ALL" in host["CapDrop"]
                 assert not any(m["Type"] == "bind" for m in obj["Mounts"])
+            assert door_info["HostConfig"]["NanoCpus"] == 500_000_000
+            assert door_info["HostConfig"]["Memory"] == 256 * 1024 * 1024
             if image:
                 expected = docker("image", "inspect", image, "--format", "{{.Id}}").stdout.strip()
                 assert box_info["Image"] == door_info["Image"] == expected

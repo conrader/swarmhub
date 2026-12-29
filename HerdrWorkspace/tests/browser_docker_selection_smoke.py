@@ -21,6 +21,7 @@ class FakeAPI(socketserver.ThreadingUnixStreamServer):
         self.identity = identity
         self.trace = trace
         self.replace_on_ready = None
+        self.infos = 0
         super().__init__(str(path), FakeRequest)
 
 
@@ -34,9 +35,11 @@ class FakeRequest(socketserver.StreamRequestHandler):
             else:
                 return
             if (method, path) == (b"GET", b"/info"):
+                self.server.infos += 1
                 body = json.dumps({
                     "ID": self.server.identity,
                     "SecurityOptions": [],
+                    "NCPU": 2,
                 }).encode()
                 if self.server.identity == "approved":
                     self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -78,7 +81,6 @@ def smoke(candidate, home, approved, selected, replacement, api_trace):
     (home / "docker-auth").mkdir()
     (home / "docker-auth/config.json").write_text('{"auths":{"marker":"secret-fixture"}}')
     (home / "context-host").write_text(f"unix://{selected}\n")
-    (home / "daemon-id").write_text("approved\n")
     fake = tools / "docker"
     fake.write_text(r"""#!/bin/sh
 set -eu
@@ -88,11 +90,6 @@ case "$1" in
 context)
     test "$DOCKER_CONTEXT" = work && test -z "${DOCKER_HOST+x}"
     printf 'work\n%s\nfalse\n{}\n' "$(cat "$HOME/context-host")"
-    ;;
-info)
-    test "$DOCKER_HOST" = "unix://$HOME/approved.sock" && test -z "${DOCKER_CONTEXT+x}"
-    printf '%s\n' "$1" >> "$HOME/trace"
-    printf '%s\n[]\n' "$(cat "$HOME/daemon-id")"
     ;;
 image|pull|ps)
     test -z "${DOCKER_CONTEXT+x}"
@@ -180,23 +177,25 @@ esac
     assert browser(service_env, "status")["isolates"] is True
     assert browser({**service_env, "DOCKER_TLS_VERIFY": "1"}, "status")["isolates"] is True
 
-    (home / "daemon-id").write_text("replacement\n")
+    # The identity comes from the daemon's socket; the fake CLI has no `info`.
+    approved.identity = "replacement"
     mismatch = browser(service_env, "status")["isolates"]
     assert "has changed" in mismatch and "replacement" not in mismatch
     assert browser(terminal_env, "status")["isolates"] == mismatch
-    (home / "daemon-id").write_text("approved\n")
+    approved.identity = "approved"
 
-    trace = (home / "trace").read_text()
+    trace, infos = (home / "trace").read_text(), approved.infos
     (home / "context-host").write_text("unix:///retargeted.sock\n")
     refused = browser(service_env, "status")["isolates"]
     assert "context endpoint has changed" in refused and "retargeted.sock" not in refused
-    assert (home / "trace").read_text() == trace, "retargeting must be refused before info"
+    assert ((home / "trace").read_text(), approved.infos) == (trace, infos), "retargeting must be refused before info"
     assert json.loads(saved.read_text()) == settings
     # The saved socket remains usable for cleanup after the context was edited.
     disabled = browser(service_env, "disable")
     assert disabled["enabled"] is False
     assert "context endpoint has changed" in disabled["isolates"]
-    assert (home / "trace").read_text().endswith("info\ninfo\nps\n")
+    # Discovery and the binding check, then once more on the connection of `ps` itself.
+    assert (home / "trace").read_text() == trace + "ps\n" and approved.infos >= infos + 3
     assert json.loads(saved.read_text())["docker"] == settings["docker"]
 
     (home / "context-host").write_text(f"unix://{selected}\n")
