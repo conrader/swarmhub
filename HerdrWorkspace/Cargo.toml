@@ -1,6 +1,6 @@
 [package]
 name = "swarmhub-herdr"
-version = "0.2.187"
+version = "0.2.188"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"

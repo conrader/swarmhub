@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.267 (build 299)
+
+Server 0.2.188 · iOS 0.8.267 (build 34).
+
+- Dismisses Antigravity CLI 1.6.5 startup notice banners (`esc to dismiss`) automatically before typing or delivering the first task to review and coding helpers, restoring settling deadline checks and gating `WINDOW_OPEN` (#todo-7325).
+- Completes P1.3 Steps 7–9a for the upgrade-surviving session holder: persists `core_rest` hello and templates across restarts, eliminates steady-state/periodic/UI Core calls, skips Core during strict-holder bot launches and rotations with atomic `holder_launch:<key>` journal attribution, routes direct Codex and Antigravity helpers of holder-backed parents into the session holder with zero Core calls, truncates holder parent IDs in helper terminal names, and honors `SWARMHUB_AGENT_CWD` in `spawn_prepared` (#todo-2521).
+
 ## 0.8.266 (build 298)
 
 Server 0.2.187 · iOS 0.8.266 (build 33).
