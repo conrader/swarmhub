@@ -54,17 +54,17 @@ impl Workspace {
 
     /// The running session of a launch. A launch in the holder is looked for there alone.
     pub(crate) async fn launched_session(&self, key: &str) -> Result<Option<Terminal>, Failure> {
-        if holder_active_for(&self.history) {
+        if launched_in_holder(&self.history, key)? {
+            if !holder_active_for(&self.history) {
+                return Ok(None);
+            }
             let found = tokio::time::timeout(
                 crate::HOLDER_LOOKUP_TIMEOUT,
                 holder_for(&self.history).live_launch(key),
             )
             .await
-            .ok()
-            .flatten();
-            if found.is_some() || launched_in_holder(&self.history, key)? {
-                return Ok(found);
-            }
+            .map_err(|_| Failure::Unreachable)?;
+            return Ok(found.map(|agent| self.with_turn_status(agent)));
         }
         Ok(self
             .core
@@ -77,11 +77,11 @@ impl Workspace {
     /// Refuses a holder session that a task cannot reach, before the task is recorded: the text would go to Core,
     /// which does not know the terminal. Only a structured transport delivers there, and only Core types for a
     /// reviewed role.
-    pub(crate) fn takes_tasks(&self, agent: &Terminal) -> Result<(), Failure> {
+    pub(crate) fn takes_tasks(&self, agent: &Terminal, core: Option<&str>) -> Result<(), Failure> {
         if !agent.is_holder() {
             return Ok(());
         }
-        if crate::bot_agent_settings::delivery(self, agent, None, None)?.is_some() {
+        if crate::bot_agent_settings::delivery(self, agent, core, None)?.is_some() {
             return Err(Failure::Input(crate::bot_agent_settings::ROLE_UNAVAILABLE));
         }
         if crate::dispatch::structured::route(&self.history, agent, None)?.is_none() {
@@ -192,7 +192,7 @@ mod tests {
         // Another Core is not asked for the session.
         assert!(desk.w.session_under("other", "t1", 42).await.unwrap().is_none());
         assert_eq!(core_calls(&desk), ["hello"]);
-        desk.w.takes_tasks(&agent).unwrap();
+        desk.w.takes_tasks(&agent, Some(&core)).unwrap();
         desk.close().await;
     }
 }

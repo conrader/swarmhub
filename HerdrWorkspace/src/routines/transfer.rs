@@ -34,7 +34,20 @@ pub(crate) async fn handle(State(w): State<Workspace>, Path(token): Path<String>
     let current = match &body.request {
         Request::Hold { target, .. } | Request::Install { target, .. } =>
             w.bound_core(&target.address, target.created_ms).await?,
-        _ => w.core.identify().await?.core.id,
+        _ => {
+            let receipt_target: Option<(String, u64)> = {
+                let db = w.history.reader()?;
+                db.query_row(
+                    "SELECT r.address, r.created_ms FROM routine_transfers t JOIN routines r ON r.id=t.routine WHERE t.token=?1",
+                    [&token],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional().map_err(StoreError::from)?
+            };
+            match receipt_target {
+                Some((address, created_ms)) => w.bound_core(&address, created_ms).await?,
+                None => w.core.identify().await?.core.id,
+            }
+        }
     };
     if current != body.core {
         return Err(ApiError::Conflict("The connected workspace changed."));

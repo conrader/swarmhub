@@ -886,6 +886,28 @@ fn recovery_owner(db: &Connection, key: &str, body: &Recovery) -> rusqlite::Resu
         params![key,body.core,body.target.address,body.target.created_ms,body.bot], |r|r.get(0))
 }
 
+fn has_live_helper_for_parent(
+    db: &Connection,
+    core_id: &str,
+    address: &str,
+    created_ms: u64,
+    agents: &[crate::core::Terminal],
+) -> rusqlite::Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT 1 FROM helpers h
+         JOIN journal child ON child.id=h.launch
+         JOIN journal p ON p.launch_key=h.parent_key
+         WHERE child.launch_key=?1 AND p.core_id=?2 AND p.address=?3 AND p.created_ms=?4
+         LIMIT 1",
+    )?;
+    for key in agents.iter().filter(|a| a.state == "live").filter_map(crate::core::Terminal::launch_key) {
+        if stmt.exists(params![key, core_id, address, created_ms])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn recover_session(State(w): State<Workspace>, body: Result<Json<Recovery>, JsonRejection>)
     -> Result<Json<serde_json::Value>,ApiError>
 {
@@ -896,10 +918,13 @@ async fn recover_session(State(w): State<Workspace>, body: Result<Json<Recovery>
     let (agents, holder_listed) = w.listed_agents().await?;
     // A helper that the holder did not list can still be working for this session.
     if !holder_listed { return Err(conflict()); }
-    let parents = crate::helpers::parents(&w.history,&body.core,&agents)?;
-    if agents.iter().any(|a| a.state=="live" && a.launch_key().and_then(|k| parents.get(k))
-        .and_then(Option::as_ref).is_some_and(|p| p.address==body.target.address && p.created_ms==body.target.created_ms)) {
-        return Err(conflict());
+    {
+        let db = w.history.reader()?;
+        if has_live_helper_for_parent(&db, &body.core, &body.target.address, body.target.created_ms, &agents)
+            .map_err(StoreError::from)?
+        {
+            return Err(conflict());
+        }
     }
     let agent = w.session_under(&body.core,&body.target.address,body.target.created_ms).await?.ok_or_else(conflict)?;
     agent.require_live()?;

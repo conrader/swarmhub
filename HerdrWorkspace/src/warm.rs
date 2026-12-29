@@ -1061,6 +1061,7 @@ async fn end_if_idle(w: &Workspace, launch: Idle, limit: i64) -> Result<(), Fail
             if agent.launch_key() == Some(launch.key.as_str())
                 && agent.require_live().is_ok() =>
         {
+            let agent = w.with_turn_status(agent);
             if !untouched(&agent) {
                 // Someone used its terminal: it has had a task, so it stays.
                 "tried_ms"

@@ -15,11 +15,20 @@ static STARTING: Mutex<()> = Mutex::const_new(());
 /// `reserve` for a start in the session holder. It counts the holder's sessions alone, so that such a start needs no
 /// Core. A holder that is not there gives `Unreachable`, as the start itself would.
 pub(crate) async fn reserve_in_holder(holder: &HolderBackend) -> Result<Option<MutexGuard<'static, ()>>, Failure> {
-    admit(holder.list()).await
+    admit(
+        holder.list(),
+        "The workspace could not count its live agents. Try again when the session holder responds.",
+    )
+    .await
 }
 
 pub(crate) async fn reserve(core: &Core) -> Result<Option<MutexGuard<'static, ()>>, Failure> {
-    admit(core.agents()).await.map_err(|error| match error {
+    admit(
+        core.agents(),
+        "The workspace could not count its live agents. Try again when Herdr Core responds.",
+    )
+    .await
+    .map_err(|error| match error {
         Failure::Unreachable => {
             refused("The workspace could not count its live agents. Try again when Herdr Core responds.")
         }
@@ -31,6 +40,7 @@ pub(crate) async fn reserve(core: &Core) -> Result<Option<MutexGuard<'static, ()
 /// the count while that launch is in flight can let two launches claim one remaining slot.
 async fn admit(
     sessions: impl Future<Output = Result<Vec<Terminal>, Failure>>,
+    unavailable: &'static str,
 ) -> Result<Option<MutexGuard<'static, ()>>, Failure> {
     let Some(limit) = *LIMIT.get_or_init(|| {
         let value = std::env::var_os(SETTING)?;
@@ -52,7 +62,7 @@ async fn admit(
     }
     let agents = sessions.await.map_err(|error| match error {
         Failure::Unreachable => error,
-        _ => refused("The workspace could not count its live agents. Try again when Herdr Core responds."),
+        _ => refused(unavailable),
     })?;
     within(limit, &agents)?;
     Ok(Some(guard))

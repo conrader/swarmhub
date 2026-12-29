@@ -242,7 +242,7 @@ async fn send_task(
         return Err(Failure::Missing.into());
     }
     crate::bot_agent_settings::delivery(&w, &agent, Some(&owner.core), None)?;
-    w.takes_tasks(&agent)?;
+    w.takes_tasks(&agent, Some(&owner.core))?;
     let exe = std::env::current_exe()
         .ok()
         .and_then(|path| path.into_os_string().into_string().ok())

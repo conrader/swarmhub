@@ -798,7 +798,7 @@ async fn deliver(w: &Workspace, item: &Routine, run: i64, event: Option<&str>, p
     if crate::bot_agent_settings::delivery(w, &agent, Some(&item.core), None).is_err() {
         return undelivered("not_sent", crate::bot_agent_settings::ROLE_UNAVAILABLE);
     }
-    if let Err(error) = w.takes_tasks(&agent) {
+    if let Err(error) = w.takes_tasks(&agent, Some(&item.core)) {
         let (_, detail) = delivery_failure(&error);
         return undelivered("not_sent", detail.unwrap_or("The workspace could not read this session."));
     }
