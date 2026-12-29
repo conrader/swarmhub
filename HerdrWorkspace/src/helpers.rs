@@ -403,11 +403,12 @@ async fn sweep_orphan_tmp(w: &Workspace) {
     let Ok(maybe_running) = with_unlisted(&w.history, &core_id, &agents, holder_listed) else {
         return;
     };
-    let active_keys: HashSet<&str> = maybe_running
+    let active_keys: HashSet<String> = maybe_running
         .iter()
         .filter_map(Terminal::launch_key)
+        .map(str::to_owned)
         .collect();
-    let removed = tmp::sweep_orphans(w.history.file(), &active_keys, tmp::ORPHAN_GRACE);
+    let removed = tmp::sweep_orphans_async(w.history.file().to_path_buf(), active_keys, tmp::ORPHAN_GRACE).await;
     if removed > 0 {
         eprintln!("Swept {removed} orphaned helper temp dir(s).");
     }
@@ -449,7 +450,7 @@ pub(crate) async fn stop_answered(w: &Workspace) {
             for (helper, task) in ended {
                 save_closed_output(w, helper, task).await;
                 if let Some(key) = helper.launch_key() {
-                    let _ = tmp::remove_for_key(w.history.file(), key);
+                    let _ = tmp::remove_for_key_async(w.history.file().to_path_buf(), key.to_owned()).await;
                 }
             }
         }
@@ -504,7 +505,7 @@ pub(crate) async fn stop_answered(w: &Workspace) {
         if matches!(w.end_agent(item.terminal).await, Ok(_) | Err(Failure::Missing))
             && let Some(key) = item_key
         {
-            let _ = tmp::remove_for_key(w.history.file(), &key);
+            let _ = tmp::remove_for_key_async(w.history.file().to_path_buf(), key).await;
         }
     }
 }
@@ -729,7 +730,7 @@ async fn enforce_antigravity_budgets(
                     }
                 }
                 if matches!(w.end_agent(item.terminal).await, Ok(_) | Err(Failure::Missing)) {
-                    let _ = tmp::remove_for_key(w.history.file(), item.key);
+                    let _ = tmp::remove_for_key_async(w.history.file().to_path_buf(), item.key.to_owned()).await;
                 }
                 let mut warned = SOFT_WARNED.lock().unwrap_or_else(|e| e.into_inner());
                 warned.remove(item.key);
@@ -1299,7 +1300,7 @@ async fn manage(
             let terminal = terminal_of(agents, &helper)?;
             check_fast_desk_waiting(w, pending)?;
             w.end_agent(&terminal).await.map_err(explain)?;
-            let _ = tmp::remove_for_key(w.history.file(), helper.launch_key());
+            let _ = tmp::remove_for_key_async(w.history.file().to_path_buf(), helper.launch_key().to_owned()).await;
             if !helper.answered
                 && let Ok(db) = w.history.db()
             {
@@ -3330,7 +3331,7 @@ async fn start(
                 if let Some(file) = &review_file {
                     file.remove();
                 }
-                let _ = tmp::remove_for_key(w.history.file(), &helper_key);
+                let _ = tmp::remove_for_key_async(w.history.file().to_path_buf(), helper_key.clone()).await;
                 // A deferred command already acknowledged the follow-up. Its caller
                 // cannot see this error, so let the sweep deliver the failure.
                 if !defer && let Ok(db) = w.history.db() {
@@ -3863,7 +3864,7 @@ async fn spawn_one_chained_review(
         }
         Err(error) => {
             if !matches!(crate::delivery_failure(&error).0, DeliveryState::Unconfirmed) {
-                let _ = tmp::remove_for_key(w.history.file(), &helper_key);
+                let _ = tmp::remove_for_key_async(w.history.file().to_path_buf(), helper_key.clone()).await;
             }
             crate::record_failure(&w.history, record, &error)
         }

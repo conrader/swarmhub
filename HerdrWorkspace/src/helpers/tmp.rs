@@ -51,6 +51,17 @@ pub(crate) fn path_for(journal: &Path, id: &str) -> Option<PathBuf> {
     valid_id(id).then(|| root_dir(journal).join(id))
 }
 
+fn verify_real_dir(dir: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing non-directory or symlink path: {}", dir.display()),
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_real_dir(dir: &Path, create: bool) -> io::Result<bool> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -66,8 +77,14 @@ fn ensure_real_dir(dir: &Path, create: bool) -> io::Result<bool> {
             if !create {
                 return Ok(false);
             }
-            fs::DirBuilder::new().mode(0o700).create(dir)?;
-            Ok(true)
+            match fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    verify_real_dir(dir)?;
+                    Ok(true)
+                }
+                Err(err) => Err(err),
+            }
         }
         Err(err) => Err(err),
     }
@@ -132,9 +149,16 @@ fn remove_validated(root: &Path, child: &Path) -> io::Result<bool> {
     if !ensure_real_dir(child, false)? {
         return Ok(false);
     }
-    check_contained(root, child)?;
-    fs::remove_dir_all(child)?;
-    Ok(true)
+    match check_contained(root, child) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    }
+    match fs::remove_dir_all(child) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 /// Removes the per-helper temp directory for `id` if it exists as a real directory
@@ -152,11 +176,32 @@ pub(crate) fn remove_for_key(journal: &Path, id: &str) -> io::Result<bool> {
     remove_validated(&root, &child)
 }
 
+/// Async wrapper that offloads recursive directory deletion onto a blocking thread.
+pub(crate) async fn remove_for_key_async(journal: PathBuf, id: String) -> io::Result<bool> {
+    tokio::task::spawn_blocking(move || remove_for_key(&journal, &id))
+        .await
+        .map_err(|err| io::Error::other(format!("helper temp cleanup task failed: {err}")))?
+}
+
 /// Sweeps orphaned `helper-tmp/<id>` directories that are not in `active_keys`
 /// and whose modification time is strictly older than `grace`.
 /// Never follows symlinks and skips invalid directory names.
 pub(crate) fn sweep_orphans(journal: &Path, active_keys: &HashSet<&str>, grace: Duration) -> usize {
     sweep_orphans_at(journal, active_keys, grace, SystemTime::now())
+}
+
+/// Async wrapper that offloads orphan directory scanning and recursive deletion onto a blocking thread.
+pub(crate) async fn sweep_orphans_async(
+    journal: PathBuf,
+    active_keys: HashSet<String>,
+    grace: Duration,
+) -> usize {
+    tokio::task::spawn_blocking(move || {
+        let refs: HashSet<&str> = active_keys.iter().map(String::as_str).collect();
+        sweep_orphans(&journal, &refs, grace)
+    })
+    .await
+    .unwrap_or(0)
 }
 
 fn sweep_orphans_at(
@@ -383,5 +428,40 @@ mod tests {
         assert_eq!(sweep_orphans_at(&journal, &active, ORPHAN_GRACE, past_grace), 1);
         assert!(!recent_dir.exists(), "unowned dir past grace must be reaped");
         assert!(active_dir.exists(), "active helper dir must remain");
+    }
+
+    #[test]
+    fn concurrent_create_and_remove_are_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal_in(dir.path());
+        let id = "11111111111111111111111111111111";
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let j = journal.clone();
+                let key = format!("{id}_{i}");
+                std::thread::spawn(move || create(&j, &key).unwrap())
+            })
+            .collect();
+        for handle in handles {
+            assert!(handle.join().unwrap().is_dir());
+        }
+
+        let target = format!("{id}_0");
+        let rm_handles: Vec<_> = (0..8)
+            .map(|_| {
+                let j = journal.clone();
+                let key = target.clone();
+                std::thread::spawn(move || remove_for_key(&j, &key))
+            })
+            .collect();
+        let mut removed_count = 0usize;
+        for handle in rm_handles {
+            if handle.join().unwrap().expect("concurrent remove must not fail with NotFound") {
+                removed_count += 1;
+            }
+        }
+        assert_eq!(removed_count, 1);
+        assert!(!path_for(&journal, &target).unwrap().exists());
     }
 }
