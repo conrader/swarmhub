@@ -1005,61 +1005,78 @@ fn untouched(agent: &Terminal) -> bool {
             .is_none_or(|status| !matches!(status.state.as_str(), "working" | "blocked"))
 }
 
-/// Marks `ended_ms` on open warm launches belonging to a previous Core so they do not stay open forever.
+/// Marks `ended_ms` on open warm launches belonging to a previous Core so they do not stay open forever. A session
+/// in the holder outlives the Core it was launched under, so its launch stays open.
 fn end_stale_core_launches(history: &History, current_core_id: &str) -> Result<usize, StoreError> {
     Ok(history.db()?.execute(
         "UPDATE warm_launches SET ended_ms = ?1
          WHERE ended_ms IS NULL
-           AND launch IN (SELECT id FROM journal WHERE core_id != ?2)",
+           AND launch IN (SELECT j.id FROM journal j WHERE j.core_id != ?2
+               AND NOT EXISTS (SELECT 1 FROM session_launches s WHERE s.backend='holder' AND s.launch_key=j.launch_key))",
         params![now(), current_core_id],
     )?)
 }
 
 async fn end_idle(w: &Workspace, limit: i64) -> Result<(), Failure> {
     let lookup = |_| Failure::Uncertain;
-    if idle(&w.history, now() - limit).map_err(lookup)?.is_empty() {
+    let mut on_core = false;
+    for launch in idle(&w.history, now() - limit).map_err(lookup)? {
+        if crate::sessions::is_holder_session(&w.history, &launch.address, launch.created).await {
+            end_if_idle(w, launch, limit).await?;
+        } else {
+            on_core = true;
+        }
+    }
+    // Asked only when there is something to end there: an idle workspace does not call Core every minute.
+    if !on_core {
         return Ok(());
     }
-    // Asked only when there is something to end: an idle workspace does not call Core every minute.
     let hello = w.core.identify().await?;
     end_stale_core_launches(&w.history, &hello.core.id).map_err(lookup)?;
     for launch in idle(&w.history, now() - limit).map_err(lookup)? {
         // An agent on another Core cannot be asked about here; stale-core rows were already marked ended above.
-        if launch.core != hello.core.id {
-            continue;
-        }
-        let gate = gate(&launch.key);
-        let _one = gate.lock().await;
-        // A first task may have set out while this sweep waited for its turn.
-        if !idle(&w.history, now() - limit)
-            .map_err(lookup)?
-            .iter()
-            .any(|still| still.launch == launch.launch)
+        if launch.core == hello.core.id
+            && !crate::sessions::is_holder_session(&w.history, &launch.address, launch.created).await
         {
-            continue;
+            end_if_idle(w, launch, limit).await?;
         }
-        let column = match w.agent(&launch.address, launch.created).await {
-            Ok(agent)
-                if agent.launch_key() == Some(launch.key.as_str())
-                    && agent.require_live().is_ok() =>
-            {
-                if !untouched(&agent) {
-                    // Someone used its terminal: it has had a task, so it stays.
-                    "tried_ms"
-                } else if w.end_agent(&agent).await.is_ok() {
-                    "ended_ms"
-                } else {
-                    continue;
-                }
-            }
-            // It ended on its own, or Core no longer has it.
-            Ok(_) | Err(Failure::Missing) => "ended_ms",
-            Err(Failure::Rejected(kind, _)) if kind == "not_found" => "ended_ms",
-            // Core is busy or away: ask again at the next sweep.
-            Err(_) => continue,
-        };
-        mark(&w.history, launch.launch, column).map_err(lookup)?;
     }
+    Ok(())
+}
+
+async fn end_if_idle(w: &Workspace, launch: Idle, limit: i64) -> Result<(), Failure> {
+    let lookup = |_| Failure::Uncertain;
+    let gate = gate(&launch.key);
+    let _one = gate.lock().await;
+    // A first task may have set out while this sweep waited for its turn.
+    if !idle(&w.history, now() - limit)
+        .map_err(lookup)?
+        .iter()
+        .any(|still| still.launch == launch.launch)
+    {
+        return Ok(());
+    }
+    let column = match w.agent(&launch.address, launch.created).await {
+        Ok(agent)
+            if agent.launch_key() == Some(launch.key.as_str())
+                && agent.require_live().is_ok() =>
+        {
+            if !untouched(&agent) {
+                // Someone used its terminal: it has had a task, so it stays.
+                "tried_ms"
+            } else if w.end_agent(&agent).await.is_ok() {
+                "ended_ms"
+            } else {
+                return Ok(());
+            }
+        }
+        // It ended on its own, or Core no longer has it.
+        Ok(_) | Err(Failure::Missing) => "ended_ms",
+        Err(Failure::Rejected(kind, _)) if kind == "not_found" => "ended_ms",
+        // Core is busy or away: ask again at the next sweep.
+        Err(_) => return Ok(()),
+    };
+    mark(&w.history, launch.launch, column).map_err(lookup)?;
     Ok(())
 }
 
@@ -1358,6 +1375,30 @@ mod tests {
         // Other waits remain gated only by delivery_ok.
         assert!(allow_recovery_write(Wait::Queued, true, false, false, false, false));
         assert!(!allow_recovery_write(Wait::Queued, false, true, true, true, false));
+    }
+
+    #[tokio::test]
+    async fn an_idle_warm_session_in_the_holder_ends_without_core() {
+        use crate::sessions::bound::testing;
+        let desk = crate::staging_tests::desk().await;
+        let history = &desk.w.history;
+        // Launched under an earlier Core, which the session outlives.
+        let (launch, key) =
+            start(history, "earlier-core", "bot", None, "{}", INSTRUCTIONS, &[]).unwrap().unwrap();
+        let agent = testing::start(&desk, launch, &key, "bot").await;
+        assert_eq!(end_stale_core_launches(history, "core").unwrap(), 0);
+
+        // A limit in the future: the launch counts as idle at once.
+        end_idle(&desk.w, -60_000).await.unwrap();
+        let ended: bool = history
+            .db()
+            .unwrap()
+            .query_row("SELECT ended_ms IS NOT NULL FROM warm_launches WHERE launch=?1", [launch], |r| r.get(0))
+            .unwrap();
+        assert!(ended);
+        assert!(matches!(desk.w.agent(&agent.address, agent.created_ms).await, Err(Failure::Missing)));
+        assert!(testing::core_calls(&desk).is_empty());
+        desk.close().await;
     }
 
     #[test]

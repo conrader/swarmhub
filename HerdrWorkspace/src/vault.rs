@@ -893,15 +893,15 @@ async fn recover_session(State(w): State<Workspace>, body: Result<Json<Recovery>
     let vault = w.vault.as_ref().ok_or(DISABLED)?;
     let conflict = || ApiError::Conflict("The Vault session changed or is busy. Refresh the bot’s Details and try again when its helpers finish.");
     let _turn = crate::task_turn(&w,&body.target.address,body.target.created_ms).await;
-    let core = w.core.identify().await?.core.id;
-    if core != body.core { return Err(conflict()); }
-    let agents = w.core.agents().await?;
-    let parents = crate::helpers::parents(&w.history,&core,&agents)?;
+    let (agents, holder_listed) = w.listed_agents().await?;
+    // A helper that the holder did not list can still be working for this session.
+    if !holder_listed { return Err(conflict()); }
+    let parents = crate::helpers::parents(&w.history,&body.core,&agents)?;
     if agents.iter().any(|a| a.state=="live" && a.launch_key().and_then(|k| parents.get(k))
         .and_then(Option::as_ref).is_some_and(|p| p.address==body.target.address && p.created_ms==body.target.created_ms)) {
         return Err(conflict());
     }
-    let agent = w.core.agent(&body.target.address,body.target.created_ms).await?;
+    let agent = w.session_under(&body.core,&body.target.address,body.target.created_ms).await?.ok_or_else(conflict)?;
     agent.require_live()?;
     vault.ensure_session_signer(w.history.file()).await.map_err(ApiError::Conflict)?;
     if vault.session_credentials_stale(agent.created_ms, agent.vault_kid()) != Some(true)
@@ -914,7 +914,7 @@ async fn recover_session(State(w): State<Workspace>, body: Result<Json<Recovery>
             return Err(conflict());
         }
     }
-    w.core.end(&agent).await?;
+    w.end_agent(&agent).await?;
     Ok(Json(serde_json::json!({"ended":true})))
 }
 

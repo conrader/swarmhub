@@ -233,16 +233,16 @@ async fn send_task(
     .ok_or(Failure::Input(
         "This page does not have an original agent session.",
     ))?;
-    let hello = w.core.identify().await?;
-    if hello.core.id != owner.core {
-        return Err(Failure::Input("The page's original Herdr Core is unavailable.").into());
-    }
-    let agent = w.core.agent(&owner.address, owner.created_ms).await?;
+    let agent = w
+        .session_under(&owner.core, &owner.address, owner.created_ms)
+        .await?
+        .ok_or(Failure::Input("The page's original Herdr Core is unavailable."))?;
     agent.require_live()?;
     if agent.launch_key() != Some(owner.launch.as_str()) {
         return Err(Failure::Missing.into());
     }
-    crate::bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
+    crate::bot_agent_settings::delivery(&w, &agent, Some(&owner.core), None)?;
+    w.takes_tasks(&agent)?;
     let exe = std::env::current_exe()
         .ok()
         .and_then(|path| path.into_os_string().into_string().ok())

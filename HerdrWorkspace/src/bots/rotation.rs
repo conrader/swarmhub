@@ -623,7 +623,8 @@ pub(crate) async fn rotate_if_due(
     let Ok(_interactive) = gate(crate::TerminalAccess::Interactive) else {
         return Ok(false);
     };
-    if w.core.identify().await?.core.id != core {
+    // The journal already ties a holder session to `core`: `due` looks for exactly that launch.
+    if !old.is_holder() && w.core.identify().await?.core.id != core {
         return Ok(false);
     }
     let mut agents = w.agents().await?;

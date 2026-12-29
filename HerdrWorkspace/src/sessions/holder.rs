@@ -921,7 +921,12 @@ impl HolderBackend {
             }
             Err(err) => return Err(err),
         };
-        match self.spawn_prepared(name.clone(), prepared, &env, mode).await {
+        let started = match crate::launch_capacity::reserve_in_holder(self).await {
+            // The place is held until the session has started. A fallback to Core reserves its own.
+            Ok(_place) => self.spawn_prepared(name.clone(), prepared, &env, mode).await,
+            Err(refused) => Err(refused),
+        };
+        match started {
             Ok(terminal) => Ok(terminal),
             Err(Failure::Unreachable) if !policy.strict => {
                 self.fallback_to_core_count.fetch_add(1, Ordering::Relaxed);

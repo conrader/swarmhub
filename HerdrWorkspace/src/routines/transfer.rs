@@ -31,7 +31,12 @@ pub(crate) async fn handle(State(w): State<Workspace>, Path(token): Path<String>
     if token.len() != 36 || !token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return Err(crate::core::Failure::Input("Invalid move identifier.").into());
     }
-    if w.core.identify().await?.core.id != body.core {
+    let current = match &body.request {
+        Request::Hold { target, .. } | Request::Install { target, .. } =>
+            w.bound_core(&target.address, target.created_ms).await?,
+        _ => w.core.identify().await?.core.id,
+    };
+    if current != body.core {
         return Err(ApiError::Conflict("The connected workspace changed."));
     }
     let agent = if let Request::Install { target, name, task, schedule, state, .. } = &body.request {
@@ -39,7 +44,7 @@ pub(crate) async fn handle(State(w): State<Workspace>, Path(token): Path<String>
         if !matches!(state.as_str(), "active" | "paused") {
             return Err(ApiError::Conflict("The source routine is unavailable."));
         }
-        let agent = w.core.agent(&target.address, target.created_ms).await?;
+        let agent = w.agent(&target.address, target.created_ms).await?;
         agent.require_live()?;
         Some(agent.display_name().to_owned())
     } else { None };

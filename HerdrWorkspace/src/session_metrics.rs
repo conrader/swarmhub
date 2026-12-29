@@ -274,9 +274,10 @@ pub(crate) async fn reconcile_startup(w: &Workspace) {
             HashSet::new()
         }
     };
-    let (hello, agents) = tokio::join!(w.core.identify(), w.core.agents());
+    let (hello, agents) = tokio::join!(w.core.identify(), w.listed_agents());
     let (core_id, agents) = match (&hello, &agents) {
-        (Ok(hello), Ok(agents)) => (Some(hello.core.id.as_str()), Some(agents.as_slice())),
+        // A session that the holder did not list can still run, so nothing is judged by its absence then.
+        (Ok(hello), Ok((agents, true))) => (Some(hello.core.id.as_str()), Some(agents.as_slice())),
         _ => (None, None),
     };
     if let Err(error) = reconcile_stale_rows_with_candidates(

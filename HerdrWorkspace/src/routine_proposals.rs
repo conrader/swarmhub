@@ -127,11 +127,7 @@ async fn adopt(
         }
     }
     validate(&body.name, &body.task, &body.schedule)?;
-    let core = w.core.identify().await?.core.id;
-    let agent = w
-        .core
-        .agent(&body.target.address, body.target.created_ms)
-        .await?;
+    let (core, agent) = w.bound_session(&body.target.address, body.target.created_ms).await?;
     agent.require_live()?;
     let mut db = w.history.db()?;
     let tx = db

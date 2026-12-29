@@ -111,9 +111,7 @@ fn protected_core(path: &Path, ordinary: &Path) -> Result<(), &'static str> {
 }
 
 pub(crate) async fn current_owner(w: &Workspace, core: &str, launch: &str, helper: bool) -> Result<String, String> {
-    if !w.core.agents().await.map_err(helpers::explain)?.iter().any(|agent| {
-        agent.launch_key() == Some(launch) && agent.require_live().is_ok()
-    }) {
+    if w.launched_session(launch).await.map_err(helpers::explain)?.is_none() {
         return Err("Use a live registered session to manage jobs.".into());
     }
     let db = w.history.db().map_err(|_| STORAGE)?;

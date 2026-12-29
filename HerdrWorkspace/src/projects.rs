@@ -814,7 +814,7 @@ async fn remove(State(w): State<Workspace>, Path(id): Path<i64>) -> Response {
 
 /// The launch key of a managed agent, and whether it is a helper.
 async fn agent_key(w: &Workspace, id: &str, created: u64) -> Result<(String, bool), Refusal> {
-    let core_id = w.core.identify().await.map_err(core_trouble)?.core.id;
+    let core_id = w.bound_core(id, created).await.map_err(core_trouble)?;
     let key = crate::live_reply::launch_key(&w.history, &core_id, id, created)
         .map_err(storage)?
         .ok_or_else(|| core_trouble(Failure::Missing))?;

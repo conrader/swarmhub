@@ -606,15 +606,21 @@ async fn attach(
         .last()
         .ok_or(Failure::Input("Choose a file to attach."))?
         .to_string();
-    let hello = w.core.identify().await?;
-    if !hello.supports("terminal.put") {
-        return Err(Failure::Input("This Herdr Core does not support file staging.").into());
-    }
+    // The holder stages the files of its own sessions.
+    let core_id = if crate::sessions::is_holder_session(&w.history, &id, created).await {
+        w.bound_core(&id, created).await?
+    } else {
+        let hello = w.core.identify().await?;
+        if !hello.supports("terminal.put") {
+            return Err(Failure::Input("This Herdr Core does not support file staging.").into());
+        }
+        hello.core.id
+    };
     w.agent(&id, created).await?.require_live()?;
     let data = connection.read(&path).await?;
-    if w.core.identify().await?.core.id != hello.core.id {
-        return Err(Failure::Input("Herdr Core changed before the file could be attached.").into());
-    }
-    let terminal = w.agent(&id, created).await?;
-    stage_attachment(w, terminal, hello.core.id, name, data.into()).await
+    let terminal = w
+        .session_under(&core_id, &id, created)
+        .await?
+        .ok_or(Failure::Input("Herdr Core changed before the file could be attached."))?;
+    stage_attachment(w, terminal, core_id, name, data.into()).await
 }
