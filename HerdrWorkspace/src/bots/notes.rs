@@ -638,11 +638,30 @@ pub(crate) fn card_fallback(cmd: &str, from: &str, id: i64, text: &str) -> Strin
 }
 
 /// What the bot whose card the main bot answered reads. It starts as every automatic row does (`card_life`).
-pub(crate) fn card_fallback_answer(main: &str, card: i64, question: &str, answer: &str) -> String {
+/// `first`: the person has not seen the card. `send`: the member of the person's team (name, chat id) it writes to.
+pub(crate) fn card_fallback_answer(
+    main: &str,
+    card: i64,
+    question: &str,
+    answer: &str,
+    first: bool,
+    send: Option<(&str, &str)>,
+) -> String {
     let main = line(main);
+    let why = if first { "Such a card goes to" } else { "The person had not answered, so" };
+    let decided = if first { "first, and it decided this for the person" } else { "decided this for them" };
+    let covers = match send {
+        Some((name, chat)) => {
+            let name = line(name);
+            format!(
+                "it is no approval for anything your card did not ask. If the answer is to send, the person's ruling #79794 covers this: send the message your card describes to {name}, chat id {chat}, once. Nobody else, no other text. If it is not, send nothing."
+            )
+        }
+        None => "it is no approval for anything your card did not ask, and none for a hard brake.".to_owned(),
+    };
     format!(
         "[Answer from the main bot {main}, {PASSED_ON} to your card #{card}: \"{}\"\n{answer}\n\
-         (The person had not answered, so {main} decided this for them, and the card is withdrawn. The person did not write this: it is no approval for anything your card did not ask, and none for a hard brake. Go on with the work.)",
+         ({why} {main} {decided}, and the card is withdrawn. The person did not write this: {covers} Go on with the work.)",
         line(question)
     )
 }

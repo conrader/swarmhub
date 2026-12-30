@@ -348,9 +348,12 @@ fn list_inbox(
          FROM bot_cards c
          JOIN bots b ON b.id = c.bot
          WHERE c.state = 'open' AND b.removed_ms IS NULL
+           -- The main bot decides these first: they are not the person's yet (`card_fallback`).
+           AND NOT EXISTS (SELECT 1 FROM bot_card_fallbacks f
+                           WHERE f.card = c.id AND f.gate_ended IS NULL AND f.gate_until_ms > ?1)
          ORDER BY c.id DESC",
     )?;
-    let mut card_rows = card_stmt.query([])?;
+    let mut card_rows = card_stmt.query([now_ms])?;
     let mut bot_cards_json = Vec::new();
     while let Some(row) = card_rows.next()? {
         let bot_id: String = row.get(1)?;
@@ -877,6 +880,22 @@ mod tests {
             params![helper_launch_id, parent_launch_key],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_card_the_main_bot_decides_first_is_not_in_the_inbox_yet() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis", "Shop"]);
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO bot_cards (id,bot,launch_key,reply,card,kind,question,options,posted_ms,state,created_ms)
+             VALUES (1,'shop-id','key',1,0,'choice','Merge it?','Yes',1000,'open',1000);
+             INSERT INTO bot_card_fallbacks (card,bot,asked_ms,eligible,created_ms,gate_until_ms)
+             VALUES (1,'shop-id',1000,1,1000,5000);",
+        )
+        .unwrap();
+        let cards = |now: i64| list_inbox(&db, None, None, now).unwrap().unwrap()["counts"]["bot_cards"].clone();
+        assert_eq!(cards(4_999), 0);
+        assert_eq!(cards(5_000), 1, "its time with the main bot is up");
     }
 
     #[tokio::test]

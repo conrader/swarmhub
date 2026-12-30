@@ -44,6 +44,39 @@ extension AppStore {
         BotNotificationAvatar.deliver(payload, bot: bot, group: group)
     }
 
+    /// Runs `alert` for a reply that holds a `choices` card, unless the server's main bot has every card of it first:
+    /// the server tells the person itself when one becomes theirs. Without a state in time the alert goes out.
+    func alertUnlessWithMainBot(bot: Bot, reply: ChatMessage, alert: @escaping @MainActor () -> Void) {
+        guard bot.backend == .herdr else { return alert() }
+        let server = herdrServer(for: bot)
+        guard notificationBook.serversDecidingFirst.contains(server.id),
+              !ChoiceLifecycle.cards(in: reply.content).isEmpty else { return alert() }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if await self.isWithMainBot(reply, on: server) { return }
+            alert()
+        }
+    }
+
+    /// Asks the server for the states of a new reply's cards until it has said them all, `cardStateWait` at most.
+    private func isWithMainBot(_ reply: ChatMessage, on server: HerdrServer) async -> Bool {
+        let wait = notificationBook.cardStateWait
+        let clock = ContinuousClock()
+        let deadline = clock.now + wait.total
+        while true {
+            if let verdict = ChoiceLifecycle.allWithMainBot(reply) { return verdict }
+            guard clock.now < deadline else { return false }
+            // The page's lines are left to `importTeamHistory`; only its cards are read here.
+            if let client = try? herdrClient(for: server),
+               let page = try? await client.teamHistory(after: Int64(Int32.max), limit: 1, includePerson: false),
+               applyServerCards(page.cards, on: server) {
+                save()
+                continue
+            }
+            try? await Task.sleep(for: wait.step)
+        }
+    }
+
     func notifyIfNeeded(bot: Bot, message: String) {
         let kind: NotificationKind = bot.promotedHelper != nil ? .backgroundUpdate : .routineReply
         notify(bot: bot, kind: kind, body: message)

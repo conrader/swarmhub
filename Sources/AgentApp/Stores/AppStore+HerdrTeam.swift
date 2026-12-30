@@ -599,6 +599,11 @@ extension AppStore {
             if let missions = page.missions { applyServerMissions(missions, server: server) }
             if let fallbacks = page.quotaFallbacks { await applyQuotaFallbacks(fallbacks, on: server, client: client) }
             applyBlockedWindows(page.blockedWindows, on: server)
+            if page.cardJarvisFirst == true {
+                notificationBook.serversDecidingFirst.insert(server.id)
+            } else {
+                notificationBook.serversDecidingFirst.remove(server.id)
+            }
             var changed = false, held = false, goalCheck = false
             let before = cursor
             // Lines the server no longer writes and the chats no longer show: cached ones go once per server.
@@ -795,7 +800,9 @@ extension AppStore {
                         if checkReportedCompletion(in: bot, reply: row) { goalCheck = true }
                         if item.unread, !row.isSilent, !showsDirectChat(bot) { bot.unreadCount += 1 }
                         let warningTone = metadata[TurnKey.tone] == "warning"
-                        if item.kind == "said", item.unread || item.notify, ChoiceFallback.blocksWork(row.content) {
+                        if item.kind == "said", ChoiceLifecycle.allWithMainBot(page.cards, bot: botKey, journal: item.journal) {
+                            // The main bot has its cards first. The server tells the person when one becomes theirs.
+                        } else if item.kind == "said", item.unread || item.notify, ChoiceFallback.blocksWork(row.content) {
                             notifyBlockingCard(bot: bot, reply: row)
                         } else if let kind = NotificationClassifier.classifyTeamHistoryItem(
                             kind: item.kind,

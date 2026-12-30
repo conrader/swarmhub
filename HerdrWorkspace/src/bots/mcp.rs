@@ -4536,6 +4536,10 @@ mod tests {
 
         // Parse validation tests.
         assert!(parse_tool_call("bot_settings_set", &json!({"bot": "Shop"})).is_err());
+        // Whom bots may write to without asking is the person's to say, not even the main bot's (`card_fallback::Team`).
+        for name in ["internal_team", "card_jarvis_first", "card_jarvis_hold_minutes"] {
+            assert!(parse_tool_call("bot_settings_set", &json!({"bot": "Shop", "autonomy": "balanced", name: true})).is_err(), "{name}");
+        }
         assert!(parse_tool_call("bot_session_renew", &json!({})).is_err());
         assert_eq!(
             parse_tool_call("bot_session_renew", &json!({"bot": "Shop"})).unwrap(),

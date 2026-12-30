@@ -338,6 +338,65 @@ import Testing
         #expect(store.choiceClosure(card, target: .group(groupID: group.id, botID: bot.id), key: "picked.1") == .withdrawn("moot"))
     }
 
+    @MainActor private final class Delivered { var payloads: [BotNotificationPayload] = [] }
+
+    /// The server's main bot decides some cards before the person sees them.
+    @Test func aCardWithTheMainBotIsClosedAndSilentUntilItIsThePersons() async throws {
+        let (fixture, bot) = fixture()
+        let store = fixture.store
+        store.setHerdrServer(fixture.server.id, for: bot)
+        store.selectedBot = nil
+        store.notificationBook.serversDecidingFirst = [fixture.server.id]
+        store.notificationBook.cardStateWait = (.milliseconds(300), .milliseconds(20))
+        let delivered = Delivered()
+        store.notificationBook.deliver = { delivered.payloads.append($0) }
+        let id = bot.id.uuidString.lowercased()
+        func state(_ state: String, _ reason: String, journal: Int) -> HerdrServerCard {
+            HerdrServerCard(id: journal, bot: id, journal: journal, card: 0, state: state, reason: reason, askedMs: 1_800_000_000_000,
+                            question: "Keep the old lease?", options: ["Keep it", "Replace it"])
+        }
+        func reply(journal: Int) -> ChatMessage {
+            ChatMessage(role: .assistant, content: Self.card("Keep the old lease?"), createdAt: Self.noon,
+                        metadata: ["herdrJournal": "\(fixture.server.id):\(journal)"])
+        }
+
+        let gated = reply(journal: 80)
+        bot.messages = [gated]
+        #expect(ChoiceLifecycle.allWithMainBot(gated) == nil, "the server has not said yet")
+        let hidden = state("with_main_bot", "Jarvis is deciding (until 12:07)", journal: 80)
+        #expect(store.applyServerCards([hidden], on: fixture.server))
+        #expect(closure(store, bot, gated) == .other("Jarvis is deciding (until 12:07)"))
+        #expect(attention(store) == 0)
+        #expect(ChoiceLifecycle.allWithMainBot([hidden], bot: id, journal: 80))
+        #expect(!ChoiceLifecycle.allWithMainBot([hidden, state("open", "Open", journal: 80)], bot: id, journal: 80))
+        store.directReplyArrived(gated, from: bot)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(delivered.payloads.isEmpty)
+
+        // Its time with the main bot is up: the person can answer it, and the server's line alerts them.
+        #expect(store.applyServerCards([state("open", "Open", journal: 80)], on: fixture.server))
+        #expect(closure(store, bot, gated) == nil)
+        #expect(store.choiceStatus(gated, target: .bot(botID: bot.id), key: "picked.1", binary: false).enabled)
+        #expect(attention(store) == 1)
+        #expect(NotificationClassifier.classifyTeamHistoryItem(kind: "notice", code: "card_fallback", text: "Card #80 needs your decision",
+                                                               notify: true, isWarningTone: false) == .decision)
+        #expect(NotificationClassifier.classifyTeamHistoryItem(kind: "notice", code: "card_fallback", text: "Jarvis decided card #81 for you",
+                                                               notify: false, isWarningTone: false) == nil)
+
+        // A server that does not say in time (this one answers 503) never costs the person an alert.
+        let unknown = reply(journal: 81)
+        bot.messages = [unknown]
+        store.directReplyArrived(unknown, from: bot)
+        #expect(delivered.payloads.isEmpty, "it waits for the card's state first")
+        for _ in 0..<100 where delivered.payloads.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(delivered.payloads.map(\.kind) == [.decision])
+
+        // Without the feature the alert goes out at once.
+        store.notificationBook.serversDecidingFirst = []
+        store.directReplyArrived(unknown, from: bot)
+        #expect(delivered.payloads.count == 2)
+    }
+
     @Test func askAgainIsOfferedOnce() {
         let (fixture, bot) = fixture(now: Self.noon.addingTimeInterval(26 * 3600))
         let store = fixture.store

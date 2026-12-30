@@ -67,6 +67,34 @@ enum ChoiceLifecycle {
         return [state, String(askedMs), note ?? "", reason, String(seenMs)].map { $0.replacingOccurrences(of: "\t", with: " ") }.joined(separator: "\t")
     }
 
+    /// The state of a card the server's main bot decides before the person sees it. The app shows it greyed out with
+    /// the server's reason (`ChoiceClosure.other`) until the state is `open`, and raises no alert for it meanwhile.
+    static let withMainBot = "with_main_bot"
+
+    /// Whether every card of a reply is with the main bot, by the states saved on its row. Nil while the server has
+    /// not said so of each `choices` card.
+    static func allWithMainBot(_ source: ChatMessage) -> Bool? {
+        let keys = cards(in: source.content).keys
+        // A draft beside them is the person's from the start.
+        let others = ChatCardParser.parseVisibleReply(source.content).contains { block in
+            switch block {
+            case .draft, .pageDraft, .multiChoices: true
+            default: false
+            }
+        }
+        guard !keys.isEmpty, !others else { return false }
+        let states = keys.map { source.metadata[serverKey($0)]?.components(separatedBy: "\t").first }
+        guard !states.contains(nil) else { return nil }
+        return states.allSatisfy { $0 == withMainBot }
+    }
+
+    /// Whether every card of journal reply `journal` is with the main bot, by the feed that brought the reply.
+    static func allWithMainBot(_ feed: [HerdrServerCard]?, bot: String, journal: Int?) -> Bool {
+        guard let feed, let journal else { return false }
+        let mine = feed.filter { $0.journal == journal && $0.bot.lowercased() == bot }
+        return !mine.isEmpty && mine.allSatisfy { $0.state == withMainBot }
+    }
+
     /// What the server last said about a card.
     enum ServerVerdict: Equatable {
         case none

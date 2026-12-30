@@ -2485,6 +2485,31 @@ pub(crate) fn migrate(
     }
     metadata.execute_batch(include_str!("migrate-bot-board-inbound.sql"))?;
     metadata.execute_batch(include_str!("migrate-card-fallback.sql"))?;
+    // Added after the table's first release, which ignores them after a rollback.
+    // `route`: jarvis_first or fallback. `gate_until_ms`: the person does not see the card before this, unless
+    // `gate_ended` says how that ended: answered, escalated, expired or person. `class`: routine, unclear, team_send or
+    // person. `matched`: the word that decided it, and where it stands. `team`: the member's key.
+    for (column, kind) in [
+        ("route", "TEXT"),
+        ("gate_until_ms", "INTEGER"),
+        ("gate_ended", "TEXT"),
+        ("class", "TEXT"),
+        ("matched", "TEXT"),
+        ("team", "TEXT"),
+        ("rules_version", "INTEGER"),
+    ] {
+        let there: bool = metadata.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bot_card_fallbacks') WHERE name = ?1)",
+            [column], |row| row.get(0),
+        )?;
+        if !there {
+            metadata.execute_batch(&format!("ALTER TABLE bot_card_fallbacks ADD COLUMN {column} {kind}"))?;
+        }
+    }
+    metadata.execute_batch(
+        "CREATE INDEX IF NOT EXISTS bot_card_fallbacks_gated ON bot_card_fallbacks (gate_until_ms)
+             WHERE gate_ended IS NULL AND gate_until_ms IS NOT NULL",
+    )?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;
     // Idempotent burst membership schema and hot-path indexes.
