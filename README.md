@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.279`)
+## At a Glance (`v0.8.280`)
 
 <p align="center">
   <picture>
@@ -84,12 +84,11 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.279](docs/releases/v0.8.279.md) *(build 311)*
-- Adds native GitHub integration across the workspace server, macOS, iOS, and web: one-click Device Flow sign-in through the public SwarmHub GitHub App (plus fine-grained PAT fallback), AES-256-GCM Vault token storage, per-bot access tiers (`none`, `read`, `comment`, `write`) with numeric repository ID allowlists, conditional `github_list`/`github_read`/`github_propose` MCP & CLI tools, human-approved `github_draft` cards with body-only edits and head-SHA/secret checks, and authenticated private-PR CI watches and triggers.
-- Eliminates multi-second workspace write-lock stalls by rewriting `circuit_breaker::refresh_artifacts` (14.9 s → 31 ms) and `rules::newest_task` (2.2 s → 1.4 ms) onto existing indexes, capping SQLite WAL size at 64 MiB (`PRAGMA journal_size_limit`), and fixing the chat header/footer so a bot actively working on your newest message never shows as "ready".
-- Fixes `agy_acp` sessions getting stuck in `queued_behind_active_work` after answering when a background task or timer outlives the reply, and eliminates frequent Browser Box "Connecting" hangs over slower links across macOS, iOS, and the workspace server.
+### [SwarmHub 0.8.280](docs/releases/v0.8.280.md) *(build 312)*
+- Adds a durable local reply spool (`claude-reply-spool/`) and serialized daemon drain for `capture-claude-reply` so Claude Code `Stop` replies are never dropped or left stuck during transient SQLite busy/lock stalls, with deduplicated transcript recovery.
+- Restricts Opus (`opus`, `ag-opus`) in the default helper capability matrix exclusively to `vision_video_3d` (video & 3D graphics), routing all other helper kinds and code reviews to Gemini Neon/Helium first with `ag-sonnet` and Claude `sonnet` fallback.
 
-[Everything in 0.8.279](docs/releases/v0.8.279.md)
+[Everything in 0.8.280](docs/releases/v0.8.280.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.258` – `v0.8.275`)

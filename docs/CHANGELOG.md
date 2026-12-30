@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.280 (2026-12-30)
+
+- Adds a durable local reply spool (`claude-reply-spool/`) and serialized daemon drain for `capture-claude-reply` so Claude Code `Stop` replies are never dropped or left stuck during transient SQLite busy/lock stalls, with deduplicated transcript recovery.
+- Restricts Opus (`opus`, `ag-opus`) in the default helper capability matrix exclusively to `vision_video_3d` (video & 3D graphics), routing all other helper kinds and code reviews to Gemini Neon/Helium first with `ag-sonnet` and Claude `sonnet` fallback.
+
 ## 0.8.279 (2026-12-30)
 
 - **Native GitHub integration (macOS, iOS, server, web):** Sign in with Device Flow through the public SwarmHub GitHub App or a fine-grained PAT, manage per-bot tiers (`none`, `read`, `comment`, `write`) and repository allowlists in Integrations, let bots read allowed repos via `github_list`/`github_read`, propose comments/issues/PRs via `github_propose` approval cards, and run authenticated private-PR CI watches and triggers.
