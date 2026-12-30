@@ -5656,7 +5656,7 @@ mod tests {
         let tx = conn.transaction().unwrap();
         history::publish_hook_reply_on(&tx, launch, "Antigravity CLI", text, Some(event), None).unwrap();
         let reply: i64 = tx.query_row("SELECT id FROM journal WHERE event_key=?1", [event], |r| r.get(0)).unwrap();
-        tx.execute("INSERT INTO task_reply_receipts(task,reply) VALUES(?1,?2)", [task, reply]).unwrap();
+        tx.execute("INSERT OR IGNORE INTO task_reply_receipts(task,reply) VALUES(?1,?2)", [task, reply]).unwrap();
         history::link_reply_to_task(&tx, reply, task).unwrap();
         tx.commit().unwrap();
     }
