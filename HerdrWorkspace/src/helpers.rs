@@ -3365,6 +3365,7 @@ async fn start(
     core::validate_task(&message).map_err(explain)?;
 
     let parent_bot = parent_route.bot;
+    let parent_backend = parent_route.backend;
     let (direct, in_holder, holder_only) = (transport.protocol.is_some(), transport.in_holder(), transport.holder_only());
 
     if !is_review && let Some(vault) = &w.vault {
@@ -3601,7 +3602,7 @@ async fn start(
             crate::sessions::holder_for(&w.history)
                 .launch_with_canary(
                     &w.core,
-                    route.backend,
+                    parent_backend,
                     parent_bot.as_deref(),
                     terminal_name,
                     source,
@@ -7784,7 +7785,7 @@ mod tests {
         if override_executable {
             let result = start(
                 &w, parent_key.clone(),
-                ("easy", Some("explicit".into()), "main".into(), Some(alias_checkout.to_str().unwrap().into()), None, None, None),
+                ((Some("easy"), None), Some("explicit".into()), "main".into(), Some(alias_checkout.to_str().unwrap().into()), None, None, None),
                 Some(("fixture diff".into(), "fixture fingerprint".into())), true, None,
             ).await;
             assert_eq!(result.err().as_deref(), Some(REVIEW_UNVERIFIED));
@@ -7802,7 +7803,7 @@ mod tests {
         let Some((expected_template, expected_model)) = expected else {
             let worktree = author_template == "codex";
             let (_, deferred) = start(
-                &w, parent_key, ("medium", Some("audit".into()), "check docs".into(),
+                &w, parent_key, ((Some("medium"), None), Some("audit".into()), "check docs".into(),
                     worktree.then(|| repo.to_str().unwrap().into()), worktree.then(worktree::Wanted::default),
                     Some("verify docs".into()), None), None, true, None,
             ).await.unwrap();
@@ -7857,7 +7858,7 @@ mod tests {
             let (_, review) = start(
                 w,
                 parent_key.into(),
-                (difficulty, Some("explicit".into()), "main".into(), Some(checkout.to_str().unwrap().into()), None, None, None),
+                ((Some(difficulty), None), Some("explicit".into()), "main".into(), Some(checkout.to_str().unwrap().into()), None, None, None),
                 Some(("fixture diff".into(), "fixture fingerprint".into())),
                 true,
                 None,
@@ -7883,7 +7884,7 @@ mod tests {
 
         let (_, deferred) = start(
             &w, parent_key.clone(),
-            ("easy", Some("bound".into()), "main".into(), Some(alias_checkout.to_str().unwrap().into()), None, None, None),
+            ((Some("easy"), None), Some("bound".into()), "main".into(), Some(alias_checkout.to_str().unwrap().into()), None, None, None),
             Some(("fixture diff".into(), "fixture fingerprint".into())), true, None,
         ).await.unwrap();
         deferred.unwrap().launch.await;
