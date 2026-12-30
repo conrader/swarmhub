@@ -3442,17 +3442,19 @@ async fn serve_with_approval_socket_and_probe(
         crate::live_reply::notify_reply(path, key);
     }
     if let Some(logical) = active_logical {
-        history::run_queued_write_with_budget(path, FREE_BUDGET, |db| free_turn(db, key, &logical))?;
+        history::run_queued_write_with_budget(path, FREE_BUDGET, |db| free_turn(db, key, session, &logical))?;
     }
     result
 }
 
-/// Ends the turn `logical` in the journal. False when the journal names another one, or none.
-fn free_turn(db: &mut Connection, key: &str, logical: &str) -> rusqlite::Result<bool> {
+/// Ends the turn `logical` of the provider's `session` in the journal. False when the journal names another turn or
+/// session, or none.
+fn free_turn(db: &mut Connection, key: &str, session: &str, logical: &str) -> rusqlite::Result<bool> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let freed = tx.execute(
-        "UPDATE structured_launches SET active_logical=NULL WHERE launch_key=?1 AND active_logical=?2",
-        params![key, logical],
+        "UPDATE structured_launches SET active_logical=NULL
+         WHERE launch_key=?1 AND provider_session=?2 AND active_logical=?3",
+        params![key, session, logical],
     )? == 1;
     if freed && !logical.starts_with(SELF_STARTED) {
         clear_session_active_task_on(&tx, key, logical)?;
@@ -3628,7 +3630,8 @@ async fn run(
                         // Only this process starts turns in the session. While it runs none, one that the journal
                         // still names is over.
                         let freed = active.is_none() && own.is_none()
-                            && f["target"].as_str().is_some_and(|logical| free_turn(db, key, logical).unwrap_or(false));
+                            && f["target"].as_str()
+                                .is_some_and(|logical| free_turn(db, key, session, logical).unwrap_or(false));
                         let _ = client.write_u8(u8::from(freed)).await;
                     }
                     Some("submit") if !f["guard"].is_null() && f["guard"] != "working" && active.is_some() => {
@@ -6476,6 +6479,9 @@ mod tests {
             d.history.db().unwrap().execute("UPDATE structured_launches SET active_logical='task:999'", []).unwrap();
             assert_eq!(d.held_by(a).unwrap(), Some(("task:999".into(), 999)));
             assert!(!d.settle(a, "task:998").await.unwrap(), "the journal names another turn");
+            let mut db = history::connection(d.history.file()).unwrap();
+            assert!(!free_turn(&mut db, &d.key, "replaced", "task:999").unwrap(), "the turn is that of another session");
+            drop(db);
             assert!(d.busy(a).unwrap());
             assert!(d.settle(a, "task:999").await.unwrap());
             assert_eq!(d.held_by(a).unwrap(), None);

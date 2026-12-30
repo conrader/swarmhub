@@ -1763,8 +1763,8 @@ pub(crate) async fn release_answered_turn(w: &Workspace, original: &Terminal, ho
     }
     if freed {
         eprintln!("Freed session {} from the answered turn {logical} for a waiting message.", current.address);
+        super::desk::kick();
     }
-    super::desk::kick();
     freed
 }
 

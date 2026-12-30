@@ -4441,18 +4441,20 @@ fn rests(log: &Transcript, since_ms: i64) -> bool {
     let Some(reply) = final_step(log.lines().rev()) else { return false };
     // Only the order of the lines tells what is newer. The news that a background task ended can have a lower index
     // than the reply before it. After the reply, only news of a tool call from before it leaves the model at rest.
-    let quiet = log
-        .lines()
-        .rev()
-        .filter(|line| !line.is_empty())
-        .map_while(|line| serde_json::from_slice::<Value>(line).ok())
-        .take_while(|step| step["type"] != "PLANNER_RESPONSE")
-        .all(|step| {
-            matches!(step["type"].as_str(), Some("GENERIC" | "RUN_COMMAND" | "TOOL_CALL"))
-                && step["step_index"].as_u64().is_some_and(|index| index < reply.index)
-        });
-    // The transcript keeps whole seconds.
-    quiet && begun_ms(log, reply.index).is_some_and(|at| at + 999 >= since_ms)
+    // Anything else, also a line that cannot be read, means that it may work.
+    for line in log.lines().rev().filter(|line| !line.is_empty()) {
+        let Ok(step) = serde_json::from_slice::<Value>(line) else { return false };
+        let index = step["step_index"].as_u64();
+        match step["type"].as_str() {
+            Some("PLANNER_RESPONSE") if index == Some(reply.index) => {
+                // The transcript keeps whole seconds.
+                return step_ms(line).is_some_and(|at| at + 999 >= since_ms);
+            }
+            Some("GENERIC" | "RUN_COMMAND" | "TOOL_CALL") if index.is_some_and(|index| index < reply.index) => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -5851,6 +5853,17 @@ mod tests {
             assert!(!rests(&format!("{woken}{}", step("GENERIC", "DONE", 6)), at));
         }
         assert!(!rests(&format!("{replied}{}", step("GENERIC", "RUNNING", 8)), at), "a new tool call");
+        for (status, calls, index) in [("DONE", json!([{"name":"run_command"}]), 8), ("RUNNING", json!([]), 8), ("RUNNING", json!([]), 6)] {
+            let planner = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":status,"step_index":index,
+                "content":"Now the next part.","tool_calls":calls,
+                "created_at":chrono::DateTime::from_timestamp_millis(at).unwrap().to_rfc3339()});
+            let goes_on = format!("{replied}{planner}\n");
+            assert!(!rests(&goes_on, at), "the model went on after the reply: {planner}");
+            assert!(!rests(&format!("{goes_on}{}", step("GENERIC", "DONE", 5)), at));
+        }
+        let corrupt = format!("{replied}{}\n", r#"{"type":"GENERIC","step_index":6,"#);
+        assert!(!rests(&corrupt, at), "nobody knows what the line says");
+        assert!(!rests(&format!("{corrupt}{}", step("GENERIC", "DONE", 6)), at));
         let newer = format!("{}{replied}", step("GENERIC", "DONE", 9));
         assert!(rests(&newer, at), "an earlier line can have a higher index");
         assert!(!rests(&format!("{replied}{}", input_line("Next", 8, at)), at));
