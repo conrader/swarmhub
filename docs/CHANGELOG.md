@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.278 (build 310)
+
+Server 0.2.198 · iOS 0.8.278 (build 45).
+
+- Auto-closes short helper-less Q&A Todos atomically after 10 minutes of quiet completion (guarded against open helpers, cards, drafts, waits, follow-up questions, and concurrent edits), adds a macOS **Reopen** undo button plus 48-hour follow-up reopening, and enforces a cap of 5 open person-questions per bot with optional `todo_wait --on` classification (#todo-7998 Phase 2).
+- Routes unanswered plain-text closing questions from bots through the main bot first while escalating all hard-brake actions (including imperative send/transfer/renewal verbs) directly to the person and honouring toggle-off immediately (#todo-7951).
+- Routes eligible Vault access requests from other bots through the main bot first with live refusal/revocation enforcement, atomic escalation audit writes, and `max_age_hours` filtering in `inbox_list` (#todo-7907).
+- Restricts the recent-turn check-in postponement window to recurring check-ins so one-off check-ins due during a turn queue immediately when the turn ends (#todo-7970).
+- Prevents duplicate `agy_acp` holder replies between the ACP wrapper and Antigravity transcript recovery (handling trailing newlines and preserving `context_tokens` usage without overwriting on re-entry), drains idle sessions safely with handoff when a bot's configured `session_backend` changes, and clears stale `active_logical` rows on ended holder sessions or uncancelled ACP turns (#todo-8321).
+
 ## 0.8.277 (build 309)
 
 Server 0.2.197 · iOS 0.8.277 (build 44).

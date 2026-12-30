@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.277`)
+## At a Glance (`v0.8.278`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,12 +76,12 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.277](docs/releases/v0.8.277.md) *(build 309)*
-- Shows waiting Todos in their own **Waiting** section across macOS and iOS (excluding them from the open badge), asks bots for short actionable titles instead of raw transcripts, and suppresses stale findings from already-shipped review commits.
-- Adds capability-based helper routing (`--kind`), projected quota-load tie-breaking across equally capable models, and a configurable macOS helper-kinds matrix; routes routine choice cards through the main bot before interrupting the person; and delivers `create_bot` approval outcomes and optional `initial_brief` hand-offs automatically.
-- Eliminates multi-minute workspace stalls caused by unindexed `helper_replies` view materialization and full-database `VACUUM INTO` backups (replaced with stepped SQLite backups and faster startup), keeps sent messages as separate chat bubbles, and accurately reflects queued and late-acknowledged turns in chat standing.
+### [SwarmHub 0.8.278](docs/releases/v0.8.278.md) *(build 310)*
+- Automatically closes short answered Q&A Todos after 10 minutes of quiet chat (with a one-click **Reopen** button on macOS and automatic 48-hour reopen on follow-ups) and enforces a cap of 5 open person-questions per bot.
+- Routes routine plain-text closing questions and pending Vault access requests through the main bot first (keeping hard brakes, revoked keys, and human denials strictly with the person), and fires one-off check-ins due during a turn immediately when the turn finishes instead of deferring them.
+- Eliminates duplicate `agy_acp` holder replies while preserving context-token usage for rotation, automatically drains idle sessions when a bot's configured session backend is rolled back, and clears stale `active_logical` rows when a holder session ends or ignores cancellation.
 
-[Everything in 0.8.277](docs/releases/v0.8.277.md)
+[Everything in 0.8.278](docs/releases/v0.8.278.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)
