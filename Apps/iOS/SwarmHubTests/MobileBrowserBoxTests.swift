@@ -302,7 +302,14 @@ struct MobileBrowserBoxTests {
         model.onVNCConnect = { _ in vncConnectCount += 1 }
         model.makeH264Client = {
             let client = BrowserBoxH264Client()
+            // The poll's watch connects quietly; only the take-over meets another controller.
+            let opened = OSAllocatedUnfairLock(initialState: 0)
             client.makeSocket = { _ in
+                let first = opened.withLock { count -> Bool in
+                    count += 1
+                    return count == 1
+                }
+                if first { return IOSMockH264Socket() }
                 let ws = IOSMockH264Socket(httpStatusCode: 409)
                 ws.fail(URLError(.badServerResponse))
                 return ws
@@ -355,6 +362,8 @@ struct MobileBrowserBoxTests {
         await waitUntil { model.transport == .vnc && vncConnected != nil }
 
         #expect(model.h264FallbackTriggered == true)
+        // Only for a while: one slow start must not keep this screen on VNC.
+        #expect(!model.h264Fallback.isActive(at: .now.addingTimeInterval(BrowserBoxH264Fallback.firstPause + 1)))
         #expect(model.transport == .vnc)
         #expect(vncConnected?.path == vncTicket)
         #expect(vncConnected?.control == false)
@@ -369,6 +378,35 @@ struct MobileBrowserBoxTests {
         #expect(posts.count == 2)
         #expect(requestBodyJSON(posts[0])["protocol"] as? String == "h264")
         #expect(requestBodyJSON(posts[1])["protocol"] == nil)
+    }
+
+    @Test func vncScreenThatGoesQuietEndsInsteadOfConnectingForever() async {
+        let (api, _) = BrowserBoxMockURLProtocol.makeAPI { req in
+            switch (req.httpMethod, req.url?.path) {
+            case ("GET", iosBotPath):
+                return (200, jsonData(["state": "running", "can_resume": true, "streams": ["vnc"]]))
+            case ("POST", iosBotPath):
+                return (200, jsonData(["path": vncTicket]))
+            case ("GET", "/api/browser-box"):
+                return (200, jsonData(["enabled": true, "bot": iosBotID]))
+            default:
+                return (404, Data())
+            }
+        }
+
+        let model = MobileBrowserBoxModel(botID: iosBotID, botName: "Jarvis", api: api)
+        model.vncOpenTimeout = .milliseconds(60)
+        var disconnects = 0
+        model.onVNCDisconnect = { disconnects += 1 }
+        await model.poll()
+        await waitUntil {
+            if case .ended = model.link { return true }
+            return false
+        }
+        // `.ended` is what the next poll opens again; the quiet socket is closed.
+        #expect(model.link == .ended("The screen did not answer in time."))
+        #expect(model.pendingVNCConnection == nil)
+        #expect(disconnects >= 2)
     }
 
     @Test func botTakeBackNoteSurfacesAndResumesWatching() async {

@@ -198,6 +198,10 @@ public enum BrowserBoxURL {
     /// Chrome (the bridge allows six minutes).
     public static let startSeconds: TimeInterval = 420
 
+    /// The same for a box that already runs (`existing_only`): the bridge answers at once and starts nothing, so a longer
+    /// silence is a dead connection and the screen asks again.
+    public static let resumeSeconds: TimeInterval = 20
+
     /// How long stopping a running Browser Box container may take.
     public static let stopSeconds: TimeInterval = 240
 

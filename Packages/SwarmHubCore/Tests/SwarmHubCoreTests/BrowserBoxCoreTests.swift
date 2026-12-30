@@ -58,6 +58,27 @@ private final class ConflictMockSocket: BrowserBoxH264Socket, @unchecked Sendabl
     }
 }
 
+/// A socket whose messages the test sends, one by one.
+private final class StreamMockSocket: BrowserBoxH264Socket, @unchecked Sendable {
+    private let queue = OSAllocatedUnfairLock(initialState: [Data]())
+
+    func push(_ message: BrowserBoxH264Wire.ServerMessage) {
+        let data = BrowserBoxH264Wire.encode(message)
+        queue.withLock { $0.append(data) }
+    }
+
+    func resume() {}
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        while true {
+            let next = queue.withLock { state -> Data? in state.isEmpty ? nil : state.removeFirst() }
+            if let next { return .data(next) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+    func send(_ data: Data) async throws {}
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
+}
+
 struct BrowserBoxCoreTests {
     // MARK: - Status & WaitingForPerson Decoding
 
@@ -160,7 +181,9 @@ struct BrowserBoxCoreTests {
 
         let calls = transport.endpoints
         #expect(calls.count == 4)
-        #expect(calls[1].timeout == 420)
+        // The box runs, so the bridge answers at once: a silent request must not hold the screen for minutes.
+        #expect(calls[1].timeout == BrowserBoxURL.resumeSeconds)
+        #expect(try SwarmHubEndpoint.browserBoxTicket(botID: "bot-1", control: false).timeout == 420)
         #expect(calls[2].timeout == 240)
         let ticketBody = try #require(calls[1].body.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])
         #expect(ticketBody["control"] as? Bool == true)
@@ -239,6 +262,128 @@ struct BrowserBoxCoreTests {
         }
         #expect(conflictMessage == BrowserBoxH264Client.conflictMessage)
         #expect(fallbackCalled == false)
+    }
+
+    @MainActor @Test func refusedWatcherFallsBackInsteadOfNamingAnotherController() async throws {
+        let client = BrowserBoxH264Client()
+        client.makeSocket = { _ in ConflictMockSocket(statusCode: 409) }
+        var conflict: String?
+        var fallback: String?
+        client.onConflict = { conflict = $0 }
+        client.onFallbackRequired = { fallback = $0 }
+
+        let base = try #require(URL(string: "http://127.0.0.1:49152"))
+        client.connect(path: testTicket, control: false, connection: base)
+        for _ in 0..<100 where fallback == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(fallback != nil)
+        #expect(conflict == nil)
+    }
+
+    // MARK: - Waiting for the first picture
+
+    @MainActor @Test func slowConnectionKeepsH264WhileTheStreamArrives() async throws {
+        // Two round trips and the encoder's start alone took longer than the old 2.5 s on a slow link.
+        #expect(BrowserBoxH264Client.defaultFirstFrameTimeout >= .seconds(8))
+
+        let client = BrowserBoxH264Client()
+        let socket = StreamMockSocket()
+        client.makeSocket = { _ in socket }
+        client.firstFrameTimeout = .seconds(2)
+        client.encoderStartTimeout = .seconds(2)
+        var fallback: String?
+        var picture = false
+        client.onFallbackRequired = { fallback = $0 }
+        client.onFirstFrame = { _, _, _ in picture = true }
+
+        let base = try #require(URL(string: "http://127.0.0.1:49152"))
+        client.connect(path: testTicket, control: false, connection: base)
+        // The picture comes 2.4 s after the start, but never more than 1.2 s after the last sign of life.
+        try await Task.sleep(for: .milliseconds(1200))
+        socket.push(.meta(.init(width: 1280, height: 800, fps: 20, codec: "h264", control: false)))
+        try await Task.sleep(for: .milliseconds(1200))
+        socket.push(.videoAU(.init(
+            ptsMicros: 1, flags: 0x01, width: 1280, height: 800, annexB: annexB4([validSPS, validPPS, validIDR])
+        )))
+        for _ in 0..<100 where !picture {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(picture)
+        #expect(fallback == nil)
+        client.disconnect()
+    }
+
+    @MainActor @Test func streamWithoutAPictureFallsBackAtTheLimit() async throws {
+        let client = BrowserBoxH264Client()
+        let socket = StreamMockSocket()
+        client.makeSocket = { _ in socket }
+        client.firstFrameTimeout = .seconds(30)
+        client.encoderStartTimeout = .seconds(30)
+        client.firstFrameLimit = .milliseconds(200)
+        var fallback: String?
+        client.onFallbackRequired = { fallback = $0 }
+
+        let base = try #require(URL(string: "http://127.0.0.1:49152"))
+        client.connect(path: testTicket, control: false, connection: base)
+        for _ in 0..<200 where fallback == nil {
+            socket.push(.pong(1))
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(fallback != nil)
+    }
+
+    @MainActor @Test func framesWithoutAKeyframeCannotOutrunTheLimit() async throws {
+        let client = BrowserBoxH264Client()
+        let socket = StreamMockSocket()
+        client.makeSocket = { _ in socket }
+        // The silence ends before the limit at first, and after it later on: both ways to arm the timer.
+        client.firstFrameTimeout = .seconds(1)
+        client.encoderStartTimeout = .seconds(1)
+        client.firstFrameLimit = .milliseconds(1500)
+        var fallback: String?
+        var picture = false
+        client.onFallbackRequired = { fallback = $0 }
+        client.onFirstFrame = { _, _, _ in picture = true }
+
+        let base = try #require(URL(string: "http://127.0.0.1:49152"))
+        let start = ContinuousClock.now
+        client.connect(path: testTicket, control: false, connection: base)
+        // The stream never goes quiet, so only the limit can end the wait.
+        while fallback == nil, ContinuousClock.now - start < .seconds(10) {
+            for pts in 0..<5 {
+                socket.push(.videoAU(.init(
+                    ptsMicros: UInt64(pts), flags: 0x00, width: 1280, height: 800, annexB: annexB4([validPSlice])
+                )))
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(fallback == BrowserBoxH264Client.firstFrameTimeoutReason)
+        #expect(ContinuousClock.now - start >= .milliseconds(1500))
+        #expect(!picture)
+        client.disconnect()
+    }
+
+    @Test func h264ComesBackAfterASlowStart() {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let first = BrowserBoxH264Fallback.firstPause
+        var fallback = BrowserBoxH264Fallback()
+        #expect(!fallback.isActive(at: start))
+
+        fallback.gaveUp(at: start)
+        #expect(fallback.isActive(at: start.addingTimeInterval(first - 1)))
+        #expect(!fallback.isActive(at: start.addingTimeInterval(first + 1)))
+
+        // Each failure in a row doubles the pause, up to a limit; a picture starts over.
+        fallback.gaveUp(at: start)
+        #expect(fallback.isActive(at: start.addingTimeInterval(first + 1)))
+        for _ in 0..<40 { fallback.gaveUp(at: start) }
+        #expect(!fallback.isActive(at: start.addingTimeInterval(BrowserBoxH264Fallback.longestPause + 1)))
+        fallback.pictureArrived()
+        #expect(!fallback.isActive(at: start))
+
+        fallback.turnOff()
+        #expect(fallback.isActive(at: .distantFuture))
     }
 
     // MARK: - VideoCoordinateMapper & X11Keysym

@@ -49,7 +49,7 @@ import UIKit
     private(set) var videoSize = CGSize(width: 1280, height: 800)
     private(set) var screenReachable: Bool
     private(set) var serverSupportsH264 = false
-    private(set) var h264FallbackTriggered = false
+    private(set) var h264Fallback = BrowserBoxH264Fallback()
     private(set) var consecutiveDecodeFailures = 0
     private(set) var pendingVNCConnection: VNCConnection?
 
@@ -57,11 +57,17 @@ import UIKit
     var keyboardVisible = false
     var zoomFitTrigger = 0
 
+    /// H.264 gave up a moment ago (or for good), so the next open uses VNC.
+    var h264FallbackTriggered: Bool { h264Fallback.isActive() }
     var shouldUseH264: Bool { serverSupportsH264 && !h264FallbackTriggered }
     var isControlling: Bool { link == .controlling }
     var isWatching: Bool { link == .watching }
 
     @ObservationIgnored var pollInterval: Duration = .seconds(3)
+    /// How long a VNC screen may take, the page's load and the handshake included. A socket that opened and then went
+    /// quiet reports nothing, so without this the screen says "Connecting" until the person does something.
+    @ObservationIgnored var vncOpenTimeout: Duration = .seconds(20)
+    @ObservationIgnored private var vncOpenTimer: Task<Void, Never>?
     @ObservationIgnored var reachable: (URL) -> Bool = BrowserBoxURL.screenReachable
     @ObservationIgnored var makeH264Client: () -> BrowserBoxH264Client = { BrowserBoxH264Client() }
     @ObservationIgnored var readPasteboard: () -> String? = { UIPasteboard.general.string }
@@ -225,7 +231,7 @@ import UIKit
         } catch WorkspaceAPI.Failure.http(let statusCode, _)
             where useH264 && [400, 415, 422, 501].contains(statusCode) {
             guard openRequest == requestID, !retired else { return }
-            h264FallbackTriggered = true
+            h264Fallback.turnOff()
             await open(control: control, forceVNC: true)
             return
         } catch {
@@ -347,6 +353,8 @@ import UIKit
         rendererBridge?.flush(removeImage: false, resetFailureTracking: true)
         activeVNCAttemptID = nil
         pendingVNCConnection = nil
+        vncOpenTimer?.cancel()
+        vncOpenTimer = nil
         onVNCDisconnect?()
         scrollAccumX = 0
         scrollAccumY = 0
@@ -414,6 +422,7 @@ import UIKit
                 self.videoSize = CGSize(width: width, height: height)
             }
             self.link = effectiveControl ? .controlling : .watching
+            self.h264Fallback.pictureArrived()
             if effectiveControl {
                 self.syncClipboardToRemote()
             }
@@ -455,6 +464,15 @@ import UIKit
         let connection = VNCConnection(path: path, control: control, baseURL: api.base, attemptID: attemptID)
         pendingVNCConnection = connection
         onVNCConnect?(connection)
+        vncOpenTimer?.cancel()
+        let limit = vncOpenTimeout
+        vncOpenTimer = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: limit)
+            guard !Task.isCancelled, let self, self.activeVNCAttemptID == attemptID, case .opening = self.link else { return }
+            // The next poll opens it again.
+            self.disconnectTransport(resetLink: false)
+            self.link = .ended("The screen did not answer in time.")
+        }
     }
 
     private func handleConflict(_ detail: String?) {
@@ -469,13 +487,13 @@ import UIKit
         link = .conflict(message)
     }
 
-    private func handleH264Fallback(control: Bool, reason: String) {
+    private func handleH264Fallback(control: Bool, reason: String, decoderFailed: Bool = false) {
         guard !retired, transport == .h264 else { return }
         h264SessionID &+= 1
         h264SessionActive = false
         h264Client?.disconnect()
         rendererBridge?.flush(removeImage: true, resetFailureTracking: true)
-        h264FallbackTriggered = true
+        if decoderFailed { h264Fallback.turnOff() } else { h264Fallback.gaveUp() }
         transport = .vnc
         if busy != nil || isInBackground {
             link = .ended(reason)
@@ -494,11 +512,11 @@ import UIKit
         if isFailure {
             consecutiveDecodeFailures += 1
             if case .opening = link {
-                handleH264Fallback(control: currentControl, reason: "Hardware H.264 decoder failed.")
+                handleH264Fallback(control: currentControl, reason: "Hardware H.264 decoder failed.", decoderFailed: true)
                 return
             }
             if consecutiveDecodeFailures >= 3 {
-                handleH264Fallback(control: currentControl, reason: "Repeated H.264 decode failures.")
+                handleH264Fallback(control: currentControl, reason: "Repeated H.264 decode failures.", decoderFailed: true)
                 return
             }
         }

@@ -509,7 +509,7 @@ public struct SwarmHubEndpoint: Sendable, Equatable {
             method: .post,
             path: "/api/browser-boxes/\(bot)",
             body: body,
-            timeout: BrowserBoxURL.startSeconds
+            timeout: existingOnly ? BrowserBoxURL.resumeSeconds : BrowserBoxURL.startSeconds
         )
     }
 

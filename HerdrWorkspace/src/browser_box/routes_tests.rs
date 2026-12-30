@@ -213,13 +213,35 @@ async fn a_warm_ticket_defers_docker_verification_to_the_upgrade() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let ticket = r.ticket(true).await;
-    assert_eq!(r.upgrade(&ticket).await.err(), Some(409));
+    // Not 409, which the apps read as another person in control.
+    assert_eq!(r.upgrade(&ticket).await.err(), Some(503));
     assert_eq!(r.upgrade(&ticket).await.err(), Some(401));
     assert!(!crate::desktop::controlled(&r.key()));
     assert_eq!(r.w.browser_boxes.viewers_for_test(&r.bot), 0);
 
     std::fs::rename(unavailable, cli).unwrap();
     assert!(r.upgrade(&r.ticket(true).await).await.is_ok());
+}
+
+#[tokio::test]
+async fn opening_a_screen_does_not_wait_for_the_journal_writer() {
+    let r = rig("box-writer", true).await;
+    let data = r.w.history.file().parent().unwrap().to_path_buf();
+    let present = crate::browser_box::present(r.w.history.clone(), data);
+    // Another thread holds the writer until both checks are through, or for three seconds when one waits for it.
+    let (ready, locked) = std::sync::mpsc::channel();
+    let (done, release) = std::sync::mpsc::channel();
+    let writer = r.w.history.clone();
+    let thread = std::thread::spawn(move || {
+        let _db = writer.db().unwrap();
+        ready.send(()).unwrap();
+        release.recv_timeout(Duration::from_secs(3)).is_ok()
+    });
+    locked.recv().unwrap();
+    assert!(crate::browser_box::known(&r.w, &r.bot).is_ok());
+    assert_eq!(present(r.bot.as_str()), Ok(()));
+    let _ = done.send(());
+    assert!(thread.join().unwrap(), "opening a screen waited for the journal writer");
 }
 
 #[tokio::test]
@@ -958,7 +980,7 @@ async fn resuming_a_screen_cannot_reverse_stop_or_redeem_an_old_grant() {
     assert_eq!(r.post(&path, json!({"control":false,"existing_only":true})).await.0, 409);
     assert_eq!(r.get(&path).await.1["state"], "stopped");
     let new = r.ticket(false).await;
-    assert_eq!(r.upgrade(&ticket).await.err(), Some(409));
+    assert_eq!(r.upgrade(&ticket).await.err(), Some(503));
     assert!(!crate::desktop::controlled(&r.key()));
     assert!(r.upgrade(&new).await.is_ok());
 }
@@ -973,7 +995,7 @@ async fn failed_takeover_does_not_replace_the_viewed_box() {
     let reject = TcpListener::bind("127.0.0.1:0").await.unwrap();
     boxes.running.lock().unwrap().get_mut(&r.bot).unwrap().port = reject.local_addr().unwrap().port();
     let failure = tokio::spawn(async move { drop(reject.accept().await.unwrap()) });
-    assert_eq!(r.upgrade(&r.ticket(true).await).await.err(), Some(409));
+    assert_eq!(r.upgrade(&r.ticket(true).await).await.err(), Some(503));
     failure.await.unwrap();
     assert!(!crate::desktop::controlled(&r.key()));
     assert_eq!(boxes.viewers_for_test(&r.bot), 1);
@@ -1338,7 +1360,7 @@ async fn h264_streams_protocol_routing_legacy_fallback_and_control_parity() {
     r.until_released().await;
     assert_eq!(r.get(&path).await.1["note"], json!("Bot took the browser back."));
 
-    // 3) Older running door without H.264 secrets: H.264 upgrade returns 409 cleanly without leaking control,
+    // 3) Older running door without H.264 secrets: H.264 upgrade returns 503 cleanly without leaking control,
     //    while VNC upgrade still works.
     {
         let mut map = r.w.browser_boxes.running.lock().unwrap();
@@ -1348,7 +1370,7 @@ async fn h264_streams_protocol_routing_legacy_fallback_and_control_parity() {
     }
     let seq_legacy = crate::desktop::handback_seq(&r.key());
     let (_, legacy_h264) = r.post(&path, json!({"control": true, "protocol": "h264"})).await;
-    assert_eq!(r.upgrade(legacy_h264["path"].as_str().unwrap()).await.err(), Some(409));
+    assert_eq!(r.upgrade(legacy_h264["path"].as_str().unwrap()).await.err(), Some(503));
     assert!(!crate::desktop::controlled(&r.key()));
     assert_eq!(crate::desktop::handback_seq(&r.key()), seq_legacy);
 

@@ -307,7 +307,9 @@ async fn server_set(State(w): State<Workspace>, Json(turn): Json<Turn>) -> Respo
 /// The registered bot with this id (in lowercase, as the bots' routes take it), or 404.
 pub(crate) fn known(w: &Workspace, bot: &str) -> Result<String, ApiError> {
     let id = bot.to_ascii_lowercase();
-    match crate::bots::one(&*w.history.db()?, &id) {
+    // A read of its own: a status, a ticket and the screen's socket each ask, and none may wait for the journal's writer.
+    let db = w.history.reader().map_err(crate::history::StoreError::from)?;
+    match crate::bots::one(&db, &id) {
         Ok(Some(_)) => Ok(id),
         Ok(None) => Err(ApiError::NotFound),
         Err(error) => Err(crate::history::StoreError::from(error).into()),
