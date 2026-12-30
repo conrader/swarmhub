@@ -2747,7 +2747,7 @@ async fn person_core(
 }
 
 /// Whether `agent` runs no more. A backend that does not answer says nothing.
-async fn session_ended(w: &Workspace, agent: &Terminal) -> bool {
+async fn session_has_ended(w: &Workspace, agent: &Terminal) -> bool {
     use crate::core::Failure;
     match w.refresh_agent(agent).await {
         Ok(current) => current.launch_key() != agent.launch_key() || current.require_live().is_err(),
@@ -2763,7 +2763,7 @@ async fn session_ended(w: &Workspace, agent: &Terminal) -> bool {
 /// send that may paste the text a second time (`warm::allow_recovery_write`): its error can be about the second paste.
 pub(crate) async fn ended_unsent(w: &Workspace, agent: &Terminal, error: &crate::core::Failure) -> bool {
     matches!(crate::delivery_failure(error).0, crate::history::State::NotSent)
-        && (error.not_running() || session_ended(w, agent).await)
+        && (error.not_running() || session_has_ended(w, agent).await)
 }
 
 /// Delivers the next queued person turn once its agent is free.
@@ -2878,7 +2878,7 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
         }
         let prepared = crate::stage_message(w, &agent, &core_id, &item.prompt, &files).await;
         // A session that ended took its files with it. The next one gets its own copies.
-        if prepared.is_err() && session_ended(w, &agent).await {
+        if prepared.is_err() && session_has_ended(w, &agent).await {
             return waiting("Waiting for a live session.");
         }
         match prepared {
