@@ -2,7 +2,7 @@ import Foundation
 import SwarmHubCore
 
 enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
-    case gmail, drive, calendar, whatsapp, telegram, line, wechat, messenger
+    case gmail, drive, calendar, whatsapp, telegram, line, wechat, messenger, github
 
     var id: Self { self }
 
@@ -16,6 +16,7 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
         case .line: "LINE"
         case .wechat: "WeChat"
         case .messenger: "Facebook Messenger"
+        case .github: "GitHub"
         }
     }
 
@@ -29,6 +30,16 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
         case .line: "Connect Official API or personal accounts"
         case .wechat: "Connect WeCom, Official, or personal accounts"
         case .messenger: "Personal chats via Browser Box"
+        case .github: SwarmHubL10n.tr(MobileIntegrationProvider.github.summaryKey)
+        }
+    }
+
+    /// Shown while the person finishes signing in somewhere else.
+    var waitingText: String {
+        switch self {
+        case .gmail, .drive, .calendar: "Waiting for Google authorization"
+        case .github: SwarmHubL10n.tr("Waiting for GitHub…")
+        case .whatsapp, .telegram, .line, .wechat, .messenger: "Pairing"
         }
     }
 
@@ -37,6 +48,7 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
         case .gmail: .readDraft
         case .drive, .calendar: .readWrite
         case .whatsapp, .telegram, .line, .wechat, .messenger: .readSend
+        case .github: .write
         }
     }
 
@@ -55,6 +67,8 @@ enum IntegrationProvider: String, CaseIterable, Identifiable, Sendable {
             return account.elevatedAccess || current == elevatedAccess ? [.none, .read, elevatedAccess] : [.none, .read]
         case .whatsapp, .telegram, .line, .wechat, .messenger:
             return [.none, .read, .readDraft, .readSend, .sendOnly]
+        case .github:
+            return [.none, .read, .comment, .write]
         }
     }
 
@@ -70,6 +84,8 @@ enum IntegrationAccess: String, Identifiable, Sendable {
     case readDraft = "read_draft"
     case readSend = "read_send"
     case readWrite = "read_write"
+    /// GitHub. A person approves everything a bot posts there.
+    case comment, write
 
     var id: Self { self }
 
@@ -82,6 +98,8 @@ enum IntegrationAccess: String, Identifiable, Sendable {
         case .readDraft: "Read & Draft"
         case .readSend: "Read & Send"
         case .readWrite: "Read & Write"
+        case .comment: SwarmHubL10n.tr("Comment")
+        case .write: SwarmHubL10n.tr("Write")
         }
     }
 
@@ -120,6 +138,7 @@ struct IntegrationAccount: Identifiable, Sendable {
     var line: HerdrLine.Account? = nil
     var wechat: HerdrWeChat.Account? = nil
     var messenger: HerdrMessenger.Account? = nil
+    var github: MobileIntegrationAccount? = nil
     var defaults: IntegrationDefaults?
 
     var lastError: String?
@@ -130,11 +149,19 @@ struct IntegrationAccount: Identifiable, Sendable {
     var whatsappNumber: WhatsAppAccount? = nil
 
     var isGoogle: Bool {
-        whatsapp == nil && telegram == nil && line == nil && wechat == nil && messenger == nil
+        whatsapp == nil && telegram == nil && line == nil && wechat == nil && messenger == nil && github == nil
     }
 
     var connectionIssue: String? {
         if let lastError, !lastError.isEmpty { return lastError }
+        if let github {
+            switch github.state {
+            case .needsRepositories:
+                return SwarmHubL10n.tr("Signed in. Now choose which repositories SwarmHub may see on GitHub.")
+            case .needsReconnect: return SwarmHubL10n.tr("Needs reconnect")
+            case .connected, .off, .pairing, .error: return nil
+            }
+        }
         if let messenger, messenger.requiresTakeControl {
             return messenger.takeControlHint
         }
@@ -144,7 +171,7 @@ struct IntegrationAccount: Identifiable, Sendable {
         return nil
     }
 
-    var isConnected: Bool { whatsapp?.isConnected ?? telegram?.isConnected ?? line?.isConnected ?? wechat?.isConnected ?? messenger?.isConnected ?? (connectionIssue == nil) }
+    var isConnected: Bool { github.map { $0.state == .connected || $0.state == .off } ?? whatsapp?.isConnected ?? telegram?.isConnected ?? line?.isConnected ?? wechat?.isConnected ?? messenger?.isConnected ?? (connectionIssue == nil) }
 
     func access(for bot: String) -> IntegrationAccess {
         grants.first { $0.key.caseInsensitiveCompare(bot) == .orderedSame }?.value ?? .none
@@ -377,7 +404,8 @@ enum IntegrationBotAccessPlan {
     /// Plans a safe "Grant read" update affecting only bots currently at `.none` (never downgrading higher grants).
     static func grantReadToUngranted(for bots: [String], in account: IntegrationAccount) -> [IntegrationBulkGrantUpdate] {
         bots.compactMap { bot in
-            guard account.access(for: bot) == .none else { return nil }
+            guard account.access(for: bot) == .none,
+                  !account.asksForRepositories(bot: bot, access: .read) else { return nil }
             return IntegrationBulkGrantUpdate(
                 bot: bot,
                 access: .read,
@@ -492,6 +520,8 @@ struct IntegrationListing: Sendable {
     var wechatOfficialAccountReady = true
     var wechatBridgeReady = false
     var messengerBridgeReady = false
+    var gitHubAppReady = false
+    var gitHubInstallURL: URL? = nil
 
     var resumableWhatsAppAccount: HerdrWhatsApp.Account? {
         accounts.lazy.compactMap(\.whatsapp).first { !$0.isLoggedOut && !$0.isConnected }
@@ -587,6 +617,8 @@ extension HerdrClient {
                                       bots: listing.bots,
                                       accounts: listing.accounts.map(IntegrationAccount.init(messenger:)),
                                       messengerBridgeReady: listing.bridgeReady)
+        case .github:
+            return IntegrationListing(github: try await github.listAccounts(provider: .github))
         }
     }
 
@@ -626,7 +658,7 @@ extension HerdrClient {
             address = try await gdriveOAuthStart(label: "", write: elevated, rootFolderId: driveFolderID, accountID: accountID, loginHint: loginHint).url
         case .calendar:
             address = try await gcalStartOAuth(label: "", write: elevated, accountID: accountID, loginHint: loginHint).url
-        case .whatsapp, .telegram, .line, .wechat, .messenger:
+        case .whatsapp, .telegram, .line, .wechat, .messenger, .github:
             throw Failure.invalidURL
         }
         guard let url = URL(string: address) else { throw Failure.invalidURL }
@@ -755,6 +787,7 @@ extension HerdrClient {
         case .line: _ = try await lineUpdateAccount(accountId: id, .init(enabled: enabled))
         case .wechat: _ = try await wechatUpdateAccount(accountId: id, .init(enabled: enabled))
         case .messenger: _ = try await messengerUpdateAccount(accountId: id, .init(enabled: enabled))
+        case .github: try await github.setEnabled(provider: .github, accountID: id, enabled: enabled)
         }
     }
 
@@ -802,6 +835,9 @@ extension HerdrClient {
                 allowGroups: allowGroups,
                 chatAllowlist: chatAllowlist
             )
+        case .github:
+            // The tier alone: the server keeps the saved repositories.
+            try await github.setGitHubGrant(accountID: id, botName: bot, access: access.shared, repos: nil)
         case .messenger:
             guard let access = HerdrMessenger.AccessLevel(integrationAccess: access) else { return }
             _ = try await messengerSetGrant(
@@ -902,6 +938,13 @@ extension HerdrClient {
             }
             _ = try await wechatUpdateGrants(accountId: id, grants: payload)
             return IntegrationBulkGrantResult(updated: payload.count, failedBots: [], firstError: nil)
+        case .github:
+            let updated = try await github.setBulkBotGrants(
+                provider: .github,
+                accountID: id,
+                updates: updates.map { MobileBulkGrantUpdate(bot: $0.bot, access: $0.access.shared) }
+            )
+            return IntegrationBulkGrantResult(updated: updated, failedBots: [], firstError: nil)
         case .messenger:
             let payload: [HerdrMessenger.GrantUpdate] = updates.compactMap { update in
                 guard let access = HerdrMessenger.AccessLevel(integrationAccess: update.access) else { return nil }
@@ -1013,10 +1056,14 @@ extension HerdrClient {
         case .messenger:
             let account = try await messengerStatus(accountId: id, refresh: true)
             return account.statusSummaryMessage
+        case .github:
+            return try await github.testAccount(provider: .github, accountID: id)
         }
     }
 
-    func disconnectIntegration(_ provider: IntegrationProvider, id: String) async throws {
+    /// Returns the page where the person can also revoke the sign-in, for a service that has one.
+    @discardableResult
+    func disconnectIntegration(_ provider: IntegrationProvider, id: String) async throws -> URL? {
         switch provider {
         case .gmail: try await gmailDeleteAccount(id: id)
         case .drive: _ = try await gdriveDelete(id: id)
@@ -1026,6 +1073,8 @@ extension HerdrClient {
         case .line: _ = try await lineDisconnect(accountId: id)
         case .wechat: _ = try await wechatDisconnect(accountId: id)
         case .messenger: _ = try await messengerDisconnect(accountId: id)
+        case .github: return GitHubLink.validated(try await github.disconnectGitHub(accountID: id).revokeURL)
         }
+        return nil
     }
 }

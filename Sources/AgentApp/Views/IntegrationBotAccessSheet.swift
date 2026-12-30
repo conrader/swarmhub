@@ -1,3 +1,5 @@
+import SwarmHubCore
+import SwarmHubUI
 import SwiftUI
 
 /// Wraps compact permission chips cleanly across rows inside an account card.
@@ -80,8 +82,8 @@ func integrationAccessTone(_ access: IntegrationAccess) -> Color {
     switch access {
     case .none: return .secondary
     case .read: return AppColor.sky
-    case .draftOnly, .readDraft: return .indigo
-    case .sendOnly, .readSend, .readWrite: return .orange
+    case .draftOnly, .readDraft, .comment: return .indigo
+    case .sendOnly, .readSend, .readWrite, .write: return .orange
     }
 }
 
@@ -188,6 +190,14 @@ struct IntegrationBotAccessSummary: View {
 }
 
 /// Dedicated, searchable, scalable "Manage Bot Access" sheet shared across all 8 integrations.
+/// Repositories of GitHub bots, for `BotAccessManagerSheet`.
+struct GitHubBotAccessActions {
+    let installURL: URL?
+    let load: @MainActor () async throws -> GitHubRepoListing
+    /// Saves a tier with its repositories. Returns what went wrong, or nil.
+    let save: @MainActor (_ bot: String, IntegrationAccess, GitHubRepoChoice) async -> String?
+}
+
 struct BotAccessManagerSheet: View {
     let provider: IntegrationProvider
     let account: IntegrationAccount
@@ -198,7 +208,16 @@ struct BotAccessManagerSheet: View {
     let feedback: String?
     let onSetGrant: (String, IntegrationAccess, Bool, [String]?) -> Void
     let onApplyBulk: ([IntegrationBulkGrantUpdate]) -> Void
+    var gitHub: GitHubBotAccessActions? = nil
 
+    /// The bot whose repositories are being chosen, and the tier to save with them.
+    private struct RepoTarget: Identifiable {
+        let bot: String
+        let access: IntegrationAccess
+        var id: String { bot }
+    }
+
+    @State private var repoTarget: RepoTarget?
     @Environment(\.dismiss) private var dismiss
     @State private var searchQuery = ""
     @State private var filter: BotAccessFilter = .all
@@ -447,6 +466,17 @@ struct BotAccessManagerSheet: View {
         }
         .frame(minWidth: 560, idealWidth: 640, minHeight: 480, idealHeight: 580)
         .onAppear { searchFocused = true }
+        .sheet(item: $repoTarget) { target in
+            if let gitHub, let shared = account.github {
+                GitHubRepoPickerSheet(
+                    botName: target.bot,
+                    grant: shared.grant(for: target.bot),
+                    installURL: shared.gitHubAuth == .app ? gitHub.installURL : nil,
+                    load: gitHub.load,
+                    save: { await gitHub.save(target.bot, target.access, $0) }
+                )
+            }
+        }
         .confirmationDialog(
             L10n.tr("Revoke access for %lld bots?", Int64(revokeUpdates.count)),
             isPresented: $confirmRevokeAll,
@@ -487,6 +517,17 @@ struct BotAccessManagerSheet: View {
                         .font(.subheadline)
                         .foregroundStyle(integrationAccessTone(access))
                 }
+                if access != .none, let shared = account.github {
+                    Button {
+                        repoTarget = RepoTarget(bot: bot, access: access)
+                    } label: {
+                        GitHubRepoSummary(grant: shared.grant(for: bot))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(working || bulkApplying)
+                    .help(SwarmHubL10n.tr("Choose repositories"))
+                    .accessibilityIdentifier("integrations.botAccess.repositories.\(bot)")
+                }
             }
             Spacer(minLength: 12)
             if showGroupToggle {
@@ -500,7 +541,11 @@ struct BotAccessManagerSheet: View {
             }
             Picker("Access for \(bot)", selection: Binding(get: { access }, set: { next in
                 guard next != access else { return }
-                onSetGrant(bot, next, allowGroups, existingAllowlist)
+                if account.asksForRepositories(bot: bot, access: next) {
+                    repoTarget = RepoTarget(bot: bot, access: next)
+                } else {
+                    onSetGrant(bot, next, allowGroups, existingAllowlist)
+                }
             })) {
                 ForEach(choices) { choice in
                     Text(choice.title(for: provider)).tag(choice)

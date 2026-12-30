@@ -96,6 +96,8 @@ private struct IntegrationsHubContent: View {
     @State private var accountFeedback: [String: String] = [:]
     @State private var pendingRefresh = Set(IntegrationProvider.allCases)
     @State private var starting: IntegrationProvider?
+    @State private var gitHubSignIn: GitHubSignInTarget?
+    @State private var gitHubRevokeURL: URL?
     @State private var connectTask: Task<Void, Never>?
     @State private var busy = false
     @State private var flow: ConnectFlow?
@@ -122,14 +124,24 @@ private struct IntegrationsHubContent: View {
         var id: String { "\(provider.rawValue):\(accountID)" }
     }
 
+    private struct GitHubSignInTarget: Identifiable {
+        let id = UUID()
+        let model: GitHubSignInModel
+        /// The token account whose token is replaced.
+        let tokenAccountID: String?
+    }
+
     private enum ConnectFlow: Equatable {
         case google(IntegrationProvider, goal: IntegrationOAuthGoal, attemptID: UUID)
         case pairing(accountID: String)
+        /// The sheet asks the server how far it has come, so `watch` leaves this one alone.
+        case github
 
         var provider: IntegrationProvider {
             switch self {
             case .google(let provider, _, _): provider
             case .pairing: .whatsapp
+            case .github: .github
             }
         }
     }
@@ -330,9 +342,18 @@ private struct IntegrationsHubContent: View {
                     },
                     onApplyBulk: { updates in
                         applyBulkGrants(updates, provider: target.provider, accountID: liveAccount.id)
-                    }
+                    },
+                    gitHub: target.provider == .github ? gitHubActions(accountID: liveAccount.id) : nil
                 )
             }
+        }
+        .sheet(item: $gitHubSignIn, onDismiss: { if flow == .github { flow = nil } }) { target in
+            GitHubSignInSheet(
+                model: target.model,
+                appReady: listings[.github]?.gitHubAppReady == true,
+                installURL: listings[.github]?.gitHubInstallURL,
+                tokenAccountID: target.tokenAccountID
+            )
         }
         .sheet(isPresented: $showWhatsAppConnect) {
             WhatsAppAddNumberForm(
@@ -495,7 +516,8 @@ private struct IntegrationsHubContent: View {
                 Button("Disconnect", role: .destructive) {
                     guard let provider = selected else { return }
                     perform(provider) { client in
-                        try await client.disconnectIntegration(provider, id: account.id)
+                        let revokeURL = try await client.disconnectIntegration(provider, id: account.id)
+                        if provider == .github { gitHubRevokeURL = revokeURL }
                         accountFeedback[account.id] = nil
                     }
                 }
@@ -683,7 +705,7 @@ private struct IntegrationsHubContent: View {
         } else if pendingRefresh.contains(provider) {
             status("Checking connection…", color: .secondary)
         } else if flow?.provider == provider {
-            status(provider == .whatsapp ? "Pairing" : "Waiting for Google authorization", color: .blue)
+            status(provider.waitingText, color: .blue)
         } else {
             status("Not connected", color: .secondary)
         }
@@ -706,6 +728,10 @@ private struct IntegrationsHubContent: View {
             if let issue = loadIssues[provider] {
                 Text(issue).font(.callout).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if provider == .github, let gitHubRevokeURL {
+                Link(SwarmHubL10n.tr("Also revoke access on GitHub"), destination: gitHubRevokeURL)
+                    .font(.callout.weight(.medium))
             }
             if case .google(let current, _, _) = flow, current == provider {
                 HStack(spacing: 10) {
@@ -938,7 +964,7 @@ private struct IntegrationsHubContent: View {
                 .disabled(working || account.whatsapp?.isLoggedOut == true)
             }
 
-            if account.isGoogle, let issue = account.connectionIssue {
+            if account.isGoogle || account.github != nil, let issue = account.connectionIssue {
                 HStack(alignment: .top, spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.body)
@@ -1373,6 +1399,7 @@ private struct IntegrationsHubContent: View {
                 }
             }
             .disabled(working)
+            if let github = account.github { gitHubSettings(github) }
         }
         .padding(18)
         .modifier(IntegrationPanel())
@@ -1804,6 +1831,10 @@ private struct IntegrationsHubContent: View {
             showMessengerConnect = true
             return
         }
+        if provider == .github {
+            signInToGitHub()
+            return
+        }
         busy = true
         starting = provider
         notices[provider] = nil
@@ -1899,7 +1930,65 @@ private struct IntegrationsHubContent: View {
         }
     }
 
+    /// Signs in to GitHub, or in again. An account keeps its bots' rights either way.
+    private func signInToGitHub(replacingTokenOf accountID: String? = nil) {
+        guard canConnect(.github), let github = try? client().github else { return }
+        notices[.github] = nil
+        gitHubRevokeURL = nil
+        flow = .github
+        gitHubSignIn = GitHubSignInTarget(
+            model: GitHubSignInModel(backend: github) { await reloadGitHub() },
+            tokenAccountID: accountID
+        )
+    }
+
+    private func reloadGitHub() async {
+        guard let listing = try? await client().integrationAccounts(.github), isCurrentServer else { return }
+        record(listing, for: .github)
+    }
+
+    private func gitHubActions(accountID: String) -> GitHubBotAccessActions {
+        GitHubBotAccessActions(
+            installURL: listings[.github]?.gitHubInstallURL,
+            load: { try await client().github.listGitHubRepos(accountID: accountID) },
+            save: { bot, access, repos in
+                do {
+                    try await client().github.setGitHubGrant(
+                        accountID: accountID, botName: bot, access: access.shared, repos: repos
+                    )
+                    await reloadGitHub()
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            }
+        )
+    }
+
+    /// Repositories at GitHub, a new sign-in, and what bots want to post through this account.
+    @ViewBuilder private func gitHubSettings(_ account: MobileIntegrationAccount) -> some View {
+        HStack(spacing: 10) {
+            if account.gitHubAuth == .app, let installURL = listings[.github]?.gitHubInstallURL {
+                Button(SwarmHubL10n.tr("Choose repositories")) { _ = openBrowser(installURL) }
+            }
+            Button(SwarmHubL10n.tr(account.gitHubAuth == .pat ? "Replace token" : "Reconnect")) {
+                signInToGitHub(replacingTokenOf: account.gitHubAuth == .pat ? account.id : nil)
+            }
+            .disabled(!canConnect(.github))
+            .accessibilityIdentifier("integrations.reconnect.github.\(account.id)")
+        }
+        if account.gitHubAuth == .pat { GitHubTokenLimitsNote() }
+        GitHubRightsNote()
+        if let github = try? client().github {
+            GitHubDraftList(
+                backend: github, accountID: account.id, title: SwarmHubL10n.tr("Waiting for your approval")
+            )
+            .id(account.id)
+        }
+    }
+
     private func watch(_ attempt: ConnectFlow) async {
+        if attempt == .github { return }
         let provider = attempt.provider
         guard let client = try? client() else {
             if attempt == flow {
@@ -1917,6 +2006,8 @@ private struct IntegrationsHubContent: View {
                 guard !Task.isCancelled, isCurrentServer, attempt == flow else { return }
                 record(listing, for: provider)
                 switch attempt {
+                case .github:
+                    return
                 case .google(_, let goal, _):
                     if goal.isComplete(in: listing.accounts) {
                         flow = nil
