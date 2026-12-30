@@ -56,7 +56,6 @@ extension AppStore {
         if burst.rows.isEmpty, usesWorkspaceQueue(bot) {
             pinSubmission(row, bot: bot)
         }
-        stampOutgoingBubbleGroupIfUnread(row, in: bot)
         bot.messages.append(row)
         burst.rows.append(row)
         burst.isComposingFollowUp = false
@@ -137,12 +136,15 @@ extension AppStore {
 
     /// The bot's last waiting direct message, when it can still take more lines: it is a plain turn that nothing is
     /// sending, steering or checking, and the merged text and files stay within what the server takes. A burst that
-    /// quotes another message never joins.
+    /// quotes another message never joins, and nothing joins a message that a server or bot already has.
     func foldableWaitingClaim(for bot: Bot, joining rows: [ChatMessage] = []) -> QueuedNextMessage? {
         guard !usesWorkspaceQueue(bot), storeRestoreOffer == nil, !turns.saveFailing, rows.allSatisfy({ $0.replyToID == nil }),
               let claim = turns.nextMessages.last(where: { $0.conversation === bot }),
               claim.kind == .turn, !claim.restored, claim.bubble.role == .user, claim.bubble.metadata[Submission.server] == nil,
-              claim.bubble.metadata[TurnWaitCopy.key] == "waiting", tracksPredecessor(of: claim.bubble, in: bot),
+              claim.bubble.metadata[TurnWaitCopy.key] == "waiting",
+              claim.bubble.metadata[Self.herdrTaskIDKey] == nil,
+              claim.bubble.metadata[OutgoingMessageReceipt.deliveredKey] != "1",
+              claim.bubble.metadata[OutgoingMessageReceipt.readKey] != "1", tracksPredecessor(of: claim.bubble, in: bot),
               !claim.bubble.isDraftSend, claim.bubble.metadata[TurnWaitCopy.explicitQueue] != "1",
               !turns.inFlightSteers.contains(claim.bubble.id), !turns.checkingPromptQueues.contains(claim.id),
               bot.messages.contains(where: { $0 === claim.bubble }) else { return nil }
