@@ -1972,6 +1972,12 @@ async fn update_todo(
                 },
                 ctx.now,
             )?;
+            // A title the person writes is as good as one from the bot, which is then not asked for one.
+            if let (Some(before), Ok(Some(change))) = (&before, &updated)
+                && before.title != change.todo.title
+            {
+                super::todo_waits::keep(ctx.db, todo, "title", &before.title, ctx.now)?;
+            }
             if let Ok(Some(change)) = &updated
                 && (!change.unblocked.is_empty() || change.parent_complete.as_ref().is_some_and(super::todos::actionable)
                     || (super::todos::actionable(&change.todo)

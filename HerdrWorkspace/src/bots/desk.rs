@@ -1066,6 +1066,9 @@ async fn tick(
         };
         let overloaded = agents.is_some() && crate::one_minute_load().zip(std::thread::available_parallelism().ok())
             .is_some_and(|(load, cpus)| load >= 1.5 * cpus.get() as f64);
+        // Git reads outside the transaction below, whose sweep makes Todos of the findings that stay open.
+        let history = w.history.clone();
+        let _ = tokio::task::spawn_blocking(move || super::review_merge::close_settled(&history, now())).await;
         let approved_wa_drafts = super::write(&w.history, |ctx| {
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
@@ -2932,13 +2935,13 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
         }
     }
     for todo_id in tracked_todo_ids {
-        let tagged = super::todo_autotrack::append_tracking_tag(&prompt, todo_id);
-        let fits = agent
-            .launch_key()
-            .is_none_or(|key| warm::task_fits(&w.history, key, &tagged).unwrap_or(true));
-        if fits {
-            prompt = tagged;
-        }
+        let raw_title = w
+            .history
+            .db()
+            .is_ok_and(|db| super::todo_autotrack::has_raw_title(&db, todo_id).unwrap_or(false));
+        prompt = super::todo_autotrack::append_person_tag(&prompt, todo_id, raw_title, |tagged| {
+            agent.launch_key().is_none_or(|key| warm::task_fits(&w.history, key, tagged).unwrap_or(true))
+        });
     }
     let rollback_tracked = |db: &rusqlite::Connection| {
         if let Some((ref bot_id, ref tasks)) = tracked_person {

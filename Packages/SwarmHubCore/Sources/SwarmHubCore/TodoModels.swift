@@ -155,6 +155,65 @@ public struct DraftPreview: Codable, Sendable, Equatable {
 
 // MARK: - Tracked Per-Bot Todos
 
+/// What a waiting todo waits for and when its bot looks at it again (`waiting` in the server's todo).
+public struct FleetTodoWait: Codable, Sendable, Equatable {
+    /// A person, a date, another todo or an event, in the bot's words.
+    public let what: String
+    /// The next check as `yyyy-MM-dd` or `yyyy-MM-dd HH:mm`, in the person's time zone.
+    public let next: String
+    public let nextMs: Int64
+    /// The todo it waits for, if it waits for one.
+    public let todoID: Int?
+    public let sinceMs: Int64
+
+    public enum CodingKeys: String, CodingKey {
+        case what = "for"
+        case next
+        case nextMs = "next_ms"
+        case todoID = "todo_id"
+        case sinceMs = "since_ms"
+    }
+
+    public init(what: String, next: String, nextMs: Int64 = 0, todoID: Int? = nil, sinceMs: Int64 = 0) {
+        self.what = what
+        self.next = next
+        self.nextMs = nextMs
+        self.todoID = todoID
+        self.sinceMs = sinceMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: WireKey.self)
+        what = try c.decodeWireIfPresent(String.self, "for") ?? ""
+        next = try c.decodeWireIfPresent(String.self, "next") ?? ""
+        nextMs = try c.decodeWireIfPresent(Int64.self, "next_ms") ?? 0
+        todoID = try c.decodeWireIfPresent(Int.self, "todo_id")
+        sinceMs = try c.decodeWireIfPresent(Int64.self, "since_ms") ?? 0
+    }
+
+    /// The next check as the person writes dates. It is read as the wall-clock time the server sent, so a device in
+    /// another time zone never shows the day before.
+    public func nextCheckText(locale: Locale = .autoupdatingCurrent) -> String? {
+        let text = next.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        let numbers = text.split(whereSeparator: { "-: T".contains($0) }).map { Int($0) }
+        guard numbers.count == 3 || numbers.count == 5, let zone = TimeZone(secondsFromGMT: 0),
+              let year = numbers[0], let month = numbers[1], let day = numbers[2] else { return text }
+        let hasTime = numbers.count == 5
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let parts = DateComponents(
+            year: year, month: month, day: day,
+            hour: hasTime ? numbers[3] : 0, minute: hasTime ? numbers[4] : 0
+        )
+        guard let date = calendar.date(from: parts) else { return text }
+        return date.formatted(Date.FormatStyle(
+            date: .abbreviated, time: hasTime ? .shortened : .omitted,
+            locale: locale, calendar: calendar, timeZone: zone
+        ))
+    }
+}
+
 /// A tracked per-bot task queue item (`bot_todos`), shared across macOS and iOS.
 /// Decodes identically under default snake_case `JSONDecoder` and `.convertFromSnakeCase`,
 /// and encodes canonical snake_case keys expected by HerdrWorkspace.
@@ -163,9 +222,13 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         case queued
         case inProgress = "in_progress"
         case inReview = "in_review"
+        /// Parked by its bot until a person, a date, another todo or an event (`waiting`). Not open work.
+        case waiting
         case done
         case failed
         case dismissed
+        /// A status only a newer server knows. It stays visible, but never as `queued`.
+        case unknown
     }
 
     public enum Source: String, Sendable, Equatable {
@@ -191,9 +254,14 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
     public let sortOrder: Int
     public let dependsOn: [Int]
     public let blockedBy: [Int]
+    /// Set while the status is `waiting`. Servers before 0.2.170 never send it.
+    public let waiting: FleetTodoWait?
+    public let dismissReason: String?
+    /// Where the todo comes from, such as `journal:812` for a person's message.
+    public let externalRef: String?
 
     public var parsedStatus: Status {
-        Status(rawValue: status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .queued
+        Status(rawValue: status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .unknown
     }
 
     public var parsedSource: Source {
@@ -204,13 +272,26 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
     public var isInReview: Bool { parsedStatus == .inReview }
     public var isInProgress: Bool { parsedStatus == .inProgress }
     public var isQueued: Bool { parsedStatus == .queued }
+    public var isWaiting: Bool { parsedStatus == .waiting }
+    public var isUnknown: Bool { parsedStatus == .unknown }
     public var isDone: Bool { parsedStatus == .done }
     public var isDismissed: Bool { parsedStatus == .dismissed }
-    public var isOpen: Bool { isFailed || isInReview || isInProgress || isQueued }
+    /// Not closed. A waiting todo is open too, but it is no work for now: see `isActionable`.
+    public var isOpen: Bool { !isDone && !isDismissed }
+    /// Open work, which the badge counts: everything open except what waits.
+    public var isActionable: Bool { isOpen && !isWaiting }
+    /// Open, but nobody works on it now.
+    public var isNotStarted: Bool { isQueued || isWaiting || isUnknown }
 
     public var isBlocked: Bool { isOpen && !blockedBy.isEmpty }
     public var isReady: Bool { isQueued && blockedBy.isEmpty }
     public var isApprovalGate: Bool { isInReview && parsedSource != .helper }
+
+    /// The time of the next check, for sorting; without one a waiting todo comes last.
+    public var nextCheckMs: Int64 {
+        guard let next = waiting?.nextMs, next > 0 else { return .max }
+        return next
+    }
 
     public var priorityRank: Int {
         switch parsedStatus {
@@ -218,8 +299,10 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         case .inReview: 1
         case .inProgress: 2
         case .queued: 3
-        case .done: 4
-        case .dismissed: 5
+        case .unknown: 4
+        case .waiting: 5
+        case .done: 6
+        case .dismissed: 7
         }
     }
 
@@ -229,6 +312,8 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         case .inReview: SwarmHubL10n.tr("In review")
         case .inProgress: SwarmHubL10n.tr("In progress")
         case .queued: SwarmHubL10n.tr("Queued")
+        case .unknown: SwarmHubL10n.tr("Unknown")
+        case .waiting: SwarmHubL10n.tr("Waiting")
         case .done: SwarmHubL10n.tr("Done")
         case .dismissed: SwarmHubL10n.tr("Dismissed")
         }
@@ -240,6 +325,8 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         case .inReview: "checkmark.shield"
         case .inProgress: parsedSource == .helper ? "bolt.circle.fill" : "circle.dotted"
         case .queued: "tray"
+        case .unknown: "questionmark.circle"
+        case .waiting: "hourglass"
         case .done: "checkmark.circle.fill"
         case .dismissed: "minus.circle"
         }
@@ -270,6 +357,9 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         case sortOrder = "sort_order"
         case dependsOn = "depends_on"
         case blockedBy = "blocked_by"
+        case waiting
+        case dismissReason = "dismiss_reason"
+        case externalRef = "external_ref"
     }
 
     public init(
@@ -289,7 +379,10 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         parentID: Int? = nil,
         sortOrder: Int = 0,
         dependsOn: [Int] = [],
-        blockedBy: [Int] = []
+        blockedBy: [Int] = [],
+        waiting: FleetTodoWait? = nil,
+        dismissReason: String? = nil,
+        externalRef: String? = nil
     ) {
         self.id = id
         self.botID = botID
@@ -308,6 +401,9 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         self.sortOrder = sortOrder
         self.dependsOn = dependsOn
         self.blockedBy = blockedBy
+        self.waiting = waiting
+        self.dismissReason = dismissReason
+        self.externalRef = externalRef
     }
 
     public init(from decoder: Decoder) throws {
@@ -329,6 +425,10 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         sortOrder = try c.decodeWireIfPresent(Int.self, "sort_order") ?? 0
         dependsOn = try c.decodeWireIfPresent([Int].self, "depends_on") ?? []
         blockedBy = try c.decodeWireIfPresent([Int].self, "blocked_by") ?? []
+        // One todo with a wait of another shape must not empty the whole list.
+        waiting = try? c.decodeWireIfPresent(FleetTodoWait.self, "waiting")
+        dismissReason = try? c.decodeWireIfPresent(String.self, "dismiss_reason")
+        externalRef = try? c.decodeWireIfPresent(String.self, "external_ref")
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -350,10 +450,14 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         try c.encode(sortOrder, forKey: .sortOrder)
         try c.encode(dependsOn, forKey: .dependsOn)
         try c.encode(blockedBy, forKey: .blockedBy)
+        try c.encodeIfPresent(waiting, forKey: .waiting)
+        try c.encodeIfPresent(dismissReason, forKey: .dismissReason)
+        try c.encodeIfPresent(externalRef, forKey: .externalRef)
     }
 
     /// Canonical priority ordering shared across macOS and iOS:
-    /// `failed` → `in_review` → `in_progress` → `queued` → `done` → `dismissed`.
+    /// `failed` → `in_review` → `in_progress` → `queued` → `unknown` → `waiting` → `done` → `dismissed`.
+    /// Waiting todos come in the order of their next check.
     public static func sorted(_ todos: [FleetBotTodo]) -> [FleetBotTodo] {
         todos.sorted { lhs, rhs in
             if lhs.priorityRank != rhs.priorityRank {
@@ -361,6 +465,10 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
             }
             if lhs.isQueued {
                 if lhs.createdMs != rhs.createdMs { return lhs.createdMs < rhs.createdMs }
+                return lhs.id < rhs.id
+            }
+            if lhs.isWaiting {
+                if lhs.nextCheckMs != rhs.nextCheckMs { return lhs.nextCheckMs < rhs.nextCheckMs }
                 return lhs.id < rhs.id
             }
             if lhs.updatedMs != rhs.updatedMs { return lhs.updatedMs > rhs.updatedMs }
@@ -419,11 +527,14 @@ public struct FleetTodosSnapshot: Codable, Sendable, Equatable {
     /// Older workspace servers also return internal helper lifecycle records; exclude them from user-facing Todos.
     public var trackedTodos: [FleetBotTodo] { todos.filter { $0.parsedSource != .helper } }
 
-    /// Open tracked todos sorted by priority (`failed` → `in_review` → `in_progress` → `queued`).
+    /// Open tracked todos sorted by priority (`failed` → `in_review` → `in_progress` → `queued` → `waiting`).
     public var openTrackedTodos: [FleetBotTodo] { FleetBotTodo.sorted(trackedTodos.filter(\.isOpen)) }
 
-    /// Badge count for the Todos tab: open tracked todos only.
-    public var openBadgeCount: Int { trackedTodos.filter(\.isOpen).count }
+    /// Tracked todos that wait, the next check first. They have a section of their own.
+    public var waitingTodos: [FleetBotTodo] { FleetBotTodo.sorted(trackedTodos.filter(\.isWaiting)) }
+
+    /// Badge count for the Todos tab: open work only, so todos that wait do not count.
+    public var openBadgeCount: Int { trackedTodos.filter(\.isActionable).count }
 
     public var isEmpty: Bool { todos.isEmpty }
 
@@ -532,7 +643,7 @@ public enum TodoNudgePrompt {
     public static let legacyCleanupPrefix = "Daily Todo cleanup: audit todo_list"
     private static let continuePrefix = "Continue #todo-"
     private static let validStatuses: Set<String> = [
-        "queued", "in_progress", "in_review", "done", "failed", "dismissed"
+        "queued", "in_progress", "in_review", "waiting", "done", "failed", "dismissed"
     ]
 
     public struct ParsedContinue: Equatable, Sendable {

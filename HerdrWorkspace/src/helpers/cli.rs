@@ -796,6 +796,21 @@ fn fingerprint_v1(dir: &Path) -> Result<String, String> {
     Ok(format!("head={head} ref={branch} tree={tree}"))
 }
 
+/// The commit and the branch ref in a fingerprint of a checkout without any other change.
+pub(super) fn clean_commit(fingerprint: &str) -> Option<(String, String)> {
+    use sha2::{Digest, Sha256};
+    let v2 = fingerprint.strip_prefix("v2 ");
+    let mut parts = v2.unwrap_or(fingerprint).split(' ');
+    let head = parts.next()?.strip_prefix("head=")?;
+    let branch = parts.next()?.strip_prefix("ref=")?;
+    let tree = parts.next()?.strip_prefix("tree=")?;
+    // What `fingerprint` and `fingerprint_v1` hash when git reports nothing.
+    let nothing: &[u8] = if v2.is_some() { b"\0cached\0\0worktree\0\0untracked\0" } else { b"\0" };
+    let clean: String = Sha256::digest(nothing).iter().map(|byte| format!("{byte:02x}")).collect();
+    let commit = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+    (commit && tree == clean && parts.next().is_none()).then(|| (head.to_owned(), branch.to_owned()))
+}
+
 /// A helper's answer as the author may trust it: a review's verdict fails closed if the author's checkout changed
 /// or cannot be verified. It is checked where the review started (`check_dir`, as the agent), else in `fallback`.
 fn verified(reply: Reply, fallback: &Path) -> Result<String, String> {
@@ -1234,6 +1249,24 @@ mod tests {
 
     fn git_in(dir: &Path, args: &[&str]) {
         assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn only_a_clean_checkout_has_a_commit_that_stands_for_it() {
+        let dir = repo();
+        let head = String::from_utf8(git_output(dir.path(), &["rev-parse", "HEAD"]).unwrap()).unwrap().trim().to_owned();
+        let clean = Some((head, "refs/heads/main".to_owned()));
+        assert_eq!(clean_commit(&fingerprint(dir.path()).unwrap()), clean);
+        assert_eq!(clean_commit(&fingerprint_v1(dir.path()).unwrap()), clean, "a review from before v2");
+
+        std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+        assert_eq!(clean_commit(&fingerprint(dir.path()).unwrap()), None, "an untracked file");
+        git_in(dir.path(), &["add", "new.txt"]);
+        assert_eq!(clean_commit(&fingerprint(dir.path()).unwrap()), None, "a staged file");
+        assert_eq!(clean_commit(&fingerprint_v1(dir.path()).unwrap()), None);
+        for other in ["", "head=abc tree=def", "fixture fingerprint", "v2 head=abc ref=main tree=def"] {
+            assert_eq!(clean_commit(other), None, "{other}");
+        }
     }
 
     #[test]

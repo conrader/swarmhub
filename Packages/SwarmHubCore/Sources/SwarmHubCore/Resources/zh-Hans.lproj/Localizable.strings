@@ -369,3 +369,8 @@
 "Page: %@" = "页面：%@";
 "Payment form: %@" = "付款表单：%@";
 "Fills the card once within 10 minutes, for one press of Pay." = "在 10 分钟内填写一次银行卡，仅用于一次付款。";
+"Unknown" = "未知";
+"Waits for: %@" = "等待：%@";
+"Next check: %@" = "下次检查：%@";
+"Continue now" = "立即继续";
+"Continue %@ now" = "立即继续 %@";
