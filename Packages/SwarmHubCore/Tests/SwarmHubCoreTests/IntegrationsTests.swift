@@ -335,6 +335,9 @@ struct IntegrationsTextTests {
         let english = try #require(SwarmHubL10n.bundle(forLocale: "en"))
         var keys: Set<String> = []
         for file in ["SwarmHubUI/Sources/SwarmHubUI/SharedIntegrationsViews.swift",
+                     "SwarmHubUI/Sources/SwarmHubUI/SharedGitHubViews.swift",
+                     "SwarmHubUI/Sources/SwarmHubUI/SharedGitHubDraftViews.swift",
+                     "SwarmHubCore/Sources/SwarmHubCore/GitHubSignInModel.swift",
                      "SwarmHubCore/Sources/SwarmHubCore/IntegrationsViewModel.swift",
                      "SwarmHubCore/Sources/SwarmHubCore/IntegrationsAPIClient.swift"] {
             let source = try String(contentsOf: packages.appendingPathComponent(file), encoding: .utf8)
@@ -345,6 +348,11 @@ struct IntegrationsTextTests {
             if let key = provider.macOnlyConnectReasonKey { keys.insert(key) }
             for access in MobileIntegrationAccess.allCases { keys.insert(access.labelKey(for: provider)) }
         }
+        keys.formUnion([GitHubAuthKind.app, .pat].map(\.labelKey))
+        keys.formUnion(["comment", "review_reply", "review_comment", "issue_create", "pr_create", "unsupported"]
+            .compactMap(GitHubDraftAction.init(rawValue:)).flatMap { [$0.labelKey, $0.approveKey] })
+        keys.formUnion([GitHubDraftStatus.pending, .approved, .sending, .sent, .rejected, .failed, .unknown].map(\.labelKey))
+        keys.formUnion(["Copied", "Copy code", "Private", "Public", "Replace token", "Reconnect", "Choose repositories"])
         #expect(keys.count > 100)
         for key in keys {
             #expect(english.localizedString(forKey: key, value: "\u{1}", table: nil) != "\u{1}", "Missing text: \(key)")
