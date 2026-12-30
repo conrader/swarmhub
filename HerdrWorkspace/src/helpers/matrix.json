@@ -14,11 +14,11 @@
   },
   "kinds": {
     "vision_video_3d": {"difficulty": "hard", "spend_near_limit": true, "order": ["opus", "astra", "neon-high"]},
-    "coding": {"difficulty": "medium", "order": ["opus", "neon-high", "neon-medium"], "easy": ["neon-medium", "hydrogen-medium", "opus"]},
-    "architecture_review": {"difficulty": "hard", "spend_near_limit": true, "order": ["opus", "neon-high"]},
+    "coding": {"difficulty": "medium", "order": [{"model": "opus", "tier": 1}, {"model": "neon-high", "tier": 1}, {"model": "neon-medium", "tier": 2}], "easy": ["neon-medium", "hydrogen-medium", "opus"]},
+    "architecture_review": {"difficulty": "hard", "spend_near_limit": true, "order": [{"model": "opus", "tier": 1}, {"model": "neon-high", "tier": 1}]},
     "research_long_ctx": {"difficulty": "medium", "order": ["neon-high", "opus"], "easy": ["neon-medium", "neon-high"], "hard": ["opus", "neon-high"]},
     "ops_quick": {"difficulty": "easy", "order": ["helium-high", "hydrogen-medium", "neon-medium"]},
-    "writing_pl": {"difficulty": "easy", "order": ["opus", "neon-high"]}
+    "writing_pl": {"difficulty": "easy", "order": [{"model": "opus", "tier": 1}, {"model": "neon-high", "tier": 1}]}
   },
   "review": {"order": ["neon-high", "opus", "ag-sonnet"], "effort": {"opus": "medium"}, "allow_same_provider": false}
 }

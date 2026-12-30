@@ -6,15 +6,29 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS helper_routes (
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS helper_routes (
         launch INTEGER PRIMARY KEY REFERENCES journal(id) ON DELETE CASCADE,
         source TEXT NOT NULL, kind TEXT, difficulty TEXT NOT NULL, effort TEXT, config_rev INTEGER,
         choice_rank INTEGER, skipped TEXT, would_pick TEXT, pool TEXT, pool_week INTEGER, pool_5h INTEGER,
         author_provider TEXT, reviewed_launch INTEGER, created_ms INTEGER NOT NULL,
-        finish TEXT, verdict TEXT, ended_ms INTEGER
+        finish TEXT, verdict TEXT, ended_ms INTEGER, pool_projected REAL, pick_reason TEXT
     );
     CREATE INDEX IF NOT EXISTS helper_routes_open ON helper_routes(launch) WHERE finish IS NULL;
     CREATE INDEX IF NOT EXISTS helper_routes_by_time ON helper_routes(created_ms);";
+
+/// Creates the table, and gives one made before the quota was projected the columns it lacks.
+pub(crate) fn prepare(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(SCHEMA)?;
+    for (column, holds) in [("pool_projected", "REAL"), ("pick_reason", "TEXT")] {
+        let known = db.prepare("SELECT 1 FROM pragma_table_info('helper_routes') WHERE name=?1")?.exists([column])?;
+        match (!known).then(|| db.execute_batch(&format!("ALTER TABLE helper_routes ADD COLUMN {column} {holds}"))) {
+            // Another process that opened the database at the same moment was first.
+            Some(Err(error)) if !error.to_string().contains("duplicate column") => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 pub(super) struct Route {
@@ -27,6 +41,8 @@ pub(super) struct Route {
     pub(super) skipped: Option<String>,
     /// While the matrix is off: the model it would have picked.
     pub(super) would_pick: Option<String>,
+    /// Why the matrix picks its model (`matrix::Pick::reason`), in the trial too.
+    pub(super) pick_reason: Option<String>,
     pub(super) pool: Option<PoolState>,
     pub(super) author_provider: Option<String>,
     pub(super) reviewed_launch: Option<i64>,
@@ -36,15 +52,16 @@ pub(super) fn save(db: &Connection, launch: i64, difficulty: Difficulty, route: 
     let pool = route.pool.as_ref();
     db.execute(
         "INSERT INTO helper_routes (launch,source,kind,difficulty,effort,config_rev,choice_rank,skipped,would_pick,
-             pool,pool_week,pool_5h,author_provider,reviewed_launch,created_ms)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+             pool,pool_week,pool_5h,author_provider,reviewed_launch,created_ms,pool_projected,pick_reason)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         params![
             launch, route.source, route.kind.map(Kind::name), difficulty.name(), route.effort, route.config_rev,
             route.choice_rank, route.skipped, route.would_pick,
             // A pool without a recent reading is saved as unknown, not as one with room.
             pool.map(|pool| if pool.unknown { "unknown" } else { pool.pool.as_deref().unwrap_or("unknown") }),
             pool.and_then(|pool| pool.week), pool.and_then(|pool| pool.five_hour),
-            route.author_provider, route.reviewed_launch, at
+            route.author_provider, route.reviewed_launch, at,
+            pool.and_then(|pool| pool.projected_pct), route.pick_reason
         ],
     )?;
     Ok(())
@@ -104,14 +121,18 @@ pub(super) fn settle(history: &History) -> Result<(), StoreError> {
 /// Starts of the last `days` days per kind, difficulty and model, and review verdicts per reviewer and author.
 pub(super) fn report(db: &Connection, days: i64, now: i64) -> rusqlite::Result<Value> {
     #[derive(Default)]
-    struct Group { starts: i64, not_first: i64, ended: i64, answered: i64, minutes: Vec<f64>, tokens: i64, measured: i64 }
+    struct Group {
+        starts: i64, not_first: i64, busier_skipped: i64, projected: Vec<f64>, ended: i64, answered: i64,
+        minutes: Vec<f64>, tokens: i64, measured: i64,
+    }
     let since = now.saturating_sub(days.saturating_mul(24 * 3_600_000));
     let mut groups: BTreeMap<(String, String, String), Group> = BTreeMap::new();
     let mut verdicts: BTreeMap<(String, String), BTreeMap<String, i64>> = BTreeMap::new();
     let mut query = db.prepare(
         "SELECT coalesce(r.kind,'none'),r.difficulty,h.model,r.source,r.choice_rank,r.finish,r.verdict,r.created_ms,r.ended_ms,
                 coalesce(r.author_provider,'unknown'),
-                json_extract(CASE WHEN json_valid(j.session_usage) THEN j.session_usage END,'$.total_tokens')
+                json_extract(CASE WHEN json_valid(j.session_usage) THEN j.session_usage END,'$.total_tokens'),
+                r.skipped,r.pool_projected
          FROM helper_routes r JOIN helpers h ON h.launch=r.launch JOIN journal j ON j.id=r.launch
          WHERE r.created_ms>=?1",
     )?;
@@ -128,6 +149,9 @@ pub(super) fn report(db: &Connection, days: i64, now: i64) -> rusqlite::Result<V
         let group = groups.entry((row.get(0)?, row.get(1)?, model)).or_default();
         group.starts += 1;
         group.not_first += i64::from(row.get::<_, Option<i64>>(4)?.is_some_and(|rank| rank > 1));
+        // `matrix::Skipped`: an equally good model was passed over because more of its quota will be used.
+        group.busier_skipped += i64::from(row.get::<_, Option<String>>(11)?.is_some_and(|skipped| skipped.contains(r#""why":"busier""#)));
+        group.projected.extend(row.get::<_, Option<f64>>(12)?);
         if let Some(finish) = finish {
             group.ended += 1;
             if finish == "answered" {
@@ -152,6 +176,9 @@ pub(super) fn report(db: &Connection, days: i64, now: i64) -> rusqlite::Result<V
         };
         json!({"kind": kind, "difficulty": difficulty, "model": model, "starts": group.starts,
             "not_first_choice": share(group.not_first, group.starts), "ended": group.ended,
+            "busier_equal_skipped": share(group.busier_skipped, group.starts),
+            "mean_projected_pct": (!group.projected.is_empty())
+                .then(|| group.projected.iter().sum::<f64>() / group.projected.len() as f64),
             "finish_rate": share(group.answered, group.ended), "median_minutes": median,
             "tokens": group.tokens, "with_tokens": group.measured})
     }).collect();
@@ -207,5 +234,53 @@ mod tests {
         assert_eq!(report["helpers"][0]["finish_rate"], 0.2);
         assert_eq!(report["reviews"][0]["verdicts"]["CONCERNS"], 1);
         assert_eq!(["Looks fine", "FAILED", "- FAIL: x"].map(verdict), ["none", "none", "FAIL"]);
+    }
+
+    #[test]
+    fn the_report_says_how_often_an_equal_model_was_busier() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let db = history.db().unwrap();
+        let start = |key: &str, projected: Option<f64>, skipped: &str| {
+            let id: i64 = db.query_row(
+                "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES(?1,'core',?1,1,?1,'task','sent','Do it',1000) RETURNING id",
+                [key], |row| row.get(0)).unwrap();
+            db.execute("INSERT INTO helpers(launch,parent_key,name,difficulty,template,model,is_review) VALUES(?1,'p',?2,'medium','swarmhub-claude','opus',0)",
+                params![id, key]).unwrap();
+            let route = Route {
+                source: "kind", kind: Some(Kind::Coding), choice_rank: Some(1), skipped: Some(skipped.to_owned()),
+                pick_reason: Some("1st choice".into()),
+                pool: Some(PoolState {
+                    pool: Some("Claude".into()), level: crate::ai_quota::PoolLevel::Ok, unknown: projected.is_none(),
+                    week: None, five_hour: None, projected_pct: projected, resets_ms: None,
+                }),
+                ..Route::default()
+            };
+            save(&db, id, Difficulty::Medium, &route, 1000).unwrap();
+        };
+        start("one", Some(20.0), r#"[{"model":"neon-high","why":"busier","projected_pct":140.0}]"#);
+        start("two", Some(50.0), "[]");
+        start("three", None, r#"[{"model":"neon-high","why":"near"}]"#);
+        start("four", None, "[]");
+        let saved: (Option<f64>, Option<String>) = db.query_row(
+            "SELECT pool_projected,pick_reason FROM helper_routes ORDER BY launch LIMIT 1", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(saved, (Some(20.0), Some("1st choice".into())));
+        let report = report(&db, 14, 2000).unwrap();
+        let coding = &report["helpers"][0];
+        assert_eq!((&coding["starts"], &coding["busier_equal_skipped"], &coding["mean_projected_pct"]), (&json!(4), &json!(0.25), &json!(35.0)));
+    }
+
+    #[test]
+    fn a_table_from_before_the_projection_gets_its_columns() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE helper_routes (launch INTEGER PRIMARY KEY, source TEXT NOT NULL, created_ms INTEGER NOT NULL, finish TEXT);
+             INSERT INTO helper_routes VALUES(1,'kind',5,NULL);",
+        ).unwrap();
+        for _ in 0..2 {
+            prepare(&db).unwrap();
+        }
+        let row: (String, Option<f64>, Option<String>) = db.query_row(
+            "SELECT source,pool_projected,pick_reason FROM helper_routes", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+        assert_eq!(row, ("kind".into(), None, None));
     }
 }

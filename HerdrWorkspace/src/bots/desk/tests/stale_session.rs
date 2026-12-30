@@ -2270,6 +2270,36 @@ async fn a_started_helper_has_its_route_and_its_ending_saved() {
 }
 
 #[tokio::test]
+async fn of_equal_models_the_one_with_more_quota_left_at_the_reset_starts_and_the_reason_is_saved() {
+    let quota = |d: &Desk, name: &str| -> (Option<f64>, Option<String>) {
+        d.history.db().unwrap()
+            .query_row("SELECT r.pool_projected,r.pick_reason FROM helpers h JOIN helper_routes r ON r.launch=h.launch WHERE h.name=?1",
+                [name], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    };
+    let reason = "choice 2, opus is as good but on course to use 56% of its quota by the reset, against 14%";
+    // Five of the seven days are gone.
+    let d = Desk::with_kinds(true).await;
+    d.reading("Claude", 40);
+    d.reading("Antigravity Gemini", 10);
+    let started = d.start_with(json!({"kind": "coding", "name": "coder"})).await.unwrap();
+    assert!(started.contains(&format!("model gemini-4-neon-high; {reason})")), "{started}");
+    let route = d.route("coder");
+    assert_eq!((&route["rank"], &route["skipped"]), (&json!(2), &json!([{"model": "opus", "why": "busier", "projected_pct": 56.0}])));
+    assert_eq!(quota(&d, "coder"), (Some(14.0), Some(reason.to_owned())));
+    drop(d);
+
+    // In the trial the difficulty's model starts, and the reason is that of the model the kind would have got.
+    let d = Desk::with_kinds(false).await;
+    d.reading("Claude", 40);
+    d.reading("Antigravity Gemini", 10);
+    d.start_with(json!({"kind": "coding", "name": "trial"})).await.unwrap();
+    let route = d.route("trial");
+    assert_eq!((&route["model"], &route["would_pick"], &route["skipped"]), (&json!("sonnet"), &json!("neon-high"), &Value::Null));
+    assert_eq!(quota(&d, "trial"), (Some(56.0), Some(reason.to_owned())));
+}
+
+#[tokio::test]
 async fn no_helper_is_saved_when_every_model_of_the_kind_is_out_of_quota() {
     let d = Desk::with_kinds(true).await;
     d.reading("Claude", 100);

@@ -27,7 +27,7 @@ struct HerdrHelperKindsSection: View {
         VStack(alignment: .leading, spacing: 22) {
             if phase != .unsupported {
                 GroupHeading(title: "By kind of task",
-                             detail: "A bot can say what kind of task a helper gets. The first model in the list that is on and has quota runs it.")
+                             detail: "A bot can say what kind of task a helper gets. The first model in the list that is on and has quota runs it. Of models marked Equal, the one that will have used less of its quota by the reset runs it.")
                 switch phase {
                 case .idle, .unsupported: Button("Show models by kind of task") { Task { await load() } }
                 case .reading: StatusCard(kind: .working, title: "Checking…")
@@ -51,13 +51,14 @@ struct HerdrHelperKindsSection: View {
         }
         ForEach(matrix.lists) { list in
             SettingBlock(title: list.title, detail: matrix == saved?.matrix ? startsOn(list) : nil) {
-                ForEach(Array(matrix[list].enumerated()), id: \.offset) { index, model in
-                    orderRow(model, at: index, of: list, in: matrix)
+                ForEach(Array(matrix[list].enumerated()), id: \.offset) { index, entry in
+                    orderRow(entry.model, at: index, of: list, in: matrix)
                 }
-                let others = matrix.modelNames.filter { !matrix[list].contains($0) }
+                let listed = matrix[list].map { $0.model }
+                let others = matrix.modelNames.filter { !listed.contains($0) }
                 if !others.isEmpty {
                     Menu("Add a model") {
-                        ForEach(others, id: \.self) { model in Button(name(model, in: matrix)) { edit { $0[list].append(model) } } }
+                        ForEach(others, id: \.self) { model in Button(name(model, in: matrix)) { edit { $0[list].append(.init(model: model)) } } }
                     }.fixedSize().accessibilityLabel("Add a model to \(list.title)")
                 }
             }
@@ -84,6 +85,7 @@ struct HerdrHelperKindsSection: View {
         return HStack(spacing: 8) {
             Text("\(index + 1).").foregroundStyle(.secondary).monospacedDigit()
             Text(title)
+            if matrix.hasEqual(at: index, in: list) { FactChip(text: "Equal") }
             if matrix.models[model]?.enabled != true { FactChip(text: "Off") }
             Spacer(minLength: 8)
             Button { edit { $0.move(at: index, by: -1, in: list) } } label: { Image(systemName: "chevron.up") }

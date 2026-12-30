@@ -2487,7 +2487,7 @@ pub(crate) fn migrate(
     metadata.execute_batch(include_str!("migrate-card-fallback.sql"))?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;
-    db.execute_batch(crate::helpers::ROUTES_SCHEMA)?;
+    crate::helpers::prepare_routes(db)?;
     // Idempotent burst membership schema and hot-path indexes.
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS quota_replays (

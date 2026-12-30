@@ -2750,7 +2750,7 @@ fn tool_definitions_for(
         },
         {
             "name": "helper_matrix_set",
-            "description": "Main bot only: change the order, weights, default difficulty or near limits, or turn a listed model off or on again. Read helper_matrix_show first.",
+            "description": "Main bot only: change the order, weights, default difficulty or near limits, or turn a listed model off or on again. Read helper_matrix_show first. An order names models best first, alone or as {model, tier}: of models in one tier, equally good, the one on course to use less of its quota by the reset starts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

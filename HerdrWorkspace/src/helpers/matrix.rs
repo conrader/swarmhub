@@ -1,6 +1,9 @@
 //! Which model a helper runs on for a kind of task (`helper start --kind`): one row of `bot_state`, edited by the
 //! owner (`/api/helper-capabilities`) and, within limits, by the main bot (`helper_matrix_set`). It is read again
 //! for every start. While `enabled` is false the difficulty tiers decide and the matrix's choice is only recorded.
+//! Models that a kind lists in one quality tier are equally good for it: the one whose quota is on course to end its
+//! period least used starts. A better tier goes before a worse one whatever its projection, until it is out of quota
+//! or, for a kind without `spend_near_limit`, near its limit.
 //! It is not part of `helper-policy.json`, which refuses fields it does not know: an older binary must still read that.
 
 use super::{Tier, fit, policy::{Difficulty, banned_model}, reset_time};
@@ -78,6 +81,60 @@ impl Model {
     }
 }
 
+/// One entry of a kind's order: a model by its short name, alone or as `{"model": NAME, "tier": 1}`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "Entry", into = "Entry")]
+pub(crate) struct Candidate {
+    pub key: String,
+    /// How good the model is for the kind, 1 the best (`tiers`).
+    pub tier: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, expecting = "an order lists models by name, or as {\"model\": NAME, \"tier\": 1} where models of equal quality share a tier")]
+enum Entry {
+    Name(String),
+    Tiered(TieredEntry),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TieredEntry {
+    model: String,
+    #[serde(default)]
+    tier: Option<u32>,
+}
+
+impl From<Entry> for Candidate {
+    fn from(entry: Entry) -> Self {
+        match entry {
+            Entry::Name(key) => Self { key, tier: None },
+            Entry::Tiered(TieredEntry { model, tier }) => Self { key: model, tier },
+        }
+    }
+}
+
+impl From<Candidate> for Entry {
+    fn from(candidate: Candidate) -> Self {
+        match candidate.tier {
+            None => Self::Name(candidate.key),
+            tier => Self::Tiered(TieredEntry { model: candidate.key, tier }),
+        }
+    }
+}
+
+const WORST_TIER: u32 = 99;
+
+/// The quality tier and name of each entry. An entry without a tier is one below the entry before it, so a plain
+/// list of names, as saved before there were tiers, is a strict order.
+fn tiers(order: &[Candidate]) -> Vec<(u32, &str)> {
+    let mut last: u32 = 0;
+    order.iter().map(|entry| {
+        last = entry.tier.unwrap_or(last.saturating_add(1));
+        (last, entry.key.as_str())
+    }).collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct KindRow {
@@ -85,15 +142,16 @@ pub(crate) struct KindRow {
     /// Whether this kind may use a model whose pool is near its limit while another still has room.
     #[serde(default, skip_serializing_if = "is_false")]
     pub spend_near_limit: bool,
-    pub order: Vec<String>,
+    /// Best first: a tier never goes before a better one.
+    pub order: Vec<Candidate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub easy: Option<Vec<String>>,
+    pub easy: Option<Vec<Candidate>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hard: Option<Vec<String>>,
+    pub hard: Option<Vec<Candidate>>,
 }
 
 impl KindRow {
-    fn order(&self, difficulty: Difficulty) -> &[String] {
+    fn order(&self, difficulty: Difficulty) -> &[Candidate] {
         match difficulty {
             Difficulty::Easy => self.easy.as_ref(),
             Difficulty::Hard => self.hard.as_ref(),
@@ -102,7 +160,7 @@ impl KindRow {
         .unwrap_or(&self.order)
     }
 
-    fn orders(&self) -> impl Iterator<Item = &Vec<String>> {
+    fn orders(&self) -> impl Iterator<Item = &Vec<Candidate>> {
         [Some(&self.order), self.easy.as_ref(), self.hard.as_ref()].into_iter().flatten()
     }
 }
@@ -133,37 +191,82 @@ pub(crate) struct Matrix {
 }
 
 /// A model passed over for the next one, and why.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct Skipped {
     pub model: String,
     pub why: &'static str,
+    /// For `busier`: the use in percent its quota is on course to end its period with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_pct: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl Skipped {
+    fn new(model: &str, why: &'static str) -> Self {
+        Self { model: model.to_owned(), why, projected_pct: None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Pick {
     pub key: String,
     pub tier: Tier,
-    /// 1 is the first choice.
+    /// Its place in the order: 1 is the first choice.
     pub rank: i64,
+    /// The models before it that were passed over, and its equals that are busier, in the kind's order.
     pub skipped: Vec<Skipped>,
     pub pool: PoolState,
     pub effort: Option<CodexEffort>,
 }
 
 impl Pick {
-    /// Why it is not the first choice, for the start reply.
+    /// Which choice it is and why the others were passed over, for the start reply and `helper_routes`.
     pub(crate) fn reason(&self) -> String {
-        if self.rank == 1 {
-            return "1st choice".into();
+        let mut text = if self.rank == 1 { "1st choice".to_owned() } else { format!("choice {}", self.rank) };
+        for skipped in &self.skipped {
+            text.push_str(&format!(", {} ", skipped.model));
+            match (skipped.why, skipped.projected_pct, self.pool.projected_pct) {
+                ("busier", Some(busier), Some(own)) => text.push_str(&format!(
+                    "is as good but on course to use {busier:.0}% of its quota by the reset, against {own:.0}%"
+                )),
+                ("near", ..) => text.push_str("is near its limit"),
+                ("out", ..) => text.push_str("has no quota left"),
+                ("off", ..) => text.push_str("is off"),
+                ("no_reading", ..) => text.push_str("has no recent quota reading"),
+                _ => text.push_str("is not available"),
+            }
         }
-        let skipped: Vec<_> = self.skipped.iter().map(|s| format!("{} {}", s.model, match s.why {
-            "near" => "is near its limit",
-            "out" => "has no quota left",
-            "off" => "is off",
-            _ => "is not available",
-        })).collect();
-        format!("choice {}, {}", self.rank, skipped.join(", "))
+        text
     }
+
+    /// What its quota is on course to end its period with, then the most used of its windows now. `None`: no recent
+    /// reading.
+    fn load(&self) -> Option<(f64, i64)> {
+        Some((self.pool.projected_pct?, self.pool.week.max(self.pool.five_hour).unwrap_or(0)))
+    }
+}
+
+/// Of models that are equally good, in the kind's order, the one with the lowest load; the first of equal ones. A
+/// model without a recent reading cannot be compared and keeps its place in the order. `passed`: the models passed
+/// over so far, by rank.
+fn least_burdened(mut peers: Vec<Pick>, passed: &[(i64, Skipped)]) -> Option<Pick> {
+    let (best, _) = peers.iter().map(Pick::load).enumerate().reduce(|best, next| match (best.1, next.1) {
+        (Some(least), Some(load)) if load < least => next,
+        _ => best,
+    })?;
+    let mut pick = peers.remove(best);
+    let mut skipped: Vec<_> = passed.iter().filter(|(rank, _)| *rank < pick.rank).cloned().collect();
+    for peer in &peers {
+        match (peer.load(), pick.load()) {
+            (Some(load), Some(least)) if load > least => skipped.push((peer.rank, Skipped {
+                projected_pct: peer.pool.projected_pct, ..Skipped::new(&peer.key, "busier")
+            })),
+            _ if peer.rank < pick.rank => skipped.push((peer.rank, Skipped::new(&peer.key, "no_reading"))),
+            _ => {}
+        }
+    }
+    skipped.sort_by_key(|(rank, _)| *rank);
+    pick.skipped = skipped.into_iter().map(|(_, skipped)| skipped).collect();
+    Some(pick)
 }
 
 /// What the start of a helper knows about the installed programs.
@@ -236,11 +339,11 @@ impl Matrix {
                 return Err(format!("helpers may not run on {}", model.model));
             }
         }
-        let usable = |what: &str, order: &[String]| {
-            if let Some(unknown) = order.iter().find(|key| !self.models.contains_key(*key)) {
+        let usable = |what: &str, order: &[&str]| {
+            if let Some(unknown) = order.iter().find(|key| !self.models.contains_key(**key)) {
                 return Err(format!("{what} names {unknown:?}, which is not a listed model"));
             }
-            if !order.iter().any(|key| self.models[key].enabled) {
+            if !order.iter().any(|key| self.models[*key].enabled) {
                 return Err(format!("{what} needs at least one model that is on"));
             }
             Ok(())
@@ -248,10 +351,19 @@ impl Matrix {
         for kind in Kind::ALL {
             let row = self.kinds.get(&kind).ok_or_else(|| format!("{} is missing", kind.name()))?;
             for order in row.orders() {
-                usable(kind.name(), order)?;
+                usable(kind.name(), &order.iter().map(|entry| entry.key.as_str()).collect::<Vec<_>>())?;
+                if order.iter().filter_map(|entry| entry.tier).any(|tier| !(1..=WORST_TIER).contains(&tier)) {
+                    return Err(format!("{} needs quality tiers from 1 (the best) to {WORST_TIER}", kind.name()));
+                }
+                if let Some(pair) = tiers(order).windows(2).find(|pair| pair[1].0 < pair[0].0) {
+                    return Err(format!(
+                        "{} lists {:?} after {:?}, which has a worse quality tier: put the better one first",
+                        kind.name(), pair[1].1, pair[0].1
+                    ));
+                }
             }
         }
-        usable("review", &self.review.order)
+        usable("review", &self.review.order.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     pub(crate) fn row(&self, kind: Kind) -> &KindRow {
@@ -270,56 +382,61 @@ impl Matrix {
         self.review.effort.get(key)
     }
 
-    /// The first model of the kind's order that can start and has room; else the first near its limit.
+    /// The least burdened model (`least_burdened`) of the best quality tier that has one which can start and has
+    /// room; else that of the best tier with one near its limit.
     pub(crate) fn route(
         &self, db: &Connection, kind: Kind, difficulty: Difficulty, installed: Installed<'_>, now: i64,
     ) -> Result<Pick, String> {
         let row = self.row(kind);
-        let mut skipped = Vec::new();
+        let order: Vec<(i64, (u32, &str))> = (1..).zip(tiers(row.order(difficulty))).collect();
+        let mut passed: Vec<(i64, Skipped)> = Vec::new();
         let mut near: Option<Pick> = None;
         let mut resets: Vec<i64> = Vec::new();
-        for (index, key) in row.order(difficulty).iter().enumerate() {
-            let Some(model) = self.models.get(key) else { continue };
-            let tier = model.tier();
-            let refusal = if !model.enabled {
-                Some("off")
-            } else if fit(installed.templates, installed.catalog, &tier).is_err() {
-                Some("unavailable")
-            } else if installed.discovered.is_some_and(|(template, models)| {
-                template == tier.template && !models.is_empty() && !models.contains(&tier.model)
-            }) {
-                Some("not_offered")
-            } else if installed.tool_review
-                && !installed.templates.iter().any(|t| t.name == tier.template && crate::runtimes::supports_tool_review(&t.command))
-            {
-                Some("tool_review")
-            } else {
-                None
-            };
-            if let Some(why) = refusal {
-                skipped.push(Skipped { model: key.clone(), why });
-                continue;
+        for peers in order.chunk_by(|(_, a), (_, b)| a.0 == b.0) {
+            let (mut with_room, mut tight) = (Vec::new(), Vec::new());
+            for &(rank, (_, key)) in peers {
+                let Some(model) = self.models.get(key) else { continue };
+                let tier = model.tier();
+                let refusal = if !model.enabled {
+                    Some("off")
+                } else if fit(installed.templates, installed.catalog, &tier).is_err() {
+                    Some("unavailable")
+                } else if installed.discovered.is_some_and(|(template, models)| {
+                    template == tier.template && !models.is_empty() && !models.contains(&tier.model)
+                }) {
+                    Some("not_offered")
+                } else if installed.tool_review
+                    && !installed.templates.iter().any(|t| t.name == tier.template && crate::runtimes::supports_tool_review(&t.command))
+                {
+                    Some("tool_review")
+                } else {
+                    None
+                };
+                if let Some(why) = refusal {
+                    passed.push((rank, Skipped::new(key, why)));
+                    continue;
+                }
+                let pool = crate::ai_quota::pool_state(db, &tier.template, &tier.model, self.near, now)
+                    .map_err(|_| super::STORAGE)?;
+                if pool.level == PoolLevel::Out {
+                    resets.extend(pool.resets_ms);
+                    passed.push((rank, Skipped::new(key, "out")));
+                    continue;
+                }
+                let has_room = pool.level == PoolLevel::Ok || row.spend_near_limit;
+                let pick = Pick {
+                    key: key.to_owned(), tier, rank, skipped: Vec::new(), effort: model.effort.get(&difficulty).cloned(), pool,
+                };
+                if has_room { with_room.push(pick) } else { tight.push(pick) }
             }
-            let pool = crate::ai_quota::pool_state(db, &tier.template, &tier.model, self.near, now)
-                .map_err(|_| super::STORAGE)?;
-            if pool.level == PoolLevel::Out {
-                resets.extend(pool.resets_ms);
-                skipped.push(Skipped { model: key.clone(), why: "out" });
-                continue;
+            let near_here: Vec<_> = tight.iter().map(|pick| (pick.rank, Skipped::new(&pick.key, "near"))).collect();
+            if near.is_none() {
+                near = least_burdened(tight, &passed);
             }
-            let pick = Pick {
-                key: key.clone(),
-                tier,
-                rank: i64::try_from(index + 1).unwrap_or(i64::MAX),
-                skipped: skipped.clone(),
-                effort: model.effort.get(&difficulty).cloned(),
-                pool,
-            };
-            if pick.pool.level == PoolLevel::Ok || row.spend_near_limit {
+            passed.extend(near_here);
+            if let Some(pick) = least_burdened(with_room, &passed) {
                 return Ok(pick);
             }
-            skipped.push(Skipped { model: key.clone(), why: "near" });
-            near.get_or_insert(pick);
         }
         near.ok_or_else(|| match resets.iter().min() {
             Some(reset) => format!("No flat-rate model for {} has quota left. Next reset: {}.", kind.name(), reset_time(*reset)),
@@ -468,10 +585,11 @@ impl Matrix {
             let pool = &overview["pools"][key];
             let use_of = |field: &str| pool[field].as_i64().map_or_else(|| "?".to_owned(), |n| n.to_string());
             text.push_str(&format!(
-                "\n- {key}{}: {}, week {}%, 5 hours {}%",
+                "\n- {key}{}: {}, week {}%, 5 hours {}%{}",
                 if model.enabled { "" } else { " (off)" },
                 if pool["unknown"] == true { "no recent reading" } else { pool["level"].as_str().unwrap_or("unknown") },
                 use_of("week"), use_of("five_hour"),
+                pool["projected_pct"].as_f64().map_or_else(String::new, |pct| format!(", on course for {pct:.0}% by the reset")),
             ));
         }
         text
@@ -500,8 +618,34 @@ mod tests {
         let value = json!({"provider": provider, "updated_ms": now - age, "extra_usage": true,
             "primary": {"used_percent": five_hour, "window_mins": 300, "resets_at": (now + HOUR) / 1000},
             "secondary": {"used_percent": week, "window_mins": 10080, "resets_at": (now + left) / 1000}});
+        put(db, provider, &value);
+    }
+
+    fn put(db: &Connection, provider: &str, reading: &Value) {
         db.execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES('core',?1,?2) ON CONFLICT(core_id,account_id) DO UPDATE SET reading=excluded.reading",
-            params![format!("{provider}:"), value.to_string()]).unwrap();
+            params![format!("{provider}:"), reading.to_string()]).unwrap();
+    }
+
+    /// A reading of now. Each window: its use in percent, and the hours until it resets.
+    fn windows(db: &Connection, provider: &str, five_hour: (i64, i64), week: (i64, i64)) {
+        let now = crate::history::now();
+        let window = |(used, left): (i64, i64), mins: i64| json!({"used_percent": used, "window_mins": mins, "resets_at": (now + left * HOUR) / 1000});
+        put(db, provider, &json!({"provider": provider, "updated_ms": now, "primary": window(five_hour, 300), "secondary": window(week, 10_080)}));
+    }
+
+    /// A model that could start, on course for `load.0` percent with `load.1` percent used now.
+    fn peer(key: &str, rank: i64, load: Option<(f64, i64)>) -> Pick {
+        Pick {
+            key: key.into(),
+            tier: Tier { template: "fixture".into(), model: key.into() },
+            rank,
+            skipped: Vec::new(),
+            pool: PoolState {
+                pool: None, level: PoolLevel::Ok, unknown: load.is_none(), week: load.map(|load| load.1), five_hour: None,
+                projected_pct: load.map(|load| load.0), resets_ms: None,
+            },
+            effort: None,
+        }
     }
 
     fn with(test: impl Fn(&mut Connection, &[core::Template], &Catalog)) {
@@ -543,7 +687,7 @@ mod tests {
             reading(db, "Claude", 86, 10, 48 * HOUR, 0);
             let coding = pick(db, &matrix, templates, catalog, Kind::Coding).unwrap();
             assert_eq!((coding.key.as_str(), coding.rank), ("neon-high", 2));
-            assert_eq!(coding.skipped, [Skipped { model: "opus".into(), why: "near" }]);
+            assert_eq!(coding.skipped, [Skipped::new("opus", "near")]);
             assert!(coding.reason().contains("opus is near its limit"));
             assert_eq!(pick(db, &matrix, templates, catalog, Kind::VisionVideo3d).unwrap().key, "opus");
 
@@ -579,6 +723,153 @@ mod tests {
             assert!(old.level == PoolLevel::Ok && old.unknown, "{old:?}");
             reading(db, "Claude", 100, 0, -HOUR, 0);
             assert_eq!(level(db).level, PoolLevel::Ok, "the week has reset");
+        });
+    }
+
+    #[test]
+    fn of_equal_models_the_one_that_ends_its_period_less_used_starts() {
+        with(|db, templates, catalog| {
+            let matrix = Matrix::built_in();
+            let coding = || pick(db, &matrix, templates, catalog, Kind::Coding).unwrap();
+            // Both have used 40% of their five hours: one with an hour left, one with four.
+            windows(db, "Claude", (40, 1), (0, 100));
+            windows(db, "Antigravity Gemini", (40, 4), (0, 100));
+            let first = coding();
+            assert_eq!((first.key.as_str(), first.rank, first.pool.projected_pct), ("opus", 1, Some(50.0)));
+            assert_eq!(first.reason(), "1st choice, neon-high is as good but on course to use 200% of its quota by the reset, against 50%");
+            windows(db, "Claude", (40, 4), (0, 100));
+            windows(db, "Antigravity Gemini", (40, 1), (0, 100));
+            let second = coding();
+            assert_eq!((second.key.as_str(), second.rank), ("neon-high", 2));
+            assert_eq!(second.skipped.iter().map(|s| (s.model.as_str(), s.why)).collect::<Vec<_>>(), [("opus", "busier")]);
+            assert!(second.skipped[0].projected_pct.is_some_and(|pct| (pct - 200.0).abs() < 1.0), "{:?}", second.skipped);
+            assert!(second.reason().starts_with("choice 2, opus is as good but on course to use 200%"), "{}", second.reason());
+        });
+    }
+
+    #[test]
+    fn the_more_strained_of_the_five_hours_and_the_week_counts() {
+        with(|db, templates, catalog| {
+            let matrix = Matrix::built_in();
+            // This kind may spend a pool near its limit, so only the projection decides.
+            let audit = || pick(db, &matrix, templates, catalog, Kind::ArchitectureReview).unwrap().key;
+            windows(db, "Claude", (10, 4), (85, 6 * 24));
+            windows(db, "Antigravity Gemini", (35, 1), (30, 3 * 24));
+            assert_eq!(audit(), "neon-high", "a week that is nearly gone on its first day");
+            windows(db, "Claude", (10, 4), (60, 2 * 24));
+            windows(db, "Antigravity Gemini", (80, 4), (5, 3 * 24));
+            assert_eq!(audit(), "opus", "five hours that are nearly gone in the first");
+        });
+    }
+
+    #[test]
+    fn a_better_tier_goes_first_however_busy_until_it_is_out() {
+        with(|db, templates, catalog| {
+            let matrix = Matrix::built_in();
+            let key = |kind: Kind| pick(db, &matrix, templates, catalog, kind).unwrap().key;
+            // On course for 60% against 5%: Opus is the better model for video, and an equal one for writing.
+            windows(db, "Claude", (12, 4), (0, 100));
+            windows(db, "Antigravity Gemini", (1, 4), (0, 100));
+            assert_eq!((key(Kind::VisionVideo3d).as_str(), key(Kind::WritingPl).as_str()), ("opus", "neon-high"));
+            windows(db, "Claude", (60, 4), (0, 100));
+            assert_eq!(key(Kind::VisionVideo3d), "opus", "on course for 300%, with room now");
+            windows(db, "Claude", (100, 4), (0, 100));
+            assert_eq!(key(Kind::VisionVideo3d), "neon-high");
+            // The second tier of coding has the same load as its equal in the first.
+            assert_eq!(key(Kind::Coding), "neon-high");
+        });
+    }
+
+    #[test]
+    fn a_model_without_a_recent_reading_keeps_its_place_in_the_order() {
+        with(|db, templates, catalog| {
+            let matrix = Matrix::built_in();
+            let writing = || pick(db, &matrix, templates, catalog, Kind::WritingPl).unwrap();
+            windows(db, "Antigravity Gemini", (1, 1), (1, 24));
+            assert_eq!(writing().key, "opus", "no reading of the first");
+            windows(db, "Claude", (40, 4), (0, 100));
+            reading(db, "Antigravity Gemini", 1, 1, 24 * HOUR, 25 * HOUR);
+            assert_eq!((writing().key.as_str(), writing().skipped.len()), ("opus", 0), "an old reading of the second");
+            // Nothing that is unknown opens a pool that is known to be used up.
+            windows(db, "Claude", (100, 4), (0, 100));
+            assert_eq!((writing().key.as_str(), writing().skipped), ("neon-high", vec![Skipped::new("opus", "out")]));
+        });
+        let chosen = |peers: Vec<Pick>| {
+            let pick = least_burdened(peers, &[]).unwrap();
+            (pick.key, pick.skipped.iter().map(|s| (s.model.clone(), s.why)).collect::<Vec<_>>())
+        };
+        let passed = |model: &str, why: &'static str| (model.to_owned(), why);
+        assert_eq!(
+            chosen(vec![peer("a", 1, Some((90.0, 9))), peer("b", 2, None), peer("c", 3, Some((10.0, 9)))]),
+            ("c".to_owned(), vec![passed("a", "busier"), passed("b", "no_reading")])
+        );
+        assert_eq!(chosen(vec![peer("a", 1, None), peer("b", 2, Some((10.0, 9)))]), ("a".to_owned(), vec![]));
+        assert!(least_burdened(Vec::new(), &[]).is_none());
+    }
+
+    #[test]
+    fn equal_loads_go_to_the_less_used_one_and_then_to_the_first() {
+        with(|db, templates, catalog| {
+            let matrix = Matrix::built_in();
+            let coding = || pick(db, &matrix, templates, catalog, Kind::Coding).unwrap();
+            // Both are on course for 50%.
+            windows(db, "Claude", (40, 1), (0, 100));
+            windows(db, "Antigravity Gemini", (20, 3), (0, 100));
+            assert_eq!(coding().key, "neon-high");
+            windows(db, "Antigravity Gemini", (40, 1), (0, 100));
+            for _ in 0..3 {
+                let pick = coding();
+                assert_eq!((pick.key.as_str(), pick.skipped.len(), pick.reason().as_str()), ("opus", 0, "1st choice"));
+            }
+        });
+    }
+
+    #[test]
+    fn a_matrix_saved_before_there_were_tiers_is_still_a_strict_order() {
+        with(|db, templates, catalog| {
+            let mut old = serde_json::to_value(Matrix::built_in()).unwrap();
+            assert_eq!(old["kinds"]["coding"]["order"][0], json!({"model": "opus", "tier": 1}));
+            assert_eq!(old["kinds"]["vision_video_3d"]["order"], json!(["opus", "astra", "neon-high"]));
+            for (kind, order) in [
+                ("coding", json!(["opus", "neon-high", "neon-medium"])), ("architecture_review", json!(["opus", "neon-high"])),
+                ("writing_pl", json!(["opus", "neon-high"])),
+            ] {
+                old["kinds"][kind]["order"] = order;
+            }
+            db.execute("INSERT INTO bot_state(key,value) VALUES(?1,?2)", params![KEY, old.to_string()]).unwrap();
+            let (matrix, problem) = Matrix::load(db);
+            assert_eq!(problem, None);
+            assert_eq!(serde_json::to_value(&matrix).unwrap(), old, "it is written back as it was");
+            windows(db, "Claude", (40, 4), (0, 100));
+            windows(db, "Antigravity Gemini", (1, 1), (0, 100));
+            assert_eq!(pick(db, &matrix, templates, catalog, Kind::Coding).unwrap().key, "opus");
+        });
+    }
+
+    #[test]
+    fn tiers_go_from_the_best_to_the_worst() {
+        with(|db, templates, catalog| {
+            let mut save = |order: Value| {
+                let change = json!({"rev": Matrix::load(db).0.rev, "kinds": {"coding": {"order": order}}});
+                let next = Matrix::load(db).0.merged(&change.to_string())?;
+                match Matrix::save(next, db, templates, catalog, true) {
+                    Ok(saved) => Ok(tiers(&saved.row(Kind::Coding).order).into_iter().map(|(tier, key)| (tier, key.to_owned())).collect::<Vec<_>>()),
+                    Err(SaveError::Refused(why)) => Err(why),
+                    Err(_) => Err("not saved".to_owned()),
+                }
+            };
+            let mixed = save(json!([{"model": "neon-high", "tier": 2}, {"model": "opus", "tier": 2}, "neon-medium", {"model": "hydrogen-medium"}])).unwrap();
+            assert_eq!(mixed, [(2, "neon-high".to_owned()), (2, "opus".into()), (3, "neon-medium".into()), (4, "hydrogen-medium".into())]);
+            for (order, why) in [
+                (json!(["neon-high", "neon-medium", {"model": "opus", "tier": 1}]), "worse quality tier"),
+                (json!([{"model": "opus", "tier": 0}]), "from 1 (the best)"),
+                (json!([{"model": "opus", "tier": 100}]), "from 1 (the best)"),
+                (json!([{"model": "opus", "level": 1}]), "share a tier"),
+                (json!([{"model": "missing", "tier": 1}]), "not a listed model"),
+            ] {
+                let refused = save(order).unwrap_err();
+                assert!(refused.contains(why), "{refused}");
+            }
         });
     }
 
@@ -648,7 +939,7 @@ mod tests {
                 assert!(matches!(by_bot(db, refused), Err(SaveError::Refused(_))), "{refused}");
             }
             let off = by_bot(db, r#"{"rev":2,"kinds":{"coding":{"order":["neon-high","opus"]}},"models":{"hydrogen-medium":{"enabled":false}}}"#).ok().unwrap();
-            assert_eq!(off.row(Kind::Coding).order, ["neon-high", "opus"]);
+            assert_eq!(tiers(&off.row(Kind::Coding).order), [(1, "neon-high"), (2, "opus")], "names alone are a strict order");
             assert!(by_bot(db, r#"{"rev":3,"models":{"hydrogen-medium":{"enabled":true}}}"#).ok().unwrap().models["hydrogen-medium"].enabled);
 
             let mut carbon = Matrix::load(db).0;

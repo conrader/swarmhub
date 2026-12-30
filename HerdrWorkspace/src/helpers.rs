@@ -46,7 +46,7 @@ pub(crate) use record::ViewCache;
 mod native_threads;
 mod matrix;
 mod routes;
-pub(crate) use routes::SCHEMA as ROUTES_SCHEMA;
+pub(crate) use routes::prepare as prepare_routes;
 pub(crate) use matrix::accounts_in_use;
 mod salvage;
 mod settings;
@@ -3174,7 +3174,9 @@ async fn start(
                 if matrix.enabled {
                     Some(picked.map_err(|why| format!("No helper was started. {why}"))?)
                 } else {
-                    route.would_pick = picked.ok().map(|pick| pick.key);
+                    let pick = picked.ok();
+                    route.pick_reason = pick.as_ref().map(|pick| pick.reason());
+                    route.would_pick = pick.map(|pick| pick.key);
                     None
                 }
             }
@@ -3193,6 +3195,7 @@ async fn start(
                 route.choice_rank = Some(pick.rank);
                 route.skipped = serde_json::to_string(&pick.skipped).ok();
                 reason = Some(pick.reason());
+                route.pick_reason = reason.clone();
                 kind_effort = pick.effort;
                 pick.tier
             }

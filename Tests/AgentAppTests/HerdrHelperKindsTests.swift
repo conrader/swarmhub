@@ -80,11 +80,29 @@ private func sentBody(_ request: URLRequest) -> [String: Any] {
     #expect(matrix.problem == "Turn on at least one model for later_kind.")
 }
 
+@Test func helperKindTiersComeBackAsTheyWereReadAndStayBestFirst() throws {
+    let tiered = matrixJSON.replacingOccurrences(
+        of: #""order":["opus","neon-high"],"easy""#,
+        with: #""order":[{"model":"opus","tier":1},{"model":"neon-high","tier":1},"astra"],"easy""#)
+    var matrix = try decoded(HerdrHelperMatrix.self, tiered)
+    let coding = HerdrHelperMatrix.List(kind: "coding"), video = HerdrHelperMatrix.List(kind: "vision_video_3d")
+    #expect(matrix.tiers(of: coding) == [1, 1, 2] && matrix.tiers(of: video) == [1, 2, 3], "names alone are a strict order")
+    let equal = [0, 1, 2, 3].map { matrix.hasEqual(at: $0, in: coding) }, alone = matrix.hasEqual(at: 0, in: video)
+    #expect(equal == [true, true, false, false] && !alone)
+    var original = try #require(JSONSerialization.jsonObject(with: Data(tiered.utf8)) as? [String: Any])
+    original["owner_enabled"] = nil
+    #expect(NSDictionary(dictionary: matrix.body) == NSDictionary(dictionary: original), "an unchanged matrix goes back as it came")
+    matrix.move(at: 2, by: -1, in: coding)
+    #expect(matrix[coding].map(\.model) == ["opus", "astra", "neon-high"] && matrix.tiers(of: coding) == [1, 1, 2], "the tier belongs to the place")
+}
+
 @Test func helperKindsShowEachModelsQuota() throws {
     let settings = try decoded(HerdrHelperKindSettings.self, settingsJSON)
     #expect(settings.pool(of: "opus")?.summary == "Near its limit: 86% of the week used, 12% of 5 hours used")
     #expect(settings.pool(of: "neon-high")?.summary == "No recent quota reading" && settings.pool(of: "astra") == nil)
     #expect(HerdrHelperKindSettings.Pool(level: "ok", week: 40).summary == "40% of the week used")
+    let projected = try decoded(HerdrHelperKindSettings.Pool.self, #"{"level":"ok","week":40,"five_hour":5,"projected_pct":56.4}"#)
+    #expect(projected.summary == "40% of the week used, 5% of 5 hours used, on course for 56% by the reset")
     #expect(HerdrHelperKindSettings.Pool(level: "out", week: 100, resetsMs: 1_800_000_000_000).summary.hasPrefix("No quota left until "))
     #expect(settings.now?.picks?["coding"]?.problem != nil && settings.now?.picks?["vision_video_3d"]?.model == "opus")
 }

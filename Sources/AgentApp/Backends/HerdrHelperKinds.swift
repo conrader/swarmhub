@@ -22,19 +22,46 @@ struct HerdrHelperMatrix: Decodable, Sendable, Equatable {
         }
     }
 
+    /// One entry of an order: a model by its short name, alone or with its quality tier (1 is the best). Models in
+    /// one tier are equally good for the kind, and the server starts on the one that will use less of its quota.
+    struct Candidate: Decodable, Sendable, Equatable, ExpressibleByStringLiteral {
+        var model: String
+        var tier: Int?
+
+        private enum CodingKeys: String, CodingKey { case model, tier }
+
+        init(model: String, tier: Int? = nil) { self.model = model; self.tier = tier }
+
+        init(stringLiteral value: String) { self.init(model: value) }
+
+        init(from decoder: any Decoder) throws {
+            if let name = try? decoder.singleValueContainer().decode(String.self) {
+                self.init(model: name)
+            } else {
+                let fields = try decoder.container(keyedBy: CodingKeys.self)
+                self.init(model: try fields.decode(String.self, forKey: .model), tier: try fields.decodeIfPresent(Int.self, forKey: .tier))
+            }
+        }
+
+        var body: Any {
+            guard let tier else { return model }
+            return ["model": model, "tier": tier] as [String: Any]
+        }
+    }
+
     struct Kind: Decodable, Sendable, Equatable {
         var difficulty: String
         var spendNearLimit: Bool? = nil
-        var order: [String]
+        var order: [Candidate]
         /// Orders of their own for easy and hard tasks; nil uses `order`.
-        var easy: [String]? = nil
-        var hard: [String]? = nil
+        var easy: [Candidate]? = nil
+        var hard: [Candidate]? = nil
 
         var body: [String: Any] {
-            var fields: [String: Any] = ["difficulty": difficulty, "order": order]
+            var fields: [String: Any] = ["difficulty": difficulty, "order": order.map { $0.body }]
             fields["spend_near_limit"] = spendNearLimit
-            fields["easy"] = easy
-            fields["hard"] = hard
+            fields["easy"] = easy?.map { $0.body }
+            fields["hard"] = hard?.map { $0.body }
             return fields
         }
     }
@@ -89,6 +116,8 @@ struct HerdrHelperKindSettings: Decodable, Sendable, Equatable {
         var week: Int? = nil
         var fiveHour: Int? = nil
         var resetsMs: Int64? = nil
+        /// The use in percent that its most strained period ends with at the pace so far; above 100 it runs out early.
+        var projectedPct: Double? = nil
 
         var summary: String {
             if level == "out" {
@@ -96,8 +125,9 @@ struct HerdrHelperKindSettings: Decodable, Sendable, Equatable {
                 let reset = Date(timeIntervalSince1970: Double(resetsMs) / 1_000)
                 return "No quota left until \(reset.formatted(date: .abbreviated, time: .shortened))"
             }
-            let used = [week.map { "\($0)% of the week used" }, fiveHour.map { "\($0)% of 5 hours used" }].compactMap { $0 }.joined(separator: ", ")
+            var used = [week.map { "\($0)% of the week used" }, fiveHour.map { "\($0)% of 5 hours used" }].compactMap { $0 }.joined(separator: ", ")
             if unknown == true || used.isEmpty { return "No recent quota reading" }
+            if let projectedPct { used += ", on course for \(Int(projectedPct.rounded()))% by the reset" }
             return level == "near" ? "Near its limit: \(used)" : used
         }
     }
@@ -140,7 +170,7 @@ extension HerdrHelperMatrix {
         }
     }
 
-    subscript(list: List) -> [String] {
+    subscript(list: List) -> [Candidate] {
         get {
             switch list.level {
             case nil: kinds[list.kind]?.order ?? []
@@ -157,12 +187,30 @@ extension HerdrHelperMatrix {
         }
     }
 
-    /// Moves a model one place up (-1) or down (1); at the end of the list nothing changes.
+    /// Moves a model one place up (-1) or down (1); at the end of the list nothing changes. A quality tier belongs to
+    /// the place and not to the model, because the server takes a list only with its best tier first.
     mutating func move(at index: Int, by step: Int, in list: List) {
         var order = self[list]
         guard order.indices.contains(index), order.indices.contains(index + step) else { return }
-        order.swapAt(index, index + step)
+        let moved = order[index].model
+        order[index].model = order[index + step].model
+        order[index + step].model = moved
         self[list] = order
+    }
+
+    /// The quality tier of each entry, as the server reads it: an entry without one is a tier below the one before it.
+    func tiers(of list: List) -> [Int] {
+        var last = 0
+        return self[list].map { entry -> Int in
+            last = entry.tier ?? last + 1
+            return last
+        }
+    }
+
+    /// Whether the list has another model of the same quality.
+    func hasEqual(at index: Int, in list: List) -> Bool {
+        let all = tiers(of: list)
+        return all.indices.contains(index) && all.filter { $0 == all[index] }.count > 1
     }
 
     /// Models by name, for the switches and for adding one to a list.
@@ -170,7 +218,7 @@ extension HerdrHelperMatrix {
 
     /// The server refuses a list in which every model is off.
     var problem: String? {
-        lists.first { list in !self[list].contains { models[$0]?.enabled == true } }.map { "Turn on at least one model for \($0.title)." }
+        lists.first { list in !self[list].contains { models[$0.model]?.enabled == true } }.map { "Turn on at least one model for \($0.title)." }
     }
 }
 

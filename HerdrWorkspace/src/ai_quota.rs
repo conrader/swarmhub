@@ -982,6 +982,9 @@ pub(crate) fn group_exhausted(db: &Connection, template: &str, model: &str, now:
 /// A reading older than this says nothing about what a helper may start on.
 const FLAT_RATE_STALE_MS: i64 = 24 * 3_600_000;
 const WEEK_MINS: i64 = 7 * 24 * 60;
+const FIVE_HOURS_MINS: i64 = 5 * 60;
+/// The least share of a window that counts as gone, so that the first prompts of a window are not taken for its pace.
+const LEAST_ELAPSED: f64 = 0.05;
 
 /// The quota a template's model spends, named as its readings are.
 pub(crate) fn pool_name(template: &str, model: &str) -> Option<&'static str> {
@@ -1104,7 +1107,7 @@ pub(crate) enum PoolLevel {
 }
 
 /// What the readings say about the quota one template's model spends.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct PoolState {
     pub pool: Option<String>,
     pub level: PoolLevel,
@@ -1112,6 +1115,8 @@ pub(crate) struct PoolState {
     pub unknown: bool,
     pub week: Option<i64>,
     pub five_hour: Option<i64>,
+    /// The use in percent its most burdened window ends with at the pace so far (`projected_load`).
+    pub projected_pct: Option<f64>,
     /// When a pool that is out opens again (ms).
     pub resets_ms: Option<i64>,
 }
@@ -1135,6 +1140,31 @@ fn runs_out(window: &Window, now_ms: i64) -> bool {
     elapsed > 0 && i128::from(window.used_percent) * i128::from(length) >= 100 * i128::from(elapsed)
 }
 
+/// The use in percent a window ends with if it goes on at the pace so far; above 100 it runs out before it resets.
+/// `length_mins` counts when the program does not say how long the window is.
+fn projected_pct(window: &Window, length_mins: i64, now_ms: i64) -> f64 {
+    let used = window.used_percent.max(0) as f64;
+    // Without a reset nothing says how much of the window is left: it ends with at least what is used now.
+    let Some(reset) = window.resets_at.and_then(|at| at.checked_mul(1_000)) else { return used };
+    let length = window.window_mins.filter(|mins| *mins > 0).unwrap_or(length_mins) as f64 * 60_000.0;
+    let left = reset.saturating_sub(now_ms) as f64;
+    used / ((length - left) / length).clamp(LEAST_ELAPSED, 1.0)
+}
+
+/// How burdened a reading's account is at the end of its quota periods, to a tenth of a percent: the highest
+/// projection of its windows, so that a strained week counts although the five hours are fresh, and the reverse. A
+/// window that has reset since the reading counts as unused. `None`: the reading names no window.
+fn projected_load(quota: &Quota, now_ms: i64) -> Option<f64> {
+    [(&quota.primary, FIVE_HOURS_MINS), (&quota.secondary, WEEK_MINS)]
+        .into_iter()
+        .filter_map(|(window, length_mins)| {
+            let window = window.as_ref()?;
+            Some(if window_active(window, now_ms) { projected_pct(window, length_mins, now_ms) } else { 0.0 })
+        })
+        .reduce(f64::max)
+        .map(|pct| (pct * 10.0).round() / 10.0)
+}
+
 pub(crate) fn pool_state(
     db: &Connection, template: &str, model: &str, near: NearLimits, now_ms: i64,
 ) -> rusqlite::Result<PoolState> {
@@ -1152,17 +1182,19 @@ pub(crate) fn pool_state(
             }) || five_hour.is_some_and(|w| w.used_percent >= near.five_hour);
             let full = flat_rate_full_until(quota, now_ms).is_some();
             let level = if full { PoolLevel::Out } else if is_near { PoolLevel::Near } else { PoolLevel::Ok };
-            (level, week.map(|w| w.used_percent), five_hour.map(|w| w.used_percent))
+            let used = (level, week.map(|w| w.used_percent), five_hour.map(|w| w.used_percent));
+            (used, projected_load(quota, now_ms))
         })
-        .min();
+        .min_by_key(|(used, _)| *used);
     let resets_ms = out_until(&helper_out(db, now_ms)?, template, model);
-    let (level, week, five_hour) = best.unwrap_or((PoolLevel::Ok, None, None));
+    let ((level, week, five_hour), projected_pct) = best.unwrap_or(((PoolLevel::Ok, None, None), None));
     Ok(PoolState {
         pool: pool.map(|pool| pool_scope(managed, pool)),
         level: if resets_ms.is_some() { PoolLevel::Out } else { level },
         unknown: best.is_none(),
         week,
         five_hour,
+        projected_pct,
         resets_ms,
     })
 }
@@ -1254,6 +1286,33 @@ pub(crate) fn exhausted(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(S
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_window_is_projected_to_the_use_it_ends_with() {
+        const HOUR: i64 = 3_600_000;
+        let now = 1_800_000_000_000;
+        let window = |used_percent: i64, mins: Option<i64>, left_hours: i64| Window {
+            used_percent, window_mins: mins, resets_at: Some((now + left_hours * HOUR) / 1_000),
+        };
+        for (used, left_hours, projected) in [
+            (40, 1, 50.0), (40, 4, 200.0), (0, 4, 0.0), (0, 5, 0.0), (90, 0, 90.0),
+            // The start of a window counts as a twentieth of it, and so does a reset further away than the window is long.
+            (2, 5, 40.0), (2, 9, 40.0),
+        ] {
+            let found = projected_pct(&window(used, Some(300), left_hours), WEEK_MINS, now);
+            assert!((found - projected).abs() < 1e-9, "{used}% with {left_hours} hours left: {found}");
+        }
+        assert_eq!(projected_pct(&window(40, None, 1), FIVE_HOURS_MINS, now), projected_pct(&window(40, Some(300), 1), WEEK_MINS, now));
+        assert_eq!(projected_pct(&Window { used_percent: 30, window_mins: Some(300), resets_at: None }, 300, now), 30.0);
+
+        let load = |primary, secondary| projected_load(&Quota { primary, secondary, ..Quota::default() }, now);
+        let week = |used, left_hours| Some(window(used, Some(WEEK_MINS), left_hours));
+        assert_eq!(load(Some(window(10, Some(300), 4)), week(85, 144)), Some(595.0), "the week");
+        assert_eq!(load(Some(window(80, Some(300), 4)), week(30, 72)), Some(400.0), "the five hours");
+        assert_eq!(load(Some(window(100, Some(300), -1)), week(30, 72)), Some(52.5), "the five hours have reset");
+        assert_eq!(load(Some(window(100, Some(300), -1)), None), Some(0.0));
+        assert_eq!(load(None, None), None);
+    }
 
     #[test]
     fn managed_codex_readings_keep_template_metadata_and_scope() {
