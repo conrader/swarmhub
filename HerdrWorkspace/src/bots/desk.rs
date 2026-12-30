@@ -2746,6 +2746,26 @@ async fn person_core(
     Ok((hello.core.id.clone(), Some(hello)))
 }
 
+/// Whether `agent` runs no more. A backend that does not answer says nothing.
+async fn session_ended(w: &Workspace, agent: &Terminal) -> bool {
+    use crate::core::Failure;
+    match w.refresh_agent(agent).await {
+        Ok(current) => current.launch_key() != agent.launch_key() || current.require_live().is_err(),
+        Err(Failure::Missing) => true,
+        // Core's word for a terminal it no longer has.
+        Err(Failure::Rejected(kind, _)) => kind == "not_found",
+        Err(_) => false,
+    }
+}
+
+/// Whether a failed send proves that the message was not typed because its session ended, for example when its program
+/// did not start in time. The bot outlives its session, so the next one can take the message. Do not ask this of a
+/// send that may paste the text a second time (`warm::allow_recovery_write`): its error can be about the second paste.
+pub(crate) async fn ended_unsent(w: &Workspace, agent: &Terminal, error: &crate::core::Failure) -> bool {
+    matches!(crate::delivery_failure(error).0, crate::history::State::NotSent)
+        && (error.not_running() || session_ended(w, agent).await)
+}
+
 /// Delivers the next queued person turn once its agent is free.
 pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> bool {
     use crate::{core::Failure, history::{History, State}};
@@ -2794,6 +2814,16 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
                 crate::dispatch::structured::reconcile_terminal(&w.history, agent)
             }
             Ok(_) | Err(Failure::Missing) => {
+                // The next session of a bot gets the message. A helper has no next session.
+                if let Some(bot) = item.bot.as_deref()
+                    && w.history.db().is_ok_and(|mut db| {
+                        History::unbind_person_pending(&mut db, bot, &item.address, item.created_ms)
+                            .is_ok_and(|moved| moved > 0)
+                    })
+                {
+                    kick();
+                    return false;
+                }
                 return fail("The agent ended before the queued message could be sent.");
             }
             Err(_) => return false,
@@ -2846,7 +2876,12 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
         if !files.is_empty() && request.begin_effects(w, item.task).is_err() {
             return waiting("Waiting for the queue.");
         }
-        match crate::stage_message(w, &agent, &core_id, &item.prompt, &files).await {
+        let prepared = crate::stage_message(w, &agent, &core_id, &item.prompt, &files).await;
+        // A session that ended took its files with it. The next one gets its own copies.
+        if prepared.is_err() && session_ended(w, &agent).await {
+            return waiting("Waiting for a live session.");
+        }
+        match prepared {
             Ok(prompt) if crate::core::validate_task(&prompt).is_ok() => (!files.is_empty()).then_some(prompt),
             Ok(_) => return fail("The message with its attachment paths is too long."),
             // Core may already have stored a partial upload. Keep the effects fence
@@ -3025,8 +3060,16 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
     } else {
         false
     };
+    // The session ended before it took the message, so the message goes back to the queue and the bot starts a new
+    // session for it. A message of its own to a bot is never pasted twice, and a holder session has no paste.
+    let ended_before_send = match &sent {
+        Err(error) if durable.is_some() || (item.bot.is_some() && agent.is_holder()) => {
+            ended_unsent(w, &agent, error).await
+        }
+        _ => false,
+    };
     let Ok(mut db) = w.history.db() else { return false };
-    if proven_dead_unstarted
+    if (proven_dead_unstarted || ended_before_send)
         && History::release_person_burst(&mut db, &batch, agent.launch_key(), active).is_ok()
     {
         rollback_tracked(&db);

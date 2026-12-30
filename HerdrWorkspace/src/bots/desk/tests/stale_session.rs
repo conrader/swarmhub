@@ -2154,3 +2154,148 @@ async fn a_chained_claude_review_of_a_pinned_bot_starts_without_core() {
     d.assert_core_rests();
     assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
 }
+
+impl Desk {
+    /// The program of the old session dies. The holder still lists the session, as exited.
+    async fn old_program_dies(&self) {
+        let pid = self.old.saved()["pid"].as_i64().unwrap() as i32;
+        // SAFETY: this is the `sh` that this test started for the old session.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        for _ in 0..250 {
+            if self.w.refresh_agent(&self.old).await.is_ok_and(|agent| agent.require_live().is_err()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the holder did not notice the exit");
+    }
+
+    /// The old session was started ahead of its first task, and its program did not come up in time.
+    fn old_session_never_got_ready(&self) {
+        let db = self.history.db().unwrap();
+        db.execute(
+            "INSERT INTO warm_launches(launch,started_ms,instructions,hints)
+             SELECT id,?2,'','[]' FROM journal WHERE launch_key=?1",
+            params![self.old_key, now()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE structured_launches SET endpoint='',provider_session=NULL WHERE launch_key=?1",
+            [&self.old_key],
+        )
+        .unwrap();
+    }
+
+    /// A message from the app to the bot, as `POST /api/bots/{id}/messages` keeps it.
+    fn person_writes(&self) -> i64 {
+        let body = serde_json::from_value(json!({"text": TEXT, "client_message_id": "message-1"})).unwrap();
+        crate::bot_messages::admit(&self.history, &self.bot.id, body, &[]).unwrap()
+    }
+
+    fn queued(&self, task: i64) -> crate::history::PersonPending {
+        self.history.db().unwrap()
+            .query_row(
+                "SELECT id,bot,core_id,address,created_ms,task,prompt FROM person_pending WHERE task=?1",
+                [task],
+                |r| Ok(crate::history::PersonPending {
+                    id: r.get(0)?, bot: r.get(1)?, core_id: r.get(2)?, address: r.get(3)?,
+                    created_ms: r.get(4)?, task: r.get(5)?, prompt: r.get(6)?,
+                }),
+            )
+            .unwrap()
+    }
+
+    /// The states of the queue row and of the message, why it waits or failed, and the session it belongs to.
+    fn message(&self, task: i64) -> (String, String, Option<String>, Option<String>) {
+        self.history.db().unwrap()
+            .query_row(
+                "SELECT p.state,j.state,j.detail,j.address FROM person_pending p JOIN journal j ON j.id=p.task WHERE p.task=?1",
+                [task],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+    }
+
+    /// A message that waits for the old session itself, as a send to that session queues it.
+    fn queued_for_the_old_session(&self, bot: Option<&str>) -> i64 {
+        let task: i64 = self.history.db().unwrap()
+            .query_row(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES('core',?1,?2,?3,'task','pending',?4,?5) RETURNING id",
+                params![self.old.address, self.old.created_ms, self.bot.agent_name, TEXT, now()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        self.history.enqueue_person_pending_with_triage(bot, "core", &self.old, task, TEXT, false).unwrap();
+        task
+    }
+}
+
+/// The person wrote while the bot's session was starting. The program did not come up and the session ended.
+#[tokio::test]
+async fn a_message_for_a_session_that_ends_while_it_starts_goes_to_the_next_session() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.next_sessions_publish().await;
+    d.old_session_never_got_ready();
+    let task = d.person_writes();
+    let item = d.queued(task);
+
+    let delivery = deliver_person(&d.w, &item);
+    let death = async {
+        // The message is claimed and waits for the program when the session ends.
+        while d.message(task).0 != "delivering" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        d.old_program_dies().await;
+    };
+    let (settled, ()) = tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(delivery, death) })
+        .await
+        .unwrap();
+    assert!(!settled, "the message is not settled yet");
+    let (queue, state, detail, address) = d.message(task);
+    assert_eq!((queue.as_str(), state.as_str()), ("pending", "pending"), "it failed: {detail:?}");
+    assert_eq!(address, None, "it belongs to no session");
+    assert!(d.queued(task).prompt.contains(TEXT), "the text is kept");
+
+    let before = d.launches();
+    assert!(deliver_person(&d.w, &d.queued(task)).await);
+    let (queue, state, _, address) = d.message(task);
+    assert_eq!((queue.as_str(), state.as_str()), ("delivered", "sent"));
+    assert_ne!(address.as_deref(), Some(d.old.address.as_str()));
+    assert_eq!(d.launches(), before + 1, "one new session took it");
+}
+
+#[tokio::test]
+async fn a_message_queued_for_an_ended_session_moves_to_its_bot_but_not_from_a_helper() {
+    let d = desk(Wrapper::Accepts, true).await;
+    let first = d.queued_for_the_old_session(Some(&d.bot.id));
+    let second = d.queued_for_the_old_session(Some(&d.bot.id));
+    let helper = d.queued_for_the_old_session(None);
+    d.old_program_dies().await;
+
+    assert!(!deliver_person(&d.w, &d.queued(first)).await);
+    for task in [first, second] {
+        let (queue, state, _, address) = d.message(task);
+        assert_eq!((queue.as_str(), state.as_str(), address), ("pending", "pending", None));
+        let item = d.queued(task);
+        assert_eq!((item.address.as_str(), item.created_ms, item.prompt.as_str()), ("", 0, TEXT));
+        assert!(person_message::Request::load(&d.w, task).unwrap().is_some(), "it is a message to the bot now");
+    }
+
+    assert!(deliver_person(&d.w, &d.queued(helper)).await);
+    let (queue, state, detail, _) = d.message(helper);
+    assert_eq!((queue.as_str(), state.as_str()), ("failed", "not_sent"));
+    assert_eq!(detail.as_deref(), Some("The agent ended before the queued message could be sent."));
+}
+
+#[tokio::test]
+async fn only_a_send_that_typed_nothing_into_an_ended_session_is_repeated() {
+    use crate::core::{Failure, NOT_RUNNING};
+    let d = desk(Wrapper::Accepts, true).await;
+    let refused = Failure::Input("The provider is busy or the intended turn ended.");
+    assert!(!ended_unsent(&d.w, &d.old, &refused).await, "the session runs");
+    assert!(ended_unsent(&d.w, &d.old, &Failure::Input(NOT_RUNNING)).await);
+    d.old_program_dies().await;
+    assert!(ended_unsent(&d.w, &d.old, &refused).await);
+    assert!(!ended_unsent(&d.w, &d.old, &Failure::Uncertain).await, "it may have been typed");
+}
