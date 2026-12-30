@@ -219,10 +219,8 @@ fn mask(reply: &str) -> (Vec<char>, Vec<char>) {
             }
             true
         } else if ticks >= 3 {
-            // "```x```" on one line opens nothing.
-            if !text[ticks..].contains('`') {
-                fence = mark.map(|mark| (mark, ticks));
-            }
+            // "```x```" or "~~~x~~~" on one line opens nothing.
+            fence = mark.filter(|mark| !text[ticks..].contains(*mark)).map(|mark| (mark, ticks));
             true
         } else {
             reports(text)
@@ -501,20 +499,21 @@ const AMBIGUOUS: &str = "ambiguous";
 const PREFERENCE: &str = "product_preference";
 const FLAGGED: &str = "hard_brake_flag";
 
-/// Work on the person's systems that can be undone. `card_fallback` leaves a card with one of these to the person; a
-/// question in plain words goes to the main bot, which weighs the timing. Every other word of the question still counts:
-/// "the migration that drops the table" stays with the person.
+/// Work on the person's systems that can be undone. `card_fallback` leaves a card about a migration to the person; a
+/// question in plain words about any of these goes to the main bot, which weighs the timing. Every other word of the
+/// question still counts: "the migration that drops the table" stays with the person.
 const OPERATIONS: &[&str] = &[
     "deploy*", "redeploy*", "releas*", "ship*", "rollout*", "rollback*", "roll", "prod", "production", "live", "wdroz*",
     "wdraz*", "wydani*", "wydajn*", "migrat*", "migracj*", "migrowac",
 ];
-/// Verbs of a hard brake in the forms a question has ("Czy odpisać Annie?", "Czy przelać resztę?"), which the lists of
-/// the cards leave out.
+/// Verbs of a hard brake in the forms a question or an answer has ("Czy odpisać Annie?", "Przelej resztę"), which the
+/// lists of the cards leave out or count only in a card itself.
 const ACTS: &[(&str, &[&str])] = &[
     ("customer_billing_or_charge", &["przela*", "przelej*", "wyplac*", "odnow*", "odnaw*", "przedluz*", "renew*", "withdraw*"]),
     ("external_outbound_send", &[
-        "odpisac", "odpisz", "odpowiedziec", "napisac do", "napisz do", "napisac mu", "napisac jej", "zadzwonic",
-        "oddzwonic", "write to", "write back", "call them", "call him", "call her",
+        "odpisac", "odpisz", "odpowiedziec", "napisac do", "napisz do", "napisac mu", "napisac jej", "napisz mu",
+        "napisz jej", "zadzwonic", "zadzwon", "oddzwonic", "oddzwon", "write to", "write back", "call them", "call him",
+        "call her",
     ]),
 ];
 /// How something the person sees should look or be called.
@@ -533,9 +532,8 @@ pub(crate) fn classify(question: &str, reply: &str) -> Class {
         return Class::Person(FLAGGED);
     }
     let words = words(&asked.chars().collect::<Vec<_>>());
-    let act = ACTS.iter().find(|(_, phrases)| phrases.iter().any(|phrase| find(&words, phrase).is_some()));
-    if let Some((name, _)) = act {
-        return Class::Person(*name);
+    if let Some(name) = act(&words) {
+        return Class::Person(name);
     }
     if PREFERENCES.iter().any(|phrase| find(&words, phrase).is_some()) {
         return Class::Person(PREFERENCE);
@@ -550,9 +548,17 @@ pub(crate) fn classify(question: &str, reply: &str) -> Class {
     }
 }
 
+/// The hard brake whose verb (`ACTS`) these words have, if any.
+fn act(words: &[String]) -> Option<&'static str> {
+    ACTS.iter().find(|(_, phrases)| phrases.iter().any(|phrase| find(words, phrase).is_some())).map(|(name, _)| *name)
+}
+
 /// The first hard brake a longer text shows. Words it cannot place are no brake here: the main bot reads the text.
 fn braked(text: &str) -> Option<&'static str> {
-    card_fallback::text_brake(&without_operations(text).0).filter(|name| *name != AMBIGUOUS)
+    let (rest, _) = without_operations(text);
+    card_fallback::text_brake(&rest)
+        .filter(|name| *name != AMBIGUOUS)
+        .or_else(|| act(&words(&rest.chars().collect::<Vec<_>>())))
 }
 
 /// A text without its `OPERATIONS`, and whether it had any.
@@ -868,8 +874,12 @@ pub(crate) fn run(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
 }
 
 fn settle(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
+    const OPEN: &str = "(state IN ('waiting','asked') OR (state='person' AND told_ms IS NULL))";
+    // `close` still takes a late answer to one of these. Turned off, it must not, even once turned on again.
+    const LATE: &str = "(state='person' AND why='unanswered')";
     let on = enabled(ctx.db)?;
-    for row in rows(ctx.db, "(state IN ('waiting','asked') OR (state='person' AND told_ms IS NULL))")? {
+    let open = if on { OPEN.to_owned() } else { format!("({OPEN} OR {LATE})") };
+    for row in rows(ctx.db, &open)? {
         let Some(bot) = super::one(ctx.db, &row.bot)? else {
             end(ctx, &row, "closed", "bot_gone")?;
             continue;
@@ -1065,6 +1075,13 @@ pub(super) fn close(
     }
     // A late answer still helps while the question waits for the person. One the main bot gave back is over.
     let waits = matches!(row.state.as_str(), "asked" | "person") && matches!(about.state.as_str(), "open" | "expired");
+    // The person may have turned this off a moment ago, before any tick ended the question.
+    if !enabled(ctx.db)? {
+        if waits {
+            end(ctx, &row, "skipped", "off")?;
+        }
+        return over("is over, because the person turned such questions off");
+    }
     if !bot.main || !waits {
         return over("is settled or left to the person");
     }

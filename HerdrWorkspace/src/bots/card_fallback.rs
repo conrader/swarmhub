@@ -1304,12 +1304,13 @@ fn ask(ctx: &Ctx<'_>, main: &Bot, origin: &Bot, card: &Card, reason: &str, after
 
 /// The first hard brake a question shows by its own words, the common ones included.
 pub(super) fn question_brake(question: &str) -> Option<&'static str> {
-    own_brake(question).err()
+    // No team: a question that writes to somebody is the person's, whoever it is.
+    own_brake(question, None).err().map(|hit| hit.name)
 }
 
 /// The first hard brake a longer text shows, by the words that mean one in any text.
 pub(super) fn text_brake(text: &str) -> Option<&'static str> {
-    brake(text, false)
+    brake(text, false, None).map(|hit| hit.name)
 }
 
 /// Whether a text names routine internal work.

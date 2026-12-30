@@ -76,6 +76,21 @@ fn reports_links_code_and_quotations_are_no_questions() {
 }
 
 #[test]
+fn a_fence_that_ends_on_its_own_line_hides_nothing_after_it() {
+    for reply in [
+        "~~~foo~~~\nCzy mam scalić gałąź?",
+        "```foo```\nCzy mam scalić gałąź?",
+        "~~~~ foo ~~~~\n\nGotowe. Czy mam scalić gałąź?",
+    ] {
+        assert_eq!(detect(reply), ["Czy mam scalić gałąź?"], "{reply}");
+    }
+    // The other mark on the line closes nothing: this block is open until its own.
+    for reply in ["~~~sh `x`\nshould i retry?\n~~~\nGotowe.", "```sh ~~~\nshould i retry?\n```\nGotowe."] {
+        assert!(detect(reply).is_empty(), "{reply}");
+    }
+}
+
+#[test]
 fn a_reply_with_a_card_is_the_cards() {
     assert!(posts_card("Czy scalić?\n\n```choices\nScalić?\n- Tak\n- Nie\n```"));
     assert!(posts_card("```draft\n{\"to\":\"ann\"}\n```\nCzy mam wysłać?"));
@@ -117,6 +132,33 @@ fn hard_brakes_and_matters_of_taste_are_the_persons() {
     assert_eq!(classify("Kontynuować?", "Testy zielone."), Class::MainBot { named: false });
     assert_eq!(classify("Kontynuować?", "Faktura czeka na płatność."), Class::Person("customer_billing_or_charge"));
     assert_eq!(classify("Czy mam scalić PR?", "hard_brake: true"), Class::Person(FLAGGED));
+}
+
+/// Sentences with a verb of `ACTS`, and the hard brake each is.
+const ACTING: &[(&str, &str)] = &[
+    ("Przelej resztę.", "customer_billing_or_charge"),
+    ("Trzeba przelać resztę.", "customer_billing_or_charge"),
+    ("Wypłać resztę.", "customer_billing_or_charge"),
+    ("Odnów domenę.", "customer_billing_or_charge"),
+    ("Przedłuż hosting.", "customer_billing_or_charge"),
+    ("Renew the domain.", "customer_billing_or_charge"),
+    ("Withdraw the rest.", "customer_billing_or_charge"),
+    ("Odpisz Annie.", "external_outbound_send"),
+    ("Trzeba odpisać Annie.", "external_outbound_send"),
+    ("Napisz do Anny.", "external_outbound_send"),
+    ("Trzeba napisać do Anny.", "external_outbound_send"),
+    ("Zadzwoń do Anny.", "external_outbound_send"),
+    ("Write to Anna.", "external_outbound_send"),
+    ("Call them.", "external_outbound_send"),
+];
+
+#[test]
+fn a_verb_of_a_hard_brake_is_the_persons_in_the_question_and_in_the_reply() {
+    for (said, why) in ACTING {
+        assert_eq!(classify(said, ""), Class::Person(why), "{said}");
+        assert_eq!(classify("Kontynuować?", &format!("Testy zielone. {said}")), Class::Person(why), "{said}");
+    }
+    assert_eq!(classify("Czy wdrożyć poprawkę i odpisać Annie?", ""), Class::Person("external_outbound_send"));
 }
 
 #[test]
@@ -485,6 +527,22 @@ fn an_answer_cannot_decide_a_hard_brake() {
 }
 
 #[test]
+fn an_answer_with_a_verb_of_a_hard_brake_is_refused() {
+    let f = Fixture::new();
+    let (reply, _) = f.reply("Infra", FIX, NOON);
+    f.run(NOON);
+    f.typed("Jarvis", NOON);
+    let ask: i64 = f.one("SELECT ask FROM bot_text_questions");
+    for (said, why) in ACTING {
+        let refused = f.close(NOON, ask, Closing::Reply(&format!("Tak, wdróż teraz. {said}"))).unwrap_err();
+        assert!(refused.contains(why), "{said}: {refused}");
+    }
+    assert_eq!(f.row(reply), state("asked", ""), "it can still answer");
+    assert_eq!(f.one::<i64>("SELECT count(*) FROM bot_outbox WHERE bot='infra-id' AND cause='outcome'"), 0);
+    f.close(NOON, ask, Closing::Reply("Tak, wdróż teraz.")).unwrap();
+}
+
+#[test]
 fn a_document_review_and_a_bot_without_messages_reach_only_the_person() {
     let f = Fixture::new();
     f.sql(&format!("UPDATE journal SET document_read_only=1 WHERE launch_key='{}'", f.key("Infra")));
@@ -507,6 +565,41 @@ fn turned_off_it_does_nothing_and_ends_what_is_open() {
     assert_eq!((f.row(asked), f.row(waiting)), (state("skipped", "off"), state("skipped", "off")));
     assert_eq!(f.one::<String>("SELECT state FROM bot_messages WHERE via='text_question'"), "stopped");
     assert!(f.lines("Infra").is_empty() && f.lines("Shop").is_empty());
+}
+
+#[test]
+fn turned_off_no_late_answer_reaches_the_bot() {
+    const OUTCOMES: &str = "SELECT count(*) FROM bot_outbox WHERE bot='infra-id' AND cause='outcome'";
+    // The answer comes before any tick has seen the change.
+    let f = Fixture::new();
+    let (reply, _) = f.reply("Infra", FIX, NOON);
+    f.run(NOON);
+    f.typed("Jarvis", NOON);
+    let ask: i64 = f.one("SELECT ask FROM bot_text_questions");
+    f.at(NOON, |ctx| save(ctx.db, false));
+    let refused = f.close(NOON + MINUTE, ask, Closing::Reply("Tak, wdróż teraz.")).unwrap_err();
+    assert!(refused.contains("turned such questions off"), "{refused}");
+    assert_eq!((f.row(reply), f.one::<i64>(OUTCOMES)), (state("skipped", "off"), 0));
+    assert_eq!(f.one::<String>(&format!("SELECT state FROM bot_messages WHERE id={ask}")), "stopped");
+    f.at(NOON + MINUTE, |ctx| save(ctx.db, true));
+    assert!(f.close(NOON + MINUTE, ask, Closing::Reply("Tak, wdróż teraz.")).is_err(), "over for good");
+
+    // The person was told already, when a late answer would still count.
+    let f = Fixture::new();
+    let (reply, _) = f.reply("Infra", FIX, NOON);
+    f.run(NOON);
+    f.typed("Jarvis", NOON);
+    let ask: i64 = f.one("SELECT ask FROM bot_text_questions");
+    let late = NOON + 60 * MINUTE;
+    f.at(late, rules::expire);
+    f.run(late);
+    assert_eq!((f.row(reply), f.lines("Infra").len()), (state("person", "unanswered"), 1));
+    f.at(late, |ctx| save(ctx.db, false));
+    f.run(late);
+    assert_eq!(f.row(reply), state("skipped", "off"));
+    f.at(late, |ctx| save(ctx.db, true));
+    assert!(f.close(late + MINUTE, ask, Closing::Reply("Tak, wdróż teraz.")).is_err());
+    assert_eq!((f.one::<i64>(OUTCOMES), f.lines("Infra").len()), (0, 1));
 }
 
 #[test]
