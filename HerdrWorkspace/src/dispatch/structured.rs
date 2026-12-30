@@ -921,7 +921,20 @@ fn holder_fault(db: &Connection, a: &Terminal, key: &str, output: &str) -> rusql
     )?;
     // `quota_fallback::limit_until` reads the text of an account error.
     if !output.is_empty() && !claude_stream::stops_account(&kind) {
-        text = error_text(&format!("{text} Output: {output}"));
+        let suffix = format!("Output: {output}");
+        let trimmed = text.trim();
+        let combined = if trimmed.is_empty() {
+            suffix
+        } else {
+            let reserve = suffix.chars().count() + 1;
+            let head: String = trimmed.chars().take(ERROR_TEXT_CHARS.saturating_sub(reserve)).collect();
+            if head.is_empty() {
+                suffix
+            } else {
+                format!("{head} {suffix}")
+            }
+        };
+        text = error_text(&combined);
         db.execute("UPDATE structured_launches SET error_text=?2 WHERE launch_key=?1", params![key, text])?;
     }
     Ok(format!(

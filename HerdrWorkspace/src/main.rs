@@ -3127,7 +3127,14 @@ async fn launch_once(
     let mut route = dispatch::structured::launch_route(
         &*w.history.reader().map_err(StoreError::from)?, owner.as_deref(), catalog.model_target(&template).as_ref(), &template.command,
     ).map_err(StoreError::from)?.map_err(ApiError::Conflict)?;
-    if on_core && !route.backend.strict {
+    if on_core {
+        if route.backend.session_backend == sessions::SessionBackendKind::Holder
+            && route.backend.strict
+        {
+            return Err(ApiError::Conflict(
+                "The bot was pinned to the holder before fallback could start in Core.",
+            ));
+        }
         route = route.on_core();
     }
     let transport = route.transport;

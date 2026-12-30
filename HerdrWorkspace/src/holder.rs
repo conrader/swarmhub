@@ -222,7 +222,10 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| env::current_exe().unwrap_or_else(|_| PathBuf::from("swarmhub-herdr")));
             match platform.as_str() {
                 "macos" | "launchd" => {
-                    if let Some(folder) = socket.parent().filter(|folder| !folder.is_dir()) {
+                    if let Some(folder) = socket
+                        .parent()
+                        .filter(|folder| !folder.as_os_str().is_empty() && !folder.is_dir())
+                    {
                         eprintln!(
                             "Create {} with mode 0700 before you load this plist: launchd cannot open the holder's logs without it.",
                             folder.display()
