@@ -1285,6 +1285,12 @@ pub(crate) fn reconcile_terminal(history: &History, mut agent: Terminal) -> Term
     agent
 }
 
+/// Whether `agent` is a structured session in the middle of a turn. It refuses a message until that turn ends, where a
+/// program in a terminal takes it into its own queue.
+pub(crate) fn mid_turn(history: &History, agent: &Terminal) -> bool {
+    matches!(route(history, agent, None), Ok(Some(direct)) if direct.busy(agent).unwrap_or(false))
+}
+
 pub(crate) fn reconcile_terminals(history: &History, agents: &mut [Terminal]) {
     for agent in agents {
         *agent = reconcile_terminal(history, agent.clone());

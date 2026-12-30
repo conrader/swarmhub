@@ -429,13 +429,14 @@ fn views_scoped(
              SELECT max(id) FROM (
                  SELECT id FROM journal WHERE id=?1 AND kind='task'
                  UNION ALL SELECT max(id) FROM journal WHERE kind='task' AND core_id=?2
-                     AND address=?3 AND created_ms=?4
+                     AND address=?3 AND created_ms=?4 AND state!='not_sent'
              ))",
     )?;
     let mut latest_reply = db.prepare(
         "SELECT id,substr(text,1,?5),at_ms,
                 boundary>=(SELECT coalesce(max(id),0) FROM journal task
-                    WHERE task.kind='task' AND task.core_id=?2 AND task.address=?3 AND task.created_ms=?4)
+                    WHERE task.kind='task' AND task.core_id=?2 AND task.address=?3 AND task.created_ms=?4
+                      AND task.state!='not_sent')
          FROM helper_replies WHERE reply_for=?1 ORDER BY boundary DESC,captured_ns DESC,id DESC LIMIT 1",
     )?;
     let mut helpers = Vec::new();
@@ -548,7 +549,7 @@ pub(crate) const LAST_ANSWER: &str =
                  ORDER BY boundary DESC,captured_ns DESC,id DESC LIMIT 1)
                AND coalesce((SELECT after_id FROM journal_reply_boundaries WHERE reply_id=r.id),r.id)
                  >=coalesce((SELECT max(t.id) FROM journal t WHERE t.kind='task' AND t.core_id=j.core_id
-                 AND t.address=j.address AND t.created_ms=j.created_ms),j.id)
+                 AND t.address=j.address AND t.created_ms=j.created_ms AND t.state!='not_sent'),j.id)
              ORDER BY r.id DESC LIMIT 1";
 
 impl ViewCache {
@@ -699,13 +700,23 @@ pub(super) fn any(history: &History) -> Result<bool, StoreError> {
 
 // Find the launch row by its primary key and the latest session task using the session index. An OR with
 // ORDER BY id DESC makes SQLite walk every newer task by kind while the bridge holds the journal lock.
+// A follow-up that was refused never reached the helper: it still works on the task before.
 const LATEST_TASK: &str = "SELECT id,at_ms FROM journal WHERE id=(
     SELECT max(id) FROM (
         SELECT id FROM journal WHERE id=?1 AND kind='task'
         UNION ALL
         SELECT max(id) FROM journal WHERE core_id=?2 AND address=?3 AND created_ms=?4 AND kind='task'
+            AND state!='not_sent'
     )
 )";
+
+/// The task `helper` works on, or worked on last.
+pub(super) fn working_on(history: &History, core_id: &str, helper: &View) -> Result<i64, StoreError> {
+    let db = history.reader()?;
+    let launch: i64 =
+        db.query_row("SELECT id FROM journal WHERE launch_key=?1", [&helper.launch_key], |row| row.get(0))?;
+    Ok(db.query_row(LATEST_TASK, params![launch, core_id, helper.address, helper.created_ms], |row| row.get(0))?)
+}
 
 /// Ended helpers in `agents` whose latest task has no saved reply after it, with that task's id.
 pub(super) fn ended_unanswered<'a>(
@@ -1472,6 +1483,52 @@ mod tests {
         let later = now() + 1_000;
         assert_eq!(due(later, i64::MIN), 0);
         assert_eq!(due(i64::MIN, later), 1);
+    }
+
+    /// Two follow-ups were refused while a helper worked. It read as "running, but its task was not delivered", and
+    /// the bot that asked for it stopped it in the middle of its work.
+    #[test]
+    fn a_refused_follow_up_leaves_a_helper_at_the_task_it_works_on() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let policy = Policy::parse(POLICY.as_bytes()).unwrap();
+        let (_, parent) = history.start_launch("core", "lead", "Lead", None, "{}", "").unwrap().unwrap();
+        let admitted =
+            admit(&mut history.db().unwrap(), &policy, &HashSet::new(), &wanted(&parent, Some("blueprint")))
+                .unwrap()
+                .unwrap();
+        let live = terminal("t8", &admitted.key, "live", Some("working"));
+        history.finish(admitted.record, DeliveryState::Sent, None, Some(&live)).unwrap();
+        let agents = [live];
+        let view = || views(&history, "core", &parent, &agents, 50, RECENT_LAUNCHES).unwrap().remove(0);
+        for text in ["Use PIP as the narrator", "Use PIP as the narrator, again"] {
+            let (refused, _) = history.start_task("core", &agents[0], text, None, false, &[]).unwrap();
+            history
+                .finish(refused, DeliveryState::NotSent, Some("The provider is busy or the intended turn ended."), None)
+                .unwrap();
+        }
+        let working = view();
+        assert_eq!(working.phase(), "working");
+        assert!(working.working() && !working.answered);
+        assert_eq!(working_on(&history, "core", &working).unwrap(), admitted.record);
+
+        // Its answer to the task it was given is an answer, although the refused ones are newer.
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES(?1,'core','t8',42,'blueprint-t7','reply','received','Two files written',?2)",
+                params![admitted.key, now()],
+            )
+            .unwrap();
+            let reply = db.last_insert_rowid();
+            assert_eq!(crate::history::record_reply_boundary_on(&db, reply, admitted.record).unwrap(), 1);
+        }
+        let answered = view();
+        assert!(answered.answered);
+        assert_eq!(answered.phase(), "answered");
+        let ended = [terminal("t8", &admitted.key, "finished", None)];
+        assert!(ended_unanswered(&history, "core", &ended).unwrap().is_empty());
     }
 
     #[test]

@@ -4939,7 +4939,7 @@ pub(crate) const WATCHED_HELPERS: &str =
                     EXISTS(SELECT 1 FROM journal r WHERE r.reply_for=j.launch_key AND r.kind='reply'
                            AND r.id>(SELECT coalesce(max(t.id),j.id) FROM journal t
                                      WHERE t.kind='task' AND t.core_id=j.core_id AND t.address=j.address
-                                       AND t.created_ms=j.created_ms))
+                                       AND t.created_ms=j.created_ms AND t.state!='not_sent'))
              FROM helpers h JOIN journal j ON j.id=h.launch
              WHERE h.launch>?1 AND +j.core_id=?2 ORDER BY h.launch LIMIT 200";
 
@@ -4984,7 +4984,7 @@ fn helper_answered(db: &rusqlite::Connection, launch: i64, core_id: &str) -> rus
          WHERE r.reply_for=j.launch_key AND r.kind='reply'
            AND r.id>(SELECT coalesce(max(t.id),j.id) FROM journal t
                      WHERE t.kind='task' AND t.core_id=j.core_id AND t.address=j.address
-                       AND t.created_ms=j.created_ms))
+                       AND t.created_ms=j.created_ms AND t.state!='not_sent'))
          FROM journal j WHERE j.id=?1 AND j.core_id=?2",
     )?
     .query_row(params![launch, core_id], |row| row.get(0))
@@ -4995,6 +4995,9 @@ pub(crate) const BLOCKED_WINDOW_WAIT: &str = "Waiting for a window in the bot se
 pub(crate) const SCREEN_WAIT: &str = "Waiting for the session to show its message box.";
 /// The message box is back, or an earlier message goes first.
 pub(crate) const QUEUE_WAIT: &str = "Waiting for its turn in this session.";
+/// What the sender of a message to a structured session in the middle of a turn reads. The message itself waits with
+/// `QUEUE_WAIT`.
+pub(crate) const TURN_WAIT: &str = "Waiting for the running turn to end.";
 /// Why a message that was not typed for lack of a message box still waits. It never expires with one of these.
 pub(crate) const HOLDS: [&str; 3] = [BLOCKED_WINDOW_WAIT, SCREEN_WAIT, QUEUE_WAIT];
 /// How long a window must have been there before a person hears of it. Many close within seconds.
