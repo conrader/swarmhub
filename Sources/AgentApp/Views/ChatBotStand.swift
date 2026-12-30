@@ -38,11 +38,13 @@ struct ChatBotStand: View {
                 let plan = box.livePlan ?? TurnPlan(box.liveSteps)
                 let waking = !works && !needsYou && store.isWakingUp(bot, now: now)
                 let queued = !works && !needsYou && !waking && store.isDeliveryPending(bot)
+                let atMessage = !works && !needsYou && !waking && !queued && store.isAtNewestMessage(bot)
                 let standing = ChatStanding(facts)
-                let line = standing.status(of: bot.name, sleeping: sleeping, plan: plan, lineMatters: facts.workingLineMatters, waking: waking, queued: queued)
-                let speaks = works || needsYou || waking || queued || plan?.isShownLive == true
+                let line = standing.status(of: bot.name, sleeping: sleeping, plan: plan, lineMatters: facts.workingLineMatters, waking: waking, queued: queued,
+                                           atMessage: atMessage)
+                let speaks = works || needsYou || waking || queued || atMessage || plan?.isShownLive == true
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if waking || queued, !works, !needsYou, plan?.isWaiting != true {
+                    if waking || queued || atMessage, !works, !needsYou, plan?.isWaiting != true {
                         if queued || reduceMotion {
                             Image(systemName: "clock").font(.system(size: 10)).foregroundStyle(AppColor.secondaryText).accessibilityHidden(true)
                         } else {

@@ -161,22 +161,29 @@ pub(crate) fn saved_artifact(db: &Connection, id: i64, now: i64) {
     });
 }
 
+/// The artifacts of a piece of work: those its sessions saved after one of its tasks and before the next task there,
+/// which is what `ARTIFACT_TASK` says of each. The joins are in this order, and `kind` is also written as in the partial
+/// index, because SQLite otherwise read every artifact of the workspace, for seconds inside a write transaction.
+pub(super) const WORK_ARTIFACTS: &str =
+    "WITH tasks(id) AS (
+        SELECT anchor FROM bot_work WHERE id=?1 AND anchor IS NOT NULL
+        UNION
+        SELECT task FROM bot_outbox WHERE work=?1 AND task IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='person_steered:'||task)
+          AND NOT EXISTS (SELECT 1 FROM bot_work WHERE anchor=task AND id!=?1)
+     )
+     SELECT count(DISTINCT a.id) FROM tasks CROSS JOIN journal t ON t.id=tasks.id
+     CROSS JOIN journal a ON a.core_id=t.core_id AND a.address IS t.address AND a.created_ms=t.created_ms
+       AND a.kind IN ('artifact', 'page') AND a.kind='artifact' AND a.id>t.id
+       AND a.id<coalesce((SELECT n.id FROM journal n WHERE n.core_id=t.core_id AND n.address IS t.address
+         AND n.created_ms=t.created_ms AND +n.kind='task' AND n.state!='not_sent' AND n.id>t.id
+         ORDER BY n.id LIMIT 1),9223372036854775807)
+     CROSS JOIN artifacts ON artifacts.id=a.id
+     WHERE t.kind='task' AND t.state!='not_sent'";
+
 // Also reconcile artifacts saved before work was assigned to their task.
 fn refresh_artifacts(db: &Connection, work: i64, now: i64) -> rusqlite::Result<i64> {
-    let artifacts: i64 = db.prepare_cached(&format!(
-        "WITH tasks(id) AS (
-            SELECT anchor FROM bot_work WHERE id=?1 AND anchor IS NOT NULL
-            UNION
-            SELECT task FROM bot_outbox WHERE work=?1 AND task IS NOT NULL
-              AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='person_steered:'||task)
-              AND NOT EXISTS (SELECT 1 FROM bot_work WHERE anchor=task AND id!=?1)
-         )
-         SELECT count(DISTINCT a.id) FROM tasks JOIN journal t ON t.id=tasks.id
-         JOIN journal a ON a.core_id=t.core_id AND a.address IS t.address AND a.created_ms=t.created_ms
-           AND a.id>t.id AND a.kind='artifact'
-         JOIN artifacts ON artifacts.id=a.id
-         WHERE ({ARTIFACT_TASK})=t.id"
-    ))?.query_row([work], |row| row.get(0))?;
+    let artifacts: i64 = db.prepare_cached(WORK_ARTIFACTS)?.query_row([work], |row| row.get(0))?;
     db.execute(
         "INSERT INTO bot_work_breaker(work_id,artifact_count,updated_ms) VALUES(?1,?2,?3)
          ON CONFLICT(work_id) DO UPDATE SET artifact_count=max(artifact_count,excluded.artifact_count),

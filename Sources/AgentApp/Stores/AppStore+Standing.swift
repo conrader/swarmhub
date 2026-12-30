@@ -74,6 +74,14 @@ extension AppStore {
         }
     }
 
+    /// True while the workspace says that the bot works on the person's newest message and Core does not show it at work
+    /// (between two steps, or before the next roster). The message then says "Working on your message.", so nothing in the
+    /// chat may say that the bot is ready. The workspace drops the status with the answer, and that ends it here too.
+    func isAtNewestMessage(_ bot: Bot) -> Bool {
+        guard let status = unansweredMessage(to: bot)?.workspaceStatus else { return false }
+        return status.state == "working" && !status.final
+    }
+
     /// What the chat header says about the bot's agent; nil when it says nothing.
     func headerReadiness(for bot: Bot) -> HerdrAgentReadiness? {
         guard bot.backend == .herdr, !isAnswering(bot) else { return nil }
@@ -82,6 +90,7 @@ extension AppStore {
         // Waking comes before queued, as in `ChatBotStand`.
         guard !isWakingUp(bot) else { return nil }
         if isDeliveryPending(bot) { return .queued }
+        guard !isAtNewestMessage(bot) else { return nil }
         guard readiness == .ready, herdrPresence(for: bot)?.isActive != true else { return nil }
         return .ready
     }
