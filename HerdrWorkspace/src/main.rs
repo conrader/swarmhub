@@ -59,6 +59,9 @@ mod gemini_agent;
 mod antigravity_agent;
 mod antigravity_reaper;
 mod git_tools;
+mod github_api;
+mod github_auth;
+mod github_integration;
 mod github_project;
 mod grok_import;
 mod group_forms;
@@ -997,6 +1000,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(gmail_integration::routes())
         .route(gmail_oauth::CALLBACK_PATH, get(google_oauth_callback))
         .merge(google_oauth_handover::routes())
+        .merge(github_integration::routes())
         .merge(github_project::routes())
         .merge(vault::routes())
         .merge(whatsapp_integration::routes())

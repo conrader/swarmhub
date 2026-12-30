@@ -856,14 +856,31 @@ enum GrantColumns {
     WithGroups,
     /// `(account_id, bot_name, access, allow_groups, chat_allowlist, updated_ms)`
     WithGroupsAndAllowlist,
+    /// `(account_id, bot_name, access, repo_scope, repo_allowlist, updated_ms)`
+    WithRepos,
+}
+
+impl GrantColumns {
+    /// Every kind reads as `GrantRow`; a column its table lacks reads as empty.
+    fn select(self) -> &'static str {
+        match self {
+            Self::Basic => "account_id, bot_name, access, 0, NULL, updated_ms, NULL, NULL",
+            Self::WithGroups => "account_id, bot_name, access, allow_groups, NULL, updated_ms, NULL, NULL",
+            Self::WithGroupsAndAllowlist => {
+                "account_id, bot_name, access, allow_groups, chat_allowlist, updated_ms, NULL, NULL"
+            }
+            Self::WithRepos => "account_id, bot_name, access, 0, NULL, updated_ms, repo_scope, repo_allowlist",
+        }
+    }
 }
 
 /// Every integration permission table keyed by `bot_name` instead of `bots.id`.
-const INTEGRATION_GRANT_TABLES: [(&str, GrantColumns); 8] = [
+const INTEGRATION_GRANT_TABLES: [(&str, GrantColumns); 9] = [
     ("whatsapp_bot_grants", GrantColumns::WithGroups),
     ("gmail_bot_grants", GrantColumns::Basic),
     ("gdrive_bot_grants", GrantColumns::Basic),
     ("gcal_bot_grants", GrantColumns::Basic),
+    ("github_bot_grants", GrantColumns::WithRepos),
     ("telegram_grants", GrantColumns::WithGroupsAndAllowlist),
     ("line_bot_grants", GrantColumns::WithGroupsAndAllowlist),
     ("wechat_bot_grants", GrantColumns::WithGroupsAndAllowlist),
@@ -871,12 +888,13 @@ const INTEGRATION_GRANT_TABLES: [(&str, GrantColumns); 8] = [
 ];
 
 /// Draft tables keyed by `bot_name` where active (`pending`/`approved`) rows trigger bot notifications.
-const INTEGRATION_DRAFT_TABLES: [&str; 5] = [
+const INTEGRATION_DRAFT_TABLES: [&str; 6] = [
     "whatsapp_outbound_drafts",
     "telegram_drafts",
     "line_drafts",
     "wechat_drafts",
     "messenger_drafts",
+    "github_drafts",
 ];
 
 #[derive(Clone, Debug)]
@@ -887,6 +905,8 @@ struct GrantRow {
     allow_groups: i64,
     chat_allowlist: Option<String>,
     updated_ms: i64,
+    repo_scope: Option<String>,
+    repo_allowlist: Option<String>,
 }
 
 fn table_exists(db: &Connection, table: &str) -> rusqlite::Result<bool> {
@@ -903,26 +923,13 @@ fn load_grant_rows_by_name(
     cols: GrantColumns,
     bot_name: &str,
 ) -> rusqlite::Result<Vec<GrantRow>> {
-    let sql = match cols {
-        GrantColumns::Basic => format!(
-            "SELECT account_id, bot_name, access, 0, NULL, updated_ms
-             FROM {table}
-             WHERE lower(bot_name) = lower(?1)
-             ORDER BY account_id ASC, updated_ms DESC, bot_name ASC"
-        ),
-        GrantColumns::WithGroups => format!(
-            "SELECT account_id, bot_name, access, allow_groups, NULL, updated_ms
-             FROM {table}
-             WHERE lower(bot_name) = lower(?1)
-             ORDER BY account_id ASC, updated_ms DESC, bot_name ASC"
-        ),
-        GrantColumns::WithGroupsAndAllowlist => format!(
-            "SELECT account_id, bot_name, access, allow_groups, chat_allowlist, updated_ms
-             FROM {table}
-             WHERE lower(bot_name) = lower(?1)
-             ORDER BY account_id ASC, updated_ms DESC, bot_name ASC"
-        ),
-    };
+    let sql = format!(
+        "SELECT {}
+         FROM {table}
+         WHERE lower(bot_name) = lower(?1)
+         ORDER BY account_id ASC, updated_ms DESC, bot_name ASC",
+        cols.select()
+    );
     let mut stmt = db.prepare(&sql)?;
     let rows = stmt
         .query_map([bot_name], |row| {
@@ -933,6 +940,8 @@ fn load_grant_rows_by_name(
                 allow_groups: row.get(3)?,
                 chat_allowlist: row.get(4)?,
                 updated_ms: row.get(5)?,
+                repo_scope: row.get(6)?,
+                repo_allowlist: row.get(7)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -946,26 +955,13 @@ fn load_grant_rows_for_account_and_name(
     account_id: &str,
     bot_name: &str,
 ) -> rusqlite::Result<Vec<GrantRow>> {
-    let sql = match cols {
-        GrantColumns::Basic => format!(
-            "SELECT account_id, bot_name, access, 0, NULL, updated_ms
-             FROM {table}
-             WHERE account_id = ?1 AND lower(bot_name) = lower(?2)
-             ORDER BY updated_ms DESC, bot_name ASC"
-        ),
-        GrantColumns::WithGroups => format!(
-            "SELECT account_id, bot_name, access, allow_groups, NULL, updated_ms
-             FROM {table}
-             WHERE account_id = ?1 AND lower(bot_name) = lower(?2)
-             ORDER BY updated_ms DESC, bot_name ASC"
-        ),
-        GrantColumns::WithGroupsAndAllowlist => format!(
-            "SELECT account_id, bot_name, access, allow_groups, chat_allowlist, updated_ms
-             FROM {table}
-             WHERE account_id = ?1 AND lower(bot_name) = lower(?2)
-             ORDER BY updated_ms DESC, bot_name ASC"
-        ),
-    };
+    let sql = format!(
+        "SELECT {}
+         FROM {table}
+         WHERE account_id = ?1 AND lower(bot_name) = lower(?2)
+         ORDER BY updated_ms DESC, bot_name ASC",
+        cols.select()
+    );
     let mut stmt = db.prepare(&sql)?;
     let rows = stmt
         .query_map(params![account_id, bot_name], |row| {
@@ -976,6 +972,8 @@ fn load_grant_rows_for_account_and_name(
                 allow_groups: row.get(3)?,
                 chat_allowlist: row.get(4)?,
                 updated_ms: row.get(5)?,
+                repo_scope: row.get(6)?,
+                repo_allowlist: row.get(7)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1049,6 +1047,22 @@ fn insert_grant_row(
                     row.access,
                     row.allow_groups,
                     row.chat_allowlist,
+                    updated_ms
+                ],
+            )?;
+        }
+        GrantColumns::WithRepos => {
+            db.execute(
+                &format!(
+                    "INSERT INTO {table} (account_id, bot_name, access, repo_scope, repo_allowlist, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+                ),
+                params![
+                    row.account_id,
+                    canonical_name,
+                    row.access,
+                    row.repo_scope,
+                    row.repo_allowlist,
                     updated_ms
                 ],
             )?;
@@ -2084,6 +2098,11 @@ mod tests {
             [],
         ).unwrap();
         db.execute(
+            "INSERT INTO github_accounts(id,github_user_id,login,auth_kind,vault_token_key,created_ms,updated_ms)
+             VALUES('gh1',7,'octo-example','app','k_gh1',100,100)",
+            [],
+        ).unwrap();
+        db.execute(
             "INSERT INTO telegram_accounts(id,mode,label,username,status,enabled,ingest_groups,created_ms,updated_ms)
              VALUES('tg1','bot_api','Ops TG','swarm_tg_bot','connected',1,1,100,100)",
             [],
@@ -2146,6 +2165,11 @@ mod tests {
              VALUES('fb1',?1,'read_draft',0,'[\"10001\"]',?2)",
             params![bot_name, updated_ms],
         ).unwrap();
+        db.execute(
+            "INSERT INTO github_bot_grants(account_id,bot_name,access,repo_scope,repo_allowlist,updated_ms)
+             VALUES('gh1',?1,'comment','selected','[{\"id\":11,\"full_name\":\"acme/api\"}]',?2)",
+            params![bot_name, updated_ms],
+        ).unwrap();
     }
 
     #[test]
@@ -2183,6 +2207,12 @@ mod tests {
         db.execute(
             "INSERT INTO messenger_drafts(id,account_id,bot_name,chat_id,recipient_name,body,status,created_ms,updated_ms)
              VALUES('fb-p','fb1','Reactor','10001','Alice','hi','pending',100,100)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO github_drafts(id,account_id,bot_name,repo_id,repo_full_name,action,payload_json,payload_digest,status,created_ms,updated_ms)
+             VALUES('gh-p','gh1','Reactor',11,'acme/api','comment','{}','d','pending',100,100),
+                   ('gh-s','gh1','Reactor',11,'acme/api','comment','{}','d','sent',90,90)",
             [],
         ).unwrap();
         drop(db);
@@ -2252,6 +2282,20 @@ mod tests {
             .unwrap();
         assert_eq!((tg_access.as_str(), tg_groups, tg_allow.as_deref()), ("read_send", 1, Some("[\"chat-1\"]")));
 
+        let github: (String, String, String) = db
+            .query_row(
+                "SELECT access, repo_scope, repo_allowlist FROM github_bot_grants WHERE account_id='gh1' AND bot_name='Oskar'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(github, ("comment".into(), "selected".into(), r#"[{"id":11,"full_name":"acme/api"}]"#.into()));
+        for (draft, owner) in [("gh-p", "Oskar"), ("gh-s", "Reactor")] {
+            let name: String =
+                db.query_row("SELECT bot_name FROM github_drafts WHERE id=?1", [draft], |r| r.get(0)).unwrap();
+            assert_eq!(name, owner, "{draft}");
+        }
+
         // Active drafts migrated; historical sent draft & Infra's draft untouched.
         let wa_p: String = db.query_row("SELECT bot_name FROM whatsapp_outbound_drafts WHERE id='wa-p'", [], |r| r.get(0)).unwrap();
         let wa_s: String = db.query_row("SELECT bot_name FROM whatsapp_outbound_drafts WHERE id='wa-s'", [], |r| r.get(0)).unwrap();
@@ -2272,7 +2316,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let view: serde_json::Value = serde_json::from_str(&shown).unwrap();
-        for key in ["gmail", "gdrive", "gcal", "whatsapp", "telegram", "line", "wechat", "messenger"] {
+        for key in ["gmail", "gdrive", "gcal", "github", "whatsapp", "telegram", "line", "wechat", "messenger"] {
             assert_eq!(
                 view[key][0]["grants"][0]["bot_name"], "Oskar",
                 "rights_show missing migrated Oskar grant for {key}"

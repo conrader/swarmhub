@@ -32,9 +32,9 @@ struct Connection {
     agent_access: access::Desk,
 }
 
-struct Repository {
-    owner: String,
-    name: String,
+pub(crate) struct Repository {
+    pub(crate) owner: String,
+    pub(crate) name: String,
 }
 
 struct Credential {
@@ -143,8 +143,20 @@ struct Item {
     number: u32,
 }
 
+/// The one way SwarmHub talks to GitHub with a credential: no redirects, retries or proxy. Only a local
+/// test server may be reached without HTTPS.
+pub(crate) fn strict_client(https_only: bool) -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        .https_only(https_only)
+        .timeout(Duration::from_secs(15))
+        .build()
+}
+
 impl Repository {
-    fn parse(raw: &str) -> Option<Self> {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
         let (owner, name) = raw.split_once('/')?;
         if !(1..=39).contains(&owner.len())
             || !owner
@@ -173,7 +185,7 @@ impl Repository {
         })
     }
 
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         format!("{}/{}", self.owner, self.name)
     }
 }
@@ -235,13 +247,7 @@ impl Project {
         credential: Option<Credential>,
         origin: Url,
     ) -> Result<Self, reqwest::Error> {
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .https_only(origin.scheme() == "https")
-            .timeout(Duration::from_secs(15))
-            .build()?;
+        let client = strict_client(origin.scheme() == "https")?;
         Ok(Self(Arc::new(Connection {
             repository,
             credential,

@@ -167,6 +167,7 @@ pub(crate) async fn answer(
             why
         }
     })?;
+    let ask = crate::github_integration::look_up_repos(w, Some(key), ask).await?;
     let sending = matches!(&ask, Ask::Send { .. });
     let browser_change = matches!(&ask, Ask::Browser { .. });
     let created_bot = matches!(&ask, Ask::Create { .. });
@@ -364,8 +365,16 @@ fn guidance(ctx: &super::Ctx<'_>, actor: Option<&Bot>, ask: Ask, templates: &[cr
                 .map(|policy| serde_json::to_string_pretty(&policy).expect("policy serializes"))
         }
         Ask::RightsShow { bot: target } => super::admin::rights_show(ctx, actor, target.as_deref())?,
-        Ask::RightsSet { provider, bot: target, access, account, allow_groups } => {
-            super::admin::rights_set(ctx, actor, &provider, &target, &access, account.as_deref(), allow_groups)?
+        Ask::RightsSet { provider, bot: target, access, account, allow_groups, repos } => {
+            let change = super::admin::RightsChange {
+                provider: &provider,
+                bot: &target,
+                access: &access,
+                account: account.as_deref(),
+                allow_groups,
+                repos: repos.as_ref(),
+            };
+            super::admin::change_rights(ctx, actor, change)?
         }
         Ask::SettingsShow { bot: target } => super::admin::settings_show(ctx, actor, target.as_deref(), templates)?,
         Ask::SettingsModels { template } => super::admin::settings_models(ctx, template.as_deref(), templates)?,
@@ -397,6 +406,10 @@ pub(super) async fn person_guidance(
             .map_err(|_| crate::history::StoreError)?;
         return Ok(axum::Json(Ok(report)));
     }
+    let ask = match crate::github_integration::look_up_repos(&w, None, ask).await {
+        Ok(ask) => ask,
+        Err(why) => return Ok(axum::Json(Err(why))),
+    };
     let notify_change = matches!(&ask, Ask::RightsSet { .. } | Ask::SettingsSet { .. });
     let template_changed = matches!(&ask, Ask::SettingsSet { edit, .. } if edit.template.is_some());
     let reviewer_changed = match &ask {
@@ -7328,6 +7341,7 @@ pub(crate) mod tests {
             access: "read".into(),
             account: None,
             allow_groups: None,
+            repos: None,
         };
         let patch = || Ask::SettingsSet {
             bot: "Shop".into(),

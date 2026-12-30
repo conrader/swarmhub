@@ -679,12 +679,20 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                         .ok_or_else(|| "Argument `allow_groups` must be a boolean.".to_owned())?,
                 ),
             };
+            let repos = match args.get("repos") {
+                None | Some(Value::Null) => None,
+                Some(names) => Some(
+                    serde_json::from_value(names.clone())
+                        .map_err(|_| "Argument `repos` must be a list of \"owner/name\", or [\"*\"].".to_owned())?,
+                ),
+            };
             cli::Ask::RightsSet {
                 provider: required_str(args, "provider")?.to_owned(),
                 bot: required_str(args, "bot")?.to_owned(),
                 access: required_str(args, "access")?.to_owned(),
                 account: optional_str(args, "account"),
                 allow_groups,
+                repos,
             }
         }
         "bot_settings_show" => cli::Ask::SettingsShow {
@@ -2202,35 +2210,7 @@ fn tool_definitions_for(
                 "additionalProperties": false
             }
         },
-        {
-            "name": "bot_rights_set",
-            "description": "Main bot only: grant, update, or revoke ('none') a bot's integration access for Gmail, Google Drive, Google Calendar, WhatsApp, Telegram, LINE, or WeChat.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "provider": {
-                        "type": "string",
-                        "enum": ["gmail", "gdrive", "gcal", "whatsapp", "telegram", "line", "wechat", "messenger"],
-                        "description": "Integration provider."
-                    },
-                    "bot": { "type": "string", "description": "Target bot name or id." },
-                    "access": {
-                        "type": "string",
-                        "description": "Access tier: 'none' to revoke, or a valid provider tier (gmail/whatsapp/telegram/line/wechat/messenger: 'read'/'read_only', 'read_draft', 'read_send', 'send_only', etc.; gdrive/gcal: 'read', 'read_write')."
-                    },
-                    "account": {
-                        "type": "string",
-                        "description": "Optional account id, email (or phone/label/@username/@basic_id/handle/CorpID/AppID for WhatsApp/Telegram/LINE/WeChat), or 'all'. May be omitted when only one account is connected; pass a specific account or 'all' when multiple accounts are connected."
-                    },
-                    "allow_groups": {
-                        "type": "boolean",
-                        "description": "WhatsApp, Telegram, LINE, and WeChat only: whether the bot may access group chats."
-                    }
-                },
-                "required": ["provider", "bot", "access"],
-                "additionalProperties": false
-            }
-        },
+        rights_set_definition(),
         {
             "name": "bot_settings_show",
             "description": "Inspect a bot's row settings (name, template, model, instructions, projects, sleeping, messaging, initiative, notifications, fallback), agent settings (autonomy, auto_mode, review_every_tool, document_read_only, context_rotation_tokens, reasoning_effort, helper_reasoning_effort, helper_models, command_reviewer, reviewer_bot_id, session_cap_cents), own/inherited/effective resolved values (including the server's helper policy), and effective policy. Main bot can inspect any bot; non-main bots can only inspect themselves.",
@@ -3096,6 +3076,44 @@ fn tool_definitions_for(
 #[cfg(test)]
 fn tool_definitions() -> Value {
     tool_definitions_for(true, true, true, true)
+}
+
+/// Kept out of the main list, whose `json!` is near the crate's macro recursion limit.
+fn rights_set_definition() -> Value {
+    json!({
+        "name": "bot_rights_set",
+        "description": "Main bot only: grant, update, or revoke ('none') a bot's integration access for Gmail, Google Drive, Google Calendar, GitHub, WhatsApp, Telegram, LINE, or WeChat.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "provider": {
+                    "type": "string",
+                    "enum": ["gmail", "gdrive", "gcal", "github", "whatsapp", "telegram", "line", "wechat", "messenger"],
+                    "description": "Integration provider."
+                },
+                "bot": { "type": "string", "description": "Target bot name or id." },
+                "access": {
+                    "type": "string",
+                    "description": "Access tier: 'none' to revoke, or a valid provider tier (gmail/whatsapp/telegram/line/wechat/messenger: 'read'/'read_only', 'read_draft', 'read_send', 'send_only', etc.; gdrive/gcal: 'read', 'read_write'; github: 'read', 'comment', 'write')."
+                },
+                "account": {
+                    "type": "string",
+                    "description": "Optional account id, email, GitHub login (or phone/label/@username/@basic_id/handle/CorpID/AppID for WhatsApp/Telegram/LINE/WeChat), or 'all'. May be omitted when only one account is connected; pass a specific account or 'all' when multiple accounts are connected."
+                },
+                "allow_groups": {
+                    "type": "boolean",
+                    "description": "WhatsApp, Telegram, LINE, and WeChat only: whether the bot may access group chats."
+                },
+                "repos": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "GitHub only: the repositories the bot may use, as 'owner/name', or ['*'] for all the account can use. Required for a bot's first GitHub access; leave out to keep the saved list. An empty list means none."
+                }
+            },
+            "required": ["provider", "bot", "access"],
+            "additionalProperties": false
+        }
+    })
 }
 
 #[cfg(test)]
@@ -4687,8 +4705,16 @@ mod tests {
                     };
                     write(&history, |ctx| match ask {
                         cli::Ask::RightsShow { bot } => admin::rights_show(ctx, Some(actor), bot.as_deref()),
-                        cli::Ask::RightsSet { provider, bot, access, account, allow_groups } => {
-                            admin::rights_set(ctx, Some(actor), &provider, &bot, &access, account.as_deref(), allow_groups)
+                        cli::Ask::RightsSet { provider, bot, access, account, allow_groups, repos } => {
+                            let change = admin::RightsChange {
+                                provider: &provider,
+                                bot: &bot,
+                                access: &access,
+                                account: account.as_deref(),
+                                allow_groups,
+                                repos: repos.as_ref(),
+                            };
+                            admin::change_rights(ctx, Some(actor), change)
                         }
                         cli::Ask::SettingsShow { bot } => admin::settings_show(ctx, Some(actor), bot.as_deref(), &[]),
                         cli::Ask::SettingsModels { template } => admin::settings_models(ctx, template.as_deref(), &[]),

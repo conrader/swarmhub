@@ -2259,6 +2259,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-vault-cards.sql"),
         include_str!("migrate-whatsapp-bot-accounts.sql"),
         include_str!("migrate-email-drafts-saved.sql"),
+        include_str!("migrate-github-integration.sql"),
     ]
 }
 
