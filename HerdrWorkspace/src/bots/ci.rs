@@ -12,7 +12,7 @@ use crate::{
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 pub(super) fn pull_request(raw: &str) -> Option<String> {
     let parts: Vec<_> = raw
@@ -98,7 +98,7 @@ async fn inspect(api: &GitHubApi, token: Option<&str>, url: &str) -> Outcome {
                 let runs: Result<Value, _> = api.get_as(token, &["repos", owner, name, "actions", "runs"], &query).await;
                 failed = runs
                     .ok()
-                    .and_then(|runs| failed_check(runs["workflow_runs"].as_array()?, sha))
+                    .and_then(|runs| failed_check(&latest_runs(runs["workflow_runs"].as_array()?, sha), sha))
                     .map(|id| format!("https://github.com/{repo}/actions/runs/{id}"));
                 break;
             }
@@ -163,6 +163,26 @@ async fn check(api: &GitHubApi, history: &History, vault: Option<&Vault>, batch:
         checked.push((watch, outcome));
     }
     checked
+}
+
+/// The newest run of each workflow at `sha`. GitHub keeps the earlier ones in the list, and an old failure
+/// says nothing once the workflow has started again.
+fn latest_runs(runs: &[Value], sha: &str) -> Vec<Value> {
+    // The attempt comes last: a new run counts its attempts from 1 again.
+    fn started(run: &Value) -> (Option<&str>, Option<u64>, Option<u64>) {
+        let at = run["run_started_at"].as_str().or_else(|| run["created_at"].as_str());
+        (at, run["id"].as_u64(), run["run_attempt"].as_u64())
+    }
+    let mut latest: BTreeMap<String, &Value> = BTreeMap::new();
+    for run in runs.iter().filter(|run| run["head_sha"] == sha) {
+        // Without a workflow to go by, a run stands for itself.
+        let workflow = ["workflow_id", "name", "id"].into_iter().find(|key| !run[*key].is_null()).unwrap_or("id");
+        let newest = latest.entry(format!("{workflow} {}", run[workflow])).or_insert(run);
+        if started(run) > started(newest) {
+            *newest = run;
+        }
+    }
+    latest.into_values().cloned().collect()
 }
 
 fn failed_check(runs: &[Value], sha: &str) -> Option<u64> {
@@ -333,6 +353,42 @@ mod tests {
         let list = runs.as_array().unwrap();
         assert_eq!(failed_check(&list[..3], "head"), None);
         assert_eq!(failed_check(list, "head"), Some(4));
+    }
+
+    #[test]
+    fn only_the_latest_run_of_each_workflow_can_fail() {
+        let run = |id: u64, workflow: Value, attempt: u64, at: &str, conclusion: Value| {
+            let status = if conclusion.is_null() { "in_progress" } else { "completed" };
+            serde_json::json!({
+                "id": id, "workflow_id": workflow, "name": "test", "head_sha": "head", "run_attempt": attempt,
+                "created_at": at, "status": status, "conclusion": conclusion,
+            })
+        };
+        let failed = |runs: &[Value]| failed_check(&latest_runs(runs, "head"), "head");
+        let (early, late) = ("2026-12-30T10:00:00Z", "2026-12-30T11:00:00Z");
+        // The old run failed three times; the new one starts again at attempt 1.
+        let old = run(1, 7.into(), 3, early, "failure".into());
+        for newer in ["success".into(), Value::Null] {
+            let newer = run(2, 7.into(), 1, late, newer);
+            assert_eq!(failed(&[old.clone(), newer.clone()]), None);
+            assert_eq!(failed(&[newer, old.clone()]), None);
+        }
+        assert_eq!(failed(&[run(2, 7.into(), 1, late, "failure".into()), run(1, 7.into(), 1, early, "success".into())]), Some(2));
+        // The same time is settled by the id, and the same run by its attempt.
+        assert_eq!(failed(&[old.clone(), run(2, 7.into(), 1, early, "success".into())]), None);
+        assert_eq!(failed(&[run(1, 7.into(), 4, early, "success".into()), old.clone()]), None);
+        // An earlier run that was started again later is the latest one.
+        let mut again = old.clone();
+        again["run_started_at"] = "2026-12-30T12:00:00Z".into();
+        assert_eq!(failed(&[again, run(2, 7.into(), 1, late, "success".into())]), Some(1));
+        // Another workflow with the same name does not hide a failure; without ids the name decides.
+        assert_eq!(failed(&[old, run(2, 8.into(), 1, late, "success".into())]), Some(1));
+        let named = [run(1, Value::Null, 1, early, "failure".into()), run(2, Value::Null, 1, late, "success".into())];
+        assert_eq!(failed(&named), None);
+        // A run of another commit neither fails nor hides anything.
+        let mut elsewhere = run(3, 7.into(), 1, late, "success".into());
+        elsewhere["head_sha"] = "other".into();
+        assert_eq!(failed(&[named[0].clone(), elsewhere]), Some(1));
     }
 
     #[test]

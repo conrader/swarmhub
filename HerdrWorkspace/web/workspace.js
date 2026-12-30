@@ -375,6 +375,7 @@ function renderState() {
   $("skills-open").disabled = !app.authorized;
   $("vault-open").disabled = !app.authorized;
   $("github-connect-open").disabled = !app.authorized;
+  window.workspaceGitHub?.lockIfNeeded();
   if (!app.authorized && $("vault-dialog").open) $("vault-dialog").close();
   $("approvals-open").disabled = !app.authorized;
   window.approvalInbox?.lockIfNeeded();

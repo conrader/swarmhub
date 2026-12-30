@@ -702,9 +702,15 @@ impl Session<'_> {
                 let target = match (number.as_deref(), git_ref) {
                     (Some(number), _) => {
                         let pr = self.get(&found, &["pulls", number], &[]).await.map_err(fail)?;
-                        text(&pr["head"]["sha"])
+                        let sha = text(&pr["head"]["sha"]);
+                        if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err("GitHub did not say which commit this pull request is at. Try again later.".into());
+                        }
+                        sha
                     }
-                    (None, Some(git_ref)) => git_ref.to_owned(),
+                    // It becomes one segment of the address, with any `/` of a branch name escaped.
+                    (None, Some(git_ref)) if drafts::is_ref_name(git_ref) => git_ref.to_owned(),
+                    (None, Some(_)) => return Err("`ref` must be the name of a branch, a tag or a commit.".into()),
                     _ => return Err("Give a pull request `number` or a `ref` to read checks.".into()),
                 };
                 let (coverage, shown) = self.checks(&found, &target).await.map_err(fail)?;
@@ -736,11 +742,12 @@ impl Session<'_> {
     }
 
     /// The CI results of one commit, and whether all of them could be read. A fine-grained token cannot read
-    /// check runs, so it gets workflow runs in their place and never "full".
+    /// check runs, so it gets workflow runs in their place and never "full". When it cannot read those either,
+    /// `workflow_runs` is null: unread, which is not the same as none.
     async fn checks(&self, found: &AuthorizedRepo, target: &str) -> Result<(&'static str, Value), GitHubError> {
         let hundred = ("per_page", "100");
         let status = self.get(found, &["commits", target, "status"], &[hundred]).await?;
-        let sha = status["sha"].as_str().unwrap_or(target).to_owned();
+        let sha = status["sha"].as_str().filter(|sha| !sha.is_empty()).unwrap_or(target).to_owned();
         let whole = |reply: &Value, list: &str| {
             reply[list].as_array().is_some_and(|all| reply["total_count"].as_u64().is_some_and(|n| n <= all.len() as u64))
         };
@@ -765,8 +772,12 @@ impl Session<'_> {
                 json!({"sha": sha, "check_runs": shorten(&runs, "check_runs", &keys), "statuses": statuses}),
             ),
             None => {
-                let runs = self.get(found, &["actions", "runs"], &[("head_sha", &sha), hundred]).await?;
-                ("partial", json!({"sha": sha, "workflow_runs": shorten(&runs, "workflow_runs", &keys), "statuses": statuses}))
+                let runs = match self.get(found, &["actions", "runs"], &[("head_sha", &sha), hundred]).await {
+                    Ok(runs) => Some(shorten(&runs, "workflow_runs", &keys)),
+                    Err(GitHubError::Forbidden | GitHubError::NotFound) => None,
+                    Err(error) => return Err(error),
+                };
+                ("partial", json!({"sha": sha, "workflow_runs": runs, "statuses": statuses}))
             }
         })
     }

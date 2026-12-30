@@ -22,16 +22,26 @@
     make("h2", "GitHub", { id: "github-connect-heading" }), button("Close", () => dialog.close())),
   status, signIn, accounts, drafts);
   document.body.append(dialog);
+  // How many polls in a row may fail before the sign-in is given up.
+  const POLL_FAILURES = 12;
   let attempt = null, timer = 0;
 
   async function call(method, path, body) {
+    const token = app.token;
     const response = await fetch(root + path, {
       method, redirect: "error",
-      headers: { Authorization: "Bearer " + app.token, ...(body && { "Content-Type": "application/json" }) },
+      headers: { Authorization: "Bearer " + token, ...(body && { "Content-Type": "application/json" }) },
       body: body && JSON.stringify(body),
     });
     const data = await response.json().catch(() => null);
-    if (!response.ok || !data) throw new Error(data?.error || `The workspace returned HTTP ${response.status}.`);
+    // An answer that comes after the workspace was locked must not be shown.
+    if (!app.authorized || app.token !== token) throw new Error("The workspace connection changed.");
+    if (!response.ok || !data) {
+      const error = new Error(data?.error || `The workspace returned HTTP ${response.status}.`);
+      // The request itself was refused, so asking again gets the same answer.
+      error.final = response.status >= 400 && response.status < 500 && ![408, 429].includes(response.status);
+      throw error;
+    }
     return data;
   }
   async function act(run) {
@@ -39,12 +49,32 @@
     try { await run(); } catch (error) { status.textContent = error.message; }
   }
 
+  function pollLater() {
+    clearTimeout(timer);
+    timer = setTimeout(() => void act(poll), attempt.interval_ms);
+  }
   async function poll() {
-    if (!attempt || !dialog.open) return;
-    const view = await call("GET", `/device/${encodeURIComponent(attempt.attempt_id)}`);
-    if (!attempt) return;
+    const current = attempt;
+    if (!current || !dialog.open) return;
+    let view;
+    try {
+      view = await call("GET", `/device/${encodeURIComponent(current.attempt_id)}`);
+    } catch (error) {
+      if (attempt !== current) return;
+      current.failures = (current.failures || 0) + 1;
+      if (!error.final && current.failures < POLL_FAILURES) {
+        status.textContent = "The sign-in could not be checked. Trying again…";
+        pollLater();
+        return;
+      }
+      stop();
+      signIn.replaceChildren(make("p", "The GitHub sign-in could not be checked."), button("Start again", load));
+      throw error;
+    }
+    // Closed, cancelled or started again meanwhile.
+    if (attempt !== current) return;
     showAttempt(view);
-    if (["pending", "needs_install"].includes(view.state)) timer = setTimeout(() => void act(poll), view.interval_ms);
+    if (["pending", "needs_install"].includes(view.state)) { attempt = view; pollLater(); }
     else { attempt = null; await load(); }
   }
   let installUrl = "";
@@ -67,9 +97,11 @@
     const token = make("input", "", { type: "password", autocomplete: "off", placeholder: "github_pat_…" });
     token.setAttribute("aria-label", "Fine-grained personal access token");
     const start = button("Connect GitHub", async () => {
-      attempt = await call("POST", "/device/start", {});
+      const started = await call("POST", "/device/start", {});
+      if (!dialog.open) return;
+      attempt = started;
       showAttempt(attempt);
-      timer = setTimeout(() => void act(poll), attempt.interval_ms);
+      pollLater();
     });
     start.disabled = !data.app_configured || !data.vault_configured;
     signIn.replaceChildren(start, make("details", "", {}, make("summary", "Use a token instead"),
@@ -141,6 +173,14 @@
     const all = [...waiting.drafts, ...unknown.drafts];
     drafts.replaceChildren(make("h3", "Drafts waiting for you"), ...(all.length ? all.map(showDraft) : [make("p", "None.")]));
   }
+  function lockIfNeeded() {
+    if (app.authorized) return;
+    stop();
+    if (dialog.open) dialog.close();
+    status.textContent = "";
+    for (const part of [signIn, accounts, drafts]) part.replaceChildren();
+  }
+  window.workspaceGitHub = { lockIfNeeded };
   dialog.addEventListener("close", stop);
   open.addEventListener("click", () => { dialog.showModal(); void act(load); });
 })();

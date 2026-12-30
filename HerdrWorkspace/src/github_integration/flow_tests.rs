@@ -1,5 +1,5 @@
 //! The tools, the drafts and the CI access against a small stand-in for GitHub.
-use super::drafts::{ApproveBody, GitHubDraft, approve_draft, reject_draft};
+use super::drafts::{ApproveBody, GitHubDraft, approve_draft, is_ref_name, reject_draft, send_approved};
 use super::tools::{MAX_TEXT, parse_cli, run};
 use super::*;
 use crate::bots::{card_life::CardDraftApproval, mcp::ToolCaps, testing};
@@ -10,11 +10,16 @@ use axum::{
 use std::sync::{Arc, Mutex};
 
 const TOKEN: &str = "github_pat_canary";
+/// The token of an account that sees no repository.
+const BLIND: &str = "github_pat_blind";
 
 pub(crate) struct Stub {
     pub head: String,
     pub post: StatusCode,
+    /// How a request for workflow runs is answered.
+    pub runs: StatusCode,
     pub posts: Vec<(String, Value)>,
+    pub gets: Vec<String>,
 }
 
 pub(crate) struct World {
@@ -26,10 +31,11 @@ pub(crate) struct World {
     pub stub: Arc<Mutex<Stub>>,
 }
 
-fn answer(stub: &Mutex<Stub>, method: &Method, uri: &Uri, signed_in: bool, sent: &str) -> Response {
+fn answer(stub: &Mutex<Stub>, method: &Method, uri: &Uri, sign_in: Option<&str>, sent: &str) -> Response {
     let mut stub = stub.lock().unwrap();
-    // Without a sign-in the private repositories do not exist.
-    if !signed_in {
+    // Without a sign-in that sees them the private repositories do not exist.
+    let blind = sign_in.is_some_and(|header| header.ends_with(BLIND));
+    if sign_in.is_none() || blind && uri.path() != "/user" {
         return StatusCode::NOT_FOUND.into_response();
     }
     if method == Method::POST {
@@ -37,6 +43,7 @@ fn answer(stub: &Mutex<Stub>, method: &Method, uri: &Uri, signed_in: bool, sent:
         let made = json!({"id": 99, "html_url": "https://github.com/acme/api/issues/5#issuecomment-99"});
         return (stub.post, Json(made)).into_response();
     }
+    stub.gets.push(uri.path().to_owned());
     let head = stub.head.clone();
     Json(match uri.path() {
         "/user" => json!({"id": 7, "login": "octo-example"}),
@@ -48,16 +55,18 @@ fn answer(stub: &Mutex<Stub>, method: &Method, uri: &Uri, signed_in: bool, sent:
         "/repos/acme/api/pulls/8" => {
             json!({"number": 8, "title": "Fix", "state": "open", "head": {"sha": head, "ref": "fix"}, "base": {"ref": "main"}})
         }
+        "/repos/acme/api/pulls/9" => json!({"number": 9, "title": "No commit", "state": "open"}),
         "/search/issues" => json!({"items": [
             {"number": 5, "title": "Mine", "repository_url": "https://api.github.com/repos/acme/api"},
             {"number": 6, "title": "Leaked", "repository_url": "https://api.github.com/repos/other/secret"},
         ]}),
         "/repos/acme/api/contents/big.txt" => return "é".repeat(20_000).into_response(),
+        "/repos/acme/api/actions/runs" if stub.runs != StatusCode::OK => return stub.runs.into_response(),
         "/repos/acme/api/actions/runs" => json!({"total_count": 1, "workflow_runs": [
             {"id": 31, "name": "test", "head_sha": head, "status": "completed", "conclusion": "failure"},
         ]}),
         path if path.ends_with("/check-runs") => return StatusCode::FORBIDDEN.into_response(),
-        path if path.ends_with("/status") => json!({"sha": head, "total_count": 0, "statuses": []}),
+        path if path.ends_with("/status") => json!({"sha": head, "total_count": 1, "statuses": [{"context": "lint", "state": "success"}]}),
         _ => return StatusCode::NOT_FOUND.into_response(),
     })
     .into_response()
@@ -66,11 +75,20 @@ fn answer(stub: &Mutex<Stub>, method: &Method, uri: &Uri, signed_in: bool, sent:
 /// Shop and Jarvis exist; one token account is connected and nobody has rights yet.
 pub(crate) async fn world() -> World {
     let (dir, history) = testing::journal(&["Jarvis", "Shop"]);
-    let stub = Arc::new(Mutex::new(Stub { head: "a".repeat(40), post: StatusCode::CREATED, posts: Vec::new() }));
+    let stub = Arc::new(Mutex::new(Stub {
+        head: "a".repeat(40),
+        post: StatusCode::CREATED,
+        runs: StatusCode::OK,
+        posts: Vec::new(),
+        gets: Vec::new(),
+    }));
     let shared = stub.clone();
     let app: Router = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap, sent: String| {
         let shared = shared.clone();
-        async move { answer(&shared, &method, &uri, headers.contains_key("authorization"), &sent) }
+        async move {
+            let sign_in = headers.get("authorization").and_then(|value| value.to_str().ok());
+            answer(&shared, &method, &uri, sign_in, &sent)
+        }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = GitHubApi::for_test(&format!("http://{}", listener.local_addr().unwrap()));
@@ -83,11 +101,26 @@ pub(crate) async fn world() -> World {
 
 impl World {
     pub(crate) async fn grant(&self, bot: &str, access: &str) {
-        let body = json!({"grants": {bot: {"access": access, "repos": ["acme/api"]}}});
+        self.grant_on(&self.account, bot, access, "acme/api").await;
+    }
+
+    async fn grant_on(&self, account: &str, bot: &str, access: &str, repo: &str) {
+        let body = json!({"grants": {bot: {"access": access, "repos": [repo]}}});
         let body = serde_json::from_value(body).unwrap();
-        save_grants(&self.history, Some(&self.vault), &self.api, &self.account, body)
+        save_grants(&self.history, Some(&self.vault), &self.api, account, body)
             .await
             .unwrap_or_else(|_| panic!("granted"));
+    }
+
+    /// How Shop's CI watch reads acme/api: the account's id, or what happens instead.
+    async fn watched(&self, vault: Option<&Vault>) -> String {
+        let shop = testing::bot(&self.history, "Shop").id;
+        match watch_access(&self.api, &self.history, vault, &shop, "acme/api").await {
+            WatchAccess::Public => "public".into(),
+            WatchAccess::Account(found) => found.account_id,
+            WatchAccess::Refused(why) => why,
+            WatchAccess::Later => "later".into(),
+        }
     }
 
     async fn call(&self, who: &Who, tool: &str, args: Value) -> Result<String, String> {
@@ -185,6 +218,119 @@ async fn reading_is_limited_fenced_and_cut() {
     let checks = w.call(&shop, "github_read", json!({"repo": "acme/api", "kind": "checks", "number": 8})).await.unwrap();
     assert!(checks.contains("\"coverage\":\"partial\"") && checks.contains("workflow_runs"));
     assert!(w.call(&shop, "github_propose", comment()).await.unwrap_err().contains("`comment`"));
+}
+
+#[tokio::test]
+async fn checks_take_only_the_name_of_a_commit_and_survive_unreadable_runs() {
+    let w = world().await;
+    w.grant("Shop", "read").await;
+    let shop = w.shop();
+    let checks = async |key: &str, value: Value| {
+        let mut args = json!({"repo": "acme/api", "kind": "checks"});
+        args[key] = value;
+        w.call(&shop, "github_read", args).await
+    };
+    let asked = |part: &str| w.stub.lock().unwrap().gets.iter().any(|path| path.contains(part));
+
+    for bad in [".", "..", ".\n.", "../../..", "main/../../x", "a//b", "/main", "main/", "ma in", "main\n", "a\u{0}b", "a?b"] {
+        assert!(!is_ref_name(bad), "{bad:?}");
+        assert!(checks("ref", json!(bad)).await.unwrap_err().contains("`ref`"), "{bad:?}");
+    }
+    assert!(!is_ref_name("") && !is_ref_name(&"a".repeat(201)));
+    assert!(!asked("/commits"));
+    assert!(checks("ref", json!("feature/new-login")).await.unwrap().contains("\"coverage\":\"partial\""));
+    assert!(asked("/repos/acme/api/commits/feature%2Fnew-login/status"));
+
+    // A pull request without a head commit is an error, not a question about no commit.
+    assert!(checks("number", json!(9)).await.unwrap_err().contains("which commit"));
+    w.stub.lock().unwrap().head = String::new();
+    assert!(checks("number", json!(8)).await.unwrap_err().contains("which commit"));
+    assert!(!asked("//"));
+    w.stub.lock().unwrap().head = "a".repeat(40);
+
+    for refused in [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
+        w.stub.lock().unwrap().runs = refused;
+        let read = checks("number", json!(8)).await.unwrap();
+        assert!(read.contains("\"coverage\":\"partial\"") && read.contains("Do not conclude"), "{read}");
+        assert!(read.contains("\"lint\"") && read.contains("\"workflow_runs\":null"), "{read}");
+    }
+    w.stub.lock().unwrap().runs = StatusCode::BAD_GATEWAY;
+    assert!(checks("number", json!(8)).await.is_err());
+}
+
+#[tokio::test]
+async fn a_watch_passes_over_an_account_that_cannot_see_the_repository() {
+    let w = world().await;
+    let set = |sql: &str, account: &str| {
+        assert_eq!(w.history.db().unwrap().execute(sql, [account]).unwrap(), 1, "{sql}");
+    };
+    let pat = PatBody { label: None, token: BLIND.into(), account_id: None };
+    let blind = save_pat(&w.history, &w.vault, &w.api, pat).await.unwrap_or_else(|_| panic!("connects"));
+    // It is the oldest, so it is asked first.
+    set("UPDATE github_accounts SET created_ms=0 WHERE id=?1", &blind);
+    w.grant_on(&blind, "Shop", "read", "*").await;
+    // "All repositories" of an account that sees none: the watch reads what anyone can.
+    assert_eq!(w.watched(Some(&w.vault)).await, "public");
+    w.grant("Shop", "read").await;
+    assert_eq!(w.watched(Some(&w.vault)).await, w.account);
+    w.grant_on(&w.account, "Shop", "read", "*").await;
+    assert_eq!(w.watched(Some(&w.vault)).await, w.account);
+
+    // The other account may be the one that sees it, so its lost sign-in is told.
+    set("UPDATE github_accounts SET status='needs_reconnect' WHERE id=?1", &w.account);
+    assert_eq!(w.watched(Some(&w.vault)).await, AccessError::Auth(AuthError::NeedsReconnect).message());
+    // While an account cannot be asked, nothing is refused.
+    assert_eq!(w.watched(None).await, "later");
+    set("UPDATE github_accounts SET status='connected' WHERE id=?1", &w.account);
+    // The repository was named, and the name belongs to another one now.
+    set(
+        r#"UPDATE github_bot_grants SET repo_scope='selected',repo_allowlist='[{"id":99,"full_name":"acme/api"}]'
+           WHERE account_id=?1"#,
+        &w.account,
+    );
+    assert_eq!(w.watched(Some(&w.vault)).await, NO_REPO);
+}
+
+#[tokio::test]
+async fn the_desk_cannot_take_a_draft_that_is_being_approved_over_http() {
+    let w = world().await;
+    w.grant("Shop", "comment").await;
+    let draft = w.propose(comment()).await;
+    let db = |sql: &str| w.history.db().unwrap().execute_batch(sql).unwrap();
+    // The desk posts every draft it finds `approved`, so this approval must never save it as that.
+    db("UPDATE github_drafts SET updated_ms=1;
+        CREATE TRIGGER left_to_the_desk BEFORE UPDATE ON github_drafts WHEN NEW.status='approved'
+        BEGIN SELECT RAISE(ABORT,'left to the desk'); END;");
+    let approval = w.approve(&draft, &draft.payload_digest, None);
+    tokio::pin!(approval);
+    let mut looks = 0;
+    let ended = loop {
+        tokio::select! {
+            biased;
+            ended = &mut approval => break ended,
+            () = tokio::task::yield_now() => {
+                // The desk looks while GitHub is still answering.
+                assert!(ready_approved_draft_ids(&w.history.db().unwrap(), now()).unwrap().is_empty());
+                let seen = w.draft(&draft.id);
+                assert_eq!(seen.status, "sending");
+                assert!(seen.updated_ms > 1);
+                looks += 1;
+            }
+        }
+    };
+    assert_eq!(ended.unwrap_or_else(|_| panic!("approved")).status, "sent");
+    assert!(looks > 0);
+    assert_eq!(w.posts(), 1);
+
+    // One approved on its card is still the desk's, once.
+    db("DROP TRIGGER left_to_the_desk");
+    let carded = w.propose(comment()).await;
+    db("UPDATE github_drafts SET status='approved' WHERE status='pending'");
+    assert_eq!(ready_approved_draft_ids(&w.history.db().unwrap(), now()).unwrap(), [carded.id.clone()]);
+    let send = || send_approved(&w.api, &w.history, Some(&w.vault), &carded.id);
+    assert_eq!(send().await.unwrap_or_else(|_| panic!("sent")).status, "sent");
+    assert!(matches!(send().await, Err(ApiError::Conflict(_))));
+    assert_eq!(w.posts(), 2);
 }
 
 #[tokio::test]

@@ -22,6 +22,7 @@ const UNCONFIRMED: &str =
     "GitHub gave no clear answer, so this may have been posted. Check GitHub before proposing it again.";
 const CHANGED: &str = "PR changed; propose again.";
 const STORAGE: &str = "The workspace could not use its saved history.";
+const DECIDED: ApiError = ApiError::Conflict("This GitHub draft was already decided.");
 
 /// The drafts this process is posting now. A `sending` row that is not here was cut off by a restart.
 static SENDING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
@@ -150,13 +151,18 @@ fn one_line(raw: &str, most: usize) -> String {
     flat.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect()
 }
 
-fn branch(raw: Option<&str>) -> Result<String, String> {
-    let name = raw.map(str::trim).unwrap_or_default();
-    let plain = (1..=200).contains(&name.len())
+/// Whether this can be the name of a branch, a tag or a commit. Anything else could lead a request to another
+/// address: `..` steps out of its path, and an empty name leaves a hole in it.
+pub(super) fn is_ref_name(name: &str) -> bool {
+    (1..=200).contains(&name.len())
         && name.split('/').all(|part| !part.is_empty() && !part.starts_with('.'))
         && !name.contains("..")
-        && !name.chars().any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c));
-    if plain { Ok(name.to_owned()) } else { Err("`base` and `head` must be branches of this repository.".into()) }
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c))
+}
+
+fn branch(raw: Option<&str>) -> Result<String, String> {
+    let name = raw.map(str::trim).unwrap_or_default();
+    if is_ref_name(name) { Ok(name.to_owned()) } else { Err("`base` and `head` must be branches of this repository.".into()) }
 }
 
 async fn branch_sha(session: &Session<'_>, found: &AuthorizedRepo, name: &str) -> Result<String, String> {
@@ -460,35 +466,43 @@ pub(crate) fn ready_approved_draft_ids(db: &Connection, at: i64) -> rusqlite::Re
 
 pub(crate) async fn dispatch_card_approved_drafts(history: &History, vault: Option<&Vault>, ids: Vec<String>) {
     for id in ids {
-        let _ = send(&GitHubApi::production(), history, vault, &id, "approved").await;
+        let _ = send_approved(&GitHubApi::production(), history, vault, &id).await;
     }
     bots::desk::kick();
 }
 
-/// Claims a draft in state `from` and posts it once. The result is the draft as it ended.
-async fn send(
+/// Moves a draft from state `from` to `sending`, which only one caller can do. Hold its `SendingGuard`.
+fn claim(db: &Connection, id: &str, from: &str) -> Result<GitHubDraft, ApiError> {
+    let claimed = db
+        .execute(
+            "UPDATE github_drafts SET status='sending',decided_by='operator',updated_ms=?3 WHERE id=?1 AND status=?2",
+            params![id, from, now()],
+        )
+        .map_err(StoreError::from)?;
+    let draft = GitHubDraft::one(db, id).map_err(StoreError::from)?.ok_or(ApiError::NotFound)?;
+    if claimed == 1 { Ok(draft) } else { Err(DECIDED) }
+}
+
+/// Posts a draft that was approved on its card.
+pub(super) async fn send_approved(
     api: &GitHubApi,
     history: &History,
     vault: Option<&Vault>,
     id: &str,
-    from: &str,
 ) -> Result<GitHubDraft, ApiError> {
-    const DECIDED: ApiError = ApiError::Conflict("This GitHub draft was already decided.");
-    let _guard = SendingGuard::acquire(id).ok_or(DECIDED)?;
-    let draft = {
-        let db = history.db()?;
-        let claimed = db
-            .execute(
-                "UPDATE github_drafts SET status='sending',decided_by='operator',updated_ms=?3 WHERE id=?1 AND status=?2",
-                params![id, from, now()],
-            )
-            .map_err(StoreError::from)?;
-        let draft = GitHubDraft::one(&db, id).map_err(StoreError::from)?.ok_or(ApiError::NotFound)?;
-        if claimed != 1 {
-            return Err(DECIDED);
-        }
-        draft
-    };
+    let guard = SendingGuard::acquire(id).ok_or(DECIDED)?;
+    let draft = claim(&history.db()?, id, "approved")?;
+    send(api, history, vault, draft, guard).await
+}
+
+/// Posts a claimed draft once. The result is the draft as it ended.
+async fn send(
+    api: &GitHubApi,
+    history: &History,
+    vault: Option<&Vault>,
+    draft: GitHubDraft,
+    _guard: SendingGuard,
+) -> Result<GitHubDraft, ApiError> {
     let sent = post_to_github(api, history, vault, &draft).await;
     let mut db = history.db()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(StoreError::from)?;
@@ -499,7 +513,7 @@ async fn send(
         Err(Unsent::Unknown) => settle(&tx, &draft, "unknown", None, Some(UNCONFIRMED), None, at),
     };
     recorded.map_err(StoreError::from)?;
-    let ended = GitHubDraft::one(&tx, id).map_err(StoreError::from)?.ok_or(ApiError::NotFound)?;
+    let ended = GitHubDraft::one(&tx, &draft.id).map_err(StoreError::from)?.ok_or(ApiError::NotFound)?;
     tx.commit().map_err(StoreError::from)?;
     drop(db);
     history.notify_changed();
@@ -665,12 +679,12 @@ pub(super) async fn approve_draft(
     id: &str,
     ask: ApproveBody,
 ) -> Result<GitHubDraft, ApiError> {
-    {
+    let (draft, guard) = {
         let mut db = history.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(StoreError::from)?;
         let mut draft = GitHubDraft::one(&tx, id).map_err(StoreError::from)?.ok_or(ApiError::NotFound)?;
         if draft.status != "pending" {
-            return Err(ApiError::Conflict("This GitHub draft was already decided."));
+            return Err(DECIDED);
         }
         if draft.payload_digest != ask.payload_digest {
             return Err(ApiError::Conflict("This GitHub draft changed since you opened it. Read it again."));
@@ -681,12 +695,14 @@ pub(super) async fn approve_draft(
                 save_body(&tx, &mut draft, edited, now()).map_err(StoreError::from)?;
             }
         }
-        // Staged in the same step, so a second approval finds it decided.
-        tx.execute("UPDATE github_drafts SET status='approved',decided_by='operator' WHERE id=?1", [id])
-            .map_err(StoreError::from)?;
+        // Claimed in the same step, so a second approval finds it decided. It is never saved as `approved`:
+        // the desk posts those, and would take it before this request could.
+        let guard = SendingGuard::acquire(id).ok_or(DECIDED)?;
+        let draft = claim(&tx, id, "pending")?;
         tx.commit().map_err(StoreError::from)?;
-    }
-    send(api, history, vault, id, "approved").await
+        (draft, guard)
+    };
+    send(api, history, vault, draft, guard).await
 }
 
 async fn reject(
@@ -706,7 +722,7 @@ pub(super) fn reject_draft(history: &History, id: &str, reason: Option<&str>) ->
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(StoreError::from)?;
     let draft = GitHubDraft::one(&tx, id).map_err(StoreError::from)?.ok_or(ApiError::NotFound)?;
     if !matches!(draft.status.as_str(), "pending" | "unknown") {
-        return Err(ApiError::Conflict("This GitHub draft was already decided."));
+        return Err(DECIDED);
     }
     let reason = reason.map(|reason| one_line(reason, 500)).filter(|reason| !reason.is_empty());
     settle(&tx, &draft, "rejected", Some("operator"), reason.as_deref(), None, now()).map_err(StoreError::from)?;

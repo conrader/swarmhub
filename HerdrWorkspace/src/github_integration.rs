@@ -510,33 +510,55 @@ pub(crate) async fn watch_access(
     bot_id: &str,
     repo: &str,
 ) -> WatchAccess {
-    let chosen = || -> Result<Option<(crate::bots::Bot, String)>, AccessError> {
-        let db = history.db()?;
-        let bot = crate::bots::one(&db, bot_id).map_err(StoreError::from)?.ok_or(AccessError::NotABot)?;
-        // Several accounts may cover the repository; the oldest that works reads it.
-        for account in Account::all(&db).map_err(StoreError::from)? {
-            if permitted(&db, &bot.name, repo, Need::Read, Some(&account.id)).is_ok() {
-                return Ok(Some((bot, account.id)));
+    let mut failed = Vec::new();
+    match watch_accounts(history, bot_id, repo, &mut failed) {
+        Ok((bot, accounts)) => {
+            // Several accounts may cover the repository; the oldest that works reads it.
+            for (account, any_repo) in accounts {
+                match authorize_with(api, history, vault, &bot, repo, Need::Read, Some(&account)).await {
+                    Ok(found) => return WatchAccess::Account(Box::new(found)),
+                    // "All repositories" are those the account can see. This is not one of them, so the
+                    // grant says nothing about it.
+                    Err(AccessError::NotAllowed) if any_repo => {}
+                    Err(error) => failed.push(error),
+                }
             }
         }
+        Err(error) => failed.push(error),
+    }
+    // A refusal stops the watch until someone resumes it, so it waits while any account may still answer.
+    if failed.iter().any(AccessError::is_temporary) {
+        return WatchAccess::Later;
+    }
+    failed.first().map_or(WatchAccess::Public, |error| WatchAccess::Refused(error.message()))
+}
+
+/// The bot and the accounts whose grants cover `repo`, oldest first, each with whether it was granted all
+/// repositories instead of this one. `failed` gets why a covering account cannot be used.
+fn watch_accounts(
+    history: &History,
+    bot_id: &str,
+    repo: &str,
+    failed: &mut Vec<AccessError>,
+) -> Result<(Who, Vec<(String, bool)>), AccessError> {
+    let db = history.db()?;
+    let bot = crate::bots::one(&db, bot_id).map_err(StoreError::from)?.ok_or(AccessError::NotABot)?;
+    let mut accounts = Vec::new();
+    for account in Account::all(&db).map_err(StoreError::from)? {
+        match permitted(&db, &bot.name, repo, Need::Read, Some(&account.id)) {
+            Ok((account, id)) => accounts.push((account.id, id.is_none())),
+            Err(error @ AccessError::Auth(_)) => failed.push(error),
+            // Not granted here, or turned off: that counts only when the bot has no other account.
+            Err(_) => {}
+        }
+    }
+    if accounts.is_empty() && failed.is_empty() {
         match permitted(&db, &bot.name, repo, Need::Read, None) {
-            Err(AccessError::NoAccount | AccessError::NotAllowed) => Ok(None),
-            Err(error) => Err(error),
-            Ok((account, _)) => Ok(Some((bot, account.id))),
+            Ok(_) | Err(AccessError::NoAccount | AccessError::NotAllowed) => {}
+            Err(error) => failed.push(error),
         }
-    };
-    let error = match chosen() {
-        Ok(None) => return WatchAccess::Public,
-        Ok(Some((bot, account))) => {
-            let bot = Who::Bot(Box::new(bot));
-            match authorize_with(api, history, vault, &bot, repo, Need::Read, Some(&account)).await {
-                Ok(found) => return WatchAccess::Account(Box::new(found)),
-                Err(error) => error,
-            }
-        }
-        Err(error) => error,
-    };
-    if error.is_temporary() { WatchAccess::Later } else { WatchAccess::Refused(error.message()) }
+    }
+    Ok((Who::Bot(Box::new(bot)), accounts))
 }
 
 // ---- Rights commands (`bot rights`, `bot_rights_show`, `bot_rights_set`) ----
