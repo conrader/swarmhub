@@ -2972,6 +2972,8 @@ pub(crate) fn on_reply(
     super::card_defaults::record_isolated(ctx, bot, key, reply, text);
     // Every card of the reply is open until it is answered, replaced, out of date or withdrawn (`card_life`).
     super::card_life::record_isolated(ctx, bot, key, reply, text);
+    // Cards the main bot decides first are no news for the person yet: what it leaves to them notifies then.
+    let hidden_cards = super::card_fallback::hides_all(db, ctx.now, reply)?;
     let turn = turn(db, key, reply, false)?;
     let (ours, only_ours) = (turn.ours(), turn.only_ours());
     let Turn { tasks, typed, newest_person_task } = turn;
@@ -3185,7 +3187,7 @@ pub(crate) fn on_reply(
     if !only_ours && typed.iter().any(|typed| typed.mission.is_some()) && !visible.is_empty() {
         // The journal id lets the app match the person's reply even when the cycle was typed last.
         let prose = cycle.as_ref().map_or(text, |cycle| cycle.text.as_str());
-        entry(ctx, &bot.id, "said", prose, About { journal: Some(reply), ..About::default() }, true, true)?;
+        entry(ctx, &bot.id, "said", prose, About { journal: Some(reply), ..About::default() }, true, !hidden_cards)?;
         return goal_news(ctx);
     }
     if quiet || hidden || (visible.is_empty() && blocks::blocks(text).is_empty()) {
@@ -3201,7 +3203,7 @@ pub(crate) fn on_reply(
                 .query_row("SELECT at_ms FROM journal WHERE id=?1", [reply], |r| r.get(0))
                 .optional()?
                 .unwrap_or(ctx.now);
-            let blocking = notes::blocks_work(text);
+            let blocking = notes::blocks_work(text) && !hidden_cards;
             db.execute(
                 "INSERT INTO bot_history (bot,kind,text,at_ms,unread,notify,code,journal)
                  SELECT ?1,'said',?2,?3,1,
@@ -3232,11 +3234,12 @@ pub(crate) fn on_reply(
     // A mission cycle is shown the same way, unmarked: cycles come around the clock. Its weekly report is news.
     // A question that blocks work (a card with a default and a deadline) alerts the person whatever the turn was.
     let blocking = notes::blocks_work(text);
-    let notify = blocking
-        || match &cycle {
-            Some(cycle) if step.is_none() => cycle.notify,
-            _ => step.is_none() && !matches!(code.as_str(), "ask" | "tell" | "notice"),
-        };
+    let notify = !hidden_cards
+        && (blocking
+            || match &cycle {
+                Some(cycle) if step.is_none() => cycle.notify,
+                _ => step.is_none() && !matches!(code.as_str(), "ask" | "tell" | "notice"),
+            });
     let unread = blocking || step.is_some() || cycle.as_ref().is_none_or(|cycle| cycle.unread);
     let code = match (&step, &cycle) {
         (Some(_), _) => "goal".to_owned(),
