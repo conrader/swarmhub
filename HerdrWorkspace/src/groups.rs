@@ -75,6 +75,7 @@ pub enum Queued {
     HandoffUnavailable,
 }
 
+#[derive(Clone)]
 pub struct Upload {
     pub name: String,
     pub data: Bytes,

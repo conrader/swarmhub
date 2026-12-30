@@ -2060,6 +2060,19 @@ response must be investigated using `dispatch_attempts` and
 `dispatch_evidence`. A successful socket write does not confirm delivery.
 There is no automatic conversion to Core input or automatic session transfer.
 
+When a session in the holder does not come up, `structured_launches` keeps why
+in `error_kind` and `error_text`, with the end of the wrapper's output, and the
+server writes a line that starts with `holder_canary_fault` to its log. The
+session is ended. A bot set to `holder` without `--strict` is then started in
+Core as a launch of its own (`holder_canary_fallback` in the log). A bot set
+with `--strict` is not, and neither is one whose Claude account was refused.
+
+`swarmhub-herdr holder print-unit` prints the launchd plist or systemd unit of
+the holder. Under launchd its output goes to `holder-stdout.log` and
+`holder-stderr.log` next to its socket. A plist from an older version has no
+log paths: print it again and load it while no session runs in the holder,
+because its sessions end with it.
+
 `swarmhub-herdr dispatch status` (`GET /api/dispatch/status`) reports under
 `core_calls` every call that the workspace server made to Herdr Core: `total`,
 `by_method`, `last_ms`, and `since_ms`, when the counting started. Refused and

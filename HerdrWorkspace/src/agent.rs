@@ -182,10 +182,10 @@ fn claude_models() -> Result<(), Box<dyn std::error::Error>> {
 
 pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     match command.to_str() {
-        Some("run-claude") => launch_claude(),
-        Some("run-codex") => crate::codex_agent::launch(),
+        Some("run-claude") => crate::dispatch::structured::wrapper_ended(launch_claude()),
+        Some("run-codex") => crate::dispatch::structured::wrapper_ended(crate::codex_agent::launch()),
         Some("run-opencode") => crate::opencode_agent::launch(),
-        Some("run-antigravity") => crate::antigravity_agent::launch(),
+        Some("run-antigravity") => crate::dispatch::structured::wrapper_ended(crate::antigravity_agent::launch()),
         Some("antigravity-session") => crate::antigravity_agent::session_hook(),
         Some("antigravity-reply") => crate::antigravity_agent::capture(),
         Some("antigravity-usage") => crate::antigravity_agent::read_usage(),

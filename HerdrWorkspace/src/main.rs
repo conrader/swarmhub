@@ -2657,7 +2657,7 @@ fn workspace_roster(
     Ok(Json(roster))
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Launch {
     name: String,
@@ -2734,21 +2734,80 @@ async fn launch_with_files(
     ))
 }
 
-/// Starts an agent as `POST /api/agents` asks. `own_instructions` is for a start the workspace decides on
-/// itself (`bots`, for a bot whose agent is not running): those instructions go with the first task, whatever
-/// the profile has saved.
 struct CompletionStart {
     core: String,
     owner: String,
     agent_name: String,
 }
 
+const STARTED_IN_CORE: &str = "The structured provider did not start. The session was started in Core instead.";
+
+/// Starts an agent as `POST /api/agents` asks. `own_instructions` is for a start the workspace decides on
+/// itself (`bots`, for a bot whose agent is not running): those instructions go with the first task, whatever
+/// the profile has saved.
+///
+/// A bot that is not pinned to the session holder starts in Core when its session there did not come up. That is a
+/// launch of its own: the key of the first one stays with the session that ended, whose wrapper may have used it, and
+/// `core_rest` has to see a launch that is newer than its answer.
 async fn launch_agent(
     w: Workspace,
     body: Launch,
     own_instructions: Option<String>,
     fixture: Option<CompletionStart>,
     files: Vec<groups::Upload>,
+) -> Result<CreatedLaunch, ApiError> {
+    let again = fixture.is_none().then(|| (body.clone(), own_instructions.clone(), files.clone()));
+    let failure = match launch_once(w.clone(), body, own_instructions, fixture, files, false).await {
+        Err(failure) => failure,
+        created => return created,
+    };
+    let ApiError::Recorded(_, record) = &failure else { return Err(failure) };
+    let record = *record;
+    let failed = w.history.reader().and_then(|db| dispatch::structured::failed_in_holder(&db, record));
+    let (Some((body, own_instructions, files)), Ok(Some(failed))) = (again, failed) else {
+        return Err(failure);
+    };
+    let bot = failed.bot.as_deref().unwrap_or_default();
+    let created = launch_once(w.clone(), body, own_instructions, None, files, true).await;
+    match &created {
+        Ok(created) => {
+            sessions::holder_for(&w.history).count_fallback();
+            // The reason itself stays in `structured_launches`.
+            if let Ok(db) = w.history.db() {
+                let _ = db.execute(
+                    "UPDATE journal SET detail=?2 WHERE id=?1 AND state='not_sent'",
+                    rusqlite::params![record, STARTED_IN_CORE],
+                );
+            }
+            eprintln!(
+                "holder_canary_fallback bot_id={bot:?} launch_key={} turn_transport={} error_kind={} core_launch_key={} core_session={}",
+                failed.key,
+                failed.transport,
+                failed.kind,
+                created.terminal.launch_key().unwrap_or_default(),
+                created.terminal.address,
+            );
+        }
+        Err(error) => eprintln!(
+            "holder_canary_fallback_failed bot_id={bot:?} launch_key={} turn_transport={} error_kind={} core_error={error:?}",
+            failed.key, failed.transport, failed.kind,
+        ),
+    }
+    created.map_err(|error| match error {
+        recorded @ ApiError::Recorded(..) => recorded,
+        // Nothing was recorded for Core, so the answer names the launch that failed.
+        error => error.recorded(record),
+    })
+}
+
+/// One launch. With `on_core` it goes to Core, unless the bot was pinned to the holder in the meantime.
+async fn launch_once(
+    w: Workspace,
+    body: Launch,
+    own_instructions: Option<String>,
+    fixture: Option<CompletionStart>,
+    files: Vec<groups::Upload>,
+    on_core: bool,
 ) -> Result<CreatedLaunch, ApiError> {
     let arrival = tokio::time::Instant::now();
     let person_launch = own_instructions.is_none() && fixture.is_none() && !body.warm;
@@ -3065,9 +3124,19 @@ async fn launch_agent(
             return Err(ApiError::Conflict("The owner changed before the fixture launch."));
         }
     }
-    let route = dispatch::structured::launch_route(
+    let mut route = dispatch::structured::launch_route(
         &*w.history.reader().map_err(StoreError::from)?, owner.as_deref(), catalog.model_target(&template).as_ref(), &template.command,
     ).map_err(StoreError::from)?.map_err(ApiError::Conflict)?;
+    if on_core {
+        if route.backend.session_backend == sessions::SessionBackendKind::Holder
+            && route.backend.strict
+        {
+            return Err(ApiError::Conflict(
+                "The bot was pinned to the holder before fallback could start in Core.",
+            ));
+        }
+        route = route.on_core();
+    }
     let transport = route.transport;
     // A strict holder route never falls back to Core (`launch_with_canary`).
     let holder_only = route.backend.session_backend == sessions::SessionBackendKind::Holder
