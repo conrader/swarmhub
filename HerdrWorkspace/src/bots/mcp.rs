@@ -3122,6 +3122,15 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn bot_rights_set_takes_github_repositories() {
+        let definition = rights_set_definition();
+        assert_eq!(definition["inputSchema"]["properties"]["repos"]["type"], "array");
+        let choice: crate::github_integration::RepoChoice = serde_json::from_value(json!(["acme/api"])).unwrap();
+        assert_eq!(choice, crate::github_integration::RepoChoice::new(vec!["acme/api".into()]));
+        assert!(serde_json::from_value::<crate::github_integration::RepoChoice>(json!("acme/api")).is_err());
+    }
+
+    #[test]
     fn helper_start_leaves_what_the_agent_left_out_to_the_workspace() {
         let parsed = |args: Value| match parse_tool_call("helper_start", &args).unwrap() {
             Action::Start { kind, difficulty, .. } => (kind, difficulty),
