@@ -1032,3 +1032,60 @@ fn asking_again_keeps_the_gate_and_does_not_restart_it() {
     f.reply("Infra", MERGE, NOON + 20 * MINUTE);
     assert_eq!(f.shown(NOON + 20 * MINUTE, 0).0, "open");
 }
+
+#[test]
+fn a_polish_plan_implementation_card_goes_to_the_main_bot() {
+    let question = "Czy wdrażamy plan dla Todo (#todo-7998) z rekomendowanymi zasadami (badge liczy tylko otwarte/wymagające Ciebie, krótkie pytania bez helpera zamykają się same po 10 min z Undo, limit 5 otwartych pytań na bota)?";
+    let recommended = "Tak — ruszaj z Fazą 1 od razu (Mac/iOS Waiting + czyste tytuły + filtr review), potem Faza 2 i 3";
+    let options = format!(
+        "{recommended}\n\
+         Tylko Faza 1 na razie (naprawa wyświetlania Waiting + czyste tytuły), bez auto-zamykania\n\
+         Najpierw chcę przejrzeć Page #188 i zmienić założenia"
+    );
+    let marked = options.replacen(recommended, &format!("{recommended} (Recommended)"), 1);
+
+    for opts in [options.as_str(), marked.as_str()] {
+        let verdict = judge(question, opts, "", &Team::default());
+        assert_eq!(
+            verdict,
+            Verdict { class: Class::Routine, matched: Some("review* (card)".into()), team: None },
+            "{opts}"
+        );
+    }
+    // Imperfective "wdrażamy" matches DEPLOY ("wdraz*") even without "review", "helper", "todo", or "naprawa".
+    let bare = judge(
+        "Czy wdrażamy plan dla aplikacji z limitem 5 pozycji i nowymi zasadami?",
+        "Tak — ruszaj z Fazą 1\nNajpierw chcę przejrzeć Page #188 i zmienić założenia",
+        "",
+        &Team::default(),
+    );
+    assert_eq!(bare, Verdict { class: Class::Routine, matched: Some("wdraz* (card)".into()), team: None });
+
+    // End-to-end with card_jarvis_first=true: gated from the person, asked to Jarvis, and resolved cleanly.
+    let f = Fixture::new();
+    f.first();
+    let lines: Vec<String> = options.lines().map(|option| format!("- {option}")).collect();
+    f.reply(
+        "Infra",
+        &format!("```choices\n{question}\n{}\nrecommended: {recommended}\n```", lines.join("\n")),
+        NOON,
+    );
+    assert_eq!(f.shown(NOON, 0).0, "with_main_bot");
+    assert_eq!(f.online(NOON), 1);
+    let row: (bool, bool, Option<String>, String) = f
+        .history
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT eligible,hard_brake_blocked,blocked_by,route FROM bot_card_fallbacks",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (true, false, None, "jarvis_first".into()));
+
+    let ask = f.delivered(NOON);
+    assert!(f.close(NOON + MINUTE, ask, Closing::Reply(recommended)).is_ok());
+    assert_eq!(f.states(), ["withdrawn"]);
+    assert!(f.told("infra-id")[0].contains(recommended));
+}
