@@ -8,6 +8,7 @@
 //! - `merge_conflict` (PR `mergeable == false` / `mergeable_state == "dirty"`)
 //! - `labeled_issues` (open issues matching a required label)
 
+use crate::github_integration::AccessError;
 use reqwest::header::{AUTHORIZATION, ETAG, IF_NONE_MATCH, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,6 +30,10 @@ pub(crate) struct GitHubConfig {
     /// Optional label filter (for `labeled_issues`, e.g. `"bug"` or `"urgent"`).
     #[serde(default)]
     pub label: Option<String>,
+    /// The connected GitHub account to read with, by id. Its rights for the owner bot are checked on every
+    /// poll. Left out: the server's own GitHub sign-in, as triggers made before accounts existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
 }
 
 fn default_watch() -> String {
@@ -47,6 +52,43 @@ pub(crate) enum CheckOutcome {
         payload: Value,
         etag: Option<String>,
     },
+    /// GitHub could not be read, so nothing is known about the watched item. `reason` is fixed text
+    /// that never quotes GitHub's reply or the credential. `sign_in` means the credential itself was
+    /// refused: asking again cannot help until someone replaces it.
+    Unavailable { reason: String, sign_in: bool },
+}
+
+/// Why one GitHub request returned nothing usable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PollError {
+    /// None when GitHub was not reached or its reply could not be read.
+    status: Option<u16>,
+    rate_limited: bool,
+}
+
+impl PollError {
+    const UNREADABLE: Self = Self { status: None, rate_limited: false };
+
+    fn outcome(self) -> CheckOutcome {
+        let reason = match self {
+            Self { rate_limited: true, .. } | Self { status: Some(429), .. } => {
+                "GitHub's rate limit was reached; the next check tries again.".to_owned()
+            }
+            Self { status: Some(401), .. } => "GitHub refused the sign-in (HTTP 401).".to_owned(),
+            Self { status: Some(403), .. } => {
+                "GitHub denied access to this repository (HTTP 403).".to_owned()
+            }
+            Self { status: Some(404), .. } => {
+                "GitHub found nothing there, or this sign-in cannot see it (HTTP 404).".to_owned()
+            }
+            Self { status: Some(status), .. } => format!("GitHub returned HTTP {status}."),
+            Self { status: None, .. } => "GitHub could not be reached or sent an unreadable reply.".to_owned(),
+        };
+        CheckOutcome::Unavailable {
+            reason,
+            sign_in: self.status == Some(401),
+        }
+    }
 }
 
 pub(crate) fn validate_repo(repo: &str) -> bool {
@@ -83,6 +125,11 @@ pub(crate) fn validate_config(cfg: &GitHubConfig) -> Result<(), String> {
     {
         return Err(format!("GitHub watch '{}' requires `pr_number`.", cfg.watch));
     }
+    if cfg.account_id.as_deref().is_some_and(|id| {
+        !(1..=64).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    }) {
+        return Err("GitHub `account_id` must be the id of a connected GitHub account.".into());
+    }
     Ok(())
 }
 
@@ -110,7 +157,7 @@ async fn get_json(
     url: &str,
     token: Option<&str>,
     etag: Option<&str>,
-) -> Result<(Option<Value>, Option<String>), Option<u16>> {
+) -> Result<(Option<Value>, Option<String>), PollError> {
     let mut req = client
         .get(url)
         .header(USER_AGENT, "SwarmHub-Triggers/1.0")
@@ -121,7 +168,7 @@ async fn get_json(
     if let Some(etag) = etag {
         req = req.header(IF_NONE_MATCH, etag);
     }
-    let response = req.send().await.map_err(|_| None)?;
+    let response = req.send().await.map_err(|_| PollError::UNREADABLE)?;
     let new_etag = response
         .headers()
         .get(ETAG)
@@ -131,13 +178,19 @@ async fn get_json(
         return Ok((None, new_etag.or_else(|| etag.map(str::to_owned))));
     }
     if !response.status().is_success() {
-        return Err(Some(response.status().as_u16()));
+        let status = response.status().as_u16();
+        let headers = response.headers();
+        let rate_limited = status == 429
+            || status == 403
+                && (headers.contains_key("retry-after")
+                    || headers.get("x-ratelimit-remaining").is_some_and(|left| left.as_bytes() == b"0"));
+        return Err(PollError { status: Some(status), rate_limited });
     }
-    let bytes = response.bytes().await.map_err(|_| None)?;
+    let bytes = response.bytes().await.map_err(|_| PollError::UNREADABLE)?;
     if bytes.len() > 4 * 1024 * 1024 {
-        return Err(None);
+        return Err(PollError::UNREADABLE);
     }
-    let parsed = serde_json::from_slice(&bytes).map_err(|_| None)?;
+    let parsed = serde_json::from_slice(&bytes).map_err(|_| PollError::UNREADABLE)?;
     Ok((Some(parsed), new_etag))
 }
 
@@ -301,14 +354,50 @@ pub(crate) fn detect_labeled_issue(repo: &str, label: &str, issues: &Value) -> O
     ))
 }
 
-/// Polls GitHub once with ETag caching and zero LLM calls.
+/// The credential for one poll. A trigger bound to an account uses `granted` or nothing: a refused account
+/// never falls back to `server`, the server's own sign-in.
+fn credential(
+    cfg: &GitHubConfig,
+    granted: Option<Result<String, AccessError>>,
+    server: impl FnOnce() -> Option<String>,
+) -> Result<Option<String>, CheckOutcome> {
+    if cfg.account_id.is_none() {
+        return Ok(server());
+    }
+    match granted {
+        Some(Ok(token)) => Ok(Some(token)),
+        Some(Err(error)) => {
+            Err(CheckOutcome::Unavailable { reason: error.message(), sign_in: !error.is_temporary() })
+        }
+        None => Err(CheckOutcome::Unavailable {
+            reason: "The GitHub account of this trigger was not checked.".into(),
+            sign_in: false,
+        }),
+    }
+}
+
+/// Polls GitHub once with ETag caching and zero LLM calls. `granted` is what the owner bot's rights gave for
+/// `cfg.account_id`, checked just before.
 pub(crate) async fn poll(
     client: &reqwest::Client,
     cfg: &GitHubConfig,
     etag: Option<&str>,
+    granted: Option<Result<String, AccessError>>,
 ) -> CheckOutcome {
-    let token = resolve_token();
-    let api = format!("https://api.github.com/repos/{}", cfg.repo);
+    match credential(cfg, granted, resolve_token) {
+        Ok(token) => poll_at(client, "https://api.github.com", token, cfg, etag).await,
+        Err(refused) => refused,
+    }
+}
+
+async fn poll_at(
+    client: &reqwest::Client,
+    origin: &str,
+    token: Option<String>,
+    cfg: &GitHubConfig,
+    etag: Option<&str>,
+) -> CheckOutcome {
+    let api = format!("{origin}/repos/{}", cfg.repo);
     match cfg.watch.as_str() {
         "labeled_issues" => {
             let label = cfg.label.as_deref().unwrap_or("bug");
@@ -325,7 +414,7 @@ pub(crate) async fn poll(
                     },
                     None => CheckOutcome::Clean { etag: new_etag },
                 },
-                Err(_) => CheckOutcome::Clean { etag: etag.map(str::to_owned) },
+                Err(error) => error.outcome(),
             }
         }
         "merge_conflict" => {
@@ -345,7 +434,7 @@ pub(crate) async fn poll(
                     },
                     None => CheckOutcome::Clean { etag: new_etag },
                 },
-                Err(_) => CheckOutcome::Clean { etag: etag.map(str::to_owned) },
+                Err(error) => error.outcome(),
             }
         }
         "pr_review_comments" => {
@@ -365,7 +454,7 @@ pub(crate) async fn poll(
                     },
                     None => CheckOutcome::Clean { etag: new_etag },
                 },
-                Err(_) => CheckOutcome::Clean { etag: etag.map(str::to_owned) },
+                Err(error) => error.outcome(),
             }
         }
         _ => {
@@ -379,7 +468,8 @@ pub(crate) async fn poll(
                         };
                         (sha.to_owned(), etag_out)
                     }
-                    _ => return CheckOutcome::Clean { etag: etag.map(str::to_owned) },
+                    Ok(_) => return CheckOutcome::Clean { etag: etag.map(str::to_owned) },
+                    Err(error) => return error.outcome(),
                 }
             } else {
                 (
@@ -390,16 +480,21 @@ pub(crate) async fn poll(
             let runs_url = format!("{api}/commits/{sha}/check-runs?filter=latest&per_page=100");
             let status_url = format!("{api}/commits/{sha}/status");
             let runs = get_json(client, &runs_url, token.as_deref(), etag).await;
-            let (runs_val, runs_etag) = match runs {
+            let (runs_val, runs_etag, runs_error) = match runs {
                 Ok((None, e)) => return CheckOutcome::Clean { etag: e },
-                Ok((val, e)) => (val, e.or(new_etag)),
-                Err(_) => (None, new_etag),
+                Ok((val, e)) => (val, e.or(new_etag), None),
+                Err(error) => (None, new_etag, Some(error)),
             };
-            let legacy = get_json(client, &status_url, token.as_deref(), None)
-                .await
-                .ok()
-                .and_then(|(v, _)| v);
+            let (legacy, legacy_error) = match get_json(client, &status_url, token.as_deref(), None).await {
+                Ok((value, _)) => (value, None),
+                Err(error) => (None, Some(error)),
+            };
+            let unread = runs_error.or(legacy_error);
             let detected = if cfg.watch == "ci_success" {
+                // A pass is never claimed from half of the results.
+                if let Some(error) = unread {
+                    return error.outcome();
+                }
                 detect_ci_success(&cfg.repo, &sha, runs_val.as_ref(), legacy.as_ref())
             } else {
                 detect_ci_failure(&cfg.repo, &sha, runs_val.as_ref(), legacy.as_ref())
@@ -412,7 +507,11 @@ pub(crate) async fn poll(
                     payload,
                     etag: runs_etag,
                 },
-                None => CheckOutcome::Clean { etag: runs_etag },
+                // A failure seen in one half counts; seeing none there says nothing about the other half.
+                None => match unread {
+                    Some(error) => error.outcome(),
+                    None => CheckOutcome::Clean { etag: runs_etag },
+                },
             }
         }
     }
@@ -421,6 +520,103 @@ pub(crate) async fn poll(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Router, http::{StatusCode, Uri}, response::IntoResponse};
+
+    /// Answers every path with `reply(path)`.
+    async fn github(reply: fn(&str) -> (StatusCode, &'static str)) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(move |uri: Uri| async move { reply(uri.path()).into_response() });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        origin
+    }
+
+    fn watching(watch: &str) -> GitHubConfig {
+        GitHubConfig {
+            repo: "acme/api".into(),
+            watch: watch.into(),
+            pr_number: Some(17),
+            git_ref: None,
+            label: None,
+            account_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_unreadable_check_is_unavailable_and_never_clean() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let revoked = github(|_| (StatusCode::UNAUTHORIZED, r#"{"message":"Bad credentials for canary-token"}"#)).await;
+        for watch in ["ci_failure", "ci_success", "pr_review_comments", "merge_conflict", "labeled_issues"] {
+            let outcome = poll_at(&client, &revoked, Some("canary-token".into()), &watching(watch), Some("\"e\"")).await;
+            let CheckOutcome::Unavailable { reason, sign_in } = outcome else {
+                panic!("{watch}: {outcome:?}");
+            };
+            assert!(sign_in && reason.contains("401"), "{watch}: {reason}");
+            assert!(!reason.contains("canary"), "{watch}: {reason}");
+        }
+        type Reply = fn(&str) -> (StatusCode, &'static str);
+        let cases: [(Reply, &str); 4] = [
+            (|_| (StatusCode::NOT_FOUND, "{}"), "404"),
+            (|_| (StatusCode::TOO_MANY_REQUESTS, "{}"), "rate limit"),
+            (|_| (StatusCode::BAD_GATEWAY, ""), "502"),
+            (|_| (StatusCode::OK, "<html>"), "unreadable"),
+        ];
+        for (reply, expected) in cases {
+            let origin = github(reply).await;
+            let outcome = poll_at(&client, &origin, None, &watching("merge_conflict"), None).await;
+            assert!(
+                matches!(&outcome, CheckOutcome::Unavailable { reason, sign_in: false } if reason.contains(expected)),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bound_account_never_falls_back_to_the_server_sign_in() {
+        let server = || -> Option<String> { panic!("the server's own sign-in was used") };
+        let mut cfg = watching("ci_failure");
+        cfg.account_id = Some("abc123".into());
+        assert!(validate_config(&cfg).is_ok());
+        for refused in [AccessError::NoAccount, AccessError::Disabled, AccessError::NotAllowed, AccessError::NotABot] {
+            let outcome = credential(&cfg, Some(Err(refused.clone())), server).unwrap_err();
+            assert_eq!(outcome, CheckOutcome::Unavailable { reason: refused.message(), sign_in: true });
+        }
+        assert!(credential(&cfg, None, server).is_err());
+        assert_eq!(credential(&cfg, Some(Ok("granted".into())), server).unwrap().as_deref(), Some("granted"));
+        // Triggers made before accounts existed keep the server's sign-in.
+        cfg.account_id = None;
+        assert_eq!(credential(&cfg, None, || Some("server".into())).unwrap().as_deref(), Some("server"));
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("account_id"));
+    }
+
+    #[tokio::test]
+    async fn half_read_ci_reports_a_seen_failure_but_never_a_pass() {
+        fn reply(path: &str) -> (StatusCode, &'static str) {
+            if path.ends_with("/pulls/17") {
+                (StatusCode::OK, r#"{"state":"open","head":{"sha":"0123456789abcdef"}}"#)
+            } else if path.ends_with("/check-runs") {
+                (StatusCode::FORBIDDEN, "{}")
+            } else {
+                (StatusCode::OK, r#"{"statuses":[{"context":"ci","state":"success"}]}"#)
+            }
+        }
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let origin = github(reply).await;
+        for watch in ["ci_success", "ci_failure"] {
+            let outcome = poll_at(&client, &origin, None, &watching(watch), None).await;
+            assert!(matches!(outcome, CheckOutcome::Unavailable { sign_in: false, .. }), "{watch}: {outcome:?}");
+        }
+        let failing = github(|path| {
+            if path.ends_with("/status") {
+                (StatusCode::OK, r#"{"statuses":[{"context":"ci","state":"failure"}]}"#)
+            } else {
+                reply(path)
+            }
+        })
+        .await;
+        let outcome = poll_at(&client, &failing, None, &watching("ci_failure"), None).await;
+        assert!(matches!(outcome, CheckOutcome::Triggered { .. }), "{outcome:?}");
+    }
 
     #[test]
     fn ci_success_needs_every_check_finished_and_green() {
@@ -447,6 +643,7 @@ mod tests {
             pr_number: None,
             git_ref: Some("main".into()),
             label: None,
+            account_id: None,
         })
         .is_ok());
     }

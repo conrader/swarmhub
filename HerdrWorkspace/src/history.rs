@@ -2259,6 +2259,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-vault-cards.sql"),
         include_str!("migrate-whatsapp-bot-accounts.sql"),
         include_str!("migrate-email-drafts-saved.sql"),
+        include_str!("migrate-github-integration.sql"),
     ]
 }
 
@@ -2779,6 +2780,7 @@ pub(crate) const NON_TURN_REPLY_DETAILS: &[&str] = &[
     "line_draft",
     "wechat_draft",
     "messenger_draft",
+    "github_draft",
     "Email draft",
     "Memory suggestion",
     "Routine proposal",
@@ -2857,7 +2859,7 @@ pub(crate) const DROP_STALE_ACTIVE_TASKS: &str =
                AND (r.answers_task IS NULL OR r.answers_task >= session_active_task.task_id)
                AND coalesce(r.detail, '') NOT IN (
                    'fast_desk', 'quota_choice',
-                   'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
+                   'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft', 'github_draft',
                    'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal', 'Claude Code error'
                )
                AND NOT EXISTS (
@@ -3292,7 +3294,7 @@ fn implicit_reply_task(
                                 AND r.id > t.id AND r.id < ?5
                                 AND coalesce(r.detail, '') NOT IN (
                                     'fast_desk', 'quota_choice',
-                                    'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
+                                    'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft', 'github_draft',
                                     'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal', 'Claude Code error'
                                 )
                           )

@@ -167,6 +167,7 @@ pub(crate) async fn answer(
             why
         }
     })?;
+    let ask = crate::github_integration::look_up_repos(w, Some(key), ask).await?;
     let sending = matches!(&ask, Ask::Send { .. });
     let browser_change = matches!(&ask, Ask::Browser { .. });
     let created_bot = matches!(&ask, Ask::Create { .. });
@@ -272,6 +273,7 @@ pub(crate) async fn answer(
         Ask::Messenger { command } => {
             crate::messenger_integration::bot_command_async(w, key, command).await
         }
+        Ask::Github { command } => crate::github_integration::bot_command_async(w, key, *command).await,
         Ask::InboxList { .. } | Ask::InboxApprove { .. } | Ask::InboxDismiss { .. } | Ask::InboxEscalate { .. } => {
             super::inbox::handle(w, key, ask).await
         }
@@ -364,8 +366,16 @@ fn guidance(ctx: &super::Ctx<'_>, actor: Option<&Bot>, ask: Ask, templates: &[cr
                 .map(|policy| serde_json::to_string_pretty(&policy).expect("policy serializes"))
         }
         Ask::RightsShow { bot: target } => super::admin::rights_show(ctx, actor, target.as_deref())?,
-        Ask::RightsSet { provider, bot: target, access, account, allow_groups } => {
-            super::admin::rights_set(ctx, actor, &provider, &target, &access, account.as_deref(), allow_groups)?
+        Ask::RightsSet { provider, bot: target, access, account, allow_groups, repos } => {
+            let change = super::admin::RightsChange {
+                provider: &provider,
+                bot: &target,
+                access: &access,
+                account: account.as_deref(),
+                allow_groups,
+                repos: repos.as_ref(),
+            };
+            super::admin::change_rights(ctx, actor, change)?
         }
         Ask::SettingsShow { bot: target } => super::admin::settings_show(ctx, actor, target.as_deref(), templates)?,
         Ask::SettingsModels { template } => super::admin::settings_models(ctx, template.as_deref(), templates)?,
@@ -397,6 +407,10 @@ pub(super) async fn person_guidance(
             .map_err(|_| crate::history::StoreError)?;
         return Ok(axum::Json(Ok(report)));
     }
+    let ask = match crate::github_integration::look_up_repos(&w, None, ask).await {
+        Ok(ask) => ask,
+        Err(why) => return Ok(axum::Json(Err(why))),
+    };
     let notify_change = matches!(&ask, Ask::RightsSet { .. } | Ask::SettingsSet { .. });
     let template_changed = matches!(&ask, Ask::SettingsSet { edit, .. } if edit.template.is_some());
     let reviewer_changed = match &ask {
@@ -461,7 +475,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
              WHERE l.launch_key=?1 AND o.bot=?2 AND o.id=?3",
             params![key, bot.id, id], |r| r.get(0),
         ).optional()?.ok_or_else(|| "No such delivery for this launch.".into()),
-        Ask::SessionRenew { .. } | Ask::FinalStatus { .. } | Ask::Steps { .. } | Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } | Ask::Park { .. } | Ask::Job { .. } | Ask::JobReview { .. } | Ask::MemorySearch { .. } | Ask::Gcal { .. } | Ask::Gdrive { .. } | Ask::Whatsapp { .. } | Ask::Telegram { .. } | Ask::Line { .. } | Ask::Wechat { .. } | Ask::Messenger { .. } | Ask::InboxList { .. } | Ask::InboxApprove { .. } | Ask::InboxDismiss { .. } | Ask::InboxEscalate { .. } => Err(UNKNOWN_BOT.into()),
+        Ask::SessionRenew { .. } | Ask::FinalStatus { .. } | Ask::Steps { .. } | Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } | Ask::Park { .. } | Ask::Job { .. } | Ask::JobReview { .. } | Ask::MemorySearch { .. } | Ask::Gcal { .. } | Ask::Gdrive { .. } | Ask::Whatsapp { .. } | Ask::Telegram { .. } | Ask::Line { .. } | Ask::Wechat { .. } | Ask::Messenger { .. } | Ask::Github { .. } | Ask::InboxList { .. } | Ask::InboxApprove { .. } | Ask::InboxDismiss { .. } | Ask::InboxEscalate { .. } => Err(UNKNOWN_BOT.into()),
         Ask::Send { kind, to, text, options } => match rules::Kind::parse(&kind) {
             Some(kind) => {
                 let task = rules::newest_task(ctx.db, key, None)?;
@@ -785,7 +799,7 @@ pub(crate) fn replaced_session(w: &Workspace, bot: &Bot) {
 /// Starts the clock and the watch. The server has called `recover_outbox` before.
 pub(crate) fn start_serving(w: Workspace) {
     crate::jobs::start_serving(w.clone());
-    tokio::spawn(super::ci::serve(w.history.clone()));
+    tokio::spawn(super::ci::serve(w.history.clone(), w.vault.clone()));
     tokio::spawn(serve_people(w.clone(), PERSON_POLL));
     let clock = w.clone();
     tokio::spawn(async move {
@@ -1109,9 +1123,10 @@ async fn tick(
             let ln_drafts = crate::line_integration::ready_approved_draft_ids(ctx.db)?;
             let wc_drafts = crate::wechat_integration::ready_approved_draft_ids(ctx.db)?;
             let fb_drafts = crate::messenger_integration::ready_approved_draft_ids(ctx.db)?;
-            Ok((wa_drafts, tg_drafts, ln_drafts, wc_drafts, fb_drafts))
+            let gh_drafts = crate::github_integration::ready_approved_draft_ids(ctx.db, ctx.now)?;
+            Ok((wa_drafts, tg_drafts, ln_drafts, wc_drafts, fb_drafts, gh_drafts))
         });
-        if let Ok((approved_wa_drafts, approved_tg_drafts, approved_ln_drafts, approved_wc_drafts, approved_fb_drafts)) = approved_wa_drafts {
+        if let Ok((approved_wa_drafts, approved_tg_drafts, approved_ln_drafts, approved_wc_drafts, approved_fb_drafts, approved_gh_drafts)) = approved_wa_drafts {
             if !approved_wa_drafts.is_empty() {
                 let history = w.history.clone();
                 let bridge = crate::whatsapp_bridge::manager_for(&w.history);
@@ -1164,6 +1179,13 @@ async fn tick(
                         approved_wc_drafts,
                     )
                     .await;
+                });
+            }
+            if !approved_gh_drafts.is_empty() {
+                let (history, vault) = (w.history.clone(), w.vault.clone());
+                tokio::spawn(async move {
+                    crate::github_integration::dispatch_card_approved_drafts(&history, vault.as_ref(), approved_gh_drafts)
+                        .await;
                 });
             }
             if !approved_fb_drafts.is_empty() {
@@ -1649,7 +1671,7 @@ pub(crate) fn maybe_nudge_unanswered(
     let finished_wakeup: bool = ctx.db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM journal r
-             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft' AND r.detail IS NOT 'telegram_draft' AND r.detail IS NOT 'line_draft' AND r.detail IS NOT 'wechat_draft' AND r.detail IS NOT 'messenger_draft'
+             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft' AND r.detail IS NOT 'telegram_draft' AND r.detail IS NOT 'line_draft' AND r.detail IS NOT 'wechat_draft' AND r.detail IS NOT 'messenger_draft' AND r.detail IS NOT 'github_draft'
                AND r.id > ?2 AND r.reply_to_id IS NULL AND r.answers_task IS NULL
          )",
         params![key, active_task_id],
@@ -1699,7 +1721,7 @@ pub(crate) fn maybe_nudge_unanswered(
 pub(crate) const LATEST_TURN_REPLIED: &str =
     "SELECT EXISTS(
              SELECT 1 FROM journal r
-             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft' AND r.detail IS NOT 'telegram_draft' AND r.detail IS NOT 'line_draft' AND r.detail IS NOT 'wechat_draft' AND r.detail IS NOT 'messenger_draft'
+             WHERE r.reply_for = ?1 AND r.kind = 'reply' AND r.detail IS NOT 'fast_desk' AND r.detail IS NOT 'quota_choice' AND r.detail IS NOT 'whatsapp_draft' AND r.detail IS NOT 'telegram_draft' AND r.detail IS NOT 'line_draft' AND r.detail IS NOT 'wechat_draft' AND r.detail IS NOT 'messenger_draft' AND r.detail IS NOT 'github_draft'
                AND r.id > coalesce((
                    SELECT max(t.id) FROM journal t
                    JOIN journal l ON l.launch_key = ?1
@@ -2035,7 +2057,7 @@ pub(crate) fn read_replies(w: &Workspace) -> Result<(), crate::history::StoreErr
             .prepare_cached(
                 "SELECT id,reply_for,text FROM journal
                  WHERE id>?1 AND kind='reply' AND reply_for IS NOT NULL AND answers_task IS NULL
-                   AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice' AND detail IS NOT 'whatsapp_draft' AND detail IS NOT 'telegram_draft' AND detail IS NOT 'line_draft' AND detail IS NOT 'wechat_draft' AND detail IS NOT 'messenger_draft'
+                   AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice' AND detail IS NOT 'whatsapp_draft' AND detail IS NOT 'telegram_draft' AND detail IS NOT 'line_draft' AND detail IS NOT 'wechat_draft' AND detail IS NOT 'messenger_draft' AND detail IS NOT 'github_draft'
                    AND NOT EXISTS(SELECT 1 FROM bot_history h WHERE h.journal=journal.id AND h.code='routine_result')
                  ORDER BY id LIMIT 50",
             )?
@@ -7328,6 +7350,7 @@ pub(crate) mod tests {
             access: "read".into(),
             account: None,
             allow_groups: None,
+            repos: None,
         };
         let patch = || Ask::SettingsSet {
             bot: "Shop".into(),

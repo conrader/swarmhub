@@ -5767,6 +5767,7 @@ mod tests {
             "line_draft",
             "wechat_draft",
             "messenger_draft",
+            "github_draft",
         ];
         for (idx, detail) in details.iter().enumerate() {
             let msg: crate::Message = serde_json::from_value(json!({

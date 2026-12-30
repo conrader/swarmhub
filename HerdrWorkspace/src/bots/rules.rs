@@ -2970,7 +2970,7 @@ pub(super) fn turn(db: &Connection, key: &str, reply: i64, past: bool) -> rusqli
     // The turn that ends with this reply began after the reply before it, or after the person's last Stop.
     let previous: i64 = db.query_row(
         "SELECT max(coalesce((SELECT max(id) FROM journal WHERE reply_for=?1 AND kind='reply' AND id<?2
-                                AND answers_task IS NULL AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice' AND detail IS NOT 'whatsapp_draft' AND detail IS NOT 'telegram_draft' AND detail IS NOT 'line_draft' AND detail IS NOT 'wechat_draft' AND detail IS NOT 'messenger_draft'),0),
+                                AND answers_task IS NULL AND detail IS NOT 'fast_desk' AND detail IS NOT 'quota_choice' AND detail IS NOT 'whatsapp_draft' AND detail IS NOT 'telegram_draft' AND detail IS NOT 'line_draft' AND detail IS NOT 'wechat_draft' AND detail IS NOT 'messenger_draft' AND detail IS NOT 'github_draft'),0),
                     coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='floor:'||?1
                                 AND (NOT ?3 OR CAST(value AS INTEGER)<?2)),0))",
         params![key, reply, past],
@@ -3457,7 +3457,7 @@ fn is_tracked_person_reply(
              WHERE id=?1 AND kind='reply' AND answers_task IS NULL AND in_reply_to IS NULL
                AND coalesce(detail, '') NOT IN (
                    'fast_desk', 'quota_choice',
-                   'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft'
+                   'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft', 'github_draft'
                )
          ) AND NOT EXISTS(
              SELECT 1 FROM bot_history WHERE journal=?1 AND kind='said'
@@ -3685,7 +3685,7 @@ fn publications_for_reply(db: &Connection, journal_id: i64) -> rusqlite::Result<
                         OR (p.kind = 'reply' AND p.answers_task IS NULL
                             AND coalesce(p.detail, '') NOT IN (
                                 'fast_desk', 'quota_choice',
-                                'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft'
+                                'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft', 'github_draft'
                             )
                             AND trim(p.text) != ''))
                  ORDER BY p.id DESC
@@ -3753,7 +3753,7 @@ fn publications_for_reply(db: &Connection, journal_id: i64) -> rusqlite::Result<
                     OR (p.kind = 'reply' AND p.answers_task IS NULL
                         AND coalesce(p.detail, '') NOT IN (
                             'fast_desk', 'quota_choice',
-                            'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft'
+                            'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft', 'github_draft'
                         )
                         AND trim(p.text) != ''))",
         )?
@@ -3928,7 +3928,7 @@ fn publications_for_replies(
                     OR (p.kind = 'reply' AND p.answers_task IS NULL
                         AND coalesce(p.detail, '') NOT IN (
                             'fast_desk', 'quota_choice',
-                            'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft'
+                            'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft', 'github_draft'
                         )
                         AND trim(p.text) != ''))
              ORDER BY p.id ASC

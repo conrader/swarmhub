@@ -696,6 +696,11 @@ pub(super) fn close_at(db: &rusqlite::Connection, now: i64, id: i64, state: &str
                  WHERE card_id = CAST(?1 AS TEXT) AND status = 'pending'",
                 params![id, decided_by, reason, now],
             )?;
+            db.execute(
+                "UPDATE github_drafts SET status='rejected',decided_by=?2,error=?3,updated_ms=?4
+                 WHERE card_id=?1 AND status='pending'",
+                params![id, decided_by, reason, now],
+            )?;
         }
     }
     Ok(changed == 1)
@@ -986,7 +991,7 @@ fn match_draft_approval(
         if draft_count_in_reply == 1 && !has_intervening_user_task {
             let is_outbound_draft: bool = db
                 .query_row(
-                    "SELECT detail IN ('whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft') FROM journal WHERE id = ?1",
+                    "SELECT detail IN ('whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft', 'github_draft') FROM journal WHERE id = ?1",
                     [reply],
                     |row| row.get::<_, Option<bool>>(0),
                 )
@@ -1125,6 +1130,7 @@ pub(crate) fn evaluate_with_approvals(ctx: &Ctx<'_>) -> rusqlite::Result<(usize,
                     crate::line_integration::stage_card_approved_draft(ctx.db, ctx.now, &approval)?;
                     crate::wechat_integration::stage_card_approved_draft(ctx.db, ctx.now, &approval)?;
                     crate::messenger_integration::stage_card_approved_draft(ctx.db, ctx.now, &approval)?;
+                    crate::github_integration::stage_card_approved_draft(ctx.db, ctx.now, &approval)?;
                     approvals.push(approval);
                 }
             }

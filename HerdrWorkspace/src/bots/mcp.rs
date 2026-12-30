@@ -166,22 +166,42 @@ fn has_launch_key(key: Option<&str>) -> bool {
     key.is_some_and(|key| !key.is_empty())
 }
 
-fn session_tool_caps(launch_key: Option<&str>) -> (bool, bool, bool, bool) {
+/// Which optional tools a session is shown. The server still checks the bot's rights on every call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ToolCaps {
+    pub gmail_read: bool,
+    pub gmail_draft: bool,
+    pub gmail_send: bool,
+    pub episodic_memory: bool,
+    /// `github_list` and `github_read`.
+    pub github_read: bool,
+    pub github_propose: bool,
+}
+
+fn session_tool_caps(launch_key: Option<&str>) -> ToolCaps {
     let Some(launch) = launch_key.filter(|k| !k.is_empty()) else {
-        return (false, false, false, false);
+        return ToolCaps::default();
     };
-    let episodic_remote = crate::episodic_memory::is_feature_enabled();
+    let unknown = ToolCaps {
+        gmail_read: true,
+        gmail_draft: true,
+        gmail_send: true,
+        episodic_memory: crate::episodic_memory::is_feature_enabled(),
+        github_read: true,
+        github_propose: true,
+    };
     let Some(path) = std::env::var_os("SWARMHUB_JOURNAL").filter(|p| !p.is_empty()) else {
         // Remote spool sessions without local DB access rely on server-side grant enforcement.
-        return (true, true, true, episodic_remote);
+        return unknown;
     };
     let Ok(db) = crate::history::connection(std::path::Path::new(&path)) else {
-        return (true, true, true, episodic_remote);
+        return unknown;
     };
     let (gmail_read, gmail_draft, gmail_send) =
         crate::gmail_integration::gmail_mcp_caps_for_launch(&db, launch);
-    let episodic = crate::episodic_memory::mcp_enabled_for_launch(&db, launch);
-    (gmail_read, gmail_draft, gmail_send, episodic)
+    let episodic_memory = crate::episodic_memory::mcp_enabled_for_launch(&db, launch);
+    let (github_read, github_propose) = crate::github_integration::mcp_caps_for_launch(&db, launch);
+    ToolCaps { gmail_read, gmail_draft, gmail_send, episodic_memory, github_read, github_propose }
 }
 
 /// Handles one parsed JSON-RPC 2.0 message. Returns `None` for notifications (no `id`).
@@ -206,7 +226,13 @@ pub(super) fn handle_message_with_gmail_caps(
     handle_message_with_caps_resolver(
         message,
         tools_enabled,
-        &|| (include_gmail_read, include_gmail_draft, include_gmail_send, true),
+        &|| ToolCaps {
+            gmail_read: include_gmail_read,
+            gmail_draft: include_gmail_draft,
+            gmail_send: include_gmail_send,
+            episodic_memory: true,
+            ..ToolCaps::default()
+        },
         exec,
     )
 }
@@ -214,7 +240,7 @@ pub(super) fn handle_message_with_gmail_caps(
 fn handle_message_with_caps_resolver(
     message: &Value,
     tools_enabled: bool,
-    tool_caps: &dyn Fn() -> (bool, bool, bool, bool),
+    tool_caps: &dyn Fn() -> ToolCaps,
     exec: &dyn Fn(Action) -> Result<String, String>,
 ) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -252,19 +278,7 @@ fn handle_message_with_caps_resolver(
             rpc_result(id, tool_err("SwarmHub MCP tools require an enabled SwarmHub launch.".into()))
         }
         "tools/list" => {
-            let (include_gmail_read, include_gmail_draft, include_gmail_send, include_episodic_memory) =
-                tool_caps();
-            rpc_result(
-                id,
-                json!({
-                    "tools": tool_definitions_for(
-                        include_gmail_read,
-                        include_gmail_draft,
-                        include_gmail_send,
-                        include_episodic_memory,
-                    )
-                }),
-            )
+            rpc_result(id, json!({ "tools": tool_definitions_for(tool_caps()) }))
         }
         "tools/call" => {
             let name = params
@@ -679,12 +693,20 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                         .ok_or_else(|| "Argument `allow_groups` must be a boolean.".to_owned())?,
                 ),
             };
+            let repos = match args.get("repos") {
+                None | Some(Value::Null) => None,
+                Some(names) => Some(
+                    serde_json::from_value(names.clone())
+                        .map_err(|_| "Argument `repos` must be a list of \"owner/name\", or [\"*\"].".to_owned())?,
+                ),
+            };
             cli::Ask::RightsSet {
                 provider: required_str(args, "provider")?.to_owned(),
                 bot: required_str(args, "bot")?.to_owned(),
                 access: required_str(args, "access")?.to_owned(),
                 account: optional_str(args, "account"),
                 allow_groups,
+                repos,
             }
         }
         "bot_settings_show" => cli::Ask::SettingsShow {
@@ -1725,6 +1747,9 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 reply_to: optional_str(args, "reply_to"),
             },
         },
+        "github_list" | "github_read" | "github_propose" => cli::Ask::Github {
+            command: Box::new(crate::github_integration::parse_tool(name, args)?),
+        },
         other => return Err(format!("Unknown SwarmHub tool `{other}`.")),
     };
     Ok(Action::Bot(ask))
@@ -1803,12 +1828,7 @@ fn board_tool_definitions() -> Value {
     ])
 }
 
-fn tool_definitions_for(
-    include_gmail_read: bool,
-    include_gmail_draft: bool,
-    include_gmail_send: bool,
-    include_episodic_memory: bool,
-) -> Value {
+fn tool_definitions_for(caps: ToolCaps) -> Value {
     let todo_reference =
         json!({"oneOf": [{"type": "string", "minLength": 1}, {"type": "integer", "minimum": 1}]});
     let mut tools = json!([
@@ -2202,35 +2222,7 @@ fn tool_definitions_for(
                 "additionalProperties": false
             }
         },
-        {
-            "name": "bot_rights_set",
-            "description": "Main bot only: grant, update, or revoke ('none') a bot's integration access for Gmail, Google Drive, Google Calendar, WhatsApp, Telegram, LINE, or WeChat.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "provider": {
-                        "type": "string",
-                        "enum": ["gmail", "gdrive", "gcal", "whatsapp", "telegram", "line", "wechat", "messenger"],
-                        "description": "Integration provider."
-                    },
-                    "bot": { "type": "string", "description": "Target bot name or id." },
-                    "access": {
-                        "type": "string",
-                        "description": "Access tier: 'none' to revoke, or a valid provider tier (gmail/whatsapp/telegram/line/wechat/messenger: 'read'/'read_only', 'read_draft', 'read_send', 'send_only', etc.; gdrive/gcal: 'read', 'read_write')."
-                    },
-                    "account": {
-                        "type": "string",
-                        "description": "Optional account id, email (or phone/label/@username/@basic_id/handle/CorpID/AppID for WhatsApp/Telegram/LINE/WeChat), or 'all'. May be omitted when only one account is connected; pass a specific account or 'all' when multiple accounts are connected."
-                    },
-                    "allow_groups": {
-                        "type": "boolean",
-                        "description": "WhatsApp, Telegram, LINE, and WeChat only: whether the bot may access group chats."
-                    }
-                },
-                "required": ["provider", "bot", "access"],
-                "additionalProperties": false
-            }
-        },
+        rights_set_definition(),
         {
             "name": "bot_settings_show",
             "description": "Inspect a bot's row settings (name, template, model, instructions, projects, sleeping, messaging, initiative, notifications, fallback), agent settings (autonomy, auto_mode, review_every_tool, document_read_only, context_rotation_tokens, reasoning_effort, helper_reasoning_effort, helper_models, command_reviewer, reviewer_bot_id, session_cap_cents), own/inherited/effective resolved values (including the server's helper policy), and effective policy. Main bot can inspect any bot; non-main bots can only inspect themselves.",
@@ -3070,7 +3062,7 @@ fn tool_definitions_for(
         all.extend(board);
     }
     tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
-    if include_episodic_memory {
+    if caps.episodic_memory {
         tools
             .as_array_mut()
             .unwrap()
@@ -3081,27 +3073,81 @@ fn tool_definitions_for(
     tools.as_array_mut().unwrap().extend(super::dialogs::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::gdrive_integration::tool_definitions());
     tools.as_array_mut().unwrap().extend(crate::gmail_integration::mcp_definitions_for_caps(
-        include_gmail_read,
-        include_gmail_draft,
-        include_gmail_send,
+        caps.gmail_read,
+        caps.gmail_draft,
+        caps.gmail_send,
     ));
     tools.as_array_mut().unwrap().extend(crate::whatsapp_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::telegram_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::line_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::wechat_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::messenger_integration::mcp_definitions());
+    tools.as_array_mut().unwrap().extend(crate::github_integration::mcp_definitions(caps));
     tools
 }
 
 #[cfg(test)]
 fn tool_definitions() -> Value {
-    tool_definitions_for(true, true, true, true)
+    tool_definitions_for(ToolCaps {
+        gmail_read: true,
+        gmail_draft: true,
+        gmail_send: true,
+        episodic_memory: true,
+        ..ToolCaps::default()
+    })
+}
+
+/// Kept out of the main list, whose `json!` is near the crate's macro recursion limit.
+fn rights_set_definition() -> Value {
+    json!({
+        "name": "bot_rights_set",
+        "description": "Main bot only: grant, update, or revoke ('none') a bot's integration access for Gmail, Google Drive, Google Calendar, GitHub, WhatsApp, Telegram, LINE, or WeChat.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "provider": {
+                    "type": "string",
+                    "enum": ["gmail", "gdrive", "gcal", "github", "whatsapp", "telegram", "line", "wechat", "messenger"],
+                    "description": "Integration provider."
+                },
+                "bot": { "type": "string", "description": "Target bot name or id." },
+                "access": {
+                    "type": "string",
+                    "description": "Access tier: 'none' to revoke, or a valid provider tier (gmail/whatsapp/telegram/line/wechat/messenger: 'read'/'read_only', 'read_draft', 'read_send', 'send_only', etc.; gdrive/gcal: 'read', 'read_write'; github: 'read', 'comment', 'write')."
+                },
+                "account": {
+                    "type": "string",
+                    "description": "Optional account id, email, GitHub login (or phone/label/@username/@basic_id/handle/CorpID/AppID for WhatsApp/Telegram/LINE/WeChat), or 'all'. May be omitted when only one account is connected; pass a specific account or 'all' when multiple accounts are connected."
+                },
+                "allow_groups": {
+                    "type": "boolean",
+                    "description": "WhatsApp, Telegram, LINE, and WeChat only: whether the bot may access group chats."
+                },
+                "repos": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "GitHub only: the repositories the bot may use, as 'owner/name', or ['*'] for all the account can use. Required for a bot's first GitHub access; leave out to keep the saved list. An empty list means none."
+                }
+            },
+            "required": ["provider", "bot", "access"],
+            "additionalProperties": false
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn bot_rights_set_takes_github_repositories() {
+        let definition = rights_set_definition();
+        assert_eq!(definition["inputSchema"]["properties"]["repos"]["type"], "array");
+        let choice: crate::github_integration::RepoChoice = serde_json::from_value(json!(["acme/api"])).unwrap();
+        assert_eq!(choice, crate::github_integration::RepoChoice::new(vec!["acme/api".into()]));
+        assert!(serde_json::from_value::<crate::github_integration::RepoChoice>(json!("acme/api")).is_err());
+    }
 
     #[test]
     fn helper_start_leaves_what_the_agent_left_out_to_the_workspace() {
@@ -4521,7 +4567,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let resolver = || {
             calls.fetch_add(1, Ordering::SeqCst);
-            (false, true, true, true)
+            ToolCaps { gmail_draft: true, gmail_send: true, episodic_memory: true, ..ToolCaps::default() }
         };
         let noop = |_: Action| Ok("ok".into());
 
@@ -4687,8 +4733,16 @@ mod tests {
                     };
                     write(&history, |ctx| match ask {
                         cli::Ask::RightsShow { bot } => admin::rights_show(ctx, Some(actor), bot.as_deref()),
-                        cli::Ask::RightsSet { provider, bot, access, account, allow_groups } => {
-                            admin::rights_set(ctx, Some(actor), &provider, &bot, &access, account.as_deref(), allow_groups)
+                        cli::Ask::RightsSet { provider, bot, access, account, allow_groups, repos } => {
+                            let change = admin::RightsChange {
+                                provider: &provider,
+                                bot: &bot,
+                                access: &access,
+                                account: account.as_deref(),
+                                allow_groups,
+                                repos: repos.as_ref(),
+                            };
+                            admin::change_rights(ctx, Some(actor), change)
                         }
                         cli::Ask::SettingsShow { bot } => admin::settings_show(ctx, Some(actor), bot.as_deref(), &[]),
                         cli::Ask::SettingsModels { template } => admin::settings_models(ctx, template.as_deref(), &[]),

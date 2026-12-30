@@ -14,7 +14,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot policy show [BOT]
   swarmhub-herdr bot policy set BOT [--internal-spend-cap USD] [--internal-spend-scope ITEM,...] [--ephemeral-tokens BOOL] [--deploy TARGET,...]
   swarmhub-herdr bot rights show [BOT]        show connected integration accounts and bot grants
-  swarmhub-herdr bot rights set <gmail|gdrive|gcal|whatsapp|telegram|line|wechat|messenger> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]   main bot only: grant, update or revoke ('none') integration access
+  swarmhub-herdr bot rights set <gmail|gdrive|gcal|github|whatsapp|telegram|line|wechat|messenger> BOT ACCESS [--account EMAIL_OR_LOGIN_OR_ID_OR_ALL] [--allow-groups BOOL] [--repos OWNER/NAME,...|all]   main bot only: grant, update or revoke ('none') integration access
   swarmhub-herdr bot settings show [BOT]      show a bot's row settings, agent settings, own/inherited/effective values, helper policy and effective policy
   swarmhub-herdr bot settings models [TEMPLATE]   list valid templates, models, supported effort levels and reviewer bots
   swarmhub-herdr bot settings set BOT [--name NAME] [--template T|inherit] [--model M|inherit] [--instructions TEXT|-] [--projects ID,...|none] [--helper-template T --helper-model M | --helper-template inherit] [--helper-review-template T --helper-review-model M | --helper-review-template inherit] [--command-reviewer off|haiku|sonnet|opus|inherit] [--reviewer-bot BOT|none] [--session-cap-cents N|none] [--autonomy careful|balanced|full|inherit] [--auto-mode BOOL] [--review-every-tool BOOL] [--document-read-only BOOL] [--context-rotation-tokens N|inherit] [--reasoning-effort LEVEL] [--helper-reasoning-effort LEVEL] [--sleeping BOOL] [--takes-messages BOOL] [--may-message BOOL] [--takes-initiative BOOL] [--notifications BOOL] [--fallback BOOL]   patch per-bot settings (main bot only except your own reasoning effort)
@@ -154,6 +154,19 @@ impl TellOptions {
     }
 }
 
+/// `--repos owner/a,owner/b` or `--repos all`. The server checks that each repository exists.
+fn rights_repos(value: &str) -> Result<crate::github_integration::RepoChoice, String> {
+    let names: Vec<String> = if value.trim().eq_ignore_ascii_case("all") {
+        vec!["*".into()]
+    } else {
+        value.split(',').map(|name| name.trim().to_owned()).collect()
+    };
+    if names.iter().any(String::is_empty) {
+        return Err("Use --repos OWNER/NAME,OWNER/NAME or --repos all.".into());
+    }
+    Ok(crate::github_integration::RepoChoice::new(names))
+}
+
 /// What a command asks the workspace.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
@@ -172,6 +185,9 @@ pub(crate) enum Ask {
         account: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allow_groups: Option<bool>,
+        /// GitHub only: `["owner/name", …]`, or `["*"]` for all of them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repos: Option<crate::github_integration::RepoChoice>,
     },
     SettingsShow { bot: Option<String> },
     SettingsModels {
@@ -222,6 +238,7 @@ pub(crate) enum Ask {
     Line { command: crate::line_integration::Command },
     Wechat { command: crate::wechat_integration::Command },
     Messenger { command: crate::messenger_integration::Command },
+    Github { command: Box<crate::github_integration::Command> },
     CompletionInbox { id: Option<String> },
     CompletionAck { id: String },
     Park { command: Box<crate::parks::Command> },
@@ -799,6 +816,7 @@ fn parse(
             ["set", provider, bot, access, flags @ ..] => {
                 let mut account = None;
                 let mut allow_groups = None;
+                let mut repos = None;
                 let mut i = 0;
                 while i < flags.len() {
                     if let Some(value) = flags[i].strip_prefix("--account=") {
@@ -845,6 +863,16 @@ fn parse(
                                 .map_err(|_| "Use true or false for --allow-groups.")?,
                         );
                         i += 2;
+                    } else if flags[i] == "--repos" || flags[i].starts_with("--repos=") {
+                        if repos.is_some() {
+                            return Err("Repeated --repos flag.".into());
+                        }
+                        let (value, used) = match flags[i].strip_prefix("--repos=") {
+                            Some(value) => (value, 1),
+                            None => (*flags.get(i + 1).ok_or("Provide repositories after --repos.")?, 2),
+                        };
+                        repos = Some(rights_repos(value)?);
+                        i += used;
                     } else {
                         return Err(format!("Unknown rights flag: {}.", flags[i]));
                     }
@@ -855,11 +883,12 @@ fn parse(
                     access: (*access).into(),
                     account,
                     allow_groups,
+                    repos,
                 }
             }
             _ => {
                 return Err(
-                    "Use bot rights show [BOT] or bot rights set <gmail|gdrive|gcal|whatsapp|telegram|line|wechat|messenger> BOT ACCESS [--account EMAIL_OR_ID_OR_ALL] [--allow-groups BOOL]."
+                    "Use bot rights show [BOT] or bot rights set <gmail|gdrive|gcal|github|whatsapp|telegram|line|wechat|messenger> BOT ACCESS [--account EMAIL_OR_LOGIN_OR_ID_OR_ALL] [--allow-groups BOOL] [--repos OWNER/NAME,...|all]."
                         .into(),
                 );
             }
@@ -2813,6 +2842,7 @@ mod tests {
                 access: "read_draft".into(),
                 account: Some("work@example.com".into()),
                 allow_groups: None,
+                repos: None,
             }
         );
         assert_eq!(
@@ -2823,6 +2853,7 @@ mod tests {
                 access: "read".into(),
                 account: Some("all".into()),
                 allow_groups: Some(true),
+                repos: None,
             }
         );
         assert_eq!(
@@ -2833,6 +2864,7 @@ mod tests {
                 access: "read_draft".into(),
                 account: Some("tg1".into()),
                 allow_groups: Some(false),
+                repos: None,
             }
         );
         assert_eq!(
@@ -2843,6 +2875,7 @@ mod tests {
                 access: "read_draft".into(),
                 account: Some("ln1".into()),
                 allow_groups: Some(false),
+                repos: None,
             }
         );
         assert_eq!(
@@ -2853,8 +2886,30 @@ mod tests {
                 access: "read_draft".into(),
                 account: Some("wc1".into()),
                 allow_groups: Some(false),
+                repos: None,
             }
         );
+        for (flags, names) in [
+            ("--repos acme/api,acme/web", vec!["acme/api", "acme/web"]),
+            ("--repos=all", vec!["*"]),
+        ] {
+            assert_eq!(
+                ask("bot", &format!("rights set github Shop comment --account octo {flags}")),
+                Ask::RightsSet {
+                    provider: "github".into(),
+                    bot: "Shop".into(),
+                    access: "comment".into(),
+                    account: Some("octo".into()),
+                    allow_groups: None,
+                    repos: Some(crate::github_integration::RepoChoice::new(
+                        names.into_iter().map(str::to_owned).collect(),
+                    )),
+                }
+            );
+        }
+        for flags in ["--repos", "--repos=", "--repos acme/api,", "--repos=all --repos=all"] {
+            assert!(parsed("bot", &format!("rights set github Shop read {flags}")).is_err(), "{flags}");
+        }
         assert!(parsed("bot", "rights set gmail Shop").is_err());
         assert!(parsed("bot", "rights set gmail Shop read --account").is_err());
         assert!(parsed("bot", "rights set gmail Shop read --bogus x").is_err());

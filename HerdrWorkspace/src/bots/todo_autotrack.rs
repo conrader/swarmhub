@@ -1581,7 +1581,7 @@ const UNCOVERED_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms,
                       AND r.id > j.id AND b.after_id < j.id
                       AND coalesce(r.detail, '') NOT IN (
                           'fast_desk', 'quota_choice',
-                          'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
+                          'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft', 'github_draft',
                           'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal', 'Claude Code error'
                       )
                 ) AS pre_steer_reply_at
@@ -1609,7 +1609,7 @@ const UNCOVERED_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms,
                  AND (r.answers_task IS NULL OR r.answers_task >= j.id)
                  AND coalesce(r.detail, '') NOT IN (
                      'fast_desk', 'quota_choice',
-                     'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
+                     'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft', 'github_draft',
                      'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal', 'Claude Code error'
                  )
                  AND NOT EXISTS (
@@ -1645,7 +1645,7 @@ const ENDED_SESSION_STEERS_SQL: &str = "SELECT j.id, j.text, j.at_ms, 0
                      AND trim(coalesce(r.text, '')) != ''
                      AND coalesce(r.detail, '') NOT IN (
                          'fast_desk', 'quota_choice',
-                         'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
+                         'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft', 'github_draft',
                          'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal', 'Claude Code error'
                      )
                      AND coalesce(r.detail, '') NOT IN (?6, ?7)
@@ -1687,7 +1687,7 @@ pub(crate) fn requeued_steer_answered(db: &Connection, task: i64) -> rusqlite::R
                    AND trim(coalesce(r.text, '')) != ''
                    AND coalesce(r.detail, '') NOT IN (
                        'fast_desk', 'quota_choice',
-                       'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft',
+                       'whatsapp_draft', 'telegram_draft', 'line_draft', 'wechat_draft', 'messenger_draft', 'github_draft',
                        'Email draft', 'Memory suggestion', 'Routine proposal', 'Skill proposal', 'Claude Code error'
                    )
                    AND coalesce(r.detail, '') NOT IN (?3, ?4)

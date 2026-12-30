@@ -1458,6 +1458,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_connected_github_accounts_are_reserved_not_every_github_name() {
+        let (_dir, history) = crate::bots::testing::journal(&["Research"]);
+        let vault = Vault::fixture();
+        let owner = registered(&vault, "first", "research-id");
+        let key = crate::github_auth::vault_token_key("0123456789abcdef0123456789abcdef");
+        assert!(crate::vault::valid_name(&key));
+        for name in [key.as_str(), "GitHub Connector other"] {
+            assert!(crate::vault::workload::reserved_name(name), "{name}");
+            let db = history.db().unwrap();
+            assert_eq!(
+                vault.requests.request(&db, &vault, &owner, name, "Label", "Desc", AT).unwrap(),
+                "unavailable"
+            );
+        }
+        for name in ["github read token", "GITHUB_TOKEN", "github connector", "github connectors"] {
+            assert!(!crate::vault::workload::reserved_name(name), "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn every_decision_queues_one_immediate_metadata_only_wake_for_its_owner() {
         for (action, outcome) in [

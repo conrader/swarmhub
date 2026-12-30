@@ -210,6 +210,7 @@ pub(crate) fn rights_show(
     let mut gmail = crate::gmail_integration::list_rights(ctx.db, filter)?;
     let mut gdrive = crate::gdrive_integration::list_rights(ctx.db, filter)?;
     let mut gcal = crate::gcal_integration::list_rights(ctx.db, filter)?;
+    let mut github = crate::github_integration::list_rights(ctx.db, filter)?;
     let mut whatsapp = crate::whatsapp_integration::list_rights(ctx.db, filter)?;
     let mut telegram = crate::telegram_integration::list_rights(ctx.db, filter)?;
     let mut line = crate::line_integration::list_rights(ctx.db, filter)?;
@@ -225,6 +226,7 @@ pub(crate) fn rights_show(
         gmail.retain(has_grants);
         gdrive.retain(has_grants);
         gcal.retain(has_grants);
+        github.retain(has_grants);
         whatsapp.retain(has_grants);
         telegram.retain(has_grants);
         line.retain(has_grants);
@@ -236,6 +238,7 @@ pub(crate) fn rights_show(
         "gmail": gmail,
         "gdrive": gdrive,
         "gcal": gcal,
+        "github": github,
         "whatsapp": whatsapp,
         "telegram": telegram,
         "line": line,
@@ -246,7 +249,18 @@ pub(crate) fn rights_show(
         .expect("rights view serializes")))
 }
 
-/// Grants, updates, or revokes (`"none"`) an integration grant for a bot. Main bot (or operator) only.
+/// One change to a bot's integration access.
+pub(crate) struct RightsChange<'a> {
+    pub provider: &'a str,
+    pub bot: &'a str,
+    pub access: &'a str,
+    pub account: Option<&'a str>,
+    pub allow_groups: Option<bool>,
+    /// GitHub only: the repositories the bot may use. None keeps the saved list.
+    pub repos: Option<&'a crate::github_integration::RepoChoice>,
+}
+
+#[cfg(test)]
 pub(crate) fn rights_set(
     ctx: &Ctx<'_>,
     actor: Option<&Bot>,
@@ -256,16 +270,26 @@ pub(crate) fn rights_set(
     account: Option<&str>,
     allow_groups: Option<bool>,
 ) -> rusqlite::Result<Result<String, String>> {
+    change_rights(ctx, actor, RightsChange { provider, bot, access, account, allow_groups, repos: None })
+}
+
+/// Grants, updates, or revokes (`"none"`) an integration grant for a bot. Main bot (or operator) only.
+pub(crate) fn change_rights(
+    ctx: &Ctx<'_>,
+    actor: Option<&Bot>,
+    change: RightsChange<'_>,
+) -> rusqlite::Result<Result<String, String>> {
+    let RightsChange { provider, bot, access, account, allow_groups, repos } = change;
     if actor.is_some_and(|caller| !caller.main) {
         return Ok(Err(RIGHTS_MAIN_ONLY.into()));
     }
     let provider = provider.trim().to_ascii_lowercase();
     if !matches!(
         provider.as_str(),
-        "gmail" | "gdrive" | "gcal" | "whatsapp" | "telegram" | "line" | "wechat" | "messenger"
+        "gmail" | "gdrive" | "gcal" | "github" | "whatsapp" | "telegram" | "line" | "wechat" | "messenger"
     ) {
         return Ok(Err(
-            "Provider must be one of: gmail, gdrive, gcal, whatsapp, telegram, line, wechat, messenger.".into(),
+            "Provider must be one of: gmail, gdrive, gcal, github, whatsapp, telegram, line, wechat, messenger.".into(),
         ));
     }
     if !matches!(provider.as_str(), "whatsapp" | "telegram" | "line" | "wechat" | "messenger") && allow_groups.is_some() {
@@ -274,11 +298,22 @@ pub(crate) fn rights_set(
                 .into(),
         ));
     }
+    if provider != "github" && repos.is_some() {
+        return Ok(Err("`repos` is only supported for the github provider.".into()));
+    }
     let target = match resolve_bot(ctx.db, bot)? {
         Ok(b) => b,
         Err(err) => return Ok(Err(err)),
     };
     let updated = match provider.as_str() {
+        "github" => crate::github_integration::set_bot_grant(
+            ctx.db,
+            &target.name,
+            access,
+            account,
+            repos,
+            ctx.now,
+        )?,
         "gmail" => {
             crate::gmail_integration::set_bot_grant(ctx.db, &target.name, access, account, ctx.now)?
         }
@@ -344,6 +379,7 @@ pub(crate) fn rights_set(
         .map(|row| {
             let ident = row["email"]
                 .as_str()
+                .or_else(|| row["login"].as_str())
                 .or_else(|| row["username"].as_str())
                 .or_else(|| row["basic_id"].as_str())
                 .or_else(|| row["account_handle"].as_str())

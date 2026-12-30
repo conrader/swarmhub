@@ -19,6 +19,8 @@ pub(crate) fn reserved_name(name: &str) -> bool {
         || prefixed("google_oauth_")
         || prefixed("gmail ")
         || prefixed("google oauth ")
+        // Only connected accounts' own entries: a person may have named an entry of theirs "github …".
+        || prefixed(crate::github_auth::VAULT_PREFIX)
 }
 
 #[cfg(test)]
