@@ -8,12 +8,13 @@
 use crate::history::{self, History, ReplyPublishOutcome};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     collections::BTreeSet,
     ffi::OsStr,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
@@ -71,6 +72,28 @@ pub(crate) fn event_key(
     format!("claude-spool:{:x}", hasher.finalize())
 }
 
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid()` is thread-safe, takes no arguments, and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn validate_spool_dir(dir: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::other(
+            "Claude reply spool path must be a real directory, not a symlink.",
+        ));
+    }
+    #[cfg(unix)]
+    if meta.uid() != current_euid() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::other(
+            "Claude reply spool directory must be owned by the current user with mode 0700.",
+        ));
+    }
+    Ok(())
+}
+
 /// Atomically writes a spool entry (`0600`, write temp file + `fsync` + `rename`) into
 /// `<journal_dir>/claude-reply-spool/<ts>-<pid>-<seq>.json`.
 pub(crate) fn write_entry(journal: &Path, entry: &SpoolEntry) -> io::Result<PathBuf> {
@@ -85,17 +108,15 @@ pub(crate) fn write_entry(journal: &Path, entry: &SpoolEntry) -> io::Result<Path
         ));
     }
     let dir = journal_dir.join(SPOOL_DIR_NAME);
-    match DirBuilder::new().mode(0o700).create(&dir) {
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    match builder.create(&dir) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err),
     }
-    let meta = fs::symlink_metadata(&dir)?;
-    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
-        return Err(io::Error::other(
-            "Claude reply spool directory must be private (mode 0700).",
-        ));
-    }
+    validate_spool_dir(&dir)?;
 
     let payload = serde_json::to_vec(entry).map_err(io::Error::other)?;
     if payload.len() as u64 > MAX_SPOOL_FILE_BYTES {
@@ -111,11 +132,11 @@ pub(crate) fn write_entry(journal: &Path, entry: &SpoolEntry) -> io::Result<Path
     let tmp_path = dir.join(format!(".{ts:016}-{pid}-{seq}.tmp"));
     let final_path = dir.join(format!("{ts:016}-{pid}-{seq}.json"));
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp_path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&tmp_path)?;
     let write_res = (|| -> io::Result<()> {
         file.write_all(&payload)?;
         file.sync_all()?;
@@ -144,8 +165,21 @@ fn is_spool_json_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|s| s.ends_with(".json"))
 }
 
+fn is_stale_tmp(path: &Path, now_sys: SystemTime) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta
+            .modified()
+            .ok()
+            .is_some_and(|modified| now_sys.duration_since(modified).unwrap_or_default() > STALE_TMP_AGE)
+}
+
 /// Fast-path check: returns `false` with zero DB/lock overhead when the spool directory
-/// does not exist or has no pending `.json`/`.tmp` entries.
+/// does not exist or has no pending `.json` entries or stale (>5m) `.tmp` files.
+/// Fresh `.tmp` files are ignored so active hook writes never trigger `spawn_blocking` every tick.
 pub(crate) fn has_entries(journal: &Path) -> bool {
     let Some(dir) = spool_dir(journal) else {
         return false;
@@ -153,13 +187,60 @@ pub(crate) fn has_entries(journal: &Path) -> bool {
     let Ok(rd) = fs::read_dir(&dir) else {
         return false;
     };
+    let now_sys = SystemTime::now();
     for entry in rd.flatten() {
         let name = entry.file_name();
-        if is_spool_json_name(&name) || is_spool_tmp_name(&name) {
+        if is_spool_json_name(&name) {
+            return true;
+        }
+        if is_spool_tmp_name(&name) && is_stale_tmp(&entry.path(), now_sys) {
             return true;
         }
     }
     false
+}
+
+fn claude_transcript_roots(history: &History) -> Vec<PathBuf> {
+    let mut homes = vec![super::claude_config_dir()];
+    if let Ok(reader) = history.reader()
+        && let Ok(mut stmt) =
+            reader.prepare("SELECT cred_dir FROM ai_accounts WHERE program='claude'")
+        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+    {
+        homes.extend(rows.flatten().map(PathBuf::from));
+    }
+    let mut roots = Vec::new();
+    for home in homes {
+        for sub in ["projects", "transcripts"] {
+            if let Ok(canon) = fs::canonicalize(home.join(sub)) {
+                roots.push(canon);
+            }
+        }
+    }
+    #[cfg(test)]
+    if let Ok(canon_tmp) = fs::canonicalize(std::env::temp_dir()) {
+        roots.push(canon_tmp);
+    }
+    roots
+}
+
+fn validate_transcript_path_under(path: &Path, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if meta.uid() != current_euid() {
+        return None;
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    allowed_roots
+        .iter()
+        .any(|root| canonical.starts_with(root))
+        .then_some(canonical)
 }
 
 enum ReadSpool {
@@ -170,13 +251,14 @@ enum ReadSpool {
 }
 
 fn read_spool_entry(path: &Path, now_ms: i64) -> ReadSpool {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = match opts.open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return ReadSpool::Missing,
+        #[cfg(unix)]
         Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::EMLINK)) => {
             return ReadSpool::Invalid("symlink");
         }
@@ -188,6 +270,10 @@ fn read_spool_entry(path: &Path, now_ms: i64) -> ReadSpool {
     };
     if !meta.is_file() {
         return ReadSpool::Invalid("not a regular file");
+    }
+    #[cfg(unix)]
+    if meta.uid() != current_euid() {
+        return ReadSpool::Invalid("wrong owner");
     }
     if meta.len() > MAX_SPOOL_FILE_BYTES {
         return ReadSpool::Invalid("oversized");
@@ -242,12 +328,20 @@ fn remove_spool_file(path: &Path) {
 }
 
 /// Drains up to [`MAX_DRAIN_PER_TICK`] spooled Claude Code replies oldest-first through the
-/// daemon's serialized `History` writer. Returns immediately with zero DB/lock overhead if
-/// the spool directory does not exist or has no `.json` entries.
+/// daemon's serialized `History` writer. Cleans up stale `.tmp` files even when no `.json`
+/// entries exist, and returns immediately with zero DB/lock overhead if there are no `.json` entries.
 pub(crate) fn drain(history: &History) -> usize {
     let Some(dir) = spool_dir(history.file()) else {
         return 0;
     };
+    match validate_spool_dir(&dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return 0,
+        Err(err) => {
+            eprintln!("Claude reply spool directory rejected: {err}");
+            return 0;
+        }
+    }
     let read_dir = match fs::read_dir(&dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return 0,
@@ -266,11 +360,7 @@ pub(crate) fn drain(history: &History) -> usize {
         let name = entry.file_name();
         let path = entry.path();
         if is_spool_tmp_name(&name) {
-            if let Ok(meta) = fs::symlink_metadata(&path)
-                && meta.is_file()
-                && let Ok(modified) = meta.modified()
-                && now_sys.duration_since(modified).unwrap_or_default() > STALE_TMP_AGE
-            {
+            if is_stale_tmp(&path, now_sys) {
                 remove_spool_file(&path);
             }
             continue;
@@ -331,10 +421,7 @@ pub(crate) fn drain(history: &History) -> usize {
             ReplyPublishOutcome::Saved => {
                 remove_spool_file(&path);
                 drained += 1;
-                if let Some(transcript) = entry.transcript_path
-                    && transcript.is_absolute()
-                    && transcript.is_file()
-                {
+                if let Some(transcript) = entry.transcript_path {
                     recover_targets.insert((entry.launch_key, transcript));
                 }
             }
@@ -349,6 +436,7 @@ pub(crate) fn drain(history: &History) -> usize {
                 remove_spool_file(&path);
             }
             ReplyPublishOutcome::TransientError => {
+                // DB-wide busy/lock contention: stop draining for this tick and retry on the next.
                 eprintln!(
                     "Deferring Claude reply spool drain on transient storage error: {label}"
                 );
@@ -357,11 +445,25 @@ pub(crate) fn drain(history: &History) -> usize {
         }
     }
 
-    for (launch_key, transcript) in recover_targets {
-        if let Err(err) =
-            super::claude_missed::recover_on_history(history, &launch_key, &transcript)
-        {
-            eprintln!("Claude reply spool transcript recovery deferred: {err}");
+    if !recover_targets.is_empty() {
+        let allowed_roots = claude_transcript_roots(history);
+        for (launch_key, transcript) in recover_targets {
+            let Some(canonical) = validate_transcript_path_under(&transcript, &allowed_roots)
+            else {
+                eprintln!(
+                    "Skipping Claude reply spool transcript recovery for rejected path: {}",
+                    transcript
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .unwrap_or("transcript")
+                );
+                continue;
+            };
+            if let Err(err) =
+                super::claude_missed::recover_on_history(history, &launch_key, &canonical)
+            {
+                eprintln!("Claude reply spool transcript recovery deferred: {err}");
+            }
         }
     }
 
@@ -429,12 +531,13 @@ mod tests {
     }
 
     #[test]
-    fn spool_write_on_busy_and_trigger_failure_creates_private_valid_json() {
+    fn spool_write_on_busy_creates_private_valid_json_with_and_without_ids() {
         let (tmp, history, key, ..) = fixture();
         let transcript = tmp.path().join("session.jsonl");
         let now_ms = history::now();
 
-        // Case 1: Real SQLite DatabaseBusy (code 5) via an active writer transaction.
+        // Case 1: Real SQLite DatabaseBusy (code 5) via an active IMMEDIATE writer transaction
+        // with session_id and prompt_id present.
         {
             let mut db = history.db().unwrap();
             let writer = db
@@ -456,13 +559,18 @@ mod tests {
         }
 
         let dir = spool_dir(history.file()).unwrap();
-        assert_eq!(fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         let files: Vec<PathBuf> = fs::read_dir(&dir)
             .unwrap()
             .filter_map(Result::ok)
             .map(|e| e.path())
             .collect();
         assert_eq!(files.len(), 1);
+        #[cfg(unix)]
         assert_eq!(
             fs::symlink_metadata(&files[0]).unwrap().permissions().mode() & 0o777,
             0o600
@@ -483,32 +591,26 @@ mod tests {
         assert_eq!(saved.transcript_path, Some(transcript));
         assert_eq!(saved.at_ms, now_ms);
 
-        // Case 2: Fail trigger + SHA-256 fallback event_key when session_id/prompt_id are absent.
+        // Case 2: Real SQLite DatabaseBusy with absent session_id/prompt_id uses SHA-256 fallback key.
         {
-            let conn = history.db().unwrap();
-            conn.execute_batch(
-                "CREATE TRIGGER fail_reply BEFORE INSERT ON journal WHEN NEW.kind='reply'
-                 BEGIN SELECT RAISE(ABORT, 'transient failure'); END;",
+            let mut db = history.db().unwrap();
+            let writer = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let outcome = super::super::publish_claude_stop_reply(
+                history.file(),
+                &key,
+                "Busy fallback without ids",
+                None,
+                None,
+                None,
+                now_ms + 1,
+                Duration::ZERO,
             )
             .unwrap();
+            assert_eq!(outcome, super::super::PublishStopOutcome::Spooled);
+            writer.commit().unwrap();
         }
-        let outcome = super::super::publish_claude_stop_reply(
-            history.file(),
-            &key,
-            "Trigger fallback answer",
-            None,
-            None,
-            None,
-            now_ms + 1,
-            Duration::ZERO,
-        )
-        .unwrap();
-        assert_eq!(outcome, super::super::PublishStopOutcome::Spooled);
-        history
-            .db()
-            .unwrap()
-            .execute_batch("DROP TRIGGER fail_reply")
-            .unwrap();
 
         let mut all_files: Vec<PathBuf> = fs::read_dir(&dir)
             .unwrap()
@@ -517,15 +619,20 @@ mod tests {
             .collect();
         all_files.sort();
         assert_eq!(all_files.len(), 2);
+        #[cfg(unix)]
         assert_eq!(
-            fs::symlink_metadata(&all_files[1]).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&all_files[1])
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
         let second: SpoolEntry = serde_json::from_slice(&fs::read(&all_files[1]).unwrap()).unwrap();
         assert!(second.event_key.starts_with("claude-spool:"));
         assert_eq!(
             second.event_key,
-            event_key(&key, None, None, "Trigger fallback answer", now_ms + 1)
+            event_key(&key, None, None, "Busy fallback without ids", now_ms + 1)
         );
     }
 
@@ -633,23 +740,26 @@ mod tests {
         };
         let spooled = write_entry(history.file(), &entry).unwrap();
 
+        // Simulate genuine DatabaseBusy by holding a BEGIN IMMEDIATE transaction on a second
+        // connection while `history.db()` uses a tiny busy_timeout.
         history
             .db()
             .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER fail_reply BEFORE INSERT ON journal WHEN NEW.kind='reply'
-                 BEGIN SELECT RAISE(ABORT, 'transient failure'); END;",
-            )
+            .busy_timeout(Duration::from_millis(20))
             .unwrap();
-
-        // Transient DB failure must leave the spool file intact.
-        assert_eq!(drain(&history), 0);
-        assert!(spooled.exists());
-
+        {
+            let mut blocker = history::connect(history.file(), Duration::from_millis(20)).unwrap();
+            let writer = blocker
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            assert_eq!(drain(&history), 0);
+            assert!(spooled.exists());
+            writer.commit().unwrap();
+        }
         history
             .db()
             .unwrap()
-            .execute_batch("DROP TRIGGER fail_reply")
+            .busy_timeout(Duration::from_secs(3))
             .unwrap();
 
         // Next tick drains it cleanly.
@@ -668,10 +778,64 @@ mod tests {
     }
 
     #[test]
+    fn daemon_drain_drops_per_entry_permanent_error_and_continues_draining_later_entries() {
+        let (_tmp, history, key, ..) = fixture();
+        let now_ms = history::now();
+        let poisoned = SpoolEntry {
+            launch_key: key.clone(),
+            source: "Claude Code".to_owned(),
+            text: "POISONED".to_owned(),
+            event_key: event_key(&key, Some("sp"), Some("pp1"), "POISONED", now_ms),
+            transcript_path: None,
+            at_ms: now_ms,
+        };
+        let healthy = SpoolEntry {
+            launch_key: key.clone(),
+            source: "Claude Code".to_owned(),
+            text: "Healthy follow-up.".to_owned(),
+            event_key: event_key(&key, Some("sp"), Some("pp2"), "Healthy follow-up.", now_ms + 1),
+            transcript_path: None,
+            at_ms: now_ms + 1,
+        };
+        let poisoned_path = write_entry(history.file(), &poisoned).unwrap();
+        let healthy_path = write_entry(history.file(), &healthy).unwrap();
+
+        // SQLITE_ABORT from a trigger is a permanent error, NOT transient: drain must remove
+        // the poisoned entry and still persist later valid entries in the same tick.
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_poisoned BEFORE INSERT ON journal
+                 WHEN NEW.kind='reply' AND NEW.text='POISONED'
+                 BEGIN SELECT RAISE(ABORT, 'permanent error'); END;",
+            )
+            .unwrap();
+
+        assert_eq!(drain(&history), 1);
+        assert!(!poisoned_path.exists());
+        assert!(!healthy_path.exists());
+
+        let saved: Vec<String> = history
+            .db()
+            .unwrap()
+            .prepare("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id")
+            .unwrap()
+            .query_map([&key], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(saved, vec!["Healthy follow-up.".to_owned()]);
+    }
+
+    #[test]
     fn daemon_drain_cleans_corrupt_oversized_stale_and_unknown_launch_without_crashing() {
         let (_tmp, history, key, ..) = fixture();
         let dir = spool_dir(history.file()).unwrap();
-        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&dir).unwrap();
         let now_ms = history::now();
 
         let tmp_file = dir.join(".0000000000000001-1-0.tmp");
@@ -845,6 +1009,19 @@ mod tests {
             )
             .unwrap();
 
+            // In real Stop hook execution, Turn 2's reply is persisted before `recover` runs.
+            assert_eq!(
+                history::publish_claude_hook_reply(
+                    history.file(),
+                    &key,
+                    "Claude Code",
+                    "Later turn.",
+                    Some("claude:sb:p2:later"),
+                    Duration::from_secs(1),
+                ),
+                ReplyPublishOutcome::Saved
+            );
+
             assert_eq!(
                 super::super::claude_missed::recover(history.file(), &key, &transcript).unwrap(),
                 1
@@ -879,6 +1056,124 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn has_entries_ignores_fresh_tmp_and_drain_cleans_stale_tmp_without_json() {
+        let (_tmp, history, ..) = fixture();
+        let dir = spool_dir(history.file()).unwrap();
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&dir).unwrap();
+
+        let fresh_tmp = dir.join(".0000000000000001-1-0.tmp");
+        fs::write(&fresh_tmp, b"writing").unwrap();
+        assert!(
+            !has_entries(history.file()),
+            "fresh .tmp must not trigger spawn_blocking ticks"
+        );
+        assert_eq!(drain(&history), 0);
+        assert!(fresh_tmp.exists());
+
+        let stale_tmp = dir.join(".0000000000000002-1-0.tmp");
+        fs::write(&stale_tmp, b"abandoned").unwrap();
+        let old = SystemTime::now() - STALE_TMP_AGE - Duration::from_secs(60);
+        File::options()
+            .write(true)
+            .open(&stale_tmp)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        assert!(
+            has_entries(history.file()),
+            "stale .tmp (>5m) must trigger cleanup drain"
+        );
+        assert_eq!(drain(&history), 0);
+        assert!(!stale_tmp.exists(), "stale .tmp must be cleaned even with no .json files");
+        assert!(fresh_tmp.exists());
+        assert!(!has_entries(history.file()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spool_dir_rejects_symlink_and_loose_permissions() {
+        let (tmp, history, key, ..) = fixture();
+        let dir = spool_dir(history.file()).unwrap();
+        let real_target = tmp.path().join("real-target");
+        DirBuilder::new().mode(0o700).create(&real_target).unwrap();
+        std::os::unix::fs::symlink(&real_target, &dir).unwrap();
+
+        let now_ms = history::now();
+        let entry = SpoolEntry {
+            launch_key: key.clone(),
+            source: "Claude Code".to_owned(),
+            text: "Must not write through symlink.".to_owned(),
+            event_key: event_key(&key, Some("s"), Some("p"), "Must not write through symlink.", now_ms),
+            transcript_path: None,
+            at_ms: now_ms,
+        };
+        assert!(write_entry(history.file(), &entry).is_err());
+        assert_eq!(drain(&history), 0);
+
+        fs::remove_file(&dir).unwrap();
+        DirBuilder::new().mode(0o755).create(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(write_entry(history.file(), &entry).is_err());
+        assert_eq!(drain(&history), 0);
+    }
+
+    #[test]
+    fn validate_transcript_path_rejects_symlinks_and_paths_outside_allowed_roots() {
+        let allowed_tmp = tempfile::tempdir().unwrap();
+        let outside_tmp = tempfile::tempdir().unwrap();
+        let allowed_root = fs::canonicalize(allowed_tmp.path()).unwrap();
+
+        let valid_file = allowed_tmp.path().join("session.jsonl");
+        fs::write(&valid_file, b"{}\n").unwrap();
+        let outside_file = outside_tmp.path().join("secret.jsonl");
+        fs::write(&outside_file, b"{}\n").unwrap();
+
+        // Regular file inside allowed root passes.
+        assert_eq!(
+            validate_transcript_path_under(&valid_file, std::slice::from_ref(&allowed_root)),
+            Some(fs::canonicalize(&valid_file).unwrap())
+        );
+
+        // Relative path and path outside allowed roots are rejected.
+        assert_eq!(
+            validate_transcript_path_under(Path::new("session.jsonl"), std::slice::from_ref(&allowed_root)),
+            None
+        );
+        assert_eq!(
+            validate_transcript_path_under(&outside_file, std::slice::from_ref(&allowed_root)),
+            None
+        );
+
+        // Directory is rejected.
+        assert_eq!(
+            validate_transcript_path_under(allowed_tmp.path(), std::slice::from_ref(&allowed_root)),
+            None
+        );
+
+        // Symlink inside allowed root (even pointing to an allowed or outside file) is rejected.
+        #[cfg(unix)]
+        {
+            let link_to_valid = allowed_tmp.path().join("link-in.jsonl");
+            std::os::unix::fs::symlink(&valid_file, &link_to_valid).unwrap();
+            assert_eq!(
+                validate_transcript_path_under(&link_to_valid, std::slice::from_ref(&allowed_root)),
+                None
+            );
+
+            let link_to_outside = allowed_tmp.path().join("link-out.jsonl");
+            std::os::unix::fs::symlink(&outside_file, &link_to_outside).unwrap();
+            assert_eq!(
+                validate_transcript_path_under(&link_to_outside, std::slice::from_ref(&allowed_root)),
+                None
+            );
         }
     }
 }

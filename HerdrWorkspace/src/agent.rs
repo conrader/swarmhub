@@ -1039,11 +1039,35 @@ pub(crate) fn session() -> Result<(PathBuf, String), Box<dyn std::error::Error>>
 }
 
 fn publish(source: &str, text: &str) -> Result<(), Box<dyn std::error::Error>> {
-    publish_keyed(source, text, None)
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    if text.len() > MAX_TEXT {
+        return Err("The reply exceeds 128 KiB and remains available in the agent.".into());
+    }
+    let (path, key) = session()?;
+    if !publish_with_retry(&path, &key, source, text, None, PUBLISH_RETRY_WINDOW)
+        .map_err(|_| "Could not save the agent reply.")?
+    {
+        return Err("This agent launch is no longer registered in the workspace.".into());
+    }
+    Ok(())
 }
 
-/// A second try may start only this early: one try can wait 20 s and the hook ends after `REPLY_HOOK_SECONDS`.
+/// Total retry budget for keyed Stop hook publishes before falling back to the local spool.
+/// Bounded well below `REPLY_HOOK_SECONDS` (30 s) so spooling completes with >20 s headroom.
 const PUBLISH_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
+/// Per-attempt SQLite busy timeout cap for keyed publishes (fits cleanly inside `PUBLISH_RETRY_WINDOW`).
+const PUBLISH_KEYED_ATTEMPT_CAP: std::time::Duration = std::time::Duration::from_secs(4);
+
+const _: () = {
+    assert!(REPLY_HOOK_SECONDS >= 10);
+    assert!(PUBLISH_KEYED_ATTEMPT_CAP.as_secs() <= PUBLISH_RETRY_WINDOW.as_secs());
+    assert!(
+        PUBLISH_RETRY_WINDOW.as_secs() + PUBLISH_KEYED_ATTEMPT_CAP.as_secs()
+            < REPLY_HOOK_SECONDS as u64
+    );
+};
 
 /// Saves a reply with bounded retries when an idempotency `event` key is present.
 fn publish_with_retry_outcome(
@@ -1060,7 +1084,7 @@ fn publish_with_retry_outcome(
         let attempt_wait = if event.is_some() {
             window
                 .saturating_sub(started.elapsed())
-                .min(std::time::Duration::from_secs(4))
+                .min(PUBLISH_KEYED_ATTEMPT_CAP)
         } else {
             std::time::Duration::from_secs(u64::from(REPLY_HOOK_SECONDS).saturating_sub(10))
         };
@@ -1069,7 +1093,12 @@ fn publish_with_retry_outcome(
                 if event.is_some() && started.elapsed() < window =>
             {
                 attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis((100 * attempt).min(1_000)));
+                let remaining = window.saturating_sub(started.elapsed());
+                let sleep_for =
+                    std::time::Duration::from_millis((100 * attempt).min(1_000)).min(remaining);
+                if !sleep_for.is_zero() {
+                    std::thread::sleep(sleep_for);
+                }
             }
             outcome => return outcome,
         }
@@ -1156,22 +1185,6 @@ pub(super) fn publish_claude_stop_reply(
             Err("Could not save the agent reply.".into())
         }
     }
-}
-
-fn publish_keyed(source: &str, text: &str, event: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
-    if text.trim().is_empty() {
-        return Ok(());
-    }
-    if text.len() > MAX_TEXT {
-        return Err("The reply exceeds 128 KiB and remains available in the agent.".into());
-    }
-    let (path, key) = session()?;
-    if !publish_with_retry(&path, &key, source, text, event, PUBLISH_RETRY_WINDOW)
-        .map_err(|_| "Could not save the agent reply.")?
-    {
-        return Err("This agent launch is no longer registered in the workspace.".into());
-    }
-    Ok(())
 }
 
 pub(crate) fn read_input(limit: usize) -> Result<String, Box<dyn std::error::Error>> {
@@ -1543,5 +1556,73 @@ mod status_line_tests {
         assert_eq!(models[2].id, "claude-haiku-4-5-20251001");
         assert!(models[2].supported_efforts.is_empty());
         assert!(models[2].default_effort.is_none());
+    }
+
+    #[test]
+    fn publish_claude_stop_reply_spools_when_journal_is_busy_and_saves_when_unlocked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history = crate::history::History::open_at(&tmp.path().join("db")).unwrap();
+        let (launch, key) = history
+            .start_launch("core", "worker-stop", "Boot", None, r#"{"harness":"Claude Code"}"#, "")
+            .unwrap()
+            .unwrap();
+        let terminal: crate::core::Terminal =
+            serde_json::from_value(json!({"address":"t-stop","state":"live","created_ms":1}))
+                .unwrap();
+        history
+            .finish(launch, crate::history::State::Sent, None, Some(&terminal))
+            .unwrap();
+
+        let now_ms = crate::history::now();
+        assert_eq!(
+            super::publish_claude_stop_reply(
+                history.file(),
+                &key,
+                "   \n\t ",
+                Some("s-empty"),
+                Some("p-empty"),
+                None,
+                now_ms,
+                std::time::Duration::ZERO,
+            )
+            .unwrap(),
+            super::PublishStopOutcome::Empty
+        );
+
+        // Hold an IMMEDIATE write transaction so SQLite returns genuine DatabaseBusy.
+        {
+            let mut db = history.db().unwrap();
+            let writer = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let outcome = super::publish_claude_stop_reply(
+                history.file(),
+                &key,
+                "Spooled reply under contention.",
+                Some("s-busy"),
+                Some("p-busy"),
+                None,
+                now_ms,
+                std::time::Duration::ZERO,
+            )
+            .unwrap();
+            assert_eq!(outcome, super::PublishStopOutcome::Spooled);
+            writer.commit().unwrap();
+        }
+        assert!(super::claude_spool::has_entries(history.file()));
+
+        // Once unlocked, direct publish saves immediately.
+        let saved = super::publish_claude_stop_reply(
+            history.file(),
+            &key,
+            "Direct reply once unlocked.",
+            Some("s-ok"),
+            Some("p-ok"),
+            None,
+            now_ms + 1,
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(saved, super::PublishStopOutcome::Saved);
     }
 }

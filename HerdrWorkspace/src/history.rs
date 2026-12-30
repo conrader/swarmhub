@@ -1985,18 +1985,23 @@ pub(crate) fn is_busy_or_locked(err: &rusqlite::Error) -> bool {
     )
 }
 
-/// Returns `true` for SQLite errors that are transient (or raised by a test
-/// `RAISE(ABORT, ...)` trigger) and should be retried or spooled rather than dropped.
+/// Returns `true` for genuine transient SQLite contention/locking errors that should be
+/// retried or spooled rather than dropped. Never classifies `SQLITE_ABORT`, `SQLITE_READONLY`,
+/// or constraint/trigger failures as transient.
 pub(crate) fn is_transient_sqlite_error(err: &rusqlite::Error) -> bool {
+    if is_busy_or_locked(err) {
+        return true;
+    }
     let Some(sqlite) = err.sqlite_error() else {
         return false;
     };
-    let primary = sqlite.extended_code & 0xFF;
-    // Primary codes: 4=ABORT, 5=BUSY, 6=LOCKED, 7=NOMEM, 8=READONLY,
-    // 9=INTERRUPT, 10=IOERR, 13=FULL, 14=CANTOPEN, 15=PROTOCOL.
-    // Extended code 1811 (19 | (7 << 8)) = SQLITE_CONSTRAINT_TRIGGER.
-    matches!(primary, 4 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 14 | 15)
-        || sqlite.extended_code == (19 | (7 << 8))
+    // Lock-contention extended SQLITE_IOERR_* codes and SQLITE_PROTOCOL (15):
+    // SQLITE_IOERR_UNLOCK (2058), SQLITE_IOERR_RDLOCK (2314), SQLITE_IOERR_BLOCKED (2826),
+    // SQLITE_IOERR_CHECKRESERVEDLOCK (3594), SQLITE_IOERR_LOCK (3850), SQLITE_IOERR_SHMLOCK (5130).
+    matches!(
+        sqlite.extended_code,
+        15 | 2058 | 2314 | 2826 | 3594 | 3850 | 5130
+    )
 }
 
 pub(crate) fn run_queued_write_with_budget<T>(
@@ -2798,6 +2803,10 @@ pub(crate) fn clean_reply_text(text: &str) -> &str {
 /// Hook-side reply publish with caller-controlled busy wait and transient/permanent
 /// error classification so Stop hooks can fall back to durable local spooling before
 /// hitting their execution timeout.
+///
+/// `publish_hook_reply_on` resolves `ON CONFLICT(reply_for, event_key) DO NOTHING` replays
+/// against the existing journal row and returns `saved = true`, so retrying an already-committed
+/// `event_key` returns `ReplyPublishOutcome::Saved` (never `LaunchNotFound`).
 pub(crate) fn publish_claude_hook_reply(
     path: &Path,
     launch_key: &str,
@@ -2839,8 +2848,10 @@ pub(crate) fn publish_claude_hook_reply(
 
 impl History {
     /// Persists a spooled Claude Code reply through the daemon's serialized writer.
-    /// Idempotent across repeated drains (`event_key`) and deduplicates against replies
-    /// already recovered by `claude_missed::recover`.
+    /// Idempotent across repeated drains (`event_key` replays return `Saved`, never
+    /// `LaunchNotFound`) and deduplicates against replies already recovered by
+    /// `claude_missed::recover` for the same turn without swallowing legitimately repeated
+    /// replies (e.g. `"Done."`) for a newer task.
     pub(crate) fn publish_spooled_reply(
         &self,
         launch_key: &str,
@@ -2856,40 +2867,133 @@ impl History {
         let result = (|| -> rusqlite::Result<bool> {
             let snapshot = capture_hook_snapshot(&db, launch_key, source, text, Some(event_key));
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (_, clean_text) = parse_reply_to_tag(text);
-            let recovered_dup: Option<(i64, String, Option<String>, Option<i64>)> = tx
+            let (explicit_ids, clean_text) = parse_reply_to_tag(text);
+            let recovered_dup: Option<(
+                i64,
+                Option<i64>,
+                Option<i64>,
+                String,
+                Option<String>,
+                Option<i64>,
+            )> = tx
                 .query_row(
-                    "SELECT id, core_id, address, created_ms FROM journal
-                     WHERE reply_for = ?1
-                       AND kind = 'reply'
-                       AND event_key LIKE 'claude-recovered:%'
-                       AND trim(text) = trim(?2)
-                       AND at_ms >= ?3 - 60000
-                     ORDER BY id DESC LIMIT 1",
+                    "SELECT r.id,
+                            b.after_id,
+                            coalesce(
+                                r.reply_to_id,
+                                (SELECT MAX(rl.task_id) FROM journal_reply_links rl WHERE rl.reply_id = r.id)
+                            ),
+                            r.core_id,
+                            r.address,
+                            r.created_ms
+                     FROM journal r
+                     LEFT JOIN journal_reply_boundaries b ON b.reply_id = r.id
+                     WHERE r.reply_for = ?1
+                       AND r.kind = 'reply'
+                       AND r.event_key LIKE 'claude-recovered:%'
+                       AND trim(r.text) = trim(?2)
+                       AND r.at_ms >= ?3 - 60000
+                     ORDER BY r.id DESC LIMIT 1",
                     params![launch_key, clean_text, at_ms],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            if let Some((existing_id, core_id, address, created_ms)) = recovered_dup {
-                if !is_non_turn_reply_detail(Some(source)) {
-                    clear_active_task_up_to_on(&tx, launch_key, existing_id)?;
-                    if !clean_text.trim().is_empty()
-                        && !matches!(
-                            source,
-                            crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE
-                        )
-                    {
-                        clear_steer_task_status_up_to_on(
-                            &tx,
-                            &core_id,
-                            address.as_deref(),
-                            created_ms,
-                            existing_id,
-                        )?;
+            if let Some((
+                existing_id,
+                existing_after_id,
+                recovered_task_id,
+                core_id,
+                address,
+                created_ms,
+            )) = recovered_dup
+            {
+                let same_turn = if !explicit_ids.is_empty() {
+                    let mut matched = false;
+                    for &tid in &explicit_ids {
+                        if recovered_task_id == Some(tid)
+                            || tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM journal_reply_links WHERE reply_id = ?1 AND task_id = ?2)",
+                                params![existing_id, tid],
+                                |row| row.get::<_, bool>(0),
+                            )?
+                        {
+                            matched = true;
+                            break;
+                        }
                     }
+                    matched
+                } else {
+                    let bound = recovered_task_id.unwrap_or(0);
+                    let newer_active: bool = tx.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM session_active_task a
+                             JOIN journal t ON t.id = a.task_id
+                             WHERE a.launch_key = ?1
+                               AND a.task_id > ?2
+                               AND t.at_ms <= ?3
+                         )",
+                        params![launch_key, bound, at_ms],
+                        |row| row.get(0),
+                    )?;
+                    let newer_unanswered: bool = if newer_active {
+                        true
+                    } else if let (Some(addr), Some(created)) = (address.as_deref(), created_ms) {
+                        tx.query_row(
+                            "SELECT EXISTS(
+                                 SELECT 1 FROM journal t
+                                 WHERE t.core_id = ?1
+                                   AND t.address = ?2
+                                   AND t.created_ms = ?3
+                                   AND t.kind = 'task'
+                                   AND t.state != 'not_sent'
+                                   AND coalesce(t.detail, '') != 'steer'
+                                   AND coalesce(t.task_origin, 'user') = 'user'
+                                   AND t.id > ?4
+                                   AND t.at_ms <= ?5
+                                   AND NOT EXISTS (SELECT 1 FROM task_reply_receipts tr WHERE tr.task = t.id)
+                                   AND NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = t.id)
+                                   AND NOT EXISTS (SELECT 1 FROM journal rr WHERE rr.answers_task = t.id)
+                             )",
+                            params![core_id, addr, created, bound, at_ms],
+                            |row| row.get(0),
+                        )?
+                    } else {
+                        false
+                    };
+                    !newer_unanswered
+                };
+                if same_turn {
+                    if !is_non_turn_reply_detail(Some(source)) {
+                        let clear_bound = existing_after_id
+                            .map_or(existing_id, |after_id| existing_id.min(after_id));
+                        clear_active_task_up_to_on(&tx, launch_key, clear_bound)?;
+                        if !clean_text.trim().is_empty()
+                            && !matches!(
+                                source,
+                                crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE
+                            )
+                        {
+                            clear_steer_task_status_up_to_on(
+                                &tx,
+                                &core_id,
+                                address.as_deref(),
+                                created_ms,
+                                clear_bound,
+                            )?;
+                        }
+                    }
+                    tx.commit()?;
+                    return Ok(true);
                 }
-                tx.commit()?;
-                return Ok(true);
             }
             let (saved, patch) =
                 publish_hook_reply_on(&tx, launch_key, source, text, Some(event_key), snapshot)?;
@@ -6853,5 +6957,220 @@ mod tests {
             assert!(!has_task_status(&db, s_accepted));
             assert!(has_task_status(&db, s_requested));
         }
+    }
+
+    #[test]
+    fn transient_sqlite_error_rejects_abort_readonly_and_trigger_failures() {
+        let mk = |code: i32| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        assert!(is_transient_sqlite_error(&mk(rusqlite::ffi::SQLITE_BUSY)));
+        assert!(is_transient_sqlite_error(&mk(rusqlite::ffi::SQLITE_LOCKED)));
+        assert!(is_transient_sqlite_error(&mk(15))); // SQLITE_PROTOCOL
+        assert!(is_transient_sqlite_error(&mk(2826))); // SQLITE_IOERR_BLOCKED
+        assert!(is_transient_sqlite_error(&mk(3850))); // SQLITE_IOERR_LOCK
+
+        assert!(!is_transient_sqlite_error(&mk(rusqlite::ffi::SQLITE_ABORT)));
+        assert!(!is_transient_sqlite_error(&mk(rusqlite::ffi::SQLITE_READONLY)));
+        assert!(!is_transient_sqlite_error(&mk(rusqlite::ffi::SQLITE_CONSTRAINT)));
+        assert!(!is_transient_sqlite_error(&mk(19 | (7 << 8)))); // SQLITE_CONSTRAINT_TRIGGER
+        assert!(!is_transient_sqlite_error(&mk(rusqlite::ffi::SQLITE_CORRUPT)));
+        assert!(!is_transient_sqlite_error(&mk(rusqlite::ffi::SQLITE_IOERR)));
+    }
+
+    #[test]
+    fn publish_claude_hook_and_spooled_reply_distinguish_duplicate_event_key_from_missing_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("h.db")).unwrap();
+        let (launch, key) = history
+            .start_launch("core", "worker-dup", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent = test_live_terminal("term-dup", 400, "worker-dup");
+        history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
+
+        let event = "claude:sess-dup:prompt-dup:abc123";
+        assert_eq!(
+            publish_claude_hook_reply(
+                history.file(),
+                &key,
+                "Claude Code",
+                "Committed once.",
+                Some(event),
+                Duration::from_secs(1),
+            ),
+            ReplyPublishOutcome::Saved
+        );
+
+        // Retrying the exact already-committed event_key must return Saved, NEVER LaunchNotFound.
+        assert_eq!(
+            publish_claude_hook_reply(
+                history.file(),
+                &key,
+                "Claude Code",
+                "Committed once.",
+                Some(event),
+                Duration::from_secs(1),
+            ),
+            ReplyPublishOutcome::Saved
+        );
+        assert_eq!(
+            history.publish_spooled_reply(&key, "Claude Code", "Committed once.", event, now()),
+            ReplyPublishOutcome::Saved
+        );
+
+        let count: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM journal WHERE reply_for=?1 AND kind='reply'",
+                [&key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // A genuinely missing launch_key returns LaunchNotFound.
+        let missing = "ffffffffffffffffffffffffffffffff";
+        assert_eq!(
+            publish_claude_hook_reply(
+                history.file(),
+                missing,
+                "Claude Code",
+                "Orphan.",
+                Some("claude:missing:1"),
+                Duration::from_secs(1),
+            ),
+            ReplyPublishOutcome::LaunchNotFound
+        );
+        assert_eq!(
+            history.publish_spooled_reply(
+                missing,
+                "Claude Code",
+                "Orphan.",
+                "claude:missing:2",
+                now(),
+            ),
+            ReplyPublishOutcome::LaunchNotFound
+        );
+    }
+
+    #[test]
+    fn publish_spooled_reply_saves_consecutive_identical_short_replies_for_distinct_tasks_within_60s() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("h.db")).unwrap();
+        let (launch, key) = history
+            .start_launch("core", "worker-done", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent = test_live_terminal("term-done", 401, "worker-done");
+        history.finish(launch, State::Sent, None, Some(&agent)).unwrap();
+
+        let (t1, _) = history
+            .start_task("core", &agent, "First task", None, false, &[])
+            .unwrap();
+        history.finish(t1, State::Sent, None, None).unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE journal SET task_origin='user' WHERE id=?1", [t1])
+            .unwrap();
+
+        // Task 1's "Done." was saved via claude-recovered:% within the last 60s.
+        assert!(
+            publish_recovered_reply_on(
+                &history.db().unwrap(),
+                &key,
+                "Claude Code",
+                "Done.",
+                &format!("claude-recovered:m1:{t1}"),
+                t1,
+            )
+            .unwrap()
+        );
+
+        // Task 2 arrives right away (within 60s) and also gets a spooled "Done." reply.
+        let (t2, _) = history
+            .start_task("core", &agent, "Second task", None, false, &[])
+            .unwrap();
+        history.finish(t2, State::Sent, None, None).unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE journal SET task_origin='user' WHERE id=?1", [t2])
+            .unwrap();
+        history.set_active_task(&key, t2, true).unwrap();
+
+        let spooled_at = now() + 1;
+        assert_eq!(
+            history.publish_spooled_reply(
+                &key,
+                "Claude Code",
+                "Done.",
+                "claude:s:p2:done",
+                spooled_at,
+            ),
+            ReplyPublishOutcome::Saved
+        );
+
+        // Task 3 with an explicit [reply-to:<t3>] tag within 60s is also saved.
+        let (t3, _) = history
+            .start_task("core", &agent, "Third task", None, false, &[])
+            .unwrap();
+        history.finish(t3, State::Sent, None, None).unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE journal SET task_origin='user' WHERE id=?1", [t3])
+            .unwrap();
+        assert_eq!(
+            history.publish_spooled_reply(
+                &key,
+                "Claude Code",
+                &format!("[reply-to:{t3}] Done."),
+                "claude:s:p3:done",
+                spooled_at + 1,
+            ),
+            ReplyPublishOutcome::Saved
+        );
+
+        let rows: Vec<(String, Option<i64>)> = history
+            .db()
+            .unwrap()
+            .prepare("SELECT text, reply_to_id FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id")
+            .unwrap()
+            .query_map([&key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("Done.".to_owned(), Some(t1)),
+                ("Done.".to_owned(), Some(t2)),
+                ("Done.".to_owned(), Some(t3)),
+            ]
+        );
+
+        // Conversely, with no newer unanswered task after t1/t2/t3, a delayed spool duplicate of
+        // the recovered "Done." reply is deduplicated without adding a fourth row.
+        assert_eq!(
+            history.publish_spooled_reply(
+                &key,
+                "Claude Code",
+                "Done.",
+                "claude:s:p1-late-dup:done",
+                spooled_at + 2,
+            ),
+            ReplyPublishOutcome::Saved
+        );
+        let total: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM journal WHERE reply_for=?1 AND kind='reply'",
+                [&key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total, 3);
     }
 }
