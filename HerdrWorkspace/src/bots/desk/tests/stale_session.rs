@@ -1548,7 +1548,9 @@ async fn a_bot_pinned_to_the_holder_does_not_start_in_core_when_its_session_does
     d.w.end_agent(&d.old).await.unwrap();
     let before = d.launches();
 
-    let refused = start(&d.w, &d.bot, None).await.unwrap_err();
+    let Err(refused) = start(&d.w, &d.bot, None).await else {
+        panic!("expected start refusal for strict holder bot");
+    };
     assert!(refused.contains("The structured provider did not start."), "{refused}");
     assert!(d.terminals.lock().unwrap().is_empty(), "nothing was started in Core");
     assert_eq!(d.launches(), before + 1);
