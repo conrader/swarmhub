@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.276`)
+## At a Glance (`v0.8.277`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,12 +76,12 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.276](docs/releases/v0.8.276.md) *(build 308)*
-- Unifies email approvals onto one signed workspace email card across macOS, iOS, and Web with both **Save as draft in Gmail** and **Send** actions, gated cleanly by each connected account's permissions.
-- Recovers automatically when a bot session ends or a structured holder start fails: queued messages and attachments re-queue onto a fresh session (with a 3-start retry cap and 90 s bind timeout), non-strict holder bots fall back to Core automatically with persisted startup diagnostics and holder log paths, and mid-turn structured helper follow-ups queue cleanly instead of appearing stopped.
-- Adds clear hover tooltips across the macOS window explaining host load, live bot and helper counts, usage limits, context windows, sidebar times, and compact action icons in all 12 supported languages.
+### [SwarmHub 0.8.277](docs/releases/v0.8.277.md) *(build 309)*
+- Shows waiting Todos in their own **Waiting** section across macOS and iOS (excluding them from the open badge), asks bots for short actionable titles instead of raw transcripts, and suppresses stale findings from already-shipped review commits.
+- Adds capability-based helper routing (`--kind`), projected quota-load tie-breaking across equally capable models, and a configurable macOS helper-kinds matrix; routes routine choice cards through the main bot before interrupting the person; and delivers `create_bot` approval outcomes and optional `initial_brief` hand-offs automatically.
+- Eliminates multi-minute workspace stalls caused by unindexed `helper_replies` view materialization and full-database `VACUUM INTO` backups (replaced with stepped SQLite backups and faster startup), keeps sent messages as separate chat bubbles, and accurately reflects queued and late-acknowledged turns in chat standing.
 
-[Everything in 0.8.276](docs/releases/v0.8.276.md)
+[Everything in 0.8.277](docs/releases/v0.8.277.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)

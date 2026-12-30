@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.277 (build 309)
+
+Server 0.2.197 · iOS 0.8.277 (build 44).
+
+- Separates **Waiting** Todos from active work across macOS, iOS, `SwarmHubCore`, and `SwarmHubUI` (excluding parked items from open badge counts), encourages short task titles on turn 1 instead of raw chat dumps, and skips obsolete findings from reviews whose branch has already been merged (#todo-7998 Phase 1).
+- Adds capability-based helper routing (`helper start --kind`), projected quota-load tie-breaking across equally strong models, explicit banned-model guards (including `gemini-pro-orchestrator`), optional spillover account slots, and a macOS Settings matrix for helper kinds (#todo-7861, #todo-7926, #todo-8052).
+- Routes routine bot choice cards through the main bot first when enabled (supporting natural-language declensions and plan-approval cards without interrupting the person unnecessarily) and keeps notification policy aligned on macOS (#todo-7841, #todo-7949).
+- Automatically notifies the proposing bot (and delivers optional `initial_brief` hand-offs) as soon as a `create_bot` proposal card is approved or dismissed, with race-safe delivery and accurate 404/422 handling (#todo-8095).
+- Fixes multi-minute workspace freezes on large journals by replacing `LEFT JOIN helper_replies` inside `helper-followups-ready.sql`'s recursive CTE with direct indexed lookups on `journal_reply_boundaries` and `journal_reply_captures`, replaces blocking `VACUUM INTO` upgrade backups with stepped `rusqlite::backup::Backup`, starts serving before slow background work, and displays queued standing instead of a false `Ready` (#todo-8229).
+- Settles late-acknowledged `unconfirmed` messages automatically, suppresses stale failure / false `"waits for you"` indicators while a newer message or late confirmation is in flight, disables mid-turn steering on `agy_acp`/`claude_stream`, and only merges consecutive user messages while the first message is still unsent (#todo-8219, #todo-8305).
+
 ## 0.8.276 (build 308)
 
 Server 0.2.196 · iOS 0.8.276 (build 43).
