@@ -67,7 +67,9 @@ fn spoken(reply: &str) -> String {
     let mut said = String::new();
     for line in reply.lines() {
         let line = line.trim();
-        if line.starts_with("```") {
+        // A line with more backticks after the first ones is a code span ("```a ? b```"), not the start of a block.
+        let fence = line.starts_with("```") && (fenced || !line.trim_start_matches('`').contains('`'));
+        if fence {
             fenced = !fenced;
         } else if !fenced && !line.starts_with('>') {
             // Every second part stands between backticks.
@@ -112,7 +114,9 @@ struct Candidate {
     bot: String,
     agent: String,
     task: i64,
+    /// Also the last change: only untouched Todos are candidates.
     created_ms: i64,
+    detail: Option<String>,
     message: String,
 }
 
@@ -122,7 +126,7 @@ pub(super) fn close_answered(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let db = ctx.db;
     let candidates: Vec<Candidate> = db
         .prepare_cached(
-            "SELECT t.id, t.bot, b.agent_name, j.id, t.created_ms, j.text
+            "SELECT t.id, t.bot, b.agent_name, j.id, t.created_ms, t.detail, j.text
              FROM bots b JOIN bot_todos t ON t.bot = b.id AND t.status = 'in_progress'
              JOIN journal j ON j.id = CAST(substr(t.external_ref, 9) AS INTEGER) AND j.kind = 'task' AND j.state = 'sent'
              WHERE b.removed_ms IS NULL AND t.source = 'bot' AND t.external_ref GLOB 'journal:[0-9]*'
@@ -140,7 +144,8 @@ pub(super) fn close_answered(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
                 agent: r.get(2)?,
                 task: r.get(3)?,
                 created_ms: r.get(4)?,
-                message: r.get(5)?,
+                detail: r.get(5)?,
+                message: r.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -160,17 +165,31 @@ pub(super) fn close_answered(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             "Closed by itself: a short question, answered (reply {reply}), then {} quiet minutes. Open it again if there is more to do.",
             QUIET_MS / 60_000
         );
-        db.execute(
-            "INSERT INTO bot_todo_auto_closures(todo_id, rule, evidence, prev_detail, closed_ms)
-             SELECT id, ?2, ?3, detail, ?4 FROM bot_todos WHERE id = ?1",
-            params![candidate.id, QUICK_QUESTION, evidence, ctx.now],
-        )?;
-        closed += db.execute(
-            "UPDATE bot_todos SET status = 'done', detail = ?2, updated_ms = ?3, completed_ms = ?3 WHERE id = ?1",
-            params![candidate.id, evidence, ctx.now],
-        )?;
+        closed += usize::from(close(db, &candidate, &evidence, ctx.now)?);
     }
     Ok(closed)
+}
+
+/// Closes the Todo and records it, both or neither. Whoever changed the Todo since it was read wins: then nothing is
+/// written.
+fn close(db: &Connection, todo: &Candidate, evidence: &str, now: i64) -> rusqlite::Result<bool> {
+    let closed = todos::atomic(db, || {
+        // The write comes first, so that it takes the lock. `detail` is compared as well, because the undo needs it.
+        let updated = db.execute(
+            "UPDATE bot_todos SET status = 'done', detail = ?2, updated_ms = ?3, completed_ms = ?3
+             WHERE id = ?1 AND status = 'in_progress' AND updated_ms = ?4 AND detail IS ?5",
+            params![todo.id, evidence, now, todo.created_ms, todo.detail],
+        )?;
+        if updated == 1 {
+            db.execute(
+                "INSERT INTO bot_todo_auto_closures(todo_id, rule, evidence, prev_detail, closed_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![todo.id, QUICK_QUESTION, evidence, todo.detail, now],
+            )?;
+        }
+        Ok(Ok(updated == 1))
+    })?;
+    Ok(closed.unwrap_or(false))
 }
 
 /// The last reply, if the message is answered, the chat has been quiet since, and no reply leaves anything open.
@@ -314,6 +333,8 @@ struct Question {
     words: String,
     todos: Vec<i64>,
     since_ms: i64,
+    /// Whether a choice card asks it. The card stays open whatever the Todos wait for.
+    from_card: bool,
 }
 
 /// Whether the words of a wait ask the person for something. A bot says so itself with `on`; this is for waits
@@ -330,7 +351,9 @@ fn asks_person(what: &str) -> bool {
 /// Same words, or the same numbered message or question (`#123`; `#todo-123` is no such number).
 fn same_question(a: &str, b: &str) -> bool {
     let words = |text: &str| todo_autotrack::normalize_short_phrase(text);
-    words(a) == words(b)
+    let (wa, wb) = (words(a), words(b));
+    // Only signs or emoji leave no words, and then nothing says that they mean the same.
+    (!wa.is_empty() && wa == wb)
         || !todo_autotrack::extract_numeric_refs(a).is_disjoint(&todo_autotrack::extract_numeric_refs(b))
 }
 
@@ -342,7 +365,9 @@ fn open_questions(db: &Connection, bot: &str) -> rusqlite::Result<Vec<Question>>
             "SELECT question, posted_ms FROM bot_cards WHERE bot = ?1 AND state = 'open' AND kind = 'choice'
              ORDER BY posted_ms, id",
         )?
-        .query_map([bot], |r| Ok(Question { words: r.get(0)?, todos: Vec::new(), since_ms: r.get(1)? }))?
+        .query_map([bot], |r| {
+            Ok(Question { words: r.get(0)?, todos: Vec::new(), since_ms: r.get(1)?, from_card: true })
+        })?
         .collect::<rusqlite::Result<_>>()?;
     let waits: Vec<(i64, String, i64, Option<String>, bool)> = db
         .prepare_cached(
@@ -359,7 +384,7 @@ fn open_questions(db: &Connection, bot: &str) -> rusqlite::Result<Vec<Question>>
         }
         match found.iter_mut().find(|question| same_question(&question.words, &words)) {
             Some(question) => question.todos.push(id),
-            None => found.push(Question { words, todos: vec![id], since_ms }),
+            None => found.push(Question { words, todos: vec![id], since_ms, from_card: false }),
         }
     }
     found.sort_by_key(|question| (std::cmp::Reverse(question.todos.len()), question.since_ms));
@@ -404,8 +429,9 @@ pub(super) fn refusal(
     if open.iter().any(|question| same_question(&question.words, what)) {
         return Ok(None);
     }
-    // The question this Todo alone waited for until now gives its place to the new one.
-    open.retain(|question| question.todos != [id]);
+    // The question this Todo alone waited for until now gives its place to the new one. A choice card
+    // still needs its answer, so it keeps its place.
+    open.retain(|question| question.from_card || question.todos != [id]);
     if open.len() < OPEN_QUESTIONS_MAX {
         return Ok(None);
     }
@@ -514,6 +540,24 @@ mod tests {
         todos::one(&history.db().unwrap(), "alpha-id", id).unwrap().unwrap()
     }
 
+    /// The Todo as `close_answered` reads it.
+    fn candidate(history: &History, id: i64) -> Candidate {
+        let todo = todo(history, id);
+        Candidate {
+            id,
+            bot: "alpha-id".into(),
+            agent: String::new(),
+            task: 900,
+            created_ms: todo.created_ms,
+            detail: todo.detail,
+            message: ASKED.into(),
+        }
+    }
+
+    fn closures(db: &Connection) -> i64 {
+        db.query_row("SELECT count(*) FROM bot_todo_auto_closures", [], |r| r.get(0)).unwrap()
+    }
+
     #[test]
     fn an_answered_question_closes_after_ten_quiet_minutes_and_can_be_undone_once() {
         let (_dir, history, id) = asked(ASKED, ANSWER);
@@ -547,6 +591,63 @@ mod tests {
         // Code, quotes and links are not questions of the bot.
         let (_dir, history, _) = asked(ASKED, "Port 8443, see https://example.com/?a=1\n> which port?\n```\na ? b\n```");
         assert_eq!(sweep(&history, T0 + 60 * MINUTE), 1);
+    }
+
+    #[test]
+    fn a_code_span_of_three_backticks_does_not_hide_the_rest_of_the_reply() {
+        for reply in [
+            "Port 8443:\n```curl localhost:8443```\nDo you want another one?",
+            "```8443```\nI'll check the other gateway too.",
+        ] {
+            let (_dir, history, _) = asked(ASKED, reply);
+            assert_eq!(sweep(&history, T0 + 60 * MINUTE), 0, "{reply}");
+        }
+        assert!(!asks_back("```a ? b```\nPort 8443."), "the span itself is code");
+        assert!(!asks_back("```sh\na ? b\n```\nPort 8443."));
+        assert!(asks_back("```sh\na\n```\nIs that enough?"), "a block ends at its last fence");
+        assert!(!asks_back("```sh\n```a ? b```\n```"), "only a fence opens a block, but any closes it");
+    }
+
+    #[test]
+    fn a_todo_changed_after_it_was_read_is_not_closed() {
+        for (what, sql) in [
+            ("touched", "UPDATE bot_todos SET updated_ms = updated_ms + 1, detail = 'New facts'"),
+            ("new detail in the same millisecond", "UPDATE bot_todos SET detail = 'New facts'"),
+            ("not in progress", "UPDATE bot_todos SET status = 'queued', detail = 'New facts'"),
+        ] {
+            let (_dir, history, id) = asked(ASKED, ANSWER);
+            let read = candidate(&history, id);
+            let db = history.db().unwrap();
+            db.execute_batch(sql).unwrap();
+            assert!(!close(&db, &read, "evidence", T0 + 20 * MINUTE).unwrap(), "{what}");
+            assert_eq!(closures(&db), 0, "{what}");
+            drop(db);
+            let kept = todo(&history, id);
+            assert!(kept.is_open(), "{what}");
+            assert_eq!(kept.detail.as_deref(), Some("New facts"), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_closure_is_written_with_its_record_or_not_at_all() {
+        let (_dir, history, id) = asked(ASKED, ANSWER);
+        let read = candidate(&history, id);
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "CREATE TEMP TRIGGER stop BEFORE INSERT ON bot_todo_auto_closures BEGIN SELECT RAISE(ABORT, 'stop'); END",
+        )
+        .unwrap();
+        assert!(close(&db, &read, "evidence", T0 + 20 * MINUTE).is_err());
+        let kept = todos::one(&db, "alpha-id", id).unwrap().unwrap();
+        assert!(kept.is_open());
+        assert_eq!(kept.detail, read.detail);
+
+        db.execute_batch("DROP TRIGGER stop").unwrap();
+        assert!(close(&db, &read, "evidence", T0 + 20 * MINUTE).unwrap());
+        let prev: Option<String> = db.query_row("SELECT prev_detail FROM bot_todo_auto_closures", [], |r| r.get(0)).unwrap();
+        assert_eq!(prev.as_deref(), Some("Auto-tracked person message journal:900"));
+        assert!(!close(&db, &read, "evidence", T0 + 21 * MINUTE).unwrap(), "it is closed already");
+        assert_eq!(closures(&db), 1);
     }
 
     #[test]
@@ -654,6 +755,44 @@ mod tests {
         assert!(over.starts_with("6 open questions for the person, the limit is 5.") && over.contains("- Paint the door?"), "{over}");
         assert!(todos::list_text(&db, &alpha).is_ok_and(|list| list.contains(&over)));
         assert_eq!(over_limit(&db, "beta-id").unwrap(), None);
+    }
+
+    #[test]
+    fn a_choice_card_keeps_its_place_when_its_todo_waits_for_something_else() {
+        let (_dir, history) = testing::journal(&["Alpha", "Beta"]);
+        let add = |title: &str| {
+            todos::create(&history.db().unwrap(), "alpha-id", title, "queued", "bot", None, T0).unwrap().unwrap().id
+        };
+        let wait = |id: i64, what: &str| {
+            testing::at(&history, T0, &Settings::default(), |ctx| {
+                todo_waits::wait(ctx, "alpha-id", id, what, "2031-05-09", Some("person"))
+            })
+        };
+        history.db().unwrap().execute(
+            "INSERT INTO bot_cards(bot, launch_key, reply, card, kind, question, posted_ms, state, created_ms)
+             VALUES ('alpha-id', 'k', 1, 0, 'choice', 'Paint the door?', 1, 'open', 1)",
+            [],
+        ).unwrap();
+        let door = add("Door");
+        wait(door, "Paint the door?").unwrap();
+        let rooms: Vec<i64> = (0..4).map(|n| add(&format!("Room {n}"))).collect();
+        for (n, id) in rooms.iter().enumerate() {
+            wait(*id, &format!("the colour of room {n}")).unwrap();
+        }
+        let refused = wait(door, "the shape of the roof").unwrap_err();
+        assert!(refused.contains("already have 5 open questions") && refused.contains("Paint the door?"), "{refused}");
+        // Without a card, the old question of the Todo ends and makes room.
+        wait(rooms[0], "the shape of the roof").unwrap();
+        assert_eq!(open_questions(&history.db().unwrap(), "alpha-id").unwrap().len(), 5);
+    }
+
+    #[test]
+    fn questions_without_words_are_not_the_same_question() {
+        assert!(!same_question("???", "🙂"));
+        assert!(!same_question("???", "???"));
+        assert!(!same_question("", ""));
+        assert!(same_question("The roof?", "the roof"));
+        assert!(same_question("#812", "?? #812"), "a shared number still counts");
     }
 
     #[test]
