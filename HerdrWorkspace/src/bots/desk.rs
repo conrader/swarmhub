@@ -272,7 +272,7 @@ pub(crate) async fn answer(
         Ask::Messenger { command } => {
             crate::messenger_integration::bot_command_async(w, key, command).await
         }
-        Ask::InboxList { .. } | Ask::InboxApprove { .. } | Ask::InboxDismiss { .. } => {
+        Ask::InboxList { .. } | Ask::InboxApprove { .. } | Ask::InboxDismiss { .. } | Ask::InboxEscalate { .. } => {
             super::inbox::handle(w, key, ask).await
         }
         Ask::Park { command } => {
@@ -461,7 +461,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
              WHERE l.launch_key=?1 AND o.bot=?2 AND o.id=?3",
             params![key, bot.id, id], |r| r.get(0),
         ).optional()?.ok_or_else(|| "No such delivery for this launch.".into()),
-        Ask::SessionRenew { .. } | Ask::FinalStatus { .. } | Ask::Steps { .. } | Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } | Ask::Park { .. } | Ask::Job { .. } | Ask::JobReview { .. } | Ask::MemorySearch { .. } | Ask::Gcal { .. } | Ask::Gdrive { .. } | Ask::Whatsapp { .. } | Ask::Telegram { .. } | Ask::Line { .. } | Ask::Wechat { .. } | Ask::Messenger { .. } | Ask::InboxList { .. } | Ask::InboxApprove { .. } | Ask::InboxDismiss { .. } => Err(UNKNOWN_BOT.into()),
+        Ask::SessionRenew { .. } | Ask::FinalStatus { .. } | Ask::Steps { .. } | Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } | Ask::Park { .. } | Ask::Job { .. } | Ask::JobReview { .. } | Ask::MemorySearch { .. } | Ask::Gcal { .. } | Ask::Gdrive { .. } | Ask::Whatsapp { .. } | Ask::Telegram { .. } | Ask::Line { .. } | Ask::Wechat { .. } | Ask::Messenger { .. } | Ask::InboxList { .. } | Ask::InboxApprove { .. } | Ask::InboxDismiss { .. } | Ask::InboxEscalate { .. } => Err(UNKNOWN_BOT.into()),
         Ask::Send { kind, to, text, options } => match rules::Kind::parse(&kind) {
             Some(kind) => {
                 let task = rules::newest_task(ctx.db, key, None)?;

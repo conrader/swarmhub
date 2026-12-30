@@ -255,7 +255,7 @@ pub(crate) fn standing_with_playbooks(
         note.push_str(&format!("\n- When the person directly asks you to create a bot, create it immediately via MCP `bot_create` or `{cmd} bot create NAME --instructions TEXT` (no separate approval card), unless your instructions say to confirm first."));
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
         note.push_str(&format!("\n- Bot admin: settings (`bot_settings_show`/`bot_settings_models`/`bot_settings_set` or `{cmd} bot settings show|models|set ...`), idle renew (`bot_session_renew` / `{cmd} bot renew BOT`), integration rights for Gmail/Drive/Calendar/WhatsApp/Telegram/LINE/WeChat (`bot_rights_show`/`bot_rights_set` / `{cmd} bot rights show|set ...`)."));
-        note.push_str(&format!("\n- Pending SwarmHub Inbox items (drafts, proposals, open bot cards): MCP `inbox_list`/`inbox_approve`/`inbox_dismiss` or `{cmd} bot inbox list|approve|dismiss ...`."));
+        note.push_str(&format!("\n- Inbox (drafts, proposals, cards, Vault requests): MCP `inbox_list`/`inbox_approve`/`inbox_dismiss`/`inbox_escalate` or `{cmd} bot inbox ...`."));
         note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals and peer messages. Direct person chats still work. `bot_list` marks sleepers.");
         if !full {
             note.push_str("\n- Hard brake (overrides Full/autonomy even with initiative off): unasked/peer actions that deploy, delete, spend, disclose secrets or send outside SwarmHub require the person's yes & tool gates.");

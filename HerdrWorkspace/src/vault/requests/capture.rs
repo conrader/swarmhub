@@ -118,6 +118,8 @@ impl Desk {
             expires: at + CAPTURE_MS,
             grant: Grant::Captured(proposal),
             made: Some(Made { by: order.maker.id.clone(), host: host.into() }),
+            main_until: None,
+            refused_before: false,
         });
         Ok(true)
     }

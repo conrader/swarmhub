@@ -18,7 +18,7 @@ use ring::{
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -27,11 +27,13 @@ mod local;
 mod output;
 mod proposal;
 mod purchase;
+mod review;
 pub(crate) use purchase::{Order, Purchase};
+pub(crate) use review::{NEEDS_SESSION, Verdict, is_request_kind};
 use proposal::Proposal;
 #[cfg(test)]
 pub(super) use output::run_workload;
-pub(crate) use local::{SESSION_ENV, USAGE, cli, listen};
+pub(crate) use local::{SESSION_ENV, USAGE, cli, decide_request, listen};
 
 // Waiting for a person grants no authority. Keep hidden values short-lived
 // independently of the time allowed to answer a metadata-only request.
@@ -45,7 +47,7 @@ pub(crate) const NOTE: &str = r#"[SwarmHub notes — Vault]
 When the person shares a credential, password, passcode, PIN or API key in chat or asks you to remember one, you MUST immediately do both, even if you have the value in context:
 1. With a hidden chat reference run "$SWARMHUB_PUBLISHER" vault propose --name NAME --from-chat REF. Otherwise (also if expired) run "$SWARMHUB_PUBLISHER" vault request --name NAME --label LABEL --description DESCRIPTION. Ask the person to save or approve in Vault. For an existing name with a new value ask them to replace it in Vault. Never ask for secrets in chat.
 2. Use playbook_upsert for a bot-local service checklist (slug vault-<lowercase-key-with-hyphens>) with only the Vault key name (e.g. REVOLUT_PASSCODE), service trigger and access steps. Use REF only with --from-chat. Keep values and hints out of playbooks, notes, files, chat, logs, commands and tool arguments. Never pipe a chat literal. Reserve --stdin for trusted non-logging producers.
-An unavailable status means no current approval for this name. It does not mean the session expired. Report pending, denied or unavailable honestly. Never claim saved until confirmed. Saving a proposal grants no access. For use, request access, check vault status --name NAME and only when approved use vault exec --name NAME -- COMMAND.
+An unavailable status means no current approval for this name. It does not mean the session expired. Report pending, denied or unavailable honestly. Never claim saved until confirmed. Saving a proposal grants no access. For use, request access, check vault status --name NAME and only when approved use vault exec --name NAME -- COMMAND. The main bot decides on most requests for saved keys and the person on the rest. You are woken with the result.
 When the person wants a key or token that a website issues, do not hand them steps to make and copy it. If you hold the browser, make it yourself with browser_vault_capture. Otherwise ask the bot that holds the browser to make it with browser_vault_capture, name NAME and for_bot your name. The server reads the key and no bot sees it. The person gets one card that saves it and lets that bot use it. You are woken with the result."#;
 
 #[derive(Serialize, Clone)]
@@ -117,6 +119,10 @@ struct Record {
     expires: i64,
     grant: Grant,
     made: Option<capture::Made>,
+    /// The main bot may decide first until then (`review`); the person's list leaves the request out meanwhile.
+    main_until: Option<i64>,
+    /// The person refused this bot the same name before, so only they can allow it (`Desk::refused`).
+    refused_before: bool,
 }
 
 type SessionRequests = HashMap<(String, String), Record>;
@@ -129,6 +135,9 @@ pub(super) struct Desk {
     records: Arc<Mutex<SessionRequests>>,
     staged: Arc<Mutex<proposal::Staged>>,
     purchases: Arc<Mutex<Vec<purchase::Record>>>,
+    /// Bots and names (lowercase) the person denied or revoked, until they allow them again or the bridge restarts.
+    /// The main bot must not turn the person's no into a yes. Locked after `records`.
+    refused: Arc<Mutex<HashSet<(String, String)>>>,
 }
 
 fn clear_for_grant(records: &mut SessionRequests, owner: Option<&str>, name: &str) {
@@ -201,6 +210,7 @@ impl Desk {
             records: Arc::default(),
             staged: Arc::default(),
             purchases: Arc::default(),
+            refused: Arc::default(),
         }
     }
 
@@ -248,7 +258,7 @@ impl Desk {
         records.retain(|_, record| record.expires > at || matches!(record.grant, Grant::Captured(_)));
         let mut pending: Vec<_> = records
             .values()
-            .filter(|record| record.expires > at
+            .filter(|record| record.expires > at && !record.with_main(at)
                 && matches!(record.grant, Grant::Pending(_) | Grant::Proposal(_) | Grant::Captured(_)))
             .collect();
         pending.sort_unstable_by(|a, b| (a.expires, &a.request.id).cmp(&(b.expires, &b.request.id)));
@@ -258,6 +268,7 @@ impl Desk {
         Ok(pending)
     }
 
+    #[cfg(test)]
     fn request(
         &self,
         db: &Connection,
@@ -271,9 +282,21 @@ impl Desk {
         self.enqueue(db, vault, session, name, label, description, None, at)
     }
 
+    /// A request that goes straight to the person.
+    #[cfg(test)]
     fn enqueue(
         &self, db: &Connection, vault: &Vault, session: &Session, name: &str,
         label: &str, description: &str, proposal: Option<Proposal>, at: i64,
+    ) -> Result<&'static str, StoreError> {
+        self.submit(db, vault, session, name, label, description, proposal, false, at)
+    }
+
+    /// Adds a request, or finds the one that waits. With `main_first` a new one goes to the main bot when that may
+    /// decide it (`review::route`), under the same lock, so that the person is not asked in between.
+    #[allow(clippy::too_many_arguments)]
+    fn submit(
+        &self, db: &Connection, vault: &Vault, session: &Session, name: &str,
+        label: &str, description: &str, proposal: Option<Proposal>, main_first: bool, at: i64,
     ) -> Result<&'static str, StoreError> {
         if !local::env_name(name) {
             return Ok("unavailable");
@@ -315,27 +338,34 @@ impl Desk {
             _ => None,
         };
         let id = random_id()?;
-        records.insert(
-            key,
-            Record {
-                request: Request {
-                    id,
-                    bot: owner.as_ref().map_or_else(|| session.bot.clone(), |bot| bot.name.clone()),
-                    name: name.into(),
-                    label: label.into(),
-                    description: description.into(),
-                    needs_value: proposal.is_none() && entry.is_none(),
-                    proposal: proposal.is_some(),
-                    can_allow_permanently: proposal.is_none() && owner.is_some(),
-                    capture: None,
-                    purchase: None,
-                },
-                owner: owner.map(|bot| bot.id),
-                expires: at + if proposal.is_some() { PROPOSAL_MS } else { PENDING_MS },
-                grant: proposal.map_or(Grant::Pending(entry), |p| Grant::Proposal(Box::new(p))),
-                made: None,
+        let mut record = Record {
+            request: Request {
+                id,
+                bot: owner.as_ref().map_or_else(|| session.bot.clone(), |bot| bot.name.clone()),
+                name: name.into(),
+                label: label.into(),
+                description: description.into(),
+                needs_value: proposal.is_none() && entry.is_none(),
+                proposal: proposal.is_some(),
+                can_allow_permanently: proposal.is_none() && owner.is_some(),
+                capture: None,
+                purchase: None,
             },
-        );
+            owner: owner.map(|bot| bot.id),
+            expires: at + if proposal.is_some() { PROPOSAL_MS } else { PENDING_MS },
+            grant: proposal.map_or(Grant::Pending(entry), |p| Grant::Proposal(Box::new(p))),
+            made: None,
+            main_until: None,
+            refused_before: false,
+        };
+        if let Some(bot) = &record.owner {
+            let refused = self.refused.lock().map_err(|_| StoreError)?;
+            record.refused_before = refused.contains(&(bot.clone(), name.to_ascii_lowercase()));
+        }
+        if main_first {
+            review::route(db, &mut record, at);
+        }
+        records.insert(key, record);
         Ok("pending")
     }
 
@@ -369,7 +399,20 @@ impl Desk {
         tx.commit().map_err(StoreError::from)?;
         // A hidden grant may have allowed a new temporary approval.
         clear_for_grant(&mut records, Some(&bot), &name);
+        self.person_said(Some(&bot), &name, false);
         Ok(())
+    }
+
+    /// Remembers the person's latest answer for a bot and a name.
+    fn person_said(&self, bot: Option<&str>, name: &str, yes: bool) {
+        let Some(bot) = bot else { return };
+        let mut refused = self.refused.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pair = (bot.to_owned(), name.to_ascii_lowercase());
+        if yes {
+            refused.remove(&pair);
+        } else {
+            refused.insert(pair);
+        }
     }
 
     fn resolve(
@@ -381,20 +424,39 @@ impl Desk {
         value: Option<String>,
         at: i64,
     ) -> Result<String, ApiError> {
-        if let Some(name) = self.resolve_purchase(db, vault, id, &action, value.is_some(), at)? {
+        self.resolve_by(db, vault, id, action, value, at, None)
+    }
+
+    /// Without `by` the person decides. The main bot never reaches a purchase or a captured key here, and `by` checks
+    /// everything else it wants to allow under the lock that also holds the request.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_by(
+        &self,
+        db: &mut Connection,
+        vault: &Vault,
+        id: &str,
+        action: Action,
+        value: Option<String>,
+        at: i64,
+        by: Option<&review::ByMain<'_>>,
+    ) -> Result<String, ApiError> {
+        if by.is_none() && let Some(name) = self.resolve_purchase(db, vault, id, &action, value.is_some(), at)? {
             return Ok(name);
         }
         let mut records = self.records.lock().map_err(|_| StoreError)?;
         let captured = records.iter()
             .find(|(_, record)| record.request.id == id && record.expires > at && matches!(record.grant, Grant::Captured(_)))
             .map(|(key, _)| key.clone());
-        if let Some(key) = captured {
+        if by.is_none() && let Some(key) = captured {
             return Self::resolve_capture(&mut records, &key, db, vault, &action, value, at);
         }
         let record = records
             .values_mut()
             .find(|record| record.request.id == id && record.expires > at)
             .ok_or(STALE)?;
+        if let Some(by) = by {
+            by.may(record, &action)?;
+        }
         match (&record.grant, &action) {
             (Grant::Proposal(_), Action::AcceptProposal | Action::Cancel) if value.is_none() => {}
             (Grant::Pending(_), Action::AcceptProposal) => return Err(STALE),
@@ -420,11 +482,18 @@ impl Desk {
                 wake(&tx, bot, id, &name, &action, at)?;
             }
         }
+        if let Some(by) = by {
+            let verdict = if matches!(action, Action::Cancel) { Verdict::Dismiss } else { Verdict::Approve };
+            by.record(&tx, record, verdict, at)?;
+        }
         let limits = match action {
             Action::Cancel if value.is_none() => {
                 tx.commit().map_err(StoreError::from)?;
                 record.grant = Grant::Cancelled;
                 record.expires = at + ONCE_MS;
+                if by.is_none() {
+                    self.person_said(owner, &name, false);
+                }
                 return Ok(name);
             }
             Action::Cancel => return Err(Failure::Input("Choose the requested Vault action.").into()),
@@ -473,6 +542,9 @@ impl Desk {
             None
         };
         tx.commit().map_err(StoreError::from)?;
+        if by.is_none() {
+            self.person_said(owner, &name, true);
+        }
         if let Some(sealed) = sealed {
             sealed.commit();
         }
@@ -599,6 +671,11 @@ fn wake(db: &Connection, bot: &str, id: &str, name: &str, action: &Action, at: i
 }
 
 impl Record {
+    /// Whether the main bot still has its time to decide before the person is asked.
+    fn with_main(&self, at: i64) -> bool {
+        self.main_until.is_some_and(|until| until > at)
+    }
+
     fn status(&self, db: &Connection, name: &str, at: i64) -> Result<&'static str, StoreError> {
         if self.expires <= at || self.request.name != name {
             return Ok("unavailable");
