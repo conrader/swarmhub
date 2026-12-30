@@ -54,9 +54,9 @@ JSONL
 
 Replay a run with `"$app" --agent-qa /tmp/swarmhub-replay < /path/to/run/replay.jsonl`. For one finding, pipe the first lines of the replay through its recorded step number. Compare the new state and screenshots to the original. Invalid commands return an error event and count separately from failed checks. Agent-reported suggestions alone leave the exit code at zero.
 
-## README screenshots on mini-m4
+## README screenshots on a desktop Mac
 
-The screens in the README and the guide come from the app, with sample content only. On mini-m4, in a logged-in desktop session and from the repository root:
+The screens in the README and the guide come from the app, with sample content only. On a Mac with a logged-in desktop session and from the repository root:
 
 ```sh
 SWARMHUB_BUILD_CONFIGURATION=debug ./scripts/build.sh

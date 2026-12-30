@@ -146,7 +146,7 @@ The app draws these itself (`AgentApp --render-setup`) with sample content: no r
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/workspace.png">
-    <img src="docs/screenshots/light/workspace.png" alt="The SwarmHub window: Jarvis over the list of bots with three helpers and a background script under it, and its chat." width="880">
+    <img src="docs/screenshots/light/workspace.png" alt="The SwarmHub window: Jarvis over the list of bots with two active helpers and a background script under it, and its chat showing the completed helper." width="880">
   </picture>
   <br><sub>One window: who works, what runs under each bot, and the chat.</sub>
 </p>
