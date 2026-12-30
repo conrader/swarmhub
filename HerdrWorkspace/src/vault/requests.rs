@@ -116,13 +116,12 @@ enum Grant {
 struct Record {
     owner: Option<String>,
     request: Request,
+    created: i64,
     expires: i64,
     grant: Grant,
     made: Option<capture::Made>,
     /// The main bot may decide first until then (`review`); the person's list leaves the request out meanwhile.
     main_until: Option<i64>,
-    /// The person refused this bot the same name before, so only they can allow it (`Desk::refused`).
-    refused_before: bool,
 }
 
 type SessionRequests = HashMap<(String, String), Record>;
@@ -352,18 +351,15 @@ impl Desk {
                 purchase: None,
             },
             owner: owner.map(|bot| bot.id),
+            created: at,
             expires: at + if proposal.is_some() { PROPOSAL_MS } else { PENDING_MS },
             grant: proposal.map_or(Grant::Pending(entry), |p| Grant::Proposal(Box::new(p))),
             made: None,
             main_until: None,
-            refused_before: false,
         };
-        if let Some(bot) = &record.owner {
-            let refused = self.refused.lock().map_err(|_| StoreError)?;
-            record.refused_before = refused.contains(&(bot.clone(), name.to_ascii_lowercase()));
-        }
         if main_first {
-            review::route(db, &mut record, at);
+            let refused = self.was_refused(&record)?;
+            review::route(db, &mut record, refused, at);
         }
         records.insert(key, record);
         Ok("pending")
@@ -399,7 +395,7 @@ impl Desk {
         tx.commit().map_err(StoreError::from)?;
         // A hidden grant may have allowed a new temporary approval.
         clear_for_grant(&mut records, Some(&bot), &name);
-        self.person_said(Some(&bot), &name, false);
+        self.person_refused(&mut records, Some(&bot), &name);
         Ok(())
     }
 
@@ -413,6 +409,27 @@ impl Desk {
         } else {
             refused.insert(pair);
         }
+    }
+
+    /// The person's no also ends the main bot's time for the same bot's open requests from other launches.
+    fn person_refused(&self, records: &mut SessionRequests, bot: Option<&str>, name: &str) {
+        self.person_said(bot, name, false);
+        if bot.is_none() {
+            return;
+        }
+        for record in records.values_mut() {
+            if record.owner.as_deref() == bot && record.request.name.eq_ignore_ascii_case(name) {
+                record.main_until = None;
+            }
+        }
+    }
+
+    /// Whether the person's latest answer for this bot and name was no, so that only they can allow it. Asked anew
+    /// for every decision: the answer may be newer than the request.
+    fn was_refused(&self, record: &Record) -> Result<bool, StoreError> {
+        let Some(bot) = &record.owner else { return Ok(false) };
+        let refused = self.refused.lock().map_err(|_| StoreError)?;
+        Ok(refused.contains(&(bot.clone(), record.request.name.to_ascii_lowercase())))
     }
 
     fn resolve(
@@ -455,7 +472,7 @@ impl Desk {
             .find(|record| record.request.id == id && record.expires > at)
             .ok_or(STALE)?;
         if let Some(by) = by {
-            by.may(record, &action)?;
+            by.may(record, &action, self.was_refused(record)?)?;
         }
         match (&record.grant, &action) {
             (Grant::Proposal(_), Action::AcceptProposal | Action::Cancel) if value.is_none() => {}
@@ -492,7 +509,7 @@ impl Desk {
                 record.grant = Grant::Cancelled;
                 record.expires = at + ONCE_MS;
                 if by.is_none() {
-                    self.person_said(owner, &name, false);
+                    self.person_refused(&mut records, owner, &name);
                 }
                 return Ok(name);
             }

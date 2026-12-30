@@ -2097,7 +2097,7 @@ fn tool_definitions_for(
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 720,
-                        "description": "Optional recency window in hours for pending email drafts (default 48, clamped 1..=720; pass 0 to disable cutoff)."
+                        "description": "Optional recency window in hours for pending email drafts and Vault items (default 48, clamped 1..=720; pass 0 to disable cutoff)."
                     },
                     "bot": {
                         "type": "string",

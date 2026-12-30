@@ -240,6 +240,87 @@ fn the_persons_no_is_not_turned_into_a_yes() {
 }
 
 #[test]
+fn the_persons_no_also_covers_an_open_request_of_another_launch() {
+    let (_dir, history, vault) = setup();
+    let (jarvis, shop, other) = (session(&vault, "Jarvis"), session(&vault, "Shop"), session(&vault, "Other"));
+    let token = vault.bot_session("launch-Shop-2", "Shop", Some(&id_of("Shop"))).unwrap();
+    let second = vault.requests.authenticate(&token).unwrap();
+    let desk = &vault.requests;
+    let mut db = history.db().unwrap();
+    ask(&vault, &db, &shop, NAME, AT);
+    let late = AT + MAIN_MS;
+    let open = ask(&vault, &db, &second, NAME, late - 1);
+    let others = ask(&vault, &db, &other, NAME, late - 1);
+    let can_approve = |number: i64| {
+        let listed = vault.inbox("jarvis-id", None, late).unwrap().0;
+        listed.iter().find(|item| item["id"] == json!(number)).unwrap()["can_approve"].clone()
+    };
+    assert_eq!(can_approve(open), json!(true));
+
+    let shown = desk.list(late).unwrap();
+    assert_eq!(shown.len(), 1, "the main bot still has its time for the other two");
+    desk.resolve(&mut db, &vault, &shown[0].id, Action::Cancel, None, late).unwrap();
+
+    let shown = desk.list(late).unwrap();
+    assert_eq!(shown.len(), 1, "the person is asked about the second launch at once");
+    assert_eq!(number(&shown[0].id), Some(open));
+    assert_eq!(can_approve(open), json!(false));
+    assert_eq!(decide(&vault, &mut db, &jarvis, Verdict::Approve, open, late).unwrap_err(), REFUSED);
+    assert_eq!(desk.status(&db, &vault, &second, NAME, late).unwrap(), "pending");
+    assert!(audits(&db, "inbox_approve").is_empty());
+
+    // The no was for Shop only.
+    assert_eq!(can_approve(others), json!(true));
+    decide(&vault, &mut db, &jarvis, Verdict::Approve, others, late).unwrap();
+
+    // After the person's yes to Shop the main bot may decide again.
+    desk.resolve(&mut db, &vault, &shown[0].id, Action::Save, None, late).unwrap();
+    let again = ask(&vault, &db, &shop, NAME, late + ONCE_MS);
+    decide(&vault, &mut db, &jarvis, Verdict::Approve, again, late + ONCE_MS).unwrap();
+}
+
+#[test]
+fn a_revoked_grant_leaves_no_request_of_any_launch_to_the_main_bot() {
+    let (_dir, history, vault) = setup();
+    let (jarvis, shop) = (session(&vault, "Jarvis"), session(&vault, "Shop"));
+    let desk = &vault.requests;
+    let mut db = history.db().unwrap();
+    let open = ask(&vault, &db, &shop, NAME, AT);
+    let tx = db.transaction().unwrap();
+    let entry = super::super::saved(&tx, NAME).unwrap().unwrap();
+    let proof = grants::create(&tx, &vault, "shop-id", "Shop", &entry).unwrap();
+    tx.commit().unwrap();
+    proof.commit();
+    let grant = grants::list(&db, &vault).unwrap().pop().unwrap();
+    desk.revoke(&mut db, &vault, &grant.id).unwrap();
+
+    assert_eq!(decide(&vault, &mut db, &jarvis, Verdict::Approve, open, AT).unwrap_err(), GONE);
+    let again = ask(&vault, &db, &shop, NAME, AT);
+    assert_eq!(decide(&vault, &mut db, &jarvis, Verdict::Approve, again, AT).unwrap_err(), REFUSED);
+}
+
+#[test]
+fn a_failed_escalation_changes_nothing_and_can_be_repeated() {
+    let (_dir, history, vault) = setup();
+    let (jarvis, shop) = (session(&vault, "Jarvis"), session(&vault, "Shop"));
+    let desk = &vault.requests;
+    let mut db = history.db().unwrap();
+    let number = ask(&vault, &db, &shop, NAME, AT);
+    db.execute_batch(
+        "CREATE TEMP TRIGGER no_audit BEFORE INSERT ON bot_history WHEN NEW.code='inbox_escalate'
+         BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+    ).unwrap();
+    assert!(decide(&vault, &mut db, &jarvis, Verdict::Escalate, number, AT).is_err());
+    assert!(desk.list(AT).unwrap().is_empty(), "the main bot still has its time");
+    assert_eq!(vault.inbox("jarvis-id", None, AT).unwrap().0[0]["with_person"], json!(false));
+
+    db.execute_batch("DROP TRIGGER no_audit;").unwrap();
+    decide(&vault, &mut db, &jarvis, Verdict::Escalate, number, AT).unwrap();
+    assert_eq!(audits(&db, "inbox_escalate").len(), 1);
+    assert_eq!(desk.list(AT).unwrap().len(), 1);
+}
+
+#[test]
 fn a_proposal_is_saved_without_access_and_never_shows_its_value() {
     let (_dir, history, vault) = setup();
     let (jarvis, shop) = (session(&vault, "Jarvis"), session(&vault, "Shop"));

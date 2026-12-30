@@ -92,8 +92,8 @@ fn about_money(text: &str) -> bool {
         .any(|word| WORDS.contains(&word) || PARTS.iter().any(|part| word.contains(part)))
 }
 
-/// Why the main bot cannot say yes to this request; `None` when it may.
-fn person_only(record: &Record, main: &str) -> Option<&'static str> {
+/// Why the main bot cannot say yes to this request; `None` when it may. `refused` comes from `Desk::was_refused`.
+fn person_only(record: &Record, main: &str, refused: bool) -> Option<&'static str> {
     let request = &record.request;
     if request.purchase.is_some() {
         return Some(CARD);
@@ -103,7 +103,7 @@ fn person_only(record: &Record, main: &str) -> Option<&'static str> {
         Some(owner) if owner == main => return Some(OWN),
         Some(_) => {}
     }
-    if record.refused_before {
+    if refused {
         return Some(REFUSED);
     }
     if [&request.name, &request.label, &request.description].into_iter().any(|text| about_money(text)) {
@@ -159,14 +159,14 @@ fn note(record: &Record, number: i64, minutes: i64) -> String {
 
 /// Puts a new request before the main bot. While `Record::main_until` lies ahead, the person's list leaves it out.
 /// Whatever goes wrong here leaves the request with the person.
-pub(super) fn route(db: &Connection, record: &mut Record, at: i64) {
+pub(super) fn route(db: &Connection, record: &mut Record, refused: bool, at: i64) {
     let Ok(Some(main)) = bots::main_bot(db) else { return };
     let Some(number) = number(&record.request.id) else { return };
     if main.sleeping || !main.takes_initiative {
         return;
     }
     // It cannot enter a missing value, so the person is asked at once. But it may know that nobody needs it.
-    let missing = match person_only(record, &main.id) {
+    let missing = match person_only(record, &main.id, refused) {
         None => false,
         Some(NO_VALUE) => true,
         Some(_) => return,
@@ -191,13 +191,13 @@ pub(super) struct ByMain<'a> {
 }
 
 impl ByMain<'_> {
-    pub(super) fn may(&self, record: &Record, action: &Action) -> Result<(), ApiError> {
-        let refused = match action {
-            Action::AllowRepeated | Action::AcceptProposal => person_only(record, &self.main.id),
+    pub(super) fn may(&self, record: &Record, action: &Action, refused: bool) -> Result<(), ApiError> {
+        let why = match action {
+            Action::AllowRepeated | Action::AcceptProposal => person_only(record, &self.main.id, refused),
             Action::Cancel if matches!(record.grant, Grant::Pending(_) | Grant::Proposal(_)) => None,
             _ => Some(PERSON),
         };
-        refused.map_or(Ok(()), |why| Err(ApiError::Conflict(why)))
+        why.map_or(Ok(()), |why| Err(ApiError::Conflict(why)))
     }
 
     /// The person can read in the main bot's history what it decided, about which key and for whom.
@@ -260,8 +260,10 @@ impl Desk {
             .find(|record| record.request.id == id && record.expires > at)
             .filter(|record| matches!(record.grant, Grant::Pending(_) | Grant::Proposal(_)))
             .ok_or(STALE)?;
-        if record.main_until.take().is_some_and(|until| until > at) {
+        if record.with_main(at) {
             by.record(db, record, Verdict::Escalate, at)?;
+            // Only now: a failed call must leave everything as it was.
+            record.main_until = None;
         }
         Ok(())
     }
@@ -308,9 +310,9 @@ impl Vault {
             .filter(|record| bot.is_none_or(|bot| record.owner.as_deref() == Some(bot)))
             .collect();
         open.sort_unstable_by(|a, b| (a.expires, &a.request.id).cmp(&(b.expires, &b.request.id)));
-        let shown = |record: &Record| {
-            let why = person_only(record, main);
-            json!({
+        let shown = |record: &Record| -> Result<Value, StoreError> {
+            let why = person_only(record, main, self.requests.was_refused(record)?);
+            Ok(json!({
                 "id": number(&record.request.id),
                 "bot_id": record.owner,
                 "bot_name": said(&record.request.bot),
@@ -322,20 +324,20 @@ impl Vault {
                 "person_only": why,
                 "with_person": !record.with_main(at),
                 "person_asked_ms": record.main_until,
+                "created_ms": record.created,
                 "expires_ms": record.expires,
-            })
+            }))
         };
         let (proposals, requests): (Vec<&Record>, Vec<&Record>) =
             open.into_iter().partition(|record| matches!(record.grant, Grant::Proposal(_)));
-        Ok((requests.into_iter().map(shown).collect(), proposals.into_iter().map(shown).collect()))
+        Ok((requests.into_iter().map(shown).collect::<Result<_, _>>()?, proposals.into_iter().map(shown).collect::<Result<_, _>>()?))
     }
 }
 
 #[cfg(test)]
 impl Vault {
     /// A new request for a saved secret, as `vault request` makes it; its Inbox number.
-    pub(crate) fn request_for_test(&self, history: &crate::history::History, bot: &str, launch: &str, name: &str) -> i64 {
-        let at = crate::history::now();
+    pub(crate) fn request_for_test(&self, history: &crate::history::History, bot: &str, launch: &str, name: &str, at: i64) -> i64 {
         let token = self.bot_session(launch, bot, Some(&bots::testing::id_of(bot))).unwrap();
         let session = self.requests.authenticate(&token).unwrap();
         let db = history.db().unwrap();

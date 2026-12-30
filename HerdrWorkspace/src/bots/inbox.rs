@@ -151,7 +151,7 @@ pub(crate) async fn handle_with_gmail_api(
                 .map_err(|_| STORAGE_ERR.to_owned())??;
             let mut body = list_inbox(&db, bot.as_deref(), max_age_hours, at_ms)
                 .map_err(|_| STORAGE_ERR.to_owned())??;
-            add_vault_requests(&mut body, w.vault.as_ref(), &actor, at_ms)
+            add_vault_requests(&mut body, w.vault.as_ref(), &actor, max_age_hours, at_ms)
                 .map_err(|_| STORAGE_ERR.to_owned())?;
             Ok(serde_json::to_string_pretty(&body).expect("inbox_list serializes"))
         }
@@ -200,19 +200,25 @@ pub(crate) async fn handle_with_gmail_api(
     }
 }
 
-/// Adds the open Vault requests to `list_inbox`'s answer, with the same bot filter. They live in the bridge's memory
-/// and have names and texts only.
+/// Adds the open Vault requests to `list_inbox`'s answer, with the same bot filter and the same age limit as for
+/// email drafts. They live in the bridge's memory and have names and texts only.
 fn add_vault_requests(
     body: &mut Value,
     vault: Option<&vault::Vault>,
     actor: &Bot,
+    max_age_hours: Option<u64>,
     at_ms: i64,
 ) -> Result<(), crate::history::StoreError> {
     let bot = body["bot"]["id"].as_str().map(str::to_owned);
-    let (requests, proposals) = match vault {
+    let (mut requests, mut proposals) = match vault {
         Some(vault) => vault.inbox(&actor.id, bot.as_deref(), at_ms)?,
         None => (Vec::new(), Vec::new()),
     };
+    if let Some(cutoff) = email_drafts::pending_cutoff_ms(max_age_hours, at_ms) {
+        let recent = |item: &Value| item["created_ms"].as_i64().is_some_and(|created| created >= cutoff);
+        requests.retain(recent);
+        proposals.retain(recent);
+    }
     let total = body["counts"]["total"].as_u64().unwrap_or(0) + (requests.len() + proposals.len()) as u64;
     body["counts"]["total"] = json!(total);
     body["counts"]["vault_requests"] = json!(requests.len());
@@ -1396,7 +1402,7 @@ mod tests {
         let worker_key = seed_launch(&history, "Shop", "shop-launch-1");
         let store = Vault::fixture();
         store.put_connector(&history, "REPORTS_TOKEN", SECRET.into()).unwrap();
-        let id = store.request_for_test(&history, "Shop", &worker_key, "REPORTS_TOKEN");
+        let id = store.request_for_test(&history, "Shop", &worker_key, "REPORTS_TOKEN", now());
         let w = test_workspace(scratch.path(), history.clone(), Some(store));
 
         let list = |bot: Option<&str>| Ask::InboxList { max_age_hours: None, bot: bot.map(str::to_owned) };
@@ -1434,6 +1440,37 @@ mod tests {
         assert_eq!(count_inbox_audits(&history), 0);
         let after: Value = serde_json::from_str(&handle(&w, &main_key, list(None)).await.unwrap()).unwrap();
         assert_eq!(after["counts"]["vault_requests"], 1, "it still waits");
+    }
+
+    #[tokio::test]
+    async fn vault_requests_older_than_the_age_limit_are_left_out() {
+        const HOUR: i64 = 60 * 60 * 1000;
+        let (scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let main_key = seed_launch(&history, "Jarvis", "main-launch-1");
+        let worker_key = seed_launch(&history, "Shop", "shop-launch-1");
+        let store = Vault::fixture();
+        for name in ["OLD_TOKEN", "NEW_TOKEN"] {
+            store.put_connector(&history, name, "synthetic-credential-4f9aQ7zL".into()).unwrap();
+        }
+        // Requests wait for four hours, so both are still open.
+        store.request_for_test(&history, "Shop", &worker_key, "OLD_TOKEN", now() - 2 * HOUR);
+        store.request_for_test(&history, "Shop", &worker_key, "NEW_TOKEN", now());
+        let w = test_workspace(scratch.path(), history, Some(store));
+
+        for (max_age_hours, names) in [
+            (Some(1), vec!["NEW_TOKEN"]),
+            (Some(3), vec!["OLD_TOKEN", "NEW_TOKEN"]),
+            (Some(0), vec!["OLD_TOKEN", "NEW_TOKEN"]),
+            (None, vec!["OLD_TOKEN", "NEW_TOKEN"]),
+        ] {
+            let raw = handle(&w, &main_key, Ask::InboxList { max_age_hours, bot: None }).await.unwrap();
+            let body: Value = serde_json::from_str(&raw).unwrap();
+            let listed: Vec<&str> =
+                body["vault_requests"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap()).collect();
+            assert_eq!(listed, names, "{max_age_hours:?}");
+            assert_eq!(body["counts"]["vault_requests"], names.len(), "{max_age_hours:?}");
+            assert_eq!(body["counts"]["total"], names.len(), "{max_age_hours:?}");
+        }
     }
 
     fn count_inbox_audits(history: &History) -> i64 {
