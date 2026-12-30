@@ -2521,6 +2521,7 @@ pub(crate) fn migrate(
     metadata.execute_batch(include_str!("migrate-dialogs.sql"))?;
     metadata.execute_batch(include_str!("migrate-trigger-refusals.sql"))?;
     metadata.execute_batch(include_str!("migrate-quiet-turns.sql"))?;
+    metadata.execute_batch(include_str!("migrate-text-questions.sql"))?;
     metadata.execute_batch(include_str!("migrate-background-commands.sql"))?;
     let summarised: bool = metadata.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('background_commands') WHERE name = 'summary')",
