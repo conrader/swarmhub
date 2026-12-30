@@ -2090,7 +2090,7 @@ mod tests {
         assert_eq!(drafts[0]["body"], "Body for Beta");
         assert_eq!(
             drafts[0]["gmail_accounts"],
-            json!([{"id": "acc_send", "email": "ops@example.com", "label": "Ops"}])
+            json!([{"id": "acc_send", "email": "ops@example.com", "label": "Ops", "can_send": true, "can_draft": true}])
         );
 
         assert_eq!(drafts[1]["message"], m1);
@@ -2168,7 +2168,7 @@ mod tests {
         );
         assert_eq!(
             suggestion["gmail_accounts"],
-            json!([{"id": "acc_send", "email": "ops@example.com", "label": "Ops"}])
+            json!([{"id": "acc_send", "email": "ops@example.com", "label": "Ops", "can_send": true, "can_draft": true}])
         );
 
         // Verify mock Gmail transport received exactly 1 message with edited contents
