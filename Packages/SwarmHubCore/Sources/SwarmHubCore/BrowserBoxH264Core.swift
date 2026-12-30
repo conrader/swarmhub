@@ -1003,6 +1003,7 @@ public struct BrowserBoxH264Fallback: Equatable, Sendable {
     /// The longest wait for the first picture, whatever keeps arriving.
     public static let defaultFirstFrameLimit: Duration = .seconds(20)
     public static let defaultPingInterval: Duration = .seconds(20)
+    nonisolated static let firstFrameTimeoutReason = "Timed out waiting for first H.264 keyframe."
     public nonisolated static let conflictMessage = "Another device currently has control."
 
     private nonisolated static let sharedSession: URLSession = {
@@ -1045,6 +1046,8 @@ public struct BrowserBoxH264Fallback: Equatable, Sendable {
     private var receiveTask: Task<Void, Never>?
     private var sendTask: Task<Void, Never>?
     private var firstFrameTimerTask: Task<Void, Never>?
+    /// When `firstFrameTimerTask` fires.
+    private var firstFrameTimerEnd: ContinuousClock.Instant?
     /// When the wait for the first picture ends for good; set when it begins, cleared while paused.
     private var firstFrameDeadline: ContinuousClock.Instant?
     /// The server sent something on this connection.
@@ -1312,18 +1315,25 @@ public struct BrowserBoxH264Fallback: Equatable, Sendable {
     }
 
     private func armFirstFrameTimer(generation: UInt64) {
-        firstFrameTimerTask?.cancel()
-        firstFrameTimerTask = nil
         guard socket != nil, !hasReceivedFirstFrame, !isPaused, self.generation == generation else { return }
         let now = ContinuousClock.now
         let deadline = firstFrameDeadline ?? now.advanced(by: firstFrameLimit)
         firstFrameDeadline = deadline
+        // Each message arms the timer again: a new task at every one might never get to run.
+        if now >= deadline {
+            triggerFallback(generation: generation, reason: Self.firstFrameTimeoutReason)
+            return
+        }
         let silence = streamAnswered ? min(firstFrameTimeout, encoderStartTimeout) : firstFrameTimeout
         let end = min(now.advanced(by: silence), deadline)
+        // Already waiting for the limit, which does not move.
+        if firstFrameTimerTask != nil, end == deadline, firstFrameTimerEnd == deadline { return }
+        firstFrameTimerTask?.cancel()
+        firstFrameTimerEnd = end
         firstFrameTimerTask = Task { [weak self] in
             try? await Task.sleep(until: end, clock: .continuous)
             guard !Task.isCancelled, let self, self.generation == generation, !self.hasReceivedFirstFrame, !self.isPaused else { return }
-            self.triggerFallback(generation: generation, reason: "Timed out waiting for first H.264 keyframe.")
+            self.triggerFallback(generation: generation, reason: Self.firstFrameTimeoutReason)
         }
     }
 

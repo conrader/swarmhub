@@ -333,6 +333,37 @@ struct BrowserBoxCoreTests {
         #expect(fallback != nil)
     }
 
+    @MainActor @Test func framesWithoutAKeyframeCannotOutrunTheLimit() async throws {
+        let client = BrowserBoxH264Client()
+        let socket = StreamMockSocket()
+        client.makeSocket = { _ in socket }
+        // The silence ends before the limit at first, and after it later on: both ways to arm the timer.
+        client.firstFrameTimeout = .seconds(1)
+        client.encoderStartTimeout = .seconds(1)
+        client.firstFrameLimit = .milliseconds(1500)
+        var fallback: String?
+        var picture = false
+        client.onFallbackRequired = { fallback = $0 }
+        client.onFirstFrame = { _, _, _ in picture = true }
+
+        let base = try #require(URL(string: "http://127.0.0.1:49152"))
+        let start = ContinuousClock.now
+        client.connect(path: testTicket, control: false, connection: base)
+        // The stream never goes quiet, so only the limit can end the wait.
+        while fallback == nil, ContinuousClock.now - start < .seconds(10) {
+            for pts in 0..<5 {
+                socket.push(.videoAU(.init(
+                    ptsMicros: UInt64(pts), flags: 0x00, width: 1280, height: 800, annexB: annexB4([validPSlice])
+                )))
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(fallback == BrowserBoxH264Client.firstFrameTimeoutReason)
+        #expect(ContinuousClock.now - start >= .milliseconds(1500))
+        #expect(!picture)
+        client.disconnect()
+    }
+
     @Test func h264ComesBackAfterASlowStart() {
         let start = Date(timeIntervalSince1970: 1_000_000)
         let first = BrowserBoxH264Fallback.firstPause

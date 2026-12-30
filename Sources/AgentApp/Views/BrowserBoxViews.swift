@@ -342,19 +342,14 @@ final class BrowserBoxWebView: WKWebView {
             // Every open, fallback and disconnect counts the session up.
             guard !Task.isCancelled, let self, self.h264SessionID == session, self.transport == .vnc,
                   case .opening = self.link else { return }
-            if self.ready {
-                self.streamID = nil
-                self.pending = nil
-                self.runJS("window.swarmBox && window.swarmBox.disconnect()")
-            } else {
-                self.resetPage()
-            }
+            if !self.ready { self.resetPage() }
             self.failed("The screen did not answer in time.")
         }
     }
 
-    private func handleH264Fallback(control: Bool, reason: String) {
+    private func handleH264Fallback(control: Bool, reason: String, decoderFailed: Bool = false) {
         guard transport == .h264 else { return }
+        h264DecoderFailed = decoderFailed
         h264SessionID &+= 1
         h264SessionActive = false
         h264Client?.disconnect()
@@ -389,20 +384,18 @@ final class BrowserBoxWebView: WKWebView {
     private func handleNativeRecovery(sessionID: UInt64) {
         guard h264SessionActive, h264SessionID == sessionID, transport == .h264 else { return }
         consecutiveDecodeFailures = 0
-        h264DecoderFailed = false
     }
 
     private func handleNativeDecodeIssue(isFailure: Bool, sessionID: UInt64) {
         guard h264SessionActive, h264SessionID == sessionID, transport == .h264, link != .idle else { return }
         if isFailure {
             consecutiveDecodeFailures += 1
-            h264DecoderFailed = true
             if case .opening = link {
-                handleH264Fallback(control: currentControl, reason: "Hardware H.264 decoder failed.")
+                handleH264Fallback(control: currentControl, reason: "Hardware H.264 decoder failed.", decoderFailed: true)
                 return
             }
             if consecutiveDecodeFailures >= 3 {
-                handleH264Fallback(control: currentControl, reason: "Repeated H.264 decode failures.")
+                handleH264Fallback(control: currentControl, reason: "Repeated H.264 decode failures.", decoderFailed: true)
                 return
             }
         }
@@ -491,8 +484,17 @@ final class BrowserBoxWebView: WKWebView {
         h264Client?.sendKey(down: down, keysym: keysym)
     }
 
+    /// Ends the screen with a reason. A VNC attempt that a retry kept alive (`opening`) ends too: its late events must
+    /// not replace the reason.
     func failed(_ message: String) {
         awaitingTicket = false
+        vncOpenTimer?.cancel()
+        vncOpenTimer = nil
+        streamID = nil
+        pending = nil
+        if ready, _webView != nil || evaluateJS != nil {
+            runJS("window.swarmBox && window.swarmBox.disconnect()")
+        }
         link = .ended(message)
     }
 

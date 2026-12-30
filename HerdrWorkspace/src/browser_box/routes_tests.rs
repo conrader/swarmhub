@@ -239,7 +239,7 @@ async fn opening_a_screen_does_not_wait_for_the_journal_writer() {
     });
     locked.recv().unwrap();
     assert!(crate::browser_box::known(&r.w, &r.bot).is_ok());
-    let _ = present(r.bot.as_str());
+    assert_eq!(present(r.bot.as_str()), Ok(()));
     let _ = done.send(());
     assert!(thread.join().unwrap(), "opening a screen waited for the journal writer");
 }

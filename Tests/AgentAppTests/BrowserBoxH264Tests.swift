@@ -857,6 +857,24 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     viewer.disconnect()
 }
 
+@MainActor @Test func aFailedRetryIsNotReplacedByTheOldVNCScreen() throws {
+    _ = NSApplication.shared
+    let late: [[String: Any]] = [
+        ["event": "connect", "control": false], ["event": "disconnect"], ["event": "error", "detail": "late"],
+    ]
+    for event in late {
+        let (viewer, attempt) = try openingVNCViewer(control: false)
+        var scripts: [String] = []
+        viewer.evaluateJS = { scripts.append($0) }
+        viewer.opening(control: false)
+        viewer.failed("No ticket.")
+        #expect(scripts.contains { $0.contains("swarmBox.disconnect()") })
+        viewer.received(event.merging(["attempt": attempt]) { $1 })
+        #expect(viewer.link == .ended("No ticket."))
+        viewer.disconnect()
+    }
+}
+
 // MARK: - 6. Reparenting BrowserBoxNativeView Without Reconnecting or 0×0 Crashes
 
 @MainActor @Test func reparentingNativeViewAcrossContainersDoesNotReconnectOrCrashOnZeroBounds() throws {
@@ -1171,6 +1189,8 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     }
     nativeView.handleDecodeFailureNotification() // Duplicate notification for same failed frame
     #expect(viewer.consecutiveDecodeFailures == 1)
+    // One bad frame is not a broken decoder: a later network fallback must not turn H.264 off for good.
+    #expect(!viewer.h264DecoderFailed)
     #expect(viewer.transport == .h264)
 
     // Recovery keyframe enqueues cleanly -> resets consecutiveDecodeFailures back to 0!
