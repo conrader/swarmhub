@@ -97,6 +97,7 @@ pub(crate) fn init_startup(
     let (epoch, fenced) = attempts::init_epoch(&mut db, at)?;
     let mut report = attempts::reconcile(&mut db, at)?;
     report.fenced = fenced;
+    report.settled = settle_acknowledged(&mut db)?;
     Ok((epoch, report))
 }
 
@@ -106,7 +107,51 @@ pub(crate) fn reconcile_once(
     at: i64,
 ) -> rusqlite::Result<attempts::ReconcileReport> {
     let mut db = crate::history::connection(history.file())?;
-    attempts::reconcile(&mut db, at)
+    let mut report = attempts::reconcile(&mut db, at)?;
+    report.settled = settle_acknowledged(&mut db)?;
+    if report.settled > 0 {
+        history.notify_changed();
+    }
+    Ok(report)
+}
+
+/// Corrects messages that the journal still calls `unconfirmed` although their attempt was acknowledged later.
+/// A busy provider can take longer than the caller waits (`structured::CALL_TIMEOUT`). The wrapper then records the
+/// acceptance on the attempt alone, after the caller has given the message up (#todo-8305). Only an acknowledged
+/// attempt counts, so nothing is sent again. The messages typed in the same prompt follow their first one.
+fn settle_acknowledged(db: &mut rusqlite::Connection) -> rusqlite::Result<usize> {
+    const LATE: &str = "SELECT s.task FROM dispatch_attempts a
+         JOIN dispatch_sections s ON s.logical_delivery=a.logical_delivery
+         JOIN journal j ON j.id=s.task
+         WHERE a.phase='acknowledged' AND j.kind='task' AND j.state='unconfirmed'";
+    // Most passes find nothing, and those take no write lock.
+    if !db.query_row(&format!("SELECT EXISTS({LATE})"), [], |r| r.get::<_, bool>(0))? {
+        return Ok(0);
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let tasks: Vec<i64> = tx
+        .prepare(&format!(
+            "WITH late(task) AS ({LATE})
+             SELECT task FROM late
+             UNION SELECT m.task FROM person_turn_members m JOIN late ON m.lead=late.task"
+        ))?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut settled = 0;
+    for task in tasks {
+        settled += tx.execute(
+            "UPDATE journal SET state='sent',detail=CASE WHEN detail='steer' THEN detail END
+             WHERE id=?1 AND kind='task' AND state='unconfirmed'",
+            [task],
+        )?;
+        tx.execute(
+            "UPDATE person_pending SET state='delivered' WHERE task=?1 AND state='failed'
+             AND EXISTS(SELECT 1 FROM journal WHERE id=?1 AND state='sent')",
+            [task],
+        )?;
+    }
+    tx.commit()?;
+    Ok(settled)
 }
 
 pub(crate) fn status_snapshot(db: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
@@ -531,6 +576,110 @@ mod tests {
                 .phase,
             "acknowledged"
         );
+    }
+
+    /// #todo-8305: the agent took a message 73 s after it was handed over; the caller had given up after 20 s.
+    #[test]
+    fn a_late_acceptance_settles_the_unconfirmed_message_and_leaves_the_queue_alone() {
+        use attempts::{Change, Evidence, EvidenceKind};
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let db = history.db().unwrap();
+        let message = |state: &str, queue: &str, detail: Option<&str>| -> i64 {
+            let task = db
+                .query_row(
+                    "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,detail,at_ms,task_origin)
+                     VALUES('core','h1',10,'bot','task',?1,'text',?2,1,'user') RETURNING id",
+                    rusqlite::params![state, detail],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,state,created_at_ms,bot_message)
+                 VALUES('b','core','h1',10,?1,'',?2,1,1)",
+                rusqlite::params![task, queue],
+            )
+            .unwrap();
+            task
+        };
+        let card = message("unconfirmed", "failed", Some("Timed out before delivery to the bot could be confirmed."));
+        let rider = message("unconfirmed", "failed", None);
+        let lost = message("unconfirmed", "failed", None);
+        let followup = message("pending", "pending", Some("Waiting for the current task to finish."));
+        db.execute("INSERT INTO person_turn_members(task,lead) VALUES(?1,?1),(?2,?1)", [card, rider]).unwrap();
+        drop(db);
+        let rows = |task: i64| -> (String, Option<String>, String) {
+            history
+                .db()
+                .unwrap()
+                .query_row(
+                    "SELECT j.state,j.detail,p.state FROM journal j JOIN person_pending p ON p.task=j.id WHERE j.id=?1",
+                    [task],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap()
+        };
+        let step = |task: i64, change: Change<'_>, at: i64| {
+            let mut db = crate::history::connection(history.file()).unwrap();
+            let mut tx = db.transaction().unwrap();
+            let current = attempts::latest(&tx, &format!("task:{task}")).unwrap().unwrap();
+            assert!(attempts::advance(&mut tx, &current, change, at).unwrap());
+            tx.commit().unwrap();
+        };
+        for task in [card, lost] {
+            let logical = format!("task:{task}");
+            let mut db = crate::history::connection(history.file()).unwrap();
+            let mut tx = db.transaction().unwrap();
+            let request = attempts::Request {
+                logical: &logical,
+                client_id: None,
+                launch: "launch",
+                address: "h1",
+                created_ms: 10,
+                backend: "agy_acp",
+                epoch: 1,
+                session: "s1",
+                payload: b"text",
+                sections: &[attempts::Section { task, outbox: None }],
+                deadline_ms: 60_000,
+            };
+            assert_eq!(attempts::enqueue(&mut tx, &request, 100).unwrap(), attempts::Admission::Created);
+            tx.commit().unwrap();
+            drop(db);
+            step(task, Change::Reserve, 101);
+            step(task, Change::Intent, 102);
+            step(task, Change::Lost, 20_000);
+        }
+
+        // Nobody has accepted it yet, so the receipt stays honest.
+        assert_eq!(reconcile_once(&history, 30_000).unwrap().settled, 0);
+        assert_eq!(rows(card).0, "unconfirmed");
+
+        for (cursor, event, kind) in [(1, "accepted", EvidenceKind::Acceptance), (2, "started", EvidenceKind::TurnStarted)] {
+            let current = attempts::latest(&history.db().unwrap(), &format!("task:{card}")).unwrap().unwrap();
+            let evidence = Evidence {
+                logical: &current.logical,
+                launch: &current.launch,
+                session: &current.session,
+                turn: "46",
+                attempt: current.attempt,
+                epoch: current.epoch,
+                digest: &current.digest,
+                event,
+                cursor,
+                kind,
+            };
+            step(card, Change::Evidence(evidence), 73_000 + cursor);
+        }
+        assert_eq!(reconcile_once(&history, 75_000).unwrap().settled, 2);
+        assert_eq!(rows(card), ("sent".into(), None, "delivered".into()));
+        assert_eq!(rows(rider), ("sent".into(), None, "delivered".into()), "typed in the same prompt");
+        assert_eq!(rows(lost), ("unconfirmed".into(), None, "failed".into()), "no proof, no change");
+        assert_eq!(
+            rows(followup),
+            ("pending".into(), Some("Waiting for the current task to finish.".into()), "pending".into())
+        );
+        assert_eq!(reconcile_once(&history, 80_000).unwrap().settled, 0);
     }
 
     #[test]

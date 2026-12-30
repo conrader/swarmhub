@@ -601,11 +601,13 @@ extension AppStore {
         if bot.backend == .herdr { Task { await refreshBrowserBoxBot(for: bot) } }
         // A question that blocks work alerts the person even where this bot's notifications are off.
         if ChoiceFallback.blocksWork(reply.content) {
-            notifyBlockingCard(bot: bot, reply: reply)
+            alertUnlessWithMainBot(bot: bot, reply: reply) { [weak self] in self?.notifyBlockingCard(bot: bot, reply: reply) }
         } else {
             let kind = NotificationClassifier.classifyReply(reply.content, isHelper: bot.promotedHelper != nil)
-            let body = kind == .decision ? NotificationClassifier.decisionBody(from: reply.content) : displayLine(reply)
-            notify(bot: bot, kind: kind, body: body)
+            guard kind == .decision else { return notify(bot: bot, kind: kind, body: displayLine(reply)) }
+            alertUnlessWithMainBot(bot: bot, reply: reply) { [weak self] in
+                self?.notify(bot: bot, kind: kind, body: NotificationClassifier.decisionBody(from: reply.content))
+            }
         }
     }
 

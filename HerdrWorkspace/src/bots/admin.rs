@@ -376,6 +376,14 @@ pub(crate) fn rights_set(
         .expect("rights update serializes")))
 }
 
+/// What `helper start --kind` does now. `pinned`: this bot's own helper model wins over any kind.
+fn helper_kinds(
+    db: &Connection, templates: &[crate::core::Template], catalog: &Catalog, tool_review: bool, pinned: bool,
+) -> Value {
+    let installed = crate::helpers::Installed { templates, catalog, discovered: None, tool_review };
+    crate::helpers::Matrix::for_bots(db, installed, crate::history::now(), pinned)
+}
+
 fn render_settings_view(
     db: &Connection,
     bot: &Bot,
@@ -552,6 +560,7 @@ fn render_settings_view(
         "effective_policy": policy,
         "helper_policy": helper_policy,
         "helper_policy_problem": helper_policy_problem,
+        "helper_kinds": helper_kinds(db, templates, &catalog, agent.review_every_tool, agent.choice.is_some()),
         "resolved": {
             "name": pair(json!(bot.name), Value::Null, json!(bot.name)),
             "template": pair(json!(own_template), json!(inherited_template), json!(effective_template)),
@@ -660,6 +669,7 @@ pub(crate) fn settings_models(
         "reviewer_bots": reviewer_bots,
         "autonomy_levels": ["careful", "balanced", "full", "inherit"],
         "server_helper_policy": helper_policy,
+        "server_helper_kinds": helper_kinds(ctx.db, templates, &catalog, false, false),
     });
     Ok(Ok(serde_json::to_string_pretty(&body)
         .expect("settings models view serializes")))
@@ -1712,6 +1722,10 @@ mod tests {
         assert_eq!(initial["resolved"]["helper_review_choice"]["own"], Value::Null);
         assert_eq!(initial["resolved"]["helper_review_choice"]["inherited"]["model"], "haiku");
         assert_eq!(initial["resolved"]["helper_review_choice"]["effective"]["model"], "haiku");
+        // Kinds are in trial until the person turns them on, and no program of the built-in order is installed here.
+        assert_eq!(initial["helper_kinds"]["picks_the_model"], false);
+        assert_eq!(initial["helper_kinds"]["kinds"]["vision_video_3d"]["difficulty"], "hard");
+        assert!(initial["helper_kinds"]["kinds"]["coding"]["problem"].is_string());
 
         // 6. `settings_models` lists valid templates, models, supported efforts, reviewer bots, helper policy.
         let models_str = write(&history, |ctx| settings_models(ctx, None, &templates))
@@ -1735,6 +1749,7 @@ mod tests {
         assert_eq!(codex_entry["models"][0]["default_effort"], "low");
         assert_eq!(models_json["reviewer_bots"][0]["id"], reviewer.id);
         assert_eq!(models_json["server_helper_policy"]["max_running"], 4);
+        assert_eq!(models_json["server_helper_kinds"]["kinds"].as_object().unwrap().len(), 6);
         let filtered_err = write(&history, |ctx| settings_models(ctx, Some("nope"), &templates))
             .unwrap()
             .unwrap_err();

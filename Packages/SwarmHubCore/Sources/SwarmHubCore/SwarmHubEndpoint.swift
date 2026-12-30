@@ -427,9 +427,10 @@ public struct SwarmHubEndpoint: Sendable, Equatable {
         session: WorkspaceSessionRef,
         message: Int64,
         request payload: EmailDraftSendRequest,
+        action: EmailDraftGmailAction = .send,
         timeout: TimeInterval? = nil
     ) throws -> SwarmHubEndpoint {
-        let path = try emailDraftPath(session: session, message: message, suffix: "/send")
+        let path = try emailDraftPath(session: session, message: message, suffix: action.pathSuffix)
         let data = try SwarmHubWire.makeEncoder().encode(payload)
         return SwarmHubEndpoint(method: .post, path: path, body: data, timeout: timeout)
     }

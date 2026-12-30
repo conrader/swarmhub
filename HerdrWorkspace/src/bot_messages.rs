@@ -286,6 +286,17 @@ pub(crate) fn admit(history: &History, id: &str, body: Message, files: &[Upload]
     commit(history, id, body, files, None)
 }
 
+/// `admit` for a message that came to a session of the bot which has ended. The bot's next session gets it.
+pub(crate) fn admit_for_next_session(
+    w: &Workspace,
+    id: &str,
+    body: Message,
+    files: &[Upload],
+    arrival: tokio::time::Instant,
+) -> Result<i64, ApiError> {
+    commit(&w.history, id, body, files, Some((w, arrival)))
+}
+
 fn commit(
     history: &History,
     id: &str,

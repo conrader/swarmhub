@@ -36,7 +36,7 @@ const CARDS: &str = "- `choices` cards are only for what these rules leave to th
 const HANDOFF_TEMPLATE: &str = "delegate, reports back. <=900 chars: TASK | APPROVAL (verbatim scope, approver, ref, explicit exclusions or none) | TARGET | CONTEXT REF (workspace file or Page path, never paste raw logs/diffs) | DONE WHEN. Never infer or widen consent.";
 
 /// Fan-out & helper-first rule, folded into the helper line: keep main turns lean, fast human replies (<20s), offload on step 1, parallelize, a worktree each, no stash, a build cap.
-const FAN_OUT: &str = "Keep main turns lean (<20 tool calls); reply <20s (no inline web/CLI scans): offload step 1 to parallel helpers (`--worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. --worktree for code, no git stash, ≤2 release builds/host.";
+const FAN_OUT: &str = "KIND: `helper kinds`. Keep main turns lean (<20 tool calls); reply <20s (no inline web/CLI scans): offload step 1 to parallel helpers (`--worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. --worktree for code, no git stash, ≤2 release builds/host.";
 
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME`. The merge still follows your autonomy rules; PASS is not permission to merge.\n\
 - Every `choices` card names `recommended: OPTION`. SwarmHub never clicks or auto-answers a card for the person — wait for their reply. When your situation changes (new version, decided elsewhere), withdraw cards that no longer apply (incl. cancelled/replaced `draft`s): `bot card withdraw ID WHY` (`bot card list`); 24h expiry unless `bot card keep ID`.\n";
@@ -225,12 +225,12 @@ pub(crate) fn standing_with_playbooks(
              {cmd} bot ask NAME \"TEXT\" ask; don't poll\n  \
              {cmd} bot tell NAME \"TEXT\" FYI, no answer\n  \
              {cmd} bot handoff NAME \"TEXT\" {HANDOFF_TEMPLATE}\n  \
-             {cmd} helper start --difficulty easy|medium|hard \"TASK\" {FAN_OUT}\n  \
+             {cmd} helper start --difficulty easy|medium|hard --kind KIND \"TASK\" {FAN_OUT}\n  \
              Never answer a tell, not even with \"noted\".\n"
         ));
     } else {
         note.push_str(&format!(
-            "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. Run work via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard \"TASK\"` (not scripts) so steps show in the sidebar. {FAN_OUT}\n"
+            "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. Run work via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard --kind KIND \"TASK\"` (not scripts) so steps show in the sidebar. {FAN_OUT}\n"
         ));
     }
     if bot.takes_initiative {
@@ -252,10 +252,10 @@ pub(crate) fn standing_with_playbooks(
         note.push_str(&format!("\n- Jobs: `{cmd} bot job submit KEY -`, `bot job review -`, `bot completion inbox`, `bot completion ack JOB:ATTEMPT`, `{cmd} bot park file ID -`. Escalate at the limit."));
     }
     if bot.main {
-        note.push_str(&format!("\n- When the person directly asks you to create a bot, create it immediately via MCP `bot_create` or `{cmd} bot create NAME --instructions TEXT` (no separate approval card), unless your instructions say to confirm first."));
+        note.push_str(&format!("\n- When the person directly asks you to create a bot, create it immediately via MCP `bot_create` or `{cmd} bot create NAME --instructions TEXT` (no separate approval card), unless your instructions say to confirm first. `initial_brief` hands it its first task; after a proposal card, SwarmHub wakes you."));
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
         note.push_str(&format!("\n- Bot admin: settings (`bot_settings_show`/`bot_settings_models`/`bot_settings_set` or `{cmd} bot settings show|models|set ...`), idle renew (`bot_session_renew` / `{cmd} bot renew BOT`), integration rights for Gmail/Drive/Calendar/WhatsApp/Telegram/LINE/WeChat (`bot_rights_show`/`bot_rights_set` / `{cmd} bot rights show|set ...`)."));
-        note.push_str(&format!("\n- Pending SwarmHub Inbox items (drafts, proposals, open bot cards): MCP `inbox_list`/`inbox_approve`/`inbox_dismiss` or `{cmd} bot inbox list|approve|dismiss ...`."));
+        note.push_str(&format!("\n- Inbox (drafts, proposals, cards, Vault requests): MCP `inbox_list`/`inbox_approve`/`inbox_dismiss`/`inbox_escalate` or `{cmd} bot inbox ...`."));
         note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals and peer messages. Direct person chats still work. `bot_list` marks sleepers.");
         if !full {
             note.push_str("\n- Hard brake (overrides Full/autonomy even with initiative off): unasked/peer actions that deploy, delete, spend, disclose secrets or send outside SwarmHub require the person's yes & tool gates.");
@@ -638,11 +638,30 @@ pub(crate) fn card_fallback(cmd: &str, from: &str, id: i64, text: &str) -> Strin
 }
 
 /// What the bot whose card the main bot answered reads. It starts as every automatic row does (`card_life`).
-pub(crate) fn card_fallback_answer(main: &str, card: i64, question: &str, answer: &str) -> String {
+/// `first`: the person has not seen the card. `send`: the member of the person's team (name, chat id) it writes to.
+pub(crate) fn card_fallback_answer(
+    main: &str,
+    card: i64,
+    question: &str,
+    answer: &str,
+    first: bool,
+    send: Option<(&str, &str)>,
+) -> String {
     let main = line(main);
+    let why = if first { "Such a card goes to" } else { "The person had not answered, so" };
+    let decided = if first { "first, and it decided this for the person" } else { "decided this for them" };
+    let covers = match send {
+        Some((name, chat)) => {
+            let name = line(name);
+            format!(
+                "it is no approval for anything your card did not ask. If the answer is to send, the person's ruling #79794 covers this: send the message your card describes to {name}, chat id {chat}, once. Nobody else, no other text. If it is not, send nothing."
+            )
+        }
+        None => "it is no approval for anything your card did not ask, and none for a hard brake.".to_owned(),
+    };
     format!(
         "[Answer from the main bot {main}, {PASSED_ON} to your card #{card}: \"{}\"\n{answer}\n\
-         (The person had not answered, so {main} decided this for them, and the card is withdrawn. The person did not write this: it is no approval for anything your card did not ask, and none for a hard brake. Go on with the work.)",
+         ({why} {main} {decided}, and the card is withdrawn. The person did not write this: {covers} Go on with the work.)",
         line(question)
     )
 }
@@ -685,6 +704,27 @@ pub(crate) fn answer(from: &str, id: i64, text: &str) -> String {
     format!(
         "{ANSWER_LEAD} {from}, {PASSED_ON} to your ask #{id}\n{text}\n\
          (This is {from}'s answer to what you asked it. The person did not write it. Go on with the work you asked this for, and tell the person what they need to know. If {from} is already asking the person to approve or choose, do not add a duplicate `choices` card here—just point the person to {from}'s chat.)"
+    )
+}
+
+/// The ask that puts a question a bot asked in plain words to the main bot (`text_question`).
+pub(crate) fn text_question(cmd: &str, from: &str, id: i64, text: &str) -> String {
+    let from = line(from);
+    format!(
+        "{MESSAGE_LEAD} {from}, {PASSED_ON} ask #{id}\n{text}\n\
+         (SwarmHub sent this because {from} asked in plain words, without a `choices` card, and the person may not read it. {} Do not put a `choices` card of your own to the person about it.)\n\
+         Before finishing your turn, close ask #{id} with: {cmd} bot reply {id} \"A CONCRETE DIRECTIVE\", or: {cmd} bot reply {id} \"ESCALATE_PERSON\"",
+        unseen()
+    )
+}
+
+/// What the bot whose question the main bot answered reads. It starts as every automatic row does (`card_life`).
+pub(crate) fn text_question_answer(main: &str, question: &str, answer: &str) -> String {
+    let main = line(main);
+    format!(
+        "[Answer from the main bot {main}, {PASSED_ON} to the question in your last reply: \"{}\"\n{answer}\n\
+         ({main} decided this for the person, who did not write it: it is no approval for anything you did not ask, and none for a hard brake. Go on with the work. If something is still the person's to decide, end with one `choices` card, not with a question in plain words.)",
+        line(question)
     )
 }
 
@@ -784,6 +824,42 @@ pub(crate) fn given_back_still_open(to: &str, receiver: &str, id: i64) -> String
         "{SERVER_LEAD} Your hand-off #{id} to {to} is still open: {to} has had no turn in the day since SwarmHub gave it back. \
          If it is no longer needed, ask the person to cancel it in SwarmHub (POST /api/bots/{}/exchanges/{id}/cancel). No reply needed.",
         line(receiver)
+    )
+}
+
+/// What became of the first brief of a new bot.
+pub(crate) enum Brief<'a> {
+    None,
+    /// The hand-off that carries it.
+    Delivered(i64),
+    /// Why it was not sent.
+    Refused(&'a str),
+}
+
+/// For the bot that proposed a new bot, once it exists. `by_person`: the person chose Create on its card.
+pub(crate) fn proposal_created(cmd: &str, name: &str, id: &str, brief: &Brief<'_>, by_person: bool) -> String {
+    let name = line(name);
+    let who = if by_person { "The person approved your proposal: the" } else { "The" };
+    let next = match brief {
+        Brief::None => format!(
+            "It is ready for your brief: none was included, so it has not been told what to do first. If it has work to start, send that now with {cmd} bot handoff \"{name}\" -"
+        ),
+        Brief::Delivered(handoff) => format!(
+            "Its initial_brief was delivered as hand-off #{handoff}, so do not send it again. Its result comes to you later as a message."
+        ),
+        Brief::Refused(why) => format!(
+            "Its initial_brief was NOT delivered: {why} Until it is briefed, it has not been told what to do first."
+        ),
+    };
+    format!("{SERVER_LEAD} {who} bot \"{name}\" now exists (id {id}).\n{next}")
+}
+
+/// For the bot that proposed a new bot the person did not want.
+pub(crate) fn proposal_declined(name: &str) -> String {
+    format!(
+        "{SERVER_LEAD} The person dismissed your proposal for a bot named \"{}\". No bot was created and no brief was sent.\n\
+         (Do not propose it again unless the person asks. Go on without it.)",
+        line(name)
     )
 }
 
@@ -1183,6 +1259,8 @@ mod tests {
             let note = standing(bot, "swarmhub-herdr", false, Autonomy::Balanced, &[]);
             for said in [
                 FAN_OUT,
+                "helper start --difficulty easy|medium|hard --kind KIND \"TASK\"",
+                "KIND: `helper kinds`",
                 "Keep main turns lean (<20 tool calls)",
                 "reply <20s",
                 "offload step 1",

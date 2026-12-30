@@ -64,6 +64,8 @@
 "Subject" = "Betreff";
 "Body" = "Nachricht";
 "Edit & Send" = "Bearbeiten & senden";
+"Save as draft in Gmail" = "Als Entwurf in Gmail speichern";
+"Saved in Gmail" = "In Gmail gespeichert";
 "Email Drafts" = "E-Mail-Entwürfe";
 "Channel Drafts" = "Kanalentwürfe";
 "Tool Approvals" = "Tool-Genehmigungen";

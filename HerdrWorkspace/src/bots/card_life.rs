@@ -23,6 +23,7 @@
 
 use super::{Bot, Ctx};
 use super::card_defaults::same_question;
+use super::card_fallback::Deciding;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -438,6 +439,8 @@ pub(crate) fn record(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, text: &str
         }
         let new = ctx.db.last_insert_rowid();
         added += 1;
+        // In this transaction: a card the main bot decides first is hidden before any feed can show it.
+        super::card_fallback::classify_new(ctx)?;
         // The same question with the same options, asked again by the same bot in a later reply.
         let older: Vec<(i64, String, String)> = ctx
             .db
@@ -1390,9 +1393,15 @@ pub(crate) fn list_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> {
     Ok(lines.join("\n"))
 }
 
-fn map_feed_row(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<Value> {
+/// The state, only in the feed, of an open card the main bot decides before the person sees it (`card_fallback`).
+/// An app that does not know it greys the card out with its reason, and opens it when the state is `open` again.
+const WITH_MAIN_BOT: &str = "with_main_bot";
+
+fn map_feed_row(row: &rusqlite::Row<'_>, now: i64, deciding: Option<&Deciding>) -> rusqlite::Result<Value> {
     let (kind, state, note, posted_ms): (String, String, Option<String>, i64) =
         (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?);
+    let hidden = row.get::<_, Option<i64>>(12)?.zip(deciding).map(|(until, deciding)| deciding.reason(until));
+    let state = if hidden.is_some() { WITH_MAIN_BOT.to_owned() } else { state };
     let mut item = json!({
         "id": row.get::<_, i64>(0)?,
         "bot": row.get::<_, String>(1)?,
@@ -1400,6 +1409,7 @@ fn map_feed_row(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<Value> {
         "card": row.get::<_, i64>(3)?,
         "kind": kind,
         "reason": match &note {
+            _ if hidden.is_some() => hidden.unwrap_or_default(),
             // The main bot answered it for the person (`card_fallback`), so the bot did not withdraw it.
             Some(note) if state == "withdrawn" && row.get::<_, bool>(11)? => note.clone(),
             _ => reason(&state, note.as_deref(), posted_ms, now),
@@ -1419,9 +1429,12 @@ fn map_feed_row(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<Value> {
 
 /// The cards for the app's history feed: every open card and every card asked in the last `FEED_MS`.
 pub(crate) fn feed(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
+    let deciding = Deciding::load(db, now)?;
     db.prepare_cached(
         "SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options,
-                EXISTS(SELECT 1 FROM bot_card_fallbacks f WHERE f.card=shown.id AND f.resolved_by_jarvis_ms IS NOT NULL)
+                EXISTS(SELECT 1 FROM bot_card_fallbacks f WHERE f.card=shown.id AND f.resolved_by_jarvis_ms IS NOT NULL),
+                (SELECT f.gate_until_ms FROM bot_card_fallbacks f
+                 WHERE f.card=shown.id AND shown.state='open' AND f.gate_ended IS NULL AND f.gate_until_ms>?2)
          FROM (
              SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options
              FROM bot_cards
@@ -1431,15 +1444,18 @@ pub(crate) fn feed(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<
          ) AS shown
          ORDER BY CASE WHEN kind='draft' THEN 1 ELSE 0 END, id DESC",
     )?
-    .query_map([now - FEED_MS], |row| map_feed_row(row, now))?
+    .query_map([now - FEED_MS, now], |row| map_feed_row(row, now, deciding.as_ref()))?
     .collect()
 }
 
 /// Per-bot cards for `GET /api/bots/history?bot=X&compact=1`: avoids scanning the whole fleet's cards.
 pub(crate) fn feed_for_bot(db: &rusqlite::Connection, bot: &str, now: i64) -> rusqlite::Result<Vec<Value>> {
+    let deciding = Deciding::load(db, now)?;
     db.prepare_cached(
         "SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options,
-                EXISTS(SELECT 1 FROM bot_card_fallbacks f WHERE f.card=shown.id AND f.resolved_by_jarvis_ms IS NOT NULL)
+                EXISTS(SELECT 1 FROM bot_card_fallbacks f WHERE f.card=shown.id AND f.resolved_by_jarvis_ms IS NOT NULL),
+                (SELECT f.gate_until_ms FROM bot_card_fallbacks f
+                 WHERE f.card=shown.id AND shown.state='open' AND f.gate_ended IS NULL AND f.gate_until_ms>?3)
          FROM (
              SELECT id,bot,reply,card,kind,state,note,posted_ms,kept,question,options
              FROM bot_cards
@@ -1449,7 +1465,7 @@ pub(crate) fn feed_for_bot(db: &rusqlite::Connection, bot: &str, now: i64) -> ru
          ) AS shown
          ORDER BY CASE WHEN kind='draft' THEN 1 ELSE 0 END, id DESC",
     )?
-    .query_map(params![bot, now - FEED_MS], |row| map_feed_row(row, now))?
+    .query_map(params![bot, now - FEED_MS, now], |row| map_feed_row(row, now, deciding.as_ref()))?
     .collect()
 }
 

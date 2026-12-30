@@ -449,19 +449,24 @@ struct WorkspaceAPI: Sendable {
         accountID: String? = nil,
         to: [String]? = nil,
         subject: String? = nil,
-        body: String? = nil
+        body: String? = nil,
+        copies: (cc: [String], bcc: [String])? = nil,
+        action: EmailDraftGmailAction = .send
     ) async throws -> EmailDraftSuggestion {
         let payload = EmailDraftSendRequest(
             revision: revision,
             accountId: accountID,
             to: to,
             subject: subject,
-            body: body
+            body: body,
+            cc: copies?.cc,
+            bcc: copies?.bcc
         )
         return try await coreAPI.sendEmailDraft(
             session: session,
             message: message,
             request: payload,
+            action: action,
             timeout: 60,
             as: EmailDraftSuggestion.self
         )
@@ -1162,6 +1167,8 @@ enum EmailDraftState: String, Codable, Sendable, Equatable, CaseIterable {
     case sending
     case sent
     case uncertain
+    case saving
+    case savedDraft = "saved_draft"
     case dismissed
 
     static func parse(_ raw: String) -> EmailDraftState? {
@@ -1185,6 +1192,8 @@ enum EmailDraftState: String, Codable, Sendable, Equatable, CaseIterable {
         case .sending: "Sending…"
         case .sent: "Sent"
         case .uncertain: "Check Gmail Sent"
+        case .saving: "Saving…"
+        case .savedDraft: "Saved in Gmail"
         case .dismissed: "Dismissed"
         }
     }
@@ -1196,6 +1205,7 @@ enum EmailDraftState: String, Codable, Sendable, Equatable, CaseIterable {
 
 enum EmailDraftActionKind: Sendable, Equatable {
     case sending
+    case saving
     case dismissing
 }
 
@@ -1235,6 +1245,8 @@ struct EmailDraftSuggestion: Decodable, Sendable, Equatable {
     var sentAtMs: Int64? = nil
     var sentMessageId: String? = nil
     var gmailAccounts: [EmailDraftAccount] = []
+    var savedAccount: String? = nil
+    var savedAtMs: Int64? = nil
 
     var preferredAccountID: String? {
         gmailAccounts.preferredAccountID(
@@ -1280,7 +1292,7 @@ struct EmailDraftSuggestion: Decodable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case state, revision, draft, canStage, staged, comms, verifiedFrom, preferredFrom, preferredAccountId, sentAccount, sentAtMs, sentMessageId, gmailAccounts
+        case state, revision, draft, canStage, staged, comms, verifiedFrom, preferredFrom, preferredAccountId, sentAccount, sentAtMs, sentMessageId, gmailAccounts, savedAccount, savedAtMs
     }
 
     init(
@@ -1331,6 +1343,8 @@ struct EmailDraftSuggestion: Decodable, Sendable, Equatable {
         sentAccount = try c.decodeIfPresent(String.self, forKey: .sentAccount)
         sentAtMs = try c.decodeIfPresent(Int64.self, forKey: .sentAtMs)
         sentMessageId = try c.decodeIfPresent(String.self, forKey: .sentMessageId)
+        savedAccount = try c.decodeIfPresent(String.self, forKey: .savedAccount)
+        savedAtMs = try c.decodeIfPresent(Int64.self, forKey: .savedAtMs)
         gmailAccounts = try c.decodeIfPresent([EmailDraftAccount].self, forKey: .gmailAccounts) ?? []
     }
 }
@@ -1351,6 +1365,34 @@ struct PendingEmailDraft: Decodable, Sendable, Equatable, Identifiable {
     let bodyPreview: String
     let body: String
     var gmailAccounts: [EmailDraftAccount] = []
+    /// Cc, Bcc and the thread as the server listed them. Empty from an older server.
+    var cc: [String] = []
+    var bcc: [String] = []
+    var inReplyTo: String? = nil
+    var threadId: String? = nil
+
+    /// The listed email in the shape of the full card.
+    var payload: EmailDraftPayload {
+        EmailDraftPayload(
+            to: toDisplay,
+            subject: subject,
+            body: body,
+            from: from,
+            cc: cc.isEmpty ? nil : cc.joined(separator: ", "),
+            bcc: bcc.isEmpty ? nil : bcc.joined(separator: ", "),
+            inReplyTo: inReplyTo,
+            threadId: threadId
+        )
+    }
+
+    private func keepingReply(of other: PendingEmailDraft) -> PendingEmailDraft {
+        var next = self
+        next.cc = other.cc
+        next.bcc = other.bcc
+        next.inReplyTo = other.inReplyTo
+        next.threadId = other.threadId
+        return next
+    }
 
     var preferredAccountID: String? {
         gmailAccounts.preferredAccountID(
@@ -1394,6 +1436,7 @@ struct PendingEmailDraft: Decodable, Sendable, Equatable, Identifiable {
             body: nextBody,
             gmailAccounts: nextAccounts
         )
+        .keepingReply(of: self)
     }
 
     func withState(_ nextState: String) -> PendingEmailDraft {
@@ -1414,10 +1457,11 @@ struct PendingEmailDraft: Decodable, Sendable, Equatable, Identifiable {
             body: body,
             gmailAccounts: gmailAccounts
         )
+        .keepingReply(of: self)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case message, botId, botName, session, state, revision, createdMs, from, preferredFrom, preferredAccountId, to, subject, bodyPreview, body, gmailAccounts
+        case message, botId, botName, session, state, revision, createdMs, from, preferredFrom, preferredAccountId, to, subject, bodyPreview, body, gmailAccounts, cc, bcc, inReplyTo, threadId
     }
 
     init(
@@ -1467,6 +1511,10 @@ struct PendingEmailDraft: Decodable, Sendable, Equatable, Identifiable {
         preferredFrom = try c.decodeIfPresent(String.self, forKey: .preferredFrom)
         preferredAccountId = try c.decodeIfPresent(String.self, forKey: .preferredAccountId)
         to = try c.decodeIfPresent([String].self, forKey: .to) ?? []
+        cc = try c.decodeIfPresent([String].self, forKey: .cc) ?? []
+        bcc = try c.decodeIfPresent([String].self, forKey: .bcc) ?? []
+        inReplyTo = try c.decodeIfPresent(String.self, forKey: .inReplyTo)
+        threadId = try c.decodeIfPresent(String.self, forKey: .threadId)
         subject = try c.decodeIfPresent(String.self, forKey: .subject) ?? ""
         bodyPreview = try c.decodeIfPresent(String.self, forKey: .bodyPreview) ?? ""
         body = try c.decodeIfPresent(String.self, forKey: .body) ?? ""

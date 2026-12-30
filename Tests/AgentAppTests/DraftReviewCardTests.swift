@@ -236,6 +236,7 @@ import Testing
         let entry = try #require(backend.notes.first { $0.marker == HerdrBackend.draftMarker })
         #expect(backend.launchInstructions?.contains(entry.note) == true)
         #expect(entry.note.contains("swarmhub-herdr propose-email") && entry.note.contains("do not authorize email"))
+        #expect(entry.note.contains("`gmail_draft`") && entry.note.contains("Save as draft in Gmail or Send"))
         #expect(entry.note.contains("send_only") && entry.note.contains("read_send") && entry.note.contains("gmail_send"))
         #expect(entry.note.contains("draft_only") && entry.note.contains("read_draft"))
         #expect(entry.note.contains("bot card withdraw ID WHY") && entry.note.contains("bot card list"))

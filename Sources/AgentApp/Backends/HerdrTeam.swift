@@ -65,6 +65,9 @@ extension HerdrClient {
         /// Every open card and the recently asked ones, with why each closed, from a workspace that decides
         /// (`card_life`). An older workspace sends none: the app reads the same rules from the chat.
         var cards: [HerdrServerCard]? = nil
+        /// The main bot decides some cards before the person sees them (`card_fallback`). An alert for a new card then
+        /// waits for its state. An older workspace sends none.
+        var cardJarvisFirst: Bool? = nil
     }
 
     struct ServerSubtask: Decodable, Sendable, Equatable, Identifiable {

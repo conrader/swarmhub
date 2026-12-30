@@ -294,6 +294,21 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     #expect(bridge.sent.last?.text.contains("Second thing\nplus this\nand that") == true)
 }
 
+@Test @MainActor func aWaitingMessageThatWasAlreadySentTakesNoMoreLines() async throws {
+    let bridge = HandoffBridge()
+    let (store, bot, waiting) = try await busyWithAWaitingMessage(bridge)
+    #expect(store.foldableWaitingClaim(for: bot)?.bubble === waiting)
+    for (key, value) in [(AppStore.herdrTaskIDKey, "srv:1"), (OutgoingMessageReceipt.deliveredKey, "1"), (OutgoingMessageReceipt.readKey, "1")] {
+        waiting.metadata[key] = value
+        #expect(store.foldableWaitingClaim(for: bot) == nil, "\(key)")
+        waiting.metadata[key] = nil
+    }
+    #expect(store.foldableWaitingClaim(for: bot)?.bubble === waiting)
+    bridge.liveNames.forEach { bridge.setState("idle", for: $0) }
+    bridge.release("Done.")
+    try await waitUntil(timeout: .seconds(10)) { store.runningTurns.isEmpty && turnPosts(bridge).count == 2 }
+}
+
 @Test @MainActor func aClaimBeingSteeredIsNotChanged() async throws {
     let bridge = HandoffBridge()
     let (store, bot, waiting) = try await busyWithAWaitingMessage(bridge)

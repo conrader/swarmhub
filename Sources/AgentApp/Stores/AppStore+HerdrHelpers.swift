@@ -724,7 +724,8 @@ extension AppStore {
                 if workspace.agents.contains(where: { $0.isLive && $0.parent == nil && $0.isInTurn && groupSessions.contains($0.name) }) {
                     presence[bot.id]?.isInTurn = true
                 }
-                if workspace.currentTurnSteer == true, workspace.taskStatuses != nil, let direct, direct.isLive, direct.opencodeApi != true {
+                if workspace.currentTurnSteer == true, workspace.taskStatuses != nil, let direct, direct.isLive, direct.opencodeApi != true,
+                   direct.takesMessagesMidTurn {
                     if let task = direct.activeHumanTask {
                         presence[bot.id]?.steerableSession = WorkspaceSteerTarget(session: direct.ref, task: task)
                     } else if direct.isInTurn {

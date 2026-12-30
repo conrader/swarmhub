@@ -9,8 +9,8 @@ use std::time::Duration;
 
 pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server; the person can read them in both chats):
   swarmhub-herdr bot list                     who you can write to, and what is open
-  swarmhub-herdr bot create NAME --instructions TEXT [--template T] [--model M] [--mission TEXT] [--autonomy careful|balanced|full] [--document-read-only]
-      Main bot only: create a new bot immediately (also accepts `-` for JSON on stdin, or `-` for --instructions/--mission).
+  swarmhub-herdr bot create NAME --instructions TEXT [--initial-brief TEXT] [--template T] [--model M] [--mission TEXT] [--autonomy careful|balanced|full] [--document-read-only]
+      Main bot only: create a new bot immediately (also accepts `-` for JSON on stdin, or `-` for one of --instructions/--initial-brief/--mission).
   swarmhub-herdr bot policy show [BOT]
   swarmhub-herdr bot policy set BOT [--internal-spend-cap USD] [--internal-spend-scope ITEM,...] [--ephemeral-tokens BOOL] [--deploy TARGET,...]
   swarmhub-herdr bot rights show [BOT]        show connected integration accounts and bot grants
@@ -23,6 +23,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot inbox list [--max-age-hours N] [--bot BOT]               main bot only: list pending Inbox items
   swarmhub-herdr bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT]   main bot only: approve a pending Inbox item
   swarmhub-herdr bot inbox dismiss KIND ID [--revision N] [--reason TEXT]     main bot only: dismiss a pending Inbox item
+  swarmhub-herdr bot inbox escalate vault_request|vault_proposal ID [--reason TEXT]   main bot only: leave a Vault request to the person now
   swarmhub-herdr bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|enable SLUG|seed
       Upsert JSON: slug, title, triggers (keywords, regex, error_codes, always), body_md, optional priority and stale_after_d.
       Playbooks default to your bot. Use --bot '*' for fleet-wide playbooks.
@@ -73,7 +74,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot todo done ID           mark a todo done
   swarmhub-herdr bot todo fail ID REASON    mark a todo failed with a reason
   swarmhub-herdr bot todo dismiss ID [REASON]  dismiss a todo and say why
-  swarmhub-herdr bot todo wait ID --for \"WHAT\" --next DATE[TIME]  wait for a person, a date, another todo (start WHAT with #todo-N) or an event; you get it back on the date
+  swarmhub-herdr bot todo wait ID --for \"WHAT\" --next DATE[TIME] [--on person|bot|release|todo|date|event]  wait for a person, a date, another todo (start WHAT with #todo-N) or an event; you get it back on the date
   swarmhub-herdr bot todo edit ID [--title T] [--detail D] [--eta E]  change its words; without an option, show the earlier ones
   swarmhub-herdr bot todo list              list your open todos
   swarmhub-herdr bot steps \"SENTENCE\" STEP STEP STEP...   show the person your plan: what they get, then 3-8 steps
@@ -200,6 +201,13 @@ pub(crate) enum Ask {
         id: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Leaves a Vault request to the person. The other kinds are in the person's Inbox from the start.
+    InboxEscalate {
+        kind: String,
+        id: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -396,6 +404,9 @@ pub(crate) enum Ask {
         id: i64,
         what: String,
         next: String,
+        /// What kind of thing it waits for (`todo_questions::WAIT_KINDS`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<String>,
     },
     TodoEdit {
         id: i64,
@@ -1062,7 +1073,7 @@ fn parse(
             }
         },
         ("bot", "inbox") => {
-            const INBOX_USAGE: &str = "Use bot inbox list [--max-age-hours N] [--bot BOT], bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT], or bot inbox dismiss KIND ID [--revision N] [--reason TEXT].";
+            const INBOX_USAGE: &str = "Use bot inbox list [--max-age-hours N] [--bot BOT], bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT], bot inbox dismiss KIND ID [--revision N] [--reason TEXT], or bot inbox escalate vault_request|vault_proposal ID [--reason TEXT].";
             match rest {
                 ["list", flags @ ..] => {
                     let mut max_age_hours = None;
@@ -1170,6 +1181,15 @@ fn parse(
                         revision,
                         reason,
                     }
+                }
+                ["escalate", kind, raw_id, flags @ ..] => {
+                    let reason = match flags {
+                        [] => None,
+                        ["--reason", reason] => Some((*reason).to_owned()),
+                        [flag] if flag.starts_with("--reason=") => Some(flag["--reason=".len()..].to_owned()),
+                        _ => return Err(INBOX_USAGE.into()),
+                    };
+                    Ask::InboxEscalate { kind: (*kind).into(), id: id(Some(raw_id))?, reason }
                 }
                 _ => return Err(INBOX_USAGE.into()),
             }
@@ -1437,11 +1457,12 @@ fn parse(
                     },
                 },
                 ["wait", tail @ ..] => {
-                    let (id, [what, next]) = todo_flags(tail, ["--for", "--next"], TODO_USAGE)?;
+                    let (id, [what, next, on]) = todo_flags(tail, ["--for", "--next", "--on"], TODO_USAGE)?;
                     Ask::TodoWait {
                         id,
                         what: what.ok_or("Say what the todo waits for with --for \"WHAT\".")?,
                         next: next.ok_or("Give the next check with --next DATE[TIME], as in --next 2031-05-04T09:00.")?,
+                        on,
                     }
                 }
                 ["edit", tail @ ..] => {
@@ -1884,6 +1905,21 @@ pub(crate) fn worded(error: String) -> String {
     }
 }
 
+/// The main bot's decision on a Vault request, which goes over the Vault's own socket with this session's signed
+/// credential. `None`: something else.
+pub(crate) fn vault_decision(ask: &Ask) -> Option<Result<String, String>> {
+    use crate::vault::Verdict;
+    let (verdict, kind, id, reason) = match ask {
+        Ask::InboxApprove { kind, id, reason, .. } => (Verdict::Approve, kind, id, reason),
+        Ask::InboxDismiss { kind, id, reason, .. } => (Verdict::Dismiss, kind, id, reason),
+        Ask::InboxEscalate { kind, id, reason } => (Verdict::Escalate, kind, id, reason),
+        _ => return None,
+    };
+    let kind = super::inbox::normalize_kind(kind);
+    crate::vault::is_request_kind(&kind)
+        .then(|| crate::vault::decide_request(verdict, &kind, *id, reason.as_deref()))
+}
+
 /// `family` is `bot`, `checkin` or `promise`.
 fn person_guidance(ask: &Ask) -> Option<Result<String, String>> {
     let breaker = matches!(ask, Ask::Breaker { .. });
@@ -1960,7 +1996,7 @@ pub(crate) fn run(family: &str) -> ! {
             std::process::exit(2)
         }
     };
-    if let Some(result) = person_guidance(&ask) {
+    if let Some(result) = vault_decision(&ask).or_else(|| person_guidance(&ask)) {
         match result {
             Ok(text) => { println!("{text}"); std::process::exit(0); }
             Err(error) => { eprintln!("{error}"); std::process::exit(1); }
@@ -2488,7 +2524,7 @@ mod tests {
             Ask::TodoDismiss { id: 4, reason: Some("The person dropped it".into()) }
         );
         let words = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
-        let waits = Ask::TodoWait { id: 4, what: "Alice's answer".into(), next: "2031-05-04T09:00".into() };
+        let waits = Ask::TodoWait { id: 4, what: "Alice's answer".into(), next: "2031-05-04T09:00".into(), on: None };
         for given in [
             &["todo", "wait", "#todo-4", "--for", "Alice's answer", "--next", "2031-05-04T09:00"][..],
             &["todo", "wait", "--next=2031-05-04T09:00", "--for=Alice's answer", "4"][..],
@@ -3020,6 +3056,19 @@ mod tests {
                 reason: Some("stale".into()),
             }
         );
+        for (line, reason) in [
+            ("inbox escalate vault_request 7", None),
+            ("inbox escalate vault_request 7 --reason unsure", Some("unsure".to_owned())),
+            ("inbox escalate vault_request 7 --reason=unsure", Some("unsure".to_owned())),
+        ] {
+            assert_eq!(ask("bot", line), Ask::InboxEscalate { kind: "vault_request".into(), id: 7, reason });
+        }
+        assert!(parsed("bot", "inbox escalate vault_request").is_err());
+        assert!(parsed("bot", "inbox escalate vault_request 0").is_err());
+        assert!(parsed("bot", "inbox escalate vault_request 7 --revision 2").is_err());
+        // Only Vault requests take the road with the signed session.
+        assert!(vault_decision(&ask("bot", "inbox approve email_draft 12")).is_none());
+        assert!(vault_decision(&ask("bot", "inbox list")).is_none());
         assert!(parsed("bot", "inbox list --max-age-hours nope").is_err());
         assert!(parsed("bot", "inbox approve email_draft 0").is_err());
         assert!(parsed("bot", "inbox dismiss").is_err());

@@ -174,7 +174,7 @@ struct ChatQueuePresentation {
         if start < transcript.count {
             awaitingAnswerIDs = Set(transcript[start...].compactMap { $0.role == .user ? $0.id : nil })
         }
-        coalescing = OutgoingBubbleCoalescer.project(transcript, answerByQuestionID: answerByQuestionID)
+        coalescing = OutgoingBubbleCoalescer.project(transcript)
     }
 }
 

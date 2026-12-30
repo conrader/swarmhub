@@ -57,6 +57,8 @@ struct ChatStanding: Equatable {
     var sentence: String
     var since: Date?
     var action: Action?
+    /// It stands at Needs you only for a message that was not sent or a reply that stopped halfway: the bot asked nothing.
+    private(set) var isUnfinished = false
 
     /// "Working… · Reading a file · notes.md" is "Reading a file · notes.md": the place and the pose already say that it works.
     static func withoutPhase(_ line: String) -> String {
@@ -92,6 +94,7 @@ struct ChatStanding: Equatable {
             case .unfinished(let detail, let date):
                 (sentence, since) = (detail, date ?? facts.lastDate)
                 action = .lookFirst
+                isUnfinished = true
             case nil:
                 (sentence, since) = (facts.lastLine, facts.lastDate)
             }
@@ -111,18 +114,21 @@ extension ChatStanding {
     static let wakingTimeout: TimeInterval = 120
 
     /// What the bot on the message box says: the one place in its chat that tells what it does now. The sentence of its
-    /// plan comes before the single step it is at; a trouble comes before both.
-    func status(of name: String, sleeping: Bool, plan: TurnPlan? = nil, lineMatters: Bool = false, waking: Bool = false) -> String {
+    /// plan comes before the single step it is at; a trouble comes before both. `queued`: the person's newest message has
+    /// not reached the bot, so it is not "ready" (`AppStore.isDeliveryPending`).
+    func status(of name: String, sleeping: Bool, plan: TurnPlan? = nil, lineMatters: Bool = false, waking: Bool = false, queued: Bool = false) -> String {
         if place != .needsYou, let plan, plan.isShownLive, !(place == .working && lineMatters) {
             if plan.isWaiting { return plan.waitingLabel(locale: L10n.renderLocale) }
             if place == .working, let intro = plan.intro { return intro }
         }
         return switch place {
-        case .needsYou: L10n.tr("%@ waits for you", name)
+        case .needsYou: isUnfinished && !sentence.isEmpty ? sentence : L10n.tr("%@ waits for you", name)
         case .working: sentence
         case .finished, .resting, .sleeping:
             if waking {
                 L10n.tr("Waking up…")
+            } else if queued {
+                L10n.tr("Message queued…")
             } else {
                 sleeping ? L10n.tr("%@ is asleep and wakes when you write", name) : L10n.tr("%@ is ready", name)
             }

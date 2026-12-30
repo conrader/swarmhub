@@ -27,6 +27,8 @@ const NEW: &str = "swarmhub-claude";
 const CODEX: &str = "codex";
 /// Antigravity as the workspace's own wrapper, which reviews need too.
 const AGY: &str = "agy";
+/// The bot runs on Google, so a Gemini reviewer would be passed over (`helpers::review_tier_with_rule`).
+const AGY_REVIEWER: &str = "claude-sonnet-5-5-medium";
 /// Claude as the workspace's own wrapper. `NEW` is that of another installation, so it keeps its terminal in Core.
 const CLAUDE: &str = "claude-own";
 const TEXT: &str = "Please check the build of the sample project.";
@@ -1448,6 +1450,119 @@ async fn a_bot_that_may_fall_back_to_core_still_asks_it_for_each_launch() {
     assert!(crate::core_rest::of(&d.history).is_none());
 }
 
+/// What is kept of a launch whose session in the holder did not start.
+#[derive(Debug)]
+struct Dead {
+    key: String,
+    state: String,
+    detail: Option<String>,
+    kind: Option<String>,
+    text: Option<String>,
+}
+
+impl Desk {
+    /// The program of the next session in the holder ends before it can take a message, as one without a login does.
+    async fn holder_programs_end(&self) {
+        let script = "echo 'agy: the account has no login' >&2; exit 3";
+        self.holder.as_ref().unwrap()
+            .register_template_command(OLD, vec!["/bin/sh".into(), "-c".into(), script.into()]).await;
+    }
+
+    /// The wrapper of a session in Core listens where the old session's did. Those in the holder stay silent.
+    fn core_sessions_publish(&mut self) {
+        let (history, endpoint) = (self.history.clone(), self.endpoint.clone().unwrap());
+        self.tasks.push(tokio::spawn(async move {
+            loop {
+                let _ = history.db().unwrap().execute(
+                    "UPDATE structured_launches SET endpoint=?1,provider_session='core-session'
+                     WHERE endpoint IS NULL AND address IS NOT NULL AND NOT EXISTS(
+                         SELECT 1 FROM session_launches s WHERE s.launch_key=structured_launches.launch_key)",
+                    [endpoint.to_str().unwrap()],
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }));
+    }
+
+    /// The launches after the old session's that the holder had a session for.
+    fn dead_in_holder(&self) -> Vec<Dead> {
+        let db = self.history.db().unwrap();
+        let mut rows = db
+            .prepare(
+                "SELECT j.launch_key,j.state,j.detail,l.error_kind,l.error_text
+                 FROM journal j JOIN session_launches s ON s.launch_key=j.launch_key AND s.backend='holder'
+                 JOIN structured_launches l ON l.launch_key=j.launch_key
+                 WHERE j.launch_key!=?1 ORDER BY j.id",
+            )
+            .unwrap();
+        rows.query_map([&self.old_key], |r| {
+            Ok(Dead { key: r.get(0)?, state: r.get(1)?, detail: r.get(2)?, kind: r.get(3)?, text: r.get(4)? })
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_bot_whose_session_does_not_come_up_in_the_holder_starts_in_core() {
+    let mut d = desk(Wrapper::Accepts, false).await;
+    d.holder_programs_end().await;
+    d.core_sessions_publish();
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    assert!(crate::core_rest::of(&d.history).is_some());
+    d.w.end_agent(&d.old).await.unwrap();
+    let before = d.launches();
+
+    let started = start(&d.w, &d.bot, None).await.unwrap();
+    assert!(!started.is_holder());
+    assert_eq!(d.terminals.lock().unwrap().len(), 1);
+    assert_eq!(d.launches(), before + 2, "the launch in Core is one of its own");
+    assert_eq!(d.holder.as_ref().unwrap().fallback_count(), 1);
+    assert!(crate::core_rest::of(&d.history).is_none(), "Core has a session now");
+    let key = started.launch_key().unwrap().to_owned();
+    assert_eq!(structured::pinned(&d.history.db().unwrap(), &key).unwrap(), Some(Protocol::Acp));
+
+    // The failed launch keeps its reason and has no session left that a message could go to.
+    let dead = d.dead_in_holder();
+    assert_eq!(dead.len(), 1, "{dead:?}");
+    let dead = &dead[0];
+    assert_ne!(dead.key, key);
+    assert_eq!(dead.state, "not_sent");
+    assert_eq!(dead.detail.as_deref(), Some(crate::STARTED_IN_CORE));
+    assert_eq!(dead.kind.as_deref(), Some("session_exited"));
+    let text = dead.text.as_deref().unwrap();
+    assert!(text.contains("exit code 3") && text.contains("agy: the account has no login"), "{text}");
+    assert!(d.w.launched_session(&dead.key).await.unwrap().is_none());
+    assert!(d.holder.as_ref().unwrap().list().await.unwrap().is_empty());
+
+    // The next message goes to the session in Core and starts nothing.
+    let next = resolve_bot_agent_for_person(&d.w, "core", &d.bot.id).await.unwrap().unwrap();
+    assert_eq!(next.address, started.address);
+    assert_eq!(d.launches(), before + 2);
+}
+
+#[tokio::test]
+async fn a_bot_pinned_to_the_holder_does_not_start_in_core_when_its_session_does_not_come_up() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.holder_programs_end().await;
+    d.core_sessions_publish();
+    d.w.end_agent(&d.old).await.unwrap();
+    let before = d.launches();
+
+    let Err(refused) = start(&d.w, &d.bot, None).await else {
+        panic!("expected start refusal for strict holder bot");
+    };
+    assert!(refused.contains("The structured provider did not start."), "{refused}");
+    assert!(d.terminals.lock().unwrap().is_empty(), "nothing was started in Core");
+    assert_eq!(d.launches(), before + 1);
+    assert_eq!(d.holder.as_ref().unwrap().fallback_count(), 0);
+    let dead = d.dead_in_holder();
+    assert_eq!(dead.len(), 1, "{dead:?}");
+    assert_eq!((dead[0].state.as_str(), dead[0].kind.as_deref()), ("not_sent", Some("session_exited")));
+    assert!(dead[0].text.as_deref().unwrap().contains("agy: the account has no login"));
+}
+
 impl Desk {
     /// Easy helpers run the program of "Worker", medium ones Claude, which has no structured transport, and hard ones
     /// Codex, as reviews do.
@@ -1477,7 +1592,8 @@ impl Desk {
         // A folder of the test, so that nothing notes a folder of this computer as trusted.
         let folder = self.endpoint.as_ref().unwrap().parent().unwrap();
         let start = crate::helpers::Action::Start {
-            difficulty: difficulty.into(),
+            kind: None,
+            difficulty: Some(difficulty.into()),
             name: Some(name.into()),
             task: TEXT.into(),
             cwd: Some(folder.to_str().unwrap().into()),
@@ -1494,7 +1610,8 @@ impl Desk {
     async fn start_review(&self, name: &str) -> Result<String, String> {
         let checkout = self.endpoint.as_ref().unwrap().parent().unwrap();
         let start = crate::helpers::Action::Start {
-            difficulty: "easy".into(),
+            kind: None,
+            difficulty: Some("easy".into()),
             name: Some(name.into()),
             task: "main".into(),
             cwd: Some(checkout.to_str().unwrap().into()),
@@ -1941,7 +2058,7 @@ async fn a_start_that_the_holder_did_not_answer_is_not_repeated_in_core() {
 #[tokio::test]
 async fn an_antigravity_review_of_a_pinned_bot_starts_without_core() {
     let mut d = desk(Wrapper::Accepts, true).await;
-    d.helper_policy_with_reviewer(AGY, "gemini-test");
+    d.helper_policy_with_reviewer(AGY, AGY_REVIEWER);
     d.next_sessions_publish().await;
     let calls = d.core_goes_away().await;
 
@@ -1987,7 +2104,7 @@ async fn an_antigravity_helper_with_reviewed_tool_calls_runs_without_core() {
 #[tokio::test]
 async fn an_antigravity_review_that_does_not_get_its_brief_is_ended_and_leaves_nothing() {
     let mut d = desk(Wrapper::Refuses, true).await;
-    d.helper_policy_with_reviewer(AGY, "gemini-test");
+    d.helper_policy_with_reviewer(AGY, AGY_REVIEWER);
     d.next_sessions_publish().await;
     let calls = d.core_goes_away().await;
 
@@ -2007,7 +2124,7 @@ async fn an_antigravity_review_that_does_not_get_its_brief_is_ended_and_leaves_n
 #[tokio::test]
 async fn an_antigravity_review_whose_start_was_not_answered_is_ended_and_leaves_nothing() {
     let mut d = desk(Wrapper::Accepts, true).await;
-    d.helper_policy_with_reviewer(AGY, "gemini-test");
+    d.helper_policy_with_reviewer(AGY, AGY_REVIEWER);
     let calls = d.core_goes_away().await;
     d.lose_the_next_start(false).await;
 
@@ -2153,4 +2270,533 @@ async fn a_chained_claude_review_of_a_pinned_bot_starts_without_core() {
     assert!(d.terminals.lock().unwrap().is_empty());
     d.assert_core_rests();
     assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+impl Desk {
+    /// The program of the old session dies. The holder still lists the session, as exited.
+    async fn old_program_dies(&self) {
+        let pid = self.old.saved()["pid"].as_i64().unwrap() as i32;
+        assert!(pid > 0, "expected positive pid, got {pid}");
+        // SAFETY: this is the `sh` that this test started for the old session.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        for _ in 0..250 {
+            if self.w.refresh_agent(&self.old).await.is_ok_and(|agent| agent.require_live().is_err()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the holder did not notice the exit");
+    }
+
+    /// The old session was started ahead of its first task, and its program did not come up in time.
+    fn old_session_never_got_ready(&self) {
+        let db = self.history.db().unwrap();
+        db.execute(
+            "INSERT INTO warm_launches(launch,started_ms,instructions,hints)
+             SELECT id,?2,'','[]' FROM journal WHERE launch_key=?1",
+            params![self.old_key, now()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE structured_launches SET endpoint='',provider_session=NULL WHERE launch_key=?1",
+            [&self.old_key],
+        )
+        .unwrap();
+    }
+
+    /// A message from the app to the bot, as `POST /api/bots/{id}/messages` keeps it.
+    fn person_writes(&self) -> i64 {
+        let body = serde_json::from_value(json!({"text": TEXT, "client_message_id": "message-1"})).unwrap();
+        crate::bot_messages::admit(&self.history, &self.bot.id, body, &[]).unwrap()
+    }
+
+    fn queued(&self, task: i64) -> crate::history::PersonPending {
+        self.history.db().unwrap()
+            .query_row(
+                "SELECT id,bot,core_id,address,created_ms,task,prompt FROM person_pending WHERE task=?1",
+                [task],
+                |r| Ok(crate::history::PersonPending {
+                    id: r.get(0)?, bot: r.get(1)?, core_id: r.get(2)?, address: r.get(3)?,
+                    created_ms: r.get(4)?, task: r.get(5)?, prompt: r.get(6)?,
+                }),
+            )
+            .unwrap()
+    }
+
+    /// The states of the queue row and of the message, why it waits or failed, and the session it belongs to.
+    fn message(&self, task: i64) -> (String, String, Option<String>, Option<String>) {
+        self.history.db().unwrap()
+            .query_row(
+                "SELECT p.state,j.state,j.detail,j.address FROM person_pending p JOIN journal j ON j.id=p.task WHERE p.task=?1",
+                [task],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+    }
+
+    /// A message that waits for the old session itself, as a send to that session queues it.
+    fn queued_for_the_old_session(&self, bot: Option<&str>) -> i64 {
+        let task: i64 = self.history.db().unwrap()
+            .query_row(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES('core',?1,?2,?3,'task','pending',?4,?5) RETURNING id",
+                params![self.old.address, self.old.created_ms, self.bot.agent_name, TEXT, now()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        self.history.enqueue_person_pending_with_triage(bot, "core", &self.old, task, TEXT, false).unwrap();
+        task
+    }
+}
+
+/// The person wrote while the bot's session was starting. The program did not come up and the session ended.
+#[tokio::test]
+async fn a_message_for_a_session_that_ends_while_it_starts_goes_to_the_next_session() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.next_sessions_publish().await;
+    d.old_session_never_got_ready();
+    let task = d.person_writes();
+    let item = d.queued(task);
+
+    let delivery = deliver_person(&d.w, &item);
+    let death = async {
+        // The message is claimed and waits for the program when the session ends.
+        while d.message(task).0 != "delivering" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        d.old_program_dies().await;
+    };
+    let (settled, ()) = tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(delivery, death) })
+        .await
+        .unwrap();
+    assert!(!settled, "the message is not settled yet");
+    let (queue, state, detail, address) = d.message(task);
+    assert_eq!((queue.as_str(), state.as_str()), ("pending", "pending"), "it failed: {detail:?}");
+    assert_eq!(address, None, "it belongs to no session");
+    assert!(d.queued(task).prompt.contains(TEXT), "the text is kept");
+
+    let before = d.launches();
+    assert!(deliver_person(&d.w, &d.queued(task)).await);
+    let (queue, state, _, address) = d.message(task);
+    assert_eq!((queue.as_str(), state.as_str()), ("delivered", "sent"));
+    assert_ne!(address.as_deref(), Some(d.old.address.as_str()));
+    assert_eq!(d.launches(), before + 1, "one new session took it");
+}
+
+#[tokio::test]
+async fn a_message_queued_for_an_ended_session_moves_to_its_bot_but_not_from_a_helper() {
+    let d = desk(Wrapper::Accepts, true).await;
+    let first = d.queued_for_the_old_session(Some(&d.bot.id));
+    let second = d.queued_for_the_old_session(Some(&d.bot.id));
+    let helper = d.queued_for_the_old_session(None);
+    d.old_program_dies().await;
+
+    assert!(!deliver_person(&d.w, &d.queued(first)).await);
+    for task in [first, second] {
+        let (queue, state, _, address) = d.message(task);
+        assert_eq!((queue.as_str(), state.as_str(), address), ("pending", "pending", None));
+        let item = d.queued(task);
+        assert_eq!((item.address.as_str(), item.created_ms, item.prompt.as_str()), ("", 0, TEXT));
+        assert!(person_message::Request::load(&d.w, task).unwrap().is_some(), "it is a message to the bot now");
+    }
+
+    assert!(deliver_person(&d.w, &d.queued(helper)).await);
+    let (queue, state, detail, _) = d.message(helper);
+    assert_eq!((queue.as_str(), state.as_str()), ("failed", "not_sent"));
+    assert_eq!(detail.as_deref(), Some("The agent ended before the queued message could be sent."));
+}
+
+#[tokio::test]
+async fn only_a_send_that_typed_nothing_into_an_ended_session_is_repeated() {
+    use crate::core::{Failure, NOT_RUNNING};
+    let d = desk(Wrapper::Accepts, true).await;
+    let refused = Failure::Input("The provider is busy or the intended turn ended.");
+    assert!(!ended_unsent(&d.w, &d.old, &refused).await, "the session runs");
+    assert!(ended_unsent(&d.w, &d.old, &Failure::Input(NOT_RUNNING)).await);
+    d.old_program_dies().await;
+    assert!(ended_unsent(&d.w, &d.old, &refused).await);
+    assert!(!ended_unsent(&d.w, &d.old, &Failure::Uncertain).await, "it may have been typed");
+}
+
+impl Desk {
+    /// The next sessions start, but their program ends before it can take a message.
+    async fn next_programs_do_not_come_up(&mut self) {
+        keep_running(self.holder.as_ref().unwrap()).await;
+        let history = self.history.clone();
+        self.tasks.push(tokio::spawn(async move {
+            loop {
+                let _ = history.db().unwrap().execute(
+                    "UPDATE structured_launches SET error_kind='start_failed' WHERE endpoint IS NULL AND error_kind IS NULL",
+                    [],
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }));
+    }
+
+    fn counted_starts(&self) -> i64 {
+        self.history.db().unwrap()
+            .query_row("SELECT coalesce(sum(CAST(value AS INTEGER)),0) FROM bot_state WHERE key LIKE 'person_starts:%'", [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+// Helpers started by kind of task (`helper start --kind`), through a real start.
+
+impl Desk {
+    /// A desk whose helpers start in Core or in the holder, with the owner's built-in order turned on when `on`.
+    async fn with_kinds(on: bool) -> Desk {
+        let mut d = desk(Wrapper::Accepts, true).await;
+        d.helper_policy();
+        d.next_sessions_publish().await;
+        watch_at(&d.w, &mut Seen::default(), later()).await;
+        d.w.templates().await.unwrap();
+        if on {
+            let (status, saved) = d.save_matrix(json!({"rev": 1, "enabled": true})).await;
+            assert_eq!((status, &saved["matrix"]["rev"]), (200, &json!(2)), "{saved}");
+        }
+        d
+    }
+
+    /// The owner saves the built-in order with `change` on top.
+    async fn save_matrix(&self, change: Value) -> (u16, Value) {
+        let matrix = crate::helpers::Matrix::built_in().merged(&change.to_string()).unwrap();
+        crate::helpers::fixture::save_matrix(&self.w, &serde_json::to_value(matrix).unwrap()).await
+    }
+
+    /// Starts a helper with `fields` on top of what the oldest client sends.
+    async fn start_with(&self, fields: Value) -> Result<String, String> {
+        let folder = self.endpoint.as_ref().unwrap().parent().unwrap();
+        let mut start = json!({"do": "start", "name": null, "task": TEXT, "cwd": folder.to_str().unwrap()});
+        start.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        crate::helpers::fixture::act(&self.w, &self.old_key, serde_json::from_value(start).unwrap()).await
+    }
+
+    /// The program of `provider` has used `week` percent of its week, which ends in two days.
+    fn reading(&self, provider: &str, week: i64) {
+        let at = now();
+        let reading = json!({"provider": provider, "updated_ms": at,
+            "primary": {"used_percent": 0, "window_mins": 300, "resets_at": at / 1000 + 3_600},
+            "secondary": {"used_percent": week, "window_mins": 10_080, "resets_at": at / 1000 + 172_800}});
+        self.history.db().unwrap()
+            .execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES('core',?1,?2)",
+                params![format!("{provider}:"), reading.to_string()])
+            .unwrap();
+    }
+
+    /// The saved route of a helper, with what it runs on.
+    fn route(&self, name: &str) -> Value {
+        let row: String = self.history.db().unwrap()
+            .query_row(
+                "SELECT json_object('template',h.template,'model',h.model,'difficulty',h.difficulty,'source',r.source,
+                        'kind',r.kind,'effort',r.effort,'rev',r.config_rev,'rank',r.choice_rank,'skipped',json(r.skipped),
+                        'would_pick',r.would_pick,'week',r.pool_week,'finish',r.finish)
+                 FROM helpers h JOIN helper_routes r ON r.launch=h.launch WHERE h.name=?1",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&row).unwrap()
+    }
+
+    fn saved_helpers(&self) -> (i64, i64) {
+        self.history.db().unwrap()
+            .query_row("SELECT (SELECT count(*) FROM helpers),(SELECT count(*) FROM helper_routes)", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_program_that_never_comes_up_is_started_three_times_for_a_message_which_then_fails() {
+    use person_message::{GAVE_UP, MAX_STARTS};
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.next_programs_do_not_come_up().await;
+    d.w.end_agent(&d.old).await.unwrap();
+    let task = d.person_writes();
+    let before = d.launches();
+
+    for start in 1..=MAX_STARTS {
+        assert!(!deliver_person(&d.w, &d.queued(task)).await, "start {start}");
+        let (queue, state, detail, _) = d.message(task);
+        assert_eq!((queue.as_str(), state.as_str()), ("pending", "pending"), "start {start}: {detail:?}");
+        assert!(detail.unwrap().contains(crate::agent::claude_stream::NOT_STARTED));
+        assert_eq!((d.launches(), d.counted_starts()), (before + start, start));
+        crate::bots::write(&d.history, rules::give_up).unwrap();
+        assert_eq!(d.counted_starts(), start, "the count stays while the message waits");
+    }
+
+    assert!(deliver_person(&d.w, &d.queued(task)).await, "the message is settled");
+    let (queue, state, detail, _) = d.message(task);
+    assert_eq!((queue.as_str(), state.as_str()), ("failed", "not_sent"));
+    assert_eq!(detail.as_deref(), Some(GAVE_UP));
+    assert!(GAVE_UP.contains(&format!("{MAX_STARTS} times")));
+    assert_eq!(d.launches(), before + MAX_STARTS, "nothing was started after the last attempt");
+    crate::bots::write(&d.history, rules::give_up).unwrap();
+    assert_eq!(d.counted_starts(), 0);
+}
+
+#[tokio::test]
+async fn a_message_is_not_given_up_while_no_session_can_be_started_at_all() {
+    let d = desk(Wrapper::Accepts, true).await;
+    d.w.end_agent(&d.old).await.unwrap();
+    d.without_holder();
+    let task = d.person_writes();
+    for _ in 0..person_message::MAX_STARTS + 2 {
+        assert!(!deliver_person(&d.w, &d.queued(task)).await);
+        let (queue, state, _, _) = d.message(task);
+        assert_eq!((queue.as_str(), state.as_str()), ("pending", "pending"));
+    }
+    assert_eq!(d.counted_starts(), 0);
+}
+
+#[tokio::test]
+async fn a_kind_without_a_difficulty_gets_its_own_time_limit() {
+    let d = Desk::with_kinds(true).await;
+    let started = d.start_with(json!({"kind": "vision_video_3d", "name": "video"})).await.unwrap();
+    assert!(started.contains("video (vision_video_3d, hard: swarmhub-claude, model opus; 1st choice)"), "{started}");
+    let route = d.route("video");
+    assert_eq!((&route["difficulty"], &route["effort"], &route["finish"]), (&json!("hard"), &json!("xhigh"), &Value::Null));
+    // The policy sets no limit of its own for hard tasks, so it is 7,200 seconds.
+    let (key, ..) = d.helper_launch("video");
+    let asked = |seconds_ago: i64| {
+        d.history.db().unwrap()
+            .execute("UPDATE journal SET at_ms=?2 WHERE launch_key=?1", params![key, now() - seconds_ago * 1000])
+            .unwrap();
+    };
+    asked(7_000);
+    crate::helpers::stop_answered(&d.w).await;
+    assert_eq!(d.route("video")["finish"], Value::Null, "an easy or medium helper would have been stopped");
+    asked(7_260);
+    crate::helpers::stop_answered(&d.w).await;
+    assert_eq!(d.route("video")["finish"], "timeout");
+}
+
+#[tokio::test]
+async fn a_started_helper_has_its_route_and_its_ending_saved() {
+    let d = Desk::with_kinds(true).await;
+    d.reading("Claude", 86);
+    d.reading("Antigravity Gemini", 10);
+    let started = d.start_with(json!({"kind": "coding", "name": "coder"})).await.unwrap();
+    assert!(started.contains("coder (coding, medium: swarmhub-antigravity, model gemini-4-neon-high; choice 2, opus is near its limit)"), "{started}");
+    assert_eq!(d.route("coder"), json!({
+        "template": OLD, "model": "gemini-4-neon-high", "difficulty": "medium", "source": "kind", "kind": "coding",
+        "effort": null, "rev": 2, "rank": 2, "skipped": [{"model": "opus", "why": "near"}], "would_pick": null,
+        "week": 10, "finish": null,
+    }));
+    // The same reading leaves 3D and video on Opus.
+    d.start_with(json!({"kind": "vision_video_3d", "name": "video"})).await.unwrap();
+    assert_eq!((&d.route("video")["model"], &d.route("video")["rank"]), (&json!("opus"), &json!(1)));
+    assert_eq!(d.saved_helpers(), (2, 2));
+
+    let (key, ..) = d.helper_launch("coder");
+    crate::history::publish_reply(d.history.file(), &key, "Antigravity", "Done", Some("a")).unwrap();
+    crate::helpers::stop_answered(&d.w).await;
+    assert_eq!((&d.route("coder")["finish"], &d.route("video")["finish"]), (&json!("answered"), &Value::Null));
+}
+
+#[tokio::test]
+async fn of_equal_models_the_one_with_more_quota_left_at_the_reset_starts_and_the_reason_is_saved() {
+    let quota = |d: &Desk, name: &str| -> (Option<f64>, Option<String>) {
+        d.history.db().unwrap()
+            .query_row("SELECT r.pool_projected,r.pick_reason FROM helpers h JOIN helper_routes r ON r.launch=h.launch WHERE h.name=?1",
+                [name], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    };
+    let reason = "choice 2, opus is as good but on course to use 56% of its quota by the reset, against 14%";
+    // Five of the seven days are gone.
+    let d = Desk::with_kinds(true).await;
+    d.reading("Claude", 40);
+    d.reading("Antigravity Gemini", 10);
+    let started = d.start_with(json!({"kind": "coding", "name": "coder"})).await.unwrap();
+    assert!(started.contains(&format!("model gemini-4-neon-high; {reason})")), "{started}");
+    let route = d.route("coder");
+    assert_eq!((&route["rank"], &route["skipped"]), (&json!(2), &json!([{"model": "opus", "why": "busier", "projected_pct": 56.0}])));
+    assert_eq!(quota(&d, "coder"), (Some(14.0), Some(reason.to_owned())));
+    drop(d);
+
+    // In the trial the difficulty's model starts, and the reason is that of the model the kind would have got.
+    let d = Desk::with_kinds(false).await;
+    d.reading("Claude", 40);
+    d.reading("Antigravity Gemini", 10);
+    d.start_with(json!({"kind": "coding", "name": "trial"})).await.unwrap();
+    let route = d.route("trial");
+    assert_eq!((&route["model"], &route["would_pick"], &route["skipped"]), (&json!("sonnet"), &json!("neon-high"), &Value::Null));
+    assert_eq!(quota(&d, "trial"), (Some(56.0), Some(reason.to_owned())));
+}
+
+#[tokio::test]
+async fn no_helper_is_saved_when_every_model_of_the_kind_is_out_of_quota() {
+    let d = Desk::with_kinds(true).await;
+    d.reading("Claude", 100);
+    d.reading("Antigravity Gemini", 100);
+    d.reading("Antigravity Claude and GPT", 100);
+    let refused = d.start_with(json!({"kind": "coding", "name": "coder"})).await.unwrap_err();
+    assert!(refused.contains("No flat-rate model for coding has quota left. Next reset: 2"), "{refused}");
+    assert_eq!(d.saved_helpers(), (0, 0));
+    assert!(d.terminals.lock().unwrap().is_empty() && d.helpers().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_bots_own_helper_model_wins_over_the_kind() {
+    use crate::helpers::{Action, fixture::act};
+    let d = Desk::with_kinds(true).await;
+    {
+        let db = d.history.db().unwrap();
+        db.execute("INSERT INTO bot_agent_settings(bot,helper_template,helper_model) VALUES(?1,?2,'sonnet')", params![d.bot.id, NEW]).unwrap();
+        db.execute("UPDATE journal SET parent_bot_id=?1 WHERE launch_key=?2", params![d.bot.id, d.old_key]).unwrap();
+    }
+    d.start_with(json!({"kind": "coding", "name": "pinned"})).await.unwrap();
+    let route = d.route("pinned");
+    assert_eq!((&route["template"], &route["model"]), (&json!(NEW), &json!("sonnet")));
+    assert_eq!((&route["source"], &route["kind"], &route["rank"]), (&json!("bot_pin"), &json!("coding"), &Value::Null));
+    let listed = act(&d.w, &d.old_key, Action::List).await.unwrap();
+    assert!(listed.contains("pinned · coding, medium · sonnet"), "{listed}");
+}
+
+#[tokio::test]
+async fn a_start_by_difficulty_alone_picks_the_same_tier_as_before() {
+    for on in [false, true] {
+        let d = Desk::with_kinds(on).await;
+        // What the CLI sends for `--difficulty medium`, and MCP for a call that names neither.
+        for (name, fields) in [("cli", json!({"difficulty": "medium"})), ("mcp", json!({}))] {
+            let mut fields = fields;
+            fields["name"] = json!(name);
+            let started = d.start_with(fields).await.unwrap();
+            assert!(started.contains(&format!("{name} (medium: swarmhub-claude, model sonnet)")), "{started}");
+            let route = d.route(name);
+            assert_eq!((&route["source"], &route["kind"], &route["rank"]), (&json!("difficulty"), &Value::Null, &Value::Null));
+        }
+        if !on {
+            // In the trial a kind is only recorded, with the model it would have got.
+            d.start_with(json!({"kind": "vision_video_3d", "name": "trial"})).await.unwrap();
+            let route = d.route("trial");
+            assert_eq!((&route["model"], &route["difficulty"], &route["source"]), (&json!("sonnet"), &json!("medium"), &json!("difficulty")));
+            assert_eq!((&route["kind"], &route["would_pick"]), (&json!("vision_video_3d"), &json!("opus")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rollback_to_core_ends_the_idle_holder_session_with_a_note_and_leaves_a_working_one() {
+    let d = desk(Wrapper::Refuses, false).await;
+    let look = async || {
+        let mut agents = d.w.agents().await.unwrap();
+        structured::reconcile_terminals(&d.history, &mut agents);
+        retired_gemini(&d.w, "core", &agents).await;
+    };
+    let busy = |logical: Option<&str>| {
+        d.history.db().unwrap().execute("UPDATE structured_launches SET active_logical=?1", [logical]).unwrap();
+    };
+    d.old_session_replied("The sample build is green.");
+    look().await;
+    assert!(d.old_runs().await, "the bot still uses the holder");
+
+    set_bot_session_backend(&d.history.db().unwrap(), &d.bot.id, SessionBackendKind::Core, false).unwrap();
+    busy(Some("task:1"));
+    look().await;
+    assert!(d.old_runs().await, "a working turn is never ended");
+    assert!(d.notes().is_empty());
+
+    busy(None);
+    look().await;
+    assert!(!d.old_runs().await);
+    let notes = d.notes();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("The sample build is green."), "the next session reads the recent exchanges");
+}
+
+#[tokio::test]
+async fn the_next_message_after_a_rollback_starts_a_session_in_core() {
+    let d = desk(Wrapper::Refuses, false).await;
+    d.old_session_replied("The sample build is green.");
+    set_bot_session_backend(&d.history.db().unwrap(), &d.bot.id, SessionBackendKind::Core, false).unwrap();
+    d.change_program();
+    let agent = resolve_bot_agent_for_person(&d.w, "core", &d.bot.id).await.unwrap().unwrap();
+    assert_eq!((agent.template.as_deref(), agent.is_holder()), (Some(NEW), false));
+    assert!(!d.old_runs().await);
+    assert_eq!(d.terminals.lock().unwrap().len(), 1);
+    assert_eq!(d.notes().len(), 1, "the new session reads the recent exchanges");
+}
+
+#[tokio::test]
+async fn a_bot_that_may_fall_back_keeps_its_core_session_and_a_pinned_one_leaves_it() {
+    let d = desk(Wrapper::Refuses, false).await;
+    let core: Terminal = serde_json::from_value(json!({
+        "address": "t9", "created_ms": 1, "state": "live", "name": "worker", "template": OLD,
+    })).unwrap();
+    for (backend, strict, leaves_holder, leaves_core) in [
+        (SessionBackendKind::Core, false, true, false),
+        (SessionBackendKind::Holder, false, false, false),
+        (SessionBackendKind::Holder, true, false, true),
+    ] {
+        let db = d.history.db().unwrap();
+        set_bot_session_backend(&db, &d.bot.id, backend, strict).unwrap();
+        assert_eq!(left_backend(&db, &d.bot, &d.old), leaves_holder);
+        assert_eq!(left_backend(&db, &d.bot, &core), leaves_core);
+    }
+}
+
+#[tokio::test]
+async fn the_workspace_refuses_a_review_with_a_kind_and_an_unknown_kind() {
+    let d = Desk::with_kinds(true).await;
+    let review = d.start_with(json!({
+        "review": true, "kind": "coding", "task": "main", "diff": "diff --git a/x b/x\n+one line\n", "fingerprint": "head=abc123",
+    })).await.unwrap_err();
+    assert!(review.contains("leave out --kind"), "{review}");
+    let unknown = d.start_with(json!({"kind": "painting", "difficulty": "easy"})).await.unwrap_err();
+    assert!(crate::helpers::Kind::ALL.iter().all(|kind| unknown.contains(kind.name())), "{unknown}");
+    assert_eq!(d.saved_helpers(), (0, 0));
+}
+
+#[tokio::test]
+async fn a_stale_save_gets_409_and_only_the_main_bot_may_change_part_of_the_matrix() {
+    use crate::helpers::{Action, fixture::act};
+    let d = Desk::with_kinds(true).await;
+    // The app still has revision 1.
+    let (status, answer) = d.save_matrix(json!({"rev": 1, "enabled": false})).await;
+    assert_eq!(status, 409, "{answer}");
+    let (status, answer) = d.save_matrix(json!({"rev": 2, "models": {"opus": {"model": "gemini-4-carbon-low"}}})).await;
+    assert!(status == 400 && answer["error"].as_str().unwrap().contains("may not run on"), "{status} {answer}");
+
+    let change = |change: Value| Action::Matrix { change: Some(change.to_string()) };
+    let order = json!({"rev": 2, "kinds": {"coding": {"order": ["neon-high", "opus"]}}});
+    let refused = act(&d.w, &d.old_key, change(order.clone())).await.unwrap_err();
+    assert!(refused.contains("Only the main bot"), "{refused}");
+
+    // The main bot's session runs in Core.
+    d.terminals.lock().unwrap().push(json!({
+        "address": "t1", "created_ms": 42, "name": "chief", "state": "live", "template": OLD, "turn": 1,
+        "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": d.chief_key},
+        "status": {"state": "idle", "app": "antigravity", "msg": ""}, "test_screen": BOX,
+    }));
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    for beyond in [json!({"rev": 2, "models": {"astra": {"enabled": true}}}), json!({"rev": 2, "review": {"allow_same_provider": true}})] {
+        assert!(act(&d.w, &d.chief_key, change(beyond)).await.unwrap_err().contains("person"));
+    }
+    let saved: Value = serde_json::from_str(&act(&d.w, &d.chief_key, change(order)).await.unwrap()).unwrap();
+    assert_eq!((&saved["matrix"]["rev"], &saved["matrix"]["kinds"]["coding"]["order"][0]), (&json!(3), &json!("neon-high")));
+}
+
+#[tokio::test]
+async fn a_session_ended_in_the_middle_of_a_turn_does_not_stay_busy() {
+    let hold = |d: &Desk| {
+        d.history.db().unwrap()
+            .execute("UPDATE structured_launches SET active_logical='task:1',endpoint='/nonexistent/turn'", []).unwrap();
+    };
+    let held = |d: &Desk| -> bool {
+        d.history.db().unwrap()
+            .query_row("SELECT active_logical IS NOT NULL FROM structured_launches", [], |r| r.get(0)).unwrap()
+    };
+    let d = desk(Wrapper::Refuses, false).await;
+    hold(&d);
+    d.w.end_agent(&d.old).await.unwrap();
+    assert!(!held(&d));
+
+    // The holder ended it, but nobody got the answer. No list shows it any more.
+    let d = desk(Wrapper::Refuses, false).await;
+    hold(&d);
+    d.holder.as_ref().unwrap().end_session(&d.old).await.unwrap();
+    assert!(held(&d));
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    assert!(!held(&d));
 }

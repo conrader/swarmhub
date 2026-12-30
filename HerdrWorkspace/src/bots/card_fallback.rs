@@ -3,10 +3,14 @@
 //! - When: once the card has waited `card_jarvis_fallback_minutes` (10; 0 never), or at once while the person is
 //!   offline (`card_jarvis_offline_immediate`): no app has asked this server for anything for more than
 //!   `person_offline_grace_minutes` (5). After a start the person counts as just seen.
+//! - First: with `card_jarvis_first` (off by default) such a card goes to the main bot as soon as it is posted, and
+//!   the person does not see it meanwhile (`gate_until_ms`, `card_jarvis_hold_minutes` at most). The gate always
+//!   ends: with the main bot's answer, when it gives the card back, when the person writes, or when its time is up.
 //! - What: only `choices` cards of `bot_cards`, never a draft, never a card of the main bot itself, never a card
-//!   the server posted (a quota choice). `classify` fails closed: a card goes to the main bot only when its own
-//!   words name routine internal work (or getting past a routine web popup, `Excused`) and neither it nor its reply
-//!   shows a hard brake. Anything else waits for the person, exactly as before.
+//!   the server posted (a quota choice). `judge` keeps every card whose own words show a hard brake with the person.
+//!   A noun such as "invoice" is only a topic: it counts with an act beside it, or on a card that names no work
+//!   (`TOPICS`). A message to one member of the person's own team is no hard brake (`Team::sends`). The words of the
+//!   reply above decide only for a card that does not say what it is about; the main bot reads them in the ask.
 //! - How: one ask (`bot_messages`) from the card's bot to the main bot, once per card. One undelivered ask at a
 //!   time and `MAX_OPEN` unanswered ones, so a busy main bot is not woken again and again. The same question of the
 //!   same bot is not put to it twice within `SAME_TOPIC_MS`; a card that asks an open one again takes over its ask.
@@ -22,10 +26,14 @@
 use super::card_defaults::{asked, same_question};
 use super::rules::{self, About, Closing, Message, Post};
 use super::{Bot, Ctx, blocks, card_life, notes, quota_fallback, todo_autotrack};
+use team::Sends;
+pub(crate) use team::{TEAM, Team};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicI64, Ordering};
+
+mod team;
 
 const MINUTE_MS: i64 = 60_000;
 /// The same question of the same bot goes to the main bot at most once in this time.
@@ -38,6 +46,13 @@ pub(crate) const ESCALATE: &str = "ESCALATE_PERSON";
 pub(crate) const CODE: &str = "card_fallback";
 /// A card with more text than this is not summed up for the main bot: the person reads it.
 const CARD_CHARS: usize = 2_500;
+/// How much of the reply above the card the main bot reads: its end.
+const REPLY_CHARS: usize = 1_500;
+/// Which rules decided a row of `bot_card_fallbacks` (`rules_version`), for the audit. Rows from before have none.
+const RULES_VERSION: i64 = 3;
+/// How far back `decisions` goes.
+const DECISIONS_MS: i64 = 7 * 24 * 60 * MINUTE_MS;
+const JARVIS_FIRST: &str = "jarvis_first";
 
 // ---- Settings.
 
@@ -51,20 +66,34 @@ pub(crate) struct Config {
     pub card_jarvis_fallback_minutes: u64,
     pub card_jarvis_offline_immediate: bool,
     pub person_offline_grace_minutes: u64,
+    /// Cards the main bot may decide go to it at once, before the person sees them.
+    pub card_jarvis_first: bool,
+    /// The person sees such a card after this long, answered or not.
+    pub card_jarvis_hold_minutes: u64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { card_jarvis_fallback_minutes: 10, card_jarvis_offline_immediate: true, person_offline_grace_minutes: 5 }
+        Self {
+            card_jarvis_fallback_minutes: 10,
+            card_jarvis_offline_immediate: true,
+            person_offline_grace_minutes: 5,
+            card_jarvis_first: false,
+            card_jarvis_hold_minutes: 7,
+        }
     }
 }
 
 /// The numbers among the settings, with their lowest and highest values.
-pub(crate) const BOUNDS: [(&str, u64, u64); 2] =
-    [("card_jarvis_fallback_minutes", 0, 1_440), ("person_offline_grace_minutes", 1, 1_440)];
+pub(crate) const BOUNDS: [(&str, u64, u64); 3] = [
+    ("card_jarvis_fallback_minutes", 0, 1_440),
+    ("person_offline_grace_minutes", 1, 1_440),
+    ("card_jarvis_hold_minutes", 1, 60),
+];
 const OFFLINE_IMMEDIATE: &str = "card_jarvis_offline_immediate";
+const FIRST: &str = "card_jarvis_first";
 /// Every settings name kept here.
-pub(crate) const NAMES: [&str; 3] = [BOUNDS[0].0, OFFLINE_IMMEDIATE, BOUNDS[1].0];
+pub(crate) const NAMES: [&str; 5] = [BOUNDS[0].0, OFFLINE_IMMEDIATE, BOUNDS[1].0, FIRST, BOUNDS[2].0];
 
 impl Config {
     pub(crate) fn load(db: &Connection) -> rusqlite::Result<Self> {
@@ -86,7 +115,11 @@ impl Config {
     /// These settings with the wanted ones applied, or why they cannot be saved. Other keys are left alone.
     pub(crate) fn with(self, wanted: &Map<String, Value>) -> Result<Self, String> {
         let mut config = self;
-        let numbers = [&mut config.card_jarvis_fallback_minutes, &mut config.person_offline_grace_minutes];
+        let numbers = [
+            &mut config.card_jarvis_fallback_minutes,
+            &mut config.person_offline_grace_minutes,
+            &mut config.card_jarvis_hold_minutes,
+        ];
         for ((name, low, high), field) in BOUNDS.iter().zip(numbers) {
             if let Some(value) = wanted.get(*name) {
                 *field = value
@@ -95,9 +128,14 @@ impl Config {
                     .ok_or_else(|| format!("{name} must be a whole number of minutes from {low} to {high}."))?;
             }
         }
-        if let Some(value) = wanted.get(OFFLINE_IMMEDIATE) {
-            config.card_jarvis_offline_immediate =
-                value.as_bool().ok_or_else(|| format!("{OFFLINE_IMMEDIATE} must be true or false."))?;
+        let switches = [
+            (OFFLINE_IMMEDIATE, &mut config.card_jarvis_offline_immediate),
+            (FIRST, &mut config.card_jarvis_first),
+        ];
+        for (name, field) in switches {
+            if let Some(value) = wanted.get(name) {
+                *field = value.as_bool().ok_or_else(|| format!("{name} must be true or false."))?;
+            }
         }
         Ok(config)
     }
@@ -107,6 +145,8 @@ impl Config {
         shown[BOUNDS[0].0] = json!(self.card_jarvis_fallback_minutes);
         shown[OFFLINE_IMMEDIATE] = json!(self.card_jarvis_offline_immediate);
         shown[BOUNDS[1].0] = json!(self.person_offline_grace_minutes);
+        shown[FIRST] = json!(self.card_jarvis_first);
+        shown[BOUNDS[2].0] = json!(self.card_jarvis_hold_minutes);
     }
 }
 
@@ -140,8 +180,10 @@ impl Presence {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
-    /// Routine internal work by the card's own words: the main bot may answer it.
+    /// Routine internal work by the card's own words, or a message to the person's own team: the main bot may answer.
     Routine,
+    /// The card does not say what it is about, and nothing speaks against it: the main bot may answer, told so.
+    Triage,
     /// The person decides, and why.
     Person(&'static str),
 }
@@ -150,60 +192,63 @@ const AMBIGUOUS: &str = "ambiguous";
 const SPEND: &str = "customer_billing_or_charge";
 const OUTBOUND: &str = "external_outbound_send";
 const ACCESS: &str = "prod_secret_mutation";
+const DATA_LOSS: &str = "irreversible_unique_data_loss";
+const HARD_BRAKE_FLAG: &str = "hard_brake_flag";
 
 /// Words that keep a card with the person, by hard brake (`bot_agent_settings::HardBrake` names where there is
 /// one). They apply whatever hard brakes are configured. `x*` is any word starting with x. A word after `~` is
 /// too common in a bot's prose to mean anything there, so it counts only in the card itself. Polish is written
 /// without its marks (`fold`). A word too many here costs a wait; a word too few lets a hard brake through.
 const BRAKES: &[(&str, &[&str])] = &[
-    ("hard_brake_flag", &["hard brake*", "hardbrake*"]),
+    (HARD_BRAKE_FLAG, &["hard brake*", "hardbrake*"]),
     (SPEND, &[
-        "pay", "pays", "paid", "paying", "payment*", "payout*", "payable*", "prepay*", "repay*", "invoic*", "refund*",
+        "pay", "pays", "paid", "paying", "payment*", "payout*", "payable*", "prepay*", "repay*", "refund*",
         "reimburs*", "purchas*", "buy", "buys", "buying", "bought", "~order", "~orders", "~ordering", "~subscri*",
         "subscription*", "billing", "billed", "~bill", "~bills", "charge", "charges", "charged", "charging",
-        "~transfer*", "~wire", "stripe*", "paypal*", "revolut*", "bank*", "iban", "~credit*", "~debit*", "money",
+        "~wire", "stripe*", "paypal*", "revolut*", "iban", "~credit*", "~debit*", "money",
         "~spend*", "~spent", "~cost*", "~pric*", "~fee", "~fees", "~budget*", "~quota*", "~discount*", "donat*",
         "~deposit*", "~expens*", "~financ*", "~fund*", "~invest", "~investment*", "top up", "topup*", "~book",
         "~booking*", "~reserv*", "hotel*", "~flight*", "~rent*", "pln", "usd", "eur", "gbp", "chf", "thb", "jpy",
         "cny", "~btc", "~eth", "~usdt", "zl", "zloty*", "baht*", "dollar*", "euro", "euros",
-        "zapla*", "placi*", "platn*", "oplac*", "oplat*", "przelew*", "faktur*", "rachun*", "zakup*", "kup", "kupi*",
+        "zapla*", "placi*", "platn*", "oplac*", "oplat*", "zakup*", "kup", "kupi*",
         "kupn*", "zwrot*", "zamow*", "pieniad*", "pieniedz*", "~koszt*", "~cen", "~cena", "~ceny", "~cene",
         "abonament*", "subskryp*", "wydat*", "~budzet*", "kaucj*", "zaliczk*", "~rezerw*", "~wplac*", "wplat*",
-        "wyplat*",
+        "wyplat*", "wyplac*", "renew*", "odnow*", "odnaw*", "przedluz*", "withdraw*", "przela*", "przelej*",
     ]),
     (OUTBOUND, &[
         "~send*", "~sent", "~resend*", "send it", "send the", "send this", "~email*", "~e mail*", "~mail*", "~gmail*",
         "~outlook", "~smtp", "~whatsapp*", "~telegram*", "~wechat*", "~messenger*", "~slack*", "~discord*",
         "linkedin*", "~twitter*", "tweet*", "~facebook*", "~instagram*", "~tiktok*", "~youtube*", "~reddit*", "~sms*",
         "~imessage*", "~dm", "~dms", "outreach*", "newsletter*", "~campaign*", "~customer*", "~client*", "~vendor*",
-        "~supplier*", "~partner*", "~contact*", "~invit*", "~publish*", "~public*", "~post", "~posts", "~posting",
+        "~supplier*", "~contact*", "~invit*", "~publish*", "~public*", "~post", "~posts", "~posting",
         "~posted", "~announc*", "~broadcast*", "~share*", "~sharing", "~forward*", "~notif*", "~messag*",
-        "~respond*", "~reply*", "~replies", "~upload*", "~submit*", "~submission*", "~social", "~press", "~phone*",
+        "~upload*", "~submit*", "~submission*", "~social", "~press", "~phone*",
         "~external*", "~open source*",
         "wyslij*", "~wysla*", "~wysyl*", "~wiadomosc*", "~klient*", "~kontrahent*", "~dostawc*", "~opublik*",
-        "~publik*", "~udostepn*", "~zapros*", "~zaprasz*", "~odpisz*", "~odpowiedz*", "~powiadom*", "~napisz*",
-        "~skontakt*", "~zadzwon*", "~oglos*",
+        "~publikuj*", "~publikow*", "~udostepn*", "~zapros*", "~zaprasz*", "~odpisz*", "~powiadom*", "~napisz*", "~napisa*",
+        "~skontakt*", "~zadzwon*", "~oglos*", "~reply*", "~replies", "~respond*", "~partner*", "~odpowiedziec",
+        "~odpowiedzmy", "~odpowiem*", "~odpowiadac", "~odpowiadaj*",
     ]),
     (ACCESS, &[
         "password*", "passwd*", "passphrase*", "passcode*", "passkey*", "~secret*", "credential*", "api key*",
         "apikey*", "private key*", "access key*", "access token*", "api token*", "refresh token*", "~key", "~keys",
         "~token*", "~bearer", "oauth*", "2fa", "mfa", "totp*", "otp", "otps", "one time code*", "verification code*",
-        "~login*", "~log in", "~logged in", "~logout*", "~sign in", "~signin*", "~signed in", "~signup*", "~sign up",
+        "~login*", "~logout*", "~sign in", "~signin*", "~signed in", "~signup*", "~sign up",
         "captcha*", "recaptcha*", "~auth", "~authent*", "~authoriz*", "~authoris*", "~cert", "~certs",
-        "~certificat*", "~ssh", "~gpg", "~pgp", "~vault*", "~permission*", "~privileg*", "~access*", "~grant*",
+        "~certificat*", "~gpg", "~pgp", "~vault*", "~permission*", "~privileg*", "~grant*", "pairing code*",
         "~revok*", "~rotat*", "~cookie*", "~env", "~dotenv", "~sudo", "~bypass*", "~overrid*", "~guardrail*",
         "~sandbox*", "~sso", "seed phrase*", "~account*", "~security", "~consent screen*",
-        "haslo", "hasla", "haslem", "~klucz*", "~logowan*", "~zalog*", "~dostep*", "~uprawn*", "poswiadczen*",
+        "haslo", "hasla", "haslem", "~klucz*", "~logowan*", "~kod parowan*", "~uprawn*", "poswiadczen*",
         "~konto", "~konta", "~kontem", "~koncie",
     ]),
-    ("irreversible_unique_data_loss", &[
+    (DATA_LOSS, &[
         "~delet*", "~remov*", "~drop*", "~wip*", "~eras*", "~purg*", "~destroy*", "~destruct*", "~truncat*",
         "~reset*", "~overwrit*", "~forc*", "~discard*", "~prun*", "~uninstall*", "~rm", "rm rf", "~clean*", "~clear*",
         "irreversibl*", "~permanent*", "unrecoverabl*", "data loss", "~lose", "~loses", "~loss", "~lost",
         "~databas*", "~db", "~migrat*", "~restor*", "~backup*", "~format", "drop table*", "drop database*",
-        "delete user*", "delete all", "delete the user*", "~data", "~volume*",
+        "delete user*", "delete all", "delete the user*", "~volume*", "deactivat*", "dezaktyw*", "~migracj*",
         "~usun*", "~usuw*", "~skas*", "~kasow*", "~kasuj*", "~wyczysc*", "~czysc*", "~nadpis*", "nieodwracaln*",
-        "~przywroc*", "~baza", "~baze", "~bazy", "~danych", "~dane",
+        "~przywroc*", "~baza", "~baze", "~bazy",
     ]),
     ("legal_tax_or_hr", &[
         "legal*", "law", "laws", "lawyer*", "attorney*", "solicitor*", "~court*", "lawsuit*", "litigat*", "~sue",
@@ -215,17 +260,91 @@ const BRAKES: &[(&str, &[&str])] = &[
         "passport*", "immigrat*", "insuranc*", "~medical*", "~doctor*", "~patient*",
         "prawn*", "~prawo", "~sad", "~sadu", "sadow*", "~sadzie", "~umow*", "~podpis*", "podat*", "pozew*", "pozwu",
         "zatrudn*", "zwolnien*", "~zwoln*", "wynagrodz*", "~pracowni*", "~urzad*", "~urzed*", "ubezpiecz*",
-        "komornik*", "egzekuc*",
+        "komornik*", "egzekuc*", "w 8", "w 9", "w 8ben*", "podwyzk*", "pensj*",
     ]),
 ];
 
-/// Reaches the person's running systems: not a hard brake by name, but not clearly routine either.
-const UNCLEAR: &[&str] = &[
+/// Nouns that name a hard brake's topic, not the act: work on an invoice parser pays no invoice. In the card one
+/// counts as its brake when the card names no work (`works`), or when the card does it (`performed`). In a reply it
+/// always counts, unless it is too common there (`~`).
+struct Topic {
+    brake: &'static str,
+    nouns: &'static [&'static str],
+    /// Acts on either side of the noun: Polish also puts the object first ("Przelew wykonać po wdrożeniu?").
+    acts: &'static [&'static str],
+    /// Acts only before it: behind it they mean something else ("the invoice fix to staging", "przelew do biura").
+    before: &'static [&'static str],
+    /// The nouns that are also the act itself: "Merge and transfer the domain".
+    verbs: &'static [&'static str],
+}
+
+const TOPICS: &[Topic] = &[
+    Topic {
+        brake: SPEND,
+        nouns: &["faktur*", "invoic*", "przelew*", "rachun*", "~transfer*", "bank*"],
+        acts: &[
+            "approved", "authoriz*", "authoris*", "zrob*", "wykon*", "wysl*", "wyslij*", "wysyl*", "wrzuc*", "zlec*",
+            "zatwierdz*", "zaakcept*", "podpis*", "wystaw*", "anuluj*", "anulow*", "ureguluj*", "uregulow*",
+            "rozlicz*", "nada*",
+        ],
+        before: &[
+            "make", "making", "do", "send", "sending", "approve", "sign", "issue", "execute", "submit", "initiate",
+            "cancel*", "schedul*", "settle*", "stage", "staging",
+        ],
+        verbs: &["transfer*"],
+    },
+    Topic {
+        brake: OUTBOUND,
+        // "Szkic odpowiedzi" is a draft. The verbs of replying are in `BRAKES`; only "odpowiedz" is both.
+        nouns: &["~publik*", "~odpowiedz*"],
+        acts: &["wysl*", "wyslij*", "wysyl*", "napisz*", "zrob*"],
+        before: &["send", "sending", "post", "posting", "submit"],
+        verbs: &["odpowiedz"],
+    },
+    Topic {
+        brake: ACCESS,
+        nouns: &["~access*", "~dostep*", "~ssh"],
+        acts: &[
+            "daj", "dac", "dajmy", "dodaj*", "dodac*", "nada*", "odbier*", "odebra*", "przyzna*", "udziel*",
+            "przydziel*", "zloz*", "ogranicz*",
+        ],
+        before: &[
+            "grant*", "give", "gives", "giving", "revoke*", "remove*", "request*", "restore*", "get", "add", "rotate*",
+            "limit*",
+        ],
+        verbs: &["access*"],
+    },
+    Topic {
+        brake: DATA_LOSS,
+        nouns: &["~danych", "~dane", "~data"],
+        acts: &[
+            "delet*", "remov*", "wip*", "eras*", "purg*", "usun*", "usuw*", "skas*", "kasow*", "kasuj*", "wyczysc*",
+            "czysc*", "nadpis*",
+        ],
+        before: &[],
+        verbs: &[],
+    },
+];
+/// How many words from a topic noun its act may stand, and from a sign-in its "SSH".
+const REACH: usize = 3;
+/// Words that start another part of a sentence. A comma does too (`parted`).
+const CONJUNCTIONS: &[&str] = &["i", "oraz", "lub", "albo", "ale", "potem", "nastepnie", "and", "or", "but", "then"];
+/// After one of these, a conjunction or nothing at all, a word that may be a noun or a verb is read as the verb.
+const VERB_LEADS: &[&str] = &[
+    "to", "we", "you", "it", "they", "should", "can", "could", "must", "will", "please", "just", "also", "now", "first",
+    "not", "lets", "before", "after", "without", "by", "prosze", "nie", "teraz", "najpierw",
+];
+
+/// Signing in to a panel is always the person's; signing in to the person's own server over SSH is work (`over_ssh`).
+const SIGN_IN: &[&str] = &["~zalog*", "~log in", "~logged in"];
+
+/// Reaches the person's running systems. That is work, not a hard brake: the main bot weighs the timing.
+const DEPLOY: &[&str] = &[
     "deploy*", "redeploy*", "releas*", "~ship*", "rollout*", "roll out", "rollback*", "roll back", "~prod",
     "production", "~live", "wdroz*", "wdraz*", "wyda*",
 ];
 
-/// Routine internal work. A card that names none of it is ambiguous ("Go ahead?"), and stays with the person.
+/// Routine internal work. A card that names neither this nor a deployment does not say what it is about ("Go ahead?").
 const ROUTINE: &[&str] = &[
     "merge*", "merging", "rebas*", "branch*", "commit*", "pr", "prs", "pull request*", "cherry pick*", "worktree*",
     "test", "tests", "testing", "tested", "retest*", "retry*", "rerun*", "lint*", "refactor*", "build*", "rebuild*",
@@ -235,7 +354,13 @@ const ROUTINE: &[&str] = &[
     "zadani*", "napraw*", "popraw*", "dokumentac*", "refaktor*", "read only check*", "read only run*", "read only pass*",
     "read only prob*", "read only quer*", "read only question*", "read only inspect*", "read only audit*",
     "read only scan*", "read only look*", "read only step*",
+    "przygot*", "prepar*", "wgra*", "import*", "sprawdz*", "podmien*", "przenie*", "przenos*", "replac*",
 ];
+
+/// Brand names whose capitals are no word boundary: "TestFlight" books no flight, "InPost" posts nothing.
+const BRANDS: &[&str] = &["InPost", "TestFlight", "SendGrid"];
+/// A brand that starts like a send verb, and what the lists read instead: naming it sends nothing.
+const SENDGRID: (&str, &str) = ("sendgrid", "grid");
 
 /// Lower case without Polish marks, combining marks or invisible characters, which could split or hide a word.
 fn fold(text: &str) -> String {
@@ -262,7 +387,11 @@ fn fold(text: &str) -> String {
 /// The words of a text, each with a space on both sides.
 fn spaced(text: &str) -> String {
     let folded = fold(text);
-    let words: Vec<&str> = folded.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let words: Vec<&str> = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| if word == SENDGRID.0 { SENDGRID.1 } else { word })
+        .collect();
     format!(" {} ", words.join(" "))
 }
 
@@ -274,29 +403,7 @@ struct Words {
 
 impl Words {
     fn of(text: &str) -> Self {
-        let visible: Vec<char> = text
-            .chars()
-            .filter(|c| {
-                !matches!(c, '\u{ad}' | '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2069}' | '\u{feff}')
-            })
-            .collect();
-        let mut apart = String::with_capacity(text.len() + 16);
-        for (i, &c) in visible.iter().enumerate() {
-            if let Some(&last) = i.checked_sub(1).and_then(|j| visible.get(j)) {
-                let next = visible.get(i + 1).copied();
-                let acronym_word = last.is_uppercase() && c.is_uppercase() && next.is_some_and(char::is_lowercase);
-                if (last.is_lowercase() && c.is_uppercase())
-                    || acronym_word
-                    || (last.is_alphabetic() && c.is_numeric())
-                    || (last.is_numeric() && c.is_alphabetic())
-                {
-                    apart.push(' ');
-                }
-            }
-            apart.push(c);
-        }
-        Self { whole: spaced(text), split: spaced(&apart) }
+        Self { whole: spaced(text), split: spaced(&apart(text)) }
     }
 
     fn has(&self, rule: &str) -> bool {
@@ -308,27 +415,187 @@ impl Words {
     }
 }
 
+/// A text with `sendEmail`, `100USD` and `PLN5` split into their words, and brand names left whole.
+fn apart(text: &str) -> String {
+    let text = BRANDS.iter().fold(text.to_owned(), |text, brand| text.replace(brand, &brand.to_lowercase()));
+    let visible: Vec<char> = text
+        .chars()
+        .filter(|c| {
+            !matches!(c, '\u{ad}' | '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        })
+        .collect();
+    let mut apart = String::with_capacity(text.len() + 16);
+    for (i, &c) in visible.iter().enumerate() {
+        if let Some(&last) = i.checked_sub(1).and_then(|j| visible.get(j)) {
+            let next = visible.get(i + 1).copied();
+            let acronym_word = last.is_uppercase() && c.is_uppercase() && next.is_some_and(char::is_lowercase);
+            if (last.is_lowercase() && c.is_uppercase())
+                || acronym_word
+                || (last.is_alphabetic() && c.is_numeric())
+                || (last.is_numeric() && c.is_alphabetic())
+            {
+                apart.push(' ');
+            }
+        }
+        apart.push(c);
+    }
+    apart
+}
+
+/// Whether one folded word is what a rule of the lists names.
+fn fits(word: &str, rule: &str) -> bool {
+    match rule.strip_suffix('*') {
+        Some(start) => word.starts_with(start),
+        None => word == rule,
+    }
+}
+
+/// The word that names work the main bot may decide about, if the text names any.
+fn works(words: &Words) -> Option<&'static str> {
+    ROUTINE.iter().chain(DEPLOY).map(|rule| rule.trim_start_matches('~')).find(|rule| words.has(rule))
+}
+
+/// A hard brake a text shows, and the word of the lists that shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hit {
+    name: &'static str,
+    word: &'static str,
+}
+
+/// The noun of `topic` that counts as its brake in this card, if any.
+fn acted(topic: &Topic, text: &str, words: &Words, sends: Option<&Sends<'_>>) -> Option<&'static str> {
+    let mut named = topic
+        .nouns
+        .iter()
+        .copied()
+        .filter(|noun| words.has(noun.trim_start_matches('~')) && !sends.is_some_and(|sends| sends.excuses(noun)))
+        .map(|noun| noun.trim_start_matches('~'));
+    if works(words).is_none() {
+        return named.next();
+    }
+    let split = apart(text);
+    named.find(|noun| {
+        [text, split.as_str()]
+            .into_iter()
+            .any(|text| clauses_of(text).iter().any(|clause| performed(topic, noun, text, clause)))
+    })
+}
+
+/// Whether another part of the sentence starts at the word `at`.
+fn parted(text: &str, words: &[Token], at: usize) -> bool {
+    CONJUNCTIONS.contains(&word(words, at)) || comma(text, words, at)
+}
+
+/// Whether a comma stands before the word `at`.
+fn comma(text: &str, words: &[Token], at: usize) -> bool {
+    at > 0 && at < words.len() && text[words[at - 1].0.end..words[at].0.start].contains(',')
+}
+
+/// Whether this sentence does what `noun` of `topic` names: an act stands beside it, or it is the act itself.
+fn performed(topic: &Topic, noun: &str, text: &str, words: &[Token]) -> bool {
+    let any = |rules: &[&str], word: &str| rules.iter().any(|rule| fits(word, rule));
+    (0..words.len()).filter(|&at| fits(word(words, at), noun)).any(|at| {
+        let leads = at == 0 || parted(text, words, at) || CONJUNCTIONS.contains(&word(words, at - 1));
+        if (leads || VERB_LEADS.contains(&word(words, at - 1))) && any(topic.verbs, word(words, at)) {
+            return true;
+        }
+        if words[at.saturating_sub(REACH)..at].iter().any(|(_, said)| any(topic.acts, said) || any(topic.before, said)) {
+            return true;
+        }
+        // "poprawkę faktur i wysłać …" does something else next. A noun that leads is the object of all that follows:
+        // "Fakturę sprawdzić i zatwierdzić".
+        (at + 1..words.len().min(at + 1 + REACH))
+            .take_while(|&next| leads || !parted(text, words, next))
+            .any(|next| any(topic.acts, word(words, next)))
+    })
+}
+
+/// Whether every sign-in `rule` names in this text is one over SSH: "ssh" within `REACH` words, in the same part of the
+/// sentence. "Log in to the panel or skip SSH?" is not.
+fn over_ssh(text: &str, rule: &str) -> bool {
+    let said: Vec<&str> = rule.split(' ').collect();
+    let split = apart(text);
+    let mut found = false;
+    for text in [text, split.as_str()] {
+        for words in clauses_of(text) {
+            for at in 0..words.len() {
+                if !said.iter().enumerate().all(|(offset, part)| fits(word(&words, at + offset), part)) {
+                    continue;
+                }
+                found = true;
+                let end = at + said.len();
+                let after = (end..words.len().min(end + REACH))
+                    .take_while(|&next| !parted(text, &words, next))
+                    .any(|next| word(&words, next) == "ssh");
+                let before = (at.saturating_sub(REACH)..at)
+                    .rev()
+                    .take_while(|&back| !parted(text, &words, back + 1))
+                    .any(|back| word(&words, back) == "ssh");
+                if !after && !before {
+                    return false;
+                }
+            }
+        }
+    }
+    found
+}
+
 /// The first hard brake a text shows. `own`: the text is a card or an answer to one, so the common words count too.
-fn brake(text: &str, own: bool) -> Option<&'static str> {
+/// `sends`: it is a message to a member of the team, whose plain messaging words are excused.
+fn brake(text: &str, own: bool, sends: Option<&Sends<'_>>) -> Option<Hit> {
+    let hit = |name, word| Some(Hit { name, word });
     if text.contains(['$', '€', '£', '¥', '฿', '₿', '₩', '₹', '₽']) {
-        return Some(SPEND);
+        return hit(SPEND, "a currency sign");
     }
     // The messenger, as opposed to a line of code.
     if own && text.split(|c: char| !c.is_alphanumeric()).any(|word| word == "LINE") {
-        return Some(OUTBOUND);
+        return hit(OUTBOUND, "LINE");
     }
     let words = Words::of(text);
-    let shows = |rule: &&str| match rule.strip_prefix('~') {
-        Some(common) => own && words.has(common),
-        None => words.has(rule),
-    };
-    if let Some((name, _)) = BRAKES.iter().find(|(_, rules)| rules.iter().any(|rule| shows(rule))) {
-        return Some(*name);
+    for (name, rules) in BRAKES {
+        let shown = rules.iter().copied().find(|rule| match rule.strip_prefix('~') {
+            Some(common) => own && words.has(common) && !sends.is_some_and(|sends| sends.excuses(rule)),
+            None => words.has(rule) && !sends.is_some_and(|sends| sends.excuses(rule)),
+        });
+        let topic = || {
+            let topic = TOPICS.iter().find(|topic| topic.brake == *name)?;
+            if own {
+                acted(topic, text, &words, sends)
+            } else {
+                topic.nouns.iter().copied().find(|noun| !noun.starts_with('~') && words.has(noun))
+            }
+        };
+        let sign_in = || {
+            SIGN_IN
+                .iter()
+                .map(|rule| rule.trim_start_matches('~'))
+                .find(|rule| own && *name == ACCESS && words.has(rule) && !over_ssh(text, rule))
+        };
+        if let Some(word) = shown.or_else(topic).or_else(sign_in) {
+            return hit(*name, word.trim_start_matches('~'));
+        }
     }
     // Letters of another script (Thai, Cyrillic look-alikes) are words these lists cannot read.
-    let unread = text.chars().any(|c| c.is_alphabetic() && c > '\u{24f}');
-    let unclear = (own && text.contains('@')) || UNCLEAR.iter().any(|rule| shows(rule));
-    (unread || unclear).then_some(AMBIGUOUS)
+    if text.chars().any(|c| c.is_alphabetic() && c > '\u{24f}') {
+        return hit(AMBIGUOUS, "another script");
+    }
+    if own && text.contains('@') {
+        return hit(AMBIGUOUS, "@");
+    }
+    None
+}
+
+/// Every hard-brake word of a reply, for the main bot to weigh (twelve at most).
+fn brake_words(reply: &str) -> Vec<&'static str> {
+    let words = Words::of(reply);
+    let listed = BRAKES.iter().flat_map(|(_, rules)| rules.iter());
+    let topics = TOPICS.iter().flat_map(|topic| topic.nouns.iter());
+    let sign = reply.contains(['$', '€', '£', '¥', '฿', '₿', '₩', '₹', '₽']).then_some("a currency sign");
+    sign.into_iter()
+        .chain(listed.chain(topics).copied().filter(|rule| !rule.starts_with('~') && words.has(rule)))
+        .take(12)
+        .collect()
 }
 
 // ---- Routine web popups.
@@ -371,6 +638,15 @@ type Token = (std::ops::Range<usize>, String);
 
 /// The words of a text by sentence: no phrase below reaches over the end of one.
 fn sentences(text: &str) -> Vec<Vec<Token>> {
+    tokens(text, true)
+}
+
+/// `sentences`, but a full stop inside a word ("1.2", "app.example.com") ends none.
+fn clauses_of(text: &str) -> Vec<Vec<Token>> {
+    tokens(text, false)
+}
+
+fn tokens(text: &str, every_stop: bool) -> Vec<Vec<Token>> {
     let mut all = Vec::new();
     let mut sentence: Vec<Token> = Vec::new();
     let mut start = None;
@@ -382,7 +658,8 @@ fn sentences(text: &str) -> Vec<Vec<Token>> {
         if let Some(from) = start.take() {
             sentence.push((from..at, fold(&text[from..at])));
         }
-        if matches!(c, '.' | '?' | '!' | ';' | '\n') && !sentence.is_empty() {
+        let inside = c == '.' && !every_stop && text[at..].chars().nth(1).is_some_and(char::is_alphanumeric);
+        if matches!(c, '.' | '?' | '!' | ';' | '\n') && !inside && !sentence.is_empty() {
             all.push(std::mem::take(&mut sentence));
         }
     }
@@ -534,45 +811,89 @@ impl Excused {
 }
 
 /// The first hard brake a card, or an answer to one, shows. `Ok(true)`: it is about getting past a routine popup.
-fn own_brake(text: &str) -> Result<bool, &'static str> {
+fn own_brake(text: &str, sends: Option<&Sends<'_>>) -> Result<bool, Hit> {
     let card = Excused::of(text);
-    if let Some(name) = brake(&card.rest, true) {
-        return Err(name);
+    if let Some(hit) = brake(&card.rest, true, sends) {
+        return Err(hit);
     }
     if card.links {
-        return Err(ACCESS);
+        return Err(Hit { name: ACCESS, word: "links an app or an account" });
     }
     let words = Words::of(&card.rest);
-    if card.popup && POPUP_STAYS.iter().any(|rule| words.has(rule)) {
-        return Err(AMBIGUOUS);
+    if card.popup && let Some(word) = POPUP_STAYS.iter().copied().find(|rule| words.has(rule)) {
+        return Err(Hit { name: AMBIGUOUS, word });
     }
     Ok(card.step)
 }
 
+/// Who decides a card, and what decided it, for the audit and the main bot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Verdict {
+    pub class: Class,
+    /// The word that decided it, and whether it stands in the card or in the reply.
+    pub matched: Option<String>,
+    /// The key of the team member the card would write to.
+    pub team: Option<String>,
+}
+
+impl Verdict {
+    fn person(name: &'static str) -> Self {
+        Self { class: Class::Person(name), matched: None, team: None }
+    }
+
+    fn braked(hit: Hit, place: &str) -> Self {
+        Self { matched: Some(format!("{} ({place})", hit.word)), ..Self::person(hit.name) }
+    }
+
+    /// As `bot_card_fallbacks.class` keeps it.
+    fn name(&self) -> &'static str {
+        match self.class {
+            Class::Routine if self.team.is_some() => TEAM_SEND,
+            Class::Routine => "routine",
+            Class::Triage => UNCLEAR,
+            Class::Person(_) => "person",
+        }
+    }
+}
+
+const TEAM_SEND: &str = "team_send";
+const UNCLEAR: &str = "unclear";
+
 /// Who decides a card with this question and these options, asked in `reply` (its visible text).
-pub(crate) fn classify(question: &str, options: &str, reply: &str) -> Class {
+pub(crate) fn judge(question: &str, options: &str, reply: &str, team: &Team) -> Verdict {
     let card = format!("{question}\n{options}");
-    let step = match own_brake(&card) {
+    let sends = team.sends(&card);
+    let step = match own_brake(&card, sends.as_ref()) {
         Ok(step) => step,
-        Err(name) => return Class::Person(name),
+        Err(hit) => return Verdict::braked(hit, "card"),
     };
-    if let Some(name) = brake(reply, false) {
-        return Class::Person(name);
+    if options.trim().is_empty() || card.chars().count() > CARD_CHARS {
+        return Verdict::person(AMBIGUOUS);
     }
-    let words = Words::of(&card);
-    if options.trim().is_empty()
-        || card.chars().count() > CARD_CHARS
-        || !(step || ROUTINE.iter().any(|rule| words.has(rule)))
-    {
-        return Class::Person(AMBIGUOUS);
+    let said = Words::of(reply);
+    if BRAKES.iter().any(|(name, rules)| *name == HARD_BRAKE_FLAG && rules.iter().any(|rule| said.has(rule))) {
+        return Verdict::braked(Hit { name: HARD_BRAKE_FLAG, word: "hard brake" }, "reply");
     }
-    Class::Routine
+    let work = works(&Words::of(&card));
+    if step || sends.is_some() || work.is_some() {
+        return Verdict {
+            class: Class::Routine,
+            matched: work.map(|word| format!("{word} (card)")),
+            team: sends.map(|sends| sends.member.key.clone()),
+        };
+    }
+    // The card does not say what it is about, so the words before it speak for it.
+    match brake(reply, false, None) {
+        Some(hit) => Verdict::braked(hit, "reply"),
+        None => Verdict { class: Class::Triage, matched: None, team: None },
+    }
 }
 
 // ---- Asking the main bot.
 
-/// Decides once for every open card that has no row yet.
-fn classify_new(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
+/// Decides once for every open card that has no row yet, and whether the person sees it already. `card_life::record`
+/// asks for it as soon as a card is recorded, so no feed shows a card that goes to the main bot first.
+pub(super) fn classify_new(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
     type Row = (i64, String, String, Option<String>, i64, Option<String>, Option<String>);
     let new: Vec<Row> = ctx
         .db
@@ -590,28 +911,122 @@ fn classify_new(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
     if new.is_empty() {
         return Ok(());
     }
-    let main = super::main_bot(ctx.db)?.map(|bot| bot.id);
+    let main = super::main_bot(ctx.db)?;
+    let (config, team) = (Config::load(ctx.db)?, Team::load(ctx.db)?);
     for (card, bot, question, options, posted_ms, reply, detail) in new {
         let options = options.unwrap_or_default();
         let system = detail.as_deref() == Some("quota_choice") || options.lines().any(quota_fallback::is_choice);
-        let (braked, why) = if main.as_deref() == Some(bot.as_str()) {
-            (false, Some("main_bot"))
+        let (braked, why, verdict) = if main.as_ref().is_some_and(|main| main.id == bot) {
+            (false, Some("main_bot"), None)
         } else if system {
-            (true, Some("system"))
+            (true, Some("system"), None)
         } else {
             // A reply that cannot be read says nothing about its card.
-            match reply.map_or(Class::Person(AMBIGUOUS), |text| classify(&question, &options, &blocks::visible(&text))) {
-                Class::Routine => (false, None),
-                Class::Person(why) => (true, Some(why)),
+            let verdict = reply.map_or_else(
+                || Verdict::person(AMBIGUOUS),
+                |text| judge(&question, &options, &blocks::visible(&text), &team),
+            );
+            match verdict.class {
+                Class::Routine | Class::Triage => (false, None, Some(verdict)),
+                Class::Person(why) => (true, Some(why), Some(verdict)),
             }
         };
+        let gate = if why.is_none() { gate(ctx, &config, main.as_ref(), &bot, card, &question, posted_ms)? } else { None };
         ctx.db.execute(
-            "INSERT OR IGNORE INTO bot_card_fallbacks (card,bot,asked_ms,eligible,hard_brake_blocked,blocked_by,created_ms)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![card, bot, posted_ms, why.is_none(), braked, why, ctx.now],
+            "INSERT OR IGNORE INTO bot_card_fallbacks
+                 (card,bot,asked_ms,eligible,hard_brake_blocked,blocked_by,created_ms,gate_until_ms,class,matched,team,rules_version)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                card,
+                bot,
+                posted_ms,
+                why.is_none(),
+                braked,
+                why,
+                ctx.now,
+                gate,
+                verdict.as_ref().map(Verdict::name),
+                verdict.as_ref().and_then(|verdict| verdict.matched.as_deref()),
+                verdict.as_ref().and_then(|verdict| verdict.team.as_deref()),
+                RULES_VERSION
+            ],
         )?;
     }
     Ok(())
+}
+
+/// Whether a card still waits for its own default (`bot_card_defaults`). The main bot is not asked about it then
+/// (`run`), so hiding it could only keep it from the person until the default decides.
+fn defaulted(db: &Connection, card: i64) -> rusqlite::Result<bool> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM bot_cards c JOIN bot_card_defaults d ON d.reply=c.reply AND d.card=c.card
+                       WHERE c.id=?1 AND c.kind='choice' AND d.state IN ('waiting','queued','sent'))",
+    )?
+    .query_row([card], |row| row.get(0))
+}
+
+/// Until when the person does not see this new card, because the main bot decides it first. `None`: it shows at once,
+/// also when the main bot would not be asked now.
+fn gate(
+    ctx: &Ctx<'_>,
+    config: &Config,
+    main: Option<&Bot>,
+    bot: &str,
+    card: i64,
+    question: &str,
+    posted_ms: i64,
+) -> rusqlite::Result<Option<i64>> {
+    let until = posted_ms.min(ctx.now).saturating_add(minutes(config.card_jarvis_hold_minutes));
+    if !config.card_jarvis_first
+        || until <= ctx.now
+        || !main.is_some_and(|main| main.takes_messages && !main.sleeping)
+        || !super::one(ctx.db, bot)?.is_some_and(|bot| bot.may_message && !bot.sleeping)
+        || asked_lately(ctx, bot, card, question)?
+        || defaulted(ctx.db, card)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(until))
+}
+
+/// Whether the person sees no card of this reply yet: the main bot has every one of them first.
+pub(super) fn hides_all(db: &Connection, now: i64, reply: i64) -> rusqlite::Result<bool> {
+    db.prepare_cached(
+        "SELECT count(*)>0 AND count(*)=count(f.card)
+         FROM bot_cards c LEFT JOIN bot_card_fallbacks f ON f.card=c.id AND f.gate_ended IS NULL AND f.gate_until_ms>?2
+         WHERE c.reply=?1 AND c.state='open'",
+    )?
+    .query_row([reply, now], |row| row.get(0))
+}
+
+/// How the feed shows a card the person does not see yet: who decides it, and the person's time zone.
+pub(super) struct Deciding {
+    name: String,
+    zone: chrono_tz::Tz,
+}
+
+impl Deciding {
+    /// `None` while the person sees every open card.
+    pub(super) fn load(db: &Connection, now: i64) -> rusqlite::Result<Option<Self>> {
+        let any: bool = db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM bot_card_fallbacks WHERE gate_ended IS NULL AND gate_until_ms>?1)")?
+            .query_row([now], |row| row.get(0))?;
+        if !any {
+            return Ok(None);
+        }
+        let name = super::main_bot(db)?.map_or_else(|| "The main bot".to_owned(), |bot| notes::line(&bot.name));
+        Ok(Some(Self { name, zone: crate::person_profile::effective_timezone(db)? }))
+    }
+
+    pub(super) fn reason(&self, until: i64) -> String {
+        format!("{} is deciding (until {})", self.name, clock(until, self.zone))
+    }
+}
+
+/// "12:07" on the person's clock.
+fn clock(at_ms: i64, zone: chrono_tz::Tz) -> String {
+    chrono::DateTime::from_timestamp_millis(at_ms)
+        .map_or_else(String::new, |at| at.with_timezone(&zone).format("%H:%M").to_string())
 }
 
 struct Card {
@@ -624,9 +1039,15 @@ struct Card {
     state: String,
     asked_ms: i64,
     reason: Option<String>,
+    route: Option<String>,
+    /// Until when the person does not see it; `None` once that ended, or when they saw it from the start.
+    gated_until_ms: Option<i64>,
+    class: Option<String>,
+    team: Option<String>,
 }
 
-const CARD: &str = "SELECT c.id,c.bot,c.reply,c.card,c.question,coalesce(c.options,''),c.state,f.asked_ms,f.fallback_reason
+const CARD: &str = "SELECT c.id,c.bot,c.reply,c.card,c.question,coalesce(c.options,''),c.state,f.asked_ms,f.fallback_reason,
+            f.route,CASE WHEN f.gate_ended IS NULL THEN f.gate_until_ms END,f.class,f.team
      FROM bot_card_fallbacks f JOIN bot_cards c ON c.id=f.card";
 
 fn read_card(row: &rusqlite::Row<'_>) -> rusqlite::Result<Card> {
@@ -640,6 +1061,10 @@ fn read_card(row: &rusqlite::Row<'_>) -> rusqlite::Result<Card> {
         state: row.get(6)?,
         asked_ms: row.get(7)?,
         reason: row.get(8)?,
+        route: row.get(9)?,
+        gated_until_ms: row.get(10)?,
+        class: row.get(11)?,
+        team: row.get(12)?,
     })
 }
 
@@ -658,9 +1083,10 @@ fn minutes(count: u64) -> i64 {
 pub(crate) fn run(ctx: &Ctx<'_>, seen_ms: i64) -> rusqlite::Result<usize> {
     classify_new(ctx)?;
     let config = Config::load(ctx.db)?;
+    end_gates(ctx, &config)?;
     let offline =
         config.card_jarvis_offline_immediate && ctx.now - seen_ms > minutes(config.person_offline_grace_minutes);
-    if !offline && config.card_jarvis_fallback_minutes == 0 {
+    if !offline && config.card_jarvis_fallback_minutes == 0 && !config.card_jarvis_first {
         return Ok(0);
     }
     let Some(main) = super::main_bot(ctx.db)?.filter(|bot| bot.takes_messages && !bot.sleeping) else {
@@ -679,9 +1105,13 @@ pub(crate) fn run(ctx: &Ctx<'_>, seen_ms: i64) -> rusqlite::Result<usize> {
         .collect::<Result<_, _>>()?;
     let mut sent = 0;
     for card in waiting {
-        let reason = if offline {
+        let reason = if card.gated_until_ms.is_some() {
+            JARVIS_FIRST
+        } else if offline {
             "person_offline"
-        } else if ctx.now - card.asked_ms >= minutes(config.card_jarvis_fallback_minutes) {
+        } else if config.card_jarvis_fallback_minutes > 0
+            && ctx.now - card.asked_ms >= minutes(config.card_jarvis_fallback_minutes)
+        {
             "timeout"
         } else {
             continue;
@@ -696,7 +1126,7 @@ pub(crate) fn run(ctx: &Ctx<'_>, seen_ms: i64) -> rusqlite::Result<usize> {
         };
         if origin.id == main.id
             || card_life::person_answer(ctx.db, &origin, card.reply, &card.question, true)?.is_some()
-            || asked_lately(ctx, &card)?
+            || asked_lately(ctx, &card.bot, card.id, &card.question)?
         {
             continue;
         }
@@ -704,6 +1134,36 @@ pub(crate) fn run(ctx: &Ctx<'_>, seen_ms: i64) -> rusqlite::Result<usize> {
         sent += 1;
     }
     Ok(sent)
+}
+
+/// Shows the person every card whose time with the main bot is up, and tells them: they have not heard of it yet.
+/// With `card_jarvis_first` turned off that is every hidden card.
+fn end_gates(ctx: &Ctx<'_>, config: &Config) -> rusqlite::Result<()> {
+    let over: Vec<Card> = ctx
+        .db
+        .prepare_cached(&format!(
+            "{CARD} WHERE c.state='open' AND f.gate_ended IS NULL AND f.gate_until_ms IS NOT NULL
+               AND (f.gate_until_ms<=?1 OR NOT ?2) ORDER BY c.id"
+        ))?
+        .query_map(params![ctx.now, config.card_jarvis_first], read_card)?
+        .collect::<Result<_, _>>()?;
+    for card in over {
+        let origin = super::one(ctx.db, &card.bot)?;
+        // Words of the person no tick has seen yet close the card: nothing is left to tell them.
+        let answered = match &origin {
+            Some(origin) => card_life::person_answer(ctx.db, origin, card.reply, &card.question, true)?.is_some(),
+            None => false,
+        };
+        ctx.db.execute(
+            "UPDATE bot_card_fallbacks SET gate_ended=?2 WHERE card=?1",
+            params![card.id, if answered { "person" } else { "expired" }],
+        )?;
+        if let Some(origin) = origin.filter(|_| !answered) {
+            let line = format!("Card #{} needs your decision: \"{}\"", card.id, quota_fallback::one_line(&card.question));
+            record(ctx, &origin, None, &line, true)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether the main bot can take another card: the last one reached it, and it is not behind on several.
@@ -718,17 +1178,46 @@ fn room(db: &Connection) -> rusqlite::Result<bool> {
 }
 
 /// Whether this bot's same question went to the main bot within `SAME_TOPIC_MS`, whatever its options were.
-fn asked_lately(ctx: &Ctx<'_>, card: &Card) -> rusqlite::Result<bool> {
+fn asked_lately(ctx: &Ctx<'_>, bot: &str, card: i64, question: &str) -> rusqlite::Result<bool> {
     let lately: Vec<String> = ctx
         .db
         .prepare_cached(
             "SELECT c.question FROM bot_card_fallbacks f JOIN bot_cards c ON c.id=f.card
              WHERE f.bot=?1 AND f.fallback_ms>?2 AND f.card!=?3",
         )?
-        .query_map(params![card.bot, ctx.now - SAME_TOPIC_MS, card.id], |row| row.get(0))?
+        .query_map(params![bot, ctx.now - SAME_TOPIC_MS, card], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    let mine = same_question(&card.question);
+    let mine = same_question(question);
     Ok(lately.iter().any(|question| same_question(question) == mine))
+}
+
+/// The reply up to its card number `ordinal`; all of it when that card is not found.
+fn above(visible: &str, ordinal: i64) -> &str {
+    let mut at = 0;
+    for line in visible.split_inclusive('\n') {
+        let fence = line.trim_start();
+        let info = fence.trim_start_matches('`');
+        if fence.len() - info.len() >= 3
+            && info.split_whitespace().next().is_some_and(|word| word.eq_ignore_ascii_case("choices"))
+            && i64::try_from(asked(&visible[..at]).len()) == Ok(ordinal)
+        {
+            return &visible[..at];
+        }
+        at += line.len();
+    }
+    visible
+}
+
+/// What the main bot may decide, as the person ruled.
+fn ruling(team: &Team) -> String {
+    let messages = team.names().map_or_else(String::new, |names| format!(" and messages only to {names}"));
+    format!(
+        "The person's ruling #79794: decide reversible work yourself, including deploys that can be rolled back{messages}. \
+         Reply {ESCALATE} for: money or a paid commitment; anyone outside the team; publishing to the public; secrets, \
+         sign-ins or access; loss of unique data; legal, tax or employment; and also product direction, names, prices, \
+         launch dates, or a deploy whose timing the person has not settled. If unsure, escalate: the card then stays \
+         open for the person."
+    )
 }
 
 fn ask(ctx: &Ctx<'_>, main: &Bot, origin: &Bot, card: &Card, reason: &str, after: u64) -> rusqlite::Result<i64> {
@@ -737,23 +1226,41 @@ fn ask(ctx: &Ctx<'_>, main: &Bot, origin: &Bot, card: &Card, reason: &str, after
         .query_row("SELECT text FROM journal WHERE id=?1", [card.reply], |row| row.get(0))
         .optional()?
         .unwrap_or_default();
-    let recommended = asked(&blocks::visible(&reply))
+    let reply = blocks::visible(&reply);
+    let recommended = asked(&reply)
         .into_iter()
         .find(|asked| asked.ordinal == card.ordinal && asked.question == card.question)
         .and_then(|asked| asked.recommended);
     let options: Vec<String> =
         card.options.lines().enumerate().map(|(index, option)| format!("{}. {option}", index + 1)).collect();
+    let team = Team::load(ctx.db)?;
+    let class = match (card.class.as_deref(), card.team.as_deref().and_then(|key| team.member(key))) {
+        (Some(TEAM_SEND), Some(member)) => format!("team send to {}", notes::line(&member.name)),
+        (Some(UNCLEAR), _) => "unclear: the card does not say what it is about, so judge it by the reply above it".to_owned(),
+        _ => "routine".to_owned(),
+    };
+    let braked = brake_words(&reply);
+    let above = match above(&reply, card.ordinal).trim() {
+        "" => "(nothing)",
+        above => above.char_indices().rev().nth(REPLY_CHARS - 1).map_or(above, |(from, _)| &above[from..]),
+    };
     let text = format!(
-        "Card #{} of \"{}\" waits for the person. Reason: {}.\nQuestion: {}\nOptions:\n{}\nRecommended: {}\n\
-         Decide it for the person within your operational mandate: reply with one option, or with a concrete directive.\n\
-         If it is really a hard brake (money, anything sent outside, secrets or sign-in, data loss, legal, tax or \
-         employment), or you are not sure, reply {ESCALATE}: the card then stays open for the person.",
+        "Card #{} of \"{}\" waits for the person. Reason: {}.\nClass: {class}.\nHard-brake words in its reply: {}.\n\
+         Question: {}\nOptions:\n{}\nRecommended: {}\n\
+         The reply above the card (its end):\n<<<\n{above}\n>>>\n\
+         Decide it for the person within your operational mandate: reply with one option, or with a concrete directive.\n{}",
         card.id,
         notes::line(&origin.name),
-        if reason == "timeout" { format!("timeout_{after}m") } else { reason.to_owned() },
+        match (reason, card.gated_until_ms) {
+            ("timeout", _) => format!("timeout_{after}m"),
+            (_, Some(until)) => format!("{reason}, the person sees the card at {} if you do not decide it", clock(until, ctx.zone)),
+            _ => reason.to_owned(),
+        },
+        if braked.is_empty() { "none".to_owned() } else { braked.join(", ") },
         card.question,
         options.join("\n"),
         recommended.as_deref().unwrap_or("none"),
+        ruling(&team),
     );
     // Anchored to the card's reply, which is no task: no later message of the bot joins this piece of work.
     let work: i64 = ctx.db.query_row(
@@ -779,10 +1286,46 @@ fn ask(ctx: &Ctx<'_>, main: &Bot, origin: &Bot, card: &Card, reason: &str, after
         ..Post::default()
     })?;
     ctx.db.execute(
-        "UPDATE bot_card_fallbacks SET fallback_reason=?2,fallback_ms=?3,fallback_msg_id=?4 WHERE card=?1 AND fallback_ms IS NULL",
-        params![card.id, reason, ctx.now, id],
+        "UPDATE bot_card_fallbacks SET fallback_reason=?2,fallback_ms=?3,fallback_msg_id=?4,route=?5
+         WHERE card=?1 AND fallback_ms IS NULL",
+        // The column's CHECK knows no third reason, and the previous release must still open this database.
+        params![
+            card.id,
+            (reason != JARVIS_FIRST).then_some(reason),
+            ctx.now,
+            id,
+            if reason == JARVIS_FIRST { JARVIS_FIRST } else { "fallback" }
+        ],
     )?;
     Ok(id)
+}
+
+// ---- For a question in plain words (`text_question`), read by the same lists.
+
+/// The first hard brake a question shows by its own words, the common ones included.
+pub(super) fn question_brake(question: &str) -> Option<&'static str> {
+    // No team: a question that writes to somebody is the person's, whoever it is.
+    own_brake(question, None).err().map(|hit| hit.name)
+}
+
+/// The first hard brake a longer text shows, by the words that mean one in any text.
+pub(super) fn text_brake(text: &str) -> Option<&'static str> {
+    brake(text, false, None).map(|hit| hit.name)
+}
+
+/// Whether a text names routine internal work.
+pub(super) fn names_work(text: &str) -> bool {
+    names(text, ROUTINE)
+}
+
+/// Whether a text has a word of these rules, written as in `BRAKES`.
+pub(super) fn names(text: &str, rules: &[&str]) -> bool {
+    let words = Words::of(text);
+    rules.iter().any(|rule| words.has(rule))
+}
+
+pub(super) fn folded(text: &str) -> String {
+    fold(text)
 }
 
 // ---- What becomes of it.
@@ -795,36 +1338,40 @@ pub(super) fn card_of(db: &Connection, message: i64) -> rusqlite::Result<Option<
 }
 
 /// `new` asks what the open card `old` asked, which is about to close as replaced. The clock keeps running from
-/// the first time, a card the main bot gave back stays with the person, and an unanswered ask is now about `new`:
+/// the first time, and so does the time the person does not see the card: what they already saw is not hidden again.
+/// A card the main bot gave back stays with the person, and an unanswered ask is now about `new`:
 /// the main bot is not asked twice. When `new` may not go to the main bot, the ask ends with `old`.
 pub(super) fn inherit(ctx: &Ctx<'_>, old: i64, new: i64) -> rusqlite::Result<()> {
     classify_new(ctx)?;
+    let shows = defaulted(ctx.db, new)?;
     ctx.db.execute(
         "UPDATE bot_card_fallbacks SET
              asked_ms=min(asked_ms,coalesce((SELECT asked_ms FROM bot_card_fallbacks WHERE card=?1),asked_ms)),
-             jarvis_escalated=max(jarvis_escalated,coalesce((SELECT jarvis_escalated FROM bot_card_fallbacks WHERE card=?1),0))
+             jarvis_escalated=max(jarvis_escalated,coalesce((SELECT jarvis_escalated FROM bot_card_fallbacks WHERE card=?1),0)),
+             gate_until_ms=CASE WHEN eligible=1 AND NOT ?3 THEN (SELECT gate_until_ms FROM bot_card_fallbacks WHERE card=?1) END,
+             gate_ended=CASE WHEN eligible=1 AND NOT ?3 THEN (SELECT gate_ended FROM bot_card_fallbacks WHERE card=?1) END
          WHERE card=?2",
-        params![old, new],
+        params![old, new, shows],
     )?;
-    let open: Option<(String, i64, i64)> = ctx
+    let open: Option<(Option<String>, i64, i64, Option<String>)> = ctx
         .db
         .query_row(
-            "SELECT f.fallback_reason,f.fallback_ms,f.fallback_msg_id
+            "SELECT f.fallback_reason,f.fallback_ms,f.fallback_msg_id,f.route
              FROM bot_card_fallbacks f JOIN bot_messages m ON m.id=f.fallback_msg_id
              WHERE f.card=?1 AND m.state IN ('open','expired') AND f.obsolete_ms IS NULL
                AND EXISTS (SELECT 1 FROM bot_card_fallbacks n WHERE n.card=?2 AND n.eligible=1 AND n.fallback_ms IS NULL)",
             params![old, new],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    if let Some((reason, at, message)) = open {
+    if let Some((reason, at, message, route)) = open {
         ctx.db.execute(
-            "UPDATE bot_card_fallbacks SET fallback_reason=NULL,fallback_ms=NULL,fallback_msg_id=NULL,obsolete_ms=?2 WHERE card=?1",
+            "UPDATE bot_card_fallbacks SET fallback_reason=NULL,fallback_ms=NULL,fallback_msg_id=NULL,route=NULL,obsolete_ms=?2 WHERE card=?1",
             params![old, ctx.now],
         )?;
         ctx.db.execute(
-            "UPDATE bot_card_fallbacks SET fallback_reason=?2,fallback_ms=?3,fallback_msg_id=?4 WHERE card=?1",
-            params![new, reason, at, message],
+            "UPDATE bot_card_fallbacks SET fallback_reason=?2,fallback_ms=?3,fallback_msg_id=?4,route=?5 WHERE card=?1",
+            params![new, reason, at, message, route],
         )?;
     } else {
         ctx.db.execute(
@@ -836,12 +1383,24 @@ pub(super) fn inherit(ctx: &Ctx<'_>, old: i64, new: i64) -> rusqlite::Result<()>
             params![old, new],
         )?;
     }
+    // Nobody is going to decide it before the person any more.
+    ctx.db.execute(
+        "UPDATE bot_card_fallbacks SET gate_ended='escalated'
+         WHERE card=?1 AND jarvis_escalated=1 AND gate_until_ms IS NOT NULL AND gate_ended IS NULL",
+        [new],
+    )?;
     Ok(())
 }
 
 /// Card `card` closed (`card_life::close_at`), and not by the main bot's answer: what the main bot was asked no
 /// longer matters. An ask it has not read is not typed, and an answer that still comes is refused.
 pub(super) fn card_closed(db: &Connection, now: i64, card: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE bot_card_fallbacks SET gate_ended='person'
+         WHERE card=?1 AND gate_until_ms IS NOT NULL AND gate_ended IS NULL
+           AND EXISTS(SELECT 1 FROM bot_cards WHERE id=?1 AND state IN ('answered','answered_in_chat'))",
+        [card],
+    )?;
     let message: Option<i64> = db
         .query_row(
             "SELECT fallback_msg_id FROM bot_card_fallbacks
@@ -922,11 +1481,23 @@ pub(super) fn close(
     if answer.to_uppercase().contains(ESCALATE) {
         return escalate(ctx, bot, &origin, about, &card, &answer, via);
     }
+    let team = Team::load(ctx.db)?;
+    let written = format!("{}\n{}", card.question, card.options);
+    // The member the card writes to, unless the person changed the team since.
+    let sends = team.sends(&written).filter(|sends| card.team.as_deref() == Some(sends.member.key.as_str()));
+    // Only that member excused the card's messaging words. Without them it is an ordinary message outside.
+    if card.team.is_some() && sends.is_none() {
+        let why = format!("{ESCALATE}: the card writes to somebody who is no longer in the person's team.");
+        return escalate(ctx, bot, &origin, about, &card, &why, via);
+    }
     let choice = match picked(&card.options, &answer) {
         Some(option) => option.to_owned(),
         // The card was routine; a directive in the main bot's own words must be as well.
-        None => match own_brake(&answer) {
-            Err(name) => {
+        None => match own_brake(
+            &answer,
+            team.sends(&answer).filter(|other| sends.as_ref().is_some_and(|sends| sends.member == other.member)).as_ref(),
+        ) {
+            Err(Hit { name, .. }) => {
                 return Ok(Err(format!(
                     "Nothing was sent: your answer to ask #{id} is not one of the card's options and may touch a hard brake ({name}). Reply with exactly one option, or with {ESCALATE} to leave the card to the person."
                 )));
@@ -936,12 +1507,19 @@ pub(super) fn close(
     };
     let main = notes::line(&bot.name);
     let short = quota_fallback::one_line(&choice);
-    let how = if card.reason.as_deref() == Some("timeout") { "timeout" } else { "offline" };
+    let first = card.route.as_deref() == Some(JARVIS_FIRST);
+    let how = match card.reason.as_deref() {
+        _ if first => "asked first",
+        Some("timeout") => "timeout fallback",
+        _ => "offline fallback",
+    };
     let reply = rules::back(ctx, about, "reply", &choice, via)?;
     rules::close_message(ctx, id, "answered")?;
     // Before the card closes: `card_closed` leaves a resolved card alone.
     ctx.db.execute(
-        "UPDATE bot_card_fallbacks SET resolved_by_jarvis_ms=?2,choice=?3 WHERE card=?1",
+        "UPDATE bot_card_fallbacks SET resolved_by_jarvis_ms=?2,choice=?3,
+             gate_ended=CASE WHEN gate_until_ms IS NOT NULL THEN coalesce(gate_ended,'answered') END
+         WHERE card=?1",
         params![card.id, ctx.now, choice],
     )?;
     card_life::close_at(
@@ -949,23 +1527,31 @@ pub(super) fn close(
         ctx.now,
         card.id,
         "withdrawn",
-        Some(&format!("Resolved by {main} ({how} fallback): {short}")),
+        Some(&format!("Resolved by {main} ({how}): {short}")),
     )?;
     todo_autotrack::on_exchange_answered(ctx.db, &bot.id, about.work, id, &about.kind, &choice, ctx.now)?;
     rules::post(ctx, Post {
         bot: &origin.id,
-        text: &notes::card_fallback_answer(&bot.name, card.id, &quota_fallback::one_line(&card.question), &choice),
+        text: &notes::card_fallback_answer(
+            &bot.name,
+            card.id,
+            &quota_fallback::one_line(&card.question),
+            &choice,
+            first,
+            sends.as_ref().map(|sends| (sends.member.name.as_str(), sends.chat.chat_id.as_str())),
+        ),
         cause: "outcome",
         message: Some(reply),
         work: Some(about.work),
         ..Post::default()
     })?;
-    let why = if how == "timeout" { "you had not answered" } else { "you were offline" };
-    record(ctx, &origin, reply, &format!(
-        "{main} answered card #{} for you ({why}): \"{}\" → {short}",
-        card.id,
-        quota_fallback::one_line(&card.question)
-    ))?;
+    let question = quota_fallback::one_line(&card.question);
+    let line = match card.reason.as_deref() {
+        _ if first => format!("{main} decided card #{} for you: \"{question}\" → {short}", card.id),
+        Some("timeout") => format!("{main} answered card #{} for you (you had not answered): \"{question}\" → {short}", card.id),
+        _ => format!("{main} answered card #{} for you (you were offline): \"{question}\" → {short}", card.id),
+    };
+    record(ctx, &origin, Some(reply), &line, false)?;
     Ok(Ok(format!(
         "Answered card #{} for the person: {} gets it as its next message, and the card is withdrawn.",
         card.id,
@@ -973,7 +1559,7 @@ pub(super) fn close(
     )))
 }
 
-/// The main bot leaves the card to the person, for good.
+/// The main bot leaves the card to the person, for good. A card the person has not seen yet notifies them now.
 fn escalate(
     ctx: &Ctx<'_>,
     bot: &Bot,
@@ -985,20 +1571,46 @@ fn escalate(
 ) -> rusqlite::Result<Result<String, String>> {
     let decline = rules::back(ctx, about, "decline", why, via)?;
     rules::close_message(ctx, about.id, "declined")?;
-    ctx.db.execute("UPDATE bot_card_fallbacks SET jarvis_escalated=1 WHERE card=?1", [card.id])?;
+    ctx.db.execute(
+        "UPDATE bot_card_fallbacks SET jarvis_escalated=1,
+             gate_ended=CASE WHEN gate_until_ms IS NOT NULL THEN coalesce(gate_ended,'escalated') END
+         WHERE card=?1",
+        [card.id],
+    )?;
     todo_autotrack::on_exchange_dismissed(ctx.db, &bot.id, about.id, &about.kind, "Left to the person", ctx.now)?;
-    record(ctx, origin, decline, &format!(
-        "{} left card #{} to you: \"{}\"",
-        notes::line(&bot.name),
-        card.id,
-        quota_fallback::one_line(&card.question)
-    ))?;
+    let line =
+        format!("{} left card #{} to you: \"{}\"", notes::line(&bot.name), card.id, quota_fallback::one_line(&card.question));
+    record(ctx, origin, Some(decline), &line, card.gated_until_ms.is_some())?;
     Ok(Ok(format!("Card #{} stays open for the person. You are not asked about it again.", card.id)))
 }
 
-/// A line for the person in the history of the card's bot: unread, no notification, and no agent is woken.
-fn record(ctx: &Ctx<'_>, origin: &Bot, message: i64, line: &str) -> rusqlite::Result<i64> {
-    rules::entry(ctx, &origin.id, "notice", line, About { code: Some(CODE), message: Some(message), ..About::default() }, true, false)
+/// A line for the person in the history of the card's bot: unread, and no agent is woken. `notify`: the card is
+/// theirs now, and this is the first they hear of it.
+fn record(ctx: &Ctx<'_>, origin: &Bot, message: Option<i64>, line: &str, notify: bool) -> rusqlite::Result<i64> {
+    rules::entry(ctx, &origin.id, "notice", line, About { code: Some(CODE), message, ..About::default() }, true, notify)
+}
+
+/// What the main bot decided for the person in the last seven days, newest first (`GET /api/bots/card-decisions`).
+pub(super) fn decisions(db: &Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
+    db.prepare_cached(
+        "SELECT f.card,f.bot,b.name,c.question,f.choice,f.resolved_by_jarvis_ms,f.route,f.class,f.team
+         FROM bot_card_fallbacks f JOIN bot_cards c ON c.id=f.card LEFT JOIN bots b ON b.id=f.bot
+         WHERE f.resolved_by_jarvis_ms>=?1 ORDER BY f.resolved_by_jarvis_ms DESC,f.card DESC LIMIT 500",
+    )?
+    .query_map([now - DECISIONS_MS], |row| {
+        Ok(json!({
+            "card": row.get::<_, i64>(0)?,
+            "bot": row.get::<_, String>(1)?,
+            "bot_name": row.get::<_, Option<String>>(2)?,
+            "question": row.get::<_, String>(3)?,
+            "choice": row.get::<_, Option<String>>(4)?,
+            "decided_ms": row.get::<_, i64>(5)?,
+            "route": row.get::<_, Option<String>>(6)?,
+            "class": row.get::<_, Option<String>>(7)?,
+            "team": row.get::<_, Option<String>>(8)?,
+        }))
+    })?
+    .collect()
 }
 
 #[cfg(test)]

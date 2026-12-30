@@ -21,6 +21,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 mod blocks;
+mod review_merge;
 pub(crate) mod admin;
 pub(crate) mod board;
 pub(crate) mod browser;
@@ -55,8 +56,10 @@ pub(crate) mod rules;
 pub(crate) mod starter;
 pub(crate) mod circuit_breaker;
 pub(crate) mod subtasks;
+pub(crate) mod text_question;
 pub(crate) mod todo_autotrack;
 pub(crate) mod dialogs;
+mod todo_questions;
 pub(crate) mod todo_waits;
 pub(crate) mod todos;
 pub(crate) mod turn_guard;

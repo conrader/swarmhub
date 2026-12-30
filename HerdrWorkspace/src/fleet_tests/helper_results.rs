@@ -1,5 +1,6 @@
 //! A helper stopped for going too long without an answer leaves its last output as its answer, and the bot that
-//! asked for it gets that output instead of "closed without a saved answer".
+//! asked for it gets that output instead of "closed without a saved answer". The same goes for one that is stopped on
+//! request. A follow-up to a structured helper waits for the end of its turn.
 
 use super::job_delivery::{FakeCore, session, terminal, workspace};
 use crate::{bots::testing, history};
@@ -208,4 +209,130 @@ async fn an_unexpectedly_closed_helper_saves_exit_reason_and_masked_screen_befor
         "{read}"
     );
     listener.abort();
+}
+
+/// The helper `audit` of `infra-id`, with a saved next step, in the terminal `t8` with `status`. Returns the launch key
+/// of its parent, its own launch and key, and both terminals.
+fn audit_helper(w: &crate::Workspace, status: &str) -> (String, i64, String, [serde_json::Value; 2]) {
+    let parent = session(&w.history, "infra-id", "t7", 42, "idle");
+    let parent_key = parent["labels"]["swarmhub.launch"].as_str().unwrap().to_owned();
+    let (launch, child) =
+        w.history.start_launch("core", "audit-t7", "Audit the release notes", None, "{}", "").unwrap().unwrap();
+    let helper = terminal("audit-t7", &child, "t8", 43, status);
+    w.history
+        .finish(launch, history::State::Sent, None, Some(&serde_json::from_value(helper.clone()).unwrap()))
+        .unwrap();
+    w.history
+        .db()
+        .unwrap()
+        .execute(
+            "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES(?1,?2,'audit','medium','fixture','small')",
+            params![launch, parent_key],
+        )
+        .unwrap();
+    crate::bots::helper_followups::register(&w.history, &parent_key, "audit", "Merge the audit").unwrap();
+    (parent_key, launch, child, [parent, helper])
+}
+
+/// Claude Code over its stream takes nothing during a turn. The follow-up was refused with "The provider is busy or the
+/// intended turn ended.", and the helper then read as one whose task was not delivered.
+#[tokio::test]
+async fn a_follow_up_to_a_structured_helper_in_its_turn_is_held_and_not_refused() {
+    use crate::helpers::{Action, fixture::act};
+    let (_tmp, history) = testing::journal(&["Infra"]);
+    let w = workspace(_tmp.path(), history);
+    let core = FakeCore::start(&w.core.0);
+    let (parent_key, launch, child, terminals) = audit_helper(&w, "working");
+    core.agents(terminals.to_vec());
+    w.history
+        .db()
+        .unwrap()
+        .execute(
+            "INSERT INTO structured_launches(launch_key,turn_transport,provider_session,endpoint,active_logical,address,created_ms)
+             VALUES(?1,'claude_stream','session-1','/nonexistent/turn','task:'||?2,'t8',43)",
+            params![child, launch],
+        )
+        .unwrap();
+
+    let sent = act(&w, &parent_key, Action::Send { name: "audit".into(), text: "Use PIP as the narrator".into() })
+        .await
+        .unwrap();
+    assert!(sent.starts_with("Held for audit: it is working on its task"), "{sent}");
+    {
+        let db = w.history.db().unwrap();
+        let (task, state, detail): (i64, String, Option<String>) = db
+            .query_row("SELECT id,state,detail FROM journal WHERE text='Use PIP as the narrator'", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((state.as_str(), detail.as_deref()), ("pending", Some(crate::bots::desk::QUEUE_WAIT)));
+        let count = |sql: &str| db.query_row(sql, [task], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM person_pending WHERE task=?1 AND state='pending'"), 1);
+        // No attempt was made, so none can run out before the turn ends.
+        assert_eq!(count("SELECT count(*) FROM dispatch_attempts WHERE task=?1"), 0);
+    }
+    assert!(core.writes().is_empty(), "{:?}", core.writes());
+
+    // The helper goes on with its task, and its bot reads so.
+    let listed = act(&w, &parent_key, Action::List).await.unwrap();
+    assert!(listed.contains("audit · medium · small · t8 · working · "), "{listed}");
+    let read = act(&w, &parent_key, Action::Read { name: "audit".into(), lines: None }).await.unwrap();
+    assert!(read.contains("): working\n") && !read.contains("not delivered"), "{read}");
+}
+
+/// A bot stopped its working helpers itself. Nothing said so: they had no answer and no error, and the main bot was told
+/// that they "stopped without an answer".
+#[tokio::test]
+async fn a_helper_stopped_on_request_leaves_its_last_output_and_no_silent_end() {
+    use crate::helpers::{Action, fixture::act};
+    let (_tmp, history) = testing::journal(&["Infra"]);
+    let w = workspace(_tmp.path(), history);
+    let core = FakeCore::start(&w.core.0);
+    let (parent_key, launch, child, [parent, helper]) = audit_helper(&w, "idle");
+    core.agents(vec![parent.clone(), helper.clone()]);
+    core.screen(concat!("Read 3 of 9 notes.\nexport GH_TOKEN=gh", "p_R2d2C3poX9yZ8wV7uT6sR5qP4oN3mL2kJ1hG\n> "));
+    // An earlier follow-up was refused. It must not hide the task the helper works on.
+    let agent: crate::core::Terminal = serde_json::from_value(helper.clone()).unwrap();
+    let (refused, _) = w.history.start_task("core", &agent, "Use PIP", None, false, &[]).unwrap();
+    w.history.finish(refused, history::State::NotSent, None, None).unwrap();
+
+    let stopped = act(&w, &parent_key, Action::Stop { name: "audit".into() }).await.unwrap();
+    assert!(stopped.starts_with("Stopped audit."), "{stopped}");
+    let (text, source, after): (String, String, i64) = w
+        .history
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT r.text,r.detail,b.after_id FROM journal r JOIN journal_reply_boundaries b ON b.reply_id=r.id
+             WHERE r.reply_for=?1 AND r.kind='reply'",
+            [&child],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((source.as_str(), after), (crate::helpers::STOPPED_SOURCE, launch));
+    assert!(
+        text.starts_with("Stopped on request before a final answer — last output:\n\n")
+            && text.contains("Read 3 of 9 notes.")
+            && !text.contains(concat!("gh", "p_R2d2")),
+        "{text}"
+    );
+
+    let mut ended = helper;
+    ended["state"] = json!("finished");
+    core.agents(vec![parent, ended.clone()]);
+    let agents: Vec<crate::core::Terminal> = vec![serde_json::from_value(ended).unwrap()];
+    let pending = crate::bots::helper_followups::pending(&w.history).unwrap();
+    crate::bots::helper_followups::check(&w.history, "core", &agents, pending).unwrap();
+    let told: String = w
+        .history
+        .db()
+        .unwrap()
+        .query_row("SELECT text FROM bot_outbox WHERE bot='infra-id'", [], |row| row.get(0))
+        .unwrap();
+    assert!(
+        told.contains("was stopped before it gave a final answer")
+            && told.contains("Merge the audit")
+            && !told.contains("without a saved answer"),
+        "{told}"
+    );
 }

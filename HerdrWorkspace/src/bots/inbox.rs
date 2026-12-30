@@ -1,16 +1,19 @@
-//! Sanctioned main-bot-only SwarmHub Inbox tools (`inbox_list`, `inbox_approve`, `inbox_dismiss`).
+//! Sanctioned main-bot-only SwarmHub Inbox tools (`inbox_list`, `inbox_approve`, `inbox_dismiss`, `inbox_escalate`).
 //!
 //! Strict security invariant: every operation here is gated exclusively to the registered main bot
 //! (`bot.main == true`). Non-main worker bots, helpers (including helpers spawned by the main bot),
 //! and unregistered sessions fail closed with a clear 403/permission error so worker bots can never
 //! self-approve their own drafts or proposals.
+//!
+//! Vault requests are listed here without any value, but not decided here: this road knows its caller by the launch
+//! key, which every agent can read in the journal. `vault::decide_request` carries the signed Vault session instead.
 
 use super::{Bot, Who, admin, card_life, notes};
 use crate::{
     Workspace, email_drafts,
     gmail_integration::GmailApi,
     history::now,
-    memory_proposals, project_notes, skill_proposals,
+    memory_proposals, project_notes, skill_proposals, vault,
 };
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -21,7 +24,7 @@ pub(crate) const INBOX_MAIN_ONLY: &str =
 pub(crate) const INBOX_HELPER_DENIED: &str =
     "Forbidden (403): Helpers are not permitted to inspect, approve, or dismiss SwarmHub Inbox items.";
 const LIST_LIMIT: usize = 100;
-const STORAGE_ERR: &str = "The workspace could not use its saved history. Nothing was changed.";
+pub(crate) const STORAGE_ERR: &str = "The workspace could not use its saved history. Nothing was changed.";
 
 fn require_main_bot(db: &Connection, launch_key: &str) -> rusqlite::Result<Result<Bot, String>> {
     match super::of_launch(db, launch_key)? {
@@ -36,14 +39,14 @@ fn actor_label(bot: &Bot) -> String {
     format!("{} ({})", notes::line(&bot.name), bot.id)
 }
 
-fn clean_reason(reason: Option<&str>) -> Option<String> {
+pub(crate) fn clean_reason(reason: Option<&str>) -> Option<String> {
     reason
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| notes::line(s).chars().take(400).collect())
 }
 
-fn record_audit(
+pub(crate) fn record_audit(
     db: &Connection,
     actor: &Bot,
     action: &str,
@@ -53,10 +56,10 @@ fn record_audit(
     at_ms: i64,
 ) -> rusqlite::Result<()> {
     let code = format!("inbox_{action}");
-    let verb = if action == "approve" {
-        "approved"
-    } else {
-        "dismissed"
+    let verb = match action {
+        "approve" => "approved",
+        "escalate" => "left to the person:",
+        _ => "dismissed",
     };
     let text = match reason {
         Some(why) => format!("{} {verb} {kind} #{id} — reason: {why}", actor_label(actor)),
@@ -70,7 +73,7 @@ fn record_audit(
     Ok(())
 }
 
-fn normalize_kind(raw: &str) -> String {
+pub(super) fn normalize_kind(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace('-', "_")
 }
 
@@ -142,11 +145,14 @@ pub(crate) async fn handle_with_gmail_api(
 ) -> Result<String, String> {
     match ask {
         super::cli::Ask::InboxList { max_age_hours, bot } => {
+            let at_ms = now();
             let db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
-            let _actor = require_main_bot(&db, launch_key)
+            let actor = require_main_bot(&db, launch_key)
                 .map_err(|_| STORAGE_ERR.to_owned())??;
-            let body = list_inbox(&db, bot.as_deref(), max_age_hours, now())
+            let mut body = list_inbox(&db, bot.as_deref(), max_age_hours, at_ms)
                 .map_err(|_| STORAGE_ERR.to_owned())??;
+            add_vault_requests(&mut body, w.vault.as_ref(), &actor, max_age_hours, at_ms)
+                .map_err(|_| STORAGE_ERR.to_owned())?;
             Ok(serde_json::to_string_pretty(&body).expect("inbox_list serializes"))
         }
         super::cli::Ask::InboxApprove {
@@ -180,8 +186,46 @@ pub(crate) async fn handle_with_gmail_api(
             w.history.notify_changed();
             Ok(serde_json::to_string_pretty(&result).expect("inbox_dismiss serializes"))
         }
+        super::cli::Ask::InboxEscalate { kind, .. } => {
+            let db = w.history.db().map_err(|_| STORAGE_ERR.to_owned())?;
+            require_main_bot(&db, launch_key).map_err(|_| STORAGE_ERR.to_owned())??;
+            Err(if vault::is_request_kind(&normalize_kind(&kind)) {
+                vault::NEEDS_SESSION.to_owned()
+            } else {
+                "Argument `kind` must be one of: vault_request, vault_proposal. Other items are in the person's Inbox already."
+                    .to_owned()
+            })
+        }
         _ => Err("Expected an inbox command.".to_owned()),
     }
+}
+
+/// Adds the open Vault requests to `list_inbox`'s answer, with the same bot filter and the same age limit as for
+/// email drafts. They live in the bridge's memory and have names and texts only.
+fn add_vault_requests(
+    body: &mut Value,
+    vault: Option<&vault::Vault>,
+    actor: &Bot,
+    max_age_hours: Option<u64>,
+    at_ms: i64,
+) -> Result<(), crate::history::StoreError> {
+    let bot = body["bot"]["id"].as_str().map(str::to_owned);
+    let (mut requests, mut proposals) = match vault {
+        Some(vault) => vault.inbox(&actor.id, bot.as_deref(), at_ms)?,
+        None => (Vec::new(), Vec::new()),
+    };
+    if let Some(cutoff) = email_drafts::pending_cutoff_ms(max_age_hours, at_ms) {
+        let recent = |item: &Value| item["created_ms"].as_i64().is_some_and(|created| created >= cutoff);
+        requests.retain(recent);
+        proposals.retain(recent);
+    }
+    let total = body["counts"]["total"].as_u64().unwrap_or(0) + (requests.len() + proposals.len()) as u64;
+    body["counts"]["total"] = json!(total);
+    body["counts"]["vault_requests"] = json!(requests.len());
+    body["counts"]["vault_proposals"] = json!(proposals.len());
+    body["vault_requests"] = json!(requests);
+    body["vault_proposals"] = json!(proposals);
+    Ok(())
 }
 
 fn list_inbox(
@@ -213,6 +257,9 @@ fn list_inbox(
                 "bot_name": draft.bot_name,
                 "from": draft.from,
                 "preferred_from": draft.preferred_from,
+                "cc": draft.cc,
+                "bcc": draft.bcc,
+                "thread_id": draft.thread_id,
                 "preferred_account_id": draft.preferred_account_id,
                 "to": draft.to,
                 "subject": draft.subject,
@@ -348,9 +395,12 @@ fn list_inbox(
          FROM bot_cards c
          JOIN bots b ON b.id = c.bot
          WHERE c.state = 'open' AND b.removed_ms IS NULL
+           -- The main bot decides these first: they are not the person's yet (`card_fallback`).
+           AND NOT EXISTS (SELECT 1 FROM bot_card_fallbacks f
+                           WHERE f.card = c.id AND f.gate_ended IS NULL AND f.gate_until_ms > ?1)
          ORDER BY c.id DESC",
     )?;
-    let mut card_rows = card_stmt.query([])?;
+    let mut card_rows = card_stmt.query([now_ms])?;
     let mut bot_cards_json = Vec::new();
     while let Some(row) = card_rows.next()? {
         let bot_id: String = row.get(1)?;
@@ -573,8 +623,9 @@ async fn approve_item(
             "Open bot cards cannot be approved via inbox_approve; reply to the card in chat or dismiss it with inbox_dismiss."
                 .to_owned(),
         ),
+        kind if vault::is_request_kind(kind) => Err(vault::NEEDS_SESSION.to_owned()),
         _ => Err(
-            "Argument `kind` must be one of: email_draft, skill_proposal, memory_proposal, note_proposal."
+            "Argument `kind` must be one of: email_draft, skill_proposal, memory_proposal, note_proposal, vault_request, vault_proposal."
                 .to_owned(),
         ),
     }
@@ -717,9 +768,10 @@ fn dismiss_item(
             }
             res
         }
+        kind if vault::is_request_kind(kind) => return Err(vault::NEEDS_SESSION.to_owned()),
         _ => {
             return Err(
-                "Argument `kind` must be one of: email_draft, skill_proposal, memory_proposal, note_proposal, bot_card."
+                "Argument `kind` must be one of: email_draft, skill_proposal, memory_proposal, note_proposal, bot_card, vault_request, vault_proposal."
                     .to_owned(),
             );
         }
@@ -877,6 +929,22 @@ mod tests {
             params![helper_launch_id, parent_launch_key],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_card_the_main_bot_decides_first_is_not_in_the_inbox_yet() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Jarvis", "Shop"]);
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO bot_cards (id,bot,launch_key,reply,card,kind,question,options,posted_ms,state,created_ms)
+             VALUES (1,'shop-id','key',1,0,'choice','Merge it?','Yes',1000,'open',1000);
+             INSERT INTO bot_card_fallbacks (card,bot,asked_ms,eligible,created_ms,gate_until_ms)
+             VALUES (1,'shop-id',1000,1,1000,5000);",
+        )
+        .unwrap();
+        let cards = |now: i64| list_inbox(&db, None, None, now).unwrap().unwrap()["counts"]["bot_cards"].clone();
+        assert_eq!(cards(4_999), 0);
+        assert_eq!(cards(5_000), 1, "its time with the main bot is up");
     }
 
     #[tokio::test]
@@ -1324,6 +1392,85 @@ mod tests {
         assert_eq!(audit_count, 6, "expected 6 durable audit entries (no duplicate for idempotent re-dismiss), got {audit_count}");
 
         mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn vault_requests_are_listed_without_values_and_a_launch_key_decides_none() {
+        const SECRET: &str = "synthetic-credential-4f9aQ7zL";
+        let (scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let main_key = seed_launch(&history, "Jarvis", "main-launch-1");
+        let worker_key = seed_launch(&history, "Shop", "shop-launch-1");
+        let store = Vault::fixture();
+        store.put_connector(&history, "REPORTS_TOKEN", SECRET.into()).unwrap();
+        let id = store.request_for_test(&history, "Shop", &worker_key, "REPORTS_TOKEN", now());
+        let w = test_workspace(scratch.path(), history.clone(), Some(store));
+
+        let list = |bot: Option<&str>| Ask::InboxList { max_age_hours: None, bot: bot.map(str::to_owned) };
+        let raw = handle(&w, &main_key, list(None)).await.unwrap();
+        assert!(!raw.contains(SECRET));
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["counts"]["vault_requests"], 1);
+        assert_eq!(body["counts"]["vault_proposals"], 0);
+        assert_eq!(body["counts"]["total"], 1);
+        let item = &body["vault_requests"][0];
+        assert_eq!(item["id"], id);
+        assert_eq!(item["bot_id"], "shop-id");
+        assert_eq!(item["name"], "REPORTS_TOKEN");
+        assert_eq!(item["description"], "Read the reports");
+        assert_eq!(item["can_approve"], true);
+        let own: Value = serde_json::from_str(&handle(&w, &main_key, list(Some("Jarvis"))).await.unwrap()).unwrap();
+        assert_eq!(own["counts"]["vault_requests"], 0);
+
+        let kind = || "vault_request".to_owned();
+        let asks = || {
+            [
+                Ask::InboxApprove { kind: kind(), id, revision: None, account_id: None, reason: None },
+                Ask::InboxDismiss { kind: kind(), id, revision: None, reason: None },
+                Ask::InboxEscalate { kind: kind(), id, reason: None },
+            ]
+        };
+        for ask in asks() {
+            let why = handle(&w, &worker_key, ask).await.unwrap_err();
+            assert!(why.contains("403"), "{why}");
+        }
+        // Every agent can read the main bot's launch key in the journal, so it is not enough here.
+        for ask in asks() {
+            assert_eq!(handle(&w, &main_key, ask).await.unwrap_err(), crate::vault::NEEDS_SESSION);
+        }
+        assert_eq!(count_inbox_audits(&history), 0);
+        let after: Value = serde_json::from_str(&handle(&w, &main_key, list(None)).await.unwrap()).unwrap();
+        assert_eq!(after["counts"]["vault_requests"], 1, "it still waits");
+    }
+
+    #[tokio::test]
+    async fn vault_requests_older_than_the_age_limit_are_left_out() {
+        const HOUR: i64 = 60 * 60 * 1000;
+        let (scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let main_key = seed_launch(&history, "Jarvis", "main-launch-1");
+        let worker_key = seed_launch(&history, "Shop", "shop-launch-1");
+        let store = Vault::fixture();
+        for name in ["OLD_TOKEN", "NEW_TOKEN"] {
+            store.put_connector(&history, name, "synthetic-credential-4f9aQ7zL".into()).unwrap();
+        }
+        // Requests wait for four hours, so both are still open.
+        store.request_for_test(&history, "Shop", &worker_key, "OLD_TOKEN", now() - 2 * HOUR);
+        store.request_for_test(&history, "Shop", &worker_key, "NEW_TOKEN", now());
+        let w = test_workspace(scratch.path(), history, Some(store));
+
+        for (max_age_hours, names) in [
+            (Some(1), vec!["NEW_TOKEN"]),
+            (Some(3), vec!["OLD_TOKEN", "NEW_TOKEN"]),
+            (Some(0), vec!["OLD_TOKEN", "NEW_TOKEN"]),
+            (None, vec!["OLD_TOKEN", "NEW_TOKEN"]),
+        ] {
+            let raw = handle(&w, &main_key, Ask::InboxList { max_age_hours, bot: None }).await.unwrap();
+            let body: Value = serde_json::from_str(&raw).unwrap();
+            let listed: Vec<&str> =
+                body["vault_requests"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap()).collect();
+            assert_eq!(listed, names, "{max_age_hours:?}");
+            assert_eq!(body["counts"]["vault_requests"], names.len(), "{max_age_hours:?}");
+            assert_eq!(body["counts"]["total"], names.len(), "{max_age_hours:?}");
+        }
     }
 
     fn count_inbox_audits(history: &History) -> i64 {

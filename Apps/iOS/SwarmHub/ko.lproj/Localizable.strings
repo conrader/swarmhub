@@ -64,6 +64,8 @@
 "Subject" = "제목";
 "Body" = "본문";
 "Edit & Send" = "편집 후 전송";
+"Save as draft in Gmail" = "Gmail에 임시보관";
+"Saved in Gmail" = "Gmail에 저장됨";
 "Email Drafts" = "이메일 초안";
 "Channel Drafts" = "채널 초안";
 "Tool Approvals" = "도구 승인";

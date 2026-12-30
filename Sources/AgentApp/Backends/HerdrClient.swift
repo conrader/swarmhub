@@ -163,6 +163,9 @@ struct HerdrClient: Sendable {
         var backgroundCommands: [BackgroundCommand]? = nil
         /// How messages reach a session that is not typed into ("claude_stream", "agy_acp", "codex_rpc").
         var turnTransport: String? = nil
+        /// Whether a running turn takes another message (the server's `Protocol::steers`). Antigravity ACP and the
+        /// Claude stream take one only when they are idle again, so for them it is the next message.
+        var takesMessagesMidTurn: Bool { turnTransport != "agy_acp" && turnTransport != "claude_stream" }
         /// False for a session that runs without a terminal. Older workspaces send nothing, and theirs all have one.
         var interactive: Bool? = nil
         var hasTerminal: Bool { interactive != false }
@@ -1039,6 +1042,14 @@ struct HerdrClient: Sendable {
                 return now.timeIntervalSince1970 * 1000 - Double(deliveredMs) < timeout * 1000
             }
             return true
+        }
+
+        /// True while the server keeps the task and the bot's agent does not have it yet.
+        var isUndelivered: Bool {
+            guard !final else { return false }
+            if state == "queued_behind_active_work" { return true }
+            guard state == "received", waking != true else { return false }
+            return cancellable ?? (delivery != "sent")
         }
     }
 

@@ -64,6 +64,8 @@
 "Subject" = "Subject";
 "Body" = "Body";
 "Edit & Send" = "Edit & Send";
+"Save as draft in Gmail" = "Save as draft in Gmail";
+"Saved in Gmail" = "Saved in Gmail";
 "Email Drafts" = "Email Drafts";
 "Channel Drafts" = "Channel Drafts";
 "Tool Approvals" = "Tool Approvals";

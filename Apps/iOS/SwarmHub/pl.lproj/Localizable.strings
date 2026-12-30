@@ -64,6 +64,8 @@
 "Subject" = "Temat";
 "Body" = "Treść";
 "Edit & Send" = "Edytuj i wyślij";
+"Save as draft in Gmail" = "Zapisz jako szkic w Gmailu";
+"Saved in Gmail" = "Zapisano w Gmailu";
 "Email Drafts" = "Szkice e-maili";
 "Channel Drafts" = "Szkice wiadomości";
 "Tool Approvals" = "Akceptacje narzędzi";

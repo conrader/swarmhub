@@ -31,7 +31,9 @@ mod grants;
 mod grant_keys;
 mod session_key;
 pub(crate) mod workload;
-pub(crate) use requests::{NOTE, Order, Purchase, SESSION_ENV, USAGE, cli, listen};
+pub(crate) use requests::{
+    NEEDS_SESSION, NOTE, Order, Purchase, SESSION_ENV, USAGE, Verdict, cli, decide_request, is_request_kind, listen,
+};
 
 pub(crate) const KEY_FILE: &str = "SWARMHUB_VAULT_KEY_FILE";
 

@@ -146,7 +146,7 @@ private struct StepLine: View {
                 Text(verbatim: preview).font(.caption.monospaced()).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
-            if !running, let end = step.finishedAt { Text(ActivityCopy.duration(end.timeIntervalSince(step.startedAt))).font(.caption2).foregroundStyle(AppColor.secondaryText).monospacedDigit() }
+            if !running, let end = step.finishedAt { Text(ActivityCopy.duration(end.timeIntervalSince(step.startedAt))).font(.caption2).foregroundStyle(AppColor.secondaryText).monospacedDigit().help(HoverHelp.stepTime(running: false)) }
         }
     }
 }

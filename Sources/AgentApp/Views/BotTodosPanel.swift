@@ -26,6 +26,7 @@ struct GroupTodosPanel: View {
 enum GroupedTodoAction: String, Equatable {
     case start = "Start"
     case forceStart = "Start anyway"
+    case continueNow = "Continue now"
     case reopen = "Reopen"
     case markDone = "Mark Done"
     case rename = "Rename todo"
@@ -33,11 +34,13 @@ enum GroupedTodoAction: String, Equatable {
 
     static func available(for todo: FleetBotTodo, isGroupParent: Bool) -> [Self] {
         guard todo.parsedSource != .helper, !todo.isDismissed,
-              isGroupParent || todo.isQueued else { return [] }
+              isGroupParent || todo.isQueued || todo.isWaiting else { return [] }
         var actions: [Self] = []
         if todo.isQueued {
             actions.append(todo.isReady ? .start : .forceStart)
         }
+        // A waiting todo is not ready to start: this ends its wait early.
+        if todo.isWaiting { actions.append(.continueNow) }
         if todo.isInReview || todo.isFailed {
             actions.append(.reopen)
         }
@@ -94,6 +97,7 @@ private struct InspectorTodosContent: View {
     @State private var updatingTodos: Set<String> = []
     @State private var actionError: String?
     @State private var showCompletedToday = false
+    @State private var showsWaiting = false
     @State private var showingQuickAdd = false
     @State private var quickAddParent: ScopedItem<FleetBotTodo>?
     @State private var expandedGroups: Set<String> = []
@@ -165,6 +169,10 @@ private struct InspectorTodosContent: View {
                 if l.createdMs != r.createdMs { return l.createdMs < r.createdMs }
                 return l.id < r.id
             }
+            if l.isWaiting {
+                if l.nextCheckMs != r.nextCheckMs { return l.nextCheckMs < r.nextCheckMs }
+                return l.id < r.id
+            }
             if l.isDone {
                 let lDone = l.completedMs ?? l.updatedMs
                 let rDone = r.completedMs ?? r.updatedMs
@@ -189,21 +197,24 @@ private struct InspectorTodosContent: View {
         var inReview: [ScopedItem<FleetBotTodo>] = []
         var inProgress: [ScopedItem<FleetBotTodo>] = []
         var queued: [ScopedItem<FleetBotTodo>] = []
+        var unknown: [ScopedItem<FleetBotTodo>] = []
+        var waiting: [ScopedItem<FleetBotTodo>] = []
         var done: [ScopedItem<FleetBotTodo>] = []
+        /// Open work as the badge counts it: what waits is not in it.
         var openCount: Int {
             let groupedOpen = groups.reduce(0) { count, group in
-                count + ([group.node.todo] + group.node.descendants).filter(\.isOpen).count
+                count + ([group.node.todo] + group.node.descendants).filter(\.isActionable).count
             }
-            return failed.count + inReview.count + inProgress.count + queued.count + groupedOpen
+            return failed.count + inReview.count + inProgress.count + queued.count + unknown.count + groupedOpen
         }
         var failedCount: Int {
             failed.count + groups.reduce(0) { $0 + $1.node.failedCount + ($1.node.todo.isFailed ? 1 : 0) }
         }
         var hasOpenQueue: Bool {
             !failed.isEmpty || !inReview.isEmpty || !inProgress.isEmpty || !queued.isEmpty
-                || !groups.isEmpty
+                || !unknown.isEmpty || !groups.isEmpty
         }
-        var isEmpty: Bool { !hasOpenQueue && done.isEmpty }
+        var isEmpty: Bool { !hasOpenQueue && waiting.isEmpty && done.isEmpty }
     }
 
     private func buildTodoBuckets() -> TodoBuckets {
@@ -228,6 +239,8 @@ private struct InspectorTodosContent: View {
             else if item.item.isInReview { buckets.inReview.append(item) }
             else if item.item.isInProgress { buckets.inProgress.append(item) }
             else if item.item.isQueued { buckets.queued.append(item) }
+            else if item.item.isUnknown { buckets.unknown.append(item) }
+            else if item.item.isWaiting { buckets.waiting.append(item) }
             else if item.item.isDone { buckets.done.append(item) }
         }
         return buckets
@@ -328,6 +341,17 @@ private struct InspectorTodosContent: View {
                         botTodoCard(scoped.item, on: scoped.server)
                     }
                 }
+
+                if let first = buckets.unknown.first?.item {
+                    sectionHeader(first.statusLabel, count: buckets.unknown.count, symbol: first.symbolName)
+                    ForEach(buckets.unknown) { scoped in
+                        botTodoCard(scoped.item, on: scoped.server)
+                    }
+                }
+            }
+
+            if !buckets.waiting.isEmpty {
+                waitingSection(buckets.waiting)
             }
 
             if !buckets.done.isEmpty {
@@ -492,6 +516,20 @@ private struct InspectorTodosContent: View {
         .inspectorCard(padding: 8)
     }
 
+    private func waitingSection(_ todos: [ScopedItem<FleetBotTodo>]) -> some View {
+        DisclosureGroup(isExpanded: $showsWaiting) {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                ForEach(todos) { scoped in
+                    botTodoCard(scoped.item, on: scoped.server)
+                }
+            }
+            .padding(.top, 4)
+        } label: {
+            sectionHeader(SwarmHubL10n.tr("Waiting"), count: todos.count, symbol: "hourglass")
+        }
+        .accessibilityIdentifier("inspector.todos.waiting")
+    }
+
     private func completedTodaySection(_ doneTodos: [ScopedItem<FleetBotTodo>]) -> some View {
         DisclosureGroup(isExpanded: $showCompletedToday) {
             VStack(alignment: .leading, spacing: 6) {
@@ -637,7 +675,7 @@ private struct InspectorTodosContent: View {
             HStack(alignment: .top, spacing: 5) {
                 DisclosureGroup(isExpanded: expanded) {
                     VStack(alignment: .leading, spacing: 6) {
-                        if node.todo.isInProgress || node.todo.isBlocked || node.todo.isApprovalGate {
+                        if node.todo.isInProgress || node.todo.isBlocked || node.todo.isApprovalGate || node.todo.isWaiting {
                             botTodoCard(node.todo, on: group.server, tree: group.tree)
                         }
                         ForEach(node.children) { child in
@@ -702,7 +740,7 @@ private struct InspectorTodosContent: View {
         case .failed: AppColor.failure
         case .inReview: AppColor.caution
         case .inProgress: Color.accentColor
-        case .queued: .secondary
+        case .queued, .waiting, .unknown: .secondary
         case .done: AppColor.good
         case .dismissed: .secondary
         }
@@ -735,6 +773,7 @@ private struct InspectorTodosContent: View {
                             )
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    SharedTodoWaitLines(todo: todo, font: .caption2)
                 }
 
                 HStack(spacing: 3) {
@@ -749,11 +788,11 @@ private struct InspectorTodosContent: View {
                             todoAction(todo, on: server, rowID: rowID, title: "Dismiss",
                                        symbol: "xmark", status: "dismissed", tint: .secondary)
                         } else {
-                            if !todo.isInProgress && !todo.isBlocked {
+                            if (todo.isQueued || todo.isFailed) && !todo.isBlocked {
                                 todoAction(todo, on: server, rowID: rowID, title: "Start",
                                            symbol: "play", status: "in_progress", tint: .accentColor)
                             }
-                            if tree == nil || !todo.isQueued {
+                            if tree == nil || !(todo.isQueued || todo.isWaiting) {
                                 todoAction(todo, on: server, rowID: rowID, title: "Done",
                                            symbol: "checkmark", status: "done", tint: AppColor.good)
                             }
@@ -807,6 +846,7 @@ private struct InspectorTodosContent: View {
                     Text(elapsedLabel(since: todo.createdMs))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .help("Time since this todo was added")
                 } else if todo.isInReview, todo.updatedMs > 0 {
                     Text(formatDate(todo.updatedMs))
                         .font(.caption2)
@@ -822,7 +862,13 @@ private struct InspectorTodosContent: View {
             if !actions.isEmpty {
                 groupedTodoButtons(actions, todo: todo, on: server, rowID: rowID, isBusy: isBusy)
             } else {
-                if todo.isBlocked && !todo.isInProgress {
+                if todo.isWaiting {
+                    Button(SwarmHubL10n.tr("Continue now")) {
+                        Task { await transitionTodo(todo, to: "in_progress", on: server, force: todo.isBlocked ? true : nil) }
+                    }
+                    .disabled(isBusy)
+                    .accessibilityIdentifier("\(rowID).continueNow")
+                } else if todo.isBlocked && !todo.isInProgress {
                     Button("Start anyway") {
                         Task { await transitionTodo(todo, to: "in_progress", on: server, force: true) }
                     }
@@ -882,12 +928,11 @@ private struct InspectorTodosContent: View {
         rowID: String, isBusy: Bool
     ) -> some View {
         ForEach(actions, id: \.self) { action in
-            Button(action.rawValue, role: action == .dismiss ? .destructive : nil) {
+            Button(action == .continueNow ? SwarmHubL10n.tr("Continue now") : action.rawValue, role: action == .dismiss ? .destructive : nil) {
                 switch action {
-                case .start, .forceStart:
+                case .start, .forceStart, .continueNow:
                     Task {
-                        await transitionTodo(todo, to: "in_progress", on: server,
-                                             force: action == .forceStart ? true : nil)
+                        await transitionTodo(todo, to: "in_progress", on: server, force: todo.isBlocked ? true : nil)
                     }
                 case .reopen:
                     Task { await transitionTodo(todo, to: "in_progress", on: server) }
@@ -944,6 +989,16 @@ private struct InspectorTodosContent: View {
                 }
             }
             Spacer(minLength: 2)
+            if todo.closedByItself {
+                inlineActionButton(
+                    symbol: "arrow.uturn.backward",
+                    tint: AppColor.caution,
+                    help: todo.detail ?? SwarmHubL10n.tr("Reopen"),
+                    accessibilityLabel: SharedTodoPresentation.reopenAccessibilityLabel(for: todo)
+                ) {
+                    Task { await transitionTodo(todo, to: "in_progress", on: server) }
+                }
+            }
         }
         .padding(.vertical, 2)
         .padding(.horizontal, 4)

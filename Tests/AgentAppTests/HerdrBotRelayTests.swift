@@ -636,3 +636,156 @@ private enum ReviewFixture: CaseIterable, Equatable, Sendable {
     #expect(!relayStore2.bots.contains { $0.name == "JetClerk" })
     #expect(jarvis2.pendingRoleReviews.map(\.request.name) == ["JetClerk"])
 }
+
+@MainActor @Test func aProposalCarriesAnOptionalFirstBrief() throws {
+    let requests = HerdrBotRequest.requests(in: block(#"[{"op":"create_bot","decision":"ask","name":"Scout","initial_brief":" Compare A and B. "},{"op":"create_bot","name":"Plain"},{"op":"create_bot","name":"Null","initial_brief":null},{"op":"create_bot","name":"Blank","initial_brief":" "}]"#))
+    #expect(requests.map(\.initialBrief) == ["Compare A and B.", nil, nil, nil])
+    // A review saved by an earlier version has no such field.
+    let old = try JSONDecoder().decode(HerdrBotRequest.self, from: Data(#"{"name":"Scout","instructions":"","decided":false}"#.utf8))
+    #expect(old == HerdrBotRequest(name: "Scout"))
+    #expect(AppStore.herdrCreationNote.contains(HerdrBotRequest.marker) && AppStore.herdrCreationNote.contains("SwarmHub wakes you after Create or Dismiss"))
+}
+
+/// Create and Dismiss are reported to the server, once each, and Create again until the new bot is registered there.
+@MainActor @Test func theServerIsToldWhatThePersonDecidedAboutAProposal() async throws {
+    let (store, jarvis, _) = relayStore()
+    let mock = MockHTTPProtocol.serve { request in
+        let sent = MockHTTPProtocol.recorded(request.url!.host!).filter { $0.url?.path == request.url?.path }.count
+        return sent == 1 ? (409, ["error": "Not registered yet.", "kind": "bot_not_registered"]) : (200, ["decision": ["outcome": "created"]])
+    }
+    let server = HerdrServer(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: "http://" + mock.host)
+    store.saveHerdrServers([server])
+    store.setHerdrToken("fixture", for: server)
+    store.herdrClientSetup = { $0.session = mock.session }
+    jarvis.messages.append(ChatMessage(role: .assistant, content: block(#"[{"op":"create_bot","decision":"ask","name":"Scout","initial_brief":"Compare A and B."},{"op":"create_bot","decision":"ask","name":"Extra","initial_brief":"Never sent."}]"#)))
+    let pending = store.pendingHerdrBots(for: jarvis)
+    let firstProposal = try #require(pending.first)
+    let scout = try #require(await store.acceptHerdrBot(firstProposal, manager: jarvis))
+    #expect(store.pendingProposalDecisions.map(\.bot) == [scout.id])
+
+    await store.deliverProposalDecisions(on: server, coordinated: true)
+    #expect(store.pendingProposalDecisions.count == 1, "it waits for the bot's registration")
+    await store.deliverProposalDecisions(on: server, coordinated: true)
+    #expect(store.pendingProposalDecisions.isEmpty)
+    store.refuseHerdrBot(try #require(pending.last), manager: jarvis)
+    await store.deliverProposalDecisions(on: server, coordinated: true)
+    #expect(store.pendingProposalDecisions.isEmpty && !store.bots.contains { $0.name == "Extra" })
+
+    let posts = MockHTTPProtocol.recorded(mock.host).filter { $0.url?.path == "/api/bots/\(jarvis.id.uuidString.lowercased())/proposals/decision" }
+    let bodies = try posts.map { post -> [String: Any] in
+        let data = try #require(post.bodyData)
+        return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+    #expect(bodies.map { $0["outcome"] as? String } == ["created", "created", "declined"])
+    #expect(bodies.map { $0["initial_brief"] as? String } == ["Compare A and B.", "Compare A and B.", nil])
+    #expect(bodies.map { $0["bot"] as? String } == [scout.id.uuidString.lowercased(), scout.id.uuidString.lowercased(), nil])
+    #expect(bodies.allSatisfy { $0["by_person"] as? Bool == true })
+    #expect(passedOn(jarvis, HerdrBotRelay.outcome).isEmpty, "the server wakes the main bot, so the app does not as well")
+}
+
+/// A store whose main bot proposes Scout (with a first brief) and Extra, on a server that answers with `handler`.
+@MainActor private func proposalStore(_ handler: @escaping MockHTTPProtocol.Handler) -> (store: AppStore, jarvis: Bot, server: HerdrServer, mock: (host: String, session: URLSession)) {
+    let (store, jarvis, _) = relayStore()
+    let mock = MockHTTPProtocol.serve(handler)
+    let server = HerdrServer(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: "http://" + mock.host)
+    store.saveHerdrServers([server])
+    store.setHerdrToken("fixture", for: server)
+    store.herdrClientSetup = { $0.session = mock.session }
+    jarvis.messages.append(ChatMessage(role: .assistant, content: block(#"[{"op":"create_bot","decision":"ask","name":"Scout","initial_brief":"Compare A and B."},{"op":"create_bot","decision":"ask","name":"Extra"}]"#)))
+    return (store, jarvis, server, mock)
+}
+
+private func isDecision(_ request: URLRequest) -> Bool { request.url?.path.hasSuffix("/proposals/decision") == true }
+
+private func sentText(_ request: URLRequest) -> String { request.bodyData.map { String(decoding: $0, as: UTF8.self) } ?? "" }
+
+/// Create and Dismiss each reach the server without a team sync; Create registers the new bot first.
+@MainActor @Test func aDecisionAboutAProposalIsSentAtOnce() async throws {
+    let (store, jarvis, _, mock) = proposalStore { request in
+        if isDecision(request) { return (200, ["decision": ["outcome": "created"]]) }
+        switch request.url?.path {
+        case "/api/workspace": return (200, ["core": "c", "agents": [Any](), "templates": [Any]()])
+        case "/api/bots": return request.httpMethod == "POST" ? (200, [String: String]()) : (200, ["bots": [Any]()])
+        default: return (404, [String: String]())
+        }
+    }
+    store.launchWorkEnabled = true
+    let pending = store.pendingHerdrBots(for: jarvis)
+    let first = try #require(pending.first), last = try #require(pending.last)
+
+    let scout = try #require(await store.acceptHerdrBot(first, manager: jarvis))
+    try await waitUntil { store.pendingProposalDecisions.isEmpty }
+    let requests = MockHTTPProtocol.recorded(mock.host)
+    let scoutID = scout.id.uuidString.lowercased()
+    let registered = try #require(requests.firstIndex { $0.httpMethod == "POST" && $0.url?.path == "/api/bots" && sentText($0).contains(scoutID) })
+    let decided = try #require(requests.firstIndex(where: isDecision))
+    #expect(registered < decided && sentText(requests[decided]).contains(scoutID))
+
+    store.refuseHerdrBot(last, manager: jarvis)
+    try await waitUntil { store.pendingProposalDecisions.isEmpty }
+    let decisions = MockHTTPProtocol.recorded(mock.host).filter(isDecision).map(sentText)
+    #expect(decisions.count == 2 && decisions.last?.contains("declined") == true)
+    #expect(passedOn(jarvis, HerdrBotRelay.outcome).isEmpty)
+}
+
+/// While one delivery waits for its first answer, another settles the second decision: it is not told twice.
+@MainActor @Test func overlappingDeliveriesTellEachDecisionOnce() async throws {
+    let (store, jarvis, server, mock) = proposalStore { request in
+        if isDecision(request), sentText(request).contains("Scout") {
+            return (0, MockHTTPProtocol.Later(until: ["/release"], status: 404, body: [String: String]()))
+        }
+        return (404, [String: String]())
+    }
+    for pending in store.pendingHerdrBots(for: jarvis) { store.refuseHerdrBot(pending, manager: jarvis) }
+    #expect(store.pendingProposalDecisions.map(\.name) == ["Scout", "Extra"])
+
+    let first = Task { await store.deliverProposalDecisions(on: server, coordinated: true) }
+    try await waitUntil { MockHTTPProtocol.recorded(mock.host).contains(where: isDecision) }
+    await store.deliverProposalDecisions(on: server, coordinated: true)
+    #expect(store.pendingProposalDecisions.map(\.name) == ["Scout"])
+    _ = try await mock.session.data(from: try #require(URL(string: "http://\(mock.host)/release")))
+    await first.value
+
+    #expect(store.pendingProposalDecisions.isEmpty)
+    #expect(MockHTTPProtocol.recorded(mock.host).filter(isDecision).count == 2)
+    let told = passedOn(jarvis, HerdrBotRelay.outcome).map(\.content)
+    #expect(told.count == 2 && told.filter { $0.contains("\"Extra\"") }.count == 1)
+}
+
+/// A 404 that names an unregistered main bot is sent again, brief and all; one without words is an older workspace.
+@MainActor @Test func onlyAMissingRouteFallsBackToTheApp() async throws {
+    let (store, jarvis, server, mock) = proposalStore { request in
+        let sent = MockHTTPProtocol.recorded(request.url!.host!).filter(isDecision).count
+        return sent == 1 ? (404, ["error": "No bot with this id is registered on this server.", "kind": "bot_unknown"]) : (200, ["decision": ["outcome": "created"]])
+    }
+    let first = try #require(store.pendingHerdrBots(for: jarvis).first)
+    _ = try #require(await store.acceptHerdrBot(first, manager: jarvis))
+    await store.deliverProposalDecisions(on: server, coordinated: true)
+    #expect(store.pendingProposalDecisions.map(\.brief) == ["Compare A and B."])
+    await store.deliverProposalDecisions(on: server, coordinated: true)
+    #expect(store.pendingProposalDecisions.isEmpty && passedOn(jarvis, HerdrBotRelay.outcome).isEmpty)
+    let decisions = MockHTTPProtocol.recorded(mock.host).filter(isDecision)
+    #expect(decisions.count == 2 && decisions.allSatisfy { sentText($0).contains("Compare A and B.") })
+
+    let (older, main, olderServer, _) = proposalStore { _ in (404, [String: String]()) }
+    let proposal = try #require(older.pendingHerdrBots(for: main).first)
+    _ = try #require(await older.acceptHerdrBot(proposal, manager: main))
+    await older.deliverProposalDecisions(on: olderServer, coordinated: true)
+    #expect(older.pendingProposalDecisions.isEmpty)
+    #expect(passedOn(main, HerdrBotRelay.outcome).map { $0.content.contains("It is ready for your brief") } == [true])
+}
+
+@MainActor @Test func aBotDeletedDuringDeliveryIsNotReportedAsDismissed() async throws {
+    let (store, jarvis, server, mock) = proposalStore { request in
+        if isDecision(request) { return (0, MockHTTPProtocol.Later(until: ["/release"], status: 404, body: [String: String]())) }
+        return (404, [String: String]())
+    }
+    let first = try #require(store.pendingHerdrBots(for: jarvis).first)
+    let scout = try #require(await store.acceptHerdrBot(first, manager: jarvis))
+    let delivery = Task { await store.deliverProposalDecisions(on: server, coordinated: true) }
+    try await waitUntil { MockHTTPProtocol.recorded(mock.host).contains(where: isDecision) }
+    store.bots.removeAll { $0 === scout }
+    _ = try await mock.session.data(from: try #require(URL(string: "http://\(mock.host)/release")))
+    await delivery.value
+    #expect(store.pendingProposalDecisions.isEmpty && passedOn(jarvis, HerdrBotRelay.outcome).isEmpty)
+}

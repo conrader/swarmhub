@@ -40,11 +40,12 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
             switch task.state {
             case "pending": return .waiting
             case "not_sent": return .notSent(task.detail)
-            case "sent", "start_not_observed":
+            case "sent", "start_not_observed", "unconfirmed":
                 if let reply = rows.first(where: {
                     $0.id > taskID && $0.kind == "reply" && !$0.isMemoryProposal && !$0.isEmailDraft && !$0.text.isEmpty
                         && ($0.replyToId == taskID || $0.replyToIds?.contains(taskID) == true || $0.answerTo?.id == taskID)
                 }) { return .answered(reply, []) }
+                if task.state == "unconfirmed" { return .unresolved }
                 return task.startNotObserved ? .waiting : .sent
             default: return .unresolved
             }
@@ -85,6 +86,10 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
 }
 
 extension AppStore {
+    /// A busy agent can take a message after the workspace gave up on confirming it, and the workspace then corrects
+    /// the receipt (#todo-8305). For this long the app keeps reading; Send again is offered only after it.
+    static let lateConfirmationWindow: TimeInterval = 10 * 60
+
     func recoverAcceptedReplies() {
         for bot in bots where bot.backend == .herdr && !bot.isReadOnlyArchive {
             for row in bot.messages where row.deliveryReceipt != nil {
@@ -147,6 +152,7 @@ extension AppStore {
         }
         var outcome: HerdrDeliveryReceipt.Outcome
         var journalCore = receipt.core
+        var unconfirmed = false
         guard current() else { return false }
         do {
             if let id = receipt.botID, let task = receipt.taskID {
@@ -181,8 +187,9 @@ extension AppStore {
                     save()
                     return false
                 }
+                unconfirmed = status.state == "unconfirmed"
                 if status.state == "not_sent" { outcome = .notSent(status.detail) }
-                else if status.state == "sent" || status.state == "start_not_observed" {
+                else if status.state == "sent" || status.state == "start_not_observed" || (unconfirmed && !status.address.isEmpty) {
                     journalCore = status.core
                     outcome = try await HerdrClient.withDeliveryTransport {
                         try await receipt.read(from: client, session: status)
@@ -197,6 +204,23 @@ extension AppStore {
             return !Task.isCancelled && current()
         }
         guard current() else { return false }
+        if unconfirmed, let user = trigger(of: row, in: conversation) {
+            switch outcome {
+            case .answered, .notSent, .sent: break
+            case .waiting, .unresolved:
+                let since = user.workspaceUnconfirmedSince ?? now()
+                user.workspaceUnconfirmedSince = since
+                if now().timeIntervalSince(since) < Self.lateConfirmationWindow {
+                    if herdrDelivery(for: row, in: conversation) != .unconfirmed {
+                        updateHerdrDelivery(.unconfirmed, for: row, in: conversation)
+                        bot.objectWillChange.send()
+                        save()
+                    }
+                    return true
+                }
+                outcome = .unresolved
+            }
+        }
         switch outcome {
         case .waiting, .sent:
             if case .sent = outcome {

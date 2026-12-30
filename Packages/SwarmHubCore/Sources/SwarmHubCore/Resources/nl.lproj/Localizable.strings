@@ -369,3 +369,8 @@
 "Page: %@" = "Pagina: %@";
 "Payment form: %@" = "Betaalformulier: %@";
 "Fills the card once within 10 minutes, for one press of Pay." = "Vult de kaart één keer in binnen 10 minuten, voor één betaling.";
+"Unknown" = "Onbekend";
+"Waits for: %@" = "Wacht op: %@";
+"Next check: %@" = "Volgende controle: %@";
+"Continue now" = "Nu doorgaan";
+"Continue %@ now" = "Nu doorgaan met %@";

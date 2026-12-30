@@ -22,7 +22,56 @@ struct HerdrEmailDraftCardView: View {
 
 private enum EmailDraftActionInFlight: Equatable {
     case sending
+    case saving
     case dismissing
+
+    init(_ action: EmailDraftGmailAction) {
+        self = action == .send ? .sending : .saving
+    }
+}
+
+/// Save as draft in Gmail and Send, each on only when the chosen account allows it.
+private struct EmailDraftGmailButtons: View {
+    let account: HerdrEmailDraft.Account?
+    let acting: EmailDraftActionInFlight?
+    var saveEnabled = true
+    var sendEnabled = true
+    let run: (EmailDraftGmailAction) -> Void
+
+    var body: some View {
+        button(.saveDraft, title: "Save as draft in Gmail", busy: "Saving…", enabled: saveEnabled)
+            .buttonStyle(.appleSecondary)
+        button(.send, title: "Send", busy: "Sending…", enabled: sendEnabled)
+            .buttonStyle(.appleProminent)
+    }
+
+    private func button(_ action: EmailDraftGmailAction, title: String, busy: String, enabled: Bool) -> some View {
+        Button {
+            run(action)
+        } label: {
+            if acting == EmailDraftActionInFlight(action) {
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.small)
+                    Text(busy)
+                }
+            } else {
+                Text(title)
+            }
+        }
+        .disabled(acting != nil || !enabled || account?.allows(action) != true)
+        .help(account?.blockedReason(for: action) ?? "")
+    }
+}
+
+/// Says why one of the Gmail buttons is off.
+private struct EmailDraftBlockedReason: View {
+    let account: HerdrEmailDraft.Account?
+
+    var body: some View {
+        if let reason = account?.blockedReason {
+            Text(reason).font(.caption).foregroundStyle(.secondary)
+        }
+    }
 }
 
 private struct HerdrEmailDraftCardBody: View {
@@ -139,6 +188,7 @@ private struct HerdrEmailDraftCardBody: View {
                     to: draft.to,
                     subject: draft.subject,
                     bodyText: draft.body,
+                    draft: draft,
                     expanded: $bodyExpanded
                 )
             }
@@ -146,6 +196,9 @@ private struct HerdrEmailDraftCardBody: View {
                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(AppColor.caution)
+            }
+            if current.state.isActionable {
+                EmailDraftBlockedReason(account: current.gmailAccounts.first { $0.id == effectiveAccountID(for: current) })
             }
             actionFooter(for: current)
         }
@@ -194,23 +247,17 @@ private struct HerdrEmailDraftCardBody: View {
         switch current.state {
         case .suggested, .reviewed:
             HStack(spacing: 8) {
-                Button {
-                    Task { await sendDirectly(current) }
-                } label: {
-                    if acting == .sending {
-                        HStack(spacing: 4) {
-                            ProgressView().controlSize(.small)
-                            Text("Sending…")
-                        }
-                    } else {
-                        Text("Send")
-                    }
+                EmailDraftGmailButtons(
+                    account: current.gmailAccounts.first { $0.id == effectiveAccountID(for: current) },
+                    acting: acting,
+                    saveEnabled: activeSession != nil,
+                    sendEnabled: activeSession != nil
+                ) { action in
+                    Task { await perform(action, on: current) }
                 }
-                .buttonStyle(.appleProminent)
                 .controlSize(.small)
-                .disabled(acting != nil || current.gmailAccounts.isEmpty || activeSession == nil)
 
-                Button("Edit & Send") {
+                Button("Edit") {
                     syncAccountSelection(from: current)
                     showingEditSheet = true
                 }
@@ -250,7 +297,16 @@ private struct HerdrEmailDraftCardBody: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
-        case .sent, .dismissed:
+        case .saving:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Saving in Gmail…").font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button("Refresh") { reloadToken += 1 }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        case .sent, .savedDraft, .dismissed:
             EmptyView()
         }
     }
@@ -259,7 +315,8 @@ private struct HerdrEmailDraftCardBody: View {
         switch state {
         case .suggested, .reviewed: "envelope"
         case .sending: "paperplane"
-        case .sent: "checkmark.circle.fill"
+        case .saving: "tray.and.arrow.down"
+        case .sent, .savedDraft: "checkmark.circle.fill"
         case .uncertain: "exclamationmark.triangle.fill"
         case .dismissed: "xmark.circle"
         }
@@ -267,8 +324,8 @@ private struct HerdrEmailDraftCardBody: View {
 
     private func iconColor(for state: HerdrEmailDraft.State) -> Color {
         switch state {
-        case .suggested, .reviewed, .sending: Color.accentColor
-        case .sent: AppColor.good
+        case .suggested, .reviewed, .sending, .saving: Color.accentColor
+        case .sent, .savedDraft: AppColor.good
         case .uncertain: AppColor.caution
         case .dismissed: AppColor.secondaryText
         }
@@ -369,9 +426,9 @@ private struct HerdrEmailDraftCardBody: View {
         }
     }
 
-    private func sendDirectly(_ current: HerdrEmailDraft.Suggestion) async {
+    private func perform(_ action: EmailDraftGmailAction, on current: HerdrEmailDraft.Suggestion) async {
         guard let server, let session = activeSession else { return }
-        acting = .sending
+        acting = EmailDraftActionInFlight(action)
         errorMessage = nil
         defer { acting = nil }
         do {
@@ -382,7 +439,9 @@ private struct HerdrEmailDraftCardBody: View {
                 session: session,
                 message: journalID,
                 revision: current.revision,
-                accountId: chosenAccount
+                accountId: chosenAccount,
+                copies: current.draft?.shownCopies,
+                action: action
             )
             applyUpdated(updated, session: session)
         } catch {
@@ -418,8 +477,8 @@ struct EmailDraftStatusBadge: View {
     private var foreground: Color {
         switch state {
         case .suggested, .reviewed: Color.accentColor
-        case .sending: AppColor.secondaryText
-        case .sent: AppColor.good
+        case .sending, .saving: AppColor.secondaryText
+        case .sent, .savedDraft: AppColor.good
         case .uncertain: AppColor.caution
         case .dismissed: AppColor.secondaryText
         }
@@ -428,8 +487,8 @@ struct EmailDraftStatusBadge: View {
     private var background: Color {
         switch state {
         case .suggested, .reviewed: Color.accentColor.opacity(0.14)
-        case .sending: AppColor.separator.opacity(0.45)
-        case .sent: AppColor.good.opacity(0.14)
+        case .sending, .saving: AppColor.separator.opacity(0.45)
+        case .sent, .savedDraft: AppColor.good.opacity(0.14)
         case .uncertain: AppColor.caution.opacity(0.16)
         case .dismissed: AppColor.separator.opacity(0.4)
         }
@@ -451,7 +510,24 @@ struct EmailDraftFieldsView: View {
     let subject: String
     let bodyText: String
     var previewText: String? = nil
+    var draft: HerdrEmailDraft.Draft? = nil
     @Binding var expanded: Bool
+
+    struct ExtraRow: Identifiable, Equatable {
+        let label: String
+        let value: String
+        var id: String { label }
+    }
+
+    /// Copies and the thread come from the bot, so the person must see them before pressing a button.
+    static func extraRows(_ draft: HerdrEmailDraft.Draft?) -> [ExtraRow] {
+        guard let draft else { return [] }
+        var rows: [ExtraRow] = []
+        if let cc = draft.cc, !cc.isEmpty { rows.append(ExtraRow(label: "Cc", value: cc)) }
+        if let bcc = draft.bcc, !bcc.isEmpty { rows.append(ExtraRow(label: "Bcc", value: bcc)) }
+        if draft.isReply { rows.append(ExtraRow(label: "Reply", value: "Stays in its email thread")) }
+        return rows
+    }
 
     private var collapsedBodyText: String {
         if let previewText, !previewText.isEmpty {
@@ -487,6 +563,17 @@ struct EmailDraftFieldsView: View {
                         .font(.callout)
                         .textSelection(.enabled)
                         .lineLimit(2)
+                }
+            }
+            ForEach(Self.extraRows(draft)) { row in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(row.label)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(AppColor.secondaryText)
+                        .frame(width: 48, alignment: .leading)
+                    Text(verbatim: row.value)
+                        .font(.callout)
+                        .textSelection(.enabled)
                 }
             }
             if !subject.isEmpty {
@@ -546,7 +633,7 @@ struct HerdrEmailDraftEditSheet: View {
     @State private var preferredAccountId: String?
     @State private var draftFrom: String?
     @State private var verifiedFrom: String?
-    @State private var sending = false
+    @State private var acting: EmailDraftActionInFlight?
     @State private var refreshing = false
     @State private var errorMessage: String?
     @FocusState private var bodyFocused: Bool
@@ -598,23 +685,27 @@ struct HerdrEmailDraftEditSheet: View {
         ) ?? ""
     }
 
-    private var inputsDisabled: Bool {
-        sending || !currentState.isActionable
+    private var selectedAccount: HerdrEmailDraft.Account? {
+        accounts.first { $0.id == effectiveAccountID }
     }
 
-    private var canSubmit: Bool {
-        !sending
-            && currentState.isActionable
-            && !accounts.isEmpty
-            && !recipients.isEmpty
-            && !subjectText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var inputsDisabled: Bool {
+        acting != nil || !currentState.isActionable
+    }
+
+    private var hasBody: Bool {
+        !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// A draft may still lack its recipients or subject. A sent email may not.
+    private var canSend: Bool {
+        hasBody && !recipients.isEmpty && !subjectText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("Edit & Send Email", systemImage: "envelope.badge")
+                Label("Edit Email", systemImage: "envelope.badge")
                     .font(.headline)
                 Spacer()
                 if !currentState.isActionable {
@@ -712,27 +803,28 @@ struct HerdrEmailDraftEditSheet: View {
                     .foregroundStyle(AppColor.caution)
             }
 
+            if currentState.isActionable {
+                ForEach(EmailDraftFieldsView.extraRows(suggestion.draft)) { row in
+                    Text(verbatim: "\(row.label): \(row.value)").font(.caption).foregroundStyle(.secondary)
+                }
+                EmailDraftBlockedReason(account: selectedAccount)
+            }
+
             HStack {
                 Spacer()
                 Button(currentState.isActionable ? "Cancel" : "Close") { dismiss() }
                     .buttonStyle(.appleSecondary)
                     .keyboardShortcut(.cancelAction)
-                    .disabled(sending)
+                    .disabled(acting != nil)
                 if currentState.isActionable {
-                    Button {
-                        Task { await submitSend() }
-                    } label: {
-                        if sending {
-                            HStack(spacing: 5) {
-                                ProgressView().controlSize(.small)
-                                Text("Sending…")
-                            }
-                        } else {
-                            Text("Send")
-                        }
+                    EmailDraftGmailButtons(
+                        account: selectedAccount,
+                        acting: acting,
+                        saveEnabled: hasBody,
+                        sendEnabled: canSend
+                    ) { action in
+                        Task { await submit(action) }
                     }
-                    .buttonStyle(.appleProminent)
-                    .disabled(!canSubmit)
                 } else {
                     Button {
                         Task { await refreshState() }
@@ -779,10 +871,10 @@ struct HerdrEmailDraftEditSheet: View {
         }
     }
 
-    private func submitSend() async {
-        sending = true
+    private func submit(_ action: EmailDraftGmailAction) async {
+        acting = EmailDraftActionInFlight(action)
         errorMessage = nil
-        defer { sending = false }
+        defer { acting = nil }
         do {
             let client = try store.herdrClient(for: server)
             let resolvedAccount = effectiveAccountID
@@ -794,7 +886,9 @@ struct HerdrEmailDraftEditSheet: View {
                 accountId: chosenAccount,
                 to: recipients,
                 subject: subjectText.trimmingCharacters(in: .whitespacesAndNewlines),
-                body: bodyText
+                body: bodyText,
+                copies: suggestion.draft?.shownCopies,
+                action: action
             )
             applyLatest(updated)
             onSent(updated)
@@ -939,6 +1033,7 @@ private struct WorkspacePendingEmailDraftCardBody: View {
                 subject: displaySubject,
                 bodyText: displayBody,
                 previewText: displayPreview,
+                draft: current.draft,
                 expanded: $bodyExpanded
             )
 
@@ -948,6 +1043,9 @@ private struct WorkspacePendingEmailDraftCardBody: View {
                     .foregroundStyle(AppColor.caution)
             }
 
+            if current.state.isActionable {
+                EmailDraftBlockedReason(account: accounts.first { $0.id == effectiveAccountID })
+            }
             actionFooter(for: current)
         }
         .modifier(PendingEmailCardSurface(bot: bot))
@@ -973,23 +1071,15 @@ private struct WorkspacePendingEmailDraftCardBody: View {
         switch current.state {
         case .suggested, .reviewed:
             HStack(spacing: 8) {
-                Button {
-                    Task { await sendDirectly(current) }
-                } label: {
-                    if acting == .sending {
-                        HStack(spacing: 4) {
-                            ProgressView().controlSize(.small)
-                            Text("Sending…")
-                        }
-                    } else {
-                        Text("Send")
-                    }
+                EmailDraftGmailButtons(
+                    account: current.gmailAccounts.first { $0.id == effectiveAccountID },
+                    acting: acting
+                ) { action in
+                    Task { await perform(action, on: current) }
                 }
-                .buttonStyle(.appleProminent)
                 .controlSize(.small)
-                .disabled(acting != nil || current.gmailAccounts.isEmpty)
 
-                Button("Edit & Send") {
+                Button("Edit") {
                     showingEditSheet = true
                 }
                 .buttonStyle(.appleSecondary)
@@ -1033,7 +1123,16 @@ private struct WorkspacePendingEmailDraftCardBody: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
-        case .sent, .dismissed:
+        case .saving:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Saving in Gmail…").font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button("Refresh") { Task { await refreshFromServer() } }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        case .sent, .savedDraft, .dismissed:
             EmptyView()
         }
     }
@@ -1067,8 +1166,8 @@ private struct WorkspacePendingEmailDraftCardBody: View {
         }
     }
 
-    private func sendDirectly(_ current: HerdrEmailDraft.Suggestion) async {
-        acting = .sending
+    private func perform(_ action: EmailDraftGmailAction, on current: HerdrEmailDraft.Suggestion) async {
+        acting = EmailDraftActionInFlight(action)
         errorMessage = nil
         defer { acting = nil }
         do {
@@ -1080,7 +1179,9 @@ private struct WorkspacePendingEmailDraftCardBody: View {
                 session: draft.session,
                 message: draft.message,
                 revision: current.revision,
-                accountId: resolvedAccount
+                accountId: resolvedAccount,
+                copies: current.draft?.shownCopies,
+                action: action
             )
             recordOutcome(updated)
         } catch {

@@ -19,7 +19,7 @@ struct TemplateImportView: View {
                     Text(plan == nil ? "Import Grok Bot template" : "Review template import").font(.title2.bold())
                     Text(plan.map(Self.summary) ?? "Choose a template link or JSON file to import a bot profile. Routines are skipped.").font(.caption).foregroundStyle(.secondary)
                 }
-                Spacer(); Button { dismiss() } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary).font(.title3) }.buttonStyle(.plain)
+                Spacer(); Button { dismiss() } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary).font(.title3) }.buttonStyle(.plain).help("Close").accessibilityLabel("Close")
             }.padding(20)
             Divider()
             if let plan { preview(plan) } else { sourcePicker }

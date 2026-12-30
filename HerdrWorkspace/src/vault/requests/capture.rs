@@ -115,9 +115,11 @@ impl Desk {
                 purchase: None,
             },
             owner: Some(order.user.id.clone()),
+            created: at,
             expires: at + CAPTURE_MS,
             grant: Grant::Captured(proposal),
             made: Some(Made { by: order.maker.id.clone(), host: host.into() }),
+            main_until: None,
         });
         Ok(true)
     }

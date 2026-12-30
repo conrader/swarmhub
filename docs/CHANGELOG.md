@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.8.278 (build 310)
+
+Server 0.2.198 · iOS 0.8.278 (build 45).
+
+- Auto-closes short helper-less Q&A Todos atomically after 10 minutes of quiet completion (guarded against open helpers, cards, drafts, waits, follow-up questions, and concurrent edits), adds a macOS **Reopen** undo button plus 48-hour follow-up reopening, and enforces a cap of 5 open person-questions per bot with optional `todo_wait --on` classification (#todo-7998 Phase 2).
+- Routes unanswered plain-text closing questions from bots through the main bot first while escalating all hard-brake actions (including imperative send/transfer/renewal verbs) directly to the person and honouring toggle-off immediately (#todo-7951).
+- Routes eligible Vault access requests from other bots through the main bot first with live refusal/revocation enforcement, atomic escalation audit writes, and `max_age_hours` filtering in `inbox_list` (#todo-7907).
+- Restricts the recent-turn check-in postponement window to recurring check-ins so one-off check-ins due during a turn queue immediately when the turn ends (#todo-7970).
+- Prevents duplicate `agy_acp` holder replies between the ACP wrapper and Antigravity transcript recovery (handling trailing newlines and preserving `context_tokens` usage without overwriting on re-entry), drains idle sessions safely with handoff when a bot's configured `session_backend` changes, and clears stale `active_logical` rows on ended holder sessions or uncancelled ACP turns (#todo-8321).
+
+## 0.8.277 (build 309)
+
+Server 0.2.197 · iOS 0.8.277 (build 44).
+
+- Separates **Waiting** Todos from active work across macOS, iOS, `SwarmHubCore`, and `SwarmHubUI` (excluding parked items from open badge counts), encourages short task titles on turn 1 instead of raw chat dumps, and skips obsolete findings from reviews whose branch has already been merged (#todo-7998 Phase 1).
+- Adds capability-based helper routing (`helper start --kind`), projected quota-load tie-breaking across equally strong models, explicit banned-model guards (including `gemini-pro-orchestrator`), optional spillover account slots, and a macOS Settings matrix for helper kinds (#todo-7861, #todo-7926, #todo-8052).
+- Routes routine bot choice cards through the main bot first when enabled (supporting natural-language declensions and plan-approval cards without interrupting the person unnecessarily) and keeps notification policy aligned on macOS (#todo-7841, #todo-7949).
+- Automatically notifies the proposing bot (and delivers optional `initial_brief` hand-offs) as soon as a `create_bot` proposal card is approved or dismissed, with race-safe delivery and accurate 404/422 handling (#todo-8095).
+- Fixes multi-minute workspace freezes on large journals by replacing `LEFT JOIN helper_replies` inside `helper-followups-ready.sql`'s recursive CTE with direct indexed lookups on `journal_reply_boundaries` and `journal_reply_captures`, replaces blocking `VACUUM INTO` upgrade backups with stepped `rusqlite::backup::Backup`, starts serving before slow background work, and displays queued standing instead of a false `Ready` (#todo-8229).
+- Settles late-acknowledged `unconfirmed` messages automatically, suppresses stale failure / false `"waits for you"` indicators while a newer message or late confirmation is in flight, disables mid-turn steering on `agy_acp`/`claude_stream`, and only merges consecutive user messages while the first message is still unsent (#todo-8219, #todo-8305).
+
+## 0.8.276 (build 308)
+
+Server 0.2.196 · iOS 0.8.276 (build 43).
+
+- Unifies `gmail_draft`, `swarmhub-herdr gmail draft`, and `propose-email` onto one signed workspace email approval card with both **Save as draft in Gmail** (`POST /api/email-drafts/{id}/save-draft`, migration 181 adding `saved_draft` state) and **Send** across Server, macOS, iOS, and Web, with per-account `can_send`/`can_draft` capability checks and stale-save recovery (#todo-7808).
+- Automatically re-queues unsent human messages (and re-stages attachments) when a bound bot session ends before delivery, caps session-start retries at 3 per queued message in `bot_state` so broken programs fail cleanly instead of looping, and raises `BIND_TIMEOUT` from 45 s to 90 s (#todo-7827).
+- Adds automatic Core fallback for non-strict (`strict=0`) session-holder bots when a structured provider fails to start (aborting fallback if concurrently pinned `strict=true`), persists `structured_launches.error_kind`/`error_text` with a 1 s crash poll and `holder_canary_fault` stderr logs, and adds `StandardOutPath`/`StandardErrorPath` to generated `com.swarmhub.herdr.holder.plist` definitions (#todo-7845).
+- Queues mid-turn follow-ups to live structured helpers until their current turn finishes, keeps refused follow-ups from overwriting helper status, explains empty structured screens cleanly, and records `"Stopped on request"` when a parent stops a helper mid-turn (#todo-7845, #todo-2521).
+- Adds localized hover tooltips (`HoverHelp.swift`) across the macOS window explaining `1m load`, live bot/helper counts, AI usage limits, context windows, sidebar times, chat states, and icon buttons in all 12 languages (#todo-7938).
+
 ## 0.8.275 (build 307)
 
 Server 0.2.195 · iOS 0.8.275 (build 42).

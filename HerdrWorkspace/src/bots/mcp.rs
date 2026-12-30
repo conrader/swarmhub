@@ -108,6 +108,9 @@ fn dispatch(action: Action) -> Result<String, String> {
     if let Action::Gmail(ask) = action {
         return crate::gmail_integration::request(ask);
     }
+    if let Action::Bot(ask) = &action && let Some(result) = cli::vault_decision(ask) {
+        return result;
+    }
     let is_bot = matches!(&action, Action::Bot(_));
     let patience = if is_bot { cli::PATIENCE } else { road::PATIENCE };
     let result = road::ask(action, patience).map(|said| said.text);
@@ -387,10 +390,10 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
     match name {
         "helper_start" => {
             let task = required_str(args, "task")?.to_owned();
-            let difficulty = optional_str(args, "difficulty")
-                .unwrap_or_else(|| "medium".to_owned())
-                .to_ascii_lowercase();
-            if !matches!(difficulty.as_str(), "easy" | "medium" | "hard") {
+            // Left out, the workspace fills it in: a kind has its own difficulty.
+            let difficulty = optional_str(args, "difficulty").map(|level| level.to_ascii_lowercase());
+            let kind = optional_str(args, "kind");
+            if difficulty.as_deref().is_some_and(|level| !matches!(level, "easy" | "medium" | "hard")) {
                 return Err("Argument `difficulty` must be 'easy', 'medium', or 'hard'.".into());
             }
             let helper_name = optional_str(args, "name");
@@ -461,6 +464,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 );
             }
             return Ok(Action::Start {
+                kind,
                 difficulty,
                 name: helper_name,
                 task,
@@ -472,6 +476,12 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 after,
                 chain_review,
             });
+        }
+        "helper_matrix_show" => return Ok(Action::Matrix { change: None }),
+        "helper_matrix_set" => {
+            let change = args.get("change").filter(|change| change.is_object())
+                .ok_or("Argument `change` must be an object with `rev` and the fields to change.")?;
+            return Ok(Action::Matrix { change: Some(change.to_string()) });
         }
         "helper_list" => return Ok(Action::List),
         "helper_read" => {
@@ -648,6 +658,11 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 reason: optional_str(args, "reason"),
             }
         }
+        "inbox_escalate" => cli::Ask::InboxEscalate {
+            kind: required_str(args, "kind")?.to_owned(),
+            id: required_id(args, "id")?,
+            reason: optional_str(args, "reason"),
+        },
         "bot_create" => cli::Ask::Create {
             request: Box::new(super::create::parse_mcp(
                 args.as_object().ok_or("Provide a bot_create arguments object.")?,
@@ -1020,6 +1035,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             id: required_id(args, "id")?,
             what: optional_todo_arg(args, "for")?.ok_or("Argument `for` is required.")?,
             next: optional_todo_arg(args, "next")?.ok_or("Argument `next` is required.")?,
+            on: optional_todo_arg(args, "on")?,
         },
         "todo_edit" => cli::Ask::TodoEdit {
             id: required_id(args, "id")?,
@@ -2074,7 +2090,7 @@ fn tool_definitions_for(
         },
         {
             "name": "inbox_list",
-            "description": "Main bot only: inspect pending SwarmHub Inbox / Needs Attention items (email drafts, skill proposals, memory proposals, note proposals, and open bot cards) with counts and details.",
+            "description": "Main bot only: inspect pending SwarmHub Inbox / Needs Attention items (email drafts, skill proposals, memory proposals, note proposals, open bot cards, and Vault access requests and save proposals without any secret value) with counts and details.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2082,7 +2098,7 @@ fn tool_definitions_for(
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 720,
-                        "description": "Optional recency window in hours for pending email drafts (default 48, clamped 1..=720; pass 0 to disable cutoff)."
+                        "description": "Optional recency window in hours for pending email drafts and Vault items (default 48, clamped 1..=720; pass 0 to disable cutoff)."
                     },
                     "bot": {
                         "type": "string",
@@ -2094,19 +2110,19 @@ fn tool_definitions_for(
         },
         {
             "name": "inbox_approve",
-            "description": "Main bot only: approve/execute a specific pending SwarmHub Inbox item (sends a validated email draft via Gmail or approves a skill, memory, or project note proposal) and records an audit entry.",
+            "description": "Main bot only: approve/execute a specific pending SwarmHub Inbox item (sends a validated email draft via Gmail, approves a skill, memory, or project note proposal, allows another bot a saved Vault key for up to 10 commands within 30 minutes, or saves a proposed Vault key without giving access) and records an audit entry. Payment cards, purchases, money matters, permanent access and your own Vault requests stay with the person.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["email_draft", "skill_proposal", "memory_proposal", "note_proposal"],
+                        "enum": ["email_draft", "skill_proposal", "memory_proposal", "note_proposal", "vault_request", "vault_proposal"],
                         "description": "Inbox item kind to approve."
                     },
                     "id": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Item id (message id for email_draft/skill_proposal/memory_proposal; proposal id for note_proposal)."
+                        "description": "Item id (message id for email_draft/skill_proposal/memory_proposal; proposal id for note_proposal; id from inbox_list or the note you got for vault_request/vault_proposal)."
                     },
                     "revision": {
                         "type": "integer",
@@ -2128,13 +2144,13 @@ fn tool_definitions_for(
         },
         {
             "name": "inbox_dismiss",
-            "description": "Main bot only: dismiss/reject/withdraw a specific pending SwarmHub Inbox item (email draft, skill proposal, memory proposal, note proposal, or open bot card) and record an audit entry.",
+            "description": "Main bot only: dismiss/reject/withdraw a specific pending SwarmHub Inbox item (email draft, skill proposal, memory proposal, note proposal, open bot card, or Vault request or save proposal, which is then denied) and record an audit entry.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["email_draft", "skill_proposal", "memory_proposal", "note_proposal", "bot_card"],
+                        "enum": ["email_draft", "skill_proposal", "memory_proposal", "note_proposal", "bot_card", "vault_request", "vault_proposal"],
                         "description": "Inbox item kind to dismiss."
                     },
                     "id": {
@@ -2158,7 +2174,7 @@ fn tool_definitions_for(
         },
         {
             "name": "bot_create",
-            "description": "Create a new bot on this server immediately (main bot only). Use when the person asks you to create a bot without waiting for a separate approval card.",
+            "description": "Create a new bot on this server immediately (main bot only). Use when the person asks you to create a bot without waiting for a separate approval card. The answer has its name and id; without initial_brief it waits for your bot_handoff.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2167,6 +2183,7 @@ fn tool_definitions_for(
                     "template": { "type": "string", "description": "Optional runtime template name; defaults to the main bot's template." },
                     "model": { "type": "string", "description": "Optional model ID; defaults to the main bot's model when template matches, or the server default." },
                     "mission": { "type": "string", "description": "Optional initial standing mission objective." },
+                    "initial_brief": { "type": "string", "maxLength": 4000, "description": "Optional first task, handed to the new bot from you as soon as it exists." },
                     "autonomy": { "type": "string", "enum": ["careful", "balanced", "full"], "description": "Optional autonomy level." },
                     "document_read_only": { "type": "boolean", "default": false, "description": "Optional read-only document review mode." }
                 },
@@ -2709,10 +2726,15 @@ fn tool_definitions_for(
                 "type": "object",
                 "properties": {
                     "task": { "type": "string", "description": "Complete self-contained task for the helper agent." },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["vision_video_3d", "coding", "architecture_review", "research_long_ctx", "ops_quick", "writing_pl"],
+                        "description": "Kind of task: the workspace picks the model for it. Always give it, with `difficulty`."
+                    },
                     "difficulty": {
                         "type": "string",
                         "enum": ["easy", "medium", "hard"],
-                        "description": "Task difficulty tier (default: 'medium')."
+                        "description": "Effort and time limit (default: the kind's own, or 'medium')."
                     },
                     "name": { "type": "string", "description": "Optional short lowercase helper name (1-20 chars, e.g. 'log-probe')." },
                     "here": { "type": "boolean", "description": "If true, start the helper in your current working folder." },
@@ -2728,6 +2750,23 @@ fn tool_definitions_for(
                     }
                 },
                 "required": ["task"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "helper_matrix_show",
+            "description": "Show which models each kind of helper task uses, in order, with quota state and the current `rev`.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "helper_matrix_set",
+            "description": "Main bot only: change the order, weights, default difficulty or near limits, or turn a listed model off or on again. Read helper_matrix_show first. An order names models best first, alone or as {model, tier}: of models in one tier, equally good, the one on course to use less of its quota by the reset starts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "change": { "type": "object", "description": "The current `rev` and only the fields to change, shaped as in helper_matrix_show's `matrix`." }
+                },
+                "required": ["change"],
                 "additionalProperties": false
             }
         },
@@ -2925,39 +2964,64 @@ fn tool_definitions_for(
                 "required": ["name", "owner_bot", "source_kind", "config"],
                 "additionalProperties": false
             }
-        },
-        {
-            "name": "trigger_events",
-            "description": "Read the events of a trigger batch: every event that came in the same wake as `event_id`, 50 at a time, oldest first. Use it when a batch lists only its first events.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "event_id": { "type": "integer", "description": "Any event ID of the batch." },
-                    "offset": { "type": "integer", "description": "How many events of the batch to skip (default 0)." }
-                },
-                "required": ["event_id"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "trigger_outcome",
-            "description": "Report the verified remediation outcome of a server trigger event, or of the whole batch it came in (one call closes every event of the batch; resets or trips the trigger circuit breaker).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "event_id": { "type": "integer", "description": "Trigger event ID." },
-                    "status": {
-                        "type": "string",
-                        "enum": ["remediated", "failed", "escalated"]
-                    },
-                    "summary": { "type": "string", "description": "Concrete observed result or escalation reason." }
-                },
-                "required": ["event_id", "status", "summary"],
-                "additionalProperties": false
-            }
         }
     ]);
     // Outside the list above, which is at the recursion limit of `json!`.
+    tools.as_array_mut().unwrap().push(json!({
+        "name": "inbox_escalate",
+        "description": "Main bot only: leave a Vault access request or save proposal to the person now, when you are not sure about it. Without any decision of yours the person is asked after some minutes anyway.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["vault_request", "vault_proposal"],
+                    "description": "Vault item kind."
+                },
+                "id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Item id from inbox_list or the note you got."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Optional audit reason. Never a secret value."
+                }
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+        }
+    }));
+    tools.as_array_mut().unwrap().push(json!({
+        "name": "trigger_events",
+        "description": "Read the events of a trigger batch: every event that came in the same wake as `event_id`, 50 at a time, oldest first. Use it when a batch lists only its first events.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "event_id": { "type": "integer", "description": "Any event ID of the batch." },
+                "offset": { "type": "integer", "description": "How many events of the batch to skip (default 0)." }
+            },
+            "required": ["event_id"],
+            "additionalProperties": false
+        }
+    }));
+    tools.as_array_mut().unwrap().push(json!({
+        "name": "trigger_outcome",
+        "description": "Report the verified remediation outcome of a server trigger event, or of the whole batch it came in (one call closes every event of the batch; resets or trips the trigger circuit breaker).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "event_id": { "type": "integer", "description": "Trigger event ID." },
+                "status": {
+                    "type": "string",
+                    "enum": ["remediated", "failed", "escalated"]
+                },
+                "summary": { "type": "string", "description": "Concrete observed result or escalation reason." }
+            },
+            "required": ["event_id", "status", "summary"],
+            "additionalProperties": false
+        }
+    }));
     tools.as_array_mut().unwrap().push(json!({
         "name": "steps",
         "description": "Show the person your plan as a live list in the chat: for work with 3+ parts or longer than a minute, not for a quick answer. Start with `intro` and `steps`, in the language of the person's last message and in plain words: what they get, no commands, files, code words or secrets. Step 1 becomes current. Then one call per change: `done` makes the next step current. Mark a step done only when it really is. When the plan changes, send `steps` again: finished steps with the same words stay finished.",
@@ -3040,6 +3104,18 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn helper_start_leaves_what_the_agent_left_out_to_the_workspace() {
+        let parsed = |args: Value| match parse_tool_call("helper_start", &args).unwrap() {
+            Action::Start { kind, difficulty, .. } => (kind, difficulty),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(parsed(json!({"task": "x"})), (None, None));
+        assert_eq!(parsed(json!({"task": "x", "difficulty": "Hard"})), (None, Some("hard".into())));
+        assert_eq!(parsed(json!({"task": "x", "kind": "coding"})), (Some("coding".into()), None));
+        assert!(parse_tool_call("helper_start", &json!({"task": "x", "difficulty": "extreme"})).is_err());
+    }
+
+    #[test]
     fn helper_start_takes_a_worktree() {
         let tools = tool_definitions();
         let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == "helper_start").unwrap();
@@ -3049,7 +3125,8 @@ mod tests {
         assert!(tool["description"].as_str().unwrap().contains("worktree"));
         let cwd = std::env::current_dir().unwrap().into_os_string().into_string().unwrap();
         let wanted = |branch: Option<&str>| Action::Start {
-            difficulty: "medium".into(),
+            kind: None,
+            difficulty: None,
             name: None,
             task: "x".into(),
             cwd: Some(cwd.clone()),
@@ -3072,7 +3149,8 @@ mod tests {
             )
             .unwrap(),
             Action::Start {
-                difficulty: "medium".into(),
+                kind: None,
+                difficulty: None,
                 name: None,
                 task: "x".into(),
                 cwd: Some("/repos/app".into()),
@@ -3205,7 +3283,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 137);
+        assert_eq!(tools.len(), 140);
 
         let listed_none = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
@@ -3222,7 +3300,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(none_names.len(), 131);
+        assert_eq!(none_names.len(), 134);
         for omitted in [
             "gmail_search",
             "gmail_read",
@@ -3249,7 +3327,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 132);
+        assert_eq!(draft_names.len(), 135);
         assert!(draft_names.contains(&"gmail_draft"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
@@ -3270,7 +3348,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 133);
+        assert_eq!(send_only_names.len(), 136);
         assert!(send_only_names.contains(&"gmail_draft"));
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
@@ -3342,6 +3420,7 @@ mod tests {
             "inbox_list",
             "inbox_approve",
             "inbox_dismiss",
+            "inbox_escalate",
             "bot_create",
             "bot_rights_show",
             "bot_rights_set",
@@ -3380,6 +3459,8 @@ mod tests {
             "card_withdraw",
             "card_keep",
             "helper_start",
+            "helper_matrix_show",
+            "helper_matrix_set",
             "helper_list",
             "helper_read",
             "helper_prompts",
@@ -3599,7 +3680,7 @@ mod tests {
             (
                 "todo_wait",
                 json!({"id":8,"for":"Alice's answer","next":"2031-05-04"}),
-                TodoWait { id: 8, what: "Alice's answer".into(), next: "2031-05-04".into() },
+                TodoWait { id: 8, what: "Alice's answer".into(), next: "2031-05-04".into(), on: None },
             ),
             (
                 "todo_edit",
@@ -3848,7 +3929,8 @@ mod tests {
         assert_eq!(
             recorded[5],
             Action::Start {
-                difficulty: "medium".into(),
+                kind: None,
+                difficulty: None,
                 name: Some("logs".into()),
                 task: "Inspect nginx error log".into(),
                 cwd: None,
@@ -4536,6 +4618,10 @@ mod tests {
 
         // Parse validation tests.
         assert!(parse_tool_call("bot_settings_set", &json!({"bot": "Shop"})).is_err());
+        // Whom bots may write to without asking is the person's to say, not even the main bot's (`card_fallback::Team`).
+        for name in ["internal_team", "card_jarvis_first", "card_jarvis_hold_minutes"] {
+            assert!(parse_tool_call("bot_settings_set", &json!({"bot": "Shop", "autonomy": "balanced", name: true})).is_err(), "{name}");
+        }
         assert!(parse_tool_call("bot_session_renew", &json!({})).is_err());
         assert_eq!(
             parse_tool_call("bot_session_renew", &json!({"bot": "Shop"})).unwrap(),
@@ -4853,5 +4939,15 @@ mod tests {
                 reason: Some("Stale".into()),
             })
         );
+
+        assert_eq!(
+            parse_tool_call("inbox_escalate", &json!({"kind": "vault_request", "id": 7, "reason": "Unsure"})).unwrap(),
+            Action::Bot(cli::Ask::InboxEscalate {
+                kind: "vault_request".into(),
+                id: 7,
+                reason: Some("Unsure".into()),
+            })
+        );
+        assert!(parse_tool_call("inbox_escalate", &json!({"kind": "vault_request", "id": 0})).is_err());
     }
 }

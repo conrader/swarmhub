@@ -113,7 +113,7 @@ struct HelperStepDuration: View {
             ) { now in
                 guard let ms = Self.milliseconds(start: start, end: end, duration: duration, now: Int64(now.timeIntervalSince1970 * 1000)) else { return nil }
                 return "· " + ActivityCopy.duration(Double(ms) / 1000, compact: true)
-            }
+            }.help(HoverHelp.stepTime(running: true))
         } else {
             caption(now: nil)
         }
@@ -123,6 +123,7 @@ struct HelperStepDuration: View {
         if let ms = Self.milliseconds(start: start, end: end, duration: duration, now: now) {
             Text("· " + ActivityCopy.duration(Double(ms) / 1000, compact: true))
                 .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                .help(HoverHelp.stepTime(running: false))
         }
     }
 }

@@ -64,6 +64,8 @@
 "Subject" = "Objet";
 "Body" = "Corps";
 "Edit & Send" = "Modifier et envoyer";
+"Save as draft in Gmail" = "Enregistrer comme brouillon dans Gmail";
+"Saved in Gmail" = "Enregistré dans Gmail";
 "Email Drafts" = "Brouillons d’e-mail";
 "Channel Drafts" = "Brouillons de canaux";
 "Tool Approvals" = "Approbations d’outils";

@@ -326,6 +326,16 @@ pub(crate) struct LaunchRoute {
     pub backend: crate::sessions::BotSessionBackend,
 }
 
+impl LaunchRoute {
+    /// The route in Core after the session holder could not start the session. Claude is typed into there.
+    pub(crate) fn on_core(self) -> Self {
+        Self {
+            transport: self.transport.filter(|protocol| *protocol != Protocol::Claude),
+            backend: Default::default(),
+        }
+    }
+}
+
 pub(crate) const STRICT_HOLDER_UNFIT: &str = "This bot is pinned to the session holder, which cannot take messages for its new program. Set its session backend to core.";
 pub(crate) const STRICT_HOLDER_TYPED: &str = "This bot is pinned to the session holder, which only takes messages over a structured turn transport. Set the transport that fits its program (codex_rpc for Codex, agy_acp for Antigravity, claude_stream for Claude with its built-in template), or set its session backend to core.";
 pub(crate) const BILLING_HOLD: &str = "The last Claude session of this bot ended because it would have been billed per use. No new one starts by itself. Sign in to Claude Code with the subscription, then save the bot's turn transport again, or choose another one.";
@@ -629,7 +639,10 @@ impl Direct<'_> {
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
-const BIND_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long the workspace waits for a session to publish its endpoint. It counts from the start of the session, but the
+/// wrapper's own `START_TIMEOUT` counts only from the start of its provider. On a busy host the wrapper can need half a
+/// minute to get there (#todo-7827: 29 s), so this has to be longer than both together.
+const BIND_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(40);
 
 pub(crate) trait Wire {
@@ -655,8 +668,9 @@ pub(crate) async fn request(w: &mut impl Wire, p: Protocol, frame: Value) -> io:
                 w.write_frame(p.deny(&f)).await?
             }
         } else if f["id"] == id {
-            if f.get("error").is_some() {
-                return Err(invalid());
+            if let Some(error) = f.get("error") {
+                let why = error["message"].as_str().unwrap_or("it gave no reason");
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("The provider refused a request: {why}")));
             }
             return f.get("result").cloned().ok_or_else(invalid);
         }
@@ -699,7 +713,17 @@ pub(crate) async fn open_session_with_mcp(
     Ok(result)
 }
 
+/// Waits until the session can take messages. When it cannot, `structured_launches` keeps the reason, and a session in
+/// the holder is also reported in the log.
 pub(crate) async fn bind(h: &History, a: &Terminal, key: &str) -> Result<(), Failure> {
+    let bound = wait_for_endpoint(h, a, key).await;
+    if a.is_holder() && matches!(bound, Err(Failure::Input(_))) {
+        report_holder_fault(h, a, key).await;
+    }
+    bound
+}
+
+async fn wait_for_endpoint(h: &History, a: &Terminal, key: &str) -> Result<(), Failure> {
     if a.launch_key() != Some(key) {
         return Err(Failure::Missing);
     }
@@ -707,12 +731,22 @@ pub(crate) async fn bind(h: &History, a: &Terminal, key: &str) -> Result<(), Fai
     if db.execute("UPDATE structured_launches SET address=?2,created_ms=?3 WHERE launch_key=?1 AND address IS NULL",params![key,a.address,a.created_ms]).ok()!=Some(1){return Err(Failure::Uncertain)}
     drop(db);
     let result = timeout(BIND_TIMEOUT, async {
+        let mut look = Instant::now() + EXIT_LOOK;
         loop {
             if route(h, a, None)?.is_some_and(|d| d.endpoint(a).is_ok()) {
                 return Ok(());
             }
             if let Some(why) = start_failure(h, key) {
                 return Err(Failure::Input(why));
+            }
+            // A wrapper that was killed, or failed before it knew its launch, saves no reason itself.
+            if a.is_holder() && Instant::now() >= look {
+                if let Some(error) = ended_in_holder(h, a).await
+                    && let Ok(db) = history::connection(h.file())
+                {
+                    let _ = note_start_failure(&db, key, &error);
+                }
+                look = Instant::now() + EXIT_LOOK;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -726,14 +760,21 @@ pub(crate) async fn bind(h: &History, a: &Terminal, key: &str) -> Result<(), Fai
     let db = history::connection(h.file()).map_err(|_| Failure::Uncertain)?;
     let fenced = db
         .execute(
-            "UPDATE structured_launches SET endpoint='' WHERE launch_key=?1 AND endpoint IS NULL",
-            [key],
+            "UPDATE structured_launches SET endpoint='',error_kind=coalesce(error_kind,?2),
+                    error_text=coalesce(error_text,?3),error_ms=coalesce(error_ms,?4)
+             WHERE launch_key=?1 AND endpoint IS NULL",
+            params![
+                key,
+                START_TIMED_OUT,
+                format!("The session was not ready within {} seconds.", BIND_TIMEOUT.as_secs()),
+                now(),
+            ],
         )
         .map_err(|_| Failure::Uncertain)?;
     if fenced == 0 && route(h, a, None)?.is_some_and(|d| d.endpoint(a).is_ok()) {
         return Ok(());
     }
-    Err(Failure::Input("The structured provider did not start."))
+    Err(Failure::Input(claude_stream::NOT_STARTED))
 }
 
 /// Why the wrapper ended before it could take a message (`save_start_failure`).
@@ -753,8 +794,12 @@ fn start_failure(h: &History, key: &str) -> Option<&'static str> {
 const ERROR_TEXT_CHARS: usize = 2_000;
 
 /// Errors can quote a request, so they are masked before they are saved.
+fn error_text(text: &str) -> String {
+    crate::secret_mask::mask(text).chars().take(ERROR_TEXT_CHARS).collect()
+}
+
 fn set_error(db: &Connection, key: &str, error: &claude_stream::TurnError) -> rusqlite::Result<String> {
-    let text: String = crate::secret_mask::mask(&error.text).chars().take(ERROR_TEXT_CHARS).collect();
+    let text = error_text(&error.text);
     db.execute(
         "UPDATE structured_launches SET error_kind=?2,error_text=?3,error_ms=?4 WHERE launch_key=?1",
         params![key, error.kind, text, now()],
@@ -775,6 +820,160 @@ fn clear_error(db: &Connection, key: &str) -> rusqlite::Result<()> {
 pub(crate) fn save_start_failure(path: &Path, key: &str, error: &claude_stream::TurnError) -> Result<(), Error> {
     set_error(&history::connection(path)?, key, error)?;
     Ok(())
+}
+
+/// Kinds of a start that failed, next to those of an account (`claude_stream::stops_account`).
+const START_FAILED: &str = "start_failed";
+const START_TIMED_OUT: &str = "start_timeout";
+const SESSION_EXITED: &str = "session_exited";
+/// How often `bind` asks the holder whether the session it waits for still runs.
+const EXIT_LOOK: Duration = Duration::from_secs(1);
+/// How much of a failed wrapper's output is kept.
+const OUTPUT_CHARS: usize = 600;
+
+/// Keeps why a session ended before it could take a message. A reason that is kept already is closer to the cause, and
+/// a session with an endpoint did start.
+fn note_start_failure(db: &Connection, key: &str, error: &claude_stream::TurnError) -> rusqlite::Result<bool> {
+    Ok(db.execute(
+        "UPDATE structured_launches SET error_kind=?2,error_text=?3,error_ms=?4
+         WHERE launch_key=?1 AND endpoint IS NULL AND error_kind IS NULL",
+        params![key, error.kind, error_text(&error.text), now()],
+    )? == 1)
+}
+
+fn start_error(error: &(dyn std::error::Error + 'static)) -> claude_stream::TurnError {
+    let late = error.is::<tokio::time::error::Elapsed>()
+        || error.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::TimedOut);
+    claude_stream::TurnError {
+        kind: if late { START_TIMED_OUT } else { START_FAILED },
+        text: if late {
+            format!("The program did not open a session within {} seconds.", START_TIMEOUT.as_secs())
+        } else {
+            error.to_string()
+        },
+    }
+}
+
+/// Passes the result of a wrapper on. When it failed before its session could take a message, `bind` finds the reason
+/// and answers at once. This changes nothing for a launch without a structured transport.
+pub(crate) fn wrapper_ended(result: Result<(), Error>) -> Result<(), Error> {
+    if let Err(error) = &result
+        && let Ok((journal, key)) = crate::agent::session()
+        && let Err(unsaved) =
+            history::connection(&journal).and_then(|db| note_start_failure(&db, &key, &start_error(error.as_ref())))
+    {
+        eprintln!("The reason could not be saved: {unsaved}");
+    }
+    result
+}
+
+/// The holder of this workspace. One without holder sessions must not ask that of another workspace.
+fn own_holder(h: &History) -> Option<crate::sessions::holder::HolderBackend> {
+    crate::sessions::holder::holder_active_for(h).then(|| crate::sessions::holder_for(h))
+}
+
+/// How the session ended when the holder says that it no longer runs. A holder that does not answer says nothing.
+async fn ended_in_holder(h: &History, a: &Terminal) -> Option<claude_stream::TurnError> {
+    use crate::sessions::SessionBackend;
+    let holder = own_holder(h)?;
+    let text = match timeout(crate::HOLDER_LOOKUP_TIMEOUT, holder.get(&a.address, a.created_ms)).await.ok()? {
+        Ok(session) if session.state == "exited" => match (session.exit_code, session.reason) {
+            (Some(code), _) => format!("The session ended before it was ready (exit code {code})."),
+            (None, Some(why)) => format!("The session ended before it was ready ({why})."),
+            (None, None) => "The session ended before it was ready.".into(),
+        },
+        Err(Failure::Missing) => "The holder no longer has the session.".into(),
+        _ => return None,
+    };
+    Some(claude_stream::TurnError { kind: SESSION_EXITED, text })
+}
+
+/// The end of what a wrapper wrote, on one line and without secrets.
+fn output_excerpt(output: &str) -> String {
+    // The first cut can split a secret, but far before the part that is kept.
+    let from = output.char_indices().rev().nth(OUTPUT_CHARS * 8).map_or(0, |(at, _)| at);
+    let line = crate::secret_mask::mask(&output[from..]).split_whitespace().collect::<Vec<_>>().join(" ");
+    let from = line.char_indices().rev().nth(OUTPUT_CHARS - 1).map_or(0, |(at, _)| at);
+    line[from..].to_owned()
+}
+
+/// Adds the output of the session to the saved reason and tells the log. The caller ends the session next, and its
+/// output goes with it.
+async fn report_holder_fault(h: &History, a: &Terminal, key: &str) {
+    use crate::sessions::SessionBackend;
+    let mut output = String::new();
+    if let Some(holder) = own_holder(h)
+        && let Ok(Ok(shown)) = timeout(crate::HOLDER_LOOKUP_TIMEOUT, holder.observe(a)).await
+    {
+        output = output_excerpt(&shown.text);
+    }
+    match history::connection(h.file()).and_then(|db| holder_fault(&db, a, key, &output)) {
+        Ok(line) => eprintln!("{line}"),
+        Err(error) => eprintln!("holder_canary_fault launch_key={key} session={} unsaved={error:?}", a.address),
+    }
+}
+
+/// The log line of a holder session that did not start. Monitors look for its first word.
+fn holder_fault(db: &Connection, a: &Terminal, key: &str, output: &str) -> rusqlite::Result<String> {
+    let (transport, kind, mut text, id, name): (String, String, String, Option<String>, Option<String>) = db.query_row(
+        "SELECT l.turn_transport,coalesce(l.error_kind,'unknown'),coalesce(l.error_text,''),j.parent_bot_id,
+                coalesce((SELECT name FROM bots WHERE id=j.parent_bot_id),j.agent)
+         FROM structured_launches l LEFT JOIN journal j ON j.launch_key=l.launch_key WHERE l.launch_key=?1",
+        [key],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    // `quota_fallback::limit_until` reads the text of an account error.
+    if !output.is_empty() && !claude_stream::stops_account(&kind) {
+        let suffix = format!("Output: {output}");
+        let trimmed = text.trim();
+        let combined = if trimmed.is_empty() {
+            suffix
+        } else {
+            let reserve = suffix.chars().count() + 1;
+            let head: String = trimmed.chars().take(ERROR_TEXT_CHARS.saturating_sub(reserve)).collect();
+            if head.is_empty() {
+                suffix
+            } else {
+                format!("{head} {suffix}")
+            }
+        };
+        text = error_text(&combined);
+        db.execute("UPDATE structured_launches SET error_text=?2 WHERE launch_key=?1", params![key, text])?;
+    }
+    Ok(format!(
+        "holder_canary_fault bot={:?} bot_id={:?} launch_key={key} session={} turn_transport={transport} error_kind={kind} error_text={text:?}",
+        name.unwrap_or_default(),
+        id.unwrap_or_default(),
+        a.address,
+    ))
+}
+
+/// A launch whose session ended in the holder before it could take a message.
+#[derive(Debug, PartialEq)]
+pub(crate) struct FailedStart {
+    pub key: String,
+    pub bot: Option<String>,
+    pub transport: String,
+    pub kind: String,
+}
+
+/// The launch of this journal row when Core may start its bot instead: the holder had its session, the session never
+/// took a message, and the bot is not pinned to the holder. An account that cannot go on is no fault of the holder:
+/// Core would be refused too, or start a session that is billed per use.
+pub(crate) fn failed_in_holder(db: &Connection, record: i64) -> rusqlite::Result<Option<FailedStart>> {
+    let failed = db
+        .query_row(
+            "SELECT j.launch_key,j.parent_bot_id,l.turn_transport,l.error_kind
+             FROM journal j JOIN structured_launches l ON l.launch_key=j.launch_key
+             WHERE j.id=?1 AND j.state='not_sent' AND l.error_kind IS NOT NULL AND coalesce(l.endpoint,'')=''
+               AND EXISTS(SELECT 1 FROM session_launches s WHERE s.backend='holder' AND s.launch_key=j.launch_key)",
+            [record],
+            |r| Ok(FailedStart { key: r.get(0)?, bot: r.get(1)?, transport: r.get(2)?, kind: r.get(3)? }),
+        )
+        .optional()?;
+    let Some(failed) = failed else { return Ok(None) };
+    let pinned = crate::sessions::effective_session_backend(db, failed.bot.as_deref())?.strict;
+    Ok((!pinned && !claude_stream::stops_account(&failed.kind)).then_some(failed))
 }
 
 /// Keeps why a Claude turn failed and tells the person once in the chat, at the message that got no answer. The row is
@@ -824,31 +1023,64 @@ const SELF_STARTED: &str = "self:";
 pub(crate) fn clear_exited(history: &History, agents: &[Terminal]) -> rusqlite::Result<usize> {
     let mut cleared = 0;
     for agent in agents.iter().filter(|agent| agent.is_holder() && agent.state == "exited") {
-        let Some(key) = agent.launch_key() else { continue };
-        let active: Option<String> = history
-            .reader()?
-            .query_row(
-                "SELECT active_logical FROM structured_launches WHERE launch_key=?1 AND address=?2 AND created_ms=?3",
-                params![key, agent.address, agent.created_ms],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten();
-        let Some(logical) = active else { continue };
-        let mut db = history::connection(history.file())?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let freed = tx.execute(
-            "UPDATE structured_launches SET active_logical=NULL
-             WHERE launch_key=?1 AND address=?2 AND created_ms=?3 AND active_logical=?4",
-            params![key, agent.address, agent.created_ms, logical],
-        )?;
-        if freed == 1 && !logical.starts_with(SELF_STARTED) {
-            clear_session_active_task_on(&tx, key, &logical)?;
-        }
-        tx.commit()?;
-        cleared += freed;
+        cleared += usize::from(clear_ended(history, agent)?);
     }
     Ok(cleared)
+}
+
+/// Frees a session that has just been ended. The holder forgets it with that, so `clear_exited` never sees it.
+pub(crate) fn clear_ended(history: &History, ended: &Terminal) -> rusqlite::Result<bool> {
+    let Some(key) = ended.launch_key() else { return Ok(false) };
+    let created_ms = i64::try_from(ended.created_ms).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    free(history, key, &ended.address, created_ms)
+}
+
+/// Frees the sessions that the holder no longer has: it was started again, or the answer to an end was lost. `agents`
+/// is a list with all sessions of the holder that was asked for after `asked_ms`. A wrapper that still listens keeps
+/// its turn.
+pub(crate) fn clear_forgotten(history: &History, agents: &[Terminal], asked_ms: i64) -> rusqlite::Result<usize> {
+    let busy: Vec<(String, String, i64, Option<String>)> = history
+        .reader()?
+        .prepare_cached(
+            "SELECT launch_key,address,created_ms,endpoint FROM structured_launches
+             WHERE active_logical IS NOT NULL AND address GLOB 'h_*' AND created_ms<?1",
+        )?
+        .query_map([asked_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut cleared = 0;
+    for (key, address, created_ms, endpoint) in busy {
+        let listed = agents.iter().any(|agent| agent.address == address || agent.launch_key() == Some(key.as_str()));
+        let listens = || endpoint.is_some_and(|path| std::os::unix::net::UnixStream::connect(path).is_ok());
+        if !listed && !listens() {
+            cleared += usize::from(free(history, &key, &address, created_ms)?);
+        }
+    }
+    Ok(cleared)
+}
+
+fn free(history: &History, key: &str, address: &str, created_ms: i64) -> rusqlite::Result<bool> {
+    let active: Option<String> = history
+        .reader()?
+        .query_row(
+            "SELECT active_logical FROM structured_launches WHERE launch_key=?1 AND address=?2 AND created_ms=?3",
+            params![key, address, created_ms],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(logical) = active else { return Ok(false) };
+    let mut db = history::connection(history.file())?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let freed = tx.execute(
+        "UPDATE structured_launches SET active_logical=NULL
+         WHERE launch_key=?1 AND address=?2 AND created_ms=?3 AND active_logical=?4",
+        params![key, address, created_ms, logical],
+    )? == 1;
+    if freed && !logical.starts_with(SELF_STARTED) {
+        clear_session_active_task_on(&tx, key, &logical)?;
+    }
+    tx.commit()?;
+    Ok(freed)
 }
 
 const STEER_REFUSED: u8 = 2;
@@ -1084,6 +1316,12 @@ pub(crate) fn reconcile_terminal(history: &History, mut agent: Terminal) -> Term
         agent.turn_transport = Some(direct.protocol.name().into());
     }
     agent
+}
+
+/// Whether `agent` is a structured session in the middle of a turn. It refuses a message until that turn ends, where a
+/// program in a terminal takes it into its own queue.
+pub(crate) fn mid_turn(history: &History, agent: &Terminal) -> bool {
+    matches!(route(history, agent, None), Ok(Some(direct)) if direct.busy(agent).unwrap_or(false))
 }
 
 pub(crate) fn reconcile_terminals(history: &History, agents: &mut [Terminal]) {
@@ -2577,6 +2815,8 @@ const ACP_FEED_WAIT: Duration = Duration::from_millis(200);
 const ACP_PROBE_INITIAL_DELAY: Duration = Duration::from_millis(10);
 const ACP_PROBE_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_INFLIGHT_APPROVALS: usize = 64;
+/// How long an ACP agent may take to end a turn that it was told to cancel. A busy computer can need minutes.
+const ACP_CANCEL_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 300 });
 
 fn push_bounded(buf: &mut String, chunk: &str, limit: usize) -> bool {
     if chunk.is_empty() || buf.len() >= limit {
@@ -2886,7 +3126,17 @@ impl AcpStream {
                     params![key, event_key],
                     |r| r.get(0),
                 )?;
-                if !covered && !existing {
+                let from_transcript = match task_id {
+                    Some(task) if !covered && !existing => {
+                        crate::antigravity_agent::transcript_reply(&tx, key, session, task, trimmed)?.map(|reply| (reply, task))
+                    }
+                    _ => None,
+                };
+                if let Some((reply, task)) = from_transcript {
+                    // The transcript was faster, but its reply was not matched to the message.
+                    tx.execute("INSERT OR IGNORE INTO task_reply_receipts(task,reply) VALUES(?1,?2)", [task, reply])?;
+                    history::link_reply_to_task(&tx, reply, task)?;
+                } else if !covered && !existing {
                     let (saved, _) = history::publish_hook_reply_on(
                         &tx,
                         key,
@@ -3168,6 +3418,7 @@ async fn run(
     let mut nudge: Option<(u64, UnixStream, String)> = None;
     let mut cancel: Option<(u64, UnixStream)> = None;
     let mut read_deadline = None;
+    let mut cancel_deadline: Option<Instant> = None;
     let mut acp_probe_deadline: Option<Instant> = None;
     let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel::<Value>(MAX_INFLIGHT_APPROVALS);
     let mut approval_tasks = tokio::task::JoinSet::new();
@@ -3180,6 +3431,10 @@ async fn run(
             _ = async { tokio::time::sleep_until(read_deadline.unwrap()).await }, if read_deadline.is_some() => {
                 cancel = None;
                 read_deadline = None;
+            }
+            _ = async { tokio::time::sleep_until(cancel_deadline.unwrap()).await }, if cancel_deadline.is_some() => {
+                // Nothing else ends such a turn, and no message gets past it. The next one starts a new session.
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "The agent did not end the turn that it was told to cancel.").into());
             }
             _ = async { tokio::time::sleep_until(acp_probe_deadline.unwrap()).await }, if acp_probe_deadline.is_some() => {
                 acp_probe_deadline = None;
@@ -3258,6 +3513,10 @@ async fn run(
                         };
                         wire.write_frame(p.cancel(seq,session,turn)).await?;
                         cancel=Some((seq,client));
+                        if p == Protocol::Acp {
+                            // Another interrupt does not put off the end of a turn that ignores the first one.
+                            cancel_deadline.get_or_insert_with(|| Instant::now() + ACP_CANCEL_WAIT);
+                        }
                     }
                     Some("interrupt") if own.as_ref().is_some_and(|own| f["target"] == *own) && active.is_none() && cancel.is_none()=>{
                         wire.write_frame(p.cancel(seq,session,"")).await?;
@@ -3582,6 +3841,7 @@ async fn run(
                     let _=c.write_u8(1).await;
                 }
                 read_deadline = None;
+                cancel_deadline = None;
                 acp_probe_deadline = None;
                 if let Some((_,mut c))=cancel.take() && (interrupted || p != Protocol::Acp) {
                     // "stopped" describes the terminal state, not who ended the turn.
@@ -4075,6 +4335,115 @@ mod tests {
     }
 
     #[test]
+    fn a_session_that_the_holder_ended_or_forgot_does_not_keep_its_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (task, key) = history.start_launch("core", "bot", "first", None, "{}", "").unwrap().unwrap();
+        let terminal = |address: &str| Terminal::from_holder(address.into(), 12, 1, true, None, None, None, None,
+            Some("bot".into()), Some("swarmhub-claude".into()), key.clone(), Default::default());
+        let socket = dir.path().join("turn");
+        Protocol::Claude.pin(&history.db().unwrap(), &key).unwrap();
+        history.db().unwrap().execute(
+            "UPDATE structured_launches SET address='h_1',created_ms=12,endpoint=?1", [socket.to_str().unwrap()],
+        ).unwrap();
+        let hold = || {
+            history.db().unwrap()
+                .execute("UPDATE structured_launches SET active_logical=?1", [format!("task:{task}")]).unwrap();
+            history.set_active_task(&key, task, false).unwrap();
+        };
+        let held = || -> (bool, bool) {
+            history.db().unwrap().query_row(
+                "SELECT active_logical IS NOT NULL, EXISTS(SELECT 1 FROM session_active_task) FROM structured_launches",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap()
+        };
+
+        hold();
+        assert!(!clear_ended(&history, &terminal("h_2")).unwrap(), "another session was ended");
+        assert_eq!(held(), (true, true));
+        assert!(clear_ended(&history, &terminal("h_1")).unwrap());
+        assert_eq!(held(), (false, false));
+
+        hold();
+        let forgotten = |agents: &[Terminal], asked_ms| clear_forgotten(&history, agents, asked_ms).unwrap();
+        assert_eq!(forgotten(&[terminal("h_1")], 100), 0, "it is listed");
+        assert_eq!(forgotten(&[], 12), 0, "it can have begun after the list was made");
+        let wrapper = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert_eq!(forgotten(&[], 100), 0, "its wrapper still listens");
+        assert_eq!(held(), (true, true));
+        drop(wrapper);
+        assert_eq!(forgotten(&[], 100), 1);
+        assert_eq!(held(), (false, false));
+        assert_eq!(forgotten(&[], 100), 0);
+    }
+
+    /// Sends a message over ACP, and the agent starts on it.
+    async fn start_acp(d: &Direct<'_>, a: &Terminal, frames: &mut Receiver<Value>, replies: &Sender<Value>) {
+        let starts = async {
+            assert_eq!(frames.recv().await.unwrap()["method"], "session/prompt");
+            replies.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root",
+                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working"}}}})).await.unwrap();
+        };
+        tokio::join!(d.submit(a, "first", Some("idle")), starts).0.unwrap();
+        assert!(d.busy(a).unwrap());
+    }
+
+    #[tokio::test]
+    async fn more_interrupts_do_not_put_off_the_end_of_an_acp_turn_that_ignores_its_cancel() {
+        with_writer(Protocol::Acp, async |d, a, mut frames, replies| {
+            start_acp(&d, a, &mut frames, &replies).await;
+            let insists = async {
+                assert_eq!(frames.recv().await.unwrap()["method"], "session/cancel");
+                // `with_writer` gives up when this never ends.
+                while d.busy(a).unwrap() {
+                    let _ = d.interrupt_turn(a).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            };
+            assert!(matches!(tokio::join!(d.interrupt_turn(a), insists).0, Err(Failure::Uncertain)));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_acp_turn_that_ignores_its_cancel_ends_the_session_instead_of_holding_it() {
+        with_writer(Protocol::Acp, async |d, a, mut frames, replies| {
+            start_acp(&d, a, &mut frames, &replies).await;
+            let ignores = async { assert_eq!(frames.recv().await.unwrap()["method"], "session/cancel") };
+            assert!(matches!(tokio::join!(d.interrupt_turn(a), ignores).0, Err(Failure::Uncertain)));
+            idle(&d, a).await;
+        })
+        .await;
+    }
+
+    #[test]
+    fn a_finished_acp_turn_takes_the_reply_that_the_transcript_gave_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (task, key) = history.start_launch("core", "bot", "first", None, "{}", "").unwrap().unwrap();
+        let mut db = history::connection(history.file()).unwrap();
+        let logical = format!("task:{task}");
+        db.execute("INSERT INTO dispatch_sections(logical_delivery,position,task) VALUES(?1,0,?2)", params![logical, task]).unwrap();
+        db.execute(
+            "INSERT INTO antigravity_dispatches(task,launch,conversation,dispatched_ms,after_step,prompt_hash)
+             VALUES(?1,?2,'root',1,4,'hash')", params![task, key],
+        ).unwrap();
+        // The Stop hook could not tell which message it answers.
+        history::publish_reply_on(&db, &key, "Antigravity CLI", "Done.\n", Some("agy:root:6")).unwrap();
+        let mut stream = AcpStream::new(history.file().to_owned(), dir.path().join("replies.sock"));
+        stream.full_reply = "Let me look.Done.".into();
+        stream.on_complete(&mut db, &key, "root", &logical, "5", &json!({"stopReason":"end_turn"}));
+        let replies: Vec<(String, Option<i64>)> = db
+            .prepare("SELECT event_key,(SELECT task FROM task_reply_receipts WHERE reply=journal.id) FROM journal WHERE kind='reply'")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(replies, [("agy:root:6".to_owned(), Some(task))]);
+    }
+
+    #[test]
     fn only_the_plain_claude_template_in_the_holder_gets_the_stream_and_a_billed_bot_does_not_start_again() {
         use crate::{runtimes::{ModelAgent, ModelTarget}, sessions::{SessionBackendKind, set_bot_session_backend}};
         let dir = tempfile::tempdir().unwrap();
@@ -4099,6 +4468,97 @@ mod tests {
         assert_eq!(route(&own), Err(BILLING_HOLD));
         set_bot_transport(&db, "b", "claude_stream").unwrap();
         assert!(route(&own).is_ok(), "a person decided");
+    }
+
+    fn start_error_of(history: &History, key: &str) -> (Option<String>, Option<String>) {
+        history.reader().unwrap()
+            .query_row("SELECT error_kind,error_text FROM structured_launches WHERE launch_key=?1", [key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_is_never_ready_leaves_a_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (_, key) = history.start_launch("core", "bot", "first", None, "{}", "").unwrap().unwrap();
+        let a: Terminal = serde_json::from_value(json!({"address":"t1","created_ms":12,"state":"live","name":"bot","template":"agy","labels":{"swarmhub.launch":key}})).unwrap();
+        Protocol::Acp.pin(&history.db().unwrap(), &key).unwrap();
+        assert!(matches!(bind(&history, &a, &key).await, Err(Failure::Input(_))));
+        let (kind, text) = start_error_of(&history, &key);
+        assert_eq!(kind.as_deref(), Some(START_TIMED_OUT));
+        assert!(text.unwrap().contains(&format!("{} seconds", BIND_TIMEOUT.as_secs())));
+    }
+
+    #[test]
+    fn a_failed_start_keeps_its_first_reason_and_a_session_that_started_gets_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (_, key) = history.start_launch("core", "bot", "first", None, "{}", "").unwrap().unwrap();
+        let db = history.db().unwrap();
+        let error = |text: &str| start_error(&io::Error::other(text.to_owned()));
+        assert!(!note_start_failure(&db, &key, &error("typed")).unwrap(), "a launch that is typed into has no row");
+
+        Protocol::Acp.pin(&db, &key).unwrap();
+        db.execute("UPDATE structured_launches SET endpoint='/tmp/turn'", []).unwrap();
+        assert!(!note_start_failure(&db, &key, &error("the turn failed")).unwrap(), "it had started");
+        db.execute("UPDATE structured_launches SET endpoint=NULL", []).unwrap();
+        assert!(note_start_failure(&db, &key, &error("Antigravity ended before it opened a session")).unwrap());
+        assert!(!note_start_failure(&db, &key, &error("exit code 1")).unwrap());
+        assert_eq!(
+            start_error_of(&history, &key),
+            (Some(START_FAILED.into()), Some("Antigravity ended before it opened a session".into()))
+        );
+        assert_eq!(start_error(&io::Error::from(io::ErrorKind::TimedOut)).kind, START_TIMED_OUT);
+
+        // The log names the bot, the launch and the reason on one line, and the output is kept with the reason.
+        let a = Terminal::from_holder("h1".into(), 12, 1, false, Some(1), None, None, None, Some("bot".into()), None, key.clone(), Default::default());
+        let line = holder_fault(&db, &a, &key, &output_excerpt("agy:\n  no login\n")).unwrap();
+        assert_eq!(
+            line,
+            format!("holder_canary_fault bot=\"bot\" bot_id=\"\" launch_key={key} session=h1 turn_transport=agy_acp error_kind=start_failed error_text=\"Antigravity ended before it opened a session Output: agy: no login\"")
+        );
+        assert!(start_error_of(&history, &key).1.unwrap().ends_with("Output: agy: no login"));
+        let long = output_excerpt(&format!("{}the end", "ä ".repeat(20_000)));
+        assert!(long.ends_with("the end") && long.chars().count() == OUTPUT_CHARS);
+    }
+
+    #[test]
+    fn only_an_unpinned_bot_whose_holder_session_failed_by_itself_may_start_in_core() {
+        use crate::sessions::{SessionBackendKind, set_bot_session_backend};
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (record, key) = history.start_launch("core", "b", "first", None, "{}", "").unwrap().unwrap();
+        let db = history.db().unwrap();
+        db.execute("UPDATE journal SET parent_bot_id='b',state='not_sent' WHERE id=?1", [record]).unwrap();
+        set_bot_session_backend(&db, "b", SessionBackendKind::Holder, false).unwrap();
+        Protocol::Acp.pin(&db, &key).unwrap();
+        note_start_failure(&db, &key, &start_error(&io::Error::other("no"))).unwrap();
+        assert_eq!(failed_in_holder(&db, record).unwrap(), None, "the holder never had a session");
+        db.execute(
+            "INSERT INTO session_launches(workspace_id,session_id,created_ms,backend,launch_key,address)
+             VALUES('holder','holder:'||?1,12,'holder',?1,'h1')",
+            [&key],
+        )
+        .unwrap();
+        let failed = failed_in_holder(&db, record).unwrap().unwrap();
+        assert_eq!((failed.key.as_str(), failed.bot.as_deref()), (key.as_str(), Some("b")));
+        assert_eq!((failed.transport.as_str(), failed.kind.as_str()), ("agy_acp", START_FAILED));
+
+        set_bot_session_backend(&db, "b", SessionBackendKind::Holder, true).unwrap();
+        assert_eq!(failed_in_holder(&db, record).unwrap(), None, "a pinned bot never goes to Core");
+        set_bot_session_backend(&db, "b", SessionBackendKind::Holder, false).unwrap();
+        for kind in ["billing_error", "credits_required", "authentication_failed"] {
+            db.execute("UPDATE structured_launches SET error_kind=?1", [kind]).unwrap();
+            assert_eq!(failed_in_holder(&db, record).unwrap(), None, "{kind}");
+        }
+        db.execute("UPDATE structured_launches SET error_kind='start_failed',endpoint='/tmp/turn'", []).unwrap();
+        assert_eq!(failed_in_holder(&db, record).unwrap(), None, "the session had started and may have a message");
+
+        let holder = crate::sessions::BotSessionBackend { session_backend: SessionBackendKind::Holder, strict: false };
+        for (protocol, in_core) in [(Protocol::Acp, Some(Protocol::Acp)), (Protocol::Codex, Some(Protocol::Codex)), (Protocol::Claude, None)] {
+            let route = LaunchRoute { transport: Some(protocol), backend: holder }.on_core();
+            assert_eq!(route, LaunchRoute { transport: in_core, backend: Default::default() });
+        }
     }
 
     fn receipt(d: &Direct<'_>) -> Receipt {
@@ -4323,8 +4783,34 @@ mod tests {
             let result =
                 tokio::join!(open_session(&mut wire, p, "/tmp", None, deadline), provider).0;
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-            assert!(Instant::now() < deadline + (BIND_TIMEOUT - START_TIMEOUT));
+            assert!(Instant::now() < deadline + Duration::from_secs(5));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_but_healthy_start_on_a_busy_host_is_still_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (_, key) = history
+            .start_launch("core", "bot", "first", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let a: Terminal = serde_json::from_value(json!({"address":"t1","created_ms":12,"state":"live","name":"bot","template":"agy","labels":{"swarmhub.launch":key}})).unwrap();
+        Protocol::Acp.pin(&history.db().unwrap(), &key).unwrap();
+        // The wrapper reached its provider after 29 s, and the provider then used nearly all the time it has.
+        let late = Duration::from_secs(29) + START_TIMEOUT - Duration::from_secs(1);
+        let publish = async {
+            tokio::time::sleep(late).await;
+            let published = history.db().unwrap().execute(
+                "UPDATE structured_launches SET endpoint='/tmp/turn',provider_session='late'
+                 WHERE launch_key=?1 AND endpoint IS NULL",
+                [&key],
+            );
+            assert_eq!(published.unwrap(), 1, "the session was given up too early");
+        };
+        let (bound, ()) = tokio::join!(bind(&history, &a, &key), publish);
+        assert!(bound.is_ok());
+        assert!(route(&history, &a, None).unwrap().unwrap().endpoint(&a).is_ok());
     }
 
     #[tokio::test(start_paused = true)]

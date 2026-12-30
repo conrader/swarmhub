@@ -441,6 +441,7 @@ impl Workspace {
         if matches!(&result, Ok(_) | Err(Failure::Missing))
             && let Some(key) = agent.launch_key()
         {
+            let _ = dispatch::structured::clear_ended(&self.history, agent);
             let _ = crate::helpers::tmp::remove_for_key_async(self.history.file().to_path_buf(), key.to_owned()).await;
         }
         result
@@ -673,6 +674,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let began = std::time::Instant::now();
     update::init()?;
     let socket = PathBuf::from(
         std::env::var_os("HC_SOCKET")
@@ -736,60 +738,134 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if vault::listen(workspace.clone()).is_err() {
         eprintln!("SwarmHub agent access to the Vault is unavailable.");
     }
+    // Before any new work. It runs on its own thread and keeps what a live session has saved meanwhile.
     codex_agent::recover_sessions(workspace.history.file());
     let writer_epoch = dispatch::start_reconciling(workspace.history.clone())?;
     let holder_backend = sessions::holder_for(&workspace.history);
     holder_backend.set_writer_epoch(writer_epoch.max(1) as u64);
-    if let Err(error) = holder_backend.recover_startup().await {
-        eprintln!("SwarmHub session holder startup recovery warning: {error:?}");
-    }
-    routine_routes::start(workspace.clone());
-    results::start(workspace.history.clone());
-    page_share::start_cleanup(workspace.history.clone());
+    // Before the first request: afterwards a row in `typing` may be a delivery of this run.
+    bots::desk::recover_outbox(&workspace.history);
+    let holder = await_holder(recover_holder(&workspace), HOLDER_WAIT).await;
     if let Err(error) = live_reply::listen(workspace.clone()) {
         eprintln!(
             "SwarmHub live reply previews unavailable; final replies can still be saved: {error}"
         );
     }
-    turn_steps::start(workspace.clone());
-    antigravity_agent::start_step_polling(workspace.clone());
-    antigravity_agent::start_quota_probe(workspace.clone());
-    codex_agent::start_quota_probe(workspace.clone());
     if let Err(error) = drive_access::listen(workspace.clone()) {
         eprintln!("SwarmHub agent access to Drive is unavailable: {error}");
     }
     if let Err(error) = github_project::access::listen(workspace.clone()) {
         eprintln!("SwarmHub agent access to GitHub is unavailable: {error}");
     }
-    helpers::start_serving(workspace.clone());
-    let startup_metrics = workspace.clone();
-    tokio::spawn(async move {
-        session_metrics::reconcile_startup(&startup_metrics).await;
-    });
+    // Before the first request too: it holds back every browser start until its leftovers are gone. Docker is only
+    // asked by the tasks it starts.
     browser_box::start_serving(workspace.clone());
-    tokio::spawn(ci_push::deliver(workspace.history.clone()));
-    tokio::spawn(alerts::deliver(workspace.history.clone()));
-    bots::start_serving(workspace.clone());
-    episodic_memory::start_serving(workspace.history.clone());
-    triggers::start_serving(workspace.clone());
-    gmail_integration::start_polling(workspace.clone());
-    warm::start_sweeping(workspace.clone());
-    whatsapp_bridge::manager_for(&workspace.history).start_enabled_accounts();
-    telegram_runtime::manager_for(&workspace.history)
-        .start_enabled_accounts(workspace.vault.clone());
-    line_runtime::manager_for(&workspace.history)
-        .start_enabled_accounts(workspace.vault.clone());
-    wechat_runtime::manager_for(&workspace.history)
-        .start_enabled_accounts(workspace.vault.clone());
-    messenger_runtime::manager_for(&workspace.history)
-        .start_enabled_accounts(workspace.vault.clone());
     service::keep_core_running();
     workspace.history.watch_changes();
+    start_workers(&workspace);
+    let background = workspace.clone();
     let app = workspace_router(workspace);
     println!("SwarmHub · http://127.0.0.1:{port}");
+    eprintln!("SwarmHub startup: serving after {} ms", began.elapsed().as_millis());
     update::started();
+    start_slow_workers(&background, holder);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// How long the start waits for the session holder. A slower one is waited for in the background; until it answers, its
+/// sessions are found in the journal.
+const HOLDER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How much longer the reconciling of session metrics waits for it.
+const HOLDER_BACKGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Reads the sessions that outlived the last run, once. The task goes on when nobody waits for it any more, so the
+/// holder is never left in the middle of an answer or asked a second time.
+fn recover_holder(w: &Workspace) -> tokio::task::JoinHandle<()> {
+    let holder = sessions::holder_for(&w.history);
+    tokio::spawn(async move {
+        if let Err(error) = holder.recover_startup().await {
+            eprintln!("SwarmHub session holder startup recovery warning: {error:?}");
+        }
+    })
+}
+
+/// Waits for `recovery` and gives it back when it is not over within `wait`.
+async fn await_holder(
+    mut recovery: tokio::task::JoinHandle<()>,
+    wait: std::time::Duration,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let answered = tokio::time::timeout(wait, &mut recovery).await;
+    match answered {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => {
+            eprintln!("SwarmHub session holder startup recovery failed: {error}");
+            None
+        }
+        Err(_) => {
+            eprintln!("SwarmHub session holder did not answer within {} s.", wait.as_secs());
+            Some(recovery)
+        }
+    }
+}
+
+/// The server's own work, apart from answering requests. Each of these only starts tasks and returns without waiting
+/// for the journal, so they run before the server says that it started: a panic here fails the start.
+fn start_workers(w: &Workspace) {
+    // Waiting messages go first.
+    bots::start_serving(w.clone());
+    helpers::start_serving(w.clone());
+    routine_routes::start(w.clone());
+    results::start(w.history.clone());
+    page_share::start_cleanup(w.history.clone());
+    antigravity_agent::start_step_polling(w.clone());
+    antigravity_agent::start_quota_probe(w.clone());
+    codex_agent::start_quota_probe(w.clone());
+    tokio::spawn(ci_push::deliver(w.history.clone()));
+    tokio::spawn(alerts::deliver(w.history.clone()));
+    episodic_memory::start_serving(w.history.clone());
+    triggers::start_serving(w.clone());
+    gmail_integration::start_polling(w.clone());
+    warm::start_sweeping(w.clone());
+}
+
+/// The work whose start reads or writes the journal, or waits for the session holder. On a loaded computer that can
+/// take longer than an update may take to start (`update::TRIAL_SECONDS`), so nothing waits for it, and each part
+/// starts on its own: a slow or failed one does not hold up the others.
+fn start_slow_workers(w: &Workspace, holder: Option<tokio::task::JoinHandle<()>>) {
+    let metrics = w.clone();
+    tokio::spawn(async move {
+        if let Some(holder) = holder {
+            await_holder(holder, HOLDER_BACKGROUND_WAIT).await;
+        }
+        session_metrics::reconcile_startup(&metrics).await;
+    });
+    start_slow("turn steps", w, turn_steps::start);
+    start_slow("WhatsApp", w, |w| {
+        whatsapp_bridge::manager_for(&w.history).start_enabled_accounts();
+    });
+    start_slow("Telegram", w, |w| {
+        telegram_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
+    });
+    start_slow("LINE", w, |w| {
+        line_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
+    });
+    start_slow("WeChat", w, |w| {
+        wechat_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
+    });
+    start_slow("Messenger", w, |w| {
+        messenger_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
+    });
+}
+
+/// Runs `start` where it may block, and says which part is missing when it panics.
+fn start_slow(name: &'static str, w: &Workspace, start: impl FnOnce(Workspace) + Send + 'static) {
+    let w = w.clone();
+    tokio::spawn(async move {
+        if let Err(error) = tokio::task::spawn_blocking(move || start(w)).await {
+            eprintln!("SwarmHub ERROR: {name} did not start and stays off until the next restart: {error}");
+        }
+    });
 }
 
 fn workspace_router(workspace: Workspace) -> Router {
@@ -2657,7 +2733,7 @@ fn workspace_roster(
     Ok(Json(roster))
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Launch {
     name: String,
@@ -2734,21 +2810,80 @@ async fn launch_with_files(
     ))
 }
 
-/// Starts an agent as `POST /api/agents` asks. `own_instructions` is for a start the workspace decides on
-/// itself (`bots`, for a bot whose agent is not running): those instructions go with the first task, whatever
-/// the profile has saved.
 struct CompletionStart {
     core: String,
     owner: String,
     agent_name: String,
 }
 
+const STARTED_IN_CORE: &str = "The structured provider did not start. The session was started in Core instead.";
+
+/// Starts an agent as `POST /api/agents` asks. `own_instructions` is for a start the workspace decides on
+/// itself (`bots`, for a bot whose agent is not running): those instructions go with the first task, whatever
+/// the profile has saved.
+///
+/// A bot that is not pinned to the session holder starts in Core when its session there did not come up. That is a
+/// launch of its own: the key of the first one stays with the session that ended, whose wrapper may have used it, and
+/// `core_rest` has to see a launch that is newer than its answer.
 async fn launch_agent(
     w: Workspace,
     body: Launch,
     own_instructions: Option<String>,
     fixture: Option<CompletionStart>,
     files: Vec<groups::Upload>,
+) -> Result<CreatedLaunch, ApiError> {
+    let again = fixture.is_none().then(|| (body.clone(), own_instructions.clone(), files.clone()));
+    let failure = match launch_once(w.clone(), body, own_instructions, fixture, files, false).await {
+        Err(failure) => failure,
+        created => return created,
+    };
+    let ApiError::Recorded(_, record) = &failure else { return Err(failure) };
+    let record = *record;
+    let failed = w.history.reader().and_then(|db| dispatch::structured::failed_in_holder(&db, record));
+    let (Some((body, own_instructions, files)), Ok(Some(failed))) = (again, failed) else {
+        return Err(failure);
+    };
+    let bot = failed.bot.as_deref().unwrap_or_default();
+    let created = launch_once(w.clone(), body, own_instructions, None, files, true).await;
+    match &created {
+        Ok(created) => {
+            sessions::holder_for(&w.history).count_fallback();
+            // The reason itself stays in `structured_launches`.
+            if let Ok(db) = w.history.db() {
+                let _ = db.execute(
+                    "UPDATE journal SET detail=?2 WHERE id=?1 AND state='not_sent'",
+                    rusqlite::params![record, STARTED_IN_CORE],
+                );
+            }
+            eprintln!(
+                "holder_canary_fallback bot_id={bot:?} launch_key={} turn_transport={} error_kind={} core_launch_key={} core_session={}",
+                failed.key,
+                failed.transport,
+                failed.kind,
+                created.terminal.launch_key().unwrap_or_default(),
+                created.terminal.address,
+            );
+        }
+        Err(error) => eprintln!(
+            "holder_canary_fallback_failed bot_id={bot:?} launch_key={} turn_transport={} error_kind={} core_error={error:?}",
+            failed.key, failed.transport, failed.kind,
+        ),
+    }
+    created.map_err(|error| match error {
+        recorded @ ApiError::Recorded(..) => recorded,
+        // Nothing was recorded for Core, so the answer names the launch that failed.
+        error => error.recorded(record),
+    })
+}
+
+/// One launch. With `on_core` it goes to Core, unless the bot was pinned to the holder in the meantime.
+async fn launch_once(
+    w: Workspace,
+    body: Launch,
+    own_instructions: Option<String>,
+    fixture: Option<CompletionStart>,
+    files: Vec<groups::Upload>,
+    on_core: bool,
 ) -> Result<CreatedLaunch, ApiError> {
     let arrival = tokio::time::Instant::now();
     let person_launch = own_instructions.is_none() && fixture.is_none() && !body.warm;
@@ -3065,9 +3200,19 @@ async fn launch_agent(
             return Err(ApiError::Conflict("The owner changed before the fixture launch."));
         }
     }
-    let route = dispatch::structured::launch_route(
+    let mut route = dispatch::structured::launch_route(
         &*w.history.reader().map_err(StoreError::from)?, owner.as_deref(), catalog.model_target(&template).as_ref(), &template.command,
     ).map_err(StoreError::from)?.map_err(ApiError::Conflict)?;
+    if on_core {
+        if route.backend.session_backend == sessions::SessionBackendKind::Holder
+            && route.backend.strict
+        {
+            return Err(ApiError::Conflict(
+                "The bot was pinned to the holder before fallback could start in Core.",
+            ));
+        }
+        route = route.on_core();
+    }
     let transport = route.transport;
     // A strict holder route never falls back to Core (`launch_with_canary`).
     let holder_only = route.backend.session_backend == sessions::SessionBackendKind::Holder
@@ -4087,9 +4232,19 @@ fn steer_not_typed(error: &ApiError) -> bool {
 fn is_input_error(error: &ApiError) -> bool {
     match error {
         ApiError::Recorded(inner, _) => is_input_error(inner),
-        ApiError::Core(Failure::Input(_)) => true,
+        // The message is fine, only its session ended: the bot's queue takes it.
+        ApiError::Core(error @ Failure::Input(_)) => !error.not_running(),
         _ => false,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_steer_into_an_ended_session_is_kept_for_the_bot_and_not_given_back() {
+    let ended = ApiError::from(Failure::Input(core::NOT_RUNNING)).recorded(7);
+    assert!(steer_not_typed(&ended));
+    assert!(!is_input_error(&ended));
+    assert!(is_input_error(&ApiError::from(Failure::Input("Invalid turn reference."))));
 }
 
 fn keep_failed_steer(
@@ -4475,15 +4630,15 @@ fn track_person_delivery(
     let Some(bot_id) = bot_id else {
         return (prompt, None);
     };
-    let todo_id = history.db().ok().and_then(|db| {
-        bots::todo_autotrack::track_person_task(&db, bot_id, task_id, raw_text, history::now())
+    let tracked = history.db().ok().and_then(|db| {
+        let (id, _) = bots::todo_autotrack::track_person_task(&db, bot_id, task_id, raw_text, history::now())
             .ok()
-            .flatten()
-            .map(|(id, _)| id)
+            .flatten()?;
+        Some((id, bots::todo_autotrack::has_raw_title(&db, id).unwrap_or(false)))
     });
-    if let Some(todo_id) = todo_id {
+    if let Some((todo_id, raw_title)) = tracked {
         (
-            bots::todo_autotrack::append_tracking_tag(&prompt, todo_id),
+            bots::todo_autotrack::append_person_tag(&prompt, todo_id, raw_title, |_| true),
             Some(bot_id.to_owned()),
         )
     } else {
@@ -4538,11 +4693,28 @@ async fn send_message(
         .await.map_err(|_| Failure::Uncertain)?
 }
 
+/// The bot whose session this was, also when the session is gone.
+fn session_bot(history: &History, address: &str, created: u64) -> Option<String> {
+    let db = history.reader().ok()?;
+    let key: String = db
+        .query_row(
+            "SELECT launch_key FROM journal WHERE address=?1 AND created_ms=?2 AND launch_key IS NOT NULL
+             ORDER BY id DESC LIMIT 1",
+            rusqlite::params![address, created],
+            |row| row.get(0),
+        )
+        .ok()?;
+    match bots::of_launch(&db, &key) {
+        Ok(bots::Who::Bot(bot)) => Some(bot.id),
+        _ => None,
+    }
+}
+
 async fn send_message_inner(
     w: Workspace,
     id: String,
     created: u64,
-    body: Message,
+    mut body: Message,
     files: Vec<groups::Upload>,
 ) -> Result<Response, ApiError> {
     let arrival = tokio::time::Instant::now();
@@ -4580,7 +4752,21 @@ async fn send_message_inner(
         )
         .into());
     }
-    let agent = messaged_agent(&w, &id, created).await?;
+    let found = messaged_agent(&w, &id, created).await;
+    let ended = match &found {
+        Ok(agent) => agent.require_live().is_err(),
+        Err(error) => matches!(error, ApiError::Core(Failure::Missing))
+            || matches!(error, ApiError::Core(Failure::Rejected(kind, _)) if kind == "not_found"),
+    };
+    // The session ended, its bot did not. Without an ID of its own a repeated message could not be recognized.
+    if ended
+        && body.client_message_id.is_some()
+        && let Some(bot) = session_bot(&w.history, &id, created)
+    {
+        body.expected_core = None;
+        return bot_messages::admit_for_next_session(&w, &bot, body, &files, arrival).map(bot_messages::accepted);
+    }
+    let agent = found?;
     agent.require_live()?;
     let quote = if let Some(target) = body.reply_to {
         if target.core != session_core {
@@ -4949,6 +5135,15 @@ async fn send_message_inner(
                 return Ok(DirectOutcome::Queued);
             }
         }
+        // The session ended before it took the message. The desk gives it to the bot's next session.
+        if let Err(ref error) = outcome
+            && bot_id.is_some()
+            && agent.is_holder()
+            && bots::desk::ended_unsent(&w, &agent, error).await
+            && enqueue_for_blocked(None)
+        {
+            return Ok(DirectOutcome::Queued);
+        }
         let sent = finish_task(&w.history, record, outcome);
         if let Ok(ref delivery) = sent
             && let Some(ref window) = delivery.blocked_window
@@ -5089,7 +5284,8 @@ fn hold_for_window(
 }
 
 /// Types a follow-up into a helper, or holds it while its message box is not seen or older ones still wait.
-/// Says why it was held (`desk::HOLDS`), `None` when it was typed.
+/// One to a structured session in the middle of a turn waits for the end of that turn (`desk::deliver_person`).
+/// Says why it was held (`desk::HOLDS` or `desk::TURN_WAIT`), `None` when it was typed.
 pub(crate) async fn deliver_or_hold(
     w: &Workspace,
     core_id: &str,
@@ -5103,6 +5299,10 @@ pub(crate) async fn deliver_or_hold(
     });
     if queued {
         return hold_for_window(w, core_id, agent, record, &prompt, None).map(Some).ok_or(Failure::Uncertain);
+    }
+    if dispatch::structured::mid_turn(&w.history, agent) {
+        hold_for_window(w, core_id, agent, record, &prompt, None).ok_or(Failure::Uncertain)?;
+        return Ok(Some(bots::desk::TURN_WAIT));
     }
     let outcome = deliver_task(w.clone(), agent.clone(), record, prompt.clone()).await;
     if let Some(window) = held_by_window(&outcome)

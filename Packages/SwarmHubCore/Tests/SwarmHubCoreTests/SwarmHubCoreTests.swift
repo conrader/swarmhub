@@ -114,6 +114,80 @@ struct SwarmHubCoreTests {
         #expect(try SwarmHubWire.makeDecoder().decode(FleetBotTodo.self, from: reencoded) == review)
     }
 
+    @Test func waitingTodosDecodeWithTheirReasonAndStayOutOfTheBadge() throws {
+        let json = Data(#"""
+        {"todos":[
+          {"id":1,"bot_id":"b","bot_name":"Bot","title":"Fix the login page","status":"queued","source":"bot"},
+          {"id":2,"bot_id":"b","bot_name":"Bot","title":"Send the offer","status":"waiting","source":"bot",
+           "external_ref":"journal:812",
+           "waiting":{"for":"the customer's reply","next":"2031-05-04 09:00","next_ms":2000,"todo_id":1,"since_ms":5}},
+          {"id":3,"bot_id":"b","bot_name":"Bot","title":"Renew the domain","status":"waiting","source":"bot",
+           "waiting":{"for":"the invoice","next":"2031-04-01","next_ms":1000,"since_ms":5}},
+          {"id":4,"bot_id":"b","bot_name":"Bot","title":"No details","status":"waiting","source":"bot","waiting":"later"},
+          {"id":5,"bot_id":"b","bot_name":"Bot","title":"From a newer server","status":"on_hold","source":"bot"},
+          {"id":6,"bot_id":"b","bot_name":"Bot","title":"Old idea","status":"dismissed","source":"bot","dismiss_reason":"Done elsewhere"}
+        ]}
+        """#.utf8)
+        let snapshot = try SwarmHubWire.makeDecoder().decode(FleetTodosSnapshot.self, from: json)
+        #expect(try SwarmHubWire.makeSnakeCaseDecoder().decode(FleetTodosSnapshot.self, from: json) == snapshot)
+
+        let offer = try #require(snapshot.todos.first { $0.id == 2 })
+        #expect(offer.isWaiting && !offer.isQueued && !offer.isReady && offer.isOpen && !offer.isActionable)
+        #expect(offer.waiting == FleetTodoWait(
+            what: "the customer's reply", next: "2031-05-04 09:00", nextMs: 2000, todoID: 1, sinceMs: 5
+        ))
+        #expect(offer.externalRef == "journal:812")
+        #expect(offer.statusLabel == "Waiting")
+        #expect(try SwarmHubWire.makeDecoder().decode(FleetBotTodo.self, from: SwarmHubWire.makeEncoder().encode(offer)) == offer)
+
+        // The soonest check comes first; a wait of an unknown shape has no reason but still waits.
+        #expect(snapshot.waitingTodos.map(\.id) == [3, 2, 4])
+        #expect(snapshot.todos.first { $0.id == 4 }?.waiting == nil)
+
+        // A status only a newer server knows is shown as such, not as queued.
+        let newer = try #require(snapshot.todos.first { $0.id == 5 })
+        #expect(newer.isUnknown && !newer.isQueued && !newer.isReady && newer.isOpen)
+        #expect(newer.statusLabel == "Unknown")
+        #expect(snapshot.todos.first { $0.id == 6 }?.dismissReason == "Done elsewhere")
+
+        #expect(snapshot.openBadgeCount == 2, "only 1 and 5 are open work")
+        #expect(snapshot.openTrackedTodos.map(\.id) == [1, 5, 3, 2, 4], "what waits is still there, last")
+        #expect(snapshot.groupedOpenSections().map(\.statusLabel) == ["Queued", "Unknown"])
+        #expect(BotTodoTree(snapshot.todos).standalone.count == 5, "a waiting step stays in its plan")
+    }
+
+    @Test func todosOfAnOlderServerWithoutWaitingLookAsBefore() throws {
+        let todo = try JSONDecoder().decode(FleetBotTodo.self, from: Data(
+            #"{"id":7,"bot_id":"b","bot_name":"Bot","title":"Accept voice"}"#.utf8
+        ))
+        #expect(todo.isQueued && todo.isReady && todo.isActionable)
+        #expect(todo.waiting == nil && todo.dismissReason == nil && todo.externalRef == nil)
+        let encoded = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(todo)) as? [String: Any])
+        #expect(encoded["waiting"] == nil && encoded["external_ref"] == nil)
+    }
+
+    @Test func nextCheckShowsTheDayTheServerSentInAnyTimeZone() {
+        let english = Locale(identifier: "en_US")
+        #expect(FleetTodoWait(what: "x", next: "2031-05-04").nextCheckText(locale: english) == "May 4, 2031")
+        let timed = FleetTodoWait(what: "x", next: "2031-05-04 09:30").nextCheckText(locale: english)
+        #expect(timed?.contains("May 4, 2031") == true && timed?.contains("9:30") == true)
+        #expect(FleetTodoWait(what: "x", next: "after the release").nextCheckText(locale: english) == "after the release")
+        #expect(FleetTodoWait(what: "x", next: " ").nextCheckText(locale: english) == nil)
+    }
+
+    @Test func waitingTextsAreTranslated() {
+        for locale in SwarmHubL10n.supportedLocales where locale != "en" {
+            for key in ["Waiting", "Unknown", "Waits for: %@", "Next check: %@", "Continue now", "Continue %@ now"] {
+                #expect(SwarmHubL10n.tr(key, locale: locale) != key, "\(key) needs a translation in \(locale)")
+            }
+        }
+    }
+
+    @Test func aNudgeAboutAWaitingTodoIsAnAutomaticMessage() {
+        #expect(TodoNudgePrompt.systemLabel(for: "[From SwarmHub] Continue #todo-12 [waiting] Send the offer")
+                == "Todo nudge · #todo-12 Send the offer")
+    }
+
     @Test func fleetTodosSnapshotApplyUpdateAndTodoTree() throws {
         let parent = FleetBotTodo(id: 1, botID: "b1", botName: "Bot", title: "Release", status: "in_progress", source: "bot", createdMs: 100, updatedMs: 100, sortOrder: 1)
         let approval = FleetBotTodo(id: 2, botID: "b1", botName: "Bot", title: "Approve", status: "in_review", source: "bot", createdMs: 110, updatedMs: 200, parentID: 1, sortOrder: 1)
@@ -427,5 +501,17 @@ struct SwarmHubCoreTests {
             from: Data(#"{"to":"a@b.com","subject":"S","body":"B"}"#.utf8)
         )
         #expect(withoutFrom.from == nil)
+    }
+
+    @Test func todoClosedByTheServerCanBeOpenedAgain() throws {
+        func todo(_ fields: String) throws -> FleetBotTodo {
+            let json = #"{"id":7,"bot_id":"b","bot_name":"Bot","title":"Which port?","source":"bot","# + fields + "}"
+            return try JSONDecoder().decode(FleetBotTodo.self, from: Data(json.utf8))
+        }
+        let closed = try todo(#""status":"done","auto_closed_ms":1200"#)
+        #expect(closed.closedByItself)
+        #expect(try JSONDecoder().decode(FleetBotTodo.self, from: JSONEncoder().encode(closed)) == closed)
+        #expect(try !todo(#""status":"done""#).closedByItself)
+        #expect(try !todo(#""status":"in_progress","auto_closed_ms":1200"#).closedByItself)
     }
 }

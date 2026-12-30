@@ -139,7 +139,7 @@ struct SidebarCommandRow: View {
                 }.fixedSize()
             }
         }.padding(.leading, 5).padding(.trailing, 3).padding(.vertical, 4).frame(minHeight: Self.height)
-            .contentShape(Rectangle()).help(command.tooltip)
+            .contentShape(Rectangle()).help(HoverHelp.backgroundCommand(command, started: Date.hoverMoment(ms: command.startedMs)))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(L10n.tr("Runs in the background: %@", command.label))
             .accessibilityHint(Text(verbatim: command.command))
@@ -164,7 +164,7 @@ struct SidebarTerminalButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .help("Preview terminal for " + target.title)
+        .help(HoverHelp.terminalPreview(target.title))
         .accessibilityLabel("Preview terminal for " + target.title)
     }
 }
@@ -228,6 +228,7 @@ private struct SidebarSessionRow<Clock: View>: View {
                             .font(.caption).frame(width: 24, height: 24).contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("Sessions for " + name)
                         .accessibilityValue(folded ? "Collapsed" : "Expanded")
+                        .help((folded ? "Show" : "Hide") + " the sessions that " + name + " started")
                 }
                 if let target { SidebarTerminalButton(bot: bot, target: target) }
             }
@@ -272,9 +273,10 @@ struct HerdrHelperRow: View {
                 alignment: .right
             ) { now in
                 ActivityCopy.duration(max(0, now.timeIntervalSince(start)), compact: true)
-            }
+            }.help(HoverHelp.sessionTime(working: true))
         } else if helper.showingAnswer, let end = helper.reply?.atMs, Double(end) >= Double(helper.createdMs) {
             Text(ActivityCopy.duration((Double(end) - Double(helper.createdMs)) / 1000, compact: true)).monospacedDigit()
+                .help(HoverHelp.sessionTime(working: false))
         }
     }
 
@@ -357,7 +359,7 @@ struct NativeThreadDuration: View {
                 alignment: showsStatus ? .left : .right
             ) { now in
                 Self.captionText(thread: thread, state: state, showsStatus: showsStatus, now: Int64((now.timeIntervalSince1970 * 1000).rounded()))
-            }
+            }.help(HoverHelp.sessionTime(working: true))
         } else {
             caption(state, now: nil)
         }
@@ -374,7 +376,11 @@ struct NativeThreadDuration: View {
 
     @ViewBuilder private func caption(_ state: String, now: Int64?) -> some View {
         if let text = Self.captionText(thread: thread, state: state, showsStatus: showsStatus, now: now) {
-            Text(verbatim: text)
+            if thread.elapsedMs(nowMs: now, state: state) == nil {
+                Text(verbatim: text)
+            } else {
+                Text(verbatim: text).help(HoverHelp.sessionTime(working: false))
+            }
         }
     }
 }

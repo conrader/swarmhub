@@ -188,6 +188,7 @@ extension AppStore {
         dismissHerdrBot(pending, manager: manager)
         recordProposalDecision("Proposal dismissed", pending: pending, manager: manager, server: herdrServer(for: manager))
         tellHerdrAsker(of: pending, HerdrBotRelay.decision(pending.taken ? .taken(pending.request.name) : .dismissed(pending.request.name), main: manager.name))
+        reportProposal(pending, manager: manager, created: nil, byPerson: true)
     }
 
     /// Synchronous creation cannot confirm a sensitive role with the server.
@@ -374,6 +375,10 @@ extension AppStore {
         if byPerson, let bot {
             tellHerdrAsker(of: pending, HerdrBotRelay.decision(.created(bot.name), main: manager.name))
             recordProposalDecision("Bot created", pending: pending, manager: manager, server: server)
+        }
+        // A bot the main bot decided on itself is reported only for its brief; it knows the bot exists.
+        if let bot, byPerson || pending.request.initialBrief != nil {
+            reportProposal(pending, manager: manager, created: bot, byPerson: byPerson)
         }
         return bot
     }

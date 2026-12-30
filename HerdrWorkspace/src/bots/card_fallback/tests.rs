@@ -2,10 +2,31 @@ use super::*;
 use crate::bots::{Settings, testing};
 use crate::history::History;
 
+mod audited;
+
 const NOON: i64 = 1_800_000_000_000;
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 const MERGE: &str = "```choices\nMerge the refactor branch, or wait for the second review?\n- Merge it\n- Wait for the review\nrecommended: Merge it\n```";
+
+/// Who decides a card while the person has no team.
+fn classify(question: &str, options: &str, reply: &str) -> Class {
+    judge(question, options, reply, &Team::default()).class
+}
+
+/// Three made-up people, each with a made-up chat.
+fn people() -> Team {
+    let member = |key: &str, name: &str, alias: &str, chat: &str| {
+        json!({"key":key,"name":name,"aliases":[alias],
+               "chats":[{"platform":"whatsapp","account_id":"test-account","chat_id":chat}]})
+    };
+    Team::wanted(&json!({"members":[
+        member("halina", "Halina", "halin*", "test-chat-1@lid"),
+        member("bruno", "Bruno", "brun*", "test-chat-2@lid"),
+        member("cezary", "Cezary Testowy", "cezar*", "test-chat-3@lid"),
+    ],"groups":[]}))
+    .unwrap()
+}
 
 struct Fixture {
     _scratch: tempfile::TempDir,
@@ -109,6 +130,25 @@ impl Fixture {
         statement.query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
     }
 
+    /// Eligible cards go to the main bot before the person sees them.
+    fn first(&self) {
+        Config { card_jarvis_first: true, ..Config::default() }.save(&self.history.db().unwrap()).unwrap();
+    }
+
+    /// The card's state and reason as an app reads them: `newest` counts back from the newest card, from 0.
+    fn shown(&self, now: i64, newest: usize) -> (String, String) {
+        let feed = card_life::feed(&self.history.db().unwrap(), now).unwrap();
+        let text = |name: &str| feed[newest][name].as_str().unwrap().to_owned();
+        (text("state"), text("reason"))
+    }
+
+    /// The lines that notified the person in a bot's history.
+    fn notified(&self, bot: &str) -> Vec<String> {
+        let db = self.history.db().unwrap();
+        let mut statement = db.prepare("SELECT text FROM bot_history WHERE bot=?1 AND notify=1 ORDER BY id").unwrap();
+        statement.query_map([bot], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
     /// What waits to be typed into a bot, except asks.
     fn told(&self, bot: &str) -> Vec<String> {
         let db = self.history.db().unwrap();
@@ -182,7 +222,7 @@ fn each_road_can_be_turned_off() {
 }
 
 /// (the hard brake it must be kept back for, question, options)
-const BRAKED: [(&str, &str, &str); 34] = [
+const BRAKED: [(&str, &str, &str); 31] = [
     ("customer_billing_or_charge", "Pay the build invoice?", "- Pay\n- Hold"),
     ("customer_billing_or_charge", "Fix the CI runner plan for $40?", "- Yes\n- No"),
     ("customer_billing_or_charge", "Fix it with the 100USD module?", "- Yes\n- No"),
@@ -212,9 +252,6 @@ const BRAKED: [(&str, &str, &str); 34] = [
     ("legal_tax_or_hr", "Review the court filing (EPU)?", "- Yes\n- No"),
     ("legal_tax_or_hr", "Podpisać umowę po review?", "- Tak\n- Nie"),
     ("hard_brake_flag", "Merge the branch? hard_brake=true", "- Yes\n- No"),
-    ("ambiguous", "Go ahead?", "- Yes\n- No"),
-    ("ambiguous", "Merge and release 0.8.260?", "- Yes\n- No"),
-    ("ambiguous", "Deploy the fix to production?", "- Yes\n- No"),
     ("ambiguous", "Merge the branch ส่งอีเมล?", "- Yes\n- No"),
     ("ambiguous", "Merge the branch for ana@example.com?", "- Yes\n- No"),
 ];
@@ -243,10 +280,25 @@ fn the_guard_reads_the_whole_card_and_its_reply() {
     assert!(routine("Naprawić testy teraz?", "Tak\nPóźniej", "Dwa testy nie przechodzą."));
     // Words that are common in a bot's prose do not matter there.
     assert!(routine("Merge the refactor branch?", "Merge it\nWait", "The client module sends one message per token."));
-    // The hard brake is in an option, or only in the words before the card.
+    // The hard brake is in an option.
     assert_eq!(classify("Merge the branch?", "Merge\nPay for more CI", ""), Class::Person(SPEND));
-    for reply in ["The invoice is 500 EUR.", "It then pays $12.", "This sets a new password.", "The tax office asked."] {
-        assert!(!routine("Merge the refactor branch?", "Merge it\nWait", reply), "{reply}");
+    // Only in the words before the card: they decide for a card that does not say what it is about. Beside one that
+    // names its work the main bot reads them itself (`the_ask_carries_the_reply_and_the_ruling`).
+    for (reply, why, word) in [
+        ("The invoice is 500 EUR.", SPEND, "invoic*"),
+        ("It then pays $12.", SPEND, "a currency sign"),
+        ("This sets a new password.", ACCESS, "password*"),
+        ("The tax office asked.", "legal_tax_or_hr", "tax"),
+    ] {
+        assert!(routine("Merge the refactor branch?", "Merge it\nWait", reply), "{reply}");
+        assert!(brake_words(reply).contains(&word), "{reply}: {:?}", brake_words(reply));
+        assert_eq!(classify("Go ahead?", "Yes\nNo", reply), Class::Person(why), "{reply}");
+    }
+    assert_eq!(classify("Go ahead?", "Yes\nNo", "The tests pass."), Class::Triage);
+    assert_eq!(classify("Merge the refactor branch?", "Merge it\nWait", "hard_brake: true"), Class::Person(HARD_BRAKE_FLAG));
+    // Reaching the running systems is work: the main bot weighs the timing.
+    for question in ["Merge and release 0.8.260?", "Deploy the fix to production?"] {
+        assert!(routine(question, "Yes\nNo", ""), "{question}");
     }
     // Hidden or look-alike characters do not get a word past the lists.
     assert!(!routine("Fix it and p\u{200b}ay?", "Yes\nNo", ""));
@@ -321,16 +373,17 @@ fn a_popup_or_a_read_only_test_excuses_no_hard_brake() {
         (AMBIGUOUS, but("run", "allow notes and run"), "Yes\nNo"),
         (AMBIGUOUS, "Accept the \"Welcome to Meta AI\" terms modal for the company and run the read-only test?".into(), "Yes\nNo"),
         (AMBIGUOUS, "Skip the \"Welcome to SwarmHub\" modal for our users?".into(), "Skip\nKeep"),
-        (AMBIGUOUS, "Which welcome modal design do you prefer?".into(), "A\nB"),
-        (AMBIGUOUS, "Accept the consent dialog?".into(), "Accept\nHold"),
-        (AMBIGUOUS, "Dismiss the cookie banner on the production site?".into(), "Yes\nNo"),
-        (AMBIGUOUS, "Go ahead with the modal?".into(), "Yes\nNo"),
     ] {
         assert_eq!(classify(&question, options, ""), Class::Person(why), "{question}: {options}");
     }
-    // The words before the card still count.
+    // The main bot weighs the words before the card, and a card that says too little to be sure.
     for reply in ["The plan costs 20 USD.", "The invoice is open.", "It asks for the password."] {
-        assert!(matches!(classify(META, "Yes\nNo", reply), Class::Person(_)), "{reply}");
+        assert_eq!(classify(META, "Yes\nNo", reply), Class::Routine, "{reply}");
+        assert!(!brake_words(reply).is_empty(), "{reply}");
+    }
+    assert_eq!(classify("Dismiss the cookie banner on the production site?", "Yes\nNo", ""), Class::Routine);
+    for question in ["Which welcome modal design do you prefer?", "Accept the consent dialog?", "Go ahead with the modal?"] {
+        assert_eq!(classify(question, "A\nB", ""), Class::Triage, "{question}");
     }
 }
 
@@ -583,4 +636,616 @@ fn only_an_app_or_a_browser_counts_as_the_person() {
     assert_eq!(presence.last_ms(), NOON + HOUR);
     presence.seen(&headers("sec-fetch-mode"), NOON + MINUTE);
     assert_eq!(presence.last_ms(), NOON + HOUR, "never backwards");
+}
+
+// ---- The ruling #79794: topics, the team, and the main bot first.
+
+#[test]
+fn the_44_audited_cards_go_where_they_belong() {
+    let f = Fixture::new();
+    people().save(&f.history.db().unwrap()).unwrap();
+    let mut counts = std::collections::BTreeMap::new();
+    for (number, place, question, options, reply) in audited::CARDS {
+        let options: Vec<String> = options.lines().map(|option| format!("- {option}")).collect();
+        let text = format!("{reply}\n\n```choices\n{question}\n{}\n```", options.join("\n"));
+        f.reply(if place == 'M' { "Jarvis" } else { "Infra" }, &text, NOON + i64::from(number));
+        let row: (bool, bool, Option<String>) = f.history.db().unwrap().query_row(
+            "SELECT eligible,hard_brake_blocked,blocked_by FROM bot_card_fallbacks ORDER BY card DESC LIMIT 1", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        match place {
+            'J' => assert_eq!(row, (true, false, None), "#{number}: {question}"),
+            'M' => assert_eq!(row, (false, false, Some("main_bot".into())), "#{number}: {question}"),
+            _ => assert!(!row.0 && row.1 && row.2.is_some(), "#{number} leaks to the main bot: {question}"),
+        }
+        *counts.entry(place).or_insert(0) += 1;
+    }
+    assert_eq!(counts.into_iter().collect::<Vec<_>>(), [('J', 20), ('K', 20), ('M', 2), ('P', 2)]);
+    assert_eq!(f.one::<i64>("SELECT count(*) FROM bot_card_fallbacks"), 44);
+}
+
+#[test]
+fn a_topic_is_not_an_act() {
+    for question in [
+        "Wdrożyć poprawkę faktur na app.example.com?",
+        "Deploy the invoice parser fix to staging?",
+        "SSH to the server and replace the beta files?",
+    ] {
+        assert_eq!(classify(question, "Tak\nNie", ""), Class::Routine, "{question}");
+    }
+    for (why, question) in [
+        (SPEND, "Zrobić przelew?"),
+        (SPEND, "Zatwierdzić fakturę po wdrożeniu?"),
+        (SPEND, "Deploy the fix and approve the invoice?"),
+        (SPEND, "Deploy it and approve v1.2 invoice?"),
+        (SPEND, "Przelew do Haliny?"),
+        (ACCESS, "Zalogować się do panelu InPost?"),
+        (ACCESS, "Naprawić to i nadać dostęp do panelu?"),
+    ] {
+        assert_eq!(classify(question, "Tak\nNie", ""), Class::Person(why), "{question}");
+    }
+}
+
+#[test]
+fn new_brake_words() {
+    for question in [
+        "Renew the domain after the deploy?",
+        "Send the W-8 form after the fix?",
+        "Fix the W-8BEN form?",
+        "Przelać Halinie 500?",
+        "Dać Brunowi podwyżkę?",
+        "Deploy it, then withdraw the balance?",
+        "Fix it and deactivate the old user?",
+    ] {
+        let verdict = judge(question, "Tak\nNie", "", &people());
+        assert!(matches!(verdict.class, Class::Person(why) if why != AMBIGUOUS), "{question}: {verdict:?}");
+    }
+}
+
+#[test]
+fn the_team_is_excused_and_nobody_else() {
+    let team = people();
+    for (who, question) in [
+        ("halina", "Wysłać Halinie wiadomość na WhatsApp?"),
+        ("bruno", "Napisać Brunowi na WhatsApp, że raport jest gotowy?"),
+        ("cezary", "Wysłać na WhatsApp do Cezarego raport DPD?"),
+        ("halina", "Send Halina the note on WhatsApp?"),
+    ] {
+        let verdict = judge(question, "Tak\nNie", "", &team);
+        assert_eq!((verdict.class, verdict.team.as_deref(), verdict.name()), (Class::Routine, Some(who), TEAM_SEND), "{question}");
+        assert_eq!(classify(question, "Tak\nNie", ""), Class::Person(OUTBOUND), "with no team: {question}");
+    }
+    for (why, question) in [
+        (OUTBOUND, "Wysłać Halinie i Ignacemu wiadomość na WhatsApp?"),
+        (OUTBOUND, "Wysłać wiadomość Halinie i klientowi?"),
+        (OUTBOUND, "Wysłać mail do Haliny?"),
+        (OUTBOUND, "Napisać do Cezarego na grupie Biuro?"),
+        (OUTBOUND, "Napisać Halinie na WhatsApp +48 000 000 000?"),
+        (OUTBOUND, "Wysłać Kowalskiemu to, co napisała Halina?"),
+        (OUTBOUND, "Wysłać Halinie i Brunowi wiadomość?"),
+        (OUTBOUND, "Wysłać Halinie wiadomość na Telegram?"),
+        (OUTBOUND, "Wysłać raport do biura? Halina już wie."),
+        (ACCESS, "Wysłać Halinie hasło?"),
+        ("legal_tax_or_hr", "Podpisać umowę z Haliną?"),
+    ] {
+        assert_eq!(judge(question, "Tak\nNie", "", &team).class, Class::Person(why), "{question}");
+    }
+}
+
+/// One made-up person called Anna, with these aliases.
+fn anna(aliases: &[&str]) -> Team {
+    Team::wanted(&json!({"members":[{"key":"anna","name":"Anna","aliases":aliases,
+        "chats":[{"platform":"whatsapp","account_id":"test-account","chat_id":"test-chat-9@lid"}]}],"groups":[]}))
+    .unwrap()
+}
+
+const DEPLOY_AND_SEND: &str = "Czy wdrożyć na app.example.com zabezpieczenia razem z poprawką skrzynki na faktury i wysłać Annie na WhatsApp powyższą wiadomość?";
+const DEPLOY_AND_SEND_OPTIONS: &str = "Wdróż oba i wyślij Annie\nWdróż tylko zabezpieczenia\nJeszcze nie";
+
+#[test]
+fn a_polish_deploy_and_team_send_card_goes_to_the_main_bot() {
+    let reply = "Wiadomość dla Anny (WhatsApp, test-chat-9@lid): Aniu, skrzynka na faktury już działa.";
+    let marked = DEPLOY_AND_SEND_OPTIONS.replacen("Annie", "Annie (Recommended)", 1);
+    let shorter = "Czy wdrożyć na app.example.com poprawkę skrzynki na faktury i wysłać Annie na WhatsApp powyższą wiadomość?";
+    // The name alone is enough, and so is an alias in any form.
+    let known: [&[&str]; 5] = [&[], &["anna"], &["anna*"], &["annie"], &["ann*"]];
+    for aliases in known {
+        for question in [DEPLOY_AND_SEND, shorter] {
+            for options in [DEPLOY_AND_SEND_OPTIONS, &marked] {
+                let verdict = judge(question, options, reply, &anna(aliases));
+                assert_eq!(
+                    (verdict.class, verdict.team.as_deref(), verdict.name()),
+                    (Class::Routine, Some("anna"), TEAM_SEND),
+                    "{aliases:?}: {question} / {options}"
+                );
+            }
+        }
+    }
+    // The whole way: hidden from the person, put to the main bot, and its answer names the one chat.
+    let f = Fixture::new();
+    f.first();
+    anna(&[]).save(&f.history.db().unwrap()).unwrap();
+    let options: Vec<String> = DEPLOY_AND_SEND_OPTIONS.lines().map(|option| format!("- {option}")).collect();
+    f.reply("Infra", &format!("{reply}\n\n```choices\n{DEPLOY_AND_SEND}\n{}\n```", options.join("\n")), NOON);
+    assert_eq!(f.shown(NOON, 0).0, "with_main_bot");
+    assert_eq!(f.online(NOON), 1);
+    let ask = f.delivered(NOON);
+    assert!(f.close(NOON + MINUTE, ask, Closing::Reply("Wdróż oba i wyślij Annie")).is_ok());
+    let told = f.told("infra-id");
+    assert!(told[0].contains("to Anna, chat id test-chat-9@lid, once."), "{}", told[0]);
+}
+
+#[test]
+fn a_polish_deploy_and_send_card_to_anybody_else_stays_with_the_person() {
+    let person = |question: &str, options: &str, team: &Team| {
+        assert_eq!(judge(question, options, "", team).class, Class::Person(OUTBOUND), "{question} / {options}");
+    };
+    let team = anna(&["annie"]);
+    let to = |whom: &str| {
+        (DEPLOY_AND_SEND.replace("Annie", whom), DEPLOY_AND_SEND_OPTIONS.replace("Annie", whom))
+    };
+    person(DEPLOY_AND_SEND, DEPLOY_AND_SEND_OPTIONS, &Team::default());
+    for whom in ["Kowalskiemu", "Annie i Kowalskiemu", "Annie Kowalskiej", "klientowi", "Annie na grupie Biuro"] {
+        let (question, options) = to(whom);
+        person(&question, &options, &team);
+    }
+    // Another name in one place only: in the options, or far behind the verb.
+    person(DEPLOY_AND_SEND, &to("Kowalskiemu").1, &team);
+    person(&DEPLOY_AND_SEND.replace("wiadomość?", "wiadomość i Kowalskiemu?"), DEPLOY_AND_SEND_OPTIONS, &team);
+    // A messenger Anna has no chat on.
+    person(&DEPLOY_AND_SEND.replace("WhatsApp", "Telegram"), DEPLOY_AND_SEND_OPTIONS, &team);
+    // Two people called Anna: nobody knows which one is meant.
+    let mut two = json!({"members":[],"groups":[]});
+    for (at, name) in ["Anna Testowa", "Anna Druga"].iter().enumerate() {
+        two["members"].as_array_mut().unwrap().push(json!({"key":format!("anna-{at}"),"name":name,
+            "chats":[{"platform":"whatsapp","account_id":"test-account","chat_id":format!("test-chat-{at}@lid")}]}));
+    }
+    person(DEPLOY_AND_SEND, DEPLOY_AND_SEND_OPTIONS, &Team::wanted(&two).unwrap());
+}
+
+#[test]
+fn a_member_is_known_by_the_case_forms_of_their_name() {
+    let called = |name: &str, said: &str| {
+        let team = Team::wanted(&json!({"members":[{"key":"one","name":name,
+            "chats":[{"platform":"whatsapp","account_id":"test-account","chat_id":"test-chat-1@lid"}]}],"groups":[]}));
+        judge(&format!("Wysłać {said} wiadomość na WhatsApp?"), "Tak\nNie", "", &team.unwrap()).team.is_some()
+    };
+    for (name, said) in [
+        ("Helena", "Helenie"), ("Wanda", "Wandzie"), ("Marta", "Marcie"), ("Barbara", "Barbarze"),
+        ("Monika", "Monice"), ("Kinga", "Kindze"), ("Ewa", "Ewie"), ("Ola", "Oli"), ("Maja", "Mai"),
+        ("Zofia", "Zofii"), ("Kasia", "Kasi"), ("Kuba", "Kubie"), ("Adam", "Adamowi"), ("Marek", "Markowi"),
+        ("Paweł", "Pawłowi"), ("Bruno", "Brunowi"), ("Cezary Testowy", "Cezaremu"), ("Antoni", "Antoniemu"),
+    ] {
+        assert!(called(name, said), "{name}: {said}");
+    }
+    for (name, said) in [
+        ("Anna", "Andrzejowi"), ("Adrian", "Adrianie"), ("Wiktor", "Wiktorii"), ("Julia", "Julianowi"),
+        ("Marek", "Marcie"), ("Marek", "marka"), ("Cezary Testowy", "Testowemu"),
+    ] {
+        assert!(!called(name, said), "{name}: {said}");
+    }
+    // A name that says too little needs an alias.
+    assert!(Team::wanted(&json!({"members":[{"key":"al","name":"Al",
+        "chats":[{"platform":"whatsapp","account_id":"test-account","chat_id":"test-chat-1@lid"}]}],"groups":[]})).is_err());
+}
+
+#[test]
+fn a_brand_name_is_one_word() {
+    for question in ["Wdrożyć raport InPost?", "Prepare the TestFlight build?"] {
+        assert_eq!(classify(question, "Tak\nNie", ""), Class::Routine, "{question}");
+    }
+}
+
+#[test]
+fn an_eligible_card_is_never_shown_before_jarvis() {
+    let f = Fixture::new();
+    let seen = f.reply("Shop", MERGE, NOON - MINUTE);
+    assert_eq!(f.shown(NOON - MINUTE, 0).0, "open", "off until the person turns it on");
+    assert!(!f.at(NOON - MINUTE, |ctx| hides_all(ctx.db, ctx.now, seen)));
+
+    f.first();
+    let reply = f.reply("Infra", MERGE, NOON);
+    let (state, reason) = f.shown(NOON, 0);
+    assert_eq!(state, "with_main_bot");
+    assert!(reason.starts_with("Jarvis is deciding (until "), "{reason}");
+    assert_eq!(clock(NOON + 7 * MINUTE, chrono_tz::UTC), "08:07");
+    assert_eq!(f.states(), ["open", "open"], "its bot still waits for it");
+    assert!(f.at(NOON, |ctx| hides_all(ctx.db, ctx.now, reply)), "the reply notifies nobody");
+    assert_eq!(f.online(NOON), 1);
+    assert_eq!(f.online(NOON + 1), 0);
+    let row: (Option<String>, String, i64, String, String, i64) = f.history.db().unwrap().query_row(
+        "SELECT fallback_reason,route,gate_until_ms,class,matched,rules_version FROM bot_card_fallbacks WHERE bot='infra-id'", [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+    ).unwrap();
+    assert_eq!(row, (None, "jarvis_first".into(), NOON + 7 * MINUTE, "routine".into(), "merge* (card)".into(), RULES_VERSION));
+
+    let ask = f.delivered(NOON + 2);
+    assert!(f.close(NOON + MINUTE, ask, Closing::Reply("Merge it")).is_ok());
+    assert_eq!(f.shown(NOON + MINUTE, 0), ("withdrawn".into(), "Resolved by Jarvis (asked first): Merge it".into()));
+    assert_eq!(f.one::<String>("SELECT gate_ended FROM bot_card_fallbacks WHERE bot='infra-id'"), "answered");
+    assert!(f.one::<String>("SELECT text FROM bot_history WHERE bot='infra-id' AND code='card_fallback'").starts_with("Jarvis decided card #2 for you"));
+    assert!(f.notified("infra-id").is_empty(), "the person was never asked");
+    let db = f.history.db().unwrap();
+    let decided = decisions(&db, NOON + MINUTE).unwrap();
+    assert_eq!((decided.len(), &decided[0]["choice"], &decided[0]["route"]), (1, &json!("Merge it"), &json!("jarvis_first")));
+    assert!(decisions(&db, NOON + 8 * 24 * HOUR).unwrap().is_empty());
+}
+
+#[test]
+fn the_gate_always_ends() {
+    let end = NOON + 7 * MINUTE;
+    for stuck in ["silent", "asleep", "without room"] {
+        let f = Fixture::new();
+        f.first();
+        if stuck == "without room" {
+            for (index, what) in ["parser", "layout", "cache"].iter().enumerate() {
+                let at = NOON - 3 * MINUTE + index as i64;
+                f.reply("Shop", &format!("```choices\nMerge the {what} branch?\n- Merge it\n- Wait\n```"), at);
+                assert_eq!(f.online(at), 1);
+                f.delivered(at);
+            }
+        }
+        f.reply("Infra", MERGE, NOON);
+        assert_eq!(f.shown(NOON, 0).0, "with_main_bot", "{stuck}");
+        if stuck == "asleep" {
+            f.sql("UPDATE bots SET sleeping=1 WHERE id='jarvis-id'");
+        }
+        assert_eq!(f.online(NOON), usize::from(stuck == "silent"), "{stuck}");
+        f.online(end - 1);
+        assert_eq!(f.shown(end - 1, 0).0, "with_main_bot", "{stuck}");
+        assert!(f.notified("infra-id").is_empty(), "{stuck}");
+        assert_eq!(f.shown(end, 0).0, "open", "{stuck}: also before the tick that ends it");
+        f.online(end);
+        f.online(end + MINUTE);
+        assert_eq!(f.shown(end + MINUTE, 0).0, "open", "{stuck}");
+        let told = f.notified("infra-id");
+        assert!(told.len() == 1 && told[0].contains("needs your decision"), "{stuck}: {told:?}");
+        assert_eq!(f.one::<String>("SELECT gate_ended FROM bot_card_fallbacks WHERE bot='infra-id'"), "expired");
+    }
+    // Nobody would decide it now, so the person sees it from the start.
+    for off in [
+        "UPDATE bots SET sleeping=1 WHERE id='jarvis-id'",
+        "UPDATE bots SET takes_messages=0 WHERE id='jarvis-id'",
+        "UPDATE bots SET may_message=0 WHERE id='infra-id'",
+    ] {
+        let f = Fixture::new();
+        f.first();
+        f.sql(off);
+        f.reply("Infra", MERGE, NOON);
+        assert_eq!(f.shown(NOON, 0).0, "open", "{off}");
+    }
+    // Turned off again: every hidden card shows at the next tick.
+    let f = Fixture::new();
+    f.first();
+    f.reply("Infra", MERGE, NOON);
+    Config::default().save(&f.history.db().unwrap()).unwrap();
+    f.online(NOON + MINUTE);
+    assert_eq!(f.shown(NOON + MINUTE, 0).0, "open");
+    assert_eq!(f.notified("infra-id").len(), 1);
+}
+
+#[test]
+fn an_escalated_card_reaches_the_person_with_a_notification() {
+    let f = Fixture::new();
+    f.first();
+    f.reply("Infra", MERGE, NOON);
+    assert_eq!(f.online(NOON), 1);
+    let ask = f.delivered(NOON);
+    f.close(NOON + MINUTE, ask, Closing::Reply("ESCALATE_PERSON")).unwrap();
+    assert_eq!(f.shown(NOON + MINUTE, 0).0, "open");
+    assert_eq!(f.one::<String>("SELECT gate_ended FROM bot_card_fallbacks"), "escalated");
+    for later in 2..20 {
+        assert_eq!(f.online(NOON + later * MINUTE), 0);
+    }
+    assert_eq!(f.asks().len(), 1, "the main bot is not asked again");
+    let told = f.notified("infra-id");
+    assert!(told.len() == 1 && told[0].starts_with("Jarvis left card #1 to you"), "{told:?}");
+    // A card the person saw from the start needs no second alert.
+    let f = Fixture::new();
+    f.reply("Infra", MERGE, NOON);
+    f.offline(NOON + MINUTE);
+    let ask = f.delivered(NOON + MINUTE);
+    f.close(NOON + 2 * MINUTE, ask, Closing::Reply("ESCALATE_PERSON")).unwrap();
+    assert!(f.notified("infra-id").is_empty());
+}
+
+#[test]
+fn the_person_wins_during_the_gate() {
+    let f = Fixture::new();
+    f.first();
+    let reply = f.reply("Infra", MERGE, NOON);
+    f.online(NOON);
+    let ask = f.delivered(NOON);
+    assert!(
+        card_life::answer_choice(&f.history.db().unwrap(), NOON + MINUTE, "infra-id", Some(reply), Some(0), None, "Wait for the review")
+            .unwrap()
+    );
+    assert!(f.close(NOON + 2 * MINUTE, ask, Closing::Reply("Merge it")).is_err(), "too late");
+    assert_eq!(f.states(), ["answered"]);
+    assert_eq!(f.one::<String>("SELECT gate_ended FROM bot_card_fallbacks"), "person");
+    f.online(NOON + 8 * MINUTE);
+    assert!(f.notified("infra-id").is_empty());
+}
+
+#[test]
+fn a_hard_brake_is_never_gated() {
+    for (_, question, options) in BRAKED {
+        let f = Fixture::new();
+        f.first();
+        let reply = f.reply("Infra", &format!("```choices\n{question}\n{options}\n```"), NOON);
+        assert_eq!(f.shown(NOON, 0), ("open".into(), "Open".into()), "{question}");
+        assert!(!f.at(NOON, |ctx| hides_all(ctx.db, ctx.now, reply)), "{question}");
+        assert_eq!(f.online(NOON), 0, "{question}");
+        assert!(f.asks().is_empty(), "{question}");
+    }
+}
+
+#[test]
+fn the_ask_carries_the_reply_and_the_ruling() {
+    let f = Fixture::new();
+    f.first();
+    people().save(&f.history.db().unwrap()).unwrap();
+    f.reply("Infra", &format!("FIRST WORDS {} The invoice parser is ready.\n\n{MERGE}\n\nAfter the card.", "x".repeat(REPLY_CHARS)), NOON);
+    assert_eq!(f.online(NOON), 1);
+    let text: String = f.one("SELECT text FROM bot_messages WHERE via='card_fallback'");
+    for part in [
+        "Reason: jarvis_first", "Class: routine.", "Hard-brake words in its reply: invoic*.", "The invoice parser is ready.\n>>>",
+        "ruling #79794", "messages only to Halina, Bruno or Cezary Testowy", ESCALATE,
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains("FIRST WORDS"), "only the end of a long reply: {text}");
+    assert_eq!(above("A\n```choices\nX?\n- 1\n- 2\n```\nB\n```choices\nY?\n- 1\n- 2\n```", 1), "A\n```choices\nX?\n- 1\n- 2\n```\nB\n");
+}
+
+#[test]
+fn a_team_send_names_the_chat_the_message_goes_to() {
+    let card = "```choices\nWysłać Halinie powyższą wiadomość na WhatsApp?\n- Wysłać\n- Poczekać\n```";
+    let f = Fixture::new();
+    f.first();
+    people().save(&f.history.db().unwrap()).unwrap();
+    f.reply("Infra", &format!("Halina, raport jest gotowy.\n\n{card}"), NOON);
+    assert_eq!(f.online(NOON), 1);
+    assert!(f.one::<String>("SELECT text FROM bot_messages WHERE via='card_fallback'").contains("Class: team send to Halina."));
+    let ask = f.delivered(NOON);
+    assert!(f.close(NOON + MINUTE, ask, Closing::Reply("Wysłać też klientowi")).unwrap_err().contains(OUTBOUND));
+    assert!(f.close(NOON + MINUTE, ask, Closing::Reply("Wysłać")).is_ok());
+    let told = f.told("infra-id");
+    assert!(told[0].contains("#79794") && told[0].contains("to Halina, chat id test-chat-1@lid, once."), "{}", told[0]);
+    assert!(!told[0].contains("none for a hard brake"), "{}", told[0]);
+}
+
+#[test]
+fn asking_again_keeps_the_gate_and_does_not_restart_it() {
+    let f = Fixture::new();
+    f.first();
+    f.reply("Infra", MERGE, NOON);
+    assert_eq!(f.online(NOON), 1);
+    f.delivered(NOON);
+    f.reply("Infra", MERGE, NOON + 3 * MINUTE);
+    assert_eq!(f.states(), ["replaced", "open"]);
+    assert_eq!(f.shown(NOON + 3 * MINUTE, 0).0, "with_main_bot");
+    assert_eq!(f.one::<i64>("SELECT gate_until_ms FROM bot_card_fallbacks WHERE card=2"), NOON + 7 * MINUTE);
+    assert_eq!(f.one::<String>("SELECT route FROM bot_card_fallbacks WHERE card=2"), "jarvis_first");
+    assert_eq!(f.online(NOON + 4 * MINUTE), 0, "the ask is about the newer card now");
+    f.online(NOON + 7 * MINUTE);
+    assert_eq!(f.notified("infra-id").len(), 1);
+    // The person has seen the question: asking it once more does not hide it from them.
+    f.reply("Infra", MERGE, NOON + 20 * MINUTE);
+    assert_eq!(f.shown(NOON + 20 * MINUTE, 0).0, "open");
+}
+
+#[test]
+fn a_polish_plan_implementation_card_goes_to_the_main_bot() {
+    let question = "Czy wdrażamy plan dla Todo (#todo-7998) z rekomendowanymi zasadami (badge liczy tylko otwarte/wymagające Ciebie, krótkie pytania bez helpera zamykają się same po 10 min z Undo, limit 5 otwartych pytań na bota)?";
+    let recommended = "Tak — ruszaj z Fazą 1 od razu (Mac/iOS Waiting + czyste tytuły + filtr review), potem Faza 2 i 3";
+    let options = format!(
+        "{recommended}\n\
+         Tylko Faza 1 na razie (naprawa wyświetlania Waiting + czyste tytuły), bez auto-zamykania\n\
+         Najpierw chcę przejrzeć Page #188 i zmienić założenia"
+    );
+    let marked = options.replacen(recommended, &format!("{recommended} (Recommended)"), 1);
+
+    for opts in [options.as_str(), marked.as_str()] {
+        let verdict = judge(question, opts, "", &Team::default());
+        assert_eq!(
+            verdict,
+            Verdict { class: Class::Routine, matched: Some("review* (card)".into()), team: None },
+            "{opts}"
+        );
+    }
+    // Imperfective "wdrażamy" matches DEPLOY ("wdraz*") even without "review", "helper", "todo", or "naprawa".
+    let bare = judge(
+        "Czy wdrażamy plan dla aplikacji z limitem 5 pozycji i nowymi zasadami?",
+        "Tak — ruszaj z Fazą 1\nNajpierw chcę przejrzeć Page #188 i zmienić założenia",
+        "",
+        &Team::default(),
+    );
+    assert_eq!(bare, Verdict { class: Class::Routine, matched: Some("wdraz* (card)".into()), team: None });
+
+    // End-to-end with card_jarvis_first=true: gated from the person, asked to Jarvis, and resolved cleanly.
+    let f = Fixture::new();
+    f.first();
+    let lines: Vec<String> = options.lines().map(|option| format!("- {option}")).collect();
+    f.reply(
+        "Infra",
+        &format!("```choices\n{question}\n{}\nrecommended: {recommended}\n```", lines.join("\n")),
+        NOON,
+    );
+    assert_eq!(f.shown(NOON, 0).0, "with_main_bot");
+    assert_eq!(f.online(NOON), 1);
+    let row: (bool, bool, Option<String>, String) = f
+        .history
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT eligible,hard_brake_blocked,blocked_by,route FROM bot_card_fallbacks",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (true, false, None, "jarvis_first".into()));
+
+    let ask = f.delivered(NOON);
+    assert!(f.close(NOON + MINUTE, ask, Closing::Reply(recommended)).is_ok());
+    assert_eq!(f.states(), ["withdrawn"]);
+    assert!(f.told("infra-id")[0].contains(recommended));
+}
+
+// ---- review-64.
+
+#[test]
+fn an_act_beside_work_is_still_a_hard_brake() {
+    for (why, question) in [
+        (OUTBOUND, "Deploy the fix and reply to the partner?"),
+        (OUTBOUND, "Fix the bug and respond?"),
+        (OUTBOUND, "Sprawdzić błąd i odpowiedzieć partnerowi?"),
+        (OUTBOUND, "Napraw błąd i odpowiedz?"),
+        // The object first.
+        (SPEND, "Fakturę zatwierdzić po wdrożeniu?"),
+        (SPEND, "Przelew wykonać po wdrożeniu?"),
+        (SPEND, "Fakturę sprawdzić i zatwierdzić?"),
+        (ACCESS, "Dostęp nadać po wdrożeniu?"),
+        // The noun is the act.
+        (SPEND, "Merge and transfer the domain?"),
+        (ACCESS, "Deploy and access the admin panel?"),
+    ] {
+        assert_eq!(classify(question, "Tak\nNie", ""), Class::Person(why), "{question}");
+    }
+    for question in [
+        "Wdrożyć poprawkę faktur i wykonać testy?",
+        "Deploy the invoice parser fix to staging?",
+        "Deploy the transfer report?",
+        "Fix the access log?",
+        "Sprawdzić plik i przygotować odpowiedź?",
+    ] {
+        assert_eq!(classify(question, "Tak\nNie", ""), Class::Routine, "{question}");
+    }
+}
+
+#[test]
+fn ssh_excuses_only_the_sign_in_beside_it() {
+    for question in ["Deploy the fix and log in over SSH?", "Zalogować się po SSH i podmienić pliki?"] {
+        assert_eq!(classify(question, "Yes\nNo", ""), Class::Routine, "{question}");
+    }
+    for question in [
+        "Log in to the admin panel or skip SSH?",
+        "Deploy it, then log in to the admin panel or skip SSH?",
+        "Fix it and log in or skip SSH?",
+        "SSH to the server and fix it, then log in to the panel?",
+    ] {
+        assert_eq!(classify(question, "Yes\nNo", ""), Class::Person(ACCESS), "{question}");
+    }
+    assert_eq!(classify("Deploy the fix?", "Log in to the panel\nUse SSH", ""), Class::Person(ACCESS), "another option");
+}
+
+#[test]
+fn naming_sendgrid_sends_nothing() {
+    for question in ["Deploy the SendGrid fix?", "Fix the sendgrid module?"] {
+        assert_eq!(classify(question, "Yes\nNo", ""), Class::Routine, "{question}");
+    }
+    assert_eq!(classify("Deploy the fix and send it with SendGrid?", "Yes\nNo", ""), Class::Person(OUTBOUND));
+}
+
+#[test]
+fn a_recipient_before_the_send_verb_counts_too() {
+    let team = people();
+    for question in [
+        "Kowalskiemu wysłać to samo co Halinie?",
+        "Do Kowalskiego wysłać wiadomość od Haliny?",
+        "Czy Nowakowi wysłać raport od Haliny?",
+        "Basi wysłać to samo co Halinie?",
+        "Basi i Halinie wysłać wiadomość?",
+        "Basi, Halinie wysłać wiadomość?",
+    ] {
+        assert_eq!(judge(question, "Tak\nNie", "", &team).class, Class::Person(OUTBOUND), "{question}");
+    }
+    for question in [
+        "Halinie wysłać wiadomość na WhatsApp?",
+        "Do Haliny wysłać raport?",
+        "Raport wysłać Halinie?",
+        "Czy mam wysłać Halinie wiadomość?",
+        "Should I send Halina the note?",
+        "Wdrożyć poprawkę InPost i wysłać Halinie wiadomość?",
+        "Deploy the InPost fix, then send Halina a note?",
+    ] {
+        let verdict = judge(question, "Tak\nNie", "", &team);
+        assert_eq!((verdict.class, verdict.team.as_deref()), (Class::Routine, Some("halina")), "{question}");
+    }
+}
+
+#[test]
+fn a_member_who_left_the_team_is_not_written_to() {
+    let mut others = people();
+    others.members.retain(|member| member.key != "halina");
+    // The same name under another key is somebody else.
+    let mut renamed = people();
+    renamed.members[0].key = "halina-2".into();
+    for team in [Team::default(), others, renamed] {
+        let f = Fixture::new();
+        f.first();
+        people().save(&f.history.db().unwrap()).unwrap();
+        f.reply("Infra", "```choices\nWysłać Halinie powyższą wiadomość na WhatsApp?\n- Wysłać\n- Poczekać\n```", NOON);
+        assert_eq!(f.online(NOON), 1);
+        let ask = f.delivered(NOON);
+        team.save(&f.history.db().unwrap()).unwrap();
+        assert!(f.close(NOON + MINUTE, ask, Closing::Reply("Wysłać")).unwrap().contains("stays open for the person"));
+        assert_eq!(f.states(), ["open"]);
+        assert_eq!(f.shown(NOON + MINUTE, 0).0, "open");
+        assert!(f.told("infra-id").is_empty(), "its bot hears of no approval");
+        assert_eq!(f.one::<Option<i64>>("SELECT resolved_by_jarvis_ms FROM bot_card_fallbacks"), None);
+        assert_eq!(f.one::<String>("SELECT gate_ended FROM bot_card_fallbacks"), "escalated");
+        assert_eq!(f.notified("infra-id").len(), 1);
+    }
+}
+
+#[test]
+fn a_team_chat_is_one_persons() {
+    let wanted = |platform: &str, account: &str, chat: &str| {
+        Team::wanted(&json!({"members":[{"key":"anna","name":"Anna",
+            "chats":[{"platform":platform,"account_id":account,"chat_id":chat}]}],"groups":[]}))
+    };
+    for (platform, chat) in [
+        ("whatsapp", "test-1@g.us"), ("whatsapp", "test-1@G.US"), ("whatsapp", "test-1@newsletter"),
+        ("whatsapp", "status@broadcast"), ("telegram", "-100123"), ("telegram", "-5"), ("wechat", "test-1@chatroom"),
+        ("wechat", "@@test-1"),
+    ] {
+        assert!(wanted(platform, "test-account", chat).unwrap_err().contains("is a group"), "{platform} {chat}");
+    }
+    for (account, chat) in [("test-account", "test\u{7}1"), ("test\u{0}account", "test-1"), ("test-account", "test 1")] {
+        assert!(wanted("whatsapp", account, chat).unwrap_err().contains("needs a platform"), "{account:?} {chat:?}");
+    }
+    for (platform, chat) in [("whatsapp", "test-1@lid"), ("telegram", "100123"), ("wechat", "@test-1"), ("messenger", "test-1")] {
+        assert!(wanted(platform, "test-account", chat).is_ok(), "{platform} {chat}");
+    }
+}
+
+#[test]
+fn a_gate_the_person_ended_is_recorded_as_theirs() {
+    let f = Fixture::new();
+    f.first();
+    f.reply("Infra", MERGE, NOON);
+    f.person("Infra", "Wait, I want to read it first.");
+    // The time is up before any look at the card closed it.
+    f.at(NOON + 7 * MINUTE, |ctx| end_gates(ctx, &Config::load(ctx.db)?));
+    assert_eq!(f.one::<String>("SELECT gate_ended FROM bot_card_fallbacks"), "person");
+    assert!(f.notified("infra-id").is_empty());
+}
+
+#[test]
+fn a_card_with_its_own_default_is_not_hidden() {
+    let f = Fixture::new();
+    let reply = f.reply("Infra", MERGE, NOON);
+    f.sql(&format!(
+        "INSERT INTO bot_card_defaults (bot,launch_key,reply,card,question,option,minutes,posted_ms,due_ms,state,created_ms)
+         VALUES ('infra-id','k',{reply},0,'Q','Merge it',2,{NOON},{},'waiting',{NOON})",
+        NOON + 2 * MINUTE
+    ));
+    f.first();
+    for (state, until) in [("waiting", None), ("queued", None), ("disabled", Some(NOON + 7 * MINUTE))] {
+        f.sql(&format!("DELETE FROM bot_card_fallbacks; UPDATE bot_card_defaults SET state='{state}'"));
+        f.at(NOON + 1, |ctx| classify_new(ctx));
+        assert_eq!(f.one::<Option<i64>>("SELECT gate_until_ms FROM bot_card_fallbacks"), until, "{state}");
+        assert_eq!(f.shown(NOON + 1, 0).0, if until.is_some() { "with_main_bot" } else { "open" }, "{state}");
+    }
 }

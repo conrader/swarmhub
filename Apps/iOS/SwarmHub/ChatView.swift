@@ -1140,7 +1140,6 @@ struct LineView: View, Equatable {
     let toggleExchange: (() -> Void)?
     let emailDraftSession: SessionRef?
     let emailDraftConnection: UUID?
-    let coalescedTexts: [String]
     let receiptStatus: OutgoingReceiptStatus?
     /// The person's own words lie on a wash of the bot's colour.
     let tint: ChatBubbleTint
@@ -1158,7 +1157,7 @@ struct LineView: View, Equatable {
          exchangeSender: BotExchangePartyLook? = nil, exchangeReceiver: BotExchangePartyLook? = nil,
          exchangeOpen: Bool = false, toggleExchange: (() -> Void)? = nil,
          emailDraftSession: SessionRef? = nil, emailDraftConnection: UUID? = nil,
-         coalescedTexts: [String] = [], receiptStatus: OutgoingReceiptStatus? = nil,
+         receiptStatus: OutgoingReceiptStatus? = nil,
          tint: ChatBubbleTint = .neutral,
          choose: @escaping (String, ChatLine.Choices) -> Bool) {
         self.line = line
@@ -1185,7 +1184,6 @@ struct LineView: View, Equatable {
         self.toggleExchange = toggleExchange
         self.emailDraftSession = emailDraftSession
         self.emailDraftConnection = emailDraftConnection
-        self.coalescedTexts = coalescedTexts
         self.receiptStatus = receiptStatus
         self.tint = tint
         self.choose = choose
@@ -1210,7 +1208,6 @@ struct LineView: View, Equatable {
             && lhs.exchangeOpen == rhs.exchangeOpen
             && lhs.emailDraftSession == rhs.emailDraftSession
             && lhs.emailDraftConnection == rhs.emailDraftConnection
-            && lhs.coalescedTexts == rhs.coalescedTexts
             && lhs.receiptStatus == rhs.receiptStatus
             && lhs.tint == rhs.tint
     }
@@ -1314,16 +1311,7 @@ struct LineView: View, Equatable {
                             }
                         }
                     }
-                    if coalescedTexts.count > 1 {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(Array(coalescedTexts.enumerated()), id: \.offset) { _, segment in
-                                Text(segment).textSelection(.enabled)
-                            }
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(tint.fill.opacity(bubbleOpacity), in: RoundedRectangle(cornerRadius: 16))
-                        .foregroundStyle(.primary)
-                    } else if !line.text.isEmpty {
+                    if !line.text.isEmpty {
                         Text(line.text).textSelection(.enabled)
                             .padding(.horizontal, 12).padding(.vertical, 8)
                             .background(tint.fill.opacity(bubbleOpacity), in: RoundedRectangle(cornerRadius: 16))

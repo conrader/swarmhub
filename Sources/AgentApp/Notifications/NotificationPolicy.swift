@@ -173,6 +173,8 @@ enum NotificationClassifier {
         if code == "urgent_alert" || code == "goal_blocked" || code == "mission_blocked" {
             return .urgentAlert
         }
+        // A card the main bot had first is the person's now, and this is the first they hear of it.
+        if code == "card_fallback" { return notify ? .decision : nil }
         return notify ? .backgroundUpdate : nil
     }
 
@@ -222,6 +224,10 @@ struct NotificationBook {
     var notifiedVaultKeys: Set<String> = []
     /// The question to macOS is under way (`askToNotifyAfterReply`).
     var askingPermission = false
+    /// The servers whose main bot decides some cards before the person sees them (`TeamPage.cardJarvisFirst`).
+    var serversDecidingFirst: Set<String> = []
+    /// How long an alert for a new card waits for the card's state, and how often it asks for it.
+    var cardStateWait: (total: Duration, step: Duration) = (.seconds(3), .milliseconds(500))
     /// Test hook: stands in for macOS's own permission question.
     var permission: NotificationPermission?
     /// Test hook: when set, receives every accepted notification payload instead of calling `UNUserNotificationCenter`.

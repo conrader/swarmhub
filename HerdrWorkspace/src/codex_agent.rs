@@ -262,7 +262,8 @@ pub(crate) fn apply_codex_rpc_security_configs(
 
 pub(crate) fn mcp_config(path: &str) -> String {
     let [journal, launch_key] = MCP_SESSION_ENV;
-    let env_vars = [journal, launch_key, "SWARMHUB_HELPER_SPOOL"];
+    // By name only, like the others: the main bot decides on Vault requests with its signed Vault session.
+    let env_vars = [journal, launch_key, "SWARMHUB_HELPER_SPOOL", crate::vault::SESSION_ENV];
     format!("mcp_servers.swarmhub={{command={},args=[\"mcp\"],env_vars={}}}", json!(path), json!(env_vars))
 }
 
@@ -831,7 +832,7 @@ mod tests {
     fn mcp_and_subfolder_trust_configs_format_cleanly() {
         assert_eq!(
             super::mcp_config("/opt/bin/swarmhub-herdr"),
-            r#"mcp_servers.swarmhub={command="/opt/bin/swarmhub-herdr",args=["mcp"],env_vars=["SWARMHUB_JOURNAL","SWARMHUB_LAUNCH_KEY","SWARMHUB_HELPER_SPOOL"]}"#
+            r#"mcp_servers.swarmhub={command="/opt/bin/swarmhub-herdr",args=["mcp"],env_vars=["SWARMHUB_JOURNAL","SWARMHUB_LAUNCH_KEY","SWARMHUB_HELPER_SPOOL","SWARMHUB_VAULT_SESSION"]}"#
         );
         let scratch = tempfile::tempdir().unwrap();
         let plain = scratch.path().join("unmanaged");
