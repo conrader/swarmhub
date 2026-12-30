@@ -977,7 +977,11 @@ struct DraftCardView: View {
             )
             if ChannelBrand.detect(channel: draft.channel, from: draft.from, isEmail: false) == .github,
                let github = try? relay.store.herdrClient().github {
-                GitHubChatDraftCard(backend: github, text: draft.body) { card }
+                let bot = target.flatMap(relay.store.actionConversation)?.0
+                GitHubChatDraftCard(
+                    backend: github,
+                    text: GitHubDraftCardText(botName: bot?.name, from: draft.from, to: draft.to, body: draft.body)
+                ) { card }
             } else {
                 card
             }
@@ -988,35 +992,35 @@ struct DraftCardView: View {
 /// A draft for GitHub in a chat. The server's own draft replaces it, because only that one can be approved:
 /// it says where the text goes and carries the digest. Until it is found, the bot's text stays visible.
 private struct GitHubChatDraftCard<Fallback: View>: View {
-    let text: String
+    let text: GitHubDraftCardText
     let fallback: Fallback
     @State private var drafts: GitHubDraftStore
     @State private var matchedID: String?
 
-    init(backend: any GitHubIntegrationsBackend, text: String, @ViewBuilder fallback: () -> Fallback) {
+    init(backend: any GitHubIntegrationsBackend, text: GitHubDraftCardText, @ViewBuilder fallback: () -> Fallback) {
         self.text = text
         self.fallback = fallback()
         _drafts = State(initialValue: GitHubDraftStore(backend: backend))
     }
 
+    private var matched: GitHubDraft? { drafts.drafts.first { $0.id == matchedID } }
+    private var isFinished: Bool { matched?.status.isFinal == true }
+
     var body: some View {
         Group {
-            if let draft = drafts.drafts.first(where: { $0.id == matchedID }) {
+            if let draft = matched {
                 GitHubDraftCard(draft: draft, store: drafts)
             } else {
                 fallback
             }
         }
-        .task {
-            let wanted = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            while !Task.isCancelled {
+        // Started again when the draft is finished, which ends the wait at once: nothing changes it after that.
+        .task(id: isFinished) {
+            while !isFinished, !Task.isCancelled {
                 await drafts.load()
                 // The text changes when the person edits it, so the first match is kept.
-                if matchedID == nil {
-                    matchedID = drafts.drafts.first {
-                        $0.body.trimmingCharacters(in: .whitespacesAndNewlines) == wanted
-                    }?.id
-                }
+                if matchedID == nil { matchedID = text.match(in: drafts.drafts)?.id }
+                if isFinished { return }
                 try? await Task.sleep(for: .seconds(20))
             }
         }

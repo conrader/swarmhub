@@ -71,6 +71,7 @@ public struct GitHubSignInSheet: View {
         .frame(width: 460, height: 420)
         #endif
         .onAppear {
+            model.resetForPresentation()
             if !usesToken, model.phase == .idle { model.start() }
         }
         .onDisappear { model.cancel() }
@@ -78,7 +79,7 @@ public struct GitHubSignInSheet: View {
 
     private var isSignedIn: Bool {
         switch model.phase {
-        case .connected, .needsRepositories: true
+        case .connected, .needsRepositories, .repositoriesPending: true
         case .idle, .starting, .waiting, .failed: false
         }
     }
@@ -96,17 +97,28 @@ public struct GitHubSignInSheet: View {
             waiting(attempt)
         case .needsRepositories:
             status("folder.badge.questionmark", .orange, l10n.tr("Signed in. Now choose which repositories SwarmHub may see on GitHub."))
-            if let installURL {
-                Button {
-                    openURL(installURL)
-                } label: {
-                    Label(l10n.tr("Choose repositories"), systemImage: "arrow.up.right.square")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("integrations.github.chooseRepositories")
-            }
+            chooseRepositories
             waitingRow(l10n.tr("Waiting for your choice on GitHub…"))
+        case .repositoriesPending(let accountID):
+            status("checkmark.circle.fill", .green, l10n.tr("Connected. Finish choosing repositories on GitHub, then tap Check repositories."))
+            chooseRepositories
+            if accountID != nil {
+                Button {
+                    Task { await model.checkRepositories() }
+                } label: {
+                    HStack(spacing: 8) {
+                        if model.isCheckingRepositories { ProgressView().controlSize(.small) }
+                        Text(l10n.tr("Check repositories"))
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.isCheckingRepositories)
+                .accessibilityIdentifier("integrations.github.checkRepositories")
+            }
+            if let problem = model.repositoriesProblem {
+                status("exclamationmark.triangle.fill", .orange, problem)
+            }
         case .failed(let message):
             status("exclamationmark.triangle.fill", .orange, message)
             Button(l10n.tr("Try again")) { model.start() }
@@ -115,6 +127,19 @@ public struct GitHubSignInSheet: View {
             tokenLink
         case .connected:
             EmptyView()
+        }
+    }
+
+    @ViewBuilder private var chooseRepositories: some View {
+        if let installURL {
+            Button {
+                openURL(installURL)
+            } label: {
+                Label(l10n.tr("Choose repositories"), systemImage: "arrow.up.right.square")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("integrations.github.chooseRepositories")
         }
     }
 

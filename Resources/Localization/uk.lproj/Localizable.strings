@@ -714,9 +714,11 @@
 "Approved" = "Схвалено";
 "Asking GitHub for a code…" = "Запит коду в GitHub…";
 "Check on GitHub" = "Перевірте на GitHub";
+"Check repositories" = "Перевірити репозиторії";
 "Choose repositories" = "Вибрати репозиторії";
 "Comment" = "Коментування";
 "Commit %@" = "Коміт %@";
+"Connected. Finish choosing repositories on GitHub, then tap Check repositories." = "Підключено. Завершіть вибір репозиторіїв на GitHub, а потім торкніться «Перевірити репозиторії».";
 "Copy code and open GitHub" = "Скопіювати код і відкрити GitHub";
 "Create issue" = "Створити issue";
 "Create pull request" = "Створити pull request";
@@ -761,6 +763,7 @@
 "Sign in with a code instead" = "Увійти за допомогою коду";
 "Signed in. Now choose which repositories SwarmHub may see on GitHub." = "Вхід виконано. Тепер виберіть на GitHub, які репозиторії може бачити SwarmHub.";
 "Signing in with a code is not set up on this server. Use a token." = "Вхід за кодом не налаштовано на цьому сервері. Скористайтеся токеном.";
+"SwarmHub cannot see any repository yet. Choose them on GitHub, then check again." = "SwarmHub ще не бачить жодного репозиторію. Виберіть їх на GitHub і перевірте ще раз.";
 "Text to post" = "Текст для публікації";
 "The code expired. Start again." = "Термін дії коду минув. Почніть знову.";
 "These rights cover SwarmHub’s GitHub tools. A bot with a shell can still use gh or Git where that computer is signed in." = "Ці права стосуються інструментів GitHub у SwarmHub. Бот із доступом до оболонки все одно може використовувати gh або Git там, де комп’ютер авторизовано.";

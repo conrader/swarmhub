@@ -714,9 +714,11 @@
 "Approved" = "승인됨";
 "Asking GitHub for a code…" = "GitHub에 코드 요청 중…";
 "Check on GitHub" = "GitHub에서 확인";
+"Check repositories" = "저장소 확인";
 "Choose repositories" = "저장소 선택";
 "Comment" = "댓글";
 "Commit %@" = "커밋 %@";
+"Connected. Finish choosing repositories on GitHub, then tap Check repositories." = "연결되었습니다. GitHub에서 저장소 선택을 마친 다음 ‘저장소 확인’을 탭하세요.";
 "Copy code and open GitHub" = "코드 복사 후 GitHub 열기";
 "Create issue" = "이슈 만들기";
 "Create pull request" = "풀 리퀘스트 만들기";
@@ -761,6 +763,7 @@
 "Sign in with a code instead" = "대신 코드로 로그인";
 "Signed in. Now choose which repositories SwarmHub may see on GitHub." = "로그인되었습니다. 이제 GitHub에서 SwarmHub이 볼 수 있는 저장소를 선택하세요.";
 "Signing in with a code is not set up on this server. Use a token." = "이 서버에는 코드 로그인이 설정되어 있지 않습니다. 토큰을 사용하세요.";
+"SwarmHub cannot see any repository yet. Choose them on GitHub, then check again." = "SwarmHub이 아직 볼 수 있는 저장소가 없습니다. GitHub에서 선택한 다음 다시 확인하세요.";
 "Text to post" = "게시할 텍스트";
 "The code expired. Start again." = "코드가 만료되었습니다. 다시 시작하세요.";
 "These rights cover SwarmHub’s GitHub tools. A bot with a shell can still use gh or Git where that computer is signed in." = "이 권한은 SwarmHub의 GitHub 도구에 적용됩니다. 셸을 사용하는 봇은 해당 컴퓨터가 로그인된 곳에서 gh 또는 Git을 계속 사용할 수 있습니다.";

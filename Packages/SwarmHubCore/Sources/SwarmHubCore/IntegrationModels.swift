@@ -592,13 +592,16 @@ public enum MobileBotAccessPlan {
         return (bots.count, granted, bots.count - granted)
     }
 
+    /// Skips bots that have `access` already, and GitHub bots without repositories: a tier alone gives those
+    /// nothing, so they are asked for one by one.
     public static func setAccess(
         _ access: MobileIntegrationAccess,
         for bots: [String],
         in account: MobileIntegrationAccount
     ) -> [MobileBulkGrantUpdate] {
         bots.compactMap { bot in
-            guard account.access(for: bot) != access else { return nil }
+            guard account.access(for: bot) != access,
+                  !account.asksForRepositories(botName: bot, access: access) else { return nil }
             return MobileBulkGrantUpdate(
                 bot: bot,
                 access: access,

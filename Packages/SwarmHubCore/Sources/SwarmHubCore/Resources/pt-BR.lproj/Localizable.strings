@@ -386,9 +386,11 @@
 "Approved" = "Aprovado";
 "Asking GitHub for a code…" = "Pedindo um código ao GitHub…";
 "Check on GitHub" = "Verificar no GitHub";
+"Check repositories" = "Verificar repositórios";
 "Choose repositories" = "Escolher repositórios";
 "Comment" = "Comentar";
 "Commit %@" = "Commit %@";
+"Connected. Finish choosing repositories on GitHub, then tap Check repositories." = "Conectado. Termine de escolher os repositórios no GitHub e depois toque em “Verificar repositórios”.";
 "Copied" = "Copiado";
 "Copy code" = "Copiar código";
 "Copy code and open GitHub" = "Copiar código e abrir o GitHub";
@@ -437,6 +439,7 @@
 "Sign in with a code instead" = "Entrar com um código";
 "Signed in. Now choose which repositories SwarmHub may see on GitHub." = "Login feito. Agora escolha no GitHub quais repositórios o SwarmHub pode ver.";
 "Signing in with a code is not set up on this server. Use a token." = "O login com código não está configurado neste servidor. Use um token.";
+"SwarmHub cannot see any repository yet. Choose them on GitHub, then check again." = "O SwarmHub ainda não consegue ver nenhum repositório. Escolha-os no GitHub e verifique novamente.";
 "Text to post" = "Texto a publicar";
 "The code expired. Start again." = "O código expirou. Comece de novo.";
 "These rights cover SwarmHub’s GitHub tools. A bot with a shell can still use gh or Git where that computer is signed in." = "Estes direitos cobrem as ferramentas do GitHub no SwarmHub. Um bot com shell ainda pode usar gh ou Git onde esse computador estiver conectado.";

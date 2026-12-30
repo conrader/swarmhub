@@ -64,7 +64,7 @@ public struct GitHubDraftCard: View {
             } else {
                 Text(draft.body).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
-            if let problem = store.errors[draft.id] ?? draft.error, !problem.isEmpty {
+            if let problem = store.problem(with: draft) {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
             }
             if draft.status == .unknown {
@@ -86,9 +86,12 @@ public struct GitHubDraftCard: View {
 
     private var actions: some View {
         HStack(spacing: 10) {
-            Button(l10n.tr("Reject"), role: .destructive) { Task { await store.reject(draft) } }
-                .buttonStyle(.bordered)
-                .accessibilityIdentifier("github.draft.reject.\(draft.id)")
+            // Nothing is left to refuse when the outcome is unknown: the person looked and puts it aside.
+            Button(l10n.tr(draft.status == .unknown ? "Dismiss" : "Reject"), role: .destructive) {
+                Task { await store.reject(draft) }
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("github.draft.reject.\(draft.id)")
             if draft.canApprove {
                 Button(l10n.tr(draft.action.approveKey)) {
                     let shown = text

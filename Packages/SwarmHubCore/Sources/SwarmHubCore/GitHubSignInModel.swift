@@ -13,6 +13,8 @@ public final class GitHubSignInModel {
         case waiting(GitHubDeviceAttempt)
         /// Signed in, but the app may not see any repository yet.
         case needsRepositories(GitHubDeviceAttempt)
+        /// Signed in, and the server stopped watching for repositories. The person asks again when they chose some.
+        case repositoriesPending(accountID: String?)
         case connected
         case failed(String)
     }
@@ -20,6 +22,8 @@ public final class GitHubSignInModel {
     public private(set) var phase: Phase = .idle
     public private(set) var isSavingToken = false
     public private(set) var tokenError: String?
+    public private(set) var isCheckingRepositories = false
+    public private(set) var repositoriesProblem: String?
 
     private let backend: any GitHubIntegrationsBackend
     private let pollDelay: Duration?
@@ -28,6 +32,8 @@ public final class GitHubSignInModel {
     private static let toleratedFailures = 12
     private(set) var task: Task<Void, Never>?
     private var pendingAttemptID: String?
+    /// Changes with every cancel and start. An answer that belongs to an earlier number changes nothing here.
+    private var runID: UInt64 = 0
 
     /// `onChanged` runs after the server saved an account. `pollDelay` overrides GitHub's own pace in tests.
     public init(
@@ -44,11 +50,22 @@ public final class GitHubSignInModel {
     public func start(label: String = "") {
         cancel()
         phase = .starting
-        task = Task { [weak self] in await self?.run(label: label) }
+        let runID = runID
+        task = Task { [weak self] in await self?.run(label: label, runID: runID) }
     }
 
-    /// Stops waiting. A code nobody used yet is dropped on the server too; a saved account stays.
+    /// Called when the sign-in opens. What an earlier one ended with is dropped; one under way goes on.
+    public func resetForPresentation() {
+        switch phase {
+        case .starting, .waiting, .needsRepositories: break
+        case .idle, .repositoriesPending, .connected, .failed: cancel()
+        }
+    }
+
+    /// Stops waiting, also for a token or a check under way. A code nobody used yet is dropped on the server too;
+    /// a saved account stays.
     public func cancel() {
+        runID &+= 1
         task?.cancel()
         task = nil
         if let id = pendingAttemptID {
@@ -57,20 +74,30 @@ public final class GitHubSignInModel {
         }
         pendingAttemptID = nil
         phase = .idle
+        isSavingToken = false
         tokenError = nil
+        isCheckingRepositories = false
+        repositoriesProblem = nil
     }
 
-    /// Returns whether the server accepted and saved the token.
+    /// Returns whether the server saved the token, and false when `cancel()` ran meanwhile.
     public func connect(token: String, label: String? = nil, accountID: String? = nil) async -> Bool {
         let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isSavingToken, !token.isEmpty else { return false }
+        let runID = runID
         isSavingToken = true
         tokenError = nil
-        defer { isSavingToken = false }
         do {
             _ = try await backend.connectGitHubPAT(token: token, label: label, accountID: accountID)
         } catch {
+            guard self.runID == runID else { return false }
+            isSavingToken = false
             tokenError = IntegrationsViewModel.userFacingError(error)
+            return false
+        }
+        guard self.runID == runID else {
+            // Nobody waits for it here, but the account is saved and belongs in the list.
+            await onChanged()
             return false
         }
         cancel()
@@ -79,10 +106,37 @@ public final class GitHubSignInModel {
         return true
     }
 
-    private func run(label: String) async {
+    /// Asks once whether repositories were chosen, after the server stopped watching for it.
+    public func checkRepositories() async {
+        guard case .repositoriesPending(let accountID?) = phase, !isCheckingRepositories else { return }
+        let runID = runID
+        isCheckingRepositories = true
+        repositoriesProblem = nil
+        let ready: Bool
+        do {
+            ready = try await backend.checkGitHubRepositories(accountID: accountID)
+        } catch {
+            guard self.runID == runID else { return }
+            isCheckingRepositories = false
+            repositoriesProblem = IntegrationsViewModel.userFacingError(error)
+            return
+        }
+        guard self.runID == runID else { return }
+        isCheckingRepositories = false
+        if ready {
+            phase = .connected
+            await onChanged()
+        } else {
+            repositoriesProblem = SwarmHubL10n.tr("SwarmHub cannot see any repository yet. Choose them on GitHub, then check again.")
+        }
+    }
+
+    private func isCurrent(_ runID: UInt64) -> Bool { !Task.isCancelled && self.runID == runID }
+
+    private func run(label: String, runID: UInt64) async {
         do {
             var attempt = try await backend.startGitHubDevice(label: label)
-            guard !Task.isCancelled else { return drop(attempt) }
+            guard isCurrent(runID) else { return drop(attempt) }
             var failures = 0
             var reportedAccount = false
             while true {
@@ -111,24 +165,28 @@ public final class GitHubSignInModel {
                     return
                 }
                 try await Task.sleep(for: pollDelay ?? attempt.pollDelay)
+                guard isCurrent(runID) else { return }
                 do {
-                    attempt = try await backend.pollGitHubDevice(attemptID: attempt.attemptID)
+                    let polled = try await backend.pollGitHubDevice(attemptID: attempt.attemptID)
+                    guard isCurrent(runID) else { return }
+                    attempt = polled
                     failures = 0
                 } catch {
+                    guard isCurrent(runID) else { return }
                     failures += 1
                     if IntegrationsViewModel.isNotFoundError(error) {
                         pendingAttemptID = nil
                         // The account is saved already when only the repositories were missing.
-                        if reportedAccount { return }
-                        phase = .failed(SwarmHubL10n.tr("The code expired. Start again."))
+                        phase = reportedAccount
+                            ? .repositoriesPending(accountID: attempt.accountID)
+                            : .failed(SwarmHubL10n.tr("The code expired. Start again."))
                         return
                     }
                     if failures >= Self.toleratedFailures { throw error }
                 }
-                guard !Task.isCancelled else { return }
             }
         } catch {
-            guard !Task.isCancelled else { return }
+            guard isCurrent(runID) else { return }
             phase = .failed(IntegrationsViewModel.userFacingError(error))
         }
     }

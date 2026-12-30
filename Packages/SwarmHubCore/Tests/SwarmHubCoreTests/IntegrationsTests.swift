@@ -352,7 +352,8 @@ struct IntegrationsTextTests {
         keys.formUnion(["comment", "review_reply", "review_comment", "issue_create", "pr_create", "unsupported"]
             .compactMap(GitHubDraftAction.init(rawValue:)).flatMap { [$0.labelKey, $0.approveKey] })
         keys.formUnion([GitHubDraftStatus.pending, .approved, .sending, .sent, .rejected, .failed, .unknown].map(\.labelKey))
-        keys.formUnion(["Copied", "Copy code", "Private", "Public", "Replace token", "Reconnect", "Choose repositories"])
+        keys.formUnion(["Copied", "Copy code", "Private", "Public", "Replace token", "Reconnect", "Choose repositories",
+                          "Reject", "Dismiss"])
         #expect(keys.count > 100)
         for key in keys {
             #expect(english.localizedString(forKey: key, value: "\u{1}", table: nil) != "\u{1}", "Missing text: \(key)")

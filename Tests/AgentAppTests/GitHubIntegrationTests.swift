@@ -20,7 +20,7 @@ import Testing
 
     @Test(arguments: ["connected", "needs_install", "needs_reconnect"])
     func loadsAccountsWithTheirRepositories(_ status: String) async throws {
-        let reply = listing(status: status)
+        let reply = try JSONSerialization.data(withJSONObject: listing(status: status))
         let fixture = MockHTTPProtocol.serve { _ in (200, reply) }
         let client = HerdrClient(baseURL: URL(string: "https://\(fixture.host)")!, token: "fixture", session: fixture.session)
         let listing = try await client.integrationAccounts(.github)

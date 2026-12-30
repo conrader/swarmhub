@@ -714,9 +714,11 @@
 "Approved" = "已批准";
 "Asking GitHub for a code…" = "正在向 GitHub 请求代码…";
 "Check on GitHub" = "在 GitHub 上查看";
+"Check repositories" = "检查仓库";
 "Choose repositories" = "选择仓库";
 "Comment" = "评论";
 "Commit %@" = "提交 %@";
+"Connected. Finish choosing repositories on GitHub, then tap Check repositories." = "已连接。请在 GitHub 上完成仓库选择，然后轻点“检查仓库”。";
 "Copy code and open GitHub" = "复制代码并打开 GitHub";
 "Create issue" = "创建议题";
 "Create pull request" = "创建拉取请求";
@@ -761,6 +763,7 @@
 "Sign in with a code instead" = "改用代码登录";
 "Signed in. Now choose which repositories SwarmHub may see on GitHub." = "已登录。现在请在 GitHub 上选择 SwarmHub 可以查看的仓库。";
 "Signing in with a code is not set up on this server. Use a token." = "此服务器未设置代码登录。请使用令牌。";
+"SwarmHub cannot see any repository yet. Choose them on GitHub, then check again." = "SwarmHub 还看不到任何仓库。请在 GitHub 上选择仓库，然后再次检查。";
 "Text to post" = "要发布的文本";
 "The code expired. Start again." = "代码已过期。请重新开始。";
 "These rights cover SwarmHub’s GitHub tools. A bot with a shell can still use gh or Git where that computer is signed in." = "这些权限仅适用于 SwarmHub 的 GitHub 工具。拥有 shell 的机器人仍可在已登录的电脑上使用 gh 或 Git。";

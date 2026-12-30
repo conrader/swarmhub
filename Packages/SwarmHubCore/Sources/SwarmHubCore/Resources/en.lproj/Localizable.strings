@@ -386,9 +386,11 @@
 "Approved" = "Approved";
 "Asking GitHub for a code…" = "Asking GitHub for a code…";
 "Check on GitHub" = "Check on GitHub";
+"Check repositories" = "Check repositories";
 "Choose repositories" = "Choose repositories";
 "Comment" = "Comment";
 "Commit %@" = "Commit %@";
+"Connected. Finish choosing repositories on GitHub, then tap Check repositories." = "Connected. Finish choosing repositories on GitHub, then tap Check repositories.";
 "Copied" = "Copied";
 "Copy code" = "Copy code";
 "Copy code and open GitHub" = "Copy code and open GitHub";
@@ -437,6 +439,7 @@
 "Sign in with a code instead" = "Sign in with a code instead";
 "Signed in. Now choose which repositories SwarmHub may see on GitHub." = "Signed in. Now choose which repositories SwarmHub may see on GitHub.";
 "Signing in with a code is not set up on this server. Use a token." = "Signing in with a code is not set up on this server. Use a token.";
+"SwarmHub cannot see any repository yet. Choose them on GitHub, then check again." = "SwarmHub cannot see any repository yet. Choose them on GitHub, then check again.";
 "Text to post" = "Text to post";
 "The code expired. Start again." = "The code expired. Start again.";
 "These rights cover SwarmHub’s GitHub tools. A bot with a shell can still use gh or Git where that computer is signed in." = "These rights cover SwarmHub’s GitHub tools. A bot with a shell can still use gh or Git where that computer is signed in.";

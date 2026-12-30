@@ -8,6 +8,8 @@ public protocol GitHubIntegrationsBackend: Sendable {
     func cancelGitHubDevice(attemptID: String) async throws
     /// Returns the login of the connected account. The token itself is never sent back.
     func connectGitHubPAT(token: String, label: String?, accountID: String?) async throws -> String
+    /// Asks GitHub again and saves the account's state. Returns whether the account may use any repository now.
+    func checkGitHubRepositories(accountID: String) async throws -> Bool
     func listGitHubRepos(accountID: String) async throws -> GitHubRepoListing
     /// `repos` nil keeps the list that is saved.
     func setGitHubGrant(
@@ -84,6 +86,16 @@ extension SwarmHubIntegrationsClient: GitHubIntegrationsBackend {
 
     private struct AccountReply: Decodable { let login: String }
 
+    private struct CheckReply: Decodable {
+        let ok: Bool?
+        let status: String?
+        let lastError: String?
+        enum CodingKeys: String, CodingKey {
+            case ok, status
+            case lastError = "last_error"
+        }
+    }
+
     private func gitHubPath(account id: String, _ suffix: String = "") throws -> String {
         let id = try Self.validatedAccountID(id)
         return "\(Self.gitHubRoot)/accounts/\(id)\(suffix)"
@@ -129,6 +141,15 @@ extension SwarmHubIntegrationsClient: GitHubIntegrationsBackend {
             body: GitHubRequestBody.token(token, label: label, accountID: accountID), timeout: 30
         )
         return reply.login
+    }
+
+    public func checkGitHubRepositories(accountID: String) async throws -> Bool {
+        let reply: CheckReply = try await gitHubReply(.post, gitHubPath(account: accountID, "/test"), timeout: 30)
+        guard reply.ok == true else {
+            let reason = reply.lastError.flatMap { $0.isEmpty ? nil : $0 }
+            throw IntegrationsAPIError.serverError(reason ?? SwarmHubL10n.tr("Connection test failed"))
+        }
+        return reply.status == "connected"
     }
 
     public func listGitHubRepos(accountID: String) async throws -> GitHubRepoListing {

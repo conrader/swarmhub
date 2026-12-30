@@ -243,6 +243,9 @@ public enum GitHubDraftStatus: String, Sendable {
 
     /// The server is still working on it.
     public var isInFlight: Bool { self == .approved || self == .sending }
+
+    /// Nothing changes this draft any more.
+    public var isFinal: Bool { self == .sent || self == .rejected || self == .failed }
 }
 
 /// Something a bot wants to post on GitHub. Nothing is posted before a person approves it.
@@ -281,7 +284,8 @@ public struct GitHubDraft: Decodable, Equatable, Identifiable, Sendable {
         botName = try values.decodeIfPresent(String.self, forKey: .botName) ?? ""
         repoID = try values.decodeIfPresent(Int64.self, forKey: .repoID) ?? 0
         repoFullName = try values.decode(String.self, forKey: .repoFullName)
-        repoPrivate = try values.decodeIfPresent(Bool.self, forKey: .repoPrivate) ?? true
+        // Never call a repository private without knowing it: the person decides by who can read the post.
+        repoPrivate = try values.decodeIfPresent(Bool.self, forKey: .repoPrivate) ?? false
         action = try GitHubDraftAction(rawValue: values.decode(String.self, forKey: .action)) ?? .unsupported
         number = try values.decodeIfPresent(Int64.self, forKey: .number)
         replyTo = try values.decodeIfPresent(Int64.self, forKey: .replyTo)
@@ -321,7 +325,8 @@ public struct GitHubDraft: Decodable, Equatable, Identifiable, Sendable {
     }
 
     public var canApprove: Bool { status == .pending && action != .unsupported }
-    public var canReject: Bool { status == .pending }
+    /// The server also takes this for an unknown outcome, once the person looked on GitHub.
+    public var canReject: Bool { status == .pending || status == .unknown }
     public var postedURL: URL? { GitHubLink.validated(providerURL) }
     public var shortHeadSHA: String? { expectedHeadSHA.map { String($0.prefix(7)) } }
 
@@ -334,6 +339,69 @@ public struct GitHubDraft: Decodable, Equatable, Identifiable, Sendable {
 
 public struct GitHubDraftListing: Decodable, Sendable {
     public let drafts: [GitHubDraft]
+}
+
+/// What a GitHub draft card in a chat says, to find the server's draft behind it. The server writes
+/// `from: Posts as @login` and `to: owner/repo (private), comment on #12 "Title"`.
+/// A part that is missing or worded differently excludes nothing.
+public struct GitHubDraftCardText: Equatable, Sendable {
+    let botName: String?
+    let login: String?
+    let repoFullName: String?
+    /// What follows the repository, only in the server's wording: `comment on #12 "Title"`.
+    let target: String?
+    let body: String
+
+    public init(botName: String?, from: String?, to: String?, body: String) {
+        self.botName = botName.flatMap { $0.isEmpty ? nil : $0 }
+        self.body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sender = "Posts as @"
+        login = from.flatMap { $0.hasPrefix(sender) && $0.count > sender.count ? String($0.dropFirst(sender.count)) : nil }
+        let to = to ?? ""
+        let repo = to.prefix { !$0.isWhitespace && $0 != "," && $0 != "#" }
+        let parts = repo.split(separator: "/", omittingEmptySubsequences: false)
+        repoFullName = parts.count == 2 && parts.allSatisfy { !$0.isEmpty } ? String(repo) : nil
+        let rest = to.range(of: "), ").map { String(to[$0.upperBound...]) }
+        target = rest.flatMap { rest in Self.openings.contains { rest.hasPrefix($0) } ? rest : nil }
+    }
+
+    private static let openings = [
+        "comment on #", "reply to review comment ", "review comment on PR #", "new issue \"", "new pull request \"",
+    ]
+
+    /// How the server starts the target of this draft. Nil for an action newer than this app.
+    private static func opening(of draft: GitHubDraft) -> String? {
+        let number = draft.number ?? 0
+        let title = draft.title ?? ""
+        return switch draft.action {
+        case .comment: "comment on #\(number) \""
+        case .reviewReply: "reply to review comment \(draft.replyTo ?? 0) on PR #\(number) \""
+        case .reviewComment: "review comment on PR #\(number) \""
+        case .issueCreate: "new issue \"\(title)\""
+        case .prCreate: "new pull request \"\(title)\""
+        case .unsupported: nil
+        }
+    }
+
+    private func describes(_ draft: GitHubDraft) -> Bool {
+        func same(_ said: String?, _ actual: String) -> Bool {
+            said.map { $0.caseInsensitiveCompare(actual) == .orderedSame } ?? true
+        }
+        guard draft.body.trimmingCharacters(in: .whitespacesAndNewlines) == body,
+              same(botName, draft.botName), same(repoFullName, draft.repoFullName), same(login, draft.accountLogin)
+        else { return false }
+        guard let target, let opening = Self.opening(of: draft) else { return true }
+        return target.hasPrefix(opening)
+    }
+
+    /// The draft this card is about. One that is still open comes before a finished one with the same text,
+    /// and then the newest.
+    public func match(in drafts: [GitHubDraft]) -> GitHubDraft? {
+        drafts.filter(describes).max { lhs, rhs in
+            if lhs.status.isFinal != rhs.status.isFinal { return lhs.status.isFinal }
+            return lhs.createdMs < rhs.createdMs
+        }
+    }
 }
 
 /// What is ticked in the repository picker. Saved repositories stay ticked and visible even when GitHub
