@@ -2312,6 +2312,8 @@ mod tests {
                         terminal
                     }
                     "terminal.get" => helper.clone().unwrap(),
+                    // A stop reads the screen first, for what the helper leaves behind.
+                    "terminal.read" => json!({"text":"> ","complete":true}),
                     "terminal.kill" => {
                         assert_eq!(req["params"]["terminal"], "t2");
                         let mut terminal = helper.take().unwrap();

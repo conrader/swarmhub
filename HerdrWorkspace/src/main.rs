@@ -5089,7 +5089,8 @@ fn hold_for_window(
 }
 
 /// Types a follow-up into a helper, or holds it while its message box is not seen or older ones still wait.
-/// Says why it was held (`desk::HOLDS`), `None` when it was typed.
+/// One to a structured session in the middle of a turn waits for the end of that turn (`desk::deliver_person`).
+/// Says why it was held (`desk::HOLDS` or `desk::TURN_WAIT`), `None` when it was typed.
 pub(crate) async fn deliver_or_hold(
     w: &Workspace,
     core_id: &str,
@@ -5103,6 +5104,10 @@ pub(crate) async fn deliver_or_hold(
     });
     if queued {
         return hold_for_window(w, core_id, agent, record, &prompt, None).map(Some).ok_or(Failure::Uncertain);
+    }
+    if dispatch::structured::mid_turn(&w.history, agent) {
+        hold_for_window(w, core_id, agent, record, &prompt, None).ok_or(Failure::Uncertain)?;
+        return Ok(Some(bots::desk::TURN_WAIT));
     }
     let outcome = deliver_task(w.clone(), agent.clone(), record, prompt.clone()).await;
     if let Some(window) = held_by_window(&outcome)

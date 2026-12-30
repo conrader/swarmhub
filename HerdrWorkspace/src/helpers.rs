@@ -614,6 +614,7 @@ fn with_unlisted(
                          UNION ALL
                          SELECT max(id) FROM journal
                          WHERE core_id=j.core_id AND address=s.address AND created_ms=s.created_ms AND kind='task'
+                           AND state!='not_sent'
                      )
                  ), j.id)
                  AND r.boundary>=coalesce((
@@ -622,6 +623,7 @@ fn with_unlisted(
                          UNION ALL
                          SELECT max(id) FROM journal
                          WHERE core_id=j.core_id AND address=s.address AND created_ms=s.created_ms AND kind='task'
+                           AND state!='not_sent'
                      )
                  ), j.id)
            )",
@@ -836,6 +838,15 @@ async fn collect_salvage(
     };
     let saved = salvage::saved_files(&w.history, key, task).unwrap_or_default();
     (draft, screen, saved, edited)
+}
+
+/// What a helper that is stopped on request did so far, with the task it works on. Saved as its answer, it tells the
+/// agent that asked for it, and the main bot, that the helper was stopped and did not end by itself.
+async fn stopped_output(w: &Workspace, core_id: &str, terminal: &Terminal, helper: &View) -> Option<(i64, String)> {
+    let task = record::working_on(&w.history, core_id, helper).ok()?;
+    let (draft, screen, saved, edited) = collect_salvage(w, terminal, helper.launch_key(), task).await;
+    // A helper's screen and draft may show a token it used; the saved answer never keeps it.
+    Some((task, crate::secret_mask::mask(&salvage::request_text(draft.as_deref(), screen.as_deref(), &saved, &edited))))
 }
 
 /// A helper about to be stopped for going `seconds` without an answer to `task`: what it did so far becomes its
@@ -1300,6 +1311,9 @@ async fn manage(
                     if helper.hard() { hard } else { others }
                 },
             );
+            if helper.live() && screen.as_ref().is_some_and(|(_, text)| text.trim().is_empty()) {
+                text.push_str(&no_screen_text(w.drafts.preview(&helper.launch_key).ok().as_ref()));
+            }
             // An ended helper's worktree that is still there (`worktree`): plain metadata, no git.
             if !helper.live()
                 && let Some(left) = db
@@ -1363,8 +1377,15 @@ async fn manage(
                 });
             }
             let terminal = terminal_of(agents, &helper)?;
+            // Read while the session is there: its draft and its screen end with it.
+            let last_output = if helper.answered { None } else { stopped_output(w, &core_id, &terminal, &helper).await };
             check_fast_desk_waiting(w, pending)?;
             w.end_agent(&terminal).await.map_err(explain)?;
+            if let Some((task, text)) = last_output
+                && let Err(error) = salvage::save(&w.history, helper.launch_key(), task, &text)
+            {
+                eprintln!("Could not save a stopped helper's last output: {error:?}");
+            }
             let _ = tmp::remove_for_key_async(w.history.file().to_path_buf(), helper.launch_key().to_owned()).await;
             if !helper.answered
                 && let Ok(db) = w.history.db()
@@ -1385,10 +1406,34 @@ async fn manage(
     }
 }
 
+/// What `helper read --lines` says about a running helper with an empty screen. A structured session draws none, also
+/// while it works, so its newest steps stand in for it.
+fn no_screen_text(preview: Option<&crate::live_reply::Preview>) -> String {
+    const CALLS: usize = 8;
+    let mut text =
+        "(empty: a structured session draws no screen, also while it works, so this is no sign that it is stuck)".to_owned();
+    let calls: Vec<String> = preview
+        .map(|preview| preview.tools.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(crate::tool_activity::Call::label)
+        .collect();
+    if !calls.is_empty() {
+        text.push_str(&format!("\nIts newest steps: {}", calls[calls.len().saturating_sub(CALLS)..].join(", ")));
+    }
+    if let Some(draft) = preview.and_then(|preview| preview.draft.as_ref()) {
+        text.push_str(&format!("\nIt is writing: {}", one_line(&draft.text, 300)));
+    }
+    crate::secret_mask::mask(&text)
+}
+
 /// What the sender of a held follow-up reads. Only a window that was seen is called one.
 fn held_text(name: &str, address: &str, why: &str) -> String {
-    use crate::bots::desk::{BLOCKED_WINDOW_WAIT, SCREEN_WAIT};
+    use crate::bots::desk::{BLOCKED_WINDOW_WAIT, SCREEN_WAIT, TURN_WAIT};
     match why {
+        TURN_WAIT => format!(
+            "Held for {name}: it is working on its task and takes no message during a turn. This one is delivered by itself when the running turn ends. Do not send it again, and do not stop {name} for it."
+        ),
         BLOCKED_WINDOW_WAIT => format!(
             "Held for {name}, not typed: a window or prompt is open in its terminal ({address}). It is typed by itself, in order, when the message box is back. Do not send it again."
         ),
@@ -4203,12 +4248,25 @@ mod tests {
 
     #[test]
     fn a_held_follow_up_names_a_window_only_when_one_was_seen() {
-        use crate::bots::desk::{BLOCKED_WINDOW_WAIT, QUEUE_WAIT, SCREEN_WAIT};
+        use crate::bots::desk::{BLOCKED_WINDOW_WAIT, QUEUE_WAIT, SCREEN_WAIT, TURN_WAIT};
         assert!(held_text("sub", "t9", BLOCKED_WINDOW_WAIT).contains("a window or prompt is open in its terminal (t9)"));
-        for why in [SCREEN_WAIT, QUEUE_WAIT] {
+        for why in [SCREEN_WAIT, QUEUE_WAIT, TURN_WAIT] {
             let text = held_text("sub", "t9", why);
-            assert!(!text.contains("is open") && text.contains("Do not send it again."), "{text}");
+            assert!(!text.contains("is open") && text.contains("Do not send it again"), "{text}");
         }
+        assert!(held_text("sub", "t9", TURN_WAIT).contains("delivered by itself when the running turn ends"));
+    }
+
+    #[test]
+    fn an_empty_screen_of_a_structured_session_is_no_sign_that_it_is_stuck() {
+        let bare = no_screen_text(None);
+        assert!(bare.contains("no sign that it is stuck") && !bare.contains("It is writing"), "{bare}");
+        let preview = crate::live_reply::Preview {
+            draft: Some(crate::live_reply::Draft { id: "d".into(), text: "Rendering\nframe 150".into() }),
+            ..Default::default()
+        };
+        let text = no_screen_text(Some(&preview));
+        assert!(text.ends_with("\nIt is writing: Rendering frame 150"), "{text}");
     }
 
     #[test]

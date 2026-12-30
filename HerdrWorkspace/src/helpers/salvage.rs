@@ -59,6 +59,18 @@ pub(crate) fn closed_text(
     text
 }
 
+/// The answer saved for a helper that was stopped on request before it gave a final answer.
+pub(crate) fn request_text(
+    draft: Option<&str>,
+    screen: Option<&str>,
+    saved: &[String],
+    edited: &[String],
+) -> String {
+    let mut text = "Stopped on request before a final answer — last output:\n\n".to_owned();
+    append_body(&mut text, draft, screen, saved, edited);
+    text
+}
+
 /// The answer saved for a helper stopped for exceeding its call, context, or polling budget.
 pub(crate) fn budget_text(
     reason: &str,
@@ -297,6 +309,18 @@ mod tests {
             .unwrap();
         assert_eq!(saved.0, SOURCE_CLOSED);
         assert!(saved.1.contains("reason: exited, exit code: 1") && saved.1.contains("segfault"));
+    }
+
+    #[test]
+    fn a_stop_on_request_is_named_as_one() {
+        assert_eq!(
+            request_text(Some(" Read 3 of 9 files. "), None, &["PLAN.md".into()], &[]),
+            "Stopped on request before a final answer — last output:\n\nRead 3 of 9 files.\n\nFiles it saved: PLAN.md"
+        );
+        assert_eq!(
+            request_text(None, None, &[], &[]),
+            "Stopped on request before a final answer — last output:\n\nNothing it wrote could be read."
+        );
     }
 
     #[test]
