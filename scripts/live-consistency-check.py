@@ -3,7 +3,8 @@
 
 Checks:
   1. GET /api/update returns HTTP 200 within the latency budget (<500ms default).
-  2. GET /api/metrics/live-anomalies returns HTTP 200 with zero active critical anomalies.
+  2. GET /api/metrics/live-anomalies returns HTTP 200 with a completed sweep
+     (last_sweep_ms != null) and zero active critical anomalies.
   3. GET /api/integrations/github/accounts returns HTTP 200.
 
 Exits 0 if all checks pass, 1 if any check fails or any critical anomaly is active,
@@ -49,7 +50,10 @@ def http_get_json(
             status = resp.status
     except urllib.error.HTTPError as err:
         elapsed_ms = (time.monotonic() - started) * 1000.0
-        snippet = err.read(512).decode("utf-8", errors="replace").strip()
+        try:
+            snippet = err.read(512).decode("utf-8", errors="replace").strip()
+        finally:
+            err.close()
         return err.code, elapsed_ms, None, f"HTTP {err.code}: {snippet or err.reason}"
     except Exception as err:  # noqa: BLE001
         elapsed_ms = (time.monotonic() - started) * 1000.0
@@ -95,21 +99,30 @@ def run_checks(
         }
     )
 
-    # 2. GET /api/metrics/live-anomalies (200 + zero active critical anomalies)
+    # 2. GET /api/metrics/live-anomalies (200 + completed sweep + zero active critical anomalies)
     anomalies_path = "/api/metrics/live-anomalies" + ("?refresh=1" if refresh_anomalies else "")
     status, elapsed_ms, payload, error = http_get_json(
         opener, f"{base}{anomalies_path}", token, timeout
     )
     active_critical = 0
     active_warn = 0
+    last_sweep_ms: int | None = None
     active_items: list[dict[str, Any]] = []
     if error is None and status == 200 and isinstance(payload, dict):
         active_raw = payload.get("active")
         counts = payload.get("counts")
+        raw_last_sweep_ms = payload.get("last_sweep_ms")
         if not isinstance(active_raw, list) or not isinstance(counts, dict):
             anomalies_ok = False
             detail = "unexpected live-anomalies payload shape"
+        elif raw_last_sweep_ms is None:
+            anomalies_ok = False
+            detail = "watchdog has not completed a sweep (last_sweep_ms is null)"
+        elif isinstance(raw_last_sweep_ms, bool) or not isinstance(raw_last_sweep_ms, int):
+            anomalies_ok = False
+            detail = "unexpected last_sweep_ms value in live-anomalies payload"
         else:
+            last_sweep_ms = raw_last_sweep_ms
             active_items = [item for item in active_raw if isinstance(item, dict)]
             critical_items = [
                 item for item in active_items if item.get("severity") == "critical"
@@ -145,6 +158,7 @@ def run_checks(
             "passed": anomalies_ok,
             "status": status,
             "latency_ms": round(elapsed_ms, 2),
+            "last_sweep_ms": last_sweep_ms,
             "active_critical": active_critical,
             "active_warn": active_warn,
             "active": active_items,

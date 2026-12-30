@@ -7,12 +7,13 @@
 //! 1. `wal_bloat`: `<journal>-wal` exceeds 80 MiB (WAL checkpoint regressions).
 //! 2. `spool_backlog`: `claude-reply-spool/` contains `.json` files older than 60s.
 //! 3. `stuck_user_turn`: recent user message (`task_origin='user'`, `state='sent'`, last 2h)
-//!    still in `task_status.state='working'` for >90s with no `session_active_task` row and
-//!    no reply in `journal_reply_links` or `task_reply_receipts`.
+//!    whose wait age from `journal.at_ms` exceeds 90s while `task_status.state = 'working'`
+//!    with no active session task (`session_active_task`) and no reply in
+//!    `journal_reply_links` or `task_reply_receipts`.
 //! 4. `stale_active_logical`: `structured_launches.active_logical IS NOT NULL` while
 //!    `session_active_task` is empty for that launch and a `person_pending` row has waited >60s.
 //! 5. `long_person_wait`: `person_pending` row waiting >120s while no active task is running
-//!    for that bot/session.
+//!    for that bot's own launch/session (ignoring child helper sessions).
 //!
 //! Findings are kept in a bounded in-memory ring buffer (default 200 events), deduplicated in
 //! place per `(kind, key)` while active, and exposed read-only at `GET /api/metrics/live-anomalies`
@@ -25,11 +26,13 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Query, State},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     fs,
@@ -111,6 +114,8 @@ const STALE_ACTIVE_LOGICAL_SQL: &str = "SELECT sl.launch_key,
 
 /// Drives from `person_pending` (`person_pending_waiting` partial index) with PK lookup on `bots`
 /// and a tiny `session_active_task` check joined into `journal` only by unique `launch_key`.
+/// Matches only the bot's own launch (`b.noted_launch`), non-helper `b.agent_name` launch, or exact
+/// `(core_id, address, created_ms)` session so active child helpers do not suppress `long_person_wait`.
 const LONG_PERSON_WAIT_SQL: &str = "SELECT p.id, p.bot, p.task, p.created_at_ms
     FROM person_pending p
     LEFT JOIN bots b ON b.id = p.bot AND b.removed_ms IS NULL
@@ -122,7 +127,12 @@ const LONG_PERSON_WAIT_SQL: &str = "SELECT p.id, p.bot, p.task, p.created_at_ms
           FROM session_active_task sat
           LEFT JOIN journal l ON l.launch_key = sat.launch_key
           WHERE (b.noted_launch IS NOT NULL AND sat.launch_key = b.noted_launch)
-             OR (p.bot IS NOT NULL AND (l.parent_bot_id = p.bot OR (b.agent_name IS NOT NULL AND l.agent = b.agent_name)))
+             OR (
+                 p.bot IS NOT NULL
+                 AND b.agent_name IS NOT NULL
+                 AND l.agent = b.agent_name
+                 AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = l.id)
+             )
              OR (p.address != '' AND l.core_id = p.core_id AND l.address = p.address AND l.created_ms = p.created_ms)
       )
     ORDER BY p.created_at_ms ASC
@@ -517,7 +527,7 @@ fn check_stuck_user_turn(
             severity: Severity::Critical,
             subject: format!("bot:{bot_id} task:{task_id}"),
             detail: format!(
-                "User task #{task_id}{launch_note} has task_status='working' for {age_secs}s with no session_active_task and no reply"
+                "User task #{task_id}{launch_note} waited {age_secs}s since journal.at_ms with task_status='working', no session_active_task, and no reply"
             ),
         });
     }
@@ -621,12 +631,13 @@ pub(crate) fn start_serving(history: History) {
         loop {
             tick.tick().await;
             let h = history.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(err) = h.bots_cache().live_watchdog().sweep(&h) {
-                    eprintln!("Live watchdog sweep failed: {err}");
-                }
-            })
-            .await;
+            match tokio::task::spawn_blocking(move || h.bots_cache().live_watchdog().sweep(&h))
+                .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => eprintln!("Live watchdog sweep failed: {err}"),
+                Err(err) => eprintln!("Live watchdog sweep task failed: {err}"),
+            }
         }
     });
 }
@@ -644,17 +655,36 @@ pub(crate) fn routes() -> Router<Workspace> {
     Router::new().route("/api/metrics/live-anomalies", get(live_anomalies))
 }
 
+fn sweep_failed_response(detail: impl Into<String>) -> Response {
+    let error = detail.into();
+    eprintln!("Live watchdog sweep failed: {error}");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "kind": "watchdog_sweep_failed",
+            "error": error,
+        })),
+    )
+        .into_response()
+}
+
 async fn live_anomalies(
     State(w): State<Workspace>,
     Query(query): Query<LiveAnomaliesQuery>,
 ) -> Response {
-    let watchdog = w.history.bots_cache().live_watchdog();
-    if !watchdog.has_swept() || wants_refresh(query.refresh.as_deref()) {
+    let needs_sweep = !w.history.bots_cache().live_watchdog().has_swept()
+        || wants_refresh(query.refresh.as_deref());
+    if needs_sweep {
         let history = w.history.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = history.bots_cache().live_watchdog().sweep(&history);
+        return match tokio::task::spawn_blocking(move || {
+            history.bots_cache().live_watchdog().sweep(&history)
         })
-        .await;
+        .await
+        {
+            Ok(Ok(snapshot)) => Json(snapshot).into_response(),
+            Ok(Err(err)) => sweep_failed_response(err.to_string()),
+            Err(err) => sweep_failed_response(format!("sweep task failed: {err}")),
+        };
     }
     Json(w.history.bots_cache().live_watchdog().snapshot()).into_response()
 }
@@ -733,7 +763,6 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     use crate::bots::testing;
-    use axum::http::StatusCode;
     use serde_json::Value;
 
     #[test]
@@ -1078,12 +1107,35 @@ mod tests {
         let snap_busy = watchdog.sweep_at(&history, t0, Config::default()).unwrap();
         assert_eq!(snap_busy.counts.by_kind.get(KIND_LONG_PERSON_WAIT), Some(&0));
 
-        // Once session_active_task clears, the stalled queue triggers long_person_wait.
-        history
-            .db()
-            .unwrap()
-            .execute("DELETE FROM session_active_task WHERE launch_key = ?1", [&launch_key])
+        // Once the bot's own session_active_task clears, an active child helper session
+        // (linked via parent_bot_id) must NOT suppress long_person_wait for the main bot.
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "DELETE FROM session_active_task WHERE launch_key = ?1",
+                [&launch_key],
+            )
             .unwrap();
+            db.execute(
+                "INSERT INTO journal(launch_key, core_id, address, created_ms, agent, kind, state, text, at_ms, parent_bot_id)
+                 VALUES('helper-launch-1', 'core', 'h_helper', 2000, 'Worker-helper', 'task', 'sent', 'Helper task', ?1, ?2)",
+                params![t0 - 10_000, bot.id],
+            )
+            .unwrap();
+            let helper_launch_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO helpers(launch, parent_key, name, difficulty, template, model)
+                 VALUES(?1, ?2, 'helper-1', 'easy', 'claude', 'test-model')",
+                params![helper_launch_id, launch_key],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_active_task(launch_key, task_id, is_user, dispatched_ms)
+                 VALUES('helper-launch-1', ?1, 0, ?2)",
+                params![helper_launch_id, t0 - 10_000],
+            )
+            .unwrap();
+        }
 
         let snap_stalled = watchdog
             .sweep_at(&history, t0 + 1_000, Config::default())
@@ -1203,6 +1255,11 @@ mod tests {
     fn watchdog_sql_queries_never_scan_journal() {
         let (_tmp, history) = testing::journal(&["Worker"]);
         let reader = history.reader().unwrap();
+        let scans_journal = |line: &str| {
+            line.contains("SCAN journal")
+                || line.contains("SCAN j")
+                || line.contains("SCAN l")
+        };
 
         let stuck_plan: Vec<String> = reader
             .prepare(&format!("EXPLAIN QUERY PLAN {STUCK_USER_TURN_SQL}"))
@@ -1214,7 +1271,7 @@ mod tests {
         assert!(
             !stuck_plan
                 .iter()
-                .any(|line| line.contains("SCAN j") || line.contains("by_kind")),
+                .any(|line| scans_journal(line) || line.contains("by_kind")),
             "STUCK_USER_TURN_SQL must never scan journal: {stuck_plan:?}"
         );
         assert!(
@@ -1232,7 +1289,9 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert!(
-            !logical_plan.iter().any(|line| line.contains("journal")),
+            !logical_plan
+                .iter()
+                .any(|line| line.contains("journal") || scans_journal(line)),
             "STALE_ACTIVE_LOGICAL_SQL must not touch journal: {logical_plan:?}"
         );
 
@@ -1244,9 +1303,7 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert!(
-            !wait_plan
-                .iter()
-                .any(|line| line.contains("SCAN l") || line.contains("SCAN journal")),
+            !wait_plan.iter().any(|line| scans_journal(line)),
             "LONG_PERSON_WAIT_SQL must never scan journal: {wait_plan:?}"
         );
     }
@@ -1329,6 +1386,107 @@ mod tests {
         assert_eq!(body2["counts"]["active_critical"], 1);
         assert_eq!(body2["active"][0]["kind"], KIND_STUCK_USER_TURN);
         assert_eq!(body2["active"][0]["severity"], "critical");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn live_anomalies_returns_503_when_sweep_fails() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_journal, history) = testing::journal(&["Worker"]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "c".repeat(64);
+        let app = crate::workspace_router(crate::Workspace {
+            core: crate::Core(scratch.path().join("core.sock")),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port,
+            token: token.clone(),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{port}/api/metrics/live-anomalies");
+
+        // Break one of the queried tables so the initial sweep fails instead of returning a false all-clear.
+        history
+            .db()
+            .unwrap()
+            .execute("DROP TABLE structured_launches", [])
+            .unwrap();
+
+        let resp_initial = client.get(&url).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(
+            resp_initial.status().as_u16(),
+            StatusCode::SERVICE_UNAVAILABLE.as_u16()
+        );
+        let body_initial: Value =
+            serde_json::from_slice(&resp_initial.bytes().await.unwrap()).unwrap();
+        assert_eq!(body_initial["kind"], "watchdog_sweep_failed");
+        assert!(
+            body_initial["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("structured_launches")),
+            "expected structured_launches error detail, got {body_initial}"
+        );
+        assert!(!history.bots_cache().live_watchdog().has_swept());
+
+        // Restoring the table allows a 200 response with `last_sweep_ms` populated.
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "CREATE TABLE structured_launches (
+                    launch_key TEXT PRIMARY KEY,
+                    turn_transport TEXT NOT NULL,
+                    active_logical TEXT,
+                    address TEXT,
+                    created_ms INTEGER
+                )",
+                [],
+            )
+            .unwrap();
+        let resp_ok = client.get(&url).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(resp_ok.status().as_u16(), StatusCode::OK.as_u16());
+        let body_ok: Value = serde_json::from_slice(&resp_ok.bytes().await.unwrap()).unwrap();
+        assert!(body_ok["last_sweep_ms"].as_i64().is_some());
+
+        // Dropping the table again makes `?refresh=1` return 503 instead of stale 200.
+        history
+            .db()
+            .unwrap()
+            .execute("DROP TABLE structured_launches", [])
+            .unwrap();
+        let resp_refresh = client
+            .get(format!("{url}?refresh=1"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_refresh.status().as_u16(),
+            StatusCode::SERVICE_UNAVAILABLE.as_u16()
+        );
+        let body_refresh: Value =
+            serde_json::from_slice(&resp_refresh.bytes().await.unwrap()).unwrap();
+        assert_eq!(body_refresh["kind"], "watchdog_sweep_failed");
+        assert!(
+            body_refresh["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("structured_launches")),
+            "expected structured_launches error detail on refresh, got {body_refresh}"
+        );
 
         server.abort();
     }
