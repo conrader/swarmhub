@@ -280,7 +280,7 @@ pub(crate) struct Installed<'a> {
     pub catalog: &'a Catalog,
     /// The template whose offered models were read, and those models. `None`: not known, which excludes nothing.
     pub discovered: Option<(&'a str, &'a [String])>,
-    /// Every tool call must be reviewed, which only some programs support.
+    /// Every tool call must be reviewed: only Claude Code may start, not a Claude model in another program.
     pub tool_review: bool,
 }
 
@@ -410,7 +410,7 @@ impl Matrix {
                 }) {
                     Some("not_offered")
                 } else if installed.tool_review
-                    && !installed.templates.iter().any(|t| t.name == tier.template && crate::runtimes::supports_tool_review(&t.command))
+                    && !installed.templates.iter().any(|t| t.name == tier.template && crate::runtimes::tool_review_program(&t.command) == Some("claude"))
                 {
                     Some("tool_review")
                 } else {

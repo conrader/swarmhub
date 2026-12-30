@@ -195,6 +195,9 @@ mod tests {
     #[test]
     fn every_ending_and_verdict_is_recorded_once() {
         let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        // `helpers.parent_key` refers to the parent's launch.
+        history.db().unwrap().execute(
+            "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES('p','core','p',1,'p','task','sent','Lead',1000)", []).unwrap();
         let start = |key: &str, state: &str, review: bool| {
             let db = history.db().unwrap();
             let id: i64 = db.query_row(
@@ -240,6 +243,8 @@ mod tests {
     fn the_report_says_how_often_an_equal_model_was_busier() {
         let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
         let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES('p','core','p',1,'p','task','sent','Lead',1000)", []).unwrap();
         let start = |key: &str, projected: Option<f64>, skipped: &str| {
             let id: i64 = db.query_row(
                 "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES(?1,'core',?1,1,?1,'task','sent','Do it',1000) RETURNING id",

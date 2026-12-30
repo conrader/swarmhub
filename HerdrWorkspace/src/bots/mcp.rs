@@ -3091,7 +3091,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap().into_os_string().into_string().unwrap();
         let wanted = |branch: Option<&str>| Action::Start {
             kind: None,
-            difficulty: Some("medium".into()),
+            difficulty: None,
             name: None,
             task: "x".into(),
             cwd: Some(cwd.clone()),
@@ -3115,7 +3115,7 @@ mod tests {
             .unwrap(),
             Action::Start {
                 kind: None,
-                difficulty: Some("medium".into()),
+                difficulty: None,
                 name: None,
                 task: "x".into(),
                 cwd: Some("/repos/app".into()),
@@ -3248,7 +3248,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 137);
+        assert_eq!(tools.len(), 139);
 
         let listed_none = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
@@ -3894,7 +3894,7 @@ mod tests {
             recorded[5],
             Action::Start {
                 kind: None,
-                difficulty: Some("medium".into()),
+                difficulty: None,
                 name: Some("logs".into()),
                 task: "Inspect nginx error log".into(),
                 cwd: None,
