@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.279 (2026-12-30)
+
+- **Native GitHub integration (macOS, iOS, server, web):** Sign in with Device Flow through the public SwarmHub GitHub App or a fine-grained PAT, manage per-bot tiers (`none`, `read`, `comment`, `write`) and repository allowlists in Integrations, let bots read allowed repos via `github_list`/`github_read`, propose comments/issues/PRs via `github_propose` approval cards, and run authenticated private-PR CI watches and triggers.
+- **Database write-lock & WAL performance:** Rewrote `circuit_breaker::refresh_artifacts` and `rules::newest_task` to use existing indexes without holding the writer lock for seconds, added a 64 MiB `PRAGMA journal_size_limit` so the WAL shrinks after checkpoints, and aligned chat standing so a bot working on your newest message never displays as "ready".
+- **ACP turn release & Browser Box reliability:** Safely releases already-answered `agy_acp` turns whose background task or timer lingers when a person is waiting, adds wrapper `settle` probing, and fixes seven causes of Browser Box "Connecting" stalls over slow links (extended H.264 first-frame budget, temporary VNC fallback backoff, VNC open timeout, non-blocking screen status checks, and 503 vs 409 error handling).
+
 ## 0.8.278 (build 310)
 
 Server 0.2.198 · iOS 0.8.278 (build 45).

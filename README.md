@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.278`)
+## At a Glance (`v0.8.279`)
 
 <p align="center">
   <picture>
@@ -84,12 +84,12 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.278](docs/releases/v0.8.278.md) *(build 310)*
+### [SwarmHub 0.8.279](docs/releases/v0.8.279.md) *(build 310)*
 - Automatically closes short answered Q&A Todos after 10 minutes of quiet chat (with a one-click **Reopen** button on macOS and automatic 48-hour reopen on follow-ups) and enforces a cap of 5 open person-questions per bot.
 - Routes routine plain-text closing questions and pending Vault access requests through the main bot first (keeping hard brakes, revoked keys, and human denials strictly with the person), and fires one-off check-ins due during a turn immediately when the turn finishes instead of deferring them.
 - Eliminates duplicate `agy_acp` holder replies while preserving context-token usage for rotation, automatically drains idle sessions when a bot's configured session backend is rolled back, and clears stale `active_logical` rows when a holder session ends or ignores cancellation.
 
-[Everything in 0.8.278](docs/releases/v0.8.278.md)
+[Everything in 0.8.279](docs/releases/v0.8.279.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.258` – `v0.8.275`)
