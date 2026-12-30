@@ -800,8 +800,9 @@ extension AppStore {
                         if checkReportedCompletion(in: bot, reply: row) { goalCheck = true }
                         if item.unread, !row.isSilent, !showsDirectChat(bot) { bot.unreadCount += 1 }
                         let warningTone = metadata[TurnKey.tone] == "warning"
-                        if item.kind == "said", ChoiceLifecycle.allWithMainBot(page.cards, bot: botKey, journal: item.journal) {
-                            // The main bot has its cards first. The server tells the person when one becomes theirs.
+                        if item.kind == "said", ChoiceLifecycle.nothingToDecide(page.cards, bot: botKey, journal: item.journal) {
+                            // The main bot has its cards first, or they closed already (it may answer within seconds).
+                            // The server tells the person when one becomes theirs.
                         } else if item.kind == "said", item.unread || item.notify, ChoiceFallback.blocksWork(row.content) {
                             notifyBlockingCard(bot: bot, reply: row)
                         } else if let kind = NotificationClassifier.classifyTeamHistoryItem(

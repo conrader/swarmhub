@@ -71,9 +71,15 @@ enum ChoiceLifecycle {
     /// the server's reason (`ChoiceClosure.other`) until the state is `open`, and raises no alert for it meanwhile.
     static let withMainBot = "with_main_bot"
 
-    /// Whether every card of a reply is with the main bot, by the states saved on its row. Nil while the server has
-    /// not said so of each `choices` card.
-    static func allWithMainBot(_ source: ChatMessage) -> Bool? {
+    /// The states of a card the person has nothing to decide on: the main bot has it, or it closed, perhaps by the
+    /// main bot's answer before this Mac heard of the card. A state this app does not know still alerts.
+    private static let settledStates: Set<String> = [
+        withMainBot, "answered", "answered_in_chat", "replaced", "out_of_date", "session_ended", "withdrawn"
+    ]
+
+    /// Whether no card of a reply waits for the person, by the states saved on its row. Nil while the server has
+    /// not named the state of each `choices` card.
+    static func nothingToDecide(_ source: ChatMessage) -> Bool? {
         let keys = cards(in: source.content).keys
         // A draft beside them is the person's from the start.
         let others = ChatCardParser.parseVisibleReply(source.content).contains { block in
@@ -85,14 +91,14 @@ enum ChoiceLifecycle {
         guard !keys.isEmpty, !others else { return false }
         let states = keys.map { source.metadata[serverKey($0)]?.components(separatedBy: "\t").first }
         guard !states.contains(nil) else { return nil }
-        return states.allSatisfy { $0 == withMainBot }
+        return states.allSatisfy { state in state.map { settledStates.contains($0) } ?? false }
     }
 
-    /// Whether every card of journal reply `journal` is with the main bot, by the feed that brought the reply.
-    static func allWithMainBot(_ feed: [HerdrServerCard]?, bot: String, journal: Int?) -> Bool {
+    /// Whether no card of journal reply `journal` waits for the person, by the feed that brought the reply.
+    static func nothingToDecide(_ feed: [HerdrServerCard]?, bot: String, journal: Int?) -> Bool {
         guard let feed, let journal else { return false }
         let mine = feed.filter { $0.journal == journal && $0.bot.lowercased() == bot }
-        return !mine.isEmpty && mine.allSatisfy { $0.state == withMainBot }
+        return !mine.isEmpty && mine.allSatisfy { settledStates.contains($0.state) }
     }
 
     /// What the server last said about a card.

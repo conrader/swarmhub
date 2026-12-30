@@ -362,13 +362,13 @@ import Testing
 
         let gated = reply(journal: 80)
         bot.messages = [gated]
-        #expect(ChoiceLifecycle.allWithMainBot(gated) == nil, "the server has not said yet")
+        #expect(ChoiceLifecycle.nothingToDecide(gated) == nil, "the server has not said yet")
         let hidden = state("with_main_bot", "Jarvis is deciding (until 12:07)", journal: 80)
         #expect(store.applyServerCards([hidden], on: fixture.server))
         #expect(closure(store, bot, gated) == .other("Jarvis is deciding (until 12:07)"))
         #expect(attention(store) == 0)
-        #expect(ChoiceLifecycle.allWithMainBot([hidden], bot: id, journal: 80))
-        #expect(!ChoiceLifecycle.allWithMainBot([hidden, state("open", "Open", journal: 80)], bot: id, journal: 80))
+        #expect(ChoiceLifecycle.nothingToDecide([hidden], bot: id, journal: 80))
+        #expect(!ChoiceLifecycle.nothingToDecide([hidden, state("open", "Open", journal: 80)], bot: id, journal: 80))
         store.directReplyArrived(gated, from: bot)
         try await Task.sleep(for: .milliseconds(100))
         #expect(delivered.payloads.isEmpty)
@@ -395,6 +395,102 @@ import Testing
         store.notificationBook.serversDecidingFirst = []
         store.directReplyArrived(unknown, from: bot)
         #expect(delivered.payloads.count == 2)
+    }
+
+    /// The main bot may answer before this Mac first hears of the card: nothing is left for the person to decide.
+    @Test func aCardThatClosedAlreadyRaisesNoAlert() async throws {
+        let (fixture, bot) = fixture()
+        let store = fixture.store
+        store.setHerdrServer(fixture.server.id, for: bot)
+        store.selectedBot = nil
+        store.notificationBook.serversDecidingFirst = [fixture.server.id]
+        store.notificationBook.cardStateWait = (.milliseconds(300), .milliseconds(20))
+        let delivered = Delivered()
+        store.notificationBook.deliver = { delivered.payloads.append($0) }
+        let id = bot.id.uuidString.lowercased()
+        func card(_ state: String, journal: Int, card: Int = 0) -> HerdrServerCard {
+            HerdrServerCard(id: journal * 10 + card, bot: id, journal: journal, card: card, state: state, reason: state, askedMs: 1_800_000_000_000,
+                            question: "Keep the old lease?", options: ["Keep it", "Replace it"])
+        }
+        for (journal, state) in [(90, "withdrawn"), (91, "answered"), (92, "answered_in_chat")] {
+            let reply = ChatMessage(role: .assistant, content: Self.card("Keep the old lease?"), createdAt: Self.noon,
+                                    metadata: ["herdrJournal": "\(fixture.server.id):\(journal)"])
+            bot.messages = [reply]
+            #expect(store.applyServerCards([card(state, journal: journal)], on: fixture.server))
+            #expect(ChoiceLifecycle.nothingToDecide(reply) == true, "\(state)")
+            #expect(ChoiceLifecycle.nothingToDecide([card(state, journal: journal)], bot: id, journal: journal), "\(state)")
+            store.directReplyArrived(reply, from: bot)
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(delivered.payloads.isEmpty)
+        // One card still open, or in a state only a newer app knows, is the person's.
+        for state in ["open", "something_new"] {
+            #expect(!ChoiceLifecycle.nothingToDecide([card("withdrawn", journal: 93), card(state, journal: 93, card: 1)], bot: id, journal: 93), "\(state)")
+        }
+    }
+
+    /// The feed brings the reply and its card's end together.
+    @Test(arguments: [("withdrawn", 0), ("open", 1)])
+    func theHistoryImportAlertsOnlyForAnOpenCard(state: String, alerts: Int) async throws {
+        let bot = Bot(name: "Infra", backend: .herdr)
+        let id = bot.id.uuidString.lowercased()
+        let text = Self.card("Keep the old lease?")
+        let fixture = ServerFixture { request in
+            switch request.url?.path {
+            case "/api/workspace": return (200, ["core": "c", "agents": [], "templates": []])
+            case "/api/bots": return request.httpMethod == "POST" ? (200, [:]) : (200, ["bots": []])
+            case "/api/bots/history":
+                let item: [String: Any] = ["id": 11, "bot": id, "kind": "said", "journal": 41, "text": text,
+                                           "at_ms": 1_800_000_000_000, "unread": true, "notify": false]
+                let card: [String: Any] = ["id": 1, "bot": id, "journal": 41, "card": 0, "state": state, "reason": state,
+                                           "asked_ms": 1_800_000_000_000, "question": "Keep the old lease?",
+                                           "options": ["Keep it", "Replace it"]]
+                let first = request.url?.query?.contains("after=0") == true
+                return (200, ["items": first ? [item] : [], "more": false, "cards": [card], "card_jarvis_first": true] as [String: Any])
+            default: return (404, [:])
+            }
+        }
+        let store = fixture.store
+        store.bots = [bot]
+        store.selectedBot = nil
+        store.setHerdrServer(fixture.server.id, for: bot)
+        let delivered = Delivered()
+        store.notificationBook.deliver = { delivered.payloads.append($0) }
+        await store.syncTeam(fixture.server)
+        #expect(bot.messages.map(\.content) == [text])
+        #expect(delivered.payloads.filter { $0.kind == .decision }.count == alerts)
+    }
+
+    /// Another card that changes with every answer must not make the wait ask without a pause.
+    @Test func waitingForACardsStatePausesBetweenRequests() async throws {
+        let bot = Bot(name: "Infra", backend: .herdr)
+        let id = bot.id.uuidString.lowercased()
+        let fixture = ServerFixture { request in
+            guard request.url?.path == "/api/bots/history" else { return (404, [:]) }
+            let card: [String: Any] = ["id": 1, "bot": id, "journal": 50, "card": 0, "state": "open", "reason": UUID().uuidString,
+                                       "asked_ms": 1_800_000_000_000, "question": "Keep the old lease?",
+                                       "options": ["Keep it", "Replace it"]]
+            return (200, ["items": [], "more": false, "cards": [card]] as [String: Any])
+        }
+        let store = fixture.store
+        store.bots = [bot]
+        store.selectedBot = nil
+        store.setHerdrServer(fixture.server.id, for: bot)
+        store.notificationBook.serversDecidingFirst = [fixture.server.id]
+        store.notificationBook.cardStateWait = (.milliseconds(400), .milliseconds(100))
+        let delivered = Delivered()
+        store.notificationBook.deliver = { delivered.payloads.append($0) }
+        func reply(journal: Int) -> ChatMessage {
+            ChatMessage(role: .assistant, content: Self.card("Keep the old lease?"), createdAt: Self.noon,
+                        metadata: ["herdrJournal": "\(fixture.server.id):\(journal)"])
+        }
+        let new = reply(journal: 51)
+        bot.messages = [reply(journal: 50), new]
+        store.directReplyArrived(new, from: bot)
+        for _ in 0..<100 where delivered.payloads.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(delivered.payloads.map(\.kind) == [.decision])
+        let asked = fixture.paths.filter { $0 == "/api/bots/history" }.count
+        #expect((1...5).contains(asked), "\(asked) requests")
     }
 
     @Test func askAgainIsOfferedOnce() {

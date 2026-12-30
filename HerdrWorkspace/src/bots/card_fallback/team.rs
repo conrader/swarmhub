@@ -4,7 +4,7 @@
 //! ids the person gave, never by a chat's display name, which may be wrong. Empty until the person fills it in, and
 //! then nobody is excused. Group chats are not accepted: others read along there.
 
-use super::{Token, Words, clauses_of, fits, fold};
+use super::{CONJUNCTIONS, SENDGRID, Token, Words, clauses_of, comma, fits, fold, word, works};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -52,7 +52,7 @@ const PLATFORMS: &[(&str, &str)] = &[
 const MESSAGING: &[&str] = &[
     "~send*", "~sent", "~resend*", "send it", "send the", "send this", "~messag*", "~notif*", "wyslij*", "~wysla*",
     "~wysyl*", "~wiadomosc*", "~powiadom*", "~napisz*", "~napisa*", "~odpisz*", "~odpowiedz*", "~reply*", "~replies",
-    "~respond*",
+    "~respond*", "~odpowiedziec", "~odpowiedzmy", "~odpowiem*", "~odpowiadac", "~odpowiadaj*",
 ];
 
 const SEND_VERBS: &[&str] = &[
@@ -69,6 +69,21 @@ const OUTSIDERS: &[&str] = &[
 const RECIPIENT_REACH: usize = 5;
 /// After one of these a name further on is a recipient too: "send Ann the note above on WhatsApp and Ben".
 const JOINS: &[&str] = &["i", "oraz", "lub", "albo", "czy", "tez", "takze", "do", "and", "or", "also", "to"];
+/// What a sentence starts with before its send verb when that is no name: "Czy wysłać …", "Raport wysłać …". Any other
+/// capitalised word there may be the recipient ("Basi wysłać …"). `opens` knows the verbs.
+const LEADS: &[&str] = &[
+    "czy", "mam", "mamy", "moge", "mozemy", "mozna", "nie", "tak", "to", "teraz", "potem", "najpierw", "jutro", "dzis",
+    "dzisiaj", "prosze", "tylko", "od", "do", "dla", "na", "po", "zaraz", "pozniej", "jeszcze", "ponownie", "znowu",
+    "juz", "czemu", "temu", "gotowe", "i", "oraz", "ok", "okay", "yes", "no", "not", "should", "shall", "can", "may",
+    "could", "would", "must", "please", "just", "only", "then", "first", "next", "now", "later", "today", "tomorrow",
+    "also", "and", "or", "if", "when", "once", "after", "before", "we", "you", "lets", "let", "the", "this", "that",
+    "raport", "wiadomosc", "notatke", "plik", "pliki", "link", "zdjecie", "tekst", "tresc", "odpowiedz", "podsumowanie",
+    "szkic", "report", "message", "note", "file", "summary", "text", "draft",
+];
+/// Endings of a recipient in Polish, most often a surname: "Nowakowi", "Kowalskiemu", "Kowalskiej".
+const DATIVES: &[&str] = &["owi", "emu", "skiej", "ckiej"];
+/// Chat ids that end so are groups, channels or broadcast lists.
+const SHARED_CHATS: &[&str] = &["@g.us", "@newsletter", "@broadcast", "@chatroom"];
 /// Marks on an option, not names: "Send it to Ann (Recommended)".
 const MARKS: &[&str] = &["recommended", "zalecane", "polecane", "rekomendowane"];
 /// Polish numbers have nine digits.
@@ -171,6 +186,21 @@ fn phone(text: &str) -> bool {
     false
 }
 
+/// Whether others read along in this chat, by its id alone.
+fn shared(chat: &Chat) -> bool {
+    let id = chat.chat_id.to_ascii_lowercase();
+    SHARED_CHATS.iter().any(|end| id.ends_with(end))
+        || (chat.platform == "telegram" && id.starts_with('-'))
+        || (chat.platform == "wechat" && id.starts_with("@@"))
+}
+
+/// Whether the first word of a sentence is plainly a verb: "Wdrożyć", "Deploy", "Wyślij".
+fn opens(raw: &str, word: &str) -> bool {
+    raw.ends_with(['ć', 'Ć'])
+        || SEND_VERBS.iter().any(|rule| fits(word, rule))
+        || works(&Words::of(raw)).is_some()
+}
+
 /// "DPD" or "CSV", as opposed to a name.
 fn acronym(raw: &str) -> bool {
     (2..=5).contains(&raw.chars().count()) && !raw.chars().any(char::is_lowercase)
@@ -243,14 +273,16 @@ impl Team {
                 return Some(format!("{TEAM}: give {key} 1 to 5 chats."));
             }
             for chat in &member.chats {
-                let plain = |id: &str| !id.is_empty() && id.len() <= 200 && !id.contains(char::is_whitespace);
+                let plain = |id: &str| {
+                    !id.is_empty() && id.len() <= 200 && !id.contains(|c: char| c.is_whitespace() || c.is_control())
+                };
                 if !PLATFORMS.iter().any(|(platform, _)| *platform == chat.platform)
                     || !plain(&chat.account_id)
                     || !plain(&chat.chat_id)
                 {
                     return Some(format!("{TEAM}: a chat of {key} needs a platform (whatsapp, telegram, wechat or messenger), an account_id and a chat_id."));
                 }
-                if chat.chat_id.ends_with("@g.us") {
+                if shared(chat) {
                     return Some(format!("{TEAM}: a chat of {key} is a group. Group chats stay with the person."));
                 }
                 if earlier.iter().any(|other| other.chats.contains(chat)) {
@@ -291,28 +323,62 @@ impl Team {
             .filter(|member| clauses.iter().flatten().any(|token| member.called(card, token)))
             .collect();
         let [member] = named[..] else { return None };
-        let verb = |(_, word): &Token| SEND_VERBS.iter().any(|rule| fits(word, rule));
+        let verb = |(_, word): &Token| word != SENDGRID.0 && SEND_VERBS.iter().any(|rule| fits(word, rule));
         let called = |token: &Token| member.called(card, token);
         if !clauses.iter().any(|clause| clause.iter().any(verb) && clause.iter().any(called)) {
             return None;
         }
         let stranger = |token: &Token| {
-            let (at, word) = token;
+            let (at, said) = token;
             let raw = &card[at.clone()];
             raw.starts_with(char::is_uppercase)
                 && !called(token)
-                && !PLATFORMS.iter().any(|(platform, _)| word.starts_with(platform))
-                && !(word.starts_with("twoj") || word == "ci")
-                && !MARKS.contains(&word.as_str())
+                && !PLATFORMS.iter().any(|(platform, _)| said.starts_with(platform))
+                && !(said.starts_with("twoj") || said == "ci")
+                && !MARKS.contains(&said.as_str())
                 && !acronym(raw)
+        };
+        // Polish may name the recipient first: "Kowalskiemu wysłać to samo co Halinie?"
+        let before = |clause: &[Token], at: usize| {
+            // "message" and "notification" are nouns too, and in English nobody is named before the verb.
+            if ["messag", "notif"].iter().any(|noun| clause[at].1.starts_with(noun)) {
+                return false;
+            }
+            let other = |token: &Token| stranger(token) && !LEADS.contains(&token.1.as_str());
+            if clause[..at].iter().any(|token| other(token) && DATIVES.iter().any(|end| token.1.ends_with(end))) {
+                return true;
+            }
+            // Back from the verb to where its part of the sentence starts. A conjunction or a comma before a name
+            // joins recipients instead ("Basi i Halinie wysłać").
+            let (mut name, mut joined) = (false, false);
+            for here in (0..at).rev() {
+                if CONJUNCTIONS.contains(&word(clause, here)) || comma(card, clause, here + 1) {
+                    if !name {
+                        return false;
+                    }
+                    joined = true;
+                }
+                if CONJUNCTIONS.contains(&word(clause, here)) {
+                    continue;
+                }
+                let token = &clause[here];
+                let raw = &card[token.0.clone()];
+                name = raw.starts_with(char::is_uppercase);
+                // Every sentence starts with a capital, so its first word says less.
+                if other(token) && (here > 0 || ((joined || at <= 2) && !opens(raw, &token.1))) {
+                    return true;
+                }
+            }
+            false
         };
         let others = clauses.iter().any(|clause| {
             (0..clause.len()).any(|at| {
                 verb(&clause[at])
-                    && (at + 1..clause.len()).any(|next| {
-                        (next <= at + RECIPIENT_REACH || JOINS.contains(&clause[next - 1].1.as_str()))
-                            && stranger(&clause[next])
-                    })
+                    && (before(clause, at)
+                        || (at + 1..clause.len()).any(|next| {
+                            (next <= at + RECIPIENT_REACH || JOINS.contains(&clause[next - 1].1.as_str()))
+                                && stranger(&clause[next])
+                        }))
             })
         });
         if others {

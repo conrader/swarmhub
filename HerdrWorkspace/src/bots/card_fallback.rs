@@ -49,7 +49,7 @@ const CARD_CHARS: usize = 2_500;
 /// How much of the reply above the card the main bot reads: its end.
 const REPLY_CHARS: usize = 1_500;
 /// Which rules decided a row of `bot_card_fallbacks` (`rules_version`), for the audit. Rows from before have none.
-const RULES_VERSION: i64 = 2;
+const RULES_VERSION: i64 = 3;
 /// How far back `decisions` goes.
 const DECISIONS_MS: i64 = 7 * 24 * 60 * MINUTE_MS;
 const JARVIS_FIRST: &str = "jarvis_first";
@@ -226,7 +226,8 @@ const BRAKES: &[(&str, &[&str])] = &[
         "~external*", "~open source*",
         "wyslij*", "~wysla*", "~wysyl*", "~wiadomosc*", "~klient*", "~kontrahent*", "~dostawc*", "~opublik*",
         "~publikuj*", "~publikow*", "~udostepn*", "~zapros*", "~zaprasz*", "~odpisz*", "~powiadom*", "~napisz*", "~napisa*",
-        "~skontakt*", "~zadzwon*", "~oglos*",
+        "~skontakt*", "~zadzwon*", "~oglos*", "~reply*", "~replies", "~respond*", "~partner*", "~odpowiedziec",
+        "~odpowiedzmy", "~odpowiem*", "~odpowiadac", "~odpowiadaj*",
     ]),
     (ACCESS, &[
         "password*", "passwd*", "passphrase*", "passcode*", "passkey*", "~secret*", "credential*", "api key*",
@@ -264,12 +265,17 @@ const BRAKES: &[(&str, &[&str])] = &[
 ];
 
 /// Nouns that name a hard brake's topic, not the act: work on an invoice parser pays no invoice. In the card one
-/// counts as its brake when the card names no work (`works`), or with an act of that brake among the `REACH` words
-/// before it. In a reply it always counts, unless it is too common there (`~`).
+/// counts as its brake when the card names no work (`works`), or when the card does it (`performed`). In a reply it
+/// always counts, unless it is too common there (`~`).
 struct Topic {
     brake: &'static str,
     nouns: &'static [&'static str],
+    /// Acts on either side of the noun: Polish also puts the object first ("Przelew wykonać po wdrożeniu?").
     acts: &'static [&'static str],
+    /// Acts only before it: behind it they mean something else ("the invoice fix to staging", "przelew do biura").
+    before: &'static [&'static str],
+    /// The nouns that are also the act itself: "Merge and transfer the domain".
+    verbs: &'static [&'static str],
 }
 
 const TOPICS: &[Topic] = &[
@@ -277,25 +283,36 @@ const TOPICS: &[Topic] = &[
         brake: SPEND,
         nouns: &["faktur*", "invoic*", "przelew*", "rachun*", "~transfer*", "bank*"],
         acts: &[
-            "make", "making", "do", "send", "sending", "approve", "sign", "issue", "execute", "submit", "initiate",
-            "authoriz*", "authoris*", "cancel*", "schedul*", "settle*", "stage", "staging", "zrob*", "wykon*", "wysl*",
-            "wyslij*", "wysyl*", "wrzuc*", "zlec*", "zatwierdz*", "podpis*", "wystaw*", "anuluj*", "ureguluj*",
+            "approved", "authoriz*", "authoris*", "zrob*", "wykon*", "wysl*", "wyslij*", "wysyl*", "wrzuc*", "zlec*",
+            "zatwierdz*", "zaakcept*", "podpis*", "wystaw*", "anuluj*", "anulow*", "ureguluj*", "uregulow*",
             "rozlicz*", "nada*",
         ],
+        before: &[
+            "make", "making", "do", "send", "sending", "approve", "sign", "issue", "execute", "submit", "initiate",
+            "cancel*", "schedul*", "settle*", "stage", "staging",
+        ],
+        verbs: &["transfer*"],
     },
     Topic {
         brake: OUTBOUND,
-        nouns: &["~publik*", "~partner*", "~odpowiedz*", "~reply*", "~replies", "~respond*"],
-        acts: &["send", "sending", "post", "posting", "submit", "wysl*", "wyslij*", "wysyl*", "napisz*", "zrob*"],
+        // "Szkic odpowiedzi" is a draft. The verbs of replying are in `BRAKES`; only "odpowiedz" is both.
+        nouns: &["~publik*", "~odpowiedz*"],
+        acts: &["wysl*", "wyslij*", "wysyl*", "napisz*", "zrob*"],
+        before: &["send", "sending", "post", "posting", "submit"],
+        verbs: &["odpowiedz"],
     },
     Topic {
         brake: ACCESS,
         nouns: &["~access*", "~dostep*", "~ssh"],
         acts: &[
-            "grant*", "give", "gives", "giving", "revoke*", "remove*", "request*", "restore*", "get", "add", "rotate*",
-            "limit*", "daj", "dac", "dajmy", "dodaj*", "dodac*", "nada*", "odbier*", "odebra*", "przyzna*", "udziel*",
+            "daj", "dac", "dajmy", "dodaj*", "dodac*", "nada*", "odbier*", "odebra*", "przyzna*", "udziel*",
             "przydziel*", "zloz*", "ogranicz*",
         ],
+        before: &[
+            "grant*", "give", "gives", "giving", "revoke*", "remove*", "request*", "restore*", "get", "add", "rotate*",
+            "limit*",
+        ],
+        verbs: &["access*"],
     },
     Topic {
         brake: DATA_LOSS,
@@ -304,12 +321,21 @@ const TOPICS: &[Topic] = &[
             "delet*", "remov*", "wip*", "eras*", "purg*", "usun*", "usuw*", "skas*", "kasow*", "kasuj*", "wyczysc*",
             "czysc*", "nadpis*",
         ],
+        before: &[],
+        verbs: &[],
     },
 ];
-/// How many words before a topic noun its act may stand.
+/// How many words from a topic noun its act may stand, and from a sign-in its "SSH".
 const REACH: usize = 3;
+/// Words that start another part of a sentence. A comma does too (`parted`).
+const CONJUNCTIONS: &[&str] = &["i", "oraz", "lub", "albo", "ale", "potem", "nastepnie", "and", "or", "but", "then"];
+/// After one of these, a conjunction or nothing at all, a word that may be a noun or a verb is read as the verb.
+const VERB_LEADS: &[&str] = &[
+    "to", "we", "you", "it", "they", "should", "can", "could", "must", "will", "please", "just", "also", "now", "first",
+    "not", "lets", "before", "after", "without", "by", "prosze", "nie", "teraz", "najpierw",
+];
 
-/// Signing in to a panel is always the person's; signing in to the person's own server over SSH is work.
+/// Signing in to a panel is always the person's; signing in to the person's own server over SSH is work (`over_ssh`).
 const SIGN_IN: &[&str] = &["~zalog*", "~log in", "~logged in"];
 
 /// Reaches the person's running systems. That is work, not a hard brake: the main bot weighs the timing.
@@ -333,6 +359,8 @@ const ROUTINE: &[&str] = &[
 
 /// Brand names whose capitals are no word boundary: "TestFlight" books no flight, "InPost" posts nothing.
 const BRANDS: &[&str] = &["InPost", "TestFlight", "SendGrid"];
+/// A brand that starts like a send verb, and what the lists read instead: naming it sends nothing.
+const SENDGRID: (&str, &str) = ("sendgrid", "grid");
 
 /// Lower case without Polish marks, combining marks or invisible characters, which could split or hide a word.
 fn fold(text: &str) -> String {
@@ -359,7 +387,11 @@ fn fold(text: &str) -> String {
 /// The words of a text, each with a space on both sides.
 fn spaced(text: &str) -> String {
     let folded = fold(text);
-    let words: Vec<&str> = folded.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let words: Vec<&str> = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| if word == SENDGRID.0 { SENDGRID.1 } else { word })
+        .collect();
     format!(" {} ", words.join(" "))
 }
 
@@ -433,24 +465,80 @@ struct Hit {
 
 /// The noun of `topic` that counts as its brake in this card, if any.
 fn acted(topic: &Topic, text: &str, words: &Words, sends: Option<&Sends<'_>>) -> Option<&'static str> {
-    let named = topic
+    let mut named = topic
         .nouns
         .iter()
         .copied()
-        .filter(|noun| words.has(noun.trim_start_matches('~')) && !sends.is_some_and(|sends| sends.excuses(noun)));
-    let works = works(words).is_some();
-    let mut clauses = None;
-    named.map(|noun| noun.trim_start_matches('~')).find(|noun| {
-        !works
-            || clauses.get_or_insert_with(|| [clauses_of(text), clauses_of(&apart(text))].concat()).iter().any(|words| {
-                (0..words.len()).any(|at| {
-                    fits(word(words, at), noun)
-                        && words[at.saturating_sub(REACH)..at]
-                            .iter()
-                            .any(|(_, before)| topic.acts.iter().any(|act| fits(before, act)))
-                })
-            })
+        .filter(|noun| words.has(noun.trim_start_matches('~')) && !sends.is_some_and(|sends| sends.excuses(noun)))
+        .map(|noun| noun.trim_start_matches('~'));
+    if works(words).is_none() {
+        return named.next();
+    }
+    let split = apart(text);
+    named.find(|noun| {
+        [text, split.as_str()]
+            .into_iter()
+            .any(|text| clauses_of(text).iter().any(|clause| performed(topic, noun, text, clause)))
     })
+}
+
+/// Whether another part of the sentence starts at the word `at`.
+fn parted(text: &str, words: &[Token], at: usize) -> bool {
+    CONJUNCTIONS.contains(&word(words, at)) || comma(text, words, at)
+}
+
+/// Whether a comma stands before the word `at`.
+fn comma(text: &str, words: &[Token], at: usize) -> bool {
+    at > 0 && at < words.len() && text[words[at - 1].0.end..words[at].0.start].contains(',')
+}
+
+/// Whether this sentence does what `noun` of `topic` names: an act stands beside it, or it is the act itself.
+fn performed(topic: &Topic, noun: &str, text: &str, words: &[Token]) -> bool {
+    let any = |rules: &[&str], word: &str| rules.iter().any(|rule| fits(word, rule));
+    (0..words.len()).filter(|&at| fits(word(words, at), noun)).any(|at| {
+        let leads = at == 0 || parted(text, words, at) || CONJUNCTIONS.contains(&word(words, at - 1));
+        if (leads || VERB_LEADS.contains(&word(words, at - 1))) && any(topic.verbs, word(words, at)) {
+            return true;
+        }
+        if words[at.saturating_sub(REACH)..at].iter().any(|(_, said)| any(topic.acts, said) || any(topic.before, said)) {
+            return true;
+        }
+        // "poprawkę faktur i wysłać …" does something else next. A noun that leads is the object of all that follows:
+        // "Fakturę sprawdzić i zatwierdzić".
+        (at + 1..words.len().min(at + 1 + REACH))
+            .take_while(|&next| leads || !parted(text, words, next))
+            .any(|next| any(topic.acts, word(words, next)))
+    })
+}
+
+/// Whether every sign-in `rule` names in this text is one over SSH: "ssh" within `REACH` words, in the same part of the
+/// sentence. "Log in to the panel or skip SSH?" is not.
+fn over_ssh(text: &str, rule: &str) -> bool {
+    let said: Vec<&str> = rule.split(' ').collect();
+    let split = apart(text);
+    let mut found = false;
+    for text in [text, split.as_str()] {
+        for words in clauses_of(text) {
+            for at in 0..words.len() {
+                if !said.iter().enumerate().all(|(offset, part)| fits(word(&words, at + offset), part)) {
+                    continue;
+                }
+                found = true;
+                let end = at + said.len();
+                let after = (end..words.len().min(end + REACH))
+                    .take_while(|&next| !parted(text, &words, next))
+                    .any(|next| word(&words, next) == "ssh");
+                let before = (at.saturating_sub(REACH)..at)
+                    .rev()
+                    .take_while(|&back| !parted(text, &words, back + 1))
+                    .any(|back| word(&words, back) == "ssh");
+                if !after && !before {
+                    return false;
+                }
+            }
+        }
+    }
+    found
 }
 
 /// The first hard brake a text shows. `own`: the text is a card or an answer to one, so the common words count too.
@@ -482,7 +570,7 @@ fn brake(text: &str, own: bool, sends: Option<&Sends<'_>>) -> Option<Hit> {
             SIGN_IN
                 .iter()
                 .map(|rule| rule.trim_start_matches('~'))
-                .find(|rule| own && *name == ACCESS && words.has(rule) && !words.has("ssh"))
+                .find(|rule| own && *name == ACCESS && words.has(rule) && !over_ssh(text, rule))
         };
         if let Some(word) = shown.or_else(topic).or_else(sign_in) {
             return hit(*name, word.trim_start_matches('~'));
@@ -867,6 +955,16 @@ pub(super) fn classify_new(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Whether a card still waits for its own default (`bot_card_defaults`). The main bot is not asked about it then
+/// (`run`), so hiding it could only keep it from the person until the default decides.
+fn defaulted(db: &Connection, card: i64) -> rusqlite::Result<bool> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM bot_cards c JOIN bot_card_defaults d ON d.reply=c.reply AND d.card=c.card
+                       WHERE c.id=?1 AND c.kind='choice' AND d.state IN ('waiting','queued','sent'))",
+    )?
+    .query_row([card], |row| row.get(0))
+}
+
 /// Until when the person does not see this new card, because the main bot decides it first. `None`: it shows at once,
 /// also when the main bot would not be asked now.
 fn gate(
@@ -884,6 +982,7 @@ fn gate(
         || !main.is_some_and(|main| main.takes_messages && !main.sleeping)
         || !super::one(ctx.db, bot)?.is_some_and(|bot| bot.may_message && !bot.sleeping)
         || asked_lately(ctx, bot, card, question)?
+        || defaulted(ctx.db, card)?
     {
         return Ok(None);
     }
@@ -1049,10 +1148,17 @@ fn end_gates(ctx: &Ctx<'_>, config: &Config) -> rusqlite::Result<()> {
         .query_map(params![ctx.now, config.card_jarvis_first], read_card)?
         .collect::<Result<_, _>>()?;
     for card in over {
-        ctx.db.execute("UPDATE bot_card_fallbacks SET gate_ended='expired' WHERE card=?1", [card.id])?;
-        let Some(origin) = super::one(ctx.db, &card.bot)? else { continue };
+        let origin = super::one(ctx.db, &card.bot)?;
         // Words of the person no tick has seen yet close the card: nothing is left to tell them.
-        if card_life::person_answer(ctx.db, &origin, card.reply, &card.question, true)?.is_none() {
+        let answered = match &origin {
+            Some(origin) => card_life::person_answer(ctx.db, origin, card.reply, &card.question, true)?.is_some(),
+            None => false,
+        };
+        ctx.db.execute(
+            "UPDATE bot_card_fallbacks SET gate_ended=?2 WHERE card=?1",
+            params![card.id, if answered { "person" } else { "expired" }],
+        )?;
+        if let Some(origin) = origin.filter(|_| !answered) {
             let line = format!("Card #{} needs your decision: \"{}\"", card.id, quota_fallback::one_line(&card.question));
             record(ctx, &origin, None, &line, true)?;
         }
@@ -1209,14 +1315,15 @@ pub(super) fn card_of(db: &Connection, message: i64) -> rusqlite::Result<Option<
 /// the main bot is not asked twice. When `new` may not go to the main bot, the ask ends with `old`.
 pub(super) fn inherit(ctx: &Ctx<'_>, old: i64, new: i64) -> rusqlite::Result<()> {
     classify_new(ctx)?;
+    let shows = defaulted(ctx.db, new)?;
     ctx.db.execute(
         "UPDATE bot_card_fallbacks SET
              asked_ms=min(asked_ms,coalesce((SELECT asked_ms FROM bot_card_fallbacks WHERE card=?1),asked_ms)),
              jarvis_escalated=max(jarvis_escalated,coalesce((SELECT jarvis_escalated FROM bot_card_fallbacks WHERE card=?1),0)),
-             gate_until_ms=CASE WHEN eligible=1 THEN (SELECT gate_until_ms FROM bot_card_fallbacks WHERE card=?1) END,
-             gate_ended=CASE WHEN eligible=1 THEN (SELECT gate_ended FROM bot_card_fallbacks WHERE card=?1) END
+             gate_until_ms=CASE WHEN eligible=1 AND NOT ?3 THEN (SELECT gate_until_ms FROM bot_card_fallbacks WHERE card=?1) END,
+             gate_ended=CASE WHEN eligible=1 AND NOT ?3 THEN (SELECT gate_ended FROM bot_card_fallbacks WHERE card=?1) END
          WHERE card=?2",
-        params![old, new],
+        params![old, new, shows],
     )?;
     let open: Option<(Option<String>, i64, i64, Option<String>)> = ctx
         .db
@@ -1350,6 +1457,11 @@ pub(super) fn close(
     let written = format!("{}\n{}", card.question, card.options);
     // The member the card writes to, unless the person changed the team since.
     let sends = team.sends(&written).filter(|sends| card.team.as_deref() == Some(sends.member.key.as_str()));
+    // Only that member excused the card's messaging words. Without them it is an ordinary message outside.
+    if card.team.is_some() && sends.is_none() {
+        let why = format!("{ESCALATE}: the card writes to somebody who is no longer in the person's team.");
+        return escalate(ctx, bot, &origin, about, &card, &why, via);
+    }
     let choice = match picked(&card.options, &answer) {
         Some(option) => option.to_owned(),
         // The card was routine; a directive in the main bot's own words must be as well.
