@@ -88,13 +88,16 @@ fn look_up(db: &Connection, findings: &IdleFindings) -> rusqlite::Result<Option<
         return Ok(None);
     };
     let mut passed = Vec::new();
-    if !branch.is_empty() {
+    if !branch.is_empty() && !MAIN.contains(&branch.as_str()) {
         let mut later = db.prepare_cached(
             "SELECT j.launch_key, r.text
              FROM bot_state s
              JOIN journal j ON j.launch_key = substr(s.key, length('review_check:') + 1)
              JOIN helper_replies r ON r.reply_for = j.launch_key
-             WHERE s.key GLOB 'review_check:*' AND instr(s.value, ' ref=' || ?2 || ' ') > 0 AND j.id > ?1
+             WHERE s.key GLOB 'review_check:*'
+               AND instr(s.value, ' ref=' || ?2 || ' ') > 0
+               AND j.id > ?1
+               AND r.id = (SELECT max(id) FROM helper_replies WHERE reply_for = j.launch_key)
              ORDER BY r.id",
         )?;
         let mut rows = later.query(params![launch, branch])?;

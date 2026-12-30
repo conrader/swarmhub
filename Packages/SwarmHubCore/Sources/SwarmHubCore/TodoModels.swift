@@ -200,13 +200,20 @@ public struct FleetTodoWait: Codable, Sendable, Equatable {
         guard numbers.count == 3 || numbers.count == 5, let zone = TimeZone(secondsFromGMT: 0),
               let year = numbers[0], let month = numbers[1], let day = numbers[2] else { return text }
         let hasTime = numbers.count == 5
+        let hour: Int
+        let minute: Int
+        if hasTime {
+            guard let parsedHour = numbers[3], let parsedMinute = numbers[4] else { return text }
+            hour = parsedHour
+            minute = parsedMinute
+        } else {
+            hour = 0
+            minute = 0
+        }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
-        let parts = DateComponents(
-            year: year, month: month, day: day,
-            hour: hasTime ? numbers[3] : 0, minute: hasTime ? numbers[4] : 0
-        )
-        guard let date = calendar.date(from: parts) else { return text }
+        let parts = DateComponents(year: year, month: month, day: day, hour: hour, minute: minute)
+        guard parts.isValidDate(in: calendar), let date = calendar.date(from: parts) else { return text }
         return date.formatted(Date.FormatStyle(
             date: .abbreviated, time: hasTime ? .shortened : .omitted,
             locale: locale, calendar: calendar, timeZone: zone

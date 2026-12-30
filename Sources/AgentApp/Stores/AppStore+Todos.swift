@@ -364,7 +364,7 @@ extension AppStore {
         if todo.parsedSource == .helper { parts.append("Helper") }
         if let eta = todo.eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty, todo.isQueued {
             parts.append("ETA \(eta)")
-        } else if let what = todo.waiting?.what, !what.isEmpty, todo.isWaiting {
+        } else if let what = todo.waiting?.what.trimmingCharacters(in: .whitespacesAndNewlines), !what.isEmpty, todo.isWaiting {
             parts.append(TodoMention.truncatedTitle(what, limit: 36))
         } else if let detail = todo.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty,
                   todo.isFailed || todo.isInReview {
