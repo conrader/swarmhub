@@ -70,7 +70,7 @@ enum HerdrLine {
             case .readDraft: self = .readDraft
             case .readSend: self = .readSend
             case .sendOnly: self = .sendOnly
-            case .draftOnly, .readWrite: return nil
+            case .draftOnly, .readWrite, .comment, .write: return nil
             }
         }
 

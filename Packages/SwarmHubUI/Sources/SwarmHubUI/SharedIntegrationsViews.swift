@@ -29,7 +29,7 @@ public enum IntegrationPresentation {
     public static func stateColor(_ state: MobileIntegrationAccountState) -> Color {
         switch state {
         case .connected: return .green
-        case .needsReconnect: return .orange
+        case .needsReconnect, .needsRepositories: return .orange
         case .off: return .secondary
         case .pairing: return .blue
         case .error: return .red
@@ -40,8 +40,8 @@ public enum IntegrationPresentation {
         switch access {
         case .none: return .secondary
         case .read: return .blue
-        case .draftOnly, .readDraft: return .indigo
-        case .sendOnly, .readSend, .readWrite: return .orange
+        case .draftOnly, .readDraft, .comment: return .indigo
+        case .sendOnly, .readSend, .readWrite, .write: return .orange
         }
     }
 }
@@ -56,6 +56,7 @@ public struct MobileIntegrationsListContent: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var addsWhatsApp = false
+    @State private var addsGitHub = false
 
     public init(
         viewModel: IntegrationsViewModel,
@@ -119,6 +120,11 @@ public struct MobileIntegrationsListContent: View {
                 if let banner = viewModel.bannerMessage, !banner.isEmpty {
                     bannerView(message: banner, isError: viewModel.bannerIsError)
                 }
+                if let revokeURL = viewModel.gitHubRevokeURL {
+                    Link(l10n.tr("Also revoke access on GitHub"), destination: revokeURL)
+                        .font(.footnote.weight(.semibold))
+                        .accessibilityIdentifier("integrations.github.revoke")
+                }
 
                 if viewModel.allAccounts.isEmpty {
                     emptyBanner
@@ -149,6 +155,16 @@ public struct MobileIntegrationsListContent: View {
         }
         .sheet(isPresented: $addsWhatsApp) {
             WhatsAppSetupSheet(viewModel: viewModel, l10n: l10n)
+        }
+        .sheet(isPresented: $addsGitHub) {
+            if let signIn = viewModel.gitHubSignIn {
+                GitHubSignInSheet(
+                    model: signIn,
+                    appReady: viewModel.listings[.github]?.gitHubAppReady == true,
+                    installURL: viewModel.gitHubInstallURL,
+                    l10n: l10n
+                )
+            }
         }
     }
 
@@ -263,6 +279,19 @@ public struct MobileIntegrationsListContent: View {
                     .disabled(viewModel.isBusy || listing?.ready != true)
                     .accessibilityLabel(l10n.tr("Add WhatsApp number"))
                     .accessibilityIdentifier("integrations.connect.\(provider.rawValue)")
+                } else if provider == .github, viewModel.gitHubSignIn != nil {
+                    Button {
+                        viewModel.clearBanner()
+                        addsGitHub = true
+                    } label: {
+                        Text(l10n.tr("Connect"))
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(viewModel.isBusy || listing?.ready != true || listing?.vaultReady == false)
+                    .accessibilityLabel(l10n.trString("Connect %@", provider.displayName))
+                    .accessibilityIdentifier("integrations.connect.\(provider.rawValue)")
                 }
             }
 
@@ -276,6 +305,11 @@ public struct MobileIntegrationsListContent: View {
                     text: !listing.vaultReady
                         ? l10n.tr("The Vault is not set up on the workspace server yet. Set it up there before connecting.")
                         : l10n.tr("Google sign-in is not set up on this server yet. Set it up in SwarmHub for Mac.")
+                )
+            } else if provider == .github, listing?.vaultReady == false {
+                noteRow(
+                    icon: "info.circle",
+                    text: l10n.tr("The Vault is not set up on the workspace server yet. Set it up there before connecting.")
                 )
             } else if provider == .whatsapp, listing?.ready == false {
                 noteRow(icon: "info.circle", text: listing?.bridgeHint ?? l10n.tr("WhatsApp is not set up on this server yet."))
@@ -448,6 +482,7 @@ public struct MobileIntegrationDetailContent: View {
     @State private var confirmsRemove = false
     @State private var showsDefaultsEditor = false
     @State private var linksWhatsApp = false
+    @State private var signsInToGitHub = false
 
     public init(
         viewModel: IntegrationsViewModel,
@@ -577,6 +612,8 @@ public struct MobileIntegrationDetailContent: View {
                         .foregroundStyle(.secondary)
                         .textCase(.uppercase)
 
+                    if account.provider == .github { gitHubActions(account) }
+
                     if account.isGoogle {
                         // Gmail reconnect grants reading, sending & drafts by default.
                         let reconnectElevated = account.provider == .gmail ? true : account.elevatedAccess
@@ -687,7 +724,7 @@ public struct MobileIntegrationDetailContent: View {
                         .accessibilityIdentifier("integrations.detail.enabled")
                     }
 
-                    if !account.isGoogle && !account.isLoggedOut {
+                    if !account.isGoogle && account.provider != .github && !account.isLoggedOut {
                         Toggle(
                             l10n.tr("Include group chats"),
                             isOn: Binding(
@@ -801,7 +838,7 @@ public struct MobileIntegrationDetailContent: View {
 
                 // Destructive actions card
                 VStack(alignment: .leading, spacing: 10) {
-                    if account.isGoogle {
+                    if account.isGoogle || account.provider == .github {
                         Button(role: .destructive) {
                             confirmsDisconnect = true
                         } label: {
@@ -869,7 +906,7 @@ public struct MobileIntegrationDetailContent: View {
             Button(l10n.tr("Disconnect"), role: .destructive) {
                 Task {
                     let ok = await viewModel.disconnectAccount(account)
-                    if ok && account.isGoogle {
+                    if ok && (account.isGoogle || account.provider == .github) {
                         onAccountRemoved()
                     }
                 }
@@ -877,7 +914,7 @@ public struct MobileIntegrationDetailContent: View {
             Button(l10n.tr("Cancel"), role: .cancel) {}
         } message: {
             Text(
-                account.isGoogle
+                account.isGoogle || account.provider == .github
                     ? l10n.trString("Bots will lose access to %@ until you connect it again.", account.name)
                     : l10n.tr("Disconnect temporarily while keeping this account saved so you can reconnect later.")
             )
@@ -921,6 +958,47 @@ public struct MobileIntegrationDetailContent: View {
         .sheet(isPresented: $linksWhatsApp) {
             WhatsAppSetupSheet(viewModel: viewModel, relinking: account, l10n: l10n)
         }
+        .sheet(isPresented: $signsInToGitHub) {
+            if let signIn = viewModel.gitHubSignIn {
+                GitHubSignInSheet(
+                    model: signIn,
+                    appReady: viewModel.listings[.github]?.gitHubAppReady == true,
+                    installURL: viewModel.gitHubInstallURL,
+                    tokenAccountID: account.gitHubAuth == .pat ? account.id : nil,
+                    l10n: l10n
+                )
+            }
+        }
+    }
+
+    /// Choosing repositories at GitHub, and signing in again. Both keep the bots' rights.
+    @ViewBuilder private func gitHubActions(_ account: MobileIntegrationAccount) -> some View {
+        if account.gitHubAuth == .app, let installURL = viewModel.gitHubInstallURL {
+            if account.state == .needsRepositories {
+                Text(l10n.tr("Signed in. Now choose which repositories SwarmHub may see on GitHub."))
+                    .font(.footnote)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Link(destination: installURL) {
+                Label(l10n.tr("Choose repositories"), systemImage: "folder.badge.gearshape")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("integrations.detail.chooseRepositories")
+        }
+        Button {
+            signsInToGitHub = true
+        } label: {
+            Label(
+                l10n.tr(account.gitHubAuth == .pat ? "Replace token" : "Reconnect"),
+                systemImage: "arrow.triangle.2.circlepath"
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.bordered)
+        .disabled(viewModel.isBusy)
+        .accessibilityIdentifier("integrations.detail.reconnect")
+        if account.gitHubAuth == .pat { GitHubTokenLimitsNote(l10n: l10n) }
     }
 
     /// A WhatsApp number no phone is linked to: this screen shows the QR code or the code to type.
@@ -1003,6 +1081,14 @@ public struct MobileBotAccessContent: View {
     @State private var searchQuery = ""
     @State private var filter: MobileBotAccessFilter = .all
     @State private var confirmsRevokeAll = false
+    @State private var repoTarget: RepoTarget?
+
+    /// The bot whose repositories are being chosen, and the tier to save with them.
+    private struct RepoTarget: Identifiable {
+        let bot: String
+        let access: MobileIntegrationAccess
+        var id: String { bot }
+    }
 
     public init(
         viewModel: IntegrationsViewModel,
@@ -1066,6 +1152,7 @@ public struct MobileBotAccessContent: View {
                         .font(.footnote)
                         .foregroundStyle(isErr ? Color.orange : Color.green)
                 }
+                if provider == .github { GitHubRightsNote(l10n: l10n) }
             }
 
             if !visible.isEmpty {
@@ -1107,6 +1194,23 @@ public struct MobileBotAccessContent: View {
         } message: {
             Text(l10n.trCount("This removes access for %lld matching bots.", Int64(revokeUpdates.count)))
         }
+        .sheet(item: $repoTarget) { target in
+            GitHubRepoPickerSheet(
+                botName: target.bot,
+                grant: account.grant(for: target.bot),
+                installURL: account.gitHubAuth == .app ? viewModel.gitHubInstallURL : nil,
+                l10n: l10n,
+                load: { [viewModel] in
+                    guard let backend = viewModel.gitHubBackend else { throw IntegrationsAPIError.olderServer }
+                    return try await backend.listGitHubRepos(accountID: account.id)
+                },
+                save: { [viewModel] repos in
+                    await viewModel.setGitHubAccess(
+                        account: account, botName: target.bot, access: target.access, repos: repos
+                    )
+                }
+            )
+        }
     }
 
     private func botRow(bot: String, account: MobileIntegrationAccount) -> some View {
@@ -1129,6 +1233,10 @@ public struct MobileBotAccessContent: View {
                         get: { current },
                         set: { next in
                             guard next != current else { return }
+                            if account.asksForRepositories(botName: bot, access: next) {
+                                repoTarget = RepoTarget(bot: bot, access: next)
+                                return
+                            }
                             Task { await viewModel.setBotAccess(account: account, botName: bot, access: next) }
                         }
                     )
@@ -1139,6 +1247,22 @@ public struct MobileBotAccessContent: View {
                 }
                 .labelsHidden()
                 .disabled(viewModel.isBusy || isUpdating)
+            }
+
+            if account.provider == .github && current != .none {
+                Button {
+                    repoTarget = RepoTarget(bot: bot, access: current)
+                } label: {
+                    HStack(spacing: 6) {
+                        GitHubRepoSummary(grant: account.grant(for: bot), l10n: l10n)
+                        Spacer(minLength: 4)
+                        Text(l10n.tr("Edit")).font(.footnote).foregroundStyle(.tint)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isBusy || isUpdating)
+                .accessibilityIdentifier("integrations.botAccess.repositories.\(bot)")
             }
 
             if account.ingestGroups && current != .none {

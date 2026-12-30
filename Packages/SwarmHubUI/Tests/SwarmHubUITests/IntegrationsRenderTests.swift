@@ -28,8 +28,39 @@ private struct SampleTransport: SwarmHubHTTPTransport {
     }
 }
 
+private struct GitHubSampleTransport: SwarmHubHTTPTransport {
+    func execute(_ endpoint: SwarmHubEndpoint) async throws -> SwarmHubHTTPResponse {
+        let json = """
+        {"drafts":[{"id":"d1","account_id":"g1","account_login":"sample-user","bot_name":"Bot 1","repo_id":1,
+        "repo_full_name":"sample/one","repo_private":false,"action":"pr_create","title":"Add a sample","body":"What changed",
+        "base":"main","head":"sample-branch","payload_digest":"x","expected_head_sha":"0123456789abcdef","status":"pending",
+        "created_ms":1,"updated_ms":2}]}
+        """
+        return SwarmHubHTTPResponse(data: Data(json.utf8), statusCode: 200)
+    }
+}
+
 /// Lays the phone screens out in light, dark and large text; saves pictures when SWARMHUB_RENDER_DIR is set.
 @MainActor @Suite(.serialized) struct IntegrationsRenderTests {
+    @Test(arguments: [false, true]) func gitHubSheetsAndCardsLayOut(_ dark: Bool) async throws {
+        let backend = SwarmHubIntegrationsClient(transport: GitHubSampleTransport())
+        let store = GitHubDraftStore(backend: backend)
+        await store.load()
+        let draft = try #require(store.drafts.first)
+        try render("github-draft", height: 520, dark: dark) { GitHubDraftCard(draft: draft, store: store) }
+        try render("github-token", height: 640, dark: dark) {
+            GitHubSignInSheet(model: GitHubSignInModel(backend: backend) {}, appReady: false, installURL: nil)
+        }
+        try render("github-repositories", height: 520, dark: dark) {
+            GitHubRepoPickerSheet(
+                botName: "Bot 1",
+                grant: MobileIntegrationBotGrant(botName: "Bot 1", access: .read, repos: [AllowedRepo(id: 1, fullName: "sample/one")]),
+                load: { GitHubRepoListing(repos: [GitHubRepository(id: 1, fullName: "sample/one", isPrivate: true)]) },
+                save: { _ in nil }
+            )
+        }
+    }
+
     private func render(_ name: String, height: CGFloat, dark: Bool, @ViewBuilder _ view: () -> some View) throws {
         let size = CGSize(width: 390, height: height)
         let host = NSHostingView(rootView: view()

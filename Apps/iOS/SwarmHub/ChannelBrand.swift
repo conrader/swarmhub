@@ -15,6 +15,7 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
     case linkedin
     case sms
     case twitter
+    case github
     case other
 
     var displayName: String {
@@ -31,6 +32,7 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         case .linkedin: "LinkedIn"
         case .sms: "Messages"
         case .twitter: "X"
+        case .github: "GitHub"
         case .other: "Message"
         }
     }
@@ -65,6 +67,7 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         case .linkedin: Self.adaptive(light: 0x0A66C2, dark: 0x378FE9)
         case .sms: Self.adaptive(light: 0x1F9E43, dark: 0x34C759)
         case .twitter: Self.adaptive(light: 0x3F4652, dark: 0x9BA3B4)
+        case .github: Self.adaptive(light: 0x24292F, dark: 0xD0D7DE)
         case .other: .secondary
         }
     }
@@ -83,6 +86,7 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         case .linkedin: Color(red: 0x0A / 255, green: 0x66 / 255, blue: 0xC2 / 255)
         case .sms: Color(red: 0x34 / 255, green: 0xC7 / 255, blue: 0x59 / 255)
         case .twitter: Color(red: 0x14 / 255, green: 0x17 / 255, blue: 0x1A / 255)
+        case .github: Color(red: 0x24 / 255, green: 0x29 / 255, blue: 0x2F / 255)
         case .other: Color(.tertiarySystemFill)
         }
     }
@@ -129,6 +133,7 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         if value == "linkedin" || value.contains("linkedin") { return .linkedin }
         if value == "line" || value == "line official" || value == "line personal"
             || value.hasPrefix("line_") || value.hasPrefix("line-") || value.hasPrefix("line ") { return .line }
+        if value.contains("github") { return .github }
         if value == "slack" || value.contains("slack") { return .slack }
         if value == "discord" || value.contains("discord") { return .discord }
         if value == "sms" || value == "imessage" || value == "text" || value == "messages"
@@ -147,6 +152,7 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         if hint.contains("messenger") { return .messenger }
         if hint.contains("linkedin") { return .linkedin }
         if hint.contains("line_draft") || hint.contains("line_send") || hint.contains("line_chats") { return .line }
+        if hint.contains("github") { return .github }
         if hint.contains("slack") { return .slack }
         if hint.contains("discord") { return .discord }
         if hint.contains("imessage") { return .sms }
@@ -309,6 +315,10 @@ struct ChannelBadge: View {
             XLogoShape()
                 .fill(.white, style: FillStyle(eoFill: true))
                 .padding(size * 0.23)
+        case .github:
+            Image(systemName: "chevron.left.forwardslash.chevron.right")
+                .font(.system(size: size * 0.40, weight: .bold))
+                .foregroundStyle(.white)
         case .other:
             Image(systemName: "bubble.left.and.text.bubble.right.fill")
                 .font(.system(size: size * 0.46, weight: .medium))

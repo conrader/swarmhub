@@ -389,6 +389,10 @@ struct MobileChannelDraftsTests {
     @Test func detectsLineMessengerWeChatBrandsWithoutFalsePositives() {
         #expect(ChannelBrand.detect(channel: "LINE") == .line)
         #expect(ChannelBrand.detect(channel: "line_draft") == .line)
+        #expect(ChannelBrand.detect(channel: "GitHub") == .github)
+        #expect(ChannelBrand.detect(channel: "github_draft") == .github)
+        // GitHub has a draft type of its own. It is not a chat with recipients.
+        #expect(!MessagingChannel.allCases.map(\.rawValue).contains("github"))
         #expect(ChannelBrand.detect(channel: "Messenger") == .messenger)
         #expect(ChannelBrand.detect(channel: "Facebook Messenger") == .messenger)
         #expect(ChannelBrand.detect(channel: "WeChat") == .wechat)

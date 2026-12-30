@@ -11,6 +11,7 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
     case linkedin
     case sms
     case twitter
+    case github
     case other
 
     var displayName: String {
@@ -24,6 +25,7 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         case .linkedin: "LinkedIn"
         case .sms: "Messages"
         case .twitter: "X"
+        case .github: "GitHub"
         case .other: "Message"
         }
     }
@@ -44,6 +46,7 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         case .linkedin: AppColor.adaptive(light: 0x0A66C2, dark: 0x378FE9)
         case .sms: AppColor.adaptive(light: 0x1F9E43, dark: 0x34C759)
         case .twitter: AppColor.adaptive(light: 0x3F4652, dark: 0x9BA3B4)
+        case .github: AppColor.adaptive(light: 0x24292F, dark: 0xD0D7DE)
         case .other: AppColor.secondaryText
         }
     }
@@ -60,6 +63,7 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         case .linkedin: (0x0A66C2, 0x0A66C2)
         case .sms: (0x1C7D35, 0x1C7D35)
         case .twitter: (0x14171A, 0x2F3640)
+        case .github: (0x24292F, 0x32383F)
         case .other: (0x3F4652, 0x4B5563)
         }
     }
@@ -81,6 +85,7 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         case .linkedin: Color(red: 0x0A / 255, green: 0x66 / 255, blue: 0xC2 / 255)
         case .sms: Color(red: 0x34 / 255, green: 0xC7 / 255, blue: 0x59 / 255)
         case .twitter: Color(red: 0x14 / 255, green: 0x17 / 255, blue: 0x1A / 255)
+        case .github: Color(red: 0x24 / 255, green: 0x29 / 255, blue: 0x2F / 255)
         case .other: AppColor.raised
         }
     }
@@ -134,6 +139,7 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         if value == "whatsapp" || value == "wa" || value.contains("whatsapp") { return .whatsapp }
         if value == "gmail" || value == "googlemail" || value == "google mail" || value.contains("gmail") { return .gmail }
         if value == "telegram" || value == "tg" || value.contains("telegram") { return .telegram }
+        if value.contains("github") { return .github }
         if value == "slack" || value.contains("slack") { return .slack }
         if value == "discord" || value.contains("discord") { return .discord }
         if value == "linkedin" || value.contains("linkedin") { return .linkedin }
@@ -149,6 +155,7 @@ enum ChannelBrand: String, CaseIterable, Equatable, Sendable {
         if hint.contains("whatsapp") { return .whatsapp }
         if hint.contains("gmail") || hint.contains("googlemail") { return .gmail }
         if hint.contains("telegram") { return .telegram }
+        if hint.contains("github") { return .github }
         if hint.contains("slack") { return .slack }
         if hint.contains("discord") { return .discord }
         if hint.contains("linkedin") { return .linkedin }
@@ -236,6 +243,10 @@ struct ChannelBadge: View {
             XLogoShape()
                 .fill(.white, style: FillStyle(eoFill: true))
                 .padding(size * 0.23)
+        case .github:
+            Image(systemName: "chevron.left.forwardslash.chevron.right")
+                .font(.system(size: size * 0.40, weight: .bold))
+                .foregroundStyle(.white)
         case .other:
             Image(systemName: "bubble.left.and.text.bubble.right.fill")
                 .font(.system(size: size * 0.46, weight: .medium))

@@ -1,4 +1,6 @@
 import AppKit
+import SwarmHubCore
+import SwarmHubUI
 import SwiftUI
 
 /// Assistant Markdown with inline cards: choices, drafts, link pills and images (see `ChatCardParser`); swarmhub blocks read
@@ -970,7 +972,57 @@ struct DraftCardView: View {
 
     var body: some View {
         StoreAware { relay in
-            DraftCardViewBody(store: relay.store, message: message, target: target, index: index, draft: draft, shownContent: shownContent)
+            let card = DraftCardViewBody(
+                store: relay.store, message: message, target: target, index: index, draft: draft, shownContent: shownContent
+            )
+            if ChannelBrand.detect(channel: draft.channel, from: draft.from, isEmail: false) == .github,
+               let github = try? relay.store.herdrClient().github {
+                let bot = target.flatMap(relay.store.actionConversation)?.0
+                GitHubChatDraftCard(
+                    backend: github,
+                    text: GitHubDraftCardText(botName: bot?.name, from: draft.from, to: draft.to, body: draft.body)
+                ) { card }
+            } else {
+                card
+            }
+        }
+    }
+}
+
+/// A draft for GitHub in a chat. The server's own draft replaces it, because only that one can be approved:
+/// it says where the text goes and carries the digest. Until it is found, the bot's text stays visible.
+private struct GitHubChatDraftCard<Fallback: View>: View {
+    let text: GitHubDraftCardText
+    let fallback: Fallback
+    @State private var drafts: GitHubDraftStore
+    @State private var matchedID: String?
+
+    init(backend: any GitHubIntegrationsBackend, text: GitHubDraftCardText, @ViewBuilder fallback: () -> Fallback) {
+        self.text = text
+        self.fallback = fallback()
+        _drafts = State(initialValue: GitHubDraftStore(backend: backend))
+    }
+
+    private var matched: GitHubDraft? { drafts.drafts.first { $0.id == matchedID } }
+    private var isFinished: Bool { matched?.status.isFinal == true }
+
+    var body: some View {
+        Group {
+            if let draft = matched {
+                GitHubDraftCard(draft: draft, store: drafts)
+            } else {
+                fallback
+            }
+        }
+        // Started again when the draft is finished, which ends the wait at once: nothing changes it after that.
+        .task(id: isFinished) {
+            while !isFinished, !Task.isCancelled {
+                await drafts.load()
+                // The text changes when the person edits it, so the first match is kept.
+                if matchedID == nil { matchedID = text.match(in: drafts.drafts)?.id }
+                if isFinished { return }
+                try? await Task.sleep(for: .seconds(20))
+            }
         }
     }
 }

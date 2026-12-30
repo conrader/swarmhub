@@ -1,3 +1,5 @@
+import SwarmHubCore
+import SwarmHubUI
 import SwiftUI
 
 /// Tool actions an agent is waiting on: allow once, or deny. They expire within a minute on the server.
@@ -57,6 +59,16 @@ struct ApprovalsView: View {
                         }
                     }
                 }
+                if let drafts = store.gitHubDrafts, !drafts.open.isEmpty {
+                    Section("GitHub") {
+                        ForEach(drafts.open) { draft in
+                            GitHubDraftCard(draft: draft, store: drafts)
+                                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                        }
+                    }
+                }
                 if !store.approvals.isEmpty {
                     Section(L10n.tr("Tool Approvals")) {
                         ForEach(store.approvals) { approval in
@@ -71,13 +83,13 @@ struct ApprovalsView: View {
                 }
             }
             .overlay {
-                if store.approvals.isEmpty && store.pendingEmailDrafts.isEmpty && store.vaultRequests.isEmpty && store.pendingChannelDrafts.isEmpty && store.approvalsProblem == nil {
+                if store.approvals.isEmpty && store.pendingEmailDrafts.isEmpty && store.vaultRequests.isEmpty && store.pendingChannelDrafts.isEmpty && (store.gitHubDrafts?.open.isEmpty ?? true) && store.approvalsProblem == nil {
                     EmptyDestination(title: L10n.tr("Nothing waiting"), symbol: "checkmark.shield", description: L10n.tr("Tool approvals, Vault requests, email drafts, and channel drafts waiting for your review show here."))
                 }
             }
             .refreshable {
                 async let approvalsRefresh: Void = store.refreshApprovals(in: connection)
-                async let channelDraftsRefresh: Void = store.refreshChannelDrafts(in: connection)
+                async let channelDraftsRefresh: Void = store.refreshDrafts(in: connection)
                 _ = await (approvalsRefresh, channelDraftsRefresh)
             }
             .navigationTitle(L10n.tr("Approvals"))
@@ -90,7 +102,7 @@ struct ApprovalsView: View {
                 if !didInitialFetch || !sseLive {
                     didInitialFetch = true
                     async let approvalsRefresh: Void = store.refreshApprovals(in: connection)
-                    async let channelDraftsRefresh: Void = store.refreshChannelDrafts(in: connection)
+                    async let channelDraftsRefresh: Void = store.refreshDrafts(in: connection)
                     _ = await (approvalsRefresh, channelDraftsRefresh)
                 }
                 // Fleet SSE pushes approval updates immediately; keep only a 30s safety-net while connected,
@@ -99,7 +111,7 @@ struct ApprovalsView: View {
                     try? await Task.sleep(for: .seconds(sseLive ? 30 : 5))
                     guard !Task.isCancelled else { break }
                     async let approvalsRefresh: Void = store.refreshApprovals(in: connection)
-                    async let channelDraftsRefresh: Void = store.refreshChannelDrafts(in: connection)
+                    async let channelDraftsRefresh: Void = store.refreshDrafts(in: connection)
                     _ = await (approvalsRefresh, channelDraftsRefresh)
                 }
             }

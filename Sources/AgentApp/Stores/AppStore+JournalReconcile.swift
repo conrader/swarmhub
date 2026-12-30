@@ -198,7 +198,8 @@ extension AppStore {
                       item.detail != "telegram_draft",
                       item.detail != "line_draft",
                       item.detail != "wechat_draft",
-                      item.detail != "messenger_draft" else {
+                      item.detail != "messenger_draft",
+                      item.detail != "github_draft" else {
                     continue
                 }
                 let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
