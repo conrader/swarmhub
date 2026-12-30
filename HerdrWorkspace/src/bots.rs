@@ -1326,6 +1326,12 @@ pub(crate) fn launch_dynamic_note_excluding(
         }
         note.push_str(&fb_hint);
     }
+    if let Some(gh_hint) = crate::github_integration::prompt_hint_for_bot(&db, &bot.name, &cmd)? {
+        if !note.is_empty() {
+            note.push('\n');
+        }
+        note.push_str(&gh_hint);
+    }
     if let Some(ep_hint) = crate::episodic_memory::prompt_note_for_bot(&bot) {
         if !note.is_empty() {
             note.push('\n');

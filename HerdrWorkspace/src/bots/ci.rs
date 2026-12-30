@@ -1,10 +1,15 @@
-//! Check public pull requests without starting an agent. Only a confirmed failure enters the outbox.
+//! Check pull requests without starting an agent: with the bot's own GitHub access, or as anyone can. Only a confirmed failure enters the outbox.
 use super::{
     Ctx,
     plans::Schedule,
     rules::{About, entry},
 };
-use crate::history::History;
+use crate::{
+    github_api::{GitHubApi, GitHubError},
+    github_integration::{WatchAccess, watch_access},
+    history::History,
+    vault::Vault,
+};
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::time::Duration;
@@ -38,36 +43,37 @@ enum Outcome {
     Waiting,
     Failed(String),
     Finished(&'static str),
+    /// GitHub may not be read for this watch: it stops until someone resumes it.
+    Paused(String),
 }
 
-async fn json(client: &reqwest::Client, url: String) -> Result<Value, Option<u16>> {
-    let mut response = client.get(url).send().await.map_err(|_| None)?;
-    if !response.status().is_success() {
-        return Err(Some(response.status().as_u16()));
+const NO_PUBLIC: &str =
+    "This pull request cannot be read without GitHub access. If it is private, give this bot access in Integrations.";
+
+/// What a failed request means for the watch. Only a refusal pauses it; anything else is tried again.
+fn unread(error: GitHubError, signed_in: bool) -> Outcome {
+    match error {
+        GitHubError::NotFound if !signed_in => Outcome::Paused(NO_PUBLIC.into()),
+        GitHubError::Unauthorized | GitHubError::Forbidden | GitHubError::NotFound if signed_in => Outcome::Paused(
+            "The bot's GitHub account may no longer read this pull request. Check it in Integrations.".into(),
+        ),
+        _ => Outcome::Waiting,
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| None)? {
-        if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
-            return Err(None);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&bytes).map_err(|_| None)
 }
 
-async fn inspect(client: &reqwest::Client, url: &str) -> Outcome {
+/// Checks one pull request with `token`, or as anyone can without one. It looks for failures only and never
+/// reports a pass, so results a fine-grained token cannot read are merely not seen.
+async fn inspect(api: &GitHubApi, token: Option<&str>, url: &str) -> Outcome {
     let Some(valid) = pull_request(url) else {
         return Outcome::Finished("The pull request URL is invalid.");
     };
     let path = valid.trim_start_matches("https://github.com/");
     let (repo, number) = path.rsplit_once("/pull/").unwrap();
-    let api = format!("https://api.github.com/repos/{repo}");
-    let pr = match json(client, format!("{api}/pulls/{number}")).await {
+    let (owner, name) = repo.split_once('/').unwrap();
+    let pull = ["repos", owner, name, "pulls", number];
+    let pr: Value = match api.get_as(token, &pull, &[]).await {
         Ok(pr) => pr,
-        Err(Some(404 | 410)) => {
-            return Outcome::Finished("GitHub could not find a public pull request at this URL.");
-        }
-        Err(_) => return Outcome::Waiting,
+        Err(error) => return unread(error, token.is_some()),
     };
     if pr["state"] == "closed" {
         return Outcome::Finished("The pull request closed.");
@@ -79,34 +85,84 @@ async fn inspect(client: &reqwest::Client, url: &str) -> Outcome {
     else {
         return Outcome::Waiting;
     };
+    let mut failed = None;
     // All statuses participate in the latest per-name filter, including reruns in progress.
     for page in 1..=10 {
-        let Ok(checks) = json(
-            client,
-            format!("{api}/commits/{sha}/check-runs?filter=latest&per_page=100&page={page}"),
-        )
-        .await
-        else {
-            break;
+        let page = page.to_string();
+        let query = [("filter", "latest"), ("per_page", "100"), ("page", page.as_str())];
+        let checks: Value = match api.get_as(token, &["repos", owner, name, "commits", sha, "check-runs"], &query).await {
+            Ok(checks) => checks,
+            // A fine-grained token cannot read check runs; the workflow runs stand in for them.
+            Err(GitHubError::Forbidden | GitHubError::NotFound) if token.is_some() => {
+                let query = [("head_sha", sha), ("per_page", "100")];
+                let runs: Result<Value, _> = api.get_as(token, &["repos", owner, name, "actions", "runs"], &query).await;
+                failed = runs
+                    .ok()
+                    .and_then(|runs| failed_check(runs["workflow_runs"].as_array()?, sha))
+                    .map(|id| format!("https://github.com/{repo}/actions/runs/{id}"));
+                break;
+            }
+            Err(_) => break,
         };
         let Some(runs) = checks["check_runs"].as_array() else {
             break;
         };
-        if let Some(id) = failed_check(runs, sha) {
-            // Ignore a failure from a head that changed while its checks were being read.
-            if let Ok(current) = json(client, format!("{api}/pulls/{number}")).await
-                && current["state"] == "open"
-                && current.pointer("/head/sha").and_then(Value::as_str) == Some(sha)
-            {
-                return Outcome::Failed(format!("https://github.com/{repo}/runs/{id}"));
-            }
-            return Outcome::Waiting;
-        }
-        if runs.len() < 100 {
+        failed = failed_check(runs, sha).map(|id| format!("https://github.com/{repo}/runs/{id}"));
+        if failed.is_some() || runs.len() < 100 {
             break;
         }
     }
+    if failed.is_none()
+        && let Ok(status) = api.get_as::<Value>(token, &["repos", owner, name, "commits", sha, "status"], &[]).await
+        && crate::triggers::github::detect_ci_failure(repo, sha, None, Some(&status)).is_some()
+    {
+        failed = Some(format!("https://github.com/{repo}/commit/{sha}"));
+    }
+    if let Some(link) = failed
+        // Ignore a failure from a head that changed while its checks were being read.
+        && let Ok(current) = api.get_as::<Value>(token, &pull, &[]).await
+        && current["state"] == "open"
+        && current.pointer("/head/sha").and_then(Value::as_str) == Some(sha)
+    {
+        return Outcome::Failed(link);
+    }
     Outcome::Waiting
+}
+
+type Watch = (i64, String, String, i64);
+
+/// Checks one pull request for every bot that watches it. Each bot's rights decide how it is read, and only
+/// bots reading with the same account (or none) share an answer.
+async fn check(api: &GitHubApi, history: &History, vault: Option<&Vault>, batch: Vec<Watch>) -> Vec<(Watch, Outcome)> {
+    let mut answers: Vec<(Option<String>, Outcome)> = Vec::new();
+    let mut checked = Vec::with_capacity(batch.len());
+    for watch in batch {
+        let url = watch.2.clone();
+        let repo = url.trim_start_matches("https://github.com/").split("/pull/").next().unwrap_or_default();
+        let (account, token) = match watch_access(api, history, vault, &watch.1, repo).await {
+            WatchAccess::Public => (None, None),
+            WatchAccess::Account(found) => (Some(found.account_id), Some(found.token)),
+            WatchAccess::Refused(why) => {
+                checked.push((watch, Outcome::Paused(why)));
+                continue;
+            }
+            WatchAccess::Later => {
+                checked.push((watch, Outcome::Waiting));
+                continue;
+            }
+        };
+        let known = answers.iter().find(|(asked, _)| *asked == account).map(|(_, outcome)| outcome.clone());
+        let outcome = match known {
+            Some(outcome) => outcome,
+            None => {
+                let outcome = inspect(api, token.as_deref(), &url).await;
+                answers.push((account, outcome.clone()));
+                outcome
+            }
+        };
+        checked.push((watch, outcome));
+    }
+    checked
 }
 
 fn failed_check(runs: &[Value], sha: &str) -> Option<u64> {
@@ -138,6 +194,18 @@ fn settle(ctx: &Ctx<'_>, id: i64, bot: &str, url: &str, outcome: &Outcome) -> ru
                 params![id, bot, schedule, ctx.now],
             )? == 1 {
                 crate::ci_push::enqueue(ctx.db, id, bot, ctx.now)?;
+            }
+        }
+        Outcome::Paused(reason) => {
+            // Off until someone resumes it, so the owner is told once.
+            if ctx.db.execute(
+                &format!("UPDATE bot_checkins SET enabled=0,control_revision=control_revision+1 WHERE {owned}"),
+                params![id, bot],
+            )? == 1
+            {
+                let text = format!("CI watch paused for {url}. {reason}");
+                let about = About { code: Some("ci_watch"), checkin: Some(id), ..Default::default() };
+                entry(ctx, bot, "notice", &text, about, true, false)?;
             }
         }
         Outcome::Finished(reason) => {
@@ -210,27 +278,19 @@ fn reserve(ctx: &Ctx<'_>) -> rusqlite::Result<Vec<(i64, String, String, i64)>> {
     Ok(batch)
 }
 
-pub(super) async fn serve(history: History) {
-    let Ok(client) = reqwest::Client::builder()
-        .user_agent("SwarmHub-CI-watch")
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(12))
-        .build()
-    else {
-        return;
-    };
+pub(super) async fn serve(history: History, vault: Option<Vault>) {
+    let api = GitHubApi::production();
     loop {
         // Reserve a single PR, grouping all interested bots. The lease also bounds retries after a restart.
-        let batch = super::write(&history, reserve);
-        if let Ok(batch) = batch
-            && let Some((_, _, url, _)) = batch.first()
+        if let Ok(batch) = super::write(&history, reserve)
+            && !batch.is_empty()
         {
-            let outcome = inspect(&client, url).await;
+            let checked = check(&api, &history, vault.as_ref(), batch).await;
             let _ = super::write(&history, |ctx| {
-                for (id, bot, url, revision) in &batch {
+                for ((id, bot, url, revision), outcome) in &checked {
                     let current: bool = ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM bot_checkins
                         WHERE bot=?1 AND id=?2 AND control_revision=?3 AND enabled)", params![bot,id,revision], |r| r.get(0))?;
-                    if current { settle(ctx, *id, bot, url, &outcome)?; }
+                    if current { settle(ctx, *id, bot, url, outcome)?; }
                 }
                 Ok(())
             });
@@ -299,6 +359,47 @@ mod tests {
             assert!(reserve(ctx)?.is_empty());
             assert!(plans::checkins(ctx.db, None, false)?.is_empty());
             assert_eq!(plans::fire_due(ctx)?, 0);
+            Ok(())
+        });
+    }
+
+    #[tokio::test]
+    async fn each_bot_is_checked_with_its_own_access() {
+        let w = crate::github_integration::flow_tests::world().await;
+        w.grant("Shop", "read").await;
+        let url = "https://github.com/acme/api/pull/8";
+        let batch = |names: &[&str]| -> Vec<Watch> {
+            names.iter().map(|name| (1, testing::bot(&w.history, name).id, url.to_owned(), 0)).collect()
+        };
+        let checked = check(&w.api, &w.history, Some(&w.vault), batch(&["Shop", "Jarvis"])).await;
+        // The token cannot read check runs, so the failure comes from the workflow runs.
+        assert!(matches!(&checked[0].1, Outcome::Failed(link) if link.ends_with("/actions/runs/31")));
+        // Jarvis has no access: it learns nothing from Shop's answer.
+        assert!(matches!(&checked[1].1, Outcome::Paused(why) if !why.contains("not found")));
+        w.history.db().unwrap().execute("UPDATE github_accounts SET status='needs_reconnect'", []).unwrap();
+        let lost = check(&w.api, &w.history, Some(&w.vault), batch(&["Shop"])).await;
+        assert!(matches!(&lost[0].1, Outcome::Paused(_)));
+        for (error, signed_in, paused) in [
+            (GitHubError::Unauthorized, true, true), (GitHubError::Forbidden, true, true),
+            (GitHubError::RateLimited, true, false), (GitHubError::Forbidden, false, false),
+        ] {
+            assert_eq!(matches!(unread(error, signed_in), Outcome::Paused(_)), paused, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_paused_watch_tells_its_owner_once() {
+        let (_scratch, history) = testing::journal(&["Owner"]);
+        let bot = testing::bot(&history, "Owner");
+        testing::at(&history, 1_000, &Settings::default(), |ctx| {
+            let watch = plans::plan(ctx, &bot, &plans::When::Ci { url: TEST_PR.into() }, "Watch", "person")?.unwrap();
+            for _ in 0..2 {
+                settle(ctx, watch.id, &bot.id, TEST_PR, &Outcome::Paused("No access.".into()))?;
+            }
+            let state: (bool, i64) = ctx.db.query_row(
+                "SELECT enabled,control_revision FROM bot_checkins WHERE id=?1", [watch.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            assert!(!state.0);
+            assert!(reserve(ctx)?.is_empty());
             Ok(())
         });
     }

@@ -1392,7 +1392,7 @@ fn listed(ctx: &Ctx<'_>, filter: &str, value: i64, limit: usize, offset: usize) 
 }
 
 /// Untrusted text cannot close the fence it is quoted in.
-fn fence(text: &str) -> String {
+pub(crate) fn fence(text: &str) -> String {
     text.replace("UNTRUSTED_EVENT_DATA", "UNTRUSTED-EVENT-DATA")
 }
 
@@ -2141,7 +2141,16 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
                 let Ok(cfg) = serde_json::from_value::<github::GitHubConfig>(source_config(&trigger.config)) else {
                     continue;
                 };
-                let outcome = github::poll(client, &cfg, trigger.etag.as_deref()).await;
+                let granted = match cfg.account_id.as_deref() {
+                    None => None,
+                    Some(account) => Some(
+                        crate::github_integration::account_token(
+                            &w.history, w.vault.as_ref(), &trigger.owner_bot, &cfg.repo, account,
+                        )
+                        .await,
+                    ),
+                };
+                let outcome = github::poll(client, &cfg, trigger.etag.as_deref(), granted).await;
                 let _ = bots::write(&w.history, |ctx| {
                     if !awake(ctx.db)? { return Ok(()); }
                     woke |= apply_github(ctx, &trigger, &cfg, next_ms, &outcome)?;

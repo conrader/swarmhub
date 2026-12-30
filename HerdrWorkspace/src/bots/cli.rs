@@ -238,6 +238,7 @@ pub(crate) enum Ask {
     Line { command: crate::line_integration::Command },
     Wechat { command: crate::wechat_integration::Command },
     Messenger { command: crate::messenger_integration::Command },
+    Github { command: Box<crate::github_integration::Command> },
     CompletionInbox { id: Option<String> },
     CompletionAck { id: String },
     Park { command: Box<crate::parks::Command> },

@@ -166,22 +166,42 @@ fn has_launch_key(key: Option<&str>) -> bool {
     key.is_some_and(|key| !key.is_empty())
 }
 
-fn session_tool_caps(launch_key: Option<&str>) -> (bool, bool, bool, bool) {
+/// Which optional tools a session is shown. The server still checks the bot's rights on every call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ToolCaps {
+    pub gmail_read: bool,
+    pub gmail_draft: bool,
+    pub gmail_send: bool,
+    pub episodic_memory: bool,
+    /// `github_list` and `github_read`.
+    pub github_read: bool,
+    pub github_propose: bool,
+}
+
+fn session_tool_caps(launch_key: Option<&str>) -> ToolCaps {
     let Some(launch) = launch_key.filter(|k| !k.is_empty()) else {
-        return (false, false, false, false);
+        return ToolCaps::default();
     };
-    let episodic_remote = crate::episodic_memory::is_feature_enabled();
+    let unknown = ToolCaps {
+        gmail_read: true,
+        gmail_draft: true,
+        gmail_send: true,
+        episodic_memory: crate::episodic_memory::is_feature_enabled(),
+        github_read: true,
+        github_propose: true,
+    };
     let Some(path) = std::env::var_os("SWARMHUB_JOURNAL").filter(|p| !p.is_empty()) else {
         // Remote spool sessions without local DB access rely on server-side grant enforcement.
-        return (true, true, true, episodic_remote);
+        return unknown;
     };
     let Ok(db) = crate::history::connection(std::path::Path::new(&path)) else {
-        return (true, true, true, episodic_remote);
+        return unknown;
     };
     let (gmail_read, gmail_draft, gmail_send) =
         crate::gmail_integration::gmail_mcp_caps_for_launch(&db, launch);
-    let episodic = crate::episodic_memory::mcp_enabled_for_launch(&db, launch);
-    (gmail_read, gmail_draft, gmail_send, episodic)
+    let episodic_memory = crate::episodic_memory::mcp_enabled_for_launch(&db, launch);
+    let (github_read, github_propose) = crate::github_integration::mcp_caps_for_launch(&db, launch);
+    ToolCaps { gmail_read, gmail_draft, gmail_send, episodic_memory, github_read, github_propose }
 }
 
 /// Handles one parsed JSON-RPC 2.0 message. Returns `None` for notifications (no `id`).
@@ -206,7 +226,13 @@ pub(super) fn handle_message_with_gmail_caps(
     handle_message_with_caps_resolver(
         message,
         tools_enabled,
-        &|| (include_gmail_read, include_gmail_draft, include_gmail_send, true),
+        &|| ToolCaps {
+            gmail_read: include_gmail_read,
+            gmail_draft: include_gmail_draft,
+            gmail_send: include_gmail_send,
+            episodic_memory: true,
+            ..ToolCaps::default()
+        },
         exec,
     )
 }
@@ -214,7 +240,7 @@ pub(super) fn handle_message_with_gmail_caps(
 fn handle_message_with_caps_resolver(
     message: &Value,
     tools_enabled: bool,
-    tool_caps: &dyn Fn() -> (bool, bool, bool, bool),
+    tool_caps: &dyn Fn() -> ToolCaps,
     exec: &dyn Fn(Action) -> Result<String, String>,
 ) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -252,19 +278,7 @@ fn handle_message_with_caps_resolver(
             rpc_result(id, tool_err("SwarmHub MCP tools require an enabled SwarmHub launch.".into()))
         }
         "tools/list" => {
-            let (include_gmail_read, include_gmail_draft, include_gmail_send, include_episodic_memory) =
-                tool_caps();
-            rpc_result(
-                id,
-                json!({
-                    "tools": tool_definitions_for(
-                        include_gmail_read,
-                        include_gmail_draft,
-                        include_gmail_send,
-                        include_episodic_memory,
-                    )
-                }),
-            )
+            rpc_result(id, json!({ "tools": tool_definitions_for(tool_caps()) }))
         }
         "tools/call" => {
             let name = params
@@ -1733,6 +1747,9 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 reply_to: optional_str(args, "reply_to"),
             },
         },
+        "github_list" | "github_read" | "github_propose" => cli::Ask::Github {
+            command: Box::new(crate::github_integration::parse_tool(name, args)?),
+        },
         other => return Err(format!("Unknown SwarmHub tool `{other}`.")),
     };
     Ok(Action::Bot(ask))
@@ -1811,12 +1828,7 @@ fn board_tool_definitions() -> Value {
     ])
 }
 
-fn tool_definitions_for(
-    include_gmail_read: bool,
-    include_gmail_draft: bool,
-    include_gmail_send: bool,
-    include_episodic_memory: bool,
-) -> Value {
+fn tool_definitions_for(caps: ToolCaps) -> Value {
     let todo_reference =
         json!({"oneOf": [{"type": "string", "minLength": 1}, {"type": "integer", "minimum": 1}]});
     let mut tools = json!([
@@ -3050,7 +3062,7 @@ fn tool_definitions_for(
         all.extend(board);
     }
     tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
-    if include_episodic_memory {
+    if caps.episodic_memory {
         tools
             .as_array_mut()
             .unwrap()
@@ -3061,21 +3073,28 @@ fn tool_definitions_for(
     tools.as_array_mut().unwrap().extend(super::dialogs::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::gdrive_integration::tool_definitions());
     tools.as_array_mut().unwrap().extend(crate::gmail_integration::mcp_definitions_for_caps(
-        include_gmail_read,
-        include_gmail_draft,
-        include_gmail_send,
+        caps.gmail_read,
+        caps.gmail_draft,
+        caps.gmail_send,
     ));
     tools.as_array_mut().unwrap().extend(crate::whatsapp_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::telegram_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::line_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::wechat_integration::mcp_definitions());
     tools.as_array_mut().unwrap().extend(crate::messenger_integration::mcp_definitions());
+    tools.as_array_mut().unwrap().extend(crate::github_integration::mcp_definitions(caps));
     tools
 }
 
 #[cfg(test)]
 fn tool_definitions() -> Value {
-    tool_definitions_for(true, true, true, true)
+    tool_definitions_for(ToolCaps {
+        gmail_read: true,
+        gmail_draft: true,
+        gmail_send: true,
+        episodic_memory: true,
+        ..ToolCaps::default()
+    })
 }
 
 /// Kept out of the main list, whose `json!` is near the crate's macro recursion limit.
@@ -4548,7 +4567,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let resolver = || {
             calls.fetch_add(1, Ordering::SeqCst);
-            (false, true, true, true)
+            ToolCaps { gmail_draft: true, gmail_send: true, episodic_memory: true, ..ToolCaps::default() }
         };
         let noop = |_: Action| Ok("ok".into());
 

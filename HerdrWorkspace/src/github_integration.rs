@@ -21,6 +21,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod drafts;
+mod tools;
+
+pub(crate) use drafts::{dispatch_card_approved_drafts, ready_approved_draft_ids, stage_card_approved_draft};
+pub(crate) use tools::{
+    CLI_USAGE, Command, bot_command_async, cli, mcp_caps_for_launch, mcp_definitions, parse_tool, prompt_hint_for_bot,
+};
+
 const MAX_REPOS: usize = 100;
 const MAX_GRANTS: usize = 200;
 const NO_VAULT: &str = "Set up the workspace Vault before connecting GitHub.";
@@ -298,7 +306,6 @@ fn save_grant(
 // ---- authorize ----
 
 /// What an action needs (the table in the design: reading, commenting, or creating issues and PRs).
-#[allow(dead_code, reason = "the bot tools and watches that ask for more than Read come next")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Need {
     Read,
@@ -331,7 +338,6 @@ pub(crate) enum AccessError {
 }
 
 impl AccessError {
-    #[allow(dead_code, reason = "the bot tools that show it come next")]
     pub(crate) fn message(&self) -> String {
         match self {
             Self::NotABot => "Only a bot can use GitHub accounts. Helpers return what they need in their final answer.".into(),
@@ -345,6 +351,11 @@ impl AccessError {
             Self::Auth(error) => error.message().into(),
         }
     }
+
+    /// Whether asking again later can help without anyone changing a right or a sign-in.
+    pub(crate) fn is_temporary(&self) -> bool {
+        matches!(self, Self::Auth(AuthError::Storage | AuthError::GitHub(_)))
+    }
 }
 
 impl From<StoreError> for AccessError {
@@ -354,10 +365,11 @@ impl From<StoreError> for AccessError {
 }
 
 /// A repository one bot may use now, with the client to use it. It has no `Debug`: it holds a token.
-#[allow(dead_code, reason = "read by the bot tools and watches that come next")]
 pub(crate) struct AuthorizedRepo {
     pub account_id: String,
     pub login: String,
+    /// Signed in with a fine-grained token, which cannot read check runs.
+    pub pat: bool,
     pub repo: Repo,
     pub api: GitHubApi,
     pub token: String,
@@ -411,7 +423,6 @@ fn permitted(
 
 /// Checks that this bot may do this in this repository now, and supplies the client for it. Call it for
 /// every use and every poll: rights, the account and the repository behind a name can all change.
-#[allow(dead_code, reason = "the bot tools, CI watches and triggers that call it come next")]
 pub(crate) async fn authorize(
     history: &History,
     vault: Option<&Vault>,
@@ -456,12 +467,76 @@ async fn authorize_with(
         return Err(AccessError::NotAllowed);
     }
     Ok(AuthorizedRepo {
+        pat: !account.is_app(),
         account_id: account.id,
         login: account.login,
         repo: found,
         api: api.clone(),
         token,
     })
+}
+
+/// The token of the account a trigger is bound to, if its owner bot may read `repo` with it now.
+pub(crate) async fn account_token(
+    history: &History,
+    vault: Option<&Vault>,
+    owner_bot: &str,
+    repo: &str,
+    account_id: &str,
+) -> Result<String, AccessError> {
+    let owner = {
+        let db = history.db()?;
+        crate::bots::one(&db, owner_bot).map_err(StoreError::from)?
+    };
+    let owner = Who::Bot(Box::new(owner.ok_or(AccessError::NotABot)?));
+    Ok(authorize(history, vault, &owner, repo, Need::Read, Some(account_id)).await?.token)
+}
+
+/// How one bot's CI watch reads a pull request.
+pub(crate) enum WatchAccess {
+    /// No GitHub access covers the repository: read it as anyone can.
+    Public,
+    Account(Box<AuthorizedRepo>),
+    /// The bot's account may no longer read it. Nothing else is tried in its place.
+    Refused(String),
+    Later,
+}
+
+/// Decided anew for each bot and each check, so one bot's account never reads for another bot.
+pub(crate) async fn watch_access(
+    api: &GitHubApi,
+    history: &History,
+    vault: Option<&Vault>,
+    bot_id: &str,
+    repo: &str,
+) -> WatchAccess {
+    let chosen = || -> Result<Option<(crate::bots::Bot, String)>, AccessError> {
+        let db = history.db()?;
+        let bot = crate::bots::one(&db, bot_id).map_err(StoreError::from)?.ok_or(AccessError::NotABot)?;
+        // Several accounts may cover the repository; the oldest that works reads it.
+        for account in Account::all(&db).map_err(StoreError::from)? {
+            if permitted(&db, &bot.name, repo, Need::Read, Some(&account.id)).is_ok() {
+                return Ok(Some((bot, account.id)));
+            }
+        }
+        match permitted(&db, &bot.name, repo, Need::Read, None) {
+            Err(AccessError::NoAccount | AccessError::NotAllowed) => Ok(None),
+            Err(error) => Err(error),
+            Ok((account, _)) => Ok(Some((bot, account.id))),
+        }
+    };
+    let error = match chosen() {
+        Ok(None) => return WatchAccess::Public,
+        Ok(Some((bot, account))) => {
+            let bot = Who::Bot(Box::new(bot));
+            match authorize_with(api, history, vault, &bot, repo, Need::Read, Some(&account)).await {
+                Ok(found) => return WatchAccess::Account(Box::new(found)),
+                Err(error) => error,
+            }
+        }
+        Err(error) => error,
+    };
+    if error.is_temporary() { WatchAccess::Later } else { WatchAccess::Refused(error.message()) }
 }
 
 // ---- Rights commands (`bot rights`, `bot_rights_show`, `bot_rights_set`) ----
@@ -547,6 +622,7 @@ pub(crate) fn set_bot_grant(
             Ok(previous) => previous,
             Err(why) => return Ok(Err(why)),
         };
+        drafts::cancel_refused(db, &account.id, at)?;
         let grant = Grant::of_bot(db, &account.id, bot_name)?;
         updated.push(json!({
             "account_id": account.id,
@@ -618,6 +694,16 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/integrations/github/accounts/{id}/test", post(test_account))
         .route("/api/integrations/github/accounts/{id}/repos", get(list_repos))
         .route("/api/integrations/github/accounts/{id}/grants", put(put_grants))
+        .merge(drafts::routes())
+        .route(
+            "/github-connect.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/github-connect.js"),
+                )
+            }),
+        )
 }
 
 #[derive(Default, Deserialize)]
@@ -999,9 +1085,11 @@ async fn remove_account(history: &History, vault: Option<&Vault>, id: &str) -> R
         .remove_connector(history, &github_auth::vault_token_key(&account.id))?;
     let mut db = history.db()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(StoreError::from)?;
+    // Without grants no waiting draft is allowed, so their cards close and their bots are told.
+    tx.execute("DELETE FROM github_bot_grants WHERE account_id=?1", [&account.id]).map_err(StoreError::from)?;
+    drafts::cancel_refused(&tx, &account.id, now()).map_err(StoreError::from)?;
     for sql in [
         "DELETE FROM github_drafts WHERE account_id=?1",
-        "DELETE FROM github_bot_grants WHERE account_id=?1",
         "DELETE FROM github_accounts WHERE id=?1",
     ] {
         tx.execute(sql, [&account.id]).map_err(StoreError::from)?;
@@ -1135,9 +1223,12 @@ async fn save_grants(
             return Err(Failure::Input(FIRST_GRANT).into());
         }
     }
+    drafts::cancel_refused(&tx, id, at).map_err(StoreError::from)?;
     tx.commit().map_err(StoreError::from)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod flow_tests;

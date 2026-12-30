@@ -8,6 +8,7 @@
 //! - `merge_conflict` (PR `mergeable == false` / `mergeable_state == "dirty"`)
 //! - `labeled_issues` (open issues matching a required label)
 
+use crate::github_integration::AccessError;
 use reqwest::header::{AUTHORIZATION, ETAG, IF_NONE_MATCH, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,6 +30,10 @@ pub(crate) struct GitHubConfig {
     /// Optional label filter (for `labeled_issues`, e.g. `"bug"` or `"urgent"`).
     #[serde(default)]
     pub label: Option<String>,
+    /// The connected GitHub account to read with, by id. Its rights for the owner bot are checked on every
+    /// poll. Left out: the server's own GitHub sign-in, as triggers made before accounts existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
 }
 
 fn default_watch() -> String {
@@ -119,6 +124,11 @@ pub(crate) fn validate_config(cfg: &GitHubConfig) -> Result<(), String> {
         && cfg.pr_number.is_none()
     {
         return Err(format!("GitHub watch '{}' requires `pr_number`.", cfg.watch));
+    }
+    if cfg.account_id.as_deref().is_some_and(|id| {
+        !(1..=64).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    }) {
+        return Err("GitHub `account_id` must be the id of a connected GitHub account.".into());
     }
     Ok(())
 }
@@ -344,13 +354,40 @@ pub(crate) fn detect_labeled_issue(repo: &str, label: &str, issues: &Value) -> O
     ))
 }
 
-/// Polls GitHub once with ETag caching and zero LLM calls.
+/// The credential for one poll. A trigger bound to an account uses `granted` or nothing: a refused account
+/// never falls back to `server`, the server's own sign-in.
+fn credential(
+    cfg: &GitHubConfig,
+    granted: Option<Result<String, AccessError>>,
+    server: impl FnOnce() -> Option<String>,
+) -> Result<Option<String>, CheckOutcome> {
+    if cfg.account_id.is_none() {
+        return Ok(server());
+    }
+    match granted {
+        Some(Ok(token)) => Ok(Some(token)),
+        Some(Err(error)) => {
+            Err(CheckOutcome::Unavailable { reason: error.message(), sign_in: !error.is_temporary() })
+        }
+        None => Err(CheckOutcome::Unavailable {
+            reason: "The GitHub account of this trigger was not checked.".into(),
+            sign_in: false,
+        }),
+    }
+}
+
+/// Polls GitHub once with ETag caching and zero LLM calls. `granted` is what the owner bot's rights gave for
+/// `cfg.account_id`, checked just before.
 pub(crate) async fn poll(
     client: &reqwest::Client,
     cfg: &GitHubConfig,
     etag: Option<&str>,
+    granted: Option<Result<String, AccessError>>,
 ) -> CheckOutcome {
-    poll_at(client, "https://api.github.com", resolve_token(), cfg, etag).await
+    match credential(cfg, granted, resolve_token) {
+        Ok(token) => poll_at(client, "https://api.github.com", token, cfg, etag).await,
+        Err(refused) => refused,
+    }
 }
 
 async fn poll_at(
@@ -501,6 +538,7 @@ mod tests {
             pr_number: Some(17),
             git_ref: None,
             label: None,
+            account_id: None,
         }
     }
 
@@ -531,6 +569,24 @@ mod tests {
                 "{outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_bound_account_never_falls_back_to_the_server_sign_in() {
+        let server = || -> Option<String> { panic!("the server's own sign-in was used") };
+        let mut cfg = watching("ci_failure");
+        cfg.account_id = Some("abc123".into());
+        assert!(validate_config(&cfg).is_ok());
+        for refused in [AccessError::NoAccount, AccessError::Disabled, AccessError::NotAllowed, AccessError::NotABot] {
+            let outcome = credential(&cfg, Some(Err(refused.clone())), server).unwrap_err();
+            assert_eq!(outcome, CheckOutcome::Unavailable { reason: refused.message(), sign_in: true });
+        }
+        assert!(credential(&cfg, None, server).is_err());
+        assert_eq!(credential(&cfg, Some(Ok("granted".into())), server).unwrap().as_deref(), Some("granted"));
+        // Triggers made before accounts existed keep the server's sign-in.
+        cfg.account_id = None;
+        assert_eq!(credential(&cfg, None, || Some("server".into())).unwrap().as_deref(), Some("server"));
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("account_id"));
     }
 
     #[tokio::test]
@@ -587,6 +643,7 @@ mod tests {
             pr_number: None,
             git_ref: Some("main".into()),
             label: None,
+            account_id: None,
         })
         .is_ok());
     }

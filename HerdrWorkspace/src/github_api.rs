@@ -25,6 +25,8 @@ pub(crate) enum GitHubError {
     RateLimited,
     Unavailable,
     Unreadable,
+    /// 422 and the like: GitHub understood the request and did not accept it.
+    Rejected,
 }
 
 impl GitHubError {
@@ -36,8 +38,18 @@ impl GitHubError {
             Self::RateLimited => "GitHub's rate limit was reached. Try again later.",
             Self::Unavailable => "GitHub could not be reached. Try again later.",
             Self::Unreadable => "GitHub sent a reply SwarmHub could not read.",
+            Self::Rejected => "GitHub did not accept this request. Check its fields.",
         }
     }
+}
+
+/// How a write failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PostError {
+    /// GitHub answered that it did not do it.
+    Refused(GitHubError),
+    /// No clear answer: GitHub may have done it, so it must not be tried again automatically.
+    Unconfirmed,
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +120,72 @@ impl GitHubApi {
         path: &[&str],
         query: &[(&str, &str)],
     ) -> Result<T, GitHubError> {
+        self.get_as(Some(token), path, query).await
+    }
+
+    /// `get`, or without a token as anyone on the internet: it then sees public repositories only.
+    pub(crate) async fn get_as<T: DeserializeOwned>(
+        &self,
+        token: Option<&str>,
+        path: &[&str],
+        query: &[(&str, &str)],
+    ) -> Result<T, GitHubError> {
+        let mut request = self
+            .http
+            .get(self.url(path, query)?)
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", API_VERSION);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        read(send(request).await?).await
+    }
+
+    /// `GET` of a diff or a file. None when it is not text.
+    pub(crate) async fn text(
+        &self,
+        token: &str,
+        path: &[&str],
+        query: &[(&str, &str)],
+        accept: &str,
+    ) -> Result<Option<String>, GitHubError> {
+        let request = self
+            .http
+            .get(self.url(path, query)?)
+            .header(header::ACCEPT, accept)
+            .header("X-GitHub-Api-Version", API_VERSION)
+            .bearer_auth(token);
+        let bytes = body(send(request).await?).await?;
+        Ok(String::from_utf8(bytes).ok().filter(|text| !text.contains('\0')))
+    }
+
+    /// `POST` of one JSON write, sent once and never repeated.
+    pub(crate) async fn post(
+        &self,
+        token: &str,
+        path: &[&str],
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, PostError> {
+        let request = self
+            .http
+            .post(self.url(path, &[]).map_err(PostError::Refused)?)
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", API_VERSION)
+            .header(header::CONTENT_TYPE, "application/json")
+            .bearer_auth(token)
+            .body(payload.to_string());
+        let response = send(request).await.map_err(|_| PostError::Unconfirmed)?;
+        // Only a 4xx says that nothing was written. A 408, a 5xx or an unreadable reply says nothing.
+        let status = response.status();
+        let refused = status.is_redirection() || status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT;
+        read(response).await.map_err(|error| match error {
+            GitHubError::Unavailable if refused => PostError::Refused(GitHubError::Rejected),
+            error if refused => PostError::Refused(error),
+            _ => PostError::Unconfirmed,
+        })
+    }
+
+    fn url(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Url, GitHubError> {
         let mut url = self.api.clone();
         url.path_segments_mut()
             .map_err(|()| GitHubError::Unavailable)?
@@ -116,13 +194,7 @@ impl GitHubApi {
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
-        let request = self
-            .http
-            .get(url)
-            .header(header::ACCEPT, "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", API_VERSION)
-            .bearer_auth(token);
-        read(send(request).await?).await
+        Ok(url)
     }
 
     /// A form `POST` to github.com's sign-in endpoints, which answer 200 with an `error` field.
@@ -239,6 +311,11 @@ async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Git
 }
 
 async fn read<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, GitHubError> {
+    serde_json::from_slice(&body(response).await?).map_err(|_| GitHubError::Unreadable)
+}
+
+/// The body of a successful reply, within the size limit.
+async fn body(response: reqwest::Response) -> Result<Vec<u8>, GitHubError> {
     let headers = response.headers();
     let limited = headers.contains_key(header::RETRY_AFTER)
         || headers.get("x-ratelimit-remaining").is_some_and(|left| left.as_bytes() == b"0");
@@ -248,15 +325,15 @@ async fn read<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, Git
         StatusCode::TOO_MANY_REQUESTS => return Err(GitHubError::RateLimited),
         StatusCode::FORBIDDEN if limited => return Err(GitHubError::RateLimited),
         StatusCode::FORBIDDEN => return Err(GitHubError::Forbidden),
-        status if status == StatusCode::NOT_FOUND || status.is_redirection() => {
+        StatusCode::UNPROCESSABLE_ENTITY => return Err(GitHubError::Rejected),
+        status if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) || status.is_redirection() => {
             return Err(GitHubError::NotFound);
         }
         _ => return Err(GitHubError::Unavailable),
     }
-    let bytes = crate::gcal_oauth::bounded_bytes(response, RESPONSE_LIMIT)
+    crate::gcal_oauth::bounded_bytes(response, RESPONSE_LIMIT)
         .await
-        .map_err(|_| GitHubError::Unreadable)?;
-    serde_json::from_slice(&bytes).map_err(|_| GitHubError::Unreadable)
+        .map_err(|_| GitHubError::Unreadable)
 }
 
 #[cfg(test)]

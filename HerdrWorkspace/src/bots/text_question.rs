@@ -748,7 +748,7 @@ fn waits_already(db: &Connection, bot: &Bot, key: &str, reply: i64, main: Option
         "SELECT coalesce(max(id),0) FROM journal
          WHERE reply_for=?1 AND kind='reply' AND id<?2 AND answers_task IS NULL
            AND coalesce(detail,'') NOT IN ('fast_desk','quota_choice','whatsapp_draft','telegram_draft','line_draft',
-                                           'wechat_draft','messenger_draft')
+                                           'wechat_draft','messenger_draft', 'github_draft')
            AND NOT EXISTS(SELECT 1 FROM email_drafts d WHERE d.message=journal.id)",
         params![key, reply],
         |row| row.get(0),
