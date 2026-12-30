@@ -35,7 +35,7 @@ The top of the page answers the question in one line: *Everything is up to date*
 3. It backs up the journal, keeps the running program as `swarmhub-herdr.previous`, and puts the new one in its place.
 4. The workspace restarts as the new version. On a Mac, where macOS itself keeps the workspace running, it stays the same background item. This takes a few seconds. **Your agents keep running**: they live in Herdr Core, not in the workspace. An agent that is working goes on working, and its reply is saved on the server as usual. A chat that is waiting for that reply can show a connection error for the seconds the workspace is away; the reply is there once it is back.
 
-If the new version does not start, the server puts the previous one back by itself and Software Update says so, with the reason. If it hangs, a watcher does the same after 90 seconds. The app waits two and a half minutes for the server to come back before it reports that it has not.
+If the new version does not start, the server puts the previous one back by itself and Software Update says so, with the reason. If it hangs, a watcher does the same after two minutes. The app waits two and a half minutes for the server to come back before it reports that it has not.
 
 The journal backups are in `backups/` inside the workspace's data folder (`~/.local/state/swarmhub-herdr` unless you chose another). The newest pre-upgrade backup is kept by default (set `SWARMHUB_UPDATE_BACKUPS_KEPT` to keep more).
 

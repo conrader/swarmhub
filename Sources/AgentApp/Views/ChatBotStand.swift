@@ -37,12 +37,13 @@ struct ChatBotStand: View {
                 let now = fixedNow ?? tick, facts = store.facts(for: chat, draft: "", now: now)
                 let plan = box.livePlan ?? TurnPlan(box.liveSteps)
                 let waking = !works && !needsYou && store.isWakingUp(bot, now: now)
+                let queued = !works && !needsYou && !waking && store.isDeliveryPending(bot)
                 let standing = ChatStanding(facts)
-                let line = standing.status(of: bot.name, sleeping: sleeping, plan: plan, lineMatters: facts.workingLineMatters, waking: waking)
-                let speaks = works || needsYou || waking || plan?.isShownLive == true
+                let line = standing.status(of: bot.name, sleeping: sleeping, plan: plan, lineMatters: facts.workingLineMatters, waking: waking, queued: queued)
+                let speaks = works || needsYou || waking || queued || plan?.isShownLive == true
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if waking && !works && !needsYou && plan?.isWaiting != true {
-                        if reduceMotion {
+                    if waking || queued, !works, !needsYou, plan?.isWaiting != true {
+                        if queued || reduceMotion {
                             Image(systemName: "clock").font(.system(size: 10)).foregroundStyle(AppColor.secondaryText).accessibilityHidden(true)
                         } else {
                             ProgressView().controlSize(.mini).accessibilityHidden(true)
@@ -52,7 +53,8 @@ struct ChatBotStand: View {
                     Text(verbatim: line).font(.system(size: 12)).foregroundStyle(speaks ? AppColor.text : AppColor.secondaryText)
                         .lineLimit(1).truncationMode(.tail)
                         .contentTransition(.opacity).animation(Motion.fade.reduced(reduceMotion), value: line)
-                        .help(HoverHelp.standing(line, place: standing.place, sentence: standing.sentence, waking: waking && line == L10n.tr("Waking up…")))
+                        .help(HoverHelp.standing(line, place: standing.place, sentence: standing.sentence, waking: waking && line == L10n.tr("Waking up…"),
+                                                  queued: queued && line == L10n.tr("Message queued…")))
                     if works, let since = facts.workingSince {
                         Text(verbatim: ActivityCopy.duration(now.timeIntervalSince(since))).font(.system(size: 11).monospacedDigit())
                             .foregroundStyle(AppColor.secondaryText).fixedSize()

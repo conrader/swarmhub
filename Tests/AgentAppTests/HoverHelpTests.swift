@@ -120,6 +120,8 @@ import Testing
         #expect(HoverHelp.standing("Ada is ready", place: .resting, sentence: "Done", waking: false, locale: "en") == "Ada is ready")
         #expect(HoverHelp.standing("Waking up…", place: .resting, sentence: "", waking: true, locale: "en")
             == "Waking up…\nIts session is starting. It begins as soon as it is ready.")
+        #expect(HoverHelp.standing("Message queued…", place: .resting, sentence: "", waking: false, queued: true, locale: "en")
+            == "Message queued…\nYour message is waiting to be delivered. The bot starts as soon as it has it.")
         #expect(HoverHelp.standing("Ada waits for you", place: .needsYou, sentence: "Which colour?", waking: false) == "Ada waits for you\nWhich colour?")
         #expect(HoverHelp.standing("Ada waits for you", place: .needsYou, sentence: "", waking: false) == "Ada waits for you")
     }

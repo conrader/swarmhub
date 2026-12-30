@@ -183,6 +183,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     var workspaceStatus: HerdrClient.TaskStatus? {
         didSet {
             guard oldValue?.state != workspaceStatus?.state
+                || oldValue?.isUndelivered != workspaceStatus?.isUndelivered
                 || (oldValue == nil) != (workspaceStatus == nil) else { return }
             contentRevision &+= 1
             objectWillChange.send()

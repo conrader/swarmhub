@@ -782,9 +782,8 @@ pub(crate) fn replaced_session(w: &Workspace, bot: &Bot) {
     });
 }
 
-/// Starts the clock and the watch.
+/// Starts the clock and the watch. The server has called `recover_outbox` before.
 pub(crate) fn start_serving(w: Workspace) {
-    recover_outbox(&w.history);
     crate::jobs::start_serving(w.clone());
     tokio::spawn(super::ci::serve(w.history.clone()));
     tokio::spawn(serve_people(w.clone(), PERSON_POLL));

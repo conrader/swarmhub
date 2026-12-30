@@ -700,3 +700,5 @@
 "Idle and ready for your next message." = "待機中で、次のメッセージを受け取れます。";
 "Asleep. Wakes when you write." = "眠っています。書くと起きます。";
 "Its session is starting. It begins as soon as it is ready." = "セッションを起動しています。準備ができしだい始めます。";
+"Message queued…" = "メッセージは順番待ち中…";
+"Your message is waiting to be delivered. The bot starts as soon as it has it." = "メッセージは配信待ちです。ボットは受け取りしだい始めます。";

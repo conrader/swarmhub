@@ -3,14 +3,15 @@ import SwiftUI
 /// In the chat header, after the model: whether the bot's agent is running. A small green dot and "Ready" when a
 /// message is answered at once; a spinner and "Starting Codex…" while its agent program starts ahead of the first
 /// message; a hand when the agent shows a prompt in its terminal and takes no message until the person answers
-/// there. A bot with no agent shows nothing (`AppStore.herdrReadiness`).
+/// there; a clock while the person's newest message has not reached the bot. Otherwise a bot with no agent shows
+/// nothing (`AppStore.headerReadiness`).
 struct HerdrReadinessMark: View {
     let readiness: HerdrAgentReadiness
     let reduceMotion: Bool
 
     var body: some View {
         HStack(spacing: 5) {
-            if readiness.isStarting && reduceMotion {
+            if readiness == .queued || readiness.isStarting && reduceMotion {
                 Image(systemName: "clock").accessibilityHidden(true)
             } else if readiness.isStarting {
                 ProgressView().controlSize(.mini)

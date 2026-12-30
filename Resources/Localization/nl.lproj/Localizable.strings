@@ -700,3 +700,5 @@
 "Idle and ready for your next message." = "Inactief en klaar voor je volgende bericht.";
 "Asleep. Wakes when you write." = "Slaapt. Wordt wakker als je schrijft.";
 "Its session is starting. It begins as soon as it is ready." = "De sessie start. Hij begint zodra die klaar is.";
+"Message queued…" = "Bericht in de wachtrij…";
+"Your message is waiting to be delivered. The bot starts as soon as it has it." = "Je bericht wacht op bezorging. De bot begint zodra hij het heeft.";

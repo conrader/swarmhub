@@ -1040,6 +1040,14 @@ struct HerdrClient: Sendable {
             }
             return true
         }
+
+        /// True while the server keeps the task and the bot's agent does not have it yet.
+        var isUndelivered: Bool {
+            guard !final else { return false }
+            if state == "queued_behind_active_work" { return true }
+            guard state == "received", waking != true else { return false }
+            return cancellable ?? (delivery != "sent")
+        }
     }
 
     struct QueueStatus: Decodable {

@@ -700,3 +700,5 @@
 "Idle and ready for your next message." = "Untätig und bereit für deine nächste Nachricht.";
 "Asleep. Wakes when you write." = "Schläft. Wacht auf, wenn du schreibst.";
 "Its session is starting. It begins as soon as it is ready." = "Die Sitzung startet. Es geht los, sobald sie bereit ist.";
+"Message queued…" = "Nachricht in der Warteschlange…";
+"Your message is waiting to be delivered. The bot starts as soon as it has it." = "Deine Nachricht wartet auf die Zustellung. Der Bot beginnt, sobald er sie hat.";
