@@ -103,6 +103,12 @@ pub(crate) struct Tier {
     pub model: String,
 }
 
+/// Models no helper may run on, whatever a setting says. Matches every spelling: `gemini-4-carbon-low`,
+/// `GEMINI-4-CARBON-HIGH`, `google/gemini-4-carbon-low`.
+pub(crate) fn banned_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("carbon")
+}
+
 /// Keep effort on policy tiers only. A bot’s model choice has its own independent override.
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

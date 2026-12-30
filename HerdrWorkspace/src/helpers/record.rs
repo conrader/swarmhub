@@ -251,6 +251,7 @@ pub(super) fn admit(
 /// Like `admit`, with explicit `is_review` (used for automatic `--chain-review` helpers that review a
 /// worktree directly) and optional persisted `chain_review_base`. `holder_only` says that only the session holder may
 /// start this helper (`sessions::bound::mark_holder_only`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn admit_with_options(
     db: &mut Connection,
     policy: &Policy,
@@ -259,6 +260,21 @@ pub(super) fn admit_with_options(
     is_review: bool,
     chain_review_base: Option<&str>,
     holder_only: bool,
+) -> Result<Result<Admitted, String>, StoreError> {
+    admit_routed(db, policy, live, wanted, is_review, chain_review_base, holder_only, None)
+}
+
+/// Like `admit_with_options`, and records in the same transaction why the helper runs on this model.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn admit_routed(
+    db: &mut Connection,
+    policy: &Policy,
+    live: &HashSet<&str>,
+    wanted: &Wanted<'_>,
+    is_review: bool,
+    chain_review_base: Option<&str>,
+    holder_only: bool,
+    route: Option<&super::routes::Route>,
 ) -> Result<Result<Admitted, String>, StoreError> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mine: Vec<(String, String, String)> = tx
@@ -281,7 +297,14 @@ pub(super) fn admit_with_options(
     let name = match wanted.name {
         Some(name) => name.to_owned(),
         None if is_review => format!("review-{}", mine.len() + 1),
-        None => format!("{}-{}", wanted.difficulty.name(), mine.len() + 1),
+        // A kind's first word: its whole name would not fit the 20 characters.
+        None => format!(
+            "{}-{}",
+            route.and_then(|route| route.kind)
+                .and_then(|kind| kind.name().split('_').next())
+                .unwrap_or(wanted.difficulty.name()),
+            mine.len() + 1
+        ),
     };
     if running.contains(&name.as_str()) {
         return Ok(Err(format!(
@@ -314,6 +337,9 @@ pub(super) fn admit_with_options(
             chain_review_base
         ],
     )?;
+    if let Some(route) = route {
+        super::routes::save(&tx, record, wanted.difficulty, route, at)?;
+    }
     if holder_only {
         crate::sessions::bound::mark_holder_only(&tx, &key)?;
     }
@@ -941,7 +967,7 @@ pub(super) fn live_unanswered_antigravity<'a>(
 /// `helper list` for the agent: the running helpers, then the names of ended ones whose answers it can still read.
 pub(super) fn list_text(helpers: &[View], limit: Option<usize>, stop_after_seconds: u64) -> String {
     if helpers.is_empty() {
-        return "You have no helpers. Start one with: swarmhub-herdr helper start --difficulty easy|medium|hard TASK".into();
+        return "You have no helpers. Start one with: swarmhub-herdr helper start --kind KIND TASK (or --difficulty easy|medium|hard)".into();
     }
     let running: Vec<&View> = helpers
         .iter()
@@ -1481,7 +1507,7 @@ mod tests {
         assert!(!any(&history).unwrap());
         assert_eq!(
             list_text(&[], Some(3), 60),
-            "You have no helpers. Start one with: swarmhub-herdr helper start --difficulty easy|medium|hard TASK"
+            "You have no helpers. Start one with: swarmhub-herdr helper start --kind KIND TASK (or --difficulty easy|medium|hard)"
         );
     }
 

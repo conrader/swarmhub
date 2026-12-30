@@ -1494,7 +1494,8 @@ impl Desk {
     async fn start_review(&self, name: &str) -> Result<String, String> {
         let checkout = self.endpoint.as_ref().unwrap().parent().unwrap();
         let start = crate::helpers::Action::Start {
-            difficulty: "easy".into(),
+            kind: None,
+            difficulty: Some("easy".into()),
             name: Some(name.into()),
             task: "main".into(),
             cwd: Some(checkout.to_str().unwrap().into()),

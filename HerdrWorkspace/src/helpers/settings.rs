@@ -34,7 +34,60 @@ struct Shown {
 }
 
 pub(super) fn routes() -> Router<Workspace> {
-    Router::new().route("/api/helper-policy", get(show).post(save))
+    Router::new()
+        .route("/api/helper-policy", get(show).post(save))
+        .route("/api/helper-capabilities", get(show_matrix).post(save_matrix))
+        .route("/api/metrics/helper-routes", get(route_report))
+}
+
+fn unavailable() -> Response {
+    refused(StatusCode::INTERNAL_SERVER_ERROR, super::STORAGE)
+}
+
+/// The matrix, what is wrong with the saved one, what each kind starts on now, and earlier versions for undo.
+async fn show_matrix(State(w): State<Workspace>) -> Response {
+    let templates = w.templates().await.unwrap_or_default();
+    let catalog = crate::runtimes::Catalog::load(w.history.file());
+    let installed = super::matrix::Installed { templates: &templates, catalog: &catalog, discovered: None, tool_review: false };
+    let Ok(db) = w.history.db() else { return unavailable() };
+    let (matrix, problem) = super::Matrix::load(&db);
+    let now = matrix.overview(&db, installed, crate::history::now());
+    Json(json!({"matrix": matrix, "problem": problem, "now": now, "past": super::Matrix::past(&db)})).into_response()
+}
+
+/// Saves a whole matrix over the revision it names. To undo, send an earlier version with the current `rev`.
+async fn save_matrix(State(w): State<Workspace>, body: axum::body::Bytes) -> Response {
+    let next: super::Matrix = match serde_json::from_slice(&body) {
+        Ok(next) => next,
+        Err(why) => return refused(StatusCode::BAD_REQUEST, &format!("Nothing was saved: {why}")),
+    };
+    let Ok(templates) = w.templates().await else {
+        return refused(StatusCode::SERVICE_UNAVAILABLE, "Herdr Core is not reachable, so the models could not be checked. Nothing was saved.");
+    };
+    let catalog = crate::runtimes::Catalog::load(w.history.file());
+    let saved = match w.history.db() {
+        Ok(mut db) => super::Matrix::save(next, &mut db, &templates, &catalog, false),
+        Err(_) => return unavailable(),
+    };
+    match saved {
+        Ok(_) => show_matrix(State(w)).await,
+        Err(super::matrix::SaveError::Stale) => refused(StatusCode::CONFLICT, "Someone saved it after you opened it. Load it again."),
+        Err(super::matrix::SaveError::Refused(why)) => refused(StatusCode::BAD_REQUEST, &why),
+        Err(super::matrix::SaveError::Storage) => unavailable(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Days {
+    days: Option<i64>,
+}
+
+async fn route_report(State(w): State<Workspace>, axum::extract::Query(asked): axum::extract::Query<Days>) -> Response {
+    let Ok(db) = w.history.db() else { return unavailable() };
+    match super::routes::report(&db, asked.days.unwrap_or(14).clamp(1, 366), crate::history::now()) {
+        Ok(report) => Json(report).into_response(),
+        Err(_) => unavailable(),
+    }
 }
 
 /// The first choice in `policy` that could not be started now, in words for the workspace's owner.

@@ -387,10 +387,10 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
     match name {
         "helper_start" => {
             let task = required_str(args, "task")?.to_owned();
-            let difficulty = optional_str(args, "difficulty")
-                .unwrap_or_else(|| "medium".to_owned())
-                .to_ascii_lowercase();
-            if !matches!(difficulty.as_str(), "easy" | "medium" | "hard") {
+            // Left out, the workspace fills it in: a kind has its own difficulty.
+            let difficulty = optional_str(args, "difficulty").map(|level| level.to_ascii_lowercase());
+            let kind = optional_str(args, "kind");
+            if difficulty.as_deref().is_some_and(|level| !matches!(level, "easy" | "medium" | "hard")) {
                 return Err("Argument `difficulty` must be 'easy', 'medium', or 'hard'.".into());
             }
             let helper_name = optional_str(args, "name");
@@ -461,6 +461,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 );
             }
             return Ok(Action::Start {
+                kind,
                 difficulty,
                 name: helper_name,
                 task,
@@ -472,6 +473,12 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 after,
                 chain_review,
             });
+        }
+        "helper_matrix_show" => return Ok(Action::Matrix { change: None }),
+        "helper_matrix_set" => {
+            let change = args.get("change").filter(|change| change.is_object())
+                .ok_or("Argument `change` must be an object with `rev` and the fields to change.")?;
+            return Ok(Action::Matrix { change: Some(change.to_string()) });
         }
         "helper_list" => return Ok(Action::List),
         "helper_read" => {
@@ -2709,10 +2716,15 @@ fn tool_definitions_for(
                 "type": "object",
                 "properties": {
                     "task": { "type": "string", "description": "Complete self-contained task for the helper agent." },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["vision_video_3d", "coding", "architecture_review", "research_long_ctx", "ops_quick", "writing_pl"],
+                        "description": "Kind of task: the workspace picks the model for it."
+                    },
                     "difficulty": {
                         "type": "string",
                         "enum": ["easy", "medium", "hard"],
-                        "description": "Task difficulty tier (default: 'medium')."
+                        "description": "Effort and time limit (default: the kind's own, or 'medium')."
                     },
                     "name": { "type": "string", "description": "Optional short lowercase helper name (1-20 chars, e.g. 'log-probe')." },
                     "here": { "type": "boolean", "description": "If true, start the helper in your current working folder." },
@@ -2728,6 +2740,23 @@ fn tool_definitions_for(
                     }
                 },
                 "required": ["task"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "helper_matrix_show",
+            "description": "Show which models each kind of helper task uses, in order, with quota state and the current `rev`.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "helper_matrix_set",
+            "description": "Main bot only: change the order, weights, default difficulty or near limits, or turn a listed model off or on again. Read helper_matrix_show first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "change": { "type": "object", "description": "The current `rev` and only the fields to change, shaped as in helper_matrix_show's `matrix`." }
+                },
+                "required": ["change"],
                 "additionalProperties": false
             }
         },
@@ -3049,7 +3078,8 @@ mod tests {
         assert!(tool["description"].as_str().unwrap().contains("worktree"));
         let cwd = std::env::current_dir().unwrap().into_os_string().into_string().unwrap();
         let wanted = |branch: Option<&str>| Action::Start {
-            difficulty: "medium".into(),
+            kind: None,
+            difficulty: Some("medium".into()),
             name: None,
             task: "x".into(),
             cwd: Some(cwd.clone()),
@@ -3072,7 +3102,8 @@ mod tests {
             )
             .unwrap(),
             Action::Start {
-                difficulty: "medium".into(),
+                kind: None,
+                difficulty: Some("medium".into()),
                 name: None,
                 task: "x".into(),
                 cwd: Some("/repos/app".into()),
@@ -3380,6 +3411,8 @@ mod tests {
             "card_withdraw",
             "card_keep",
             "helper_start",
+            "helper_matrix_show",
+            "helper_matrix_set",
             "helper_list",
             "helper_read",
             "helper_prompts",
@@ -3848,7 +3881,8 @@ mod tests {
         assert_eq!(
             recorded[5],
             Action::Start {
-                difficulty: "medium".into(),
+                kind: None,
+                difficulty: Some("medium".into()),
                 name: Some("logs".into()),
                 task: "Inspect nginx error log".into(),
                 cwd: None,

@@ -21,7 +21,9 @@ use axum::{
     extract::{Path, Query, State},
     routing::get,
 };
+use matrix::{Kind, Matrix};
 use policy::{Difficulty, Policy, Tier, Unusable};
+use routes::Route;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -42,6 +44,10 @@ mod record;
 pub(crate) use record::{HELPER_VIEWS, LAST_ANSWER};
 pub(crate) use record::ViewCache;
 mod native_threads;
+mod matrix;
+mod routes;
+pub(crate) use routes::SCHEMA as ROUTES_SCHEMA;
+pub(crate) use matrix::accounts_in_use;
 mod salvage;
 mod settings;
 mod spool;
@@ -200,7 +206,12 @@ pub(crate) struct Request {
 #[serde(deny_unknown_fields, tag = "do", rename_all = "lowercase")]
 pub(crate) enum Action {
     Start {
-        difficulty: String,
+        /// What kind of task it is (`matrix::Kind`): the workspace picks the model from the owner's order for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        /// Left out with a kind: the kind's own difficulty.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        difficulty: Option<String>,
         name: Option<String>,
         task: String,
         /// With `--here`, `--dir`, or `--worktree`, the folder the command runs in (or the target folder).
@@ -228,6 +239,13 @@ pub(crate) enum Action {
         chain_review: Option<String>,
     },
     After { name: String, step: String },
+    /// `helper kinds`: the kinds, what each would start on now, and the quota left.
+    Kinds,
+    /// `helper_matrix_show` and, with a change (JSON), `helper_matrix_set`.
+    Matrix {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change: Option<String>,
+    },
     List,
     Read {
         name: String,
@@ -355,12 +373,15 @@ pub(crate) enum Unfit {
     Model,
 }
 
-/// The installed template a policy names and how it takes the policy's model.
+/// The installed template a policy names and how it takes the policy's model. A banned model fits nowhere.
 pub(crate) fn fit<'a>(
     templates: &'a [core::Template],
     catalog: &crate::runtimes::Catalog,
     tier: &Tier,
 ) -> Result<(&'a core::Template, crate::runtimes::ModelTarget), Unfit> {
+    if policy::banned_model(&tier.model) {
+        return Err(Unfit::Model);
+    }
     let template = templates
         .iter()
         .find(|template| template.name == tier.template && template.error.is_none())
@@ -499,6 +520,9 @@ pub(crate) async fn stop_answered(w: &Workspace) {
     let Ok(maybe_running) = with_unlisted(&w.history, &core_id, &agents, holder_listed) else {
         return;
     };
+    if let Err(error) = routes::settle(&w.history) {
+        eprintln!("Could not record how helpers ended: {error:?}");
+    }
     let answered = Policy::delays(w.history.file()).0;
     let (unanswered, unanswered_hard) = Policy::unanswered(w.history.file());
     let before = |seconds: u64| {
@@ -781,6 +805,7 @@ async fn enforce_antigravity_budgets(
                 match salvage::save(&w.history, item.key, item.task, &text) {
                     Ok(true) => {
                         if let Ok(db) = w.history.db() {
+                            routes::finish(&db, item.key, "budget", crate::history::now());
                             let _ = crate::bots::todos::on_helper_failed_by_key(
                                 &db,
                                 item.key,
@@ -848,6 +873,7 @@ async fn save_last_output(w: &Workspace, helper: &Terminal, task: i64, seconds: 
     match salvage::save(&w.history, key, task, &text) {
         Ok(true) => {
             if let Ok(db) = w.history.db() {
+                routes::finish(&db, key, "timeout", crate::history::now());
                 let detail = crate::bots::todos::timeout_failure_detail(seconds);
                 let _ = crate::bots::todos::on_helper_failed_by_key(
                     &db,
@@ -881,6 +907,7 @@ async fn save_closed_output(w: &Workspace, helper: &Terminal, task: i64) {
     match salvage::save_with_source(&w.history, key, task, &text, salvage::SOURCE_CLOSED) {
         Ok(true) => {
             if let Ok(db) = w.history.db() {
+                routes::finish(&db, key, "killed", crate::history::now());
                 let detail = crate::bots::todos::closed_failure_detail(
                     helper.reason.as_deref(),
                     helper.exit_code,
@@ -1021,6 +1048,7 @@ async fn perform(
 ) -> Result<(Reply, Option<Deferred>), String> {
     let action = match request.action {
         Action::Start {
+            kind,
             difficulty,
             name,
             task,
@@ -1040,8 +1068,17 @@ async fn perform(
                 (true, ..) => return Err(NO_DIFF.into()),
                 (false, ..) => None,
             };
-            let wanted = (difficulty.as_str(), name, task, cwd, worktree, after, chain_review);
+            let wanted = ((kind.as_deref(), difficulty.as_deref()), name, task, cwd, worktree, after, chain_review);
             return start(w, request.launch, wanted, diff, defer, None).await;
+        }
+        action @ (Action::Kinds | Action::Matrix { .. }) => {
+            let _ = registered(w, &request.launch).await?;
+            let change = match action {
+                Action::Matrix { change } => Some(change),
+                _ => None,
+            };
+            let text = matrix_request(w, &request.launch, change).await?;
+            return Ok((Reply { text, ..Reply::default() }, None));
         }
         Action::Prompts => {
             let _ = registered(w, &request.launch).await?;
@@ -1186,6 +1223,37 @@ fn bot_helpers(
     }
 }
 
+/// `helper kinds` (`None`), the saved matrix (`Some(None)`) or a change to it by the main bot.
+async fn matrix_request(w: &Workspace, key: &str, change: Option<Option<String>>) -> Result<String, String> {
+    let templates = w.templates().await.map_err(explain)?;
+    let catalog = crate::runtimes::Catalog::load(w.history.file());
+    let installed = matrix::Installed { templates: &templates, catalog: &catalog, discovered: None, tool_review: false };
+    let mut db = stored(w.history.db())?;
+    let (current, problem) = Matrix::load(&db);
+    let now = crate::history::now();
+    let shown = |matrix: &Matrix, db: &rusqlite::Connection| {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "matrix": matrix, "problem": problem, "now": matrix.overview(db, installed, now)
+        })).map_err(|_| STORAGE.to_owned())
+    };
+    match change {
+        None => Ok(current.kinds_text(&db, installed, now)),
+        Some(None) => shown(&current, &db),
+        Some(Some(change)) => {
+            if !matches!(crate::bots::of_launch(&db, key), Ok(crate::bots::Who::Bot(bot)) if bot.main) {
+                return Err("Only the main bot can change which models helpers use.".into());
+            }
+            let next = current.merged(&change)?;
+            match Matrix::save(next, &mut db, &templates, &catalog, true) {
+                Ok(saved) => shown(&saved, &db),
+                Err(matrix::SaveError::Stale) => Err("Someone saved it after you read it. Read it again with helper_matrix_show.".into()),
+                Err(matrix::SaveError::Refused(why)) => Err(why),
+                Err(matrix::SaveError::Storage) => Err(STORAGE.into()),
+            }
+        }
+    }
+}
+
 /// Everything an agent can do with the helpers it has.
 async fn manage(
     w: &Workspace,
@@ -1236,6 +1304,8 @@ async fn manage(
     };
     match action {
         Action::Start { .. }
+        | Action::Kinds
+        | Action::Matrix { .. }
         | Action::Prompts
         | Action::Choose { .. }
         | Action::Approvals
@@ -1438,7 +1508,7 @@ fn is_antigravity_template(
 fn helper_effort(
     catalog: &crate::runtimes::Catalog, target: crate::runtimes::ModelTarget,
     settings: &crate::bot_agent_settings::Settings, policy: &Policy, difficulty: Difficulty,
-    tier: &Tier, review: bool,
+    tier: &Tier, review: bool, matrix: Option<&crate::runtimes::CodexEffort>,
 ) -> Option<String> {
     use crate::runtimes::{ModelAgent, ModelTarget};
     let kind = match target {
@@ -1452,7 +1522,9 @@ fn helper_effort(
     } else {
         (settings.helper_reasoning_effort.as_ref(), policy.effort(difficulty, tier))
     };
-    bot.into_iter().chain(global)
+    // A reviewer's own pin counts first. For a coding helper the matrix speaks only when it picked the model.
+    let (first, second) = if review { (global, matrix) } else { (matrix, bot) };
+    first.into_iter().chain(second).chain(global)
         .map(|level| level.as_str())
         .find(|level| catalog.supports_effort_for_kind(kind, &tier.template, &tier.model, level))
         .map(str::to_owned)
@@ -1471,7 +1543,7 @@ fn resolve_on_demand_tier(
     discovered: Option<&[String]>,
 ) -> Option<Tier> {
     let settings = crate::bots::Settings::load(db).unwrap_or_default();
-    let out = crate::bots::quota_fallback::out_of_quota(db, crate::history::now()).unwrap_or_default();
+    let out = crate::ai_quota::helper_out(db, crate::history::now()).unwrap_or_default();
     let candidates = on_demand_candidates(
         db,
         key,
@@ -1485,9 +1557,32 @@ fn resolve_on_demand_tier(
     candidates
         .iter()
         .chain(&with_quota_fallbacks(&[], &settings))
-        .find(|tier| !crate::bots::quota_fallback::is_out(&out, &tier.template) && fit(templates, catalog, tier).is_ok())
+        .find(|tier| !tier_out(&out, tier) && fit(templates, catalog, tier).is_ok())
         .or_else(|| candidates.first())
         .cloned()
+}
+
+/// Whether `out` (`ai_quota::helper_out`) rules out the quota `tier` spends.
+fn tier_out(out: &[(String, i64)], tier: &Tier) -> bool {
+    crate::ai_quota::out_until(out, &tier.template, &tier.model).is_some()
+}
+
+/// Refuses a start whose plan is used up by its own reading: it could only fail or spend credits. A provider only
+/// marked out may have room again, so that alone refuses nothing here.
+fn refuse_used_up(db: &rusqlite::Connection, tier: &Tier) -> Result<(), String> {
+    let full = crate::ai_quota::flat_rate_full(db, crate::history::now()).map_err(|_| STORAGE)?;
+    match crate::ai_quota::out_until(&full, &tier.template, &tier.model) {
+        None => Ok(()),
+        Some(until) => Err(format!(
+            "No helper was started: no model the person allowed for helpers has flat-rate quota left. Next reset: {}. Do the task yourself, or try again then.",
+            reset_time(until)
+        )),
+    }
+}
+
+fn reset_time(at_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(at_ms)
+        .map_or_else(|| "unknown".to_owned(), |at| at.format("%Y-%m-%d %H:%M UTC").to_string())
 }
 
 /// The fleet's quota fallback models after `tiers`, as helper tiers.
@@ -1511,15 +1606,15 @@ fn with_quota<'a>(
     templates: &[core::Template],
     catalog: &crate::runtimes::Catalog,
 ) -> std::borrow::Cow<'a, Tier> {
-    let out = crate::bots::quota_fallback::out_of_quota(db, crate::history::now()).unwrap_or_default();
-    if !crate::bots::quota_fallback::is_out(&out, &tier.template) {
+    let out = crate::ai_quota::helper_out(db, crate::history::now()).unwrap_or_default();
+    if !tier_out(&out, tier) {
         return std::borrow::Cow::Borrowed(tier);
     }
     let settings = crate::bots::Settings::load(db).unwrap_or_default();
     let others: Vec<Tier> = policy.tiers().map(|(_, tier)| tier.clone()).collect();
     with_quota_fallbacks(&others, &settings)
         .into_iter()
-        .find(|next| !crate::bots::quota_fallback::is_out(&out, &next.template) && fit(templates, catalog, next).is_ok())
+        .find(|next| !tier_out(&out, next) && fit(templates, catalog, next).is_ok())
         .map_or(std::borrow::Cow::Borrowed(tier), std::borrow::Cow::Owned)
 }
 
@@ -2054,10 +2149,11 @@ async fn resolve_review_tier(
     catalog: &crate::runtimes::Catalog,
     review_every_tool: bool,
 ) -> Result<Tier, String> {
+    let allow_same_provider = Matrix::load(&*stored(w.history.db())?).0.review.allow_same_provider;
     let (out, ag_claude_tight, bot_settings) = {
         let db = stored(w.history.db())?;
         let now_ms = crate::history::now();
-        let out = crate::bots::quota_fallback::out_of_quota(&db, now_ms).map_err(|_| STORAGE)?;
+        let out = crate::ai_quota::helper_out(&db, now_ms).map_err(|_| STORAGE)?;
         let ag_claude_tight = crate::ai_quota::antigravity_claude_tight(&db, now_ms).unwrap_or(false)
             || is_antigravity_claude_out(&out);
         let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
@@ -2100,7 +2196,8 @@ async fn resolve_review_tier(
             ag_discovered.as_deref(),
         ));
     }
-    review_tier_with_pins(
+    review_tier_with_rule(
+        allow_same_provider,
         bot_pin,
         policy_pin,
         author,
@@ -2221,10 +2318,13 @@ pub(crate) fn verify_review(
     if saved_check_strict(db, &launch_key).map_err(|_| STORAGE)?.is_none() {
         return Err("UNVERIFIED: missing review checkout evidence.".into());
     }
-    let out = crate::bots::quota_fallback::out_of_quota(db, crate::history::now()).map_err(|_| STORAGE)?;
+    if policy::banned_model(&recorded_model) {
+        return Err(format!("No review helper was started: helpers may not run on {recorded_model}."));
+    }
+    let out = crate::ai_quota::helper_out(db, crate::history::now()).map_err(|_| STORAGE)?;
     let is_ag = matches!(agent, crate::runtimes::ModelAgent::Antigravity);
     let ag_provider = is_ag.then(|| antigravity_model_provider(&recorded_model)).flatten();
-    let quota_out = crate::bots::quota_fallback::is_out(&out, &recorded_template)
+    let quota_out = crate::ai_quota::out_until(&out, &recorded_template, &recorded_model).is_some()
         || (ag_provider.as_deref() == Some("google")
             && out.iter().any(|(scope, _)| scope.eq_ignore_ascii_case("Antigravity Gemini")))
         || (ag_provider.as_deref() == Some("anthropic") && is_antigravity_claude_out(&out));
@@ -2246,7 +2346,7 @@ fn review_quota_out(
     catalog: &crate::runtimes::Catalog,
     out: &[(String, i64)],
 ) -> bool {
-    crate::bots::quota_fallback::is_out(out, &tier.template)
+    tier_out(out, tier)
         || (is_antigravity_template(&tier.template, templates, catalog)
             && antigravity_model_provider(&tier.model).as_deref() == Some("google")
             && out.iter().any(|(scope, _)| scope.eq_ignore_ascii_case("Antigravity Gemini")))
@@ -2395,12 +2495,14 @@ fn try_pinned_review(
     Ok(Some(resolved))
 }
 
-/// Resolves `--review` using explicit settings pins first (`bot_pin`, then `policy_pin`), allowing
-/// same-provider review while still enforcing verified-harness, quota, tool-review, AG-Claude-tight,
-/// and fit checks; falls back to cross-provider selection when pins are unset or fail a non-quota check.
+/// Resolves `--review` using explicit settings pins first (`bot_pin`, then `policy_pin`), still enforcing
+/// verified-harness, quota, tool-review, AG-Claude-tight and fit checks; falls back to cross-provider selection
+/// when pins are unset, fail a non-quota check, or are on the author's own provider. The owner can allow such a
+/// pin (`allow_same_provider`). While the author's provider is unknown, no pin can be shown to be on another one.
 /// A known quota outage for a runnable pinned tier is reported instead of dispatching another model.
 #[allow(clippy::too_many_arguments)]
-fn review_tier_with_pins(
+fn review_tier_with_rule(
+    allow_same_provider: bool,
     bot_pin: Option<&Tier>,
     policy_pin: Option<&Tier>,
     author: Option<&str>,
@@ -2412,7 +2514,16 @@ fn review_tier_with_pins(
     ag_claude_tight: bool,
     ag_discovered: Option<&[String]>,
 ) -> Result<Tier, String> {
+    let author_provider = author.and_then(normalize_provider);
+    let independent = |tier: &Tier| {
+        author_provider.is_some()
+            && effective_provider(&tier.template, Some(&tier.model), templates, catalog)
+                .is_some_and(|provider| Some(provider) != author_provider)
+    };
     for pinned in [bot_pin, policy_pin].into_iter().flatten() {
+        if !allow_same_provider && !independent(pinned) {
+            continue;
+        }
         if let Some(resolved) = try_pinned_review(pinned, templates, catalog, out, tool_review, ag_claude_tight)? {
             return Ok(resolved);
         }
@@ -2428,6 +2539,26 @@ fn review_tier_with_pins(
         ag_discovered,
     )
     .ok_or_else(|| no_reviewer(author, tool_review))
+}
+
+/// The rule as it is unless the owner changed it.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn review_tier_with_pins(
+    bot_pin: Option<&Tier>,
+    policy_pin: Option<&Tier>,
+    author: Option<&str>,
+    allowed: &[Tier],
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    out: &[(String, i64)],
+    tool_review: bool,
+    ag_claude_tight: bool,
+    ag_discovered: Option<&[String]>,
+) -> Result<Tier, String> {
+    review_tier_with_rule(
+        false, bot_pin, policy_pin, author, allowed, templates, catalog, out, tool_review, ag_claude_tight, ag_discovered,
+    )
 }
 
 #[cfg(test)]
@@ -2859,8 +2990,8 @@ fn check_fast_desk_waiting(
 async fn start(
     w: &Workspace,
     key: String,
-    (difficulty, name, task, cwd, worktree, after, chain_review): (
-        &str,
+    ((kind, difficulty), name, task, cwd, worktree, after, chain_review): (
+        (Option<&str>, Option<&str>),
         Option<String>,
         String,
         Option<String>,
@@ -2885,7 +3016,19 @@ async fn start(
     if nested {
         return Err(NESTED.into());
     }
-    let difficulty = Difficulty::parse(difficulty)?;
+    let kind = kind.map(Kind::parse).transpose()?;
+    if kind.is_some() && review.is_some() {
+        return Err("--review picks the helper itself: leave out --kind.".into());
+    }
+    let matrix = Matrix::load(&*stored(w.history.db())?).0;
+    let given = difficulty.map(Difficulty::parse).transpose()?;
+    // While the matrix is off a kind is only recorded, and the difficulty tiers decide as before.
+    let difficulty = given
+        .or_else(|| kind.filter(|_| matrix.enabled).map(|kind| matrix.row(kind).difficulty))
+        .unwrap_or(Difficulty::Medium);
+    let mut route = Route { source: "difficulty", kind, config_rev: Some(matrix.rev), ..Route::default() };
+    let mut kind_effort = None;
+    let mut reason = None;
     let settings = crate::bot_agent_settings::for_launch(&*stored(w.history.db())?, &key).map_err(|_| STORAGE)?;
     if settings.reviewed_role.is_some() {
         return Err("Helpers are unavailable for this role until they can be bound to its approved launch policy.".into());
@@ -2927,6 +3070,8 @@ async fn start(
                 .and_then(|tier| effective_provider(&tier.template, Some(&tier.model), &templates, &catalog))
                 .or(author_provider(&db, &key, &templates, &catalog)?)
         };
+        route.source = "review";
+        route.author_provider = author.as_deref().and_then(normalize_provider);
         reviewer = resolve_review_tier(
             w,
             &settings,
@@ -2946,9 +3091,9 @@ async fn start(
                 let needs_ag_discovery = {
                     let db = stored(w.history.db())?;
                     let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
-                    let out = crate::bots::quota_fallback::out_of_quota(&db, crate::history::now()).unwrap_or_default();
+                    let out = crate::ai_quota::helper_out(&db, crate::history::now()).unwrap_or_default();
                     let choice_ok = settings.choice.as_ref().is_some_and(|choice| {
-                        !crate::bots::quota_fallback::is_out(&out, &choice.template)
+                        !tier_out(&out, choice)
                             && fit(&templates, &catalog, choice).is_ok()
                     });
                     if choice_ok {
@@ -3001,16 +3146,57 @@ async fn start(
                 Policy::on_demand_default(resolved)
             }
         };
-        let default = policy.tier(difficulty)?;
-        let selected = settings.choice.as_ref().unwrap_or(default);
-        tier_owned = with_quota(
-            &*stored(w.history.db())?,
-            selected,
-            &policy,
-            &templates,
-            &catalog,
-        )
-        .into_owned();
+        let routed = match kind.filter(|_| settings.choice.is_none()) {
+            Some(kind) => {
+                let offered = match matrix.enabled {
+                    true => discover_antigravity_models(w, &templates, &catalog).await,
+                    false => None,
+                };
+                let discovered = templates
+                    .iter()
+                    .find(|t| t.error.is_none() && is_antigravity_template(&t.name, &templates, &catalog))
+                    .and_then(|t| Some((t.name.as_str(), offered.as_deref()?)));
+                let installed = matrix::Installed {
+                    templates: &templates, catalog: &catalog, discovered, tool_review: review_every_tool,
+                };
+                let level = given.unwrap_or(matrix.row(kind).difficulty);
+                let picked = matrix.route(&*stored(w.history.db())?, kind, level, installed, crate::history::now());
+                if matrix.enabled {
+                    Some(picked.map_err(|why| format!("No helper was started. {why}"))?)
+                } else {
+                    route.would_pick = picked.ok().map(|pick| pick.key);
+                    None
+                }
+            }
+            None => None,
+        };
+        if routed.is_none() {
+            // A difficulty the owner left out is refused, for a bot with its own helper model too.
+            policy.tier(difficulty)?;
+        }
+        if settings.choice.is_some() {
+            route.source = "bot_pin";
+        }
+        tier_owned = match routed {
+            Some(pick) => {
+                route.source = "kind";
+                route.choice_rank = Some(pick.rank);
+                route.skipped = serde_json::to_string(&pick.skipped).ok();
+                reason = Some(pick.reason());
+                kind_effort = pick.effort;
+                pick.tier
+            }
+            None => {
+                let selected = match settings.choice.as_ref() {
+                    Some(choice) => choice,
+                    None => policy.tier(difficulty)?,
+                };
+                let db = stored(w.history.db())?;
+                let tier = with_quota(&db, selected, &policy, &templates, &catalog).into_owned();
+                refuse_used_up(&db, &tier)?;
+                tier
+            }
+        };
         &tier_owned
     };
     // The brief names a private file the workspace writes once the helper is admitted.
@@ -3122,9 +3308,9 @@ async fn start(
     if review_every_tool && !crate::runtimes::supports_tool_review(&template.command) {
         return Err("This bot requires each helper tool call to be reviewed. Choose a standard Claude helper template.".into());
     }
-    let route = HelperRoute::new(&parent_route, &target, &template.command, is_review, review_every_tool);
+    let transport = HelperRoute::new(&parent_route, &target, &template.command, is_review, review_every_tool);
     let live;
-    let listed = if parent_route.may_skip_core() && !route.holder_only() {
+    let listed = if parent_route.may_skip_core() && !transport.holder_only() {
         live = live_templates(w, template).await?;
         &live
     } else {
@@ -3151,7 +3337,7 @@ async fn start(
     core::validate_task(&message).map_err(explain)?;
 
     let parent_bot = parent_route.bot;
-    let (direct, in_holder, holder_only) = (route.protocol.is_some(), route.in_holder(), route.holder_only());
+    let (direct, in_holder, holder_only) = (transport.protocol.is_some(), transport.in_holder(), transport.holder_only());
 
     if !is_review && let Some(vault) = &w.vault {
         vault.ensure_session_signer(w.history.file()).await?;
@@ -3189,7 +3375,15 @@ async fn start(
         .filter(|agent| agent.require_live().is_ok())
         .filter_map(Terminal::launch_key)
         .collect();
-    let admitted = stored(record::admit_with_options(
+    let review_effort = is_review.then(|| matrix.review_effort(tier)).flatten();
+    let effort = helper_effort(
+        &catalog, target, &settings, &policy, difficulty, tier, is_review, kind_effort.as_ref().or(review_effort),
+    );
+    route.effort = effort.clone();
+    route.pool = crate::ai_quota::pool_state(
+        &*stored(w.history.db())?, &tier.template, &tier.model, matrix.near, crate::history::now(),
+    ).ok();
+    let admitted = stored(record::admit_routed(
         &mut *stored(w.history.db())?,
         &policy,
         &live,
@@ -3209,6 +3403,7 @@ async fn start(
         review_check.is_some(),
         chain_review.as_deref(),
         holder_only,
+        Some(&route),
     ))??;
     drop(parent_turn);
     let Admitted {
@@ -3218,10 +3413,15 @@ async fn start(
         terminal: terminal_name,
     } = admitted;
     let described = format!(
-        "{name} ({}: {}, model {})",
-        if review_check.is_some() { "review" } else { difficulty.name() },
+        "{name} ({}: {}, model {}{})",
+        match kind {
+            _ if review_check.is_some() => "review".to_owned(),
+            Some(kind) => format!("{}, {}", kind.name(), difficulty.name()),
+            None => difficulty.name().to_owned(),
+        },
         template.name,
-        tier.model
+        tier.model,
+        reason.map_or_else(String::new, |reason| format!("; {reason}"))
     );
     // The helper makes its worktree itself, in its own sandbox: it starts in the repository's top folder.
     let (cwd, folder, message, worktree_text) = match worktree {
@@ -3271,7 +3471,7 @@ async fn start(
         }
         None => false,
     };
-    if let Some(protocol) = route.protocol {
+    if let Some(protocol) = transport.protocol {
         let pinned = protocol.pin(&*stored(w.history.db())?, &helper_key);
         if pinned.is_err() {
             let _ = w.history.finish(record, DeliveryState::NotSent, Some(STORAGE), None);
@@ -3280,7 +3480,6 @@ async fn start(
     }
     let template_name = template.name.clone();
     let template_command = template.command.clone();
-    let effort = helper_effort(&catalog, target, &settings, &policy, difficulty, tier, is_review);
     let codex_helper = matches!(target, crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex));
     let claude_helper = matches!(
         target,
@@ -3542,7 +3741,7 @@ pub(crate) async fn start_from_fast_desk(
     let (reply, _) = start(
         w,
         key.to_owned(),
-        (difficulty.as_deref().unwrap_or("medium"), name, task, cwd,
+        ((None, difficulty.as_deref()), name, task, cwd,
             worktree.then(worktree::Wanted::default), after, None),
         None,
         false,
@@ -3836,7 +4035,21 @@ async fn spawn_one_chained_review(
     runtime.pin_review_model_id(&reviewer.model);
     let runtime = serde_json::to_string(&runtime).map_err(|_| STORAGE.to_owned())?;
     let model = target.selection(&reviewer.model);
-    let effort = helper_effort(&catalog, target, &settings, &policy, Difficulty::Easy, &reviewer, true);
+    let matrix = Matrix::load(&*stored(w.history.db())?).0;
+    let effort = helper_effort(
+        &catalog, target, &settings, &policy, Difficulty::Easy, &reviewer, true, matrix.review_effort(&reviewer),
+    );
+    let helper_route = Route {
+        source: "review",
+        effort: effort.clone(),
+        config_rev: Some(matrix.rev),
+        pool: crate::ai_quota::pool_state(
+            &*stored(w.history.db())?, &reviewer.template, &reviewer.model, matrix.near, crate::history::now(),
+        ).ok(),
+        author_provider: author.as_deref().and_then(normalize_provider),
+        reviewed_launch: Some(chain.source_launch),
+        ..Route::default()
+    };
     let invalid = "missing, stale or ambiguous chained review evidence";
     let input = chain_input(
         &*stored(w.history.db())?,
@@ -3890,7 +4103,7 @@ async fn spawn_one_chained_review(
         .file()
         .to_str()
         .ok_or("The workspace data directory must have a UTF-8 path.")?;
-    let admitted = stored(record::admit_with_options(
+    let admitted = stored(record::admit_routed(
         &mut *stored(w.history.db())?,
         &policy,
         &live,
@@ -3910,6 +4123,7 @@ async fn spawn_one_chained_review(
         true,
         None,
         route.holder_only(),
+        Some(&helper_route),
     ))??;
     let Admitted {
         record,
@@ -4228,7 +4442,7 @@ mod tests {
         for (difficulty, global) in [(Difficulty::Easy, "minimal"), (Difficulty::Medium, "future-v2"), (Difficulty::Hard, "xhigh")] {
             let tier = policy.tier(difficulty).unwrap();
             let resolve = |key, agent, review| helper_effort(&catalog, ModelTarget::Builtin(agent),
-                &for_launch(&db, key).unwrap(), &policy, difficulty, tier, review);
+                &for_launch(&db, key).unwrap(), &policy, difficulty, tier, review, None);
             assert_eq!(resolve(&main, ModelAgent::Codex, false).as_deref(), Some("persistent"));
             assert_eq!(resolve(&other, ModelAgent::Codex, false).as_deref(), Some(global));
             assert_eq!(resolve(&main, ModelAgent::Codex, true), None);
@@ -4288,7 +4502,56 @@ mod tests {
             bot_pin, policy.review_tier(), Some("openai"), &allowed, &templates, &catalog, &[], false, false, None,
         ).unwrap();
         assert_eq!(reviewer(None).model, "gemini-4-neon-high");
-        assert_eq!(reviewer(Some(easy)), *easy);
+        // A pin on the author's own provider gives way to the next one.
+        assert_eq!(reviewer(Some(easy)).model, "gemini-4-neon-high");
+    }
+
+    #[test]
+    fn requests_without_a_kind_still_parse_and_a_kind_may_leave_out_the_difficulty() {
+        let start = |json: &str| match serde_json::from_str::<Action>(json).unwrap() {
+            Action::Start { kind, difficulty, .. } => (kind, difficulty),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(start(r#"{"do":"start","difficulty":"hard","name":null,"task":"t","cwd":null}"#), (None, Some("hard".into())));
+        assert_eq!(start(r#"{"do":"start","kind":"coding","name":null,"task":"t","cwd":null}"#), (Some("coding".into()), None));
+        // The kind's own difficulty sets the time limit: two hours for 3D and video.
+        let policy = Policy::on_demand_default(Tier { template: "swarmhub-claude".into(), model: "opus".into() });
+        assert_eq!(policy.unanswered_after(Matrix::built_in().row(Kind::VisionVideo3d).difficulty), 7200);
+    }
+
+    #[test]
+    fn credits_do_not_let_a_helper_or_the_fallback_list_use_a_full_codex_plan() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let templates = [codex];
+        let db = history.db().unwrap();
+        let now = crate::history::now();
+        let reading = serde_json::json!({"provider":"Codex","plan":"free","extra_usage":true,"updated_ms":now,
+            "secondary":{"used_percent":100,"resets_at":now / 1000 + 86_400}});
+        db.execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES('core','a',?1)", [reading.to_string()]).unwrap();
+        db.execute("INSERT INTO bot_state(key,value) VALUES('quota_out:Claude',?1)", [(now + 3_600_000).to_string()]).unwrap();
+        let mut set = crate::bots::Settings::load(&db).unwrap();
+        set.fallback_models = vec![crate::bots::FallbackModel { template: "swarmhub-codex".into(), model: "gpt-6.1-sol".into() }];
+        set.save(&db).unwrap();
+        let opus = Tier { template: "swarmhub-claude".into(), model: "opus".into() };
+        let policy = Policy::on_demand_default(opus.clone());
+        assert_eq!(*with_quota(&db, &opus, &policy, &templates, &catalog), opus, "never the full Codex plan");
+        let codex_tier = Tier { template: "swarmhub-codex".into(), model: "gpt-6.1-sol".into() };
+        assert!(refuse_used_up(&db, &codex_tier).unwrap_err().contains("Next reset"));
+        assert_eq!(refuse_used_up(&db, &opus), Ok(()));
+    }
+
+    #[test]
+    fn the_owner_can_allow_a_pinned_reviewer_on_the_authors_provider() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let pin = Tier { template: "swarmhub-codex".into(), model: "gpt-6.1-sol".into() };
+        let templates = [codex];
+        let pick = |allow| review_tier_with_rule(
+            allow, Some(&pin), None, Some("openai"), &[], &templates, &catalog, &[], false, false, None,
+        );
+        assert_eq!(pick(false), Err(no_reviewer(Some("openai"), false)));
+        assert_eq!(pick(true), Ok(pin.clone()));
     }
 
     #[test]
@@ -5271,16 +5534,19 @@ mod tests {
             );
         }
 
-        // Explicit per-bot override is preserved, including any valid model ID (no hardcoded bans).
+        // Explicit per-bot override is preserved, unless helpers may not run on it.
         let override_tier = Tier {
             template: "swarmhub-antigravity".into(),
             model: "gemini-4-carbon-low".into(),
         };
-        assert!(fit(&templates, &catalog, &override_tier).is_ok());
+        for banned in ["gemini-4-carbon-low", "GEMINI-4-CARBON-HIGH", "google/gemini-4-carbon-low"] {
+            let banned = Tier { template: "swarmhub-antigravity".into(), model: banned.into() };
+            assert!(matches!(fit(&templates, &catalog, &banned), Err(Unfit::Model)), "{}", banned.model);
+        }
         assert_eq!(
             resolve_on_demand_tier(&db, &key, Some(&override_tier), Difficulty::Easy, &templates, &catalog, Some(&discovered))
-                .unwrap(),
-            override_tier
+                .unwrap().model,
+            "gemini-4-neon-high"
         );
 
         // When the bot has no model set, Settings default_models takes priority over discovered catalog.
@@ -5568,12 +5834,13 @@ mod tests {
         };
 
         // (a) Explicit policy.review pins --review to any valid configured model on a verified review harness
-        // (including same-provider, Opus, and Carbon), while unverified harnesses (e.g. OpenCode) fail closed.
-        for pinned in [&pinned_neon, &agy_opus, &carbon] {
+        // (including Opus), while unverified harnesses (e.g. OpenCode) and banned models fail closed.
+        assert!(safe_review_candidate(&carbon, &templates, &catalog, &[], false).is_none());
+        for pinned in [&pinned_neon, &agy_opus] {
             assert_eq!(
                 review_tier_with_policy(
                     Some(pinned),
-                    Some("google"),
+                    Some("openai"),
                     &[codex_gpt5.clone()],
                     &templates,
                     &catalog,
@@ -5680,7 +5947,7 @@ mod tests {
         let allowed = [policy.tier(Difficulty::Easy).unwrap().clone(), fallback.clone()];
         let pick = |pinned, out: &[(String, i64)]| {
             review_tier_with_policy(
-                pinned, Some("openai"), &allowed, &templates, &catalog, out, false, false, None,
+                pinned, Some("google"), &allowed, &templates, &catalog, out, false, false, None,
             )
         };
         assert_eq!(pick(policy.review_tier(), &[]).unwrap().model, "gpt-6.2-astra");
@@ -5784,12 +6051,12 @@ mod tests {
         };
         let allowed = [ag_neon_high.clone(), codex_gpt5.clone()];
 
-        // 1st priority: per-bot override wins over policy.review (even when same-provider).
+        // 1st priority: per-bot override wins over policy.review.
         assert_eq!(
             review_tier_with_pins(
                 Some(&claude_haiku),
                 Some(&ag_neon_high),
-                Some("anthropic"),
+                Some("openai"),
                 &allowed,
                 &templates,
                 &catalog,
@@ -5801,12 +6068,12 @@ mod tests {
             Ok(claude_haiku.clone())
         );
 
-        // 2nd priority: policy.review wins when per-bot is unset (allowing same-provider review).
+        // 2nd priority: policy.review wins when per-bot is unset.
         assert_eq!(
             review_tier_with_pins(
                 None,
                 Some(&ag_neon_high),
-                Some("google"),
+                Some("anthropic"),
                 &allowed,
                 &templates,
                 &catalog,
@@ -5823,7 +6090,7 @@ mod tests {
             review_tier_with_pins(
                 Some(&missing_template),
                 Some(&ag_neon_high),
-                Some("google"),
+                Some("anthropic"),
                 &allowed,
                 &templates,
                 &catalog,
@@ -5836,7 +6103,7 @@ mod tests {
         );
 
         // Syntactically invalid policy.review is rejected and falls back to eligible cross-provider tier,
-        // while any syntactically valid configured model (including Carbon) is accepted.
+        // and so is a banned one.
         assert_eq!(
             review_tier_with_pins(
                 None,
@@ -5865,7 +6132,7 @@ mod tests {
                 false,
                 None,
             ),
-            Ok(carbon.clone())
+            Ok(codex_gpt5.clone())
         );
 
         // 3rd priority: neither pin set -> cross-provider fallback (never hardcoded gpt-6.3-astra).
@@ -6468,7 +6735,6 @@ mod tests {
             ("rev-codex", "swarmhub-codex", "gpt-5.4", ModelAgent::Codex),
             ("rev-astra", "swarmhub-codex", crate::codex_agent::ASTRA_MODEL, ModelAgent::Codex),
             ("rev-claude", "swarmhub-claude", "haiku", ModelAgent::Claude),
-            ("rev-carbon", "swarmhub-antigravity", "gemini-4-carbon-low", ModelAgent::Antigravity),
             ("rev-sonnet", "swarmhub-antigravity", "claude-sonnet-4", ModelAgent::Antigravity),
             ("rev-opus", "swarmhub-antigravity", "claude-opus-5-5-high", ModelAgent::Antigravity),
         ] {
@@ -6738,10 +7004,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_and_chained_reviews_honor_policy_review_even_for_same_provider_antigravity() {
+    async fn explicit_and_chained_reviews_skip_a_pinned_reviewer_on_the_authors_provider() {
         check_explicit_and_chained_review_selection(
             "swarmhub-antigravity",
             "gemini-4-neon-high",
+            None,
+            Some(("swarmhub-antigravity", "gemini-4-neon-high")),
+            "codex",
+            "gpt-5.4",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn explicit_and_chained_reviews_honor_a_pinned_reviewer_on_another_provider() {
+        check_explicit_and_chained_review_selection(
+            "claude",
+            "haiku",
             None,
             Some(("swarmhub-antigravity", "gemini-4-neon-high")),
             "swarmhub-antigravity",
@@ -6766,8 +7045,8 @@ mod tests {
     #[tokio::test]
     async fn explicit_and_chained_reviews_honor_policy_codex_model_without_forcing_astra() {
         check_explicit_and_chained_review_selection(
-            "codex",
-            "gpt-6.2-sol",
+            "claude",
+            "haiku",
             None,
             Some(("codex", "gpt-5.4")),
             "codex",
@@ -7744,22 +8023,22 @@ mod tests {
 
         // Coding helper on Opus 5.6 takes exact `xhigh`.
         assert_eq!(
-            helper_effort(&catalog, claude_target, &bot_settings, &policy, Difficulty::Medium, &opus_tier, false).as_deref(),
+            helper_effort(&catalog, claude_target, &bot_settings, &policy, Difficulty::Medium, &opus_tier, false, None).as_deref(),
             Some("xhigh")
         );
         // Coding helper on Opus 4.6 drops unsupported bot `xhigh` and falls back to supported policy `high`.
         assert_eq!(
-            helper_effort(&catalog, claude_target, &bot_settings, &policy, Difficulty::Easy, &opus46_tier, false).as_deref(),
+            helper_effort(&catalog, claude_target, &bot_settings, &policy, Difficulty::Easy, &opus46_tier, false, None).as_deref(),
             Some("high")
         );
         // Coding helper on Haiku 4.5 (no effort support) leaves effort out cleanly.
         assert_eq!(
-            helper_effort(&catalog, claude_target, &bot_settings, &policy, Difficulty::Hard, &haiku45_tier, false),
+            helper_effort(&catalog, claude_target, &bot_settings, &policy, Difficulty::Hard, &haiku45_tier, false, None),
             None
         );
         // Review helper uses policy review `max`, never the bot's coding helper override `xhigh`.
         assert_eq!(
-            helper_effort(&catalog, claude_target, &bot_settings, &policy, Difficulty::Easy, &opus_tier, true).as_deref(),
+            helper_effort(&catalog, claude_target, &bot_settings, &policy, Difficulty::Easy, &opus_tier, true, None).as_deref(),
             Some("max")
         );
         // Codex-only levels (e.g. `persistent`, `ultra`) are never sent to Claude helpers, even uncataloged.
@@ -7771,11 +8050,11 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                helper_effort(&catalog, claude_target, &codex_settings, &empty_policy, Difficulty::Medium, &opus_tier, false),
+                helper_effort(&catalog, claude_target, &codex_settings, &empty_policy, Difficulty::Medium, &opus_tier, false, None),
                 None
             );
             assert_eq!(
-                helper_effort(&catalog, claude_target, &codex_settings, &empty_policy, Difficulty::Medium, &uncataloged_tier, false),
+                helper_effort(&catalog, claude_target, &codex_settings, &empty_policy, Difficulty::Medium, &uncataloged_tier, false, None),
                 None
             );
         }

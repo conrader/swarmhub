@@ -1115,6 +1115,7 @@ fn saved_references(
             references.push("Helper review policy".into());
         }
     }
+    references.extend(crate::helpers::accounts_in_use(db, template));
     Ok(references)
 }
 
