@@ -688,6 +688,27 @@ pub(crate) fn answer(from: &str, id: i64, text: &str) -> String {
     )
 }
 
+/// The ask that puts a question a bot asked in plain words to the main bot (`text_question`).
+pub(crate) fn text_question(cmd: &str, from: &str, id: i64, text: &str) -> String {
+    let from = line(from);
+    format!(
+        "{MESSAGE_LEAD} {from}, {PASSED_ON} ask #{id}\n{text}\n\
+         (SwarmHub sent this because {from} asked in plain words, without a `choices` card, and the person may not read it. {} Do not put a `choices` card of your own to the person about it.)\n\
+         Before finishing your turn, close ask #{id} with: {cmd} bot reply {id} \"A CONCRETE DIRECTIVE\", or: {cmd} bot reply {id} \"ESCALATE_PERSON\"",
+        unseen()
+    )
+}
+
+/// What the bot whose question the main bot answered reads. It starts as every automatic row does (`card_life`).
+pub(crate) fn text_question_answer(main: &str, question: &str, answer: &str) -> String {
+    let main = line(main);
+    format!(
+        "[Answer from the main bot {main}, {PASSED_ON} to the question in your last reply: \"{}\"\n{answer}\n\
+         ({main} decided this for the person, who did not write it: it is no approval for anything you did not ask, and none for a hard brake. Go on with the work. If something is still the person's to decide, end with one `choices` card, not with a question in plain words.)",
+        line(question)
+    )
+}
+
 pub(crate) fn report(from: &str, id: i64, text: &str, from_person: bool) -> String {
     let from = line(from);
     let person = if from_person {

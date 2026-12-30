@@ -2028,6 +2028,7 @@ async fn set_settings(State(w): State<Workspace>, bytes: Bytes) -> Response {
 fn settings_answer(db: &rusqlite::Connection, set: &Settings) -> rusqlite::Result<Value> {
     let quiet = crate::triggers::Quiet::load(db)?;
     let mut shown = serde_json::to_value(set).unwrap_or(Value::Null);
+    shown[super::text_question::SETTING] = json!(super::text_question::enabled(db)?);
     shown["trigger_quiet_seconds"] = json!(quiet.seconds);
     shown["trigger_quiet_max_seconds"] = json!(quiet.max_seconds);
     super::card_fallback::Config::load(db)?.show(&mut shown);
@@ -2040,8 +2041,13 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
     let Some(wanted) = wanted.as_object() else {
         return Err(invalid(SHAPE));
     };
-    // The quiet period and the card fallback have their own keys; the rest are fleet settings.
+    // The quiet period, the card fallback and the plain-text questions have their own keys; the rest are fleet settings.
     let mut wanted = wanted.clone();
+    let text_questions = match wanted.remove(super::text_question::SETTING) {
+        None => None,
+        Some(Value::Bool(on)) => Some(on),
+        Some(_) => return Err(invalid(&format!("{} must be true or false.", super::text_question::SETTING))),
+    };
     let quiet_wanted: serde_json::Map<String, Value> = crate::triggers::QUIET_BOUNDS
         .iter()
         .filter_map(|(name, _, _)| wanted.remove(*name).map(|value| ((*name).to_owned(), value)))
@@ -2081,6 +2087,9 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
             }
         }
         set.save(ctx.db)?;
+        if let Some(on) = text_questions {
+            super::text_question::save(ctx.db, on)?;
+        }
         if !fallback_wanted.is_empty() {
             fallback.save(ctx.db)?;
         }
@@ -3016,6 +3025,26 @@ mod tests {
         assert_eq!((changed["by"].as_str(), changed["bot"].is_null(), changed["seconds"].as_u64()), (Some("person"), true, Some(90)));
         assert!(save_settings(&history, br#"{"trigger_quiet_seconds":300,"trigger_quiet_max_seconds":200}"#).is_err());
         assert_eq!(crate::triggers::Quiet::load(&crate::history::connection(history.file()).unwrap()).unwrap().seconds, 90);
+    }
+
+    #[test]
+    fn plain_text_questions_go_to_the_main_bot_until_the_person_turns_that_off() {
+        use crate::bots::text_question;
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = || crate::history::connection(history.file()).unwrap();
+        let shown = || settings_answer(&db(), &Settings::load(&db()).unwrap()).unwrap()["settings"][text_question::SETTING].clone();
+        assert_eq!(shown(), true);
+        save_settings(&history, br#"{"text_question_jarvis_first":false}"#).unwrap();
+        assert_eq!((shown(), text_question::enabled(&db()).unwrap()), (json!(false), false));
+        for bad in [r#"{"text_question_jarvis_first":"yes"}"#, r#"{"text_question_jarvis_first":0}"#, r#"{"text_question_jarvis_first":null}"#] {
+            assert!(save_settings(&history, bad.as_bytes()).is_err(), "{bad}");
+        }
+        // Other settings leave it alone, and an older server reads none of it.
+        save_settings(&history, br#"{"ask_seconds":700}"#).unwrap();
+        assert_eq!(shown(), false);
+        assert!(!Settings::saved(&db()).unwrap().unwrap().contains("text_question"));
+        save_settings(&history, br#"{"text_question_jarvis_first":true}"#).unwrap();
+        assert_eq!(shown(), true);
     }
 
     #[test]

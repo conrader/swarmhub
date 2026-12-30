@@ -1211,6 +1211,10 @@ pub(crate) fn close(
     if let Some(card) = super::card_fallback::card_of(ctx.db, id)? {
         return super::card_fallback::close(ctx, bot, &about, card, closing, via);
     }
+    // So does it for a question a bot asked in plain words (`text_question`).
+    if let Some(done) = super::text_question::close(ctx, bot, &about, &closing, via)? {
+        return Ok(done);
+    }
     let asker = notes::line(&super::name_of(ctx.db, &about.sender));
     let kind = word(&about.kind).to_owned();
     let mut work = work(ctx.db, about.work)?;
@@ -1578,6 +1582,10 @@ fn end_unanswered(ctx: &Ctx<'_>, about: &Message, why: Option<&str>) -> rusqlite
     )?;
     // Its sender never asked: the server put its card to the main bot. The card just stays open for the person.
     if super::card_fallback::card_of(ctx.db, about.id)?.is_some() {
+        return Ok(());
+    }
+    // Or its question in plain words, which the person gets now.
+    if super::text_question::ended(ctx, about.id, false)? {
         return Ok(());
     }
     let (from, to) = (
@@ -2402,6 +2410,9 @@ fn end_stopped(ctx: &Ctx<'_>, bot: &Bot, about: &Message, name: &str, ended_why:
     close_message(ctx, about.id, "stopped")?;
     // As in `end_unanswered`: the server asked for the card's bot, and the card stays open for the person.
     if super::card_fallback::card_of(ctx.db, about.id)?.is_some() {
+        return Ok(());
+    }
+    if super::text_question::ended(ctx, about.id, about.sender == bot.id)? {
         return Ok(());
     }
     let (from, to) = (

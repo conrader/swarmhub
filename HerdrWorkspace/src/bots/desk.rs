@@ -1083,6 +1083,8 @@ async fn tick(
             super::card_defaults::tick(ctx)?;
             // Then what still waits and is routine goes to the main bot.
             super::card_fallback::tick(ctx, w.history.bots_cache().presence().last_ms())?;
+            // So does a question a bot asked in plain words, without a card.
+            super::text_question::tick(ctx)?;
             plans::unanswered(ctx)?;
             plans::raise_due(ctx)?;
             super::stalls::notice(ctx)?;
@@ -2040,6 +2042,7 @@ pub(crate) fn read_replies(w: &Workspace) -> Result<(), crate::history::StoreErr
         for (id, key, text) in &replies {
             if let Who::Bot(bot) = super::of_launch(ctx.db, key)? {
                 rules::on_reply(ctx, &bot, key, *id, text)?;
+                super::text_question::record_isolated(ctx, &bot, key, *id, text);
             }
         }
         // A full page may have more behind it; otherwise everything in the journal has been seen.

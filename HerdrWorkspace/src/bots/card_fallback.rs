@@ -785,6 +785,33 @@ fn ask(ctx: &Ctx<'_>, main: &Bot, origin: &Bot, card: &Card, reason: &str, after
     Ok(id)
 }
 
+// ---- For a question in plain words (`text_question`), read by the same lists.
+
+/// The first hard brake a question shows by its own words, the common ones included.
+pub(super) fn question_brake(question: &str) -> Option<&'static str> {
+    own_brake(question).err()
+}
+
+/// The first hard brake a longer text shows, by the words that mean one in any text.
+pub(super) fn text_brake(text: &str) -> Option<&'static str> {
+    brake(text, false)
+}
+
+/// Whether a text names routine internal work.
+pub(super) fn names_work(text: &str) -> bool {
+    names(text, ROUTINE)
+}
+
+/// Whether a text has a word of these rules, written as in `BRAKES`.
+pub(super) fn names(text: &str, rules: &[&str]) -> bool {
+    let words = Words::of(text);
+    rules.iter().any(|rule| words.has(rule))
+}
+
+pub(super) fn folded(text: &str) -> String {
+    fold(text)
+}
+
 // ---- What becomes of it.
 
 /// The card this ask is about, if it is one of ours.
