@@ -746,6 +746,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let writer_epoch = dispatch::start_reconciling(workspace.history.clone())?;
     let holder_backend = sessions::holder_for(&workspace.history);
     holder_backend.set_writer_epoch(writer_epoch.max(1) as u64);
+    // Drain any Claude Code replies spooled during a prior SQLite stall before reconciling outbox state.
+    agent::claude_spool::drain(&workspace.history);
     // Before the first request: afterwards a row in `typing` may be a delivery of this run.
     bots::desk::recover_outbox(&workspace.history);
     let holder = await_holder(recover_holder(&workspace), HOLDER_WAIT).await;

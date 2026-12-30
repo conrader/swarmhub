@@ -1985,6 +1985,20 @@ pub(crate) fn is_busy_or_locked(err: &rusqlite::Error) -> bool {
     )
 }
 
+/// Returns `true` for SQLite errors that are transient (or raised by a test
+/// `RAISE(ABORT, ...)` trigger) and should be retried or spooled rather than dropped.
+pub(crate) fn is_transient_sqlite_error(err: &rusqlite::Error) -> bool {
+    let Some(sqlite) = err.sqlite_error() else {
+        return false;
+    };
+    let primary = sqlite.extended_code & 0xFF;
+    // Primary codes: 4=ABORT, 5=BUSY, 6=LOCKED, 7=NOMEM, 8=READONLY,
+    // 9=INTERRUPT, 10=IOERR, 13=FULL, 14=CANTOPEN, 15=PROTOCOL.
+    // Extended code 1811 (19 | (7 << 8)) = SQLITE_CONSTRAINT_TRIGGER.
+    matches!(primary, 4 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 14 | 15)
+        || sqlite.extended_code == (19 | (7 << 8))
+}
+
 pub(crate) fn run_queued_write_with_budget<T>(
     path: &Path,
     budget: Duration,
@@ -2767,6 +2781,143 @@ pub fn publish_reply(
         crate::bots::desk::kick();
     }
     Ok(saved)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyPublishOutcome {
+    Saved,
+    LaunchNotFound,
+    TransientError,
+    PermanentError,
+}
+
+pub(crate) fn clean_reply_text(text: &str) -> &str {
+    parse_reply_to_tag(text).1
+}
+
+/// Hook-side reply publish with caller-controlled busy wait and transient/permanent
+/// error classification so Stop hooks can fall back to durable local spooling before
+/// hitting their execution timeout.
+pub(crate) fn publish_claude_hook_reply(
+    path: &Path,
+    launch_key: &str,
+    source: &str,
+    text: &str,
+    event_key: Option<&str>,
+    wait: Duration,
+) -> ReplyPublishOutcome {
+    let result = (|| -> rusqlite::Result<bool> {
+        let mut db = connect(path, wait)?;
+        let snapshot = capture_hook_snapshot(&db, launch_key, source, text, event_key);
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (saved, patch) =
+            publish_hook_reply_on(&tx, launch_key, source, text, event_key, snapshot)?;
+        if !saved {
+            drop(tx);
+            return Ok(false);
+        }
+        commit_hook_reply(tx, path, launch_key, patch)?;
+        Ok(true)
+    })();
+    match result {
+        Ok(true) => {
+            crate::live_reply::notify_reply(path, launch_key);
+            crate::bots::desk::kick();
+            ReplyPublishOutcome::Saved
+        }
+        Ok(false) => ReplyPublishOutcome::LaunchNotFound,
+        Err(err) => {
+            eprintln!("SwarmHub storage error: {:?}", err.sqlite_error());
+            if is_transient_sqlite_error(&err) {
+                ReplyPublishOutcome::TransientError
+            } else {
+                ReplyPublishOutcome::PermanentError
+            }
+        }
+    }
+}
+
+impl History {
+    /// Persists a spooled Claude Code reply through the daemon's serialized writer.
+    /// Idempotent across repeated drains (`event_key`) and deduplicates against replies
+    /// already recovered by `claude_missed::recover`.
+    pub(crate) fn publish_spooled_reply(
+        &self,
+        launch_key: &str,
+        source: &str,
+        text: &str,
+        event_key: &str,
+        at_ms: i64,
+    ) -> ReplyPublishOutcome {
+        let Ok(mut db) = self.db() else {
+            return ReplyPublishOutcome::TransientError;
+        };
+        let path = self.file();
+        let result = (|| -> rusqlite::Result<bool> {
+            let snapshot = capture_hook_snapshot(&db, launch_key, source, text, Some(event_key));
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (_, clean_text) = parse_reply_to_tag(text);
+            let recovered_dup: Option<(i64, String, Option<String>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT id, core_id, address, created_ms FROM journal
+                     WHERE reply_for = ?1
+                       AND kind = 'reply'
+                       AND event_key LIKE 'claude-recovered:%'
+                       AND trim(text) = trim(?2)
+                       AND at_ms >= ?3 - 60000
+                     ORDER BY id DESC LIMIT 1",
+                    params![launch_key, clean_text, at_ms],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            if let Some((existing_id, core_id, address, created_ms)) = recovered_dup {
+                if !is_non_turn_reply_detail(Some(source)) {
+                    clear_active_task_up_to_on(&tx, launch_key, existing_id)?;
+                    if !clean_text.trim().is_empty()
+                        && !matches!(
+                            source,
+                            crate::helpers::STOPPED_SOURCE | crate::helpers::CLOSED_SOURCE
+                        )
+                    {
+                        clear_steer_task_status_up_to_on(
+                            &tx,
+                            &core_id,
+                            address.as_deref(),
+                            created_ms,
+                            existing_id,
+                        )?;
+                    }
+                }
+                tx.commit()?;
+                return Ok(true);
+            }
+            let (saved, patch) =
+                publish_hook_reply_on(&tx, launch_key, source, text, Some(event_key), snapshot)?;
+            if !saved {
+                drop(tx);
+                return Ok(false);
+            }
+            commit_hook_reply(tx, path, launch_key, patch)?;
+            Ok(true)
+        })();
+        drop(db);
+        match result {
+            Ok(true) => {
+                crate::live_reply::notify_reply(path, launch_key);
+                crate::bots::desk::kick();
+                ReplyPublishOutcome::Saved
+            }
+            Ok(false) => ReplyPublishOutcome::LaunchNotFound,
+            Err(err) => {
+                eprintln!("SwarmHub storage error: {:?}", err.sqlite_error());
+                if is_transient_sqlite_error(&err) {
+                    ReplyPublishOutcome::TransientError
+                } else {
+                    ReplyPublishOutcome::PermanentError
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

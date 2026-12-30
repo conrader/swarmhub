@@ -20,6 +20,7 @@ pub(crate) mod claude_children;
 pub(crate) mod claude_control;
 pub(crate) mod claude_stream;
 mod claude_missed;
+pub(crate) mod claude_spool;
 pub(crate) mod child_output;
 pub(crate) mod process_guard;
 
@@ -951,6 +952,13 @@ pub(crate) fn claude_hook_process_allowed() -> bool {
     process_guard::verify_current_process(CLAUDE_ROOT_PID_ENV, None, &matcher)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PublishStopOutcome {
+    Empty,
+    Saved,
+    Spooled,
+}
+
 fn capture_claude() -> Result<(), Box<dyn std::error::Error>> {
     if !claude_hook_process_allowed() {
         return Ok(());
@@ -963,15 +971,34 @@ fn capture_claude() -> Result<(), Box<dyn std::error::Error>> {
         {
             claude_control::finished(&journal, &key, prompt);
         }
-        let result = payload
-            .last_assistant_message
-            .as_deref()
-            .map_or(Ok(()), |text| {
-                let event = claude_missed::event_key(payload.session_id.as_deref(), payload.prompt_id.as_deref(), text);
-                publish_keyed("Claude Code", text, event.as_deref())
-            });
+        let mut spooled = false;
+        let result = match payload.last_assistant_message.as_deref() {
+            None => Ok(()),
+            Some(text) => {
+                let (journal, key) = session()?;
+                match publish_claude_stop_reply(
+                    &journal,
+                    &key,
+                    text,
+                    payload.session_id.as_deref(),
+                    payload.prompt_id.as_deref(),
+                    payload.transcript_path.as_deref(),
+                    began,
+                    PUBLISH_RETRY_WINDOW,
+                ) {
+                    Ok(PublishStopOutcome::Empty | PublishStopOutcome::Saved) => Ok(()),
+                    Ok(PublishStopOutcome::Spooled) => {
+                        spooled = true;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        };
         // The reply is saved first; what still runs in the background is an extra.
-        if let Ok((journal, key)) = session()
+        // Skip extra SQLite writes when we just spooled because the journal is busy/stalled.
+        if !spooled
+            && let Ok((journal, key)) = session()
             && let Ok(db) = history::connection(&journal)
         {
             let tasks = payload.background_tasks.as_ref();
@@ -983,8 +1010,11 @@ fn capture_claude() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(session_id) = payload.session_id {
             claude_preview::clear(session_id);
         }
-        // Only after this turn's own reply is safe: replies of earlier turns whose hook could not save them.
+        // Only after this turn's own reply is safe in the journal: replies of earlier turns
+        // whose hook could not save them. When spooled, the daemon drain runs recovery using
+        // the transcript_path stored in the spool entry.
         if result.is_ok()
+            && !spooled
             && let Some(transcript) = payload.transcript_path.as_deref()
             && let Ok((journal, key)) = session()
             && let Err(error) = claude_missed::recover(&journal, &key, transcript)
@@ -1015,6 +1045,37 @@ fn publish(source: &str, text: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// A second try may start only this early: one try can wait 20 s and the hook ends after `REPLY_HOOK_SECONDS`.
 const PUBLISH_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// Saves a reply with bounded retries when an idempotency `event` key is present.
+fn publish_with_retry_outcome(
+    path: &Path,
+    key: &str,
+    source: &str,
+    text: &str,
+    event: Option<&str>,
+    window: std::time::Duration,
+) -> history::ReplyPublishOutcome {
+    let started = std::time::Instant::now();
+    let mut attempt: u64 = 0;
+    loop {
+        let attempt_wait = if event.is_some() {
+            window
+                .saturating_sub(started.elapsed())
+                .min(std::time::Duration::from_secs(4))
+        } else {
+            std::time::Duration::from_secs(u64::from(REPLY_HOOK_SECONDS).saturating_sub(10))
+        };
+        match history::publish_claude_hook_reply(path, key, source, text, event, attempt_wait) {
+            history::ReplyPublishOutcome::TransientError
+                if event.is_some() && started.elapsed() < window =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis((100 * attempt).min(1_000)));
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
 /// Saves a reply. With an event key a failed save is tried again: the key keeps a save that did commit from
 /// being stored twice. Without one, a second try could duplicate the reply.
 fn publish_with_retry(
@@ -1025,15 +1086,74 @@ fn publish_with_retry(
     event: Option<&str>,
     window: std::time::Duration,
 ) -> Result<bool, history::StoreError> {
-    let started = std::time::Instant::now();
-    let mut attempt = 0;
-    loop {
-        match history::publish_reply(path, key, source, text, event) {
-            Err(_) if event.is_some() && started.elapsed() < window => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis((100 * attempt).min(1_000)));
+    match publish_with_retry_outcome(path, key, source, text, event, window) {
+        history::ReplyPublishOutcome::Saved => Ok(true),
+        history::ReplyPublishOutcome::LaunchNotFound => Ok(false),
+        history::ReplyPublishOutcome::TransientError
+        | history::ReplyPublishOutcome::PermanentError => Err(history::StoreError),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn publish_claude_stop_reply(
+    journal: &Path,
+    key: &str,
+    text: &str,
+    session_id: Option<&str>,
+    prompt_id: Option<&str>,
+    transcript_path: Option<&Path>,
+    at_ms: i64,
+    retry_window: std::time::Duration,
+) -> Result<PublishStopOutcome, Box<dyn std::error::Error>> {
+    if text.trim().is_empty() {
+        return Ok(PublishStopOutcome::Empty);
+    }
+    if text.len() > MAX_TEXT {
+        return Err("The reply exceeds 128 KiB and remains available in the agent.".into());
+    }
+    let event = claude_spool::event_key(key, session_id, prompt_id, text, at_ms);
+    match publish_with_retry_outcome(
+        journal,
+        key,
+        "Claude Code",
+        text,
+        Some(&event),
+        retry_window,
+    ) {
+        history::ReplyPublishOutcome::Saved => Ok(PublishStopOutcome::Saved),
+        history::ReplyPublishOutcome::LaunchNotFound => {
+            Err("This agent launch is no longer registered in the workspace.".into())
+        }
+        history::ReplyPublishOutcome::TransientError => {
+            let entry = claude_spool::SpoolEntry {
+                launch_key: key.to_owned(),
+                source: "Claude Code".to_owned(),
+                text: text.to_owned(),
+                event_key: event,
+                transcript_path: transcript_path.map(Path::to_path_buf),
+                at_ms,
+            };
+            match claude_spool::write_entry(journal, &entry) {
+                Ok(spooled_path) => {
+                    eprintln!(
+                        "Claude Code reply spooled for workspace retry (journal busy/unavailable): {}",
+                        spooled_path
+                            .file_name()
+                            .and_then(OsStr::to_str)
+                            .unwrap_or("entry")
+                    );
+                    Ok(PublishStopOutcome::Spooled)
+                }
+                Err(spool_err) => {
+                    eprintln!(
+                        "Failed to spool Claude Code reply after transient journal error: {spool_err}"
+                    );
+                    Err("Could not save or spool the agent reply.".into())
+                }
             }
-            result => return result,
+        }
+        history::ReplyPublishOutcome::PermanentError => {
+            Err("Could not save the agent reply.".into())
         }
     }
 }

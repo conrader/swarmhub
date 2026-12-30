@@ -5,7 +5,7 @@
 
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -24,8 +24,43 @@ const TAG: &str = "[SwarmHub message #";
 
 /// Names one reply of one prompt, so saving it again changes nothing.
 pub(super) fn event_key(session: Option<&str>, prompt: Option<&str>, text: &str) -> Option<String> {
-    let (session, prompt) = (session?, prompt?);
+    let session = session.map(str::trim).filter(|s| !s.is_empty())?;
+    let prompt = prompt.map(str::trim).filter(|s| !s.is_empty())?;
     Some(format!("claude:{session}:{prompt}:{:x}", Sha256::digest(text)))
+}
+
+fn recover_turn_on_tx(
+    tx: rusqlite::Transaction<'_>,
+    journal: &Path,
+    key: &str,
+    tasks: &[i64],
+    task: i64,
+    msg_id: &str,
+    text: &str,
+) -> Result<bool, Error> {
+    // The turn's own hook or spool drain may have finished meanwhile (or saved the exact reply under a Stop event_key).
+    let live_open = unanswered(&tx, key)?;
+    if !tasks.iter().all(|t| live_open.contains(t)) {
+        return Ok(false);
+    }
+    let clean = history::clean_reply_text(text);
+    let duplicate_text: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 AND trim(text)=trim(?3))",
+        params![key, task, clean],
+        |row| row.get(0),
+    )?;
+    if duplicate_text {
+        return Ok(false);
+    }
+    let event = if msg_id.is_empty() {
+        format!("claude-recovered:{task}")
+    } else {
+        format!("claude-recovered:{msg_id}:{task}")
+    };
+    let (stored, evidence) =
+        history::publish_recovered_hook_reply_on(&tx, key, "Claude Code", text, &event, task, None)?;
+    history::commit_hook_reply(tx, journal, key, evidence)?;
+    Ok(stored)
 }
 
 /// Saves the finished reply of each earlier turn whose message from the person still has none.
@@ -47,31 +82,53 @@ pub(super) fn recover(journal: &Path, key: &str, transcript: &Path) -> Result<us
         let Some(&task) = tasks.last() else { continue };
         let mut db = history::connection(journal)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // The turn's own hook may have finished meanwhile (or saved the exact reply under a Stop event_key).
-        let live_open = unanswered(&tx, key)?;
-        if !tasks.iter().all(|t| live_open.contains(t)) {
-            continue;
+        if recover_turn_on_tx(tx, journal, key, &tasks, task, &msg_id, &text)? {
+            saved += 1;
         }
-        let duplicate_text: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 AND trim(text)=trim(?3))",
-            params![key, task, text],
-            |row| row.get(0),
-        )?;
-        if duplicate_text {
-            continue;
-        }
-        let event = if msg_id.is_empty() {
-            format!("claude-recovered:{task}")
-        } else {
-            format!("claude-recovered:{msg_id}:{task}")
-        };
-        let (stored, evidence) =
-            history::publish_recovered_hook_reply_on(&tx, key, "Claude Code", &text, &event, task, None)?;
-        history::commit_hook_reply(tx, journal, key, evidence)?;
-        saved += usize::from(stored);
     }
     if saved > 0 {
         crate::live_reply::notify_reply(journal, key);
+        crate::bots::desk::kick();
+    }
+    Ok(saved)
+}
+
+/// Same as [`recover`], but persists through the daemon's serialized `History` writer.
+pub(super) fn recover_on_history(
+    history: &history::History,
+    key: &str,
+    transcript: &Path,
+) -> Result<usize, Error> {
+    let open = {
+        let reader = history.reader()?;
+        unanswered(&reader, key)?
+    };
+    if open.is_empty() {
+        return Ok(0);
+    }
+    let turns = finished_turns(&read_tail(transcript)?);
+    let mut saved = 0;
+    for (tasks, msg_id, text) in turns {
+        if text.len() > super::MAX_TEXT {
+            continue;
+        }
+        if !tasks.iter().all(|task| open.contains(task)) {
+            continue;
+        }
+        let Some(&task) = tasks.last() else { continue };
+        let stored = {
+            let mut db = history
+                .db()
+                .map_err(|_| io::Error::other("workspace journal writer unavailable"))?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            recover_turn_on_tx(tx, history.file(), key, &tasks, task, &msg_id, &text)?
+        };
+        if stored {
+            saved += 1;
+        }
+    }
+    if saved > 0 {
+        crate::live_reply::notify_reply(history.file(), key);
         crate::bots::desk::kick();
     }
     Ok(saved)
