@@ -198,6 +198,8 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
         }
     }
     var workspaceRead: ContinuousClock.Instant?
+    /// When this app first read that the workspace could not confirm this message (memory only).
+    var workspaceUnconfirmedSince: Date?
     var workspaceTimerArmed = false
     var workspaceRetired = false
     weak var workspaceQuestion: ChatMessage?

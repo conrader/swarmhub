@@ -12,10 +12,22 @@ extension AppStore {
             return .card(card.kind, title: card.title, since: card.date)
         }
         if let row = attentionCache.turnAttentionRows(in: chat).last(where: { !isDismissed(.turn($0, in: chat)) }) {
+            if case .bot(let bot) = chat, hasMessageUnderway(bot) { return nil }
             return .unfinished(detail: row.turnAttentionDetail, since: row.createdAt)
         }
-        if case .bot(let bot) = chat, hasConfirmedSendFailure(bot) { return .unfinished(detail: TurnKey.notSentLabel, since: nil) }
+        if case .bot(let bot) = chat, hasConfirmedSendFailure(bot), !hasMessageUnderway(bot) {
+            return .unfinished(detail: TurnKey.notSentLabel, since: nil)
+        }
         return nil
+    }
+
+    /// The person's newest message is with the workspace or the bot, and its reply is still to come. Then an older
+    /// message that failed does not make the bot wait for the person. Needs Attention lists that one all the same.
+    func hasMessageUnderway(_ bot: Bot) -> Bool {
+        guard let user = bot.messages.last(where: OpenCardIndex.personWrote),
+              let reply = bot.messages.last(where: { $0.role == .assistant && $0.metadata[TurnKey.forUser] == user.id.uuidString })
+        else { return false }
+        return reply.isStreaming || (reply.turnState == .incomplete && reply.deliveryReceipt != nil && reply.metadata[TurnKey.why] != "error")
     }
 
     func works(_ chat: SidebarChat) -> Bool {
