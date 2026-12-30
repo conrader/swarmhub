@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.275`)
+## At a Glance (`v0.8.276`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,11 +76,12 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.275](docs/releases/v0.8.275.md) *(build 307)*
-- Prepares main Claude bots for the upgrade-surviving session holder over `claude_stream`: surfaces API, rate-limit, auth, and billing errors cleanly in chat, tracks self-started turns and early interrupts, streams live reply drafts, and reports context and account-limit usage.
-- Adds a read-only structured activity view, non-terminal model-switch handling, and clear Claude error notices in the macOS and iOS apps for background sessions that run without a terminal.
+### [SwarmHub 0.8.276](docs/releases/v0.8.276.md) *(build 308)*
+- Unifies email approvals onto one signed workspace email card across macOS, iOS, and Web with both **Save as draft in Gmail** and **Send** actions, gated cleanly by each connected account's permissions.
+- Recovers automatically when a bot session ends or a structured holder start fails: queued messages and attachments re-queue onto a fresh session (with a 3-start retry cap and 90 s bind timeout), non-strict holder bots fall back to Core automatically with persisted startup diagnostics and holder log paths, and mid-turn structured helper follow-ups queue cleanly instead of appearing stopped.
+- Adds clear hover tooltips across the macOS window explaining host load, live bot and helper counts, usage limits, context windows, sidebar times, and compact action icons in all 12 supported languages.
 
-[Everything in 0.8.275](docs/releases/v0.8.275.md)
+[Everything in 0.8.276](docs/releases/v0.8.276.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)
