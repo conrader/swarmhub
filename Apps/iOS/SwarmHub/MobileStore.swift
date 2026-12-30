@@ -2449,6 +2449,7 @@ import SwiftUI
         to: [String]? = nil,
         subject: String? = nil,
         body: String? = nil,
+        action: EmailDraftGmailAction = .send,
         in connection: UUID
     ) async -> Result<EmailDraftSuggestion, Error> {
         guard let api = api(for: connection) else {
@@ -2458,7 +2459,9 @@ import SwiftUI
         guard emailDraftActing[key] == nil else {
             return .failure(WorkspaceAPI.Failure.http(409, "This email draft is already being processed."))
         }
-        emailDraftActing[key] = .sending
+        emailDraftActing[key] = action == .send ? .sending : .saving
+        let shown = emailDraftSuggestions[key]?.draft
+            ?? pendingEmailDrafts.first { $0.session == session && $0.message == message }?.payload
         emailDraftErrors.removeValue(forKey: key)
         defer {
             if connection == connectionID {
@@ -2473,7 +2476,9 @@ import SwiftUI
                 accountID: accountID,
                 to: to,
                 subject: subject,
-                body: body
+                body: body,
+                copies: shown?.shownCopies,
+                action: action
             )
             guard connection == connectionID else { return .success(updated) }
             invalidateEmailDraftLoads(for: key)
@@ -2492,7 +2497,7 @@ import SwiftUI
                     emailDraftSuggestions[key] = refreshed
                     syncChatEmailDraftState(session: session, message: message, state: refreshed.state)
                     reconcilePendingEmailDraft(session: session, message: message, with: refreshed)
-                } else if status == 502, connection == connectionID {
+                } else if status == 502, action == .send, connection == connectionID {
                     invalidateEmailDraftLoads(for: key)
                     markEmailDraftUncertainLocally(session: session, message: message, revision: revision)
                 }

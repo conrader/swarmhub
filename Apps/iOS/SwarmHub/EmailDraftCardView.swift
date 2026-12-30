@@ -51,6 +51,8 @@ struct EmailDraftCardView: View {
             subject: suggestion?.draft?.subject ?? "",
             bodyText: suggestion?.draft?.body ?? "",
             hasDraftContent: suggestion?.draft != nil,
+            draft: suggestion?.draft,
+            savedAccount: suggestion?.savedAccount,
             isStaged: suggestion?.hasStaged == true,
             verifiedFrom: suggestion?.verifiedFrom,
             preferredFrom: suggestion?.preferredFrom,
@@ -66,7 +68,7 @@ struct EmailDraftCardView: View {
                 guard let session, let connection else { return }
                 Task { await store?.loadEmailDraft(session: session, message: messageID, in: connection, force: true) }
             },
-            onSend: { accountID, to, subject, body in
+            onSend: { action, accountID, to, subject, body in
                 guard let session, let connection, let store, let revision = suggestion?.revision else {
                     return .failure(WorkspaceAPI.Failure.unreachable("Email draft details are not loaded yet."))
                 }
@@ -78,6 +80,7 @@ struct EmailDraftCardView: View {
                     to: to,
                     subject: subject,
                     body: body,
+                    action: action,
                     in: connection
                 )
             },
@@ -149,6 +152,8 @@ struct PendingEmailDraftCardView: View {
             subject: effectiveSubject,
             bodyText: effectiveBody,
             hasDraftContent: !effectiveTo.isEmpty || !effectiveSubject.isEmpty || !effectiveBody.isEmpty,
+            draft: suggestion?.draft ?? draft.payload,
+            savedAccount: suggestion?.savedAccount,
             isStaged: suggestion?.hasStaged == true,
             verifiedFrom: suggestion?.verifiedFrom,
             preferredFrom: suggestion?.preferredFrom ?? draft.preferredFrom,
@@ -161,7 +166,7 @@ struct PendingEmailDraftCardView: View {
             activeAction: activeAction,
             errorMessage: errorMessage,
             onRetry: nil,
-            onSend: { accountID, to, subject, body in
+            onSend: { action, accountID, to, subject, body in
                 await store.sendEmailDraft(
                     session: draft.session,
                     message: draft.message,
@@ -170,6 +175,7 @@ struct PendingEmailDraftCardView: View {
                     to: to,
                     subject: subject,
                     body: body,
+                    action: action,
                     in: connection
                 )
             },
@@ -200,6 +206,9 @@ struct EmailDraftCardContent: View {
     let subject: String
     let bodyText: String
     let hasDraftContent: Bool
+    /// For Cc, Bcc and the thread, which the bot set and the person must see.
+    var draft: EmailDraftPayload? = nil
+    var savedAccount: String? = nil
     let isStaged: Bool
     let verifiedFrom: String?
     var preferredFrom: String? = nil
@@ -212,7 +221,7 @@ struct EmailDraftCardContent: View {
     let activeAction: EmailDraftActionKind?
     let errorMessage: String?
     let onRetry: (() -> Void)?
-    let onSend: (_ accountID: String?, _ to: [String]?, _ subject: String?, _ body: String?) async -> Result<EmailDraftSuggestion, Error>
+    let onSend: (_ action: EmailDraftGmailAction, _ accountID: String?, _ to: [String]?, _ subject: String?, _ body: String?) async -> Result<EmailDraftSuggestion, Error>
     let onDismiss: () -> Void
     let onHideUncertain: (() -> Void)?
 
@@ -221,6 +230,14 @@ struct EmailDraftCardContent: View {
     @State private var showsEditSheet = false
     @State private var bodyExpanded = false
     @State private var copied = false
+
+    private var activeState: EmailDraftState? {
+        switch activeAction {
+        case .sending: .sending
+        case .saving: .saving
+        case .dismissing, nil: nil
+        }
+    }
 
     private var isActing: Bool {
         activeAction != nil
@@ -360,8 +377,8 @@ struct EmailDraftCardContent: View {
                 initialTo: toDisplay,
                 initialSubject: subject,
                 initialBody: bodyText,
-                onSend: { accountID, recipients, editedSubject, editedBody in
-                    await onSend(accountID, recipients, editedSubject, editedBody)
+                onSend: { action, accountID, recipients, editedSubject, editedBody in
+                    await onSend(action, accountID, recipients, editedSubject, editedBody)
                 }
             )
         }
@@ -382,8 +399,8 @@ struct EmailDraftCardContent: View {
             }
             Spacer(minLength: 6)
             EmailDraftStatusBadge(
-                state: activeAction == .sending ? .sending : state,
-                rawState: activeAction == .sending ? EmailDraftState.sending.rawValue : rawState
+                state: activeState ?? state,
+                rawState: activeState?.rawValue ?? rawState
             )
             if hasDraftContent {
                 Button {
@@ -418,6 +435,15 @@ struct EmailDraftCardContent: View {
             if !toDisplay.isEmpty {
                 metadataRow("To", value: toDisplay, bold: false)
             }
+            if let cc = draft?.cc, !cc.isEmpty {
+                metadataRow("Cc", value: cc, bold: false)
+            }
+            if let bcc = draft?.bcc, !bcc.isEmpty {
+                metadataRow("Bcc", value: bcc, bold: false)
+            }
+            if draft?.isReply == true {
+                metadataRow("Reply", value: "Stays in its email thread", bold: false)
+            }
             if !subject.isEmpty {
                 metadataRow("Subject", value: subject, bold: true)
             }
@@ -431,6 +457,8 @@ struct EmailDraftCardContent: View {
     private var fromControl: some View {
         if state == .sent, let sentAccount, !sentAccount.isEmpty {
             fromPill(sentAccount, showChevron: false)
+        } else if state == .savedDraft, let savedAccount, !savedAccount.isEmpty {
+            fromPill(savedAccount, showChevron: false)
         } else if isActionable && gmailAccounts.count > 1 {
             Menu {
                 ForEach(gmailAccounts) { account in
@@ -562,26 +590,20 @@ struct EmailDraftCardContent: View {
                 }
 
                 if showsActions {
+                    if let reason = selectedAccount?.blockedReason {
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     HStack(spacing: 8) {
-                        Button {
-                            Task {
-                                _ = await onSend(resolvedAccountID, nil, nil, nil)
-                            }
-                        } label: {
-                            if activeAction == .sending {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.mini)
-                                    Text("Sending…")
-                                }
-                            } else {
-                                Text("Send")
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(isActing || gmailAccounts.isEmpty)
-                        .accessibilityIdentifier("emailDraft.send")
-
+                        gmailButton(.saveDraft, title: "Save as draft in Gmail", busy: "Saving…")
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("emailDraft.saveDraft")
+                        gmailButton(.send, title: "Send", busy: "Sending…")
+                            .buttonStyle(.borderedProminent)
+                            .accessibilityIdentifier("emailDraft.send")
+                    }
+                    HStack(spacing: 8) {
                         Button("Edit & Send") {
                             showsEditSheet = true
                         }
@@ -617,6 +639,25 @@ struct EmailDraftCardContent: View {
     }
 }
 
+private extension EmailDraftCardContent {
+    func gmailButton(_ action: EmailDraftGmailAction, title: LocalizedStringKey, busy: LocalizedStringKey) -> some View {
+        Button {
+            Task { _ = await onSend(action, resolvedAccountID, nil, nil, nil) }
+        } label: {
+            if activeState == (action == .send ? EmailDraftState.sending : EmailDraftState.saving) {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(busy)
+                }
+            } else {
+                Text(title)
+            }
+        }
+        .controlSize(.small)
+        .disabled(isActing || selectedAccount?.allows(action) != true)
+    }
+}
+
 /// Compact status pill for known email draft lifecycle states and fail-closed unknown states.
 struct EmailDraftStatusBadge: View {
     let state: EmailDraftState?
@@ -630,8 +671,8 @@ struct EmailDraftStatusBadge: View {
     private var tint: Color {
         switch state {
         case .suggested, .reviewed: .accentColor
-        case .sending: .secondary
-        case .sent: .green
+        case .sending, .saving: .secondary
+        case .sent, .savedDraft: .green
         case .uncertain: .orange
         case .dismissed, nil: .secondary
         }
@@ -650,10 +691,10 @@ struct EmailDraftStatusBadge: View {
     var body: some View {
         HStack(spacing: 4) {
             switch state {
-            case .sending:
+            case .sending, .saving:
                 ProgressView()
                     .controlSize(.mini)
-            case .sent:
+            case .sent, .savedDraft:
                 Image(systemName: "checkmark.circle.fill")
                     .font(.caption2)
             case .uncertain:
@@ -676,7 +717,7 @@ struct EmailDraftStatusBadge: View {
 /// Modal sheet for editing recipients, sender account, subject, and body before sending an email draft.
 struct EmailDraftEditSheet: View {
     let gmailAccounts: [EmailDraftAccount]
-    let onSend: (_ accountID: String?, _ to: [String], _ subject: String, _ body: String) async -> Result<EmailDraftSuggestion, Error>
+    let onSend: (_ action: EmailDraftGmailAction, _ accountID: String?, _ to: [String], _ subject: String, _ body: String) async -> Result<EmailDraftSuggestion, Error>
 
     @Environment(\.dismiss) private var dismiss
     @State private var selectedAccountID: String?
@@ -692,7 +733,7 @@ struct EmailDraftEditSheet: View {
         initialTo: String,
         initialSubject: String,
         initialBody: String,
-        onSend: @escaping (_ accountID: String?, _ to: [String], _ subject: String, _ body: String) async -> Result<EmailDraftSuggestion, Error>
+        onSend: @escaping (_ action: EmailDraftGmailAction, _ accountID: String?, _ to: [String], _ subject: String, _ body: String) async -> Result<EmailDraftSuggestion, Error>
     ) {
         self.gmailAccounts = gmailAccounts
         self.onSend = onSend
@@ -710,11 +751,11 @@ struct EmailDraftEditSheet: View {
         subjectText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var canSubmit: Bool {
+    /// A draft may still lack its recipients or subject. A sent email may not.
+    private func canSubmit(_ action: EmailDraftGmailAction) -> Bool {
         !isSending
-            && !gmailAccounts.isEmpty
-            && !parsedRecipients.isEmpty
-            && !trimmedSubject.isEmpty
+            && gmailAccounts.first(where: { $0.id == selectedAccountID })?.allows(action) == true
+            && (action == .saveDraft || (!parsedRecipients.isEmpty && !trimmedSubject.isEmpty))
             && !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -757,6 +798,16 @@ struct EmailDraftEditSheet: View {
                     TextEditor(text: $bodyText)
                         .frame(minHeight: 200)
                 }
+
+                Section {
+                    Button("Save as draft in Gmail") { Task { await submit(.saveDraft) } }
+                        .disabled(!canSubmit(.saveDraft))
+                        .accessibilityIdentifier("emailDraft.sheet.saveDraft")
+                } footer: {
+                    if let reason = gmailAccounts.first(where: { $0.id == selectedAccountID })?.blockedReason {
+                        Text(reason)
+                    }
+                }
             }
             .navigationTitle("Edit & Send")
             .navigationBarTitleDisplayMode(.inline)
@@ -767,7 +818,7 @@ struct EmailDraftEditSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
-                        Task { await submit() }
+                        Task { await submit(.send) }
                     } label: {
                         if isSending {
                             ProgressView().controlSize(.small)
@@ -775,18 +826,18 @@ struct EmailDraftEditSheet: View {
                             Text("Send").fontWeight(.semibold)
                         }
                     }
-                    .disabled(!canSubmit)
+                    .disabled(!canSubmit(.send))
                 }
             }
             .interactiveDismissDisabled(isSending)
         }
     }
 
-    private func submit() async {
-        guard canSubmit else { return }
+    private func submit(_ action: EmailDraftGmailAction) async {
+        guard canSubmit(action) else { return }
         isSending = true
         errorMessage = nil
-        let result = await onSend(selectedAccountID, parsedRecipients, trimmedSubject, bodyText)
+        let result = await onSend(action, selectedAccountID, parsedRecipients, trimmedSubject, bodyText)
         isSending = false
         switch result {
         case .success:
