@@ -1678,6 +1678,96 @@ async fn stop_held_background_turn(
     super::desk::kick();
 }
 
+/// How long the model has to rest after its reply before the rest of the turn is ended for a waiting person.
+const ANSWERED_REST_PERSON: std::time::Duration = std::time::Duration::from_secs(5);
+/// The same for any other message. The background tasks of the turn may end with it, so they get time to finish.
+const ANSWERED_REST_OTHER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Antigravity ends an ACP turn only when the background tasks that it started have ended as well, and some never do.
+/// The reply is saved long before, but the session takes no message until then (#todo-8491). For every such session
+/// with a message that waits, this ends the turn. It goes on beside the watch.
+pub(crate) fn release_answered_turns(w: &Workspace, agents: &[Terminal]) {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return };
+    for agent in agents {
+        let held = agent.require_live().is_ok()
+            && held_acp_turn(w, agent).is_some()
+            && w.history.reader().is_ok_and(|db| matches!(rest_for_waiting(&db, agent), Ok(Some(_))));
+        if held {
+            let (w, agent, home) = (w.clone(), agent.clone(), home.clone());
+            tokio::spawn(async move { release_answered_turn(&w, &agent, &home).await });
+        }
+    }
+}
+
+/// The message whose turn holds an ACP session.
+fn held_acp_turn(w: &Workspace, agent: &Terminal) -> Option<(String, i64)> {
+    let direct = crate::dispatch::structured::route(&w.history, agent, None).ok()??;
+    if direct.protocol != crate::dispatch::structured::Protocol::Acp {
+        return None;
+    }
+    direct.held_by(agent).ok()?
+}
+
+/// How long the model has to rest before its turn is ended for what waits. `None` when nothing waits for the session.
+fn rest_for_waiting(db: &Connection, agent: &Terminal) -> rusqlite::Result<Option<std::time::Duration>> {
+    let bot = match agent.launch_key().map(|key| super::of_launch(db, key)).transpose()? {
+        Some(super::Who::Bot(bot)) => Some(bot.id),
+        _ => None,
+    };
+    let (person, other): (bool, bool) = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM person_pending
+                    WHERE state='pending' AND (bot=?1 OR (address=?2 AND created_ms=?3))),
+                EXISTS(SELECT 1 FROM bot_outbox
+                    WHERE state='pending' AND bot=?1 AND give_up_ms>?4 AND retry_after_ms<=?4)",
+        params![bot, agent.address, agent.created_ms, crate::history::now()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(if person {
+        Some(ANSWERED_REST_PERSON)
+    } else {
+        other.then_some(ANSWERED_REST_OTHER)
+    })
+}
+
+/// Frees one session for the message that waits for it. The wrapper of the session decides: only it knows whether a
+/// turn runs, and it takes no message before that one has ended, whatever the journal says. So the journal alone is
+/// never changed here. A turn that runs is ended only when its reply is saved and the model rests. The live draft says
+/// nothing about that: the wrapper shows it until the end of the turn. True when the session was freed.
+pub(crate) async fn release_answered_turn(w: &Workspace, original: &Terminal, home: &Path) -> bool {
+    let Some((logical, task)) = held_acp_turn(w, original) else { return false };
+    let Some(_pending) = PendingHeldInterrupt::claim(&w.history, task) else { return false };
+    let _gate = crate::task_turn(w, &original.address, original.created_ms).await;
+    let Ok(current) = w.refresh_agent(original).await else { return false };
+    if current.launch_key() != original.launch_key()
+        || current.require_live().is_err()
+        || !approval_clear(w, &current)
+        || held_acp_turn(w, &current).is_none_or(|(held, _)| held != logical)
+    {
+        return false;
+    }
+    let Ok(Some(direct)) = crate::dispatch::structured::route(&w.history, &current, None) else { return false };
+    let mut freed = direct.settle(&current, &logical).await.unwrap_or(false);
+    if !freed {
+        let wait = w.history.reader().ok().and_then(|db| rest_for_waiting(&db, &current).ok().flatten());
+        let rested = match (direct.answered(&logical), direct.endpoint(&current)) {
+            (Ok(Some(since)), Ok((_, conversation))) => {
+                crate::antigravity_agent::resting(&w.history, &current, &conversation, since, home)
+            }
+            _ => None,
+        };
+        let due = wait.zip(rested).is_some_and(|(wait, rested)| rested >= wait);
+        if !due {
+            return false;
+        }
+        freed = direct.stop(&current, &logical).await.unwrap_or(false);
+    }
+    if freed {
+        eprintln!("Freed session {} from the answered turn {logical} for a waiting message.", current.address);
+        super::desk::kick();
+    }
+    freed
+}
+
 /// Immediately injects a high-priority preemption steer (`nudge_turn`) when a human
 /// message arrives while the bot is mid-turn on background work. A holder session that takes nothing
 /// during a turn is stopped instead, after `AGY_PREEMPT_GRACE`.
@@ -1883,6 +1973,46 @@ mod tests {
             consecutive_polls: 0,
             browser_active: false,
         }
+    }
+
+    #[test]
+    fn an_answered_turn_gives_way_only_to_what_waits_and_sooner_to_a_person() {
+        use crate::bots::testing;
+        let (_scratch, history) = testing::journal(&["Alpha", "Beta"]);
+        let key = testing::session(&history, "Alpha", "t91");
+        let (alpha, beta) = (testing::bot(&history, "Alpha"), testing::bot(&history, "Beta"));
+        let agent: Terminal = serde_json::from_value(json!({
+            "address": "t91", "created_ms": 42, "state": "live", "name": alpha.agent_name,
+            "labels": {"swarmhub.launch": key},
+        }))
+        .unwrap();
+        let db = history.db().unwrap();
+        let now = crate::history::now();
+        let checkin = |bot: &str| {
+            db.execute(
+                "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms,retry_after_ms)
+                 VALUES(?1,'checkin','Look at the build','pending',?2,?2+600000,0)",
+                params![bot, now],
+            )
+            .unwrap();
+        };
+        checkin(&beta.id);
+        assert_eq!(rest_for_waiting(&db, &agent).unwrap(), None, "it waits for another bot");
+        checkin(&alpha.id);
+        assert_eq!(rest_for_waiting(&db, &agent).unwrap(), Some(ANSWERED_REST_OTHER));
+        db.execute(
+            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,task_origin)
+             VALUES('core','t91',42,?1,'task','pending','Are you there?',?2,'user')",
+            params![alpha.agent_name, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO person_pending(bot,core_id,address,created_ms,task,prompt,created_at_ms)
+             VALUES(?1,'core','t91',42,?2,'Are you there?',?3)",
+            params![alpha.id, db.last_insert_rowid(), now],
+        )
+        .unwrap();
+        assert_eq!(rest_for_waiting(&db, &agent).unwrap(), Some(ANSWERED_REST_PERSON));
     }
 
     #[test]
