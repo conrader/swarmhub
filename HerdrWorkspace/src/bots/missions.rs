@@ -510,9 +510,12 @@ pub(crate) fn latest_all(db: &rusqlite::Connection, now: i64) -> rusqlite::Resul
     Ok(missions)
 }
 
+/// Read for every bot's mission each time the app asks for its feed.
+pub(super) const METRICS: &str = "SELECT name,unit,value,at_ms FROM bot_mission_metrics WHERE mission=?1 ORDER BY id";
+
 fn metrics(db: &rusqlite::Connection, mission: i64, now: i64) -> rusqlite::Result<Vec<Metric>> {
     let rows: Vec<(String, String, f64, i64)> = db
-        .prepare_cached("SELECT name,unit,value,at_ms FROM bot_mission_metrics WHERE mission=?1 ORDER BY id")?
+        .prepare_cached(METRICS)?
         .query_map([mission], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
         .collect::<Result<_, _>>()?;
     let mut found: Vec<Metric> = Vec::new();

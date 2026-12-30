@@ -1,7 +1,7 @@
 //! The queries the server repeats every few seconds: each must keep the plan that reads little, and must answer
 //! what the same query answers when SQLite chooses the plan itself.
 
-use super::{desk, goals, helper_followups, plans, rules, todos};
+use super::{circuit_breaker, desk, goals, helper_followups, missions, plans, rules, todos};
 use crate::{fast_desk, helpers, history, history::History, triggers};
 use rusqlite::{Connection, params_from_iter, types::Value};
 
@@ -52,6 +52,11 @@ fn queries() -> Vec<(&'static str, Vec<Vec<Value>>, &'static [&'static str])> {
         (fast_desk::TASK_STATUSES, vec![vec![]], &["l USING INDEX sqlite_autoindex_journal_1 (launch_key=?)"]),
         (fast_desk::RECENT_MESSAGES, each(&|b| vec![text(&format!("b{b}")), text(&format!("agent{b}")), int(10)]),
             &["USING INDEX journal_parent_bot (parent_bot_id=?)", "USING INDEX journal_conversation_by_agent (agent=?)"]),
+        // Sessions with tasks, a helper's, one that has no address yet and one that nobody knows.
+        (rules::NEWEST_TASK, keys().chain(["h2", "h41", "late", "nobody"].map(text))
+            .flat_map(|key| [i64::MAX, 300, 40, 1].map(|before| vec![key.clone(), int(before)])).collect(),
+            &["SEARCH t USING INDEX sqlite_autoindex_journal_1 (launch_key=?)",
+              "SEARCH t USING INDEX by_session (core_id=? AND address=? AND created_ms=? AND id<?)"]),
         (rules::RECENT_TELLS, (0..16).map(|n| vec![text(&format!("b{}", n / 4)), text(&format!("b{}", n % 4)), int(50)]).collect(),
             &["m USING INDEX bot_messages_by_", "=? AND sent_ms>?)"]),
         (rules::SENT_IN_WINDOW, each(&|b| vec![text(&format!("b{b}")), int(100)]), &["USING INDEX bot_messages_by_sender (sender=? AND sent_ms>?)"]),
@@ -153,6 +158,28 @@ const RECENT_MESSAGES_BEFORE: &str =
         ORDER BY id DESC LIMIT ?3
      ) ORDER BY id ASC";
 
+const NEWEST_TASK_BEFORE: &str =
+    "SELECT max(t.id) FROM journal l JOIN journal t
+       ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
+     WHERE l.launch_key=?1 AND t.kind='task' AND t.state!='not_sent' AND t.detail IS NOT 'fast_desk_direct'
+       AND t.detail IS NOT 'fast_desk_action' AND t.detail IS NOT 'quota_choice' AND t.text!='' AND t.id<?2";
+const WORK_ARTIFACTS_BEFORE: &str =
+    "WITH tasks(id) AS (
+        SELECT anchor FROM bot_work WHERE id=?1 AND anchor IS NOT NULL
+        UNION
+        SELECT task FROM bot_outbox WHERE work=?1 AND task IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='person_steered:'||task)
+          AND NOT EXISTS (SELECT 1 FROM bot_work WHERE anchor=task AND id!=?1)
+     )
+     SELECT count(DISTINCT a.id) FROM tasks JOIN journal t ON t.id=tasks.id
+     JOIN journal a ON a.core_id=t.core_id AND a.address IS t.address AND a.created_ms=t.created_ms
+       AND a.id>t.id AND a.kind='artifact'
+     JOIN artifacts ON artifacts.id=a.id
+     WHERE (SELECT t.id FROM journal t
+            WHERE t.core_id=a.core_id AND t.address IS a.address AND t.created_ms=a.created_ms
+              AND t.kind='task' AND t.state!='not_sent' AND t.id<a.id
+            ORDER BY t.id DESC LIMIT 1)=t.id";
+
 /// The query as SQLite would plan it by itself.
 fn unsteered(sql: &str) -> String {
     match sql {
@@ -160,6 +187,7 @@ fn unsteered(sql: &str) -> String {
         fast_desk::RECENT_MESSAGES => return RECENT_MESSAGES_BEFORE.into(),
         plans::NEWEST_TURN => return NEWEST_TURN_BEFORE.into(),
         goals::NEWEST_USAGE => return NEWEST_USAGE_BEFORE.into(),
+        rules::NEWEST_TASK => return NEWEST_TASK_BEFORE.into(),
         _ => {}
     }
     let mut sql = sql.replace("CROSS JOIN", "JOIN");
@@ -354,6 +382,71 @@ fn polled_queries_answer_as_before() {
     for (sql, rows) in found {
         assert!(rows > 0, "no rows for {sql}");
     }
+}
+
+/// The desk asks this of every session it starts ahead of its first message, with the writer's mutex held.
+#[test]
+fn the_newest_task_of_a_session_without_one_is_not_looked_for_in_the_other_sessions() {
+    let (_folder, history) = seeded(5);
+    let db = history.db().unwrap();
+    db.execute(
+        "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+         VALUES('fresh',?1,'at-fresh',7,'agent0','task','sent','',1)", [CORE]).unwrap();
+    assert_eq!(rules::newest_task(&db, "fresh", None).unwrap(), None);
+    let steps = |sql: &str| {
+        let mut query = db.prepare(sql).unwrap();
+        query.query_row(rusqlite::params!["fresh", i64::MAX], |row| row.get::<_, Option<i64>>(0)).unwrap();
+        query.get_status(rusqlite::StatementStatus::VmStep)
+    };
+    let few = steps(rules::NEWEST_TASK);
+    db.execute_batch(
+        "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000)
+         SELECT 'core','at-p0-0',7,'agent0','task','sent','more',i FROM n;",
+    ).unwrap();
+    assert_eq!(steps(rules::NEWEST_TASK), few, "the tasks of other sessions cost nothing");
+}
+
+/// Every reply that reports a block counts them, inside its write transaction.
+#[test]
+fn a_piece_of_work_counts_the_same_artifacts_without_reading_all_of_them() {
+    let mut counted = 0;
+    for seed in 1..=6 {
+        let (_folder, history) = seeded(seed);
+        let db = history.db().unwrap();
+        // Artifacts between the tasks of every session, some without data; works that share sessions, whose tasks
+        // are also replies, artifacts and refused tasks; and tasks that the person steered.
+        db.execute_batch(
+            "UPDATE journal SET kind='artifact',state='saved' WHERE kind='reply' AND id%3!=0;
+             INSERT INTO artifacts(id,data) SELECT id,x'00' FROM journal WHERE kind='artifact' AND id%7!=0;
+             INSERT INTO bot_work(started_by,owner,origin,anchor,chain,started_ms)
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<8)
+                SELECT 'b1','b1','none',CASE WHEN i%4!=0 THEN i*17 END,'[]',1 FROM n;
+             UPDATE bot_outbox SET task=id*2,work=1+id%8 WHERE id%5!=0;
+             INSERT INTO bot_state(key,value) SELECT 'person_steered:'||task,'1' FROM bot_outbox WHERE task%11=0;",
+        ).unwrap();
+        for work in 0..=9 {
+            let now = rows(&db, circuit_breaker::WORK_ARTIFACTS, &[Value::Integer(work)]);
+            assert_eq!(now, rows(&db, WORK_ARTIFACTS_BEFORE, &[Value::Integer(work)]), "seed {seed}, work {work}");
+            let Value::Integer(found) = now[0][0] else { panic!("a count is a number") };
+            counted += found;
+        }
+        let plan = plan(&db, circuit_breaker::WORK_ARTIFACTS);
+        for part in ["SEARCH a USING INDEX journal_session_artifacts (core_id=? AND address=? AND created_ms=? AND id>? AND id<?)",
+                     "SEARCH n USING INDEX by_session (core_id=? AND address=? AND created_ms=? AND id>?)"] {
+            assert!(plan.contains(part), "{plan}");
+        }
+        assert!(!plan.contains("by_kind"), "{plan}");
+    }
+    assert!(counted > 0, "an equal answer proves nothing when there was none");
+}
+
+#[test]
+fn the_feed_reads_only_the_metrics_of_its_missions() {
+    let folder = tempfile::tempdir().unwrap();
+    let history = History::open_at(&folder.path().join("data")).unwrap();
+    assert_eq!(plan(&history.db().unwrap(), missions::METRICS),
+        "SEARCH bot_mission_metrics USING INDEX bot_mission_metrics_by_mission (mission=?)\n");
 }
 
 #[test]

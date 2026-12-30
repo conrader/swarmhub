@@ -2040,9 +2040,15 @@ fn writer_connection(
 
 /// For every connection that writes to the workspace journal, also the short-lived ones of agent hooks: a commit that
 /// checkpoints can take longer than a hook may run. The last connection to close still copies the log.
+/// SQLite reuses a log it has copied but never shrinks the file, so one busy hour kept hundreds of megabytes: the
+/// commit that starts the log over also cuts it back to `WAL_KEEP_BYTES`.
 pub(crate) fn leave_checkpoints_to_the_server(db: &Connection) -> rusqlite::Result<()> {
-    db.pragma_update(None, "wal_autocheckpoint", 0)
+    db.pragma_update(None, "wal_autocheckpoint", 0)?;
+    db.pragma_update(None, "journal_size_limit", WAL_KEEP_BYTES)
 }
+
+/// How much of a log that was copied back stays on the disk to be written again.
+const WAL_KEEP_BYTES: i64 = 64 << 20;
 
 /// Used on blocking workers so maintenance cannot hold the browser's database mutex
 /// while SQLite waits on another process. The next poll can pick up deferred work.

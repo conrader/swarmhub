@@ -316,20 +316,28 @@ fn named(db: &Connection, sender: &Bot, to: &str) -> rusqlite::Result<Result<Bot
     })
 }
 
+/// The launch's own row by its key, the later tasks by the session index. As one join with an OR, SQLite walked every
+/// task in the journal through `by_kind`, for seconds and under the writer's mutex, when the session had no task yet.
+pub(crate) const NEWEST_TASK: &str =
+    "SELECT max(id) FROM (
+        SELECT t.id FROM journal t
+         WHERE t.launch_key=?1 AND t.kind='task' AND t.state!='not_sent' AND t.detail IS NOT 'fast_desk_direct'
+           AND t.detail IS NOT 'fast_desk_action' AND t.detail IS NOT 'quota_choice' AND t.text!='' AND t.id<?2
+        UNION ALL
+        SELECT max(t.id) FROM journal l CROSS JOIN journal t
+            ON t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
+         WHERE l.launch_key=?1 AND +t.kind='task' AND t.state!='not_sent' AND t.detail IS NOT 'fast_desk_direct'
+           AND t.detail IS NOT 'fast_desk_action' AND t.detail IS NOT 'quota_choice' AND t.text!='' AND t.id<?2
+     )";
+
 /// The newest task typed into the session of this launch, before the row `before` when one is given.
 pub(crate) fn newest_task(
     db: &Connection,
     key: &str,
     before: Option<i64>,
 ) -> rusqlite::Result<Option<i64>> {
-    db.query_row(
-        "SELECT max(t.id) FROM journal l JOIN journal t
-           ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
-         WHERE l.launch_key=?1 AND t.kind='task' AND t.state!='not_sent' AND t.detail IS NOT 'fast_desk_direct' AND t.detail IS NOT 'fast_desk_action' AND t.detail IS NOT 'quota_choice'
-           AND t.text!='' AND t.id<?2",
-        params![key, before.unwrap_or(i64::MAX)],
-        |row| row.get(0),
-    )
+    db.prepare_cached(NEWEST_TASK)?
+        .query_row(params![key, before.unwrap_or(i64::MAX)], |row| row.get(0))
 }
 
 /// Marks the session's newest task as having been steered by a direct message from the person,

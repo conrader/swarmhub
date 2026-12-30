@@ -230,6 +230,27 @@ mod tests {
     }
 
     #[test]
+    fn a_log_that_starts_over_gives_its_disk_space_back() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let limit = |db: &Connection| db.query_row("PRAGMA journal_size_limit", [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(limit(&history.db().unwrap()), WAL_KEEP_BYTES);
+        assert_eq!(limit(&connection(history.file()).unwrap()), WAL_KEEP_BYTES);
+        assert_eq!(limit(&queued_writer(history.file()).unwrap()), WAL_KEEP_BYTES);
+
+        // The same with a small limit, so that the test writes little.
+        history.db().unwrap().pragma_update(None, "journal_size_limit", 1 << 20).unwrap();
+        let mut wal = history.file().as_os_str().to_owned();
+        wal.push("-wal");
+        let size = || fs::metadata(&wal).unwrap().len();
+        write(&history.db().unwrap(), 5 << 20);
+        assert!(passive(history.file()).unwrap().complete());
+        assert!(size() > 5 << 20, "a checkpoint alone leaves the file as it is");
+        write(&history.db().unwrap(), 1024);
+        assert!(size() <= 1 << 20, "{}", size());
+    }
+
+    #[test]
     fn a_checkpoint_completes_while_the_writer_mutex_is_held() {
         let scratch = tempfile::tempdir().unwrap();
         let history = History::open_at(&scratch.path().join("workspace")).unwrap();

@@ -225,6 +225,46 @@ import Testing
         #expect(!store.isWakingUp(bot, now: now.addingTimeInterval(5)))
     }
 
+    @Test func aBotAtWorkOnTheNewestMessageIsNeverShownAsReady() {
+        let store = AppStore(storeURL: scratchURL(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        store.launchWorkEnabled = false
+        let bot = Bot(name: "Quill", backend: .herdr), other = Bot(name: "Fern", backend: .herdr)
+        store.bots = [bot, other]
+        store.herdrReadiness = [bot.id: .ready, other.id: .ready]
+        let user = ChatMessage(role: .user, content: "hi", createdAt: now, metadata: [HerdrMessageDelivery.key: HerdrMessageDelivery.sent.rawValue])
+        bot.messages = [user]
+        func project(_ state: String, final: Bool = false) {
+            user.workspaceStatus = HerdrClient.TaskStatus(
+                bot: bot.id.uuidString.lowercased(), clientId: user.id.uuidString, taskId: 10, revision: "r1", state: state,
+                text: "Working on your message.", final: final, delivery: "sent", cancellable: false, waking: false, deliveredMs: 1
+            )
+        }
+
+        // Core shows the bot idle, and the message says "Working on your message.": the message box and the header agree with it.
+        project("working")
+        #expect(!store.isWorking(bot) && !store.isWakingUp(bot) && !store.isDeliveryPending(bot))
+        #expect(store.isAtNewestMessage(bot) && store.headerReadiness(for: bot) == nil)
+        #expect(!store.isAtNewestMessage(other) && store.headerReadiness(for: other) == .ready)
+        let resting = ChatStanding(ChatFacts())
+        #expect(resting.status(of: "Quill", sleeping: false, atMessage: true) == L10n.tr("Working"))
+        #expect(resting.status(of: "Quill", sleeping: true, atMessage: true) == L10n.tr("Working"))
+        #expect(resting.status(of: "Quill", sleeping: false, queued: true, atMessage: true) == L10n.tr("Message queued…"))
+        #expect(ChatStanding(ChatFacts(works: true, workingLine: "Running a tool")).status(of: "Quill", sleeping: false, atMessage: true) == "Running a tool")
+
+        // The answer, a stop, or the workspace letting go of the message ends it.
+        project("working", final: true)
+        #expect(!store.isAtNewestMessage(bot))
+        project("working")
+        store.herdrStoppingBots.insert(bot.id)
+        #expect(!store.isAtNewestMessage(bot))
+        store.herdrStoppingBots.remove(bot.id)
+        user.workspaceStatus = nil
+        #expect(!store.isAtNewestMessage(bot) && !store.isDeliveryPending(bot))
+        project("working")
+        bot.messages.append(ChatMessage(role: .assistant, content: "Done!", createdAt: now.addingTimeInterval(3), turnState: .finished))
+        #expect(!store.isAtNewestMessage(bot) && store.headerReadiness(for: bot) == .ready)
+    }
+
     @Test func aQueuedMessageIsNeverShownAsReady() {
         let store = AppStore(storeURL: scratchURL(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
         store.launchWorkEnabled = false
@@ -274,6 +314,7 @@ import Testing
         #expect(!store.isDeliveryPending(bot) && store.isWakingUp(bot) && store.headerReadiness(for: bot) == nil)
         project("received", delivery: "sent", cancellable: false, waking: false, deliveredMs: 1)
         #expect(store.headerReadiness(for: bot) == .ready, "delivered long ago: it never stays queued")
+        #expect(!store.isAtNewestMessage(bot))
 
         // A message held on this Mac waits as well.
         user.workspaceStatus = nil
