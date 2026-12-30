@@ -2954,39 +2954,39 @@ fn tool_definitions_for(
                 "required": ["name", "owner_bot", "source_kind", "config"],
                 "additionalProperties": false
             }
-        },
-        {
-            "name": "trigger_events",
-            "description": "Read the events of a trigger batch: every event that came in the same wake as `event_id`, 50 at a time, oldest first. Use it when a batch lists only its first events.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "event_id": { "type": "integer", "description": "Any event ID of the batch." },
-                    "offset": { "type": "integer", "description": "How many events of the batch to skip (default 0)." }
-                },
-                "required": ["event_id"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "trigger_outcome",
-            "description": "Report the verified remediation outcome of a server trigger event, or of the whole batch it came in (one call closes every event of the batch; resets or trips the trigger circuit breaker).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "event_id": { "type": "integer", "description": "Trigger event ID." },
-                    "status": {
-                        "type": "string",
-                        "enum": ["remediated", "failed", "escalated"]
-                    },
-                    "summary": { "type": "string", "description": "Concrete observed result or escalation reason." }
-                },
-                "required": ["event_id", "status", "summary"],
-                "additionalProperties": false
-            }
         }
     ]);
     // Outside the list above, which is at the recursion limit of `json!`.
+    tools.as_array_mut().unwrap().push(json!({
+        "name": "trigger_events",
+        "description": "Read the events of a trigger batch: every event that came in the same wake as `event_id`, 50 at a time, oldest first. Use it when a batch lists only its first events.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "event_id": { "type": "integer", "description": "Any event ID of the batch." },
+                "offset": { "type": "integer", "description": "How many events of the batch to skip (default 0)." }
+            },
+            "required": ["event_id"],
+            "additionalProperties": false
+        }
+    }));
+    tools.as_array_mut().unwrap().push(json!({
+        "name": "trigger_outcome",
+        "description": "Report the verified remediation outcome of a server trigger event, or of the whole batch it came in (one call closes every event of the batch; resets or trips the trigger circuit breaker).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "event_id": { "type": "integer", "description": "Trigger event ID." },
+                "status": {
+                    "type": "string",
+                    "enum": ["remediated", "failed", "escalated"]
+                },
+                "summary": { "type": "string", "description": "Concrete observed result or escalation reason." }
+            },
+            "required": ["event_id", "status", "summary"],
+            "additionalProperties": false
+        }
+    }));
     tools.as_array_mut().unwrap().push(json!({
         "name": "steps",
         "description": "Show the person your plan as a live list in the chat: for work with 3+ parts or longer than a minute, not for a quick answer. Start with `intro` and `steps`, in the language of the person's last message and in plain words: what they get, no commands, files, code words or secrets. Step 1 becomes current. Then one call per change: `done` makes the next step current. Mark a step done only when it really is. When the plan changes, send `steps` again: finished steps with the same words stay finished.",
