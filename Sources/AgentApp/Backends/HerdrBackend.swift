@@ -131,7 +131,7 @@ struct HerdrBackend: AgentBackend {
     """
     static let draftMarker = "Drafts for approval"
     static let draftNote = """
-    \(draftMarker): With `send_only`/`read_send`, send via `gmail_send` or `<ch>_send`/`swarmhub-herdr <ch> send` (WhatsApp/Telegram/LINE/WeChat/Messenger). Else or for review: email uses `gmail_draft` (same card as `propose-email`: Save as draft in Gmail or Send; fences never authorize email); chat uses `*_draft`; other uses `draft` fence (`channel:`, `from:`, `to:`, blank line, body; "Send this edited draft" = verbatim). Cancel: `swarmhub-herdr bot card withdraw ID WHY` (`bot card list`).
+    \(draftMarker): `send_only`/`read_send`: `gmail_send` or `<ch>_send`/`swarmhub-herdr <ch> send`. `draft_only`/`read_draft`/review: email=`gmail_draft` (same card as `swarmhub-herdr propose-email`: Save as draft in Gmail or Send; fences do not authorize email); chat=`*_draft`; other=`draft` fence (`channel:`, `from:`, `to:`, blank, body; "Send this edited draft"=verbatim). Cancel: `bot card withdraw ID WHY` (`bot card list`).
 
     ```draft
     channel: Slack
