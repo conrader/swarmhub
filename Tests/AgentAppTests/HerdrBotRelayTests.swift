@@ -659,7 +659,8 @@ private enum ReviewFixture: CaseIterable, Equatable, Sendable {
     store.herdrClientSetup = { $0.session = mock.session }
     jarvis.messages.append(ChatMessage(role: .assistant, content: block(#"[{"op":"create_bot","decision":"ask","name":"Scout","initial_brief":"Compare A and B."},{"op":"create_bot","decision":"ask","name":"Extra","initial_brief":"Never sent."}]"#)))
     let pending = store.pendingHerdrBots(for: jarvis)
-    let scout = try #require(await store.acceptHerdrBot(try #require(pending.first), manager: jarvis))
+    let firstProposal = try #require(pending.first)
+    let scout = try #require(await store.acceptHerdrBot(firstProposal, manager: jarvis))
     #expect(store.pendingProposalDecisions.map(\.bot) == [scout.id])
 
     await store.deliverProposalDecisions(on: server, coordinated: true)
@@ -671,7 +672,10 @@ private enum ReviewFixture: CaseIterable, Equatable, Sendable {
     #expect(store.pendingProposalDecisions.isEmpty && !store.bots.contains { $0.name == "Extra" })
 
     let posts = MockHTTPProtocol.recorded(mock.host).filter { $0.url?.path == "/api/bots/\(jarvis.id.uuidString.lowercased())/proposals/decision" }
-    let bodies = try posts.map { try #require(try JSONSerialization.jsonObject(with: try #require($0.bodyData)) as? [String: Any]) }
+    let bodies = try posts.map { post -> [String: Any] in
+        let data = try #require(post.bodyData)
+        return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
     #expect(bodies.map { $0["outcome"] as? String } == ["created", "created", "declined"])
     #expect(bodies.map { $0["initial_brief"] as? String } == ["Compare A and B.", "Compare A and B.", nil])
     #expect(bodies.map { $0["bot"] as? String } == [scout.id.uuidString.lowercased(), scout.id.uuidString.lowercased(), nil])
