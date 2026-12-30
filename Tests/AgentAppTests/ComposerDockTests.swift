@@ -221,5 +221,12 @@ import Testing
             canSteer: false, send: {}, stop: {}, queueFollowUp: {}
         )
         #expect(queueOnly.placeholder == "Queue the next message…")
+
+        // The workspace runs a turn that takes no further message (Antigravity ACP, #todo-8305).
+        let busyWithoutSteer = ComposerView(
+            text: .constant(""), attachments: .constant([]), isStreaming: false, canStop: true,
+            canSteer: false, send: {}, stop: {}, queueFollowUp: {}
+        )
+        #expect(busyWithoutSteer.placeholder == "Queue the next message…")
     }
 }

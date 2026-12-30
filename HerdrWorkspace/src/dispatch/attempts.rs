@@ -405,6 +405,8 @@ pub(crate) struct ReconcileReport {
     pub fenced: usize,
     pub cutoffs: usize,
     pub late_acks: usize,
+    /// Messages whose journal row now says `sent`, because their attempt was acknowledged late.
+    pub settled: usize,
 }
 
 /// Advance this database's writer epoch on startup and fence any prior-epoch

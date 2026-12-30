@@ -57,6 +57,8 @@ struct ChatStanding: Equatable {
     var sentence: String
     var since: Date?
     var action: Action?
+    /// It stands at Needs you only for a message that was not sent or a reply that stopped halfway: the bot asked nothing.
+    private(set) var isUnfinished = false
 
     /// "Working… · Reading a file · notes.md" is "Reading a file · notes.md": the place and the pose already say that it works.
     static func withoutPhase(_ line: String) -> String {
@@ -92,6 +94,7 @@ struct ChatStanding: Equatable {
             case .unfinished(let detail, let date):
                 (sentence, since) = (detail, date ?? facts.lastDate)
                 action = .lookFirst
+                isUnfinished = true
             case nil:
                 (sentence, since) = (facts.lastLine, facts.lastDate)
             }
@@ -119,7 +122,7 @@ extension ChatStanding {
             if place == .working, let intro = plan.intro { return intro }
         }
         return switch place {
-        case .needsYou: L10n.tr("%@ waits for you", name)
+        case .needsYou: isUnfinished && !sentence.isEmpty ? sentence : L10n.tr("%@ waits for you", name)
         case .working: sentence
         case .finished, .resting, .sleeping:
             if waking {
