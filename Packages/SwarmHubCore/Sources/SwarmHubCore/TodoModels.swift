@@ -264,6 +264,8 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
     /// Set while the status is `waiting`. Servers before 0.2.170 never send it.
     public let waiting: FleetTodoWait?
     public let dismissReason: String?
+    /// When the server closed the todo by itself, such as an answered short question. Reopening it is the undo.
+    public let autoClosedMs: Int64?
     /// Where the todo comes from, such as `journal:812` for a person's message.
     public let externalRef: String?
 
@@ -280,6 +282,8 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
     public var isInProgress: Bool { parsedStatus == .inProgress }
     public var isQueued: Bool { parsedStatus == .queued }
     public var isWaiting: Bool { parsedStatus == .waiting }
+    /// Done by a rule of the server and not by its bot, so the apps offer to open it again.
+    public var closedByItself: Bool { parsedStatus == .done && autoClosedMs != nil }
     public var isUnknown: Bool { parsedStatus == .unknown }
     public var isDone: Bool { parsedStatus == .done }
     public var isDismissed: Bool { parsedStatus == .dismissed }
@@ -366,6 +370,7 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         case blockedBy = "blocked_by"
         case waiting
         case dismissReason = "dismiss_reason"
+        case autoClosedMs = "auto_closed_ms"
         case externalRef = "external_ref"
     }
 
@@ -389,7 +394,8 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         blockedBy: [Int] = [],
         waiting: FleetTodoWait? = nil,
         dismissReason: String? = nil,
-        externalRef: String? = nil
+        externalRef: String? = nil,
+        autoClosedMs: Int64? = nil
     ) {
         self.id = id
         self.botID = botID
@@ -410,6 +416,7 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         self.blockedBy = blockedBy
         self.waiting = waiting
         self.dismissReason = dismissReason
+        self.autoClosedMs = autoClosedMs
         self.externalRef = externalRef
     }
 
@@ -435,6 +442,7 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         // One todo with a wait of another shape must not empty the whole list.
         waiting = try? c.decodeWireIfPresent(FleetTodoWait.self, "waiting")
         dismissReason = try? c.decodeWireIfPresent(String.self, "dismiss_reason")
+        autoClosedMs = try? c.decodeWireIfPresent(Int64.self, "auto_closed_ms")
         externalRef = try? c.decodeWireIfPresent(String.self, "external_ref")
     }
 
@@ -459,6 +467,7 @@ public struct FleetBotTodo: Codable, Sendable, Equatable, Identifiable {
         try c.encode(blockedBy, forKey: .blockedBy)
         try c.encodeIfPresent(waiting, forKey: .waiting)
         try c.encodeIfPresent(dismissReason, forKey: .dismissReason)
+        try c.encodeIfPresent(autoClosedMs, forKey: .autoClosedMs)
         try c.encodeIfPresent(externalRef, forKey: .externalRef)
     }
 

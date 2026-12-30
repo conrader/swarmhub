@@ -989,6 +989,16 @@ private struct InspectorTodosContent: View {
                 }
             }
             Spacer(minLength: 2)
+            if todo.closedByItself {
+                inlineActionButton(
+                    symbol: "arrow.uturn.backward",
+                    tint: AppColor.caution,
+                    help: todo.detail ?? SwarmHubL10n.tr("Reopen"),
+                    accessibilityLabel: SharedTodoPresentation.reopenAccessibilityLabel(for: todo)
+                ) {
+                    Task { await transitionTodo(todo, to: "in_progress", on: server) }
+                }
+            }
         }
         .padding(.vertical, 2)
         .padding(.horizontal, 4)

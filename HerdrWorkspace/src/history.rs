@@ -2516,6 +2516,7 @@ pub(crate) fn migrate(
     crate::dispatch::structured::allow_claude_stream(&metadata)?;
     metadata.execute_batch(include_str!("migrate-helper-in-review-cleanup.sql"))?;
     metadata.execute_batch(include_str!("migrate-bot-todo-waits.sql"))?;
+    metadata.execute_batch(include_str!("migrate-bot-todo-questions.sql"))?;
     metadata.execute_batch(include_str!("migrate-bot-board.sql"))?;
     metadata.execute_batch(include_str!("migrate-turn-steps.sql"))?;
     metadata.execute_batch(include_str!("migrate-dialogs.sql"))?;

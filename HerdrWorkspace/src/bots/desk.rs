@@ -662,8 +662,8 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask, templates: &[crate::core::
                     .ok_or_else(|| format!("You have no todo #{id}. See yours with: {cmd} bot todo list"))
             })
         }
-        Ask::TodoWait { id, what, next } => {
-            super::todo_waits::wait(ctx, &bot.id, id, &what, &next)?.and_then(|todo| {
+        Ask::TodoWait { id, what, next, on } => {
+            super::todo_waits::wait(ctx, &bot.id, id, &what, &next, on.as_deref())?.and_then(|todo| {
                 let wait = todo.and_then(|todo| todo.waiting)
                     .ok_or_else(|| format!("You have no todo #{id}. See yours with: {cmd} bot todo list"))?;
                 let sooner = wait.todo_id

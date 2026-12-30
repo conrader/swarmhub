@@ -502,4 +502,16 @@ struct SwarmHubCoreTests {
         )
         #expect(withoutFrom.from == nil)
     }
+
+    @Test func todoClosedByTheServerCanBeOpenedAgain() throws {
+        func todo(_ fields: String) throws -> FleetBotTodo {
+            let json = #"{"id":7,"bot_id":"b","bot_name":"Bot","title":"Which port?","source":"bot","# + fields + "}"
+            return try JSONDecoder().decode(FleetBotTodo.self, from: Data(json.utf8))
+        }
+        let closed = try todo(#""status":"done","auto_closed_ms":1200"#)
+        #expect(closed.closedByItself)
+        #expect(try JSONDecoder().decode(FleetBotTodo.self, from: JSONEncoder().encode(closed)) == closed)
+        #expect(try !todo(#""status":"done""#).closedByItself)
+        #expect(try !todo(#""status":"in_progress","auto_closed_ms":1200"#).closedByItself)
+    }
 }
