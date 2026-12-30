@@ -807,6 +807,7 @@ private struct InspectorTodosContent: View {
                     Text(elapsedLabel(since: todo.createdMs))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .help("Time since this todo was added")
                 } else if todo.isInReview, todo.updatedMs > 0 {
                     Text(formatDate(todo.updatedMs))
                         .font(.caption2)

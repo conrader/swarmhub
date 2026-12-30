@@ -850,6 +850,7 @@ struct QuickVoiceMemoStatusBanner: View {
                     Image(systemName: "xmark")
                 }
                 .buttonStyle(.plain)
+                .help("Dismiss").accessibilityLabel("Dismiss")
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 3)

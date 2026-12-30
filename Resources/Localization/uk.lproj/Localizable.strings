@@ -689,3 +689,14 @@
 "Belongs to %@" = "Належить: %@";
 "Link again" = "Зв’язати знову";
 "Waking up…" = "Прокидається…";
+"b = bots answering in their own chat, h = helpers doing a task for a bot. Idle ones are not counted." = "б = боти, що відповідають у власному чаті, п = помічники, що виконують завдання для бота. Бездіяльні не враховуються.";
+"Working since: %@" = "Працює з: %@";
+"Waiting for you since: %@" = "Чекає на вас з: %@";
+"Last message: %@" = "Останнє повідомлення: %@";
+"Running since: %@" = "Виконується з: %@";
+"Waiting for your answer or decision." = "Чекає на вашу відповідь або рішення.";
+"Working on something right now." = "Зараз над чимось працює.";
+"Has news you have not read yet." = "Має новини, які ви ще не прочитали.";
+"Idle and ready for your next message." = "Вільний і готовий до вашого наступного повідомлення.";
+"Asleep. Wakes when you write." = "Спить. Прокинеться, коли ви напишете.";
+"Its session is starting. It begins as soon as it is ready." = "Його сеанс запускається. Він почне, щойно той буде готовий.";

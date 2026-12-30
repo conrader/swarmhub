@@ -37,7 +37,8 @@ struct ChatBotStand: View {
                 let now = fixedNow ?? tick, facts = store.facts(for: chat, draft: "", now: now)
                 let plan = box.livePlan ?? TurnPlan(box.liveSteps)
                 let waking = !works && !needsYou && store.isWakingUp(bot, now: now)
-                let line = ChatStanding(facts).status(of: bot.name, sleeping: sleeping, plan: plan, lineMatters: facts.workingLineMatters, waking: waking)
+                let standing = ChatStanding(facts)
+                let line = standing.status(of: bot.name, sleeping: sleeping, plan: plan, lineMatters: facts.workingLineMatters, waking: waking)
                 let speaks = works || needsYou || waking || plan?.isShownLive == true
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     if waking && !works && !needsYou && plan?.isWaiting != true {
@@ -50,10 +51,12 @@ struct ChatBotStand: View {
                     // One line, so that the stand keeps its height; the whole sentence is in the tooltip.
                     Text(verbatim: line).font(.system(size: 12)).foregroundStyle(speaks ? AppColor.text : AppColor.secondaryText)
                         .lineLimit(1).truncationMode(.tail)
-                        .contentTransition(.opacity).animation(Motion.fade.reduced(reduceMotion), value: line).help(line)
+                        .contentTransition(.opacity).animation(Motion.fade.reduced(reduceMotion), value: line)
+                        .help(HoverHelp.standing(line, place: standing.place, sentence: standing.sentence, waking: waking && line == L10n.tr("Waking up…")))
                     if works, let since = facts.workingSince {
                         Text(verbatim: ActivityCopy.duration(now.timeIntervalSince(since))).font(.system(size: 11).monospacedDigit())
                             .foregroundStyle(AppColor.secondaryText).fixedSize()
+                            .help(HoverHelp.chatTime(.working, moment: since.hoverMoment))
                     }
                 }
                 .padding(.horizontal, speaks ? 9 : 0).padding(.vertical, speaks ? 3 : 0)
