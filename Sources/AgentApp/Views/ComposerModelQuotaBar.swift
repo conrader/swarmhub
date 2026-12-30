@@ -101,6 +101,7 @@ struct ComposerModelQuotaProjection: Equatable, Sendable {
                 lines.append(secondaryLine)
             }
 
+            lines.append(HoverHelp.quotaMeaning)
             lines.append("Click for all AI usage limits")
             return lines.joined(separator: "\n")
         }
@@ -700,7 +701,7 @@ private struct ComposerServerLoad: View {
     let load: HerdrPollingState.ServerLoadBox
 
     var body: some View {
-        ServerLoadLabel(server: server, average: load.average, isLoading: load.isLoading)
+        ServerLoadLabel(server: server, average: load.average, cores: load.snapshot?.cpuCores, isLoading: load.isLoading)
             .accessibilityIdentifier("composer.serverLoad")
     }
 }

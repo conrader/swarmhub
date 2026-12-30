@@ -327,10 +327,10 @@ struct ChatAttachmentLightbox: View {
         VStack(spacing: 12) {
             HStack(spacing: 12) {
                 Button("Previous photo", systemImage: "chevron.left") { move(-1) }
-                    .labelStyle(.iconOnly).disabled(index == 0)
+                    .labelStyle(.iconOnly).help("Previous photo").disabled(index == 0)
                 Text("\(index + 1) / \(images.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Button("Next photo", systemImage: "chevron.right") { move(1) }
-                    .labelStyle(.iconOnly).disabled(index >= images.count - 1)
+                    .labelStyle(.iconOnly).help("Next photo").disabled(index >= images.count - 1)
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }

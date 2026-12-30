@@ -952,6 +952,7 @@ private struct ChatActionsMenu: View {
                     ChatModelButton(store: store, bot: bot, failure: $modelFailure)
                     if let reading = context {
                         Button("Context · \(reading.percent)%") { showingContext = true }
+                            .help(HoverHelp.contextWindow(percent: reading.percent, used: reading.contextTokens, window: reading.windowTokens))
                             .accessibilityIdentifier("composer.contextUsage")
                     }
                     if let cost = usage?.estimatedCost { Text("Estimated cost · \(cost)") }

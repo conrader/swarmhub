@@ -689,3 +689,14 @@
 "Belongs to %@" = "属于 %@";
 "Link again" = "重新关联";
 "Waking up…" = "正在唤醒…";
+"b = bots answering in their own chat, h = helpers doing a task for a bot. Idle ones are not counted." = "机器人指正在自己的聊天中回复的机器人，助手指正在为机器人执行任务的助手。空闲的不计入。";
+"Working since: %@" = "开始工作时间：%@";
+"Waiting for you since: %@" = "开始等待你的时间：%@";
+"Last message: %@" = "最后一条消息：%@";
+"Running since: %@" = "开始运行时间：%@";
+"Waiting for your answer or decision." = "正在等待你的回答或决定。";
+"Working on something right now." = "正在处理工作。";
+"Has news you have not read yet." = "有你尚未阅读的新内容。";
+"Idle and ready for your next message." = "空闲，可以接收你的下一条消息。";
+"Asleep. Wakes when you write." = "正在休眠，你写消息时会醒来。";
+"Its session is starting. It begins as soon as it is ready." = "会话正在启动，准备好后立即开始。";

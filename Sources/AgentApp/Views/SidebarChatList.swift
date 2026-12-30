@@ -156,11 +156,14 @@ private struct SidebarPlannedList: View, Equatable {
 struct SidebarTitleLine: View {
     let title: String; let count: Int?; let folded: Bool?
     var symbol: String? = nil
+    /// Without one the title is its own tooltip, for a name that is cut. A tooltip of the whole line belongs here too:
+    /// the title's would hide it.
+    var tooltip: String? = nil
 
     var body: some View {
         HStack(spacing: 6) {
             if let symbol { Image(systemName: symbol).font(.system(size: 10, weight: .medium)).accessibilityHidden(true) }
-            Text(verbatim: title).font(.system(size: 11, weight: .semibold)).lineLimit(1).truncationMode(.tail).help(title)
+            Text(verbatim: title).font(.system(size: 11, weight: .semibold)).lineLimit(1).truncationMode(.tail).help(tooltip ?? title)
             if let count { Text(verbatim: "\(count)").font(.system(size: 11).monospacedDigit()).contentTransition(.numericText()) }
             Spacer(minLength: 4)
             if let folded { Image(systemName: folded ? "chevron.right" : "chevron.down").font(.system(size: 9, weight: .semibold)).accessibilityHidden(true) }
@@ -175,13 +178,15 @@ private struct SidebarPlaceTitle: View {
     let place: ListPlace; let count: Int; let folded: Bool?
 
     var body: some View {
+        let meaning = place.title + "\n" + HoverHelp.place(place)
         Group {
             if let folded {
-                Button { store.setSidebarPlaceFolded(place, !folded) } label: { SidebarTitleLine(title: place.title, count: count, folded: folded) }
-                    .buttonStyle(.plain).help(folded ? L10n.tr("Show %@", place.title) : L10n.tr("Hide %@", place.title))
+                let help = meaning + "\n" + (folded ? L10n.tr("Show %@", place.title) : L10n.tr("Hide %@", place.title))
+                Button { store.setSidebarPlaceFolded(place, !folded) } label: { SidebarTitleLine(title: place.title, count: count, folded: folded, tooltip: help) }
+                    .buttonStyle(.plain).help(help)
                     .accessibilityValue(folded ? L10n.tr("Folded") : L10n.tr("Open"))
             } else {
-                SidebarTitleLine(title: place.title, count: count, folded: nil)
+                SidebarTitleLine(title: place.title, count: count, folded: nil, tooltip: meaning).help(meaning)
             }
         }
         .accessibilityLabel(count == 1 ? L10n.tr("%@, 1 chat", place.title) : L10n.tr("%@, %lld chats", place.title, count))
@@ -240,7 +245,7 @@ struct SidebarPlace: View {
             }.frame(height: 28).contentShape(Rectangle())
                 .background(selected ? AppColor.selection : .clear, in: RoundedRectangle(cornerRadius: SidebarMetrics.controlRadius, style: .continuous))
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : []).accessibilityLabel(title)
-            .help(low ? title + (count.map { " (" + $0 + ")" } ?? "") : help).accessibilityIdentifier(identifier)
+            .help(HoverHelp.sidebarPlace(title: title, count: count, help: help, low: low)).accessibilityIdentifier(identifier)
     }
 
     /// Only what waits for the person is black; every other number is quiet.
