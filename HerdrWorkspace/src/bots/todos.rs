@@ -95,6 +95,9 @@ pub(crate) struct BotTodo {
     pub waiting: Option<super::todo_waits::Wait>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismiss_reason: Option<String>,
+    /// When the server closed it by a rule (`todo_questions`). An open status undoes that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_closed_ms: Option<i64>,
 }
 
 impl BotTodo {
@@ -130,6 +133,7 @@ pub(super) fn read_todo(row: &Row<'_>) -> rusqlite::Result<BotTodo> {
         source_url: row.get(16)?,
         waiting: None,
         dismiss_reason: None,
+        auto_closed_ms: None,
     })
 }
 
@@ -1320,6 +1324,7 @@ pub(crate) fn list_text(db: &Connection, bot: &Bot) -> rusqlite::Result<String> 
         after.push(format!("Waiting ({}), not open work:", waiting.len()));
         after.extend(waiting.iter().map(|todo| format!("  {}", super::todo_waits::line(todo, &todo.title))));
     }
+    after.extend(super::todo_questions::over_limit(db, &bot.id)?);
     let dismissed = super::todo_waits::dismissed_lines(db, &bot.id, now_ms)?;
     if !dismissed.is_empty() {
         after.push("Dismissed in the last 24 h:".into());
@@ -4991,7 +4996,7 @@ fn has_linked_open_handoff_or_ask(
 
 /// Returns `true` when an `in_progress` todo is actively waiting on a future planned check-in,
 /// a future ETA, or an open/accepted outgoing handoff/ask. Never suppresses `queued` todos.
-fn is_waiting_in_progress(db: &Connection, todo: &BotTodo, now: i64) -> rusqlite::Result<bool> {
+pub(super) fn is_waiting_in_progress(db: &Connection, todo: &BotTodo, now: i64) -> rusqlite::Result<bool> {
     if todo.status != "in_progress" {
         return Ok(false);
     }
@@ -5243,11 +5248,19 @@ fn has_open_non_helper_todos(db: &Connection, bot: &str) -> rusqlite::Result<boo
     .query_row([bot], |r| r.get(0))
 }
 
+/// The daily cleanup prompt, with what a bot over the limit for open questions has to merge.
+fn cleanup_prompt(db: &Connection, bot: &str) -> rusqlite::Result<String> {
+    Ok(match super::todo_questions::over_limit(db, bot)? {
+        Some(over) => format!("{CLEANUP_PROMPT}\n\n{over}"),
+        None => CLEANUP_PROMPT.into(),
+    })
+}
+
 fn prompt(db: &Connection, todo: &BotTodo, include_cleanup: bool) -> rusqlite::Result<String> {
     let mut text = if include_cleanup {
         format!(
-            "{CLEANUP_PROMPT}\n\nContinue #todo-{} [{}] {}",
-            todo.id, todo.status, todo.title
+            "{}\n\nContinue #todo-{} [{}] {}",
+            cleanup_prompt(db, &todo.bot_id)?, todo.id, todo.status, todo.title
         )
     } else {
         format!(
@@ -5263,6 +5276,9 @@ fn prompt(db: &Connection, todo: &BotTodo, include_cleanup: bool) -> rusqlite::R
     }
     if let Some(what) = super::todo_waits::waited_for(db, todo)? {
         text.push_str(&format!("\nIt waited for: {what}"));
+    }
+    if super::todo_questions::was_undone(db, todo.id)? {
+        text.push_str("\nIt had closed by itself after your reply and was opened again.");
     }
     if super::todo_autotrack::has_raw_title(db, todo.id)? {
         text.push_str(&format!("\nIts title is still the person's message: {}.", super::todo_autotrack::NAME_TODO));
@@ -5431,7 +5447,7 @@ pub(crate) fn delivery_ready_at(db: &Connection, outbox: i64, now: i64) -> rusql
         return Ok(!user_wake
             && has_open_non_helper_todos(db, &bot)?
             && last_cleanup_ms(db, &bot)? == seen
-            && still_says(&queued, CLEANUP_PROMPT));
+            && still_says(&queued, &cleanup_prompt(db, &bot)?));
     }
     if id == RELEASE_TODO_ID {
         let Some(from) = saved_state(db, &release_check_key(&bot))? else {
@@ -5633,6 +5649,7 @@ fn advance_as(ctx: &super::Ctx<'_>, version: &str) -> rusqlite::Result<usize> {
     let db = ctx.db;
     super::todo_waits::bring_back(ctx)?;
     drop_unsent_person_todos(db)?;
+    super::todo_questions::close_answered(ctx)?;
     note_release(ctx, version)?;
     if helper_sweep_due(db, ctx.now)? {
         let _ = sweep_stale_helper_in_review(db, ctx.now)?;
@@ -5757,7 +5774,7 @@ fn advance_as(ctx: &super::Ctx<'_>, version: &str) -> rusqlite::Result<usize> {
                 ctx,
                 super::rules::Post {
                     bot: &bot,
-                    text: &with_background(ctx, &bot, CLEANUP_PROMPT.into())?,
+                    text: &with_background(ctx, &bot, cleanup_prompt(db, &bot)?)?,
                     cause: "notice",
                     ..Default::default()
                 },

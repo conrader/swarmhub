@@ -12,7 +12,7 @@
 //! 5. Failed `helper_followups` outbox rows are retried once with a 30-minute deadline and their linked todo
 //!    is marked ready (`queued`) for the next wake.
 
-use super::{Ctx, notes, rules, todo_waits, todos};
+use super::{Ctx, notes, rules, todo_questions, todo_waits, todos};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 
@@ -217,7 +217,7 @@ const YES_NO_PHRASES: &[&str] = &[
     "tak śmiało", "tak smialo", "tak potwierdzam", "tak zgoda", "nie anuluj",
 ];
 
-const SHORT_TASK_VERBS: &[&str] = &[
+pub(super) const SHORT_TASK_VERBS: &[&str] = &[
     // English
     "fix", "check", "run", "deploy", "build", "test", "add", "remove", "delete", "update",
     "merge", "revert", "restart", "investigate", "debug", "review", "create", "write", "send",
@@ -247,7 +247,7 @@ const STOPWORDS: &[&str] = &[
     "takie", "więc", "wiec", "albo", "jeśli", "jesli", "kiedy", "gdzie", "przed", "mnie", "sobie",
 ];
 
-fn normalize_short_phrase(raw: &str) -> String {
+pub(super) fn normalize_short_phrase(raw: &str) -> String {
     let stripped = raw.trim();
     let mut out = String::with_capacity(stripped.len());
     let mut prev_space = false;
@@ -268,7 +268,7 @@ fn normalize_short_phrase(raw: &str) -> String {
     out.trim().to_owned()
 }
 
-fn strip_message_tag(raw: &str) -> &str {
+pub(super) fn strip_message_tag(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("[SwarmHub message #")
         && let Some(end) = rest.find(']')
@@ -380,7 +380,7 @@ fn extract_explicit_todo_ref(raw: &str) -> Option<i64> {
     digits[..len].parse::<i64>().ok().filter(|&id| id > 0)
 }
 
-fn extract_numeric_refs(raw: &str) -> HashSet<String> {
+pub(super) fn extract_numeric_refs(raw: &str) -> HashSet<String> {
     let mut refs = HashSet::new();
     let bytes = raw.as_bytes();
     let mut i = 0;
@@ -499,6 +499,14 @@ fn todo_with_number(raw: &str, open: &[&todos::BotTodo]) -> Option<i64> {
             !extract_numeric_refs(&text).is_disjoint(&refs)
         })
         .map(|todo| todo.id)
+}
+
+/// The one of `todos` a message is clearly about: its `#todo-<id>`, a number they share or the topic.
+pub(super) fn subject_of(raw: &str, todos: &[&todos::BotTodo]) -> Option<i64> {
+    extract_explicit_todo_ref(raw)
+        .filter(|id| todos.iter().any(|todo| todo.id == *id))
+        .or_else(|| todo_with_number(raw, todos))
+        .or_else(|| clear_topic_match(raw, &normalize_short_phrase(raw), todos))
 }
 
 /// Decides whether a person message should be skipped, reuse an open todo, or create a new one.
@@ -777,7 +785,14 @@ pub(crate) fn track_person_task(
         return Ok(Some((existing_id, false)));
     }
     let cleaned = strip_message_tag(raw_text);
-    match classify_person_message(db, bot_id, cleaned)? {
+    let mut decision = classify_person_message(db, bot_id, cleaned)?;
+    // Nothing open is meant. A question that closed by itself may be: it opens again and gets the message.
+    if matches!(decision, PersonMessageDecision::Create | PersonMessageDecision::Skip("non_substantive"))
+        && let Some(reopened) = todo_questions::reopen_for(db, bot_id, cleaned, now_ms)?
+    {
+        decision = PersonMessageDecision::Reuse(reopened);
+    }
+    match decision {
         PersonMessageDecision::Skip(_) => Ok(None),
         PersonMessageDecision::Reuse(existing_id) => {
             let current_detail: Option<String> = db
@@ -2661,6 +2676,8 @@ mod tests {
         assert!(!retried_again);
     }
 
+    /// Tasks, asks and hand-offs stay open, also after ten quiet minutes. The one exception, an answered short
+    /// question, is tested in `todo_questions`.
     #[test]
     fn turn_end_never_auto_closes_open_todos() {
         let (_dir, history) = testing::journal(&["Alpha"]);
@@ -2687,6 +2704,7 @@ mod tests {
         testing::at(&history, now + 5_000, &Settings::default(), |ctx| {
             requeue_uncovered_steers_on_ready(ctx, &bot.id, Some(&key))
         });
+        testing::at(&history, crate::history::now() + 60 * 60_000, &Settings::default(), todo_questions::close_answered);
 
         let db = history.db().unwrap();
         for id in [person_todo, ask_todo, ho_todo] {

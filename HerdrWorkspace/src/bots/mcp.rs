@@ -1035,6 +1035,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             id: required_id(args, "id")?,
             what: optional_todo_arg(args, "for")?.ok_or("Argument `for` is required.")?,
             next: optional_todo_arg(args, "next")?.ok_or("Argument `next` is required.")?,
+            on: optional_todo_arg(args, "on")?,
         },
         "todo_edit" => cli::Ask::TodoEdit {
             id: required_id(args, "id")?,
@@ -3679,7 +3680,7 @@ mod tests {
             (
                 "todo_wait",
                 json!({"id":8,"for":"Alice's answer","next":"2031-05-04"}),
-                TodoWait { id: 8, what: "Alice's answer".into(), next: "2031-05-04".into() },
+                TodoWait { id: 8, what: "Alice's answer".into(), next: "2031-05-04".into(), on: None },
             ),
             (
                 "todo_edit",

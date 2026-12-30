@@ -5,7 +5,7 @@
 //! with a row in `bot_todo_waits`. Everything that reads a [`BotTodo`] sees the status `waiting`.
 
 use super::todos::{self, BotTodo, Checked, TodoPatch};
-use super::{Ctx, notes, rules};
+use super::{Ctx, notes, rules, todo_questions};
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use chrono_tz::Tz;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -24,13 +24,14 @@ pub(super) fn mcp_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "todo_wait",
-            "description": "Let a task wait for a person, a date, another task or an event. It is not open work until the next check, when you get it back with this reason. `todo_start`, `todo_done` and `todo_dismiss` end the wait.",
+            "description": "Let a task wait for a person, a date, another task or an event. It is not open work until the next check, when you get it back with this reason. `todo_start`, `todo_done` and `todo_dismiss` end the wait. You can have 5 open questions for the person: tasks that wait for the same answer use the same words in `for`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "integer", "minimum": 1},
                     "for": {"type": "string", "description": "What it waits for. Start with #todo-N to wait until that task is finished."},
-                    "next": {"type": "string", "description": "Next check: YYYY-MM-DD or YYYY-MM-DDTHH:MM in the person's time zone."}
+                    "next": {"type": "string", "description": "Next check: YYYY-MM-DD or YYYY-MM-DDTHH:MM in the person's time zone."},
+                    "on": {"type": "string", "enum": todo_questions::WAIT_KINDS, "description": "What kind of thing it waits for; `person` for an answer or decision of the person."}
                 },
                 "required": ["id", "for", "next"],
                 "additionalProperties": false
@@ -101,17 +102,21 @@ pub(super) fn attach(db: &Connection, todos: &mut [BotTodo]) -> rusqlite::Result
                 }
             }
         }
+        for todo in chunk.iter_mut().filter(|todo| todo.status == "done") {
+            todo.auto_closed_ms = todo_questions::closed_ms(db, todo.id)?;
+        }
     }
     Ok(())
 }
 
-/// Every change of status ends a wait, and a Todo that is open again has no reason for its dismissal.
+/// Every change of status ends a wait, and a Todo that is open again has no reason for its dismissal and did not
+/// close by itself.
 pub(super) fn status_changed(db: &Connection, id: i64, status: &str) -> rusqlite::Result<()> {
     db.execute("DELETE FROM bot_todo_waits WHERE todo_id = ?1", [id])?;
     if status != "dismissed" {
         db.execute("DELETE FROM bot_todo_dismissals WHERE todo_id = ?1", [id])?;
     }
-    Ok(())
+    todo_questions::status_changed(db, id, status)
 }
 
 /// The next check as text and time. A date alone means the start of that day where the person is.
@@ -154,11 +159,21 @@ fn awaited_todo(what: &str) -> Option<i64> {
     digits[..len].parse().ok()
 }
 
-pub(super) fn wait(ctx: &Ctx<'_>, bot: &str, id: i64, what: &str, next: &str) -> Checked<Option<BotTodo>> {
+pub(super) fn wait(
+    ctx: &Ctx<'_>,
+    bot: &str,
+    id: i64,
+    what: &str,
+    next: &str,
+    kind: Option<&str>,
+) -> Checked<Option<BotTodo>> {
     let db = ctx.db;
     let what = todos::collapse_line(what, WHAT_MAX_CHARS);
     if what.is_empty() {
         return Ok(Err("Say what the todo waits for: a person, a date, another todo or an event.".into()));
+    }
+    if let Some(kind) = kind.filter(|kind| !todo_questions::WAIT_KINDS.contains(kind)) {
+        return Ok(Err(format!("`{kind}` is no kind of wait. Use one of: {}.", todo_questions::WAIT_KINDS.join(", "))));
     }
     let (next_text, next_ms) = match next_check(next, ctx.zone, ctx.now) {
         Ok(next) => next,
@@ -187,6 +202,9 @@ pub(super) fn wait(ctx: &Ctx<'_>, bot: &str, id: i64, what: &str, next: &str) ->
             Some(_) => {}
         }
     }
+    if let Some(why) = todo_questions::refusal(db, bot, id, &what, kind, on_todo.is_some())? {
+        return Ok(Err(why));
+    }
     todos::atomic(db, || {
         // The detail stays: it is what the bot needs when the wait is over.
         db.execute(
@@ -198,6 +216,7 @@ pub(super) fn wait(ctx: &Ctx<'_>, bot: &str, id: i64, what: &str, next: &str) ->
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![id, what, next_text, next_ms, on_todo, ctx.now],
         )?;
+        todo_questions::keep_kind(db, id, kind, ctx.now)?;
         Ok(Ok(todos::one(db, bot, id)?))
     })
 }
@@ -482,7 +501,7 @@ mod tests {
         }
 
         fn wait(&self, at: i64, bot: &str, id: i64, what: &str, next: &str) -> Result<String, String> {
-            self.ask(at, bot, Ask::TodoWait { id, what: what.into(), next: next.into() })
+            self.ask(at, bot, Ask::TodoWait { id, what: what.into(), next: next.into(), on: None })
         }
 
         fn todo(&self, bot: &str, id: i64) -> BotTodo {

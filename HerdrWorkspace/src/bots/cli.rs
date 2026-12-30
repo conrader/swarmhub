@@ -74,7 +74,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot todo done ID           mark a todo done
   swarmhub-herdr bot todo fail ID REASON    mark a todo failed with a reason
   swarmhub-herdr bot todo dismiss ID [REASON]  dismiss a todo and say why
-  swarmhub-herdr bot todo wait ID --for \"WHAT\" --next DATE[TIME]  wait for a person, a date, another todo (start WHAT with #todo-N) or an event; you get it back on the date
+  swarmhub-herdr bot todo wait ID --for \"WHAT\" --next DATE[TIME] [--on person|bot|release|todo|date|event]  wait for a person, a date, another todo (start WHAT with #todo-N) or an event; you get it back on the date
   swarmhub-herdr bot todo edit ID [--title T] [--detail D] [--eta E]  change its words; without an option, show the earlier ones
   swarmhub-herdr bot todo list              list your open todos
   swarmhub-herdr bot steps \"SENTENCE\" STEP STEP STEP...   show the person your plan: what they get, then 3-8 steps
@@ -404,6 +404,9 @@ pub(crate) enum Ask {
         id: i64,
         what: String,
         next: String,
+        /// What kind of thing it waits for (`todo_questions::WAIT_KINDS`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<String>,
     },
     TodoEdit {
         id: i64,
@@ -1454,11 +1457,12 @@ fn parse(
                     },
                 },
                 ["wait", tail @ ..] => {
-                    let (id, [what, next]) = todo_flags(tail, ["--for", "--next"], TODO_USAGE)?;
+                    let (id, [what, next, on]) = todo_flags(tail, ["--for", "--next", "--on"], TODO_USAGE)?;
                     Ask::TodoWait {
                         id,
                         what: what.ok_or("Say what the todo waits for with --for \"WHAT\".")?,
                         next: next.ok_or("Give the next check with --next DATE[TIME], as in --next 2031-05-04T09:00.")?,
+                        on,
                     }
                 }
                 ["edit", tail @ ..] => {
@@ -2520,7 +2524,7 @@ mod tests {
             Ask::TodoDismiss { id: 4, reason: Some("The person dropped it".into()) }
         );
         let words = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
-        let waits = Ask::TodoWait { id: 4, what: "Alice's answer".into(), next: "2031-05-04T09:00".into() };
+        let waits = Ask::TodoWait { id: 4, what: "Alice's answer".into(), next: "2031-05-04T09:00".into(), on: None };
         for given in [
             &["todo", "wait", "#todo-4", "--for", "Alice's answer", "--next", "2031-05-04T09:00"][..],
             &["todo", "wait", "--next=2031-05-04T09:00", "--for=Alice's answer", "4"][..],
