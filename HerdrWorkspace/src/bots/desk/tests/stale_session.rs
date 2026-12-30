@@ -2299,3 +2299,69 @@ async fn only_a_send_that_typed_nothing_into_an_ended_session_is_repeated() {
     assert!(ended_unsent(&d.w, &d.old, &refused).await);
     assert!(!ended_unsent(&d.w, &d.old, &Failure::Uncertain).await, "it may have been typed");
 }
+
+impl Desk {
+    /// The next sessions start, but their program ends before it can take a message.
+    async fn next_programs_do_not_come_up(&mut self) {
+        keep_running(self.holder.as_ref().unwrap()).await;
+        let history = self.history.clone();
+        self.tasks.push(tokio::spawn(async move {
+            loop {
+                let _ = history.db().unwrap().execute(
+                    "UPDATE structured_launches SET error_kind='start_failed' WHERE endpoint IS NULL AND error_kind IS NULL",
+                    [],
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }));
+    }
+
+    fn counted_starts(&self) -> i64 {
+        self.history.db().unwrap()
+            .query_row("SELECT coalesce(sum(CAST(value AS INTEGER)),0) FROM bot_state WHERE key LIKE 'person_starts:%'", [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_program_that_never_comes_up_is_started_three_times_for_a_message_which_then_fails() {
+    use person_message::{GAVE_UP, MAX_STARTS};
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.next_programs_do_not_come_up().await;
+    d.w.end_agent(&d.old).await.unwrap();
+    let task = d.person_writes();
+    let before = d.launches();
+
+    for start in 1..=MAX_STARTS {
+        assert!(!deliver_person(&d.w, &d.queued(task)).await, "start {start}");
+        let (queue, state, detail, _) = d.message(task);
+        assert_eq!((queue.as_str(), state.as_str()), ("pending", "pending"), "start {start}: {detail:?}");
+        assert!(detail.unwrap().contains(crate::agent::claude_stream::NOT_STARTED));
+        assert_eq!((d.launches(), d.counted_starts()), (before + start, start));
+        crate::bots::write(&d.history, rules::give_up).unwrap();
+        assert_eq!(d.counted_starts(), start, "the count stays while the message waits");
+    }
+
+    assert!(deliver_person(&d.w, &d.queued(task)).await, "the message is settled");
+    let (queue, state, detail, _) = d.message(task);
+    assert_eq!((queue.as_str(), state.as_str()), ("failed", "not_sent"));
+    assert_eq!(detail.as_deref(), Some(GAVE_UP));
+    assert!(GAVE_UP.contains(&format!("{MAX_STARTS} times")));
+    assert_eq!(d.launches(), before + MAX_STARTS, "nothing was started after the last attempt");
+    crate::bots::write(&d.history, rules::give_up).unwrap();
+    assert_eq!(d.counted_starts(), 0);
+}
+
+#[tokio::test]
+async fn a_message_is_not_given_up_while_no_session_can_be_started_at_all() {
+    let d = desk(Wrapper::Accepts, true).await;
+    d.w.end_agent(&d.old).await.unwrap();
+    d.without_holder();
+    let task = d.person_writes();
+    for _ in 0..person_message::MAX_STARTS + 2 {
+        assert!(!deliver_person(&d.w, &d.queued(task)).await);
+        let (queue, state, _, _) = d.message(task);
+        assert_eq!((queue.as_str(), state.as_str()), ("pending", "pending"));
+    }
+    assert_eq!(d.counted_starts(), 0);
+}
