@@ -5,7 +5,7 @@
 
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -24,8 +24,43 @@ const TAG: &str = "[SwarmHub message #";
 
 /// Names one reply of one prompt, so saving it again changes nothing.
 pub(super) fn event_key(session: Option<&str>, prompt: Option<&str>, text: &str) -> Option<String> {
-    let (session, prompt) = (session?, prompt?);
+    let session = session.map(str::trim).filter(|s| !s.is_empty())?;
+    let prompt = prompt.map(str::trim).filter(|s| !s.is_empty())?;
     Some(format!("claude:{session}:{prompt}:{:x}", Sha256::digest(text)))
+}
+
+fn recover_turn_on_tx(
+    tx: rusqlite::Transaction<'_>,
+    journal: &Path,
+    key: &str,
+    tasks: &[i64],
+    task: i64,
+    msg_id: &str,
+    text: &str,
+) -> Result<bool, Error> {
+    // The turn's own hook or spool drain may have finished meanwhile (or saved the exact reply under a Stop event_key).
+    let live_open = unanswered(&tx, key)?;
+    if !tasks.iter().all(|t| live_open.contains(t)) {
+        return Ok(false);
+    }
+    let clean = history::clean_reply_text(text);
+    let duplicate_text: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 AND trim(text)=trim(?3))",
+        params![key, task, clean],
+        |row| row.get(0),
+    )?;
+    if duplicate_text {
+        return Ok(false);
+    }
+    let event = if msg_id.is_empty() {
+        format!("claude-recovered:{task}")
+    } else {
+        format!("claude-recovered:{msg_id}:{task}")
+    };
+    let (stored, evidence) =
+        history::publish_recovered_hook_reply_on(&tx, key, "Claude Code", text, &event, task, None)?;
+    history::commit_hook_reply(tx, journal, key, evidence)?;
+    Ok(stored)
 }
 
 /// Saves the finished reply of each earlier turn whose message from the person still has none.
@@ -47,31 +82,57 @@ pub(super) fn recover(journal: &Path, key: &str, transcript: &Path) -> Result<us
         let Some(&task) = tasks.last() else { continue };
         let mut db = history::connection(journal)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // The turn's own hook may have finished meanwhile (or saved the exact reply under a Stop event_key).
-        let live_open = unanswered(&tx, key)?;
-        if !tasks.iter().all(|t| live_open.contains(t)) {
-            continue;
+        if recover_turn_on_tx(tx, journal, key, &tasks, task, &msg_id, &text)? {
+            saved += 1;
         }
-        let duplicate_text: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 AND trim(text)=trim(?3))",
-            params![key, task, text],
-            |row| row.get(0),
-        )?;
-        if duplicate_text {
-            continue;
-        }
-        let event = if msg_id.is_empty() {
-            format!("claude-recovered:{task}")
-        } else {
-            format!("claude-recovered:{msg_id}:{task}")
-        };
-        let (stored, evidence) =
-            history::publish_recovered_hook_reply_on(&tx, key, "Claude Code", &text, &event, task, None)?;
-        history::commit_hook_reply(tx, journal, key, evidence)?;
-        saved += usize::from(stored);
     }
     if saved > 0 {
         crate::live_reply::notify_reply(journal, key);
+        crate::bots::desk::kick();
+    }
+    Ok(saved)
+}
+
+/// Same as [`recover`], but persists through the daemon's serialized `History` writer.
+pub(super) fn recover_on_history(
+    history: &history::History,
+    key: &str,
+    transcript: &Path,
+) -> Result<usize, Error> {
+    let open = {
+        let reader = history.reader()?;
+        unanswered(&reader, key)?
+    };
+    if open.is_empty() {
+        return Ok(0);
+    }
+    let turns = finished_turns(&read_tail(transcript)?);
+    let mut saved = 0;
+    for (tasks, msg_id, text) in turns {
+        if text.len() > super::MAX_TEXT {
+            continue;
+        }
+        if !tasks.iter().all(|task| open.contains(task)) {
+            continue;
+        }
+        let Some(&task) = tasks.last() else { continue };
+        let stored = {
+            let mut db = history
+                .db()
+                .map_err(|_| io::Error::other("workspace journal writer unavailable"))?;
+            // `tx` borrows `&mut *db`, so the mutex guard stays held across `commit_hook_reply`
+            // and is explicitly dropped right after commit before any notification or next turn.
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let res = recover_turn_on_tx(tx, history.file(), key, &tasks, task, &msg_id, &text);
+            drop(db);
+            res?
+        };
+        if stored {
+            saved += 1;
+        }
+    }
+    if saved > 0 {
+        crate::live_reply::notify_reply(history.file(), key);
         crate::bots::desk::kick();
     }
     Ok(saved)
@@ -237,20 +298,120 @@ mod tests {
     fn a_busy_journal_is_tried_again_and_the_reply_is_stored_once() {
         let (_tmp, db, key, ..) = fixture();
         let event = event_key(Some("s"), Some("p"), "Answer").unwrap();
-        let conn = db.db().unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER fail_reply BEFORE INSERT ON journal WHEN NEW.kind='reply'
-             BEGIN SELECT RAISE(ABORT,'transient failure'); END;",
-        ).unwrap();
+        let mut blocker =
+            history::connect(db.file(), std::time::Duration::from_millis(50)).unwrap();
+        let writer = blocker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
         let (file, launch, retried) = (db.file().to_path_buf(), key.clone(), event.clone());
         let hook = std::thread::spawn(move || {
-            super::super::publish_with_retry(&file, &launch, "Claude Code", "Answer", Some(&retried), std::time::Duration::from_secs(8)).is_ok_and(|saved| saved)
+            super::super::publish_with_retry(
+                &file,
+                &launch,
+                "Claude Code",
+                "Answer",
+                Some(&retried),
+                std::time::Duration::from_secs(8),
+            )
+            .is_ok_and(|saved| saved)
         });
         std::thread::sleep(std::time::Duration::from_millis(250));
-        conn.execute_batch("DROP TRIGGER fail_reply").unwrap();
+        writer.commit().unwrap();
+        drop(blocker);
         assert!(hook.join().unwrap());
-        assert!(super::super::publish_with_retry(db.file(), &key, "Claude Code", "Answer", Some(&event), std::time::Duration::ZERO).is_ok());
-        let count: i64 = conn.query_row("SELECT count(*) FROM journal WHERE kind='reply'", [], |r| r.get(0)).unwrap();
+        assert!(
+            super::super::publish_with_retry(
+                db.file(),
+                &key,
+                "Claude Code",
+                "Answer",
+                Some(&event),
+                std::time::Duration::ZERO
+            )
+            .is_ok()
+        );
+        let count: i64 = db
+            .db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM journal WHERE kind='reply'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn recover_on_history_deduplicates_reply_to_tagged_text_against_cleaned_saved_reply() {
+        let (tmp, db, key, first, second) = fixture();
+        // Insert an unlinked reply with already-cleaned text after `first` so `first` stays
+        // in `unanswered()` and recovery must rely on `clean_reply_text` duplicate matching.
+        {
+            let conn = db.db().unwrap();
+            conn.execute(
+                "INSERT INTO journal(reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms, event_key)
+                 SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', 'Status is green.', 'Claude Code', ?2, 'claude:direct:1'
+                 FROM journal WHERE launch_key = ?1",
+                params![key, history::now()],
+            )
+            .unwrap();
+        }
+
+        let dup_file = tmp.path().join("tagged-dup.jsonl");
+        let dup_lines = [
+            prompt(first),
+            reply("m1", &format!("[reply-to:{first}] Status is green."), "end_turn"),
+            prompt(second),
+            reply("m2", "Next turn.", "end_turn"),
+        ];
+        fs::write(
+            &dup_file,
+            dup_lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        assert_eq!(recover_on_history(&db, &key, &dup_file).unwrap(), 0);
+        let count_after_dup: i64 = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM journal WHERE reply_for=?1 AND kind='reply'",
+                [&key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_after_dup, 1);
+
+        // A genuinely different tagged reply for `first` is NOT skipped and is saved cleanly.
+        let fresh_file = tmp.path().join("tagged-fresh.jsonl");
+        let fresh_lines = [
+            prompt(first),
+            reply("m3", &format!("[reply-to:{first}] Updated status."), "end_turn"),
+            prompt(second),
+            reply("m4", "Next turn.", "end_turn"),
+        ];
+        fs::write(
+            &fresh_file,
+            fresh_lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        assert_eq!(recover_on_history(&db, &key, &fresh_file).unwrap(), 1);
+        let saved: Vec<String> = db
+            .db()
+            .unwrap()
+            .prepare("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' ORDER BY id")
+            .unwrap()
+            .query_map([&key], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            saved,
+            vec!["Status is green.".to_owned(), "Updated status.".to_owned()]
+        );
     }
 }

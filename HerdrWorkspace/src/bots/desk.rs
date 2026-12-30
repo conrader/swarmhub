@@ -1029,6 +1029,16 @@ async fn tick(
     // `serve_people` delivers these. This look also expires old rows, and starts deliveries without waiting for them.
     drain_people(w);
     w.parks.retry_reconciliation(&w.history).await;
+    if crate::agent::claude_spool::has_entries(w.history.file()) {
+        let history = w.history.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            crate::agent::claude_spool::drain(&history);
+        })
+        .await
+        {
+            eprintln!("Claude reply spool drain task failed: {err}");
+        }
+    }
     // Person queues also exist in workspaces without registered bots.
     if w.history.reader().is_ok_and(|db| needs_person_work(&db, now()).unwrap_or(false)) {
         let _ = super::write(&w.history, |ctx| {
