@@ -491,7 +491,10 @@ pub(super) async fn send_approved(
     id: &str,
 ) -> Result<GitHubDraft, ApiError> {
     let guard = SendingGuard::acquire(id).ok_or(DECIDED)?;
-    let draft = claim(&history.db()?, id, "approved")?;
+    let draft = {
+        let db = history.db()?;
+        claim(&db, id, "approved")?
+    };
     send(api, history, vault, draft, guard).await
 }
 
