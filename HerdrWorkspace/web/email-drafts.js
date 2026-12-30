@@ -244,7 +244,7 @@
       $("email-draft-send").disabled = !gmail.send;
       show("email-draft-gmail-help", gmail.help);
       show("email-draft-copies", [current.cc && "Cc: " + current.cc, current.bcc && "Bcc: " + current.bcc,
-        result.draft.thread_id && "Reply in its Gmail thread"].filter(Boolean).join(" · "));
+        (result.draft.thread_id || result.draft.in_reply_to) && "Reply in its Gmail thread"].filter(Boolean).join(" · "));
       if (current.staged) showStage(current.staged);
       form.hidden = false;
       to.focus();
@@ -387,10 +387,10 @@
       const latest = await api(target.path).catch(() => null);
       if (!target.visible()) return;
       show("email-draft-status", "");
-      if (latest && settledText(latest)) {
+      if (latest && (settledText(latest) || latest.state === "dismissed")) {
         mark(target.path, latest.state);
         clear();
-        show("email-draft-status", settledText(latest));
+        show("email-draft-status", settledText(latest) || "This email draft was dismissed.");
       } else if (latest) {
         target.revision = latest.revision;
       }

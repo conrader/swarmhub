@@ -658,6 +658,7 @@ async fn download(
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
+        release_stale_saves(&tx, now())?;
         let current = suggestion(&tx, &at)?;
         match current.state.as_str() {
             "dismissed" => return Err(ApiError::Conflict("This email draft was dismissed.")),
@@ -1598,6 +1599,7 @@ pub(crate) fn list_pending_drafts(
     {
         return Ok(Vec::new());
     }
+    release_stale_saves(db, now_ms)?;
     let cutoff_ms = pending_cutoff_ms(max_age_hours, now_ms);
     let mut stmt = db
         .prepare(
