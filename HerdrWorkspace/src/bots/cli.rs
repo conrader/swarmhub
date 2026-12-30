@@ -23,6 +23,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot inbox list [--max-age-hours N] [--bot BOT]               main bot only: list pending Inbox items
   swarmhub-herdr bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT]   main bot only: approve a pending Inbox item
   swarmhub-herdr bot inbox dismiss KIND ID [--revision N] [--reason TEXT]     main bot only: dismiss a pending Inbox item
+  swarmhub-herdr bot inbox escalate vault_request|vault_proposal ID [--reason TEXT]   main bot only: leave a Vault request to the person now
   swarmhub-herdr bot playbook [--bot BOT|*] list|show SLUG|upsert JSON_OR_-|verify SLUG|disable SLUG|enable SLUG|seed
       Upsert JSON: slug, title, triggers (keywords, regex, error_codes, always), body_md, optional priority and stale_after_d.
       Playbooks default to your bot. Use --bot '*' for fleet-wide playbooks.
@@ -200,6 +201,13 @@ pub(crate) enum Ask {
         id: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Leaves a Vault request to the person. The other kinds are in the person's Inbox from the start.
+    InboxEscalate {
+        kind: String,
+        id: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -1062,7 +1070,7 @@ fn parse(
             }
         },
         ("bot", "inbox") => {
-            const INBOX_USAGE: &str = "Use bot inbox list [--max-age-hours N] [--bot BOT], bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT], or bot inbox dismiss KIND ID [--revision N] [--reason TEXT].";
+            const INBOX_USAGE: &str = "Use bot inbox list [--max-age-hours N] [--bot BOT], bot inbox approve KIND ID [--revision N] [--account ID] [--reason TEXT], bot inbox dismiss KIND ID [--revision N] [--reason TEXT], or bot inbox escalate vault_request|vault_proposal ID [--reason TEXT].";
             match rest {
                 ["list", flags @ ..] => {
                     let mut max_age_hours = None;
@@ -1170,6 +1178,15 @@ fn parse(
                         revision,
                         reason,
                     }
+                }
+                ["escalate", kind, raw_id, flags @ ..] => {
+                    let reason = match flags {
+                        [] => None,
+                        ["--reason", reason] => Some((*reason).to_owned()),
+                        [flag] if flag.starts_with("--reason=") => Some(flag["--reason=".len()..].to_owned()),
+                        _ => return Err(INBOX_USAGE.into()),
+                    };
+                    Ask::InboxEscalate { kind: (*kind).into(), id: id(Some(raw_id))?, reason }
                 }
                 _ => return Err(INBOX_USAGE.into()),
             }
@@ -1884,6 +1901,21 @@ pub(crate) fn worded(error: String) -> String {
     }
 }
 
+/// The main bot's decision on a Vault request, which goes over the Vault's own socket with this session's signed
+/// credential. `None`: something else.
+pub(crate) fn vault_decision(ask: &Ask) -> Option<Result<String, String>> {
+    use crate::vault::Verdict;
+    let (verdict, kind, id, reason) = match ask {
+        Ask::InboxApprove { kind, id, reason, .. } => (Verdict::Approve, kind, id, reason),
+        Ask::InboxDismiss { kind, id, reason, .. } => (Verdict::Dismiss, kind, id, reason),
+        Ask::InboxEscalate { kind, id, reason } => (Verdict::Escalate, kind, id, reason),
+        _ => return None,
+    };
+    let kind = super::inbox::normalize_kind(kind);
+    crate::vault::is_request_kind(&kind)
+        .then(|| crate::vault::decide_request(verdict, &kind, *id, reason.as_deref()))
+}
+
 /// `family` is `bot`, `checkin` or `promise`.
 fn person_guidance(ask: &Ask) -> Option<Result<String, String>> {
     let breaker = matches!(ask, Ask::Breaker { .. });
@@ -1960,7 +1992,7 @@ pub(crate) fn run(family: &str) -> ! {
             std::process::exit(2)
         }
     };
-    if let Some(result) = person_guidance(&ask) {
+    if let Some(result) = vault_decision(&ask).or_else(|| person_guidance(&ask)) {
         match result {
             Ok(text) => { println!("{text}"); std::process::exit(0); }
             Err(error) => { eprintln!("{error}"); std::process::exit(1); }
@@ -3020,6 +3052,19 @@ mod tests {
                 reason: Some("stale".into()),
             }
         );
+        for (line, reason) in [
+            ("inbox escalate vault_request 7", None),
+            ("inbox escalate vault_request 7 --reason unsure", Some("unsure".to_owned())),
+            ("inbox escalate vault_request 7 --reason=unsure", Some("unsure".to_owned())),
+        ] {
+            assert_eq!(ask("bot", line), Ask::InboxEscalate { kind: "vault_request".into(), id: 7, reason });
+        }
+        assert!(parsed("bot", "inbox escalate vault_request").is_err());
+        assert!(parsed("bot", "inbox escalate vault_request 0").is_err());
+        assert!(parsed("bot", "inbox escalate vault_request 7 --revision 2").is_err());
+        // Only Vault requests take the road with the signed session.
+        assert!(vault_decision(&ask("bot", "inbox approve email_draft 12")).is_none());
+        assert!(vault_decision(&ask("bot", "inbox list")).is_none());
         assert!(parsed("bot", "inbox list --max-age-hours nope").is_err());
         assert!(parsed("bot", "inbox approve email_draft 0").is_err());
         assert!(parsed("bot", "inbox dismiss").is_err());

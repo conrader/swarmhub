@@ -108,6 +108,9 @@ fn dispatch(action: Action) -> Result<String, String> {
     if let Action::Gmail(ask) = action {
         return crate::gmail_integration::request(ask);
     }
+    if let Action::Bot(ask) = &action && let Some(result) = cli::vault_decision(ask) {
+        return result;
+    }
     let is_bot = matches!(&action, Action::Bot(_));
     let patience = if is_bot { cli::PATIENCE } else { road::PATIENCE };
     let result = road::ask(action, patience).map(|said| said.text);
@@ -655,6 +658,11 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 reason: optional_str(args, "reason"),
             }
         }
+        "inbox_escalate" => cli::Ask::InboxEscalate {
+            kind: required_str(args, "kind")?.to_owned(),
+            id: required_id(args, "id")?,
+            reason: optional_str(args, "reason"),
+        },
         "bot_create" => cli::Ask::Create {
             request: Box::new(super::create::parse_mcp(
                 args.as_object().ok_or("Provide a bot_create arguments object.")?,
@@ -2081,7 +2089,7 @@ fn tool_definitions_for(
         },
         {
             "name": "inbox_list",
-            "description": "Main bot only: inspect pending SwarmHub Inbox / Needs Attention items (email drafts, skill proposals, memory proposals, note proposals, and open bot cards) with counts and details.",
+            "description": "Main bot only: inspect pending SwarmHub Inbox / Needs Attention items (email drafts, skill proposals, memory proposals, note proposals, open bot cards, and Vault access requests and save proposals without any secret value) with counts and details.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2089,7 +2097,7 @@ fn tool_definitions_for(
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 720,
-                        "description": "Optional recency window in hours for pending email drafts (default 48, clamped 1..=720; pass 0 to disable cutoff)."
+                        "description": "Optional recency window in hours for pending email drafts and Vault items (default 48, clamped 1..=720; pass 0 to disable cutoff)."
                     },
                     "bot": {
                         "type": "string",
@@ -2101,19 +2109,19 @@ fn tool_definitions_for(
         },
         {
             "name": "inbox_approve",
-            "description": "Main bot only: approve/execute a specific pending SwarmHub Inbox item (sends a validated email draft via Gmail or approves a skill, memory, or project note proposal) and records an audit entry.",
+            "description": "Main bot only: approve/execute a specific pending SwarmHub Inbox item (sends a validated email draft via Gmail, approves a skill, memory, or project note proposal, allows another bot a saved Vault key for up to 10 commands within 30 minutes, or saves a proposed Vault key without giving access) and records an audit entry. Payment cards, purchases, money matters, permanent access and your own Vault requests stay with the person.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["email_draft", "skill_proposal", "memory_proposal", "note_proposal"],
+                        "enum": ["email_draft", "skill_proposal", "memory_proposal", "note_proposal", "vault_request", "vault_proposal"],
                         "description": "Inbox item kind to approve."
                     },
                     "id": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Item id (message id for email_draft/skill_proposal/memory_proposal; proposal id for note_proposal)."
+                        "description": "Item id (message id for email_draft/skill_proposal/memory_proposal; proposal id for note_proposal; id from inbox_list or the note you got for vault_request/vault_proposal)."
                     },
                     "revision": {
                         "type": "integer",
@@ -2135,13 +2143,13 @@ fn tool_definitions_for(
         },
         {
             "name": "inbox_dismiss",
-            "description": "Main bot only: dismiss/reject/withdraw a specific pending SwarmHub Inbox item (email draft, skill proposal, memory proposal, note proposal, or open bot card) and record an audit entry.",
+            "description": "Main bot only: dismiss/reject/withdraw a specific pending SwarmHub Inbox item (email draft, skill proposal, memory proposal, note proposal, open bot card, or Vault request or save proposal, which is then denied) and record an audit entry.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["email_draft", "skill_proposal", "memory_proposal", "note_proposal", "bot_card"],
+                        "enum": ["email_draft", "skill_proposal", "memory_proposal", "note_proposal", "bot_card", "vault_request", "vault_proposal"],
                         "description": "Inbox item kind to dismiss."
                     },
                     "id": {
@@ -2959,6 +2967,31 @@ fn tool_definitions_for(
     ]);
     // Outside the list above, which is at the recursion limit of `json!`.
     tools.as_array_mut().unwrap().push(json!({
+        "name": "inbox_escalate",
+        "description": "Main bot only: leave a Vault access request or save proposal to the person now, when you are not sure about it. Without any decision of yours the person is asked after some minutes anyway.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["vault_request", "vault_proposal"],
+                    "description": "Vault item kind."
+                },
+                "id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Item id from inbox_list or the note you got."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Optional audit reason. Never a secret value."
+                }
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+        }
+    }));
+    tools.as_array_mut().unwrap().push(json!({
         "name": "trigger_events",
         "description": "Read the events of a trigger batch: every event that came in the same wake as `event_id`, 50 at a time, oldest first. Use it when a batch lists only its first events.",
         "inputSchema": {
@@ -3249,7 +3282,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 139);
+        assert_eq!(tools.len(), 140);
 
         let listed_none = handle_message_with_gmail_caps(
             &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
@@ -3266,7 +3299,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(none_names.len(), 133);
+        assert_eq!(none_names.len(), 134);
         for omitted in [
             "gmail_search",
             "gmail_read",
@@ -3293,7 +3326,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(draft_names.len(), 134);
+        assert_eq!(draft_names.len(), 135);
         assert!(draft_names.contains(&"gmail_draft"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code", "gmail_send"] {
             assert!(!draft_names.contains(&omitted), "expected {omitted} omitted for draft_only");
@@ -3314,7 +3347,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(send_only_names.len(), 135);
+        assert_eq!(send_only_names.len(), 136);
         assert!(send_only_names.contains(&"gmail_draft"));
         assert!(send_only_names.contains(&"gmail_send"));
         for omitted in ["gmail_search", "gmail_read", "gmail_thread", "gmail_wait_code"] {
@@ -3386,6 +3419,7 @@ mod tests {
             "inbox_list",
             "inbox_approve",
             "inbox_dismiss",
+            "inbox_escalate",
             "bot_create",
             "bot_rights_show",
             "bot_rights_set",
@@ -4904,5 +4938,15 @@ mod tests {
                 reason: Some("Stale".into()),
             })
         );
+
+        assert_eq!(
+            parse_tool_call("inbox_escalate", &json!({"kind": "vault_request", "id": 7, "reason": "Unsure"})).unwrap(),
+            Action::Bot(cli::Ask::InboxEscalate {
+                kind: "vault_request".into(),
+                id: 7,
+                reason: Some("Unsure".into()),
+            })
+        );
+        assert!(parse_tool_call("inbox_escalate", &json!({"kind": "vault_request", "id": 0})).is_err());
     }
 }

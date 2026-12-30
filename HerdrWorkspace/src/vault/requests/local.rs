@@ -1,6 +1,6 @@
 //! The bridge checks consent and opens values. Only the local CLI starts the
 //! command, so it retains the calling agent's sandbox.
-use super::{Proposal, Session, Status};
+use super::{Proposal, Session, Status, review};
 use crate::{Workspace, history::now};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -35,6 +35,7 @@ const IO_TIME: Duration = Duration::from_secs(5);
 // A 4096-byte single line may double in size through JSON escaping.
 const REQUEST_LIMIT: u64 = 16 * 1024;
 const RESPONSE_LIMIT: u64 = 128 * 1024;
+const REASON_LIMIT: usize = 2000;
 
 #[derive(Deserialize, Serialize)]
 struct Call {
@@ -59,6 +60,13 @@ enum Action {
     Exec {
         names: Vec<String>,
     },
+    /// The main bot decides on a request of another bot (`review`).
+    Review {
+        verdict: review::Verdict,
+        kind: String,
+        id: i64,
+        reason: Option<String>,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -71,6 +79,9 @@ enum Source {
 enum Reply {
     Status(String),
     Values(Vec<(String, String)>),
+    /// What a decision did, without any value.
+    Reviewed(String),
+    Refused(String),
     Denied,
     InvalidSession,
     Inactive,
@@ -174,8 +185,8 @@ fn handle(w: Workspace, session: Session, action: Action) -> Reply {
         Action::Request { name, label, description } => vault
             .check(&db)
             .ok()
-            .and_then(|_| vault.requests.request(&db, &vault, &session, &name, &label, &description, at).ok())
-            .map_or(Reply::Unavailable, |state| Reply::Status(state.into())),
+            .and_then(|_| vault.requests.submit(&db, &vault, &session, &name, &label, &description, None, true, at).ok())
+            .map_or(Reply::Unavailable, submitted),
         Action::Propose { name, source } => {
             if vault.check(&db).is_err() {
                 return Reply::Unavailable;
@@ -187,11 +198,11 @@ fn handle(w: Workspace, session: Session, action: Action) -> Reply {
             let Some(proposal) = proposal else {
                 return Reply::Status("unavailable".into());
             };
-            vault.requests.enqueue(
+            vault.requests.submit(
                 &db, &vault, &session, &name, label,
                 "Save this hidden value only if you recognize the source and key. Saving gives the agent no access.",
-                Some(proposal), at,
-            ).map_or(Reply::Unavailable, |state| Reply::Status(state.into()))
+                Some(proposal), true, at,
+            ).map_or(Reply::Unavailable, submitted)
         }
         Action::Status { name } => vault.requests
             .status(&db, &vault, &session, &name, at)
@@ -199,7 +210,27 @@ fn handle(w: Workspace, session: Session, action: Action) -> Reply {
         Action::Exec { names } => vault.requests
             .take(&mut db, &vault, &session, &names, at)
             .map_or(Reply::Denied, Reply::Values),
+        Action::Review { verdict, kind, id, reason } => {
+            let done = vault.requests.review(&mut db, &vault, &session, verdict, &kind, id, reason.as_deref(), at);
+            match done {
+                Ok(done) => {
+                    w.history.notify_changed();
+                    // The decision and its message to the requesting bot are now visible to the delivery loop.
+                    crate::bots::desk::kick();
+                    Reply::Reviewed(serde_json::to_string_pretty(&done).unwrap_or_default())
+                }
+                Err(why) => Reply::Refused(why),
+            }
+        }
     }
+}
+
+/// A request that waits may have put a note before the main bot.
+fn submitted(state: &'static str) -> Reply {
+    if state == "pending" {
+        crate::bots::desk::kick();
+    }
+    Reply::Status(state.into())
 }
 
 pub(super) fn env_name(name: &str) -> bool {
@@ -233,6 +264,8 @@ impl Action {
                     env_name(name) && !names[..index].iter().any(|other| other.eq_ignore_ascii_case(name))
                 })
             }
+            Self::Review { kind, id, reason, .. } => review::is_request_kind(kind) && *id > 0
+                && reason.as_ref().is_none_or(|reason| reason.len() <= REASON_LIMIT),
         }
     }
 }
@@ -279,6 +312,25 @@ fn exchange(action: Action) -> Result<Reply, &'static str> {
     let mut line = Vec::new();
     BufReader::new(stream).take(RESPONSE_LIMIT).read_until(b'\n', &mut line).map_err(|_| UNAVAILABLE)?;
     decode(&line).map_err(|_| UNAVAILABLE)
+}
+
+/// `bot inbox approve|dismiss|escalate` and the same MCP tools, for a Vault request. The road of the other Inbox items
+/// knows its caller by the launch key, which every agent can read in the journal. This one carries the signed session.
+pub(crate) fn decide_request(verdict: review::Verdict, kind: &str, id: i64, reason: Option<&str>) -> Result<String, String> {
+    if env::var_os(SESSION_ENV).is_none_or(|session| session.is_empty()) {
+        return Err(review::NEEDS_SESSION.into());
+    }
+    let action = Action::Review { verdict, kind: kind.into(), id, reason: reason.map(str::to_owned) };
+    if !action.valid() {
+        return Err(format!("Use a positive id and a reason of up to {REASON_LIMIT} bytes."));
+    }
+    match exchange(action)? {
+        Reply::Reviewed(done) => Ok(done),
+        Reply::Refused(why) => Err(why),
+        Reply::InvalidSession => Err(INVALID_SESSION.into()),
+        Reply::Inactive => Err(INACTIVE.into()),
+        _ => Err(UNAVAILABLE.into()),
+    }
 }
 
 fn option(args: &mut impl Iterator<Item = OsString>, expected: &str) -> Result<String, &'static str> {
@@ -453,6 +505,42 @@ mod tests {
         assert!(matches!(dispatch(w, status(token)).await, Reply::Inactive));
         shutdown.send(true).unwrap();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_goes_to_the_main_bot_and_only_its_signed_session_decides() {
+        const SECRET: &str = "synthetic-credential-4f9aQ7zL";
+        let (dir, history) = crate::bots::testing::journal(&["Jarvis", "Research"]);
+        let vault = super::super::Vault::fixture();
+        vault.put_connector(&history, "REPORTS", SECRET.into()).unwrap();
+        let mut w = crate::steer_turn_tests::test_workspace(dir.path().join("unused.sock"), history);
+        w.vault = Some(vault.clone());
+        let session = |bot: &str, id: &str| {
+            vault.requests.authenticate(&vault.bot_session(&format!("launch-{bot}"), bot, Some(id)).unwrap()).unwrap()
+        };
+        let status = || Action::Status { name: "REPORTS".into() };
+        let request = Action::Request { name: "REPORTS".into(), label: "Reports".into(), description: "Read".into() };
+        let before = crate::bots::desk::kick_count();
+        assert!(matches!(handle(w.clone(), session("Research", "research-id"), request), Reply::Status(s) if s == "pending"));
+        assert!(crate::bots::desk::kick_count() > before, "the main bot is woken now");
+        assert!(vault.requests.list(now()).unwrap().is_empty(), "the person is not asked yet");
+
+        let id = vault.inbox("jarvis-id", None, now()).unwrap().0[0]["id"].as_i64().unwrap();
+        let approve = |kind: &str, id: i64| Action::Review {
+            verdict: review::Verdict::Approve, kind: kind.into(), id, reason: Some("needed".into()),
+        };
+        assert!(approve("vault_request", id).valid());
+        assert!(!approve("vault_request", 0).valid() && !approve("email_draft", id).valid());
+        let Reply::Refused(why) = handle(w.clone(), session("Research", "research-id"), approve("vault_request", id)) else {
+            panic!("another bot decided");
+        };
+        assert!(why.contains("403"), "{why}");
+        let Reply::Reviewed(done) = handle(w.clone(), session("Jarvis", "jarvis-id"), approve("vault_request", id)) else {
+            panic!("the main bot could not decide");
+        };
+        assert!(done.contains("REPORTS") && !done.contains(SECRET), "{done}");
+        assert!(matches!(handle(w.clone(), session("Research", "research-id"), status()), Reply::Status(s) if s == "approved"));
+        assert!(matches!(handle(w, session("Jarvis", "jarvis-id"), status()), Reply::Status(s) if s == "unavailable"));
     }
 
     #[test]
