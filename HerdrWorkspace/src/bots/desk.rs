@@ -3503,7 +3503,50 @@ fn effective_template_mismatch(
     Some(expected)
 }
 
-/// Retires `agent` if its template differs from `bot`'s effective configured template, the
+/// Whether `agent` runs in another backend than the one `bot` is set to now, as after a rollback from the session holder
+/// to Core. A bot that may fall back to Core runs there on purpose after a failed start in the holder, so only one that
+/// is pinned to the holder leaves Core.
+fn left_backend(db: &rusqlite::Connection, bot: &Bot, agent: &Terminal) -> bool {
+    use crate::sessions::SessionBackendKind;
+    crate::sessions::effective_session_backend(db, Some(&bot.id)).is_ok_and(|chosen| match chosen.session_backend {
+        SessionBackendKind::Core => agent.is_holder(),
+        SessionBackendKind::Holder => chosen.strict && !agent.is_holder(),
+    })
+}
+
+/// Ends the session of a `left_backend` bot with a hand-over note, once it is strictly idle and the bot's settings can
+/// start the next one. Returns `true` if it was ended.
+async fn leave_backend_when_idle(w: &Workspace, core_id: &str, bot: &Bot, agent: &Terminal) -> bool {
+    if agent.status.as_ref().is_some_and(|status| {
+        matches!(status.state.as_str(), "working" | "running" | "blocked" | "error")
+    }) {
+        return false;
+    }
+    let Ok(templates) = w.templates().await else { return false };
+    let catalog = crate::runtimes::Catalog::load(w.history.file());
+    let due = |bot: &Bot, live: &Terminal| {
+        w.history.db().is_ok_and(|db| {
+            let next = super::quota_fallback::launch_as(&db, bot).template;
+            left_backend(&db, bot, live)
+                && configured_template(&next, &templates, &catalog).is_some_and(|next| {
+                    matches!(
+                        crate::dispatch::structured::launch_route(&db, Some(&bot.id), catalog.model_target(next).as_ref(), &next.command),
+                        Ok(Ok(_))
+                    )
+                })
+        })
+    };
+    if !due(bot, agent) {
+        return false;
+    }
+    let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
+    let Ok((bot, live)) = still_idle(w, core_id, &bot.id, agent).await else {
+        return false;
+    };
+    due(&bot, &live) && end_with_handoff(w, core_id, &bot, &live).await.is_ok()
+}
+
+/// Retires `agent` if its template or its backend differs from `bot`'s effective configured one, the
 /// replacement template is usable in Core, and `agent` is strictly idle (no active turn,
 /// helpers, approvals, or pending deliveries). Returns `true` if the terminal was ended.
 async fn rotate_idle_if_template_mismatched(
@@ -3514,6 +3557,9 @@ async fn rotate_idle_if_template_mismatched(
 ) -> bool {
     if agent.require_live().is_err() {
         return false;
+    }
+    if w.history.db().is_ok_and(|db| left_backend(&db, bot, agent)) {
+        return leave_backend_when_idle(w, core_id, bot, agent).await;
     }
     let Some(expected) = w
         .history
@@ -3564,6 +3610,7 @@ async fn rotate_idle_if_template_mismatched(
 
 const SESSION_BUSY: &str = "it or one of its helpers works, or a message or a decision waits. Try again when it is idle.";
 const SESSION_CHANGED: &str = "its session changed or could not be read. Try again.";
+const NOT_ENDED: &str = "the session could not be ended. Check it before you try again.";
 const SESSION_DIALOG: &str = "a window or prompt is open in its terminal, or its screen could not be read. A person has to look at it.";
 
 /// Whether nothing waits for an answer on the session's screen. Only a message box that is positively seen
@@ -3630,6 +3677,32 @@ async fn end_replaced(w: &Workspace, bot: &Bot, live: &Terminal) -> Result<(), c
     Ok(())
 }
 
+/// `end_replaced`, with a note of the recent exchanges for the next session. After an error the session may still run,
+/// and the note is gone again.
+async fn end_with_handoff(w: &Workspace, core_id: &str, bot: &Bot, live: &Terminal) -> Result<(), &'static str> {
+    let launch = live.launch_key().unwrap_or_default().to_owned();
+    let saved = super::write(&w.history, |ctx| super::rotation::save_handoff(ctx, core_id, live, &launch, bot))
+        .map_err(|_| STORAGE)?;
+    if end_replaced(w, bot, live).await.is_err() {
+        // An end without an answer can still have worked. Then the next session needs the hand-off.
+        let gone = match w.refresh_agent(live).await {
+            Ok(current) => current.require_live().is_err(),
+            Err(crate::core::Failure::Missing) => true,
+            // Core's word for a terminal it no longer has.
+            Err(crate::core::Failure::Rejected(kind, _)) => kind == "not_found",
+            Err(_) => false,
+        };
+        if !gone {
+            if saved {
+                let _ = super::write(&w.history, |ctx| super::rotation::drop_handoff(ctx, &launch));
+            }
+            return Err(NOT_ENDED);
+        }
+        session_replaced(w, bot, live);
+    }
+    Ok(())
+}
+
 fn session_replaced(w: &Workspace, bot: &Bot, ended: &Terminal) {
     if let Some(key) = ended.launch_key() {
         w.drafts.clear_steps(key);
@@ -3673,26 +3746,9 @@ async fn renew_session(w: &Workspace, core_id: &str, key: &str, target: &str) ->
         return Err(refused("a message is on its way to it, or its terminal is in use."));
     };
     let (bot, live) = still_idle(w, core_id, &bot.id, agent).await.map_err(refused)?;
-    let launch = live.launch_key().unwrap_or_default().to_owned();
-    let saved = super::write(&w.history, |ctx| super::rotation::save_handoff(ctx, core_id, &live, &launch, &bot))
-        .map_err(|_| STORAGE)?;
-    if end_replaced(w, &bot, &live).await.is_err() {
-        // An end without an answer can still have worked. Then the next session needs the hand-off.
-        let gone = match w.refresh_agent(&live).await {
-            Ok(current) => current.require_live().is_err(),
-            Err(crate::core::Failure::Missing) => true,
-            // Core's word for a terminal it no longer has.
-            Err(crate::core::Failure::Rejected(kind, _)) => kind == "not_found",
-            Err(_) => false,
-        };
-        if !gone {
-            if saved {
-                let _ = super::write(&w.history, |ctx| super::rotation::drop_handoff(ctx, &launch));
-            }
-            return Err(refused("the session could not be ended. Check it before you try again."));
-        }
-        session_replaced(w, &bot, &live);
-    }
+    end_with_handoff(w, core_id, &bot, &live)
+        .await
+        .map_err(|why| if why == STORAGE { STORAGE.to_owned() } else { refused(why) })?;
     Ok(format!("The idle session of {name} was ended. Its next message starts a new one with its saved settings."))
 }
 
@@ -3701,7 +3757,8 @@ async fn renew_session(w: &Workspace, core_id: &str, key: &str, target: &str) ->
 /// 2. Ends idle live terminals whose template differs from the bot's effective configured
 ///    template (never killing an actively working turn mid-flight), so the bot respawns on
 ///    its new template/account immediately.
-/// 3. Clears retired-Gemini carry-over marks once the bot's fresh Antigravity agent has a task.
+/// 3. Ends idle sessions that run in another backend than the one their bot is set to now, with a hand-over note.
+/// 4. Clears retired-Gemini carry-over marks once the bot's fresh Antigravity agent has a task.
 async fn retired_gemini(w: &Workspace, core_id: &str, agents: &[Terminal]) {
     let live = |agent: &&Terminal| agent.require_live().is_ok();
     let idle = |agent: &Terminal| {
@@ -3727,7 +3784,7 @@ async fn retired_gemini(w: &Workspace, core_id: &str, agents: &[Terminal]) {
                 }
                 if !retired
                     && idle(agent)
-                    && effective_template_mismatch(&db, &bot, agent).is_some()
+                    && (effective_template_mismatch(&db, &bot, agent).is_some() || left_backend(&db, &bot, agent))
                 {
                     mismatched.push((agent, bot));
                 }
@@ -5977,6 +6034,9 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     };
     // Only what the holder lists as exited counts, so a holder that did not answer frees nothing.
     let _ = crate::dispatch::structured::clear_exited(&w.history, &agents);
+    if holder_listed {
+        let _ = crate::dispatch::structured::clear_forgotten(&w.history, &agents, snapshot_at);
+    }
     // Nothing runs in Core: the next looks need no answer from it.
     if holder_listed && let Some(row) = newest_row {
         crate::core_rest::note(&w.history, &hello, &agents, row, at);
