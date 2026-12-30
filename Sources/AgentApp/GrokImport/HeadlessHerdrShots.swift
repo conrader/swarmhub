@@ -68,12 +68,12 @@ import SwiftUI
                 setup(.failed(WizardCopy.portBusy(HerdrServer.defaultPort))), none, reading, rows]
     }
 
-    /// "Your AIs" for `offer`: Claude signed in (or signed out), Codex signed out, Gemini CLI to install and
+    /// "Your AIs" for `offer`: Claude signed in (or signed out), Codex signed out, Antigravity CLI to install and
     /// OpenCode that the server cannot install. Made up.
     static func aiRows(signedIn: Bool = true) -> [HerdrAIRow] {
         [HerdrAIRow(id: "claude", name: "Claude Code", template: "starter-one", state: signedIn ? .signedIn : .signedOut(canSignIn: true)),
          HerdrAIRow(id: "codex", name: "Codex", template: "starter-two", state: .signedOut(canSignIn: true)),
-         HerdrAIRow(id: "gemini", name: "Gemini CLI", state: .notInstalled(canInstall: true, how: "")),
+         HerdrAIRow(id: "gemini", name: "Antigravity CLI", state: .notInstalled(canInstall: true, how: "")),
          HerdrAIRow(id: "opencode", name: "OpenCode", state: .notInstalled(canInstall: false, how: "Install OpenCode 2.3 or later on this computer from opencode.ai, then connect your provider in it."))]
     }
 
@@ -232,7 +232,7 @@ import SwiftUI
 
         store.saveHerdrServer(store.herdrServers[0], token: nil); store.saveHerdrServer(server, token: nil)
         let jarvis = Bot(name: "Jarvis", title: "Chief of staff", persona: "You run the team.", backend: .herdr); jarvis.canManageBots = true
-        let infra = Bot(name: "Infra", title: "Servers and backups", backend: .herdr)
+        let infra = Bot(name: "Patch", title: "Servers and backups", backend: .herdr)
         store.bots = [jarvis, infra]; store.setHerdrServer(server.id, for: jarvis)
         // Jarvis introduced itself long ago; the offer to do so has its own shot below.
         store.defaults.set(AppStore.introStarted, forKey: AppStore.herdrIntroKey(jarvis.id))
@@ -261,15 +261,20 @@ import SwiftUI
         write(other[4], await png(AnyView(HerdrBotRequestCard(manager: jarvis).frame(width: card.width, height: card.height).background(AppColor.chat)), store, card))
 
         // Helpers as the server would list them: one working, one answered, one stopped at a prompt. The model is whatever the server said.
-        let helpers = [HerdrClient.Helper(address: "t43", createdMs: 3, name: "tests", model: "server-model-b", modelLabel: "Server model B", difficulty: "medium", task: "Add tests for the CSV importer's quoted fields and make them pass.", state: "live", status: .init(state: "working"), answered: false),
+        let helpers = [HerdrClient.Helper(address: "t43", createdMs: UInt64((Date.now.timeIntervalSince1970 - 252) * 1000), name: "tests", model: "server-model-b", modelLabel: "Server model B", difficulty: "medium", task: "Add tests for the CSV importer's quoted fields and make them pass.", state: "live", status: .init(state: "working"), answered: false),
                        HerdrClient.Helper(address: "t42", createdMs: 2, name: "rename", model: "server-model-a", modelLabel: "Server model A", difficulty: "easy", task: "Rename `fetchAll` to `loadAll` everywhere in Sources/.", state: "live", status: .init(state: "done"), answered: true,
                                           reply: .init(id: 9, text: "Renamed 14 call sites in 6 files; the build passes.")),
                        HerdrClient.Helper(address: "t41", createdMs: 1, name: "design", model: "server-model-c", modelLabel: "Server model C", difficulty: "hard", task: "Propose how the importer should report partial failures.", state: "live", status: .init(state: "blocked"), answered: false)]
         store.herdrHelpers[jarvis.id] = HerdrClient.Helpers(core: "core", parent: .init(address: "t40", createdMs: 0), limit: 3, stopAfterSeconds: 60, helpers: helpers)
-        store.bots = [jarvis, Bot(name: "Research", title: "Sources and links", backend: .herdr), infra]
+        store.bots = [jarvis, Bot(name: "Legal", title: "Contracts", backend: .herdr), infra]
         for bot in store.bots { store.herdrHelperReads[bot.id] = .polled }
-        let sidebar = NSSize(width: SidebarMetrics.width.ideal, height: 460)
+        // A script that Jarvis left running has a row of its own under the helpers, without a face.
+        let script = HerdrClient.BackgroundCommand(id: "b1", command: "ssh web-1 python3 scripts/import_catalog.py --watch", startedMs: Int64((Date.now.timeIntervalSince1970 - 754) * 1000), summary: "Running a python3 script on web-1")
+        let resting = HerdrClient.Agent(address: "t40", name: "jarvis", state: "live", createdMs: 1, template: "starter-one", status: .init(state: "idle"), backgroundCommands: [script])
+        store.herdrAgentPresence[jarvis.id] = HerdrAgentPresence(server: store.herdrServer(for: jarvis), agent: resting, program: "Claude Code")
+        let sidebar = NSSize(width: SidebarMetrics.width.ideal, height: 520)
         write(other[5], await png(AnyView(SidebarView(selection: .constant(jarvis)).frame(width: sidebar.width, height: sidebar.height)), store, sidebar))
+        store.herdrAgentPresence[jarvis.id] = nil
         store.selectedBot = jarvis; store.infoTab = .overview
         write(other[6], await png(AnyView(InfoPanel(bot: jarvis)), store, NSSize(width: 360, height: 1_040)))
         let log = HerdrClient.HelperLog(tools: [.init(seq: 1, tool: "Grep", detail: "fetchAll", finished: true, failed: false), .init(seq: 2, tool: "Edit", detail: "Sources/Importer/CSVReader.swift", finished: true, failed: false),
@@ -291,7 +296,7 @@ import SwiftUI
 
         // A bot asks the main bot for a bot. Jarvis created one on its own decision (Remove, Keep) and left another to the person.
         // The Overview renders in separate processes for light and dark. Its avatar derives from this ID.
-        let boppy = Bot(id: UUID(uuidString: "00000000-0000-4000-8000-000000000016")!, name: "Boppy", title: "Product",
+        let boppy = Bot(id: UUID(uuidString: "00000000-0000-4000-8000-000000000016")!, name: "Scout", title: "Product",
                         persona: "You look after the product.", backend: .herdr)
         let legal = Bot(name: "Legal", title: "Created by Jarvis", persona: "You review the contracts people send to the company and say what to change.", backend: .herdr)
         store.bots = [jarvis, boppy, legal, infra]

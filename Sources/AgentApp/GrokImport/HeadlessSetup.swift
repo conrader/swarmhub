@@ -47,6 +47,9 @@ import SwiftUI
         if only.map({ $0.hasPrefix("polish") }) ?? true {
             await HeadlessPolishShots.render(write: wanted) { view, shotStore, size in await png(view, store: shotStore, updater: updater, size: size) }
         }
+        if only.map({ $0.hasPrefix("readme") }) ?? true {
+            await HeadlessPolishShots.renderReadme(write: wanted) { view, shotStore, size in await png(view, store: shotStore, updater: updater, size: size) }
+        }
         if only != nil { output("Rendered setup to \(directory.path); \(failures) failed"); return failures == 0 ? 0 : 1 }
         let empty = SetupPreview.makeStore(); empty.isSetupPreview = false
         write("empty-state", await png(SetupEmptyState().frame(width: settingsSize.width, height: settingsSize.height).background(AppColor.chat), store: empty, updater: updater, size: settingsSize))
