@@ -1,0 +1,185 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="680" viewBox="0 0 1200 680" fill="none" role="img" aria-labelledby="title description">
+<title id="title">The SwarmHub window</title>
+<desc id="description">Jarvis stands over the list of bots. Under it are the helpers tests on Opus and design on Gemini, both working, rename, which has answered, and a python3 script that runs on web-1. The chat shows the plan with two of four steps done, and the terminal of tests is open beside it.</desc>
+<style>.ring{transform-box:fill-box;transform-origin:center}@media (prefers-reduced-motion:no-preference){.ring{animation:turn 7s linear infinite}}@keyframes turn{to{transform:rotate(360deg)}}</style>
+<defs>
+<clipPath id="w">
+<rect width="1180" height="660" rx="14"/>
+</clipPath>
+</defs>
+<g transform="translate(10 10)">
+<g clip-path="url(#w)">
+<rect x="0" y="0" width="272" height="660" rx="0" fill="#F3F3F1"/>
+<circle cx="20" cy="20" r="5.5" fill="#FF5F57"/>
+<circle cx="38" cy="20" r="5.5" fill="#FEBC2E"/>
+<circle cx="56" cy="20" r="5.5" fill="#28C840"/>
+<rect x="10" y="38" width="252" height="112" rx="9" fill="#E6E6E2"/>
+<g transform="translate(136 76) scale(0.56)" fill="#1084FE">
+<path d="M0-48C36-48 48-36 48 0S36 48 0 48-48 36-48 0-36-48 0-48Z"/>
+<g fill="#fff">
+<rect x="-17" y="-13" width="11" height="26" rx="5.5"/>
+<rect x="8" y="-13" width="11" height="26" rx="5.5"/>
+</g>
+</g>
+<text x="131" y="124" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1B1B1A" text-anchor="middle">Jarvis</text>
+<text x="158" y="124" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#6B6B65">★</text>
+<text x="136" y="141" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#5D5D58" text-anchor="middle">Its helpers are working</text>
+<path d="M24 158V324" stroke="#E4E4E0"/>
+<g transform="translate(46 170) scale(0.17)" fill="#1084FE">
+<path d="M0-48C36-48 48-36 48 0S36 48 0 48-48 36-48 0-36-48 0-48Z"/>
+<g fill="#fff">
+<rect x="-17" y="-13" width="11" height="26" rx="5.5"/>
+<rect x="8" y="-13" width="11" height="26" rx="5.5"/>
+</g>
+</g>
+<text x="64" y="174" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1B1B1A">tests</text>
+<text x="64" y="190" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5D5D58">Working · Opus</text>
+<text x="234" y="174" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#6B6B65" text-anchor="end">4m 12s</text>
+<g stroke="#6B6B65" stroke-width="1.1" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<rect x="243" y="165" width="13" height="10" rx="2"/>
+<path d="m246 168 2 2-2 2m3.5 0h3"/>
+</g>
+<circle class="ring" cx="46" cy="170" r="12" fill="none" stroke="#0A6CDB" stroke-width="1.7" stroke-linecap="round" pathLength="120" stroke-dasharray="0.1 9.9"/>
+<g transform="translate(46 212) scale(0.17)" fill="#1084FE">
+<path d="M0-48C36-48 48-36 48 0S36 48 0 48-48 36-48 0-36-48 0-48Z"/>
+<g fill="#fff">
+<rect x="-17" y="-13" width="11" height="26" rx="5.5"/>
+<rect x="8" y="-13" width="11" height="26" rx="5.5"/>
+</g>
+</g>
+<text x="64" y="216" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1B1B1A">design</text>
+<text x="64" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5D5D58">Working · Gemini</text>
+<text x="234" y="216" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#6B6B65" text-anchor="end">1m 38s</text>
+<g stroke="#6B6B65" stroke-width="1.1" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<rect x="243" y="207" width="13" height="10" rx="2"/>
+<path d="m246 210 2 2-2 2m3.5 0h3"/>
+</g>
+<circle class="ring" cx="46" cy="212" r="12" fill="none" stroke="#0A6CDB" stroke-width="1.7" stroke-linecap="round" pathLength="120" stroke-dasharray="0.1 9.9"/>
+<g transform="translate(46 254) scale(0.17)" fill="#1084FE">
+<path d="M0-48C36-48 48-36 48 0S36 48 0 48-48 36-48 0-36-48 0-48Z"/>
+<g fill="#fff">
+<rect x="-17" y="-13" width="11" height="26" rx="5.5"/>
+<rect x="8" y="-13" width="11" height="26" rx="5.5"/>
+</g>
+</g>
+<text x="64" y="258" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1B1B1A">rename</text>
+<text x="64" y="274" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5D5D58">Answered · Sonnet</text>
+<text x="234" y="258" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#6B6B65" text-anchor="end">3m 0s</text>
+<g stroke="#6B6B65" stroke-width="1.1" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<rect x="243" y="249" width="13" height="10" rx="2"/>
+<path d="m246 252 2 2-2 2m3.5 0h3"/>
+</g>
+<circle cx="53" cy="261" r="5" fill="#0B7F47"/>
+<path d="M50.75 261l1.75 1.9 3.0-3.75" stroke="#F3F3F1" stroke-width="1.4000000000000001" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+<circle class="ring" cx="46" cy="298" r="5.5" fill="none" stroke="#0A6CDB" stroke-width="1.6" stroke-linecap="round" pathLength="120" stroke-dasharray="0.1 9.9"/>
+<text x="64" y="302" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5D5D58">Running a python3</text>
+<text x="64" y="316" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5D5D58">script on web-1</text>
+<text x="256" y="302" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#6B6B65" text-anchor="end">12m 34s</text>
+<text x="19" y="350" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#6B6B65">Working</text>
+<g transform="translate(33 380) scale(0.28)" fill="#00C972">
+<path d="M0-40 35-20V20L0 40-35 20V-20Z" stroke-width="16" stroke-linejoin="round" stroke="#00C972"/>
+<g fill="#fff">
+<rect x="-17" y="-13" width="11" height="26" rx="5.5"/>
+<rect x="8" y="-13" width="11" height="26" rx="5.5"/>
+</g>
+</g>
+<text x="57" y="377" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#1B1B1A">Patch</text>
+<text x="57" y="393" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#5D5D58">Shipping the importer fix</text>
+<text x="253" y="377" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#6B6B65" text-anchor="end">2 min</text>
+<text x="19" y="428" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#6B6B65">Finished</text>
+<g transform="translate(33 458) scale(0.28)" fill="#FF6700">
+<path d="M-24 38a25 25 0 0 1-8-49A34 34 0 0 1 32-15a27 27 0 0 1-4 53Z"/>
+<g fill="#fff">
+<rect x="-17" y="-13" width="11" height="26" rx="5.5"/>
+<rect x="8" y="-13" width="11" height="26" rx="5.5"/>
+</g>
+</g>
+<text x="57" y="455" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#1B1B1A">Scout</text>
+<text x="57" y="471" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#5D5D58">RFC 4180, with quoted breaks</text>
+<text x="253" y="455" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#6B6B65" text-anchor="end">1h</text>
+<text x="19" y="506" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#6B6B65">Resting</text>
+<g transform="translate(33 536) scale(0.28)" fill="#9159FE">
+<path d="M0-50C14-28 40-10 40 12a40 38 0 0 1-80 0C-40-10-14-28 0-50Z"/>
+<g fill="#fff">
+<rect x="-17" y="-13" width="11" height="26" rx="5.5"/>
+<rect x="8" y="-13" width="11" height="26" rx="5.5"/>
+</g>
+</g>
+<text x="57" y="533" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#1B1B1A">Legal</text>
+<text x="57" y="549" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#5D5D58">Two clauses need a change</text>
+<text x="253" y="533" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#6B6B65" text-anchor="end">2h</text>
+<rect x="272" y="0" width="588" height="660" rx="0" fill="#FFFFFF"/>
+<path d="M272 0V660M860 0V660M272 54H1180" stroke="#E4E4E0"/>
+<g transform="translate(300 27) scale(0.26)" fill="#1084FE">
+<path d="M0-48C36-48 48-36 48 0S36 48 0 48-48 36-48 0-36-48 0-48Z"/>
+<g fill="#fff">
+<rect x="-17" y="-13" width="11" height="26" rx="5.5"/>
+<rect x="8" y="-13" width="11" height="26" rx="5.5"/>
+</g>
+</g>
+<text x="322" y="32" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#1B1B1A">Jarvis</text>
+<rect x="500" y="78" width="336" height="58" rx="16" fill="#DCEBFF"/>
+<text x="518" y="103" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400" fill="#12304F">Get the importer ready for Friday: tests,</text>
+<text x="518" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400" fill="#12304F">the rename, and a plan for failures.</text>
+<text x="296" y="172" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#1B1B1A">Split three ways, each in its own Git worktree:</text>
+<circle cx="304" cy="201" r="2" fill="#5D5D58"/>
+<text x="316" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#1B1B1A">tests</text>
+<text x="372" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#1B1B1A">covers the quoted fields</text>
+<circle cx="304" cy="225" r="2" fill="#5D5D58"/>
+<text x="316" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#1B1B1A">rename</text>
+<text x="372" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#1B1B1A">moves fetchAll to loadAll</text>
+<circle cx="304" cy="249" r="2" fill="#5D5D58"/>
+<text x="316" y="254" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#1B1B1A">design</text>
+<text x="372" y="254" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#1B1B1A">proposes how to report failures</text>
+<text x="296" y="288" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#1B1B1A">rename is done: 14 call sites in 6 files, and the</text>
+<text x="296" y="312" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#1B1B1A">build passes. I review the other two before main.</text>
+<rect x="296" y="440" width="540" height="116" rx="12" fill="#FFFFFF" stroke="#E4E4E0"/>
+<circle cx="318" cy="462" r="7" fill="#0B7F47"/>
+<path d="M314.85 462l2.4499999999999997 2.66 4.2-5.25" stroke="#FFFFFF" stroke-width="1.9600000000000002" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+<text x="336" y="466.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#5D5D58">Give each helper its own worktree</text>
+<circle cx="318" cy="486" r="7" fill="#0B7F47"/>
+<path d="M314.85 486l2.4499999999999997 2.66 4.2-5.25" stroke="#FFFFFF" stroke-width="1.9600000000000002" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+<text x="336" y="490.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#5D5D58">Review the rename</text>
+<circle class="ring" cx="318" cy="510" r="6.5" fill="none" stroke="#0A6CDB" stroke-width="1.8" stroke-linecap="round" pathLength="120" stroke-dasharray="0.1 9.9"/>
+<text x="336" y="514.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1B1B1A">Wait for tests and design</text>
+<circle cx="318" cy="534" r="6.5" fill="none" stroke="#6B6B65" stroke-width="1.4"/>
+<text x="336" y="538.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#5D5D58">Merge to main</text>
+<g transform="translate(320 581) scale(0.28)" fill="#1084FE">
+<path d="M0-48C36-48 48-36 48 0S36 48 0 48-48 36-48 0-36-48 0-48Z"/>
+<g fill="#fff">
+<rect x="-17" y="-13" width="11" height="26" rx="5.5"/>
+<rect x="8" y="-13" width="11" height="26" rx="5.5"/>
+</g>
+</g>
+<text x="342" y="585" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#5D5D58">Its helpers are working</text>
+<rect x="296" y="596" width="540" height="48" rx="14" fill="#FFFFFF" stroke="#E4E4E0"/>
+<text x="314" y="625" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#6B6B65">Message Jarvis</text>
+<circle cx="811" cy="620" r="13" fill="#0A6CDB"/>
+<path d="M811 626v-11m-4.5 4.5 4.5-4.5 4.5 4.5" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+<rect x="860" y="0" width="320" height="660" rx="0" fill="#F9F9F7"/>
+<path d="M860 0V660M860 54H1180" stroke="#E4E4E0"/>
+<g stroke="#5D5D58" stroke-width="1.1" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<rect x="880" y="22" width="13" height="10" rx="2"/>
+<path d="m883 25 2 2-2 2m3.5 0h3"/>
+</g>
+<text x="902" y="32" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1B1B1A">tests</text>
+<text x="1160" y="32" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#6B6B65" text-anchor="end">Terminal</text>
+<rect x="876" y="70" width="288" height="270" rx="10" fill="#F1F1EE" stroke="#E4E4E0"/>
+<text xml:space="preserve" x="892" y="98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#1B1B1A">● Edit CSVReaderTests.swift</text>
+<text xml:space="preserve" x="892" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#0B7F47">  + quotedLineBreak()</text>
+<text xml:space="preserve" x="892" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#0B7F47">  + escapedQuote()</text>
+<text xml:space="preserve" x="892" y="186" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#1B1B1A">● Bash swift test</text>
+<text xml:space="preserve" x="892" y="208" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#5D5D58">  --filter CSVReaderTests</text>
+<text xml:space="preserve" x="892" y="230" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#0B7F47">  ✓ quotedLineBreak</text>
+<text xml:space="preserve" x="892" y="252" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#0B7F47">  ✓ escapedQuote</text>
+<text xml:space="preserve" x="892" y="274" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#5D5D58">  … emptyLastField</text>
+<text xml:space="preserve" x="892" y="318" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#0A6CDB">✻ Working… 4m 12s</text>
+<text x="876" y="376" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#6B6B65">Task</text>
+<text x="876" y="398" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#1B1B1A">Cover the CSV importer&#x27;s quoted</text>
+<text x="876" y="417" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#1B1B1A">fields and make the tests pass.</text>
+<text x="876" y="454" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#6B6B65">Runs on</text>
+<text x="876" y="476" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#1B1B1A">Opus · its own Git worktree</text>
+</g>
+<rect x=".5" y=".5" width="1179" height="659" rx="13.5" stroke="#E4E4E0"/>
+</g>
+</svg>

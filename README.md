@@ -17,7 +17,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 <br>
 
-<img src="docs/readme/social-preview.png" alt="Jarvis creates a Legal bot and proposes a Payments bot in SwarmHub. The Homebrew install command appears beside the chat." width="880">
+<img src="docs/readme/social-preview.png" alt="SwarmHub: your coding agents, as a team of bots. Jarvis has the helpers tests on Opus, design on Gemini and rename under it, and a script that runs on web-1. The Homebrew install command stands beside the window." width="880">
 
 </div>
 
@@ -25,10 +25,18 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ## At a Glance (`v0.8.275`)
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/workspace-preview-dark.svg">
+    <img src="docs/readme/workspace-preview-light.svg" alt="Drawing of the SwarmHub window. Under Jarvis, two helpers work, one has answered, and a python3 script runs on web-1. The chat shows a plan with two of four steps done. The terminal of a helper is open on the right." width="1000">
+  </picture>
+</p>
+
 | Pillar | What's built in |
 | --- | --- |
 | **Browser Box & Chrome on this Mac** | Give one designated **Browser bot** (`🌐`) a private containerized Chrome with low-latency **TigerVNC live view** & floating **pop-out window**, gliding bot cursor + live step narration (`browser_narrate`), blind saved-password autofill (`browser_fill_saved_login`, origin- and password-field-locked), per-bot `/files` volume & workspace uploads, instant **Take over**, Openbox WM + MCP tools for native Chrome UI popups, and automatic foreground-tab activation. Or pair **Chrome on this Mac** (125+) scoped strictly to a `SwarmHub · <bot>` tab group. |
 | **Multi-Runtime Agent Teams** | Run **Claude Code**, **Codex** (Sol / Terra), **Antigravity CLI (beta)**, and **OpenCode** (OpenRouter, DeepSeek, Qwen, …) on this Mac or a remote macOS/Linux SSH server. One **Main bot (`★`)** creates specialist bots; switch models mid-thread without losing context, share **About you** context, and export/import Team Packs without secrets. |
+| **A Sidebar That Shows the Work** | Bots are sorted by who needs you: **Needs you**, **Working**, **Finished**, **Resting**, and **Sleeping**. Helpers stand under their bot with its face, a dotted ring that turns while they work, a live timer, and their state and model (`Working · Opus`, `Working · Gemini`). One click opens a helper's **terminal**. Scripts a bot left running have a row of their own. Above the message box the bot says what it does: its plan's current step, **Its helpers are working**, or **Waking up…**. |
 | **Parallel Worktree Helpers & Cross-AI Review** | Offload long tasks to up to **6 concurrent helpers**, each in its own isolated Git worktree (`--worktree`, 2-hour timeout for hard tasks). Before merging to `main`, dispatch a prompt-free, fail-closed **cross-provider `--review`** helper from a different AI provider with secrets masked first. |
 | **Needs Attention & Autonomy** | Answer single-choice cards (with `Recommended` picks and explicit safe deadlines that never grant consent), multi-select questions, drafts, and email review cards **inline** in Needs Attention. Dismiss, hide until changed, or **Clear All** with Undo. Per-bot **Autonomy** levels: `Asks first`, `Asks when it matters` (**Auto mode** with automatic command reviewer), or `Does not ask`. |
 | **Live Bot Checklists, Fleet Todos & Second Brain** | Bots report structured **live checklists** directly in chat, aggregated in a global **Fleet Todos** view (`GET /api/fleet/todos`) on Mac and iOS. **Project Notes (Second Brain)** lets bots propose reviewed, immutable notes indexed with native SQLite **FTS5 BM25 + `snippet()`** search on read-only WAL snapshots. |
@@ -83,6 +91,14 @@ Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub
 [Everything in 0.8.275](docs/releases/v0.8.275.md)
 <!-- /latest-release -->
 
+### Earlier Highlights (`v0.8.258` – `v0.8.275`)
+- **New look** ([v0.8.258](docs/releases/v0.8.258.md), [v0.8.259](docs/releases/v0.8.259.md)): the whole Mac app redrawn in 12 languages, bots sorted by who needs you, plans as cards with their steps, setup in two steps, and helpers under their bot with its face and a turning ring.
+- **More to see in the sidebar** ([v0.8.260](docs/releases/v0.8.260.md), [v0.8.262](docs/releases/v0.8.262.md)): background scripts in plain words with their running time, a count of working bots and helpers, a Heartbeat per bot, and the same status, checklists and `@` mentions on iPhone.
+- **WhatsApp and payment cards** ([v0.8.263](docs/releases/v0.8.263.md), [v0.8.264](docs/releases/v0.8.264.md)): a WhatsApp number per bot with approved contacts, and cards in the Vault that Browser Box fills only after you approve that one purchase.
+- **Better memory** ([v0.8.265](docs/releases/v0.8.265.md), [v0.8.266](docs/releases/v0.8.266.md), [v0.8.268](docs/releases/v0.8.268.md)): short and cross-language messages are found again, with passcodes and keys kept out.
+- **"Waking up…"** ([v0.8.269](docs/releases/v0.8.269.md)): you see at once that a delivered message is being picked up. **About you** holds 4,000 characters ([v0.8.271](docs/releases/v0.8.271.md)).
+- **Sessions that survive an update** ([v0.8.272](docs/releases/v0.8.272.md) – [v0.8.275](docs/releases/v0.8.275.md)): helpers and code reviews keep running while the server updates; main Claude bots are being prepared for the same.
+
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)
 - **[v0.8.162](docs/releases/v0.8.162.md):** Live bot checklists & global Fleet Todos on Mac and iOS, 5-second Burst-Hold & `reply_to` threading, priority-lane inter-bot outbox with instant Stop-hook wakes, Browser Box native Chrome popups, and FTS5 Second Brain search.
 - **[v0.8.161](docs/releases/v0.8.161.md):** Self-healing Browser Box SSH reconnects with Retry UI, OrbStack & Docker Desktop path detection, prompt-free cross-AI `--review` helpers, 6 concurrent helpers by default, and collapsible `Wakes bot` / `For bot info` inter-bot cards.
@@ -124,14 +140,14 @@ Sending a message while the agent is answering steers the running turn. **Stop**
 
 ## Screens
 
-Rendered by the app (`AgentApp --render-setup`) with sample content — no real server, name, or key appears in them. Browse the full synchronized Dark/Light gallery (including iPhone companion screens) at [swarmhub.org/#screens](https://swarmhub.org/#screens).
+The app draws these itself (`AgentApp --render-setup`) with sample content: no real server, name, or key appears in them. See more at [swarmhub.org/features](https://swarmhub.org/features/).
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/chat-main-bot.png">
-    <img src="docs/screenshots/light/chat-main-bot.png" alt="SwarmHub Mac chat showing a team of specialist bots with inline approval cards." width="820">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/workspace.png">
+    <img src="docs/screenshots/light/workspace.png" alt="The SwarmHub window: Jarvis over the list of bots with three helpers and a background script under it, and its chat." width="880">
   </picture>
-  <br><sub>Main bot chat with specialist bots and inline approval cards.</sub>
+  <br><sub>One window: who works, what runs under each bot, and the chat.</sub>
 </p>
 
 <table>
@@ -139,16 +155,32 @@ Rendered by the app (`AgentApp --render-setup`) with sample content — no real 
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/chat-steps.png">
-        <img src="docs/screenshots/light/chat-steps.png" alt="A chat while the bot works: the line under its name says Working, Running a command, step 2, and the command." width="420">
+        <img src="docs/screenshots/light/chat-steps.png" alt="A bot at work: its plan as a card with two steps done, one running and one to go, and the bot on the message box saying what it does." width="420">
       </picture>
-      <br><sub>Live tool steps and status while a bot works.</sub>
+      <br><sub>The plan as a card, step by step, while the bot works.</sub>
     </td>
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/helper-view.png">
-        <img src="docs/screenshots/light/helper-view.png" alt="A helper, opened read-only: its task, steps, latest reply and terminal." width="420">
+        <img src="docs/screenshots/light/helper-view.png" alt="A helper opened from the sidebar: its steps, its reply and its terminal." width="420">
       </picture>
-      <br><sub>Parallel worktree helper inspector: task, steps, reply, and terminal.</sub>
+      <br><sub>A helper of a bot: steps, reply, and terminal.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/approvals.png">
+        <img src="docs/screenshots/light/approvals.png" alt="An email from Legal that waits for Send, and a card payment in Browser Box that the Vault asks about." width="420">
+      </picture>
+      <br><sub>Emails and Vault requests wait for your decision.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/chat-main-bot.png">
+        <img src="docs/screenshots/light/chat-main-bot.png" alt="The main bot's chat: it split the work between three helpers and reports the first result." width="420">
+      </picture>
+      <br><sub>The main bot splits the work and reports back.</sub>
     </td>
   </tr>
   <tr>
@@ -157,19 +189,19 @@ Rendered by the app (`AgentApp --render-setup`) with sample content — no real 
         <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/projects.png">
         <img src="docs/screenshots/light/projects.png" alt="Settings, Servers, Projects: two project servers as cards, one with two projects, one that cannot log in." width="420">
       </picture>
-      <br><sub>Remote SSH project servers and per-bot folder access.</sub>
+      <br><sub>Project servers over SSH and per-bot folder access.</sub>
     </td>
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/skills-library.png">
-        <img src="docs/screenshots/light/skills-library.png" alt="Skillshare library showing synced skills, agents, MCP servers, plugins, and hooks." width="420">
+        <img src="docs/screenshots/light/skills-library.png" alt="The skill library: skills, agents, MCP servers, plugins and hooks, grouped by what needs a sync." width="420">
       </picture>
-      <br><sub>Server-wide Skillshare library with pre-install security audits.</sub>
+      <br><sub>The server's skill library, with security checks before an install.</sub>
     </td>
   </tr>
 </table>
 
-> **iPhone Companion:** Mirror your Mac sidebar's pins, sections, animated avatars, live checklists, global Fleet Todos, helpers, and Needs Attention approvals over Tailscale. Preview screens at [swarmhub.org/#screens](https://swarmhub.org/#screens).
+> **iPhone Companion:** Mirror your Mac sidebar's pins, sections, animated avatars, live checklists, global Fleet Todos, helpers, and Needs Attention approvals over Tailscale. See it at [swarmhub.org/features](https://swarmhub.org/features/).
 >
 > **Get the app:** it isn't on the App Store or TestFlight yet, so for now you build it from source with Xcode on a Mac: [install steps](Apps/iOS/README.md#install-it-on-your-iphone). Then, in SwarmHub for Mac, choose **Settings → Servers → Enable iPhone access**, and scan the QR code with the iPhone.
 >

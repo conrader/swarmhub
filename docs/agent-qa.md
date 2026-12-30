@@ -54,6 +54,17 @@ JSONL
 
 Replay a run with `"$app" --agent-qa /tmp/swarmhub-replay < /path/to/run/replay.jsonl`. For one finding, pipe the first lines of the replay through its recorded step number. Compare the new state and screenshots to the original. Invalid commands return an error event and count separately from failed checks. Agent-reported suggestions alone leave the exit code at zero.
 
+## README screenshots on mini-m4
+
+The screens in the README and the guide come from the app, with sample content only. On mini-m4, in a logged-in desktop session and from the repository root:
+
+```sh
+SWARMHUB_BUILD_CONFIGURATION=debug ./scripts/build.sh
+./scripts/readme-screenshots.sh "$(cat .build/agentapp-bin-path)/AgentApp"
+```
+
+It renders `--only readme` and `--only herdr`, dark and light, into a temporary folder and copies the README's screens to `docs/screenshots`. Look at each one before you commit it. The drawn pictures (`docs/readme/social-preview`, `workspace-preview-*` and the iPhone banners) come from `python3 scripts/render-readme-art.py --png`, which needs no build.
+
 ## Details inspector screenshots on mini-m4
 
 On mini-m4, use a logged-in desktop session and a checkout containing the 0.8.16 inspector commit. From its repository root, run this block in zsh. It builds the debug executable from that checkout and renders both appearances from the synthetic HeadlessHerdrShots store. Allow the Herdr fixture set to finish in each appearance.

@@ -189,8 +189,12 @@ A bot can hand parts of its work to helpers. In **Details → More → Model**, 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="screenshots/dark/helpers-sidebar.png">
-  <img src="screenshots/light/helpers-sidebar.png" alt="The sidebar: three helpers under the main bot, each with its model and state." width="280">
+  <img src="screenshots/light/helpers-sidebar.png" alt="The sidebar: three helpers under the main bot with their state, model and time, and a script that runs in the background." width="300">
 </picture>
+
+Each helper has its bot's face. A dotted ring turns round it while the helper works, and a small mark shows that it has answered, failed or waits for you. Under the name you read the state and the model, such as **Working · Opus**, and beside it how long it has worked. Click the row to open the helper, or the terminal button to look at its terminal beside the chat. A script that the bot left running has a row with a dotted circle instead of a face.
+
+The bot says **Its helpers are working** while it has nothing to do itself. After you send a message it says **Waking up…** until it begins.
 
 ### Skills
 

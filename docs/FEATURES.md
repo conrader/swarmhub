@@ -76,7 +76,9 @@ The app says **bot** everywhere. The agent program a bot runs on is its **AI** a
 
 - A bot is told how to start helpers unless **Can use helpers** is off in its settings (under **Advanced**).
 - The bot's agent says how hard a task is (easy, medium or hard). The server's helper settings decide which AI and model each difficulty runs on; the agent cannot choose a model.
-- Running helpers show under the bot in the sidebar, each with its model and its state. A helper opens as a read-only view of its task, steps, replies and terminal.
+- Running helpers show under the bot in the sidebar with the bot's face, each with its state, its model and a live timer. A dotted ring turns while a helper works (it stands still with Reduce Motion), and a button opens the helper's terminal beside the chat. A bot that only waits for them says **Its helpers are working**.
+- Scripts a bot left running in the background have a row under its helpers: what they do in plain words, and for how long. They do not make the bot count as working.
+- A helper opens as a read-only view of its task, steps, replies and terminal.
 - **Settings → Servers → Helpers** reads and edits the server's helper settings: what easy, medium and hard tasks run on (or **Not allowed**), how many helpers one bot may run at once, how long a helper stays after its answer, and how long one may go without an answer.
 
 ## Projects on other servers
