@@ -3230,7 +3230,8 @@ fn begun_ms(log: &Transcript, index: u64) -> Option<i64> {
 
 /// The reply that the ACP wrapper saved for the turn of a step begun at `begun_ms`, when `text` is in it, and whether
 /// it has its usage. The wrapper saves everything that a turn said as one reply when the turn ends, so the first one
-/// saved after the step began is that of its turn. A step that began later is a reply of its own.
+/// saved after the step began is that of its turn. A step that began later is a reply of its own. A `text` without any
+/// words is in every reply, so it matches none.
 fn wrapper_reply(
     conn: &rusqlite::Connection,
     launch: &str,
@@ -3238,7 +3239,8 @@ fn wrapper_reply(
     text: &str,
     begun_ms: Option<i64>,
 ) -> rusqlite::Result<Option<(i64, bool)>> {
-    let Some(begun_ms) = begun_ms else { return Ok(None) };
+    let text = bare(text);
+    let Some(begun_ms) = begun_ms.filter(|_| !text.is_empty()) else { return Ok(None) };
     let found: Option<(i64, String, bool)> = conn
         .query_row(
             "SELECT id,text,usage_thread IS NOT NULL FROM journal
@@ -3249,12 +3251,12 @@ fn wrapper_reply(
         )
         .optional()?;
     Ok(found
-        .filter(|(_, saved, _)| bare(saved).contains(&bare(text)))
+        .filter(|(_, saved, _)| bare(saved).contains(&text))
         .map(|(reply, _, counted)| (reply, counted)))
 }
 
 /// The reply that the transcript already gave for the turn of `task`, when it is what `text`, all that the turn said,
-/// ends with. For the ACP wrapper, which would save it a second time.
+/// ends with. For the ACP wrapper, which would save it a second time. A saved reply without any words matches nothing.
 pub(crate) fn transcript_reply(
     conn: &rusqlite::Connection,
     launch: &str,
@@ -3273,7 +3275,12 @@ pub(crate) fn transcript_reply(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(found.filter(|(_, saved)| bare(text).ends_with(&bare(saved))).map(|(reply, _)| reply))
+    Ok(found
+        .filter(|(_, saved)| {
+            let saved = bare(saved);
+            !saved.is_empty() && bare(text).ends_with(&saved)
+        })
+        .map(|(reply, _)| reply))
 }
 
 /// The dispatch whose turn `input` began, when another reply already answered it. `None` when the match is
@@ -3664,8 +3671,12 @@ fn save_final(
             .flatten();
         if task.is_none()
             && !existing
-            && let Some((reply, _)) = wrapper_reply(&tx, launch, &id, &found.text, begun_ms(transcript, found.index))?
+            && let Some((reply, counted)) = wrapper_reply(&tx, launch, &id, &found.text, begun_ms(transcript, found.index))?
         {
+            // A later look can see less of the transcript than the one that told the usage.
+            if counted {
+                return Ok(false);
+            }
             tx.execute(
                 "UPDATE journal SET usage_thread=?2, session_usage=?3 WHERE id=?1",
                 params![reply, id, turn.as_ref().map(|report| json!(report).to_string())],
@@ -5650,6 +5661,23 @@ mod tests {
         tx.commit().unwrap();
     }
 
+    /// `final_line` of a step that used 115 tokens.
+    fn counted_line(text: &str, step: i64, at: i64) -> String {
+        let mut line: Value = serde_json::from_str(&final_line(text, step, at)).unwrap();
+        for (field, tokens) in [("input_tokens", 10), ("cache_read_tokens", 100), ("output_tokens", 5)] {
+            line[field] = json!(tokens);
+        }
+        format!("{line}\n")
+    }
+
+    /// The context size saved with the journal row whose `column` is `key`.
+    fn context_tokens(db: &history::History, column: &str, key: &str) -> Option<i64> {
+        db.db().unwrap().query_row(
+            &format!("SELECT json_extract(session_usage,'$.context_tokens') FROM journal WHERE {column}=?1"),
+            [key], |r| r.get(0),
+        ).unwrap()
+    }
+
     #[test]
     fn a_reply_that_the_acp_wrapper_saved_is_not_saved_again_from_the_transcript_and_gets_its_usage() {
         // The wrapper cuts the line break at the end, and joins all that the turn said.
@@ -5658,24 +5686,63 @@ mod tests {
             mark_user(&db, task);
             let event = format!("agy-acp:{CONVERSATION}:46");
             wrapper_saves(&db, &probe.launch, task, &event, saved);
-            let mut last: Value = serde_json::from_str(&final_line("The build is green.\n", 6, probe.at_ms)).unwrap();
-            for (field, tokens) in [("input_tokens", 10), ("cache_read_tokens", 100), ("output_tokens", 5)] {
-                last[field] = json!(tokens);
-            }
-            fs::write(&file, format!("{}{last}\n", input_line("Audit", 5, probe.at_ms))).unwrap();
+            fs::write(&file, format!("{}{}", input_line("Audit", 5, probe.at_ms),
+                counted_line("The build is green.\n", 6, probe.at_ms))).unwrap();
             for _ in 0..2 {
                 drain_replies(db.file(), &probe.launch, CONVERSATION, &file).unwrap();
             }
             assert_eq!(linked_replies(&db), [(event.clone(), saved.to_owned(), task)]);
             // ACP reports no usage, and the rotation of a full session needs it.
-            let context = |column: &str, key: &str| -> Option<i64> {
-                db.db().unwrap().query_row(
-                    &format!("SELECT json_extract(session_usage,'$.context_tokens') FROM journal WHERE {column}=?1"),
-                    [key], |r| r.get(0),
-                ).unwrap()
-            };
-            assert_eq!(context("event_key", &event), Some(115));
-            assert_eq!(context("launch_key", &probe.launch), Some(115));
+            assert_eq!(context_tokens(&db, "event_key", &event), Some(115));
+            assert_eq!(context_tokens(&db, "launch_key", &probe.launch), Some(115));
+        }
+    }
+
+    #[test]
+    fn a_later_stop_that_sees_no_usage_does_not_wipe_that_of_the_acp_reply() {
+        let (tmp, db, task, probe, file) = dispatch_fixture();
+        mark_user(&db, task);
+        let workspace = tmp.path().join("bot");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+        let event = format!("agy-acp:{CONVERSATION}:46");
+        wrapper_saves(&db, &probe.launch, task, &event, "The build is green.");
+        let input = input_line("Audit", 5, probe.at_ms);
+        fs::write(&file, format!("{input}{}", counted_line("The build is green.\n", 6, probe.at_ms))).unwrap();
+        drain_replies(db.file(), &probe.launch, CONVERSATION, &file).unwrap();
+        assert_eq!(context_tokens(&db, "event_key", &event), Some(115));
+
+        fs::write(&file, format!("{input}{}", final_line("The build is green.\n", 6, probe.at_ms))).unwrap();
+        let hook = json!({"workspacePaths":[workspace],"conversationId":CONVERSATION,"transcriptPath":file,
+            "terminationReason":"model_stop"}).to_string();
+        for _ in 0..2 {
+            capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &hook).unwrap();
+        }
+        assert_eq!(context_tokens(&db, "event_key", &event), Some(115));
+        assert_eq!(context_tokens(&db, "launch_key", &probe.launch), Some(115));
+        assert_eq!(linked_replies(&db), [(event, "The build is green.".to_owned(), task)]);
+    }
+
+    #[test]
+    fn a_reply_without_any_words_matches_no_other_reply() {
+        let (_tmp, db, task, probe, file) = dispatch_fixture();
+        mark_user(&db, task);
+        fs::write(&file, format!("{}{}", input_line("Audit", 5, probe.at_ms),
+            final_line("The build is green.\n", 6, probe.at_ms))).unwrap();
+        drain_replies(db.file(), &probe.launch, CONVERSATION, &file).unwrap();
+        let conn = history::connection(db.file()).unwrap();
+        history::publish_reply_on(&conn, &probe.launch, "Antigravity CLI", "The build is green.",
+            Some(&format!("agy-acp:{CONVERSATION}:46"))).unwrap();
+        let in_wrapper = |text: &str| {
+            wrapper_reply(&conn, &probe.launch, CONVERSATION, text, Some(probe.at_ms)).unwrap()
+        };
+        let in_transcript = || transcript_reply(&conn, &probe.launch, CONVERSATION, task, "The build is green.").unwrap();
+        assert!(in_wrapper("The build is green.\n").is_some());
+        assert!(in_transcript().is_some());
+        for empty in ["", " \n\t ", "[reply-to:5]", "[reply-to:5, 6] \n"] {
+            assert_eq!(in_wrapper(empty), None, "{empty:?}");
+            conn.execute("UPDATE journal SET text=?1 WHERE event_key=?2", params![empty, format!("agy:{CONVERSATION}:6")]).unwrap();
+            assert_eq!(in_transcript(), None, "{empty:?}");
         }
     }
 

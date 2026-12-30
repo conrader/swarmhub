@@ -3513,7 +3513,10 @@ async fn run(
                         };
                         wire.write_frame(p.cancel(seq,session,turn)).await?;
                         cancel=Some((seq,client));
-                        cancel_deadline=(p==Protocol::Acp).then(|| Instant::now()+ACP_CANCEL_WAIT);
+                        if p == Protocol::Acp {
+                            // Another interrupt does not put off the end of a turn that ignores the first one.
+                            cancel_deadline.get_or_insert_with(|| Instant::now() + ACP_CANCEL_WAIT);
+                        }
                     }
                     Some("interrupt") if own.as_ref().is_some_and(|own| f["target"] == *own) && active.is_none() && cancel.is_none()=>{
                         wire.write_frame(p.cancel(seq,session,"")).await?;
@@ -4374,16 +4377,38 @@ mod tests {
         assert_eq!(forgotten(&[], 100), 0);
     }
 
+    /// Sends a message over ACP, and the agent starts on it.
+    async fn start_acp(d: &Direct<'_>, a: &Terminal, frames: &mut Receiver<Value>, replies: &Sender<Value>) {
+        let starts = async {
+            assert_eq!(frames.recv().await.unwrap()["method"], "session/prompt");
+            replies.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root",
+                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working"}}}})).await.unwrap();
+        };
+        tokio::join!(d.submit(a, "first", Some("idle")), starts).0.unwrap();
+        assert!(d.busy(a).unwrap());
+    }
+
+    #[tokio::test]
+    async fn more_interrupts_do_not_put_off_the_end_of_an_acp_turn_that_ignores_its_cancel() {
+        with_writer(Protocol::Acp, async |d, a, mut frames, replies| {
+            start_acp(&d, a, &mut frames, &replies).await;
+            let insists = async {
+                assert_eq!(frames.recv().await.unwrap()["method"], "session/cancel");
+                // `with_writer` gives up when this never ends.
+                while d.busy(a).unwrap() {
+                    let _ = d.interrupt_turn(a).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            };
+            assert!(matches!(tokio::join!(d.interrupt_turn(a), insists).0, Err(Failure::Uncertain)));
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn an_acp_turn_that_ignores_its_cancel_ends_the_session_instead_of_holding_it() {
         with_writer(Protocol::Acp, async |d, a, mut frames, replies| {
-            let starts = async {
-                assert_eq!(frames.recv().await.unwrap()["method"], "session/prompt");
-                replies.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root",
-                    "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working"}}}})).await.unwrap();
-            };
-            tokio::join!(d.submit(a, "first", Some("idle")), starts).0.unwrap();
-            assert!(d.busy(a).unwrap());
+            start_acp(&d, a, &mut frames, &replies).await;
             let ignores = async { assert_eq!(frames.recv().await.unwrap()["method"], "session/cancel") };
             assert!(matches!(tokio::join!(d.interrupt_turn(a), ignores).0, Err(Failure::Uncertain)));
             idle(&d, a).await;
