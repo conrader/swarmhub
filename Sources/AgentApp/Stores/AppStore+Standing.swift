@@ -67,8 +67,10 @@ extension AppStore {
         guard bot.backend == .herdr, !isAnswering(bot) else { return nil }
         let readiness = herdrReadiness[bot.id]
         if let readiness, readiness != .ready { return readiness }
+        // Waking comes before queued, as in `ChatBotStand`.
+        guard !isWakingUp(bot) else { return nil }
         if isDeliveryPending(bot) { return .queued }
-        guard readiness == .ready, herdrPresence(for: bot)?.isActive != true, !isWakingUp(bot) else { return nil }
+        guard readiness == .ready, herdrPresence(for: bot)?.isActive != true else { return nil }
         return .ready
     }
 

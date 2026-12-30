@@ -737,12 +737,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if vault::listen(workspace.clone()).is_err() {
         eprintln!("SwarmHub agent access to the Vault is unavailable.");
     }
+    // Before any new work. It runs on its own thread and keeps what a live session has saved meanwhile.
+    codex_agent::recover_sessions(workspace.history.file());
     let writer_epoch = dispatch::start_reconciling(workspace.history.clone())?;
     let holder_backend = sessions::holder_for(&workspace.history);
     holder_backend.set_writer_epoch(writer_epoch.max(1) as u64);
     // Before the first request: afterwards a row in `typing` may be a delivery of this run.
     bots::desk::recover_outbox(&workspace.history);
-    let holder_recovered = recover_holder(&workspace, HOLDER_WAIT).await;
+    let holder = await_holder(recover_holder(&workspace), HOLDER_WAIT).await;
     if let Err(error) = live_reply::listen(workspace.clone()) {
         eprintln!(
             "SwarmHub live reply previews unavailable; final replies can still be saved: {error}"
@@ -759,79 +761,110 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     browser_box::start_serving(workspace.clone());
     service::keep_core_running();
     workspace.history.watch_changes();
+    start_workers(&workspace);
     let background = workspace.clone();
     let app = workspace_router(workspace);
     println!("SwarmHub · http://127.0.0.1:{port}");
     eprintln!("SwarmHub startup: serving after {} ms", began.elapsed().as_millis());
     update::started();
-    tokio::spawn(start_background(background, holder_recovered));
+    start_slow_workers(&background, holder);
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-/// How long the start waits for the session holder. One that is slower is asked again once the server serves; until
-/// then its sessions are found in the journal.
+/// How long the start waits for the session holder. A slower one is waited for in the background; until it answers, its
+/// sessions are found in the journal.
 const HOLDER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How much longer the reconciling of session metrics waits for it.
+const HOLDER_BACKGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Reads the sessions that outlived the last run. `false` when the holder did not answer within `wait`.
-async fn recover_holder(w: &Workspace, wait: std::time::Duration) -> bool {
+/// Reads the sessions that outlived the last run, once. The task goes on when nobody waits for it any more, so the
+/// holder is never left in the middle of an answer or asked a second time.
+fn recover_holder(w: &Workspace) -> tokio::task::JoinHandle<()> {
     let holder = sessions::holder_for(&w.history);
-    match tokio::time::timeout(wait, holder.recover_startup()).await {
-        Ok(Ok(_)) => true,
-        Ok(Err(error)) => {
+    tokio::spawn(async move {
+        if let Err(error) = holder.recover_startup().await {
             eprintln!("SwarmHub session holder startup recovery warning: {error:?}");
-            true
+        }
+    })
+}
+
+/// Waits for `recovery` and gives it back when it is not over within `wait`.
+async fn await_holder(
+    mut recovery: tokio::task::JoinHandle<()>,
+    wait: std::time::Duration,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let answered = tokio::time::timeout(wait, &mut recovery).await;
+    match answered {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => {
+            eprintln!("SwarmHub session holder startup recovery failed: {error}");
+            None
         }
         Err(_) => {
-            eprintln!(
-                "SwarmHub session holder did not answer within {} s of startup.",
-                wait.as_secs()
-            );
-            false
+            eprintln!("SwarmHub session holder did not answer within {} s.", wait.as_secs());
+            Some(recovery)
         }
     }
 }
 
-/// Everything the server does on its own, apart from answering requests. It starts once the server serves: on a loaded
-/// computer these first rounds wait for the disk, the journal's writer and other programs for longer than an update
-/// may take to start (`update::TRIAL_SECONDS`).
-async fn start_background(w: Workspace, holder_recovered: bool) {
-    if !holder_recovered {
-        recover_holder(&w, std::time::Duration::from_secs(30)).await;
-    }
-    let metrics = w.clone();
-    tokio::spawn(async move {
-        session_metrics::reconcile_startup(&metrics).await;
-    });
-    tokio::spawn(ci_push::deliver(w.history.clone()));
-    tokio::spawn(alerts::deliver(w.history.clone()));
-    // Several of these read or write the journal before they return.
-    if let Err(error) = tokio::task::spawn_blocking(move || start_workers(w)).await {
-        eprintln!("SwarmHub background work did not start completely: {error}");
-    }
-}
-
-fn start_workers(w: Workspace) {
+/// The server's own work, apart from answering requests. Each of these only starts tasks and returns without waiting
+/// for the journal, so they run before the server says that it started: a panic here fails the start.
+fn start_workers(w: &Workspace) {
     // Waiting messages go first.
     bots::start_serving(w.clone());
     helpers::start_serving(w.clone());
     routine_routes::start(w.clone());
-    turn_steps::start(w.clone());
     results::start(w.history.clone());
     page_share::start_cleanup(w.history.clone());
-    codex_agent::recover_sessions(w.history.file());
     antigravity_agent::start_step_polling(w.clone());
     antigravity_agent::start_quota_probe(w.clone());
     codex_agent::start_quota_probe(w.clone());
+    tokio::spawn(ci_push::deliver(w.history.clone()));
+    tokio::spawn(alerts::deliver(w.history.clone()));
     episodic_memory::start_serving(w.history.clone());
     triggers::start_serving(w.clone());
     gmail_integration::start_polling(w.clone());
     warm::start_sweeping(w.clone());
-    whatsapp_bridge::manager_for(&w.history).start_enabled_accounts();
-    telegram_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
-    line_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
-    wechat_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
-    messenger_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
+}
+
+/// The work whose start reads or writes the journal, or waits for the session holder. On a loaded computer that can
+/// take longer than an update may take to start (`update::TRIAL_SECONDS`), so nothing waits for it, and each part
+/// starts on its own: a slow or failed one does not hold up the others.
+fn start_slow_workers(w: &Workspace, holder: Option<tokio::task::JoinHandle<()>>) {
+    let metrics = w.clone();
+    tokio::spawn(async move {
+        if let Some(holder) = holder {
+            await_holder(holder, HOLDER_BACKGROUND_WAIT).await;
+        }
+        session_metrics::reconcile_startup(&metrics).await;
+    });
+    start_slow("turn steps", w, turn_steps::start);
+    start_slow("WhatsApp", w, |w| {
+        whatsapp_bridge::manager_for(&w.history).start_enabled_accounts();
+    });
+    start_slow("Telegram", w, |w| {
+        telegram_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
+    });
+    start_slow("LINE", w, |w| {
+        line_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
+    });
+    start_slow("WeChat", w, |w| {
+        wechat_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
+    });
+    start_slow("Messenger", w, |w| {
+        messenger_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
+    });
+}
+
+/// Runs `start` where it may block, and says which part is missing when it panics.
+fn start_slow(name: &'static str, w: &Workspace, start: impl FnOnce(Workspace) + Send + 'static) {
+    let w = w.clone();
+    tokio::spawn(async move {
+        if let Err(error) = tokio::task::spawn_blocking(move || start(w)).await {
+            eprintln!("SwarmHub ERROR: {name} did not start and stays off until the next restart: {error}");
+        }
+    });
 }
 
 fn workspace_router(workspace: Workspace) -> Router {

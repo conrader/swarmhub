@@ -279,6 +279,10 @@ import Testing
         user.workspaceStatus = nil
         user.metadata = [TurnWaitCopy.key: "waiting"]
         #expect(store.isDeliveryPending(bot))
+        #expect(store.headerReadiness(for: bot) == .queued)
+        // Already delivered while the wait mark is still there: waking comes first, as on the message box.
+        user.metadata[HerdrMessageDelivery.key] = HerdrMessageDelivery.sent.rawValue
+        #expect(store.isDeliveryPending(bot) && store.isWakingUp(bot) && store.headerReadiness(for: bot) == nil)
 
         // An answer, a stop or a failed send ends it; an old message without delivery state never was queued.
         user.metadata = [HerdrMessageDelivery.key: HerdrMessageDelivery.queued.rawValue]

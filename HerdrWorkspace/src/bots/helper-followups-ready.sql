@@ -29,11 +29,14 @@
   SELECT c.launch,c.key,n.task,n.ordinal,
          CASE WHEN c.reply IS NOT NULL THEN (SELECT r.id FROM replies r WHERE r.reply_for=c.key
             AND r.boundary>=n.task
-            AND (r.boundary,r.captured_ns,r.id)>(prev.boundary,prev.captured_ns,prev.id)
+            AND (r.boundary,r.captured_ns,r.id)>(coalesce(prev_b.after_id,c.reply),coalesce(prev_c.captured_ns,0),c.reply)
           ORDER BY r.boundary,r.captured_ns,r.id LIMIT 1) END,
-         coalesce(prev.boundary>=n.task,0)
+         coalesce(coalesce(prev_b.after_id,c.reply)>=n.task,0)
   FROM chain c JOIN assignments n ON n.launch=c.launch AND n.ordinal=c.ordinal+1
-  LEFT JOIN helper_replies prev ON prev.id=c.reply
+  -- The place of the earlier reply, as `helper_replies` gives it. Joining that view here would make SQLite read every
+  -- reply of the journal first.
+  LEFT JOIN journal_reply_boundaries prev_b ON prev_b.reply_id=c.reply
+  LEFT JOIN journal_reply_captures prev_c ON prev_c.reply_id=c.reply
 ) SELECT p.task,p.instruction,p.bot,p.name,substr(r.text,1,2000),r.id,r.detail,p.launch,c.shared
   FROM pending p JOIN chain c ON c.task=p.task LEFT JOIN journal r ON r.id=c.reply
   WHERE r.id IS NOT NULL OR p.never_ran
