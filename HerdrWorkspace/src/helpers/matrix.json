@@ -14,12 +14,12 @@
     "ag-opus": {"template": "swarmhub-antigravity", "model": "claude-opus-5-5-high", "weight": 4, "enabled": true}
   },
   "kinds": {
-    "vision_video_3d": {"difficulty": "hard", "spend_near_limit": true, "order": ["opus", "astra", "neon-high", "ag-opus"]},
-    "coding": {"difficulty": "medium", "order": [{"model": "opus", "tier": 1}, {"model": "neon-high", "tier": 1}, {"model": "ag-opus", "tier": 2}, {"model": "ag-sonnet", "tier": 3}, {"model": "neon-medium", "tier": 4}], "easy": ["neon-medium", "hydrogen-medium", "ag-sonnet", "opus"], "hard": ["opus", "ag-opus", "neon-high", "ag-sonnet"]},
-    "architecture_review": {"difficulty": "hard", "spend_near_limit": true, "order": ["opus", "ag-opus", "neon-high"]},
-    "research_long_ctx": {"difficulty": "medium", "order": ["neon-high", "opus", "ag-opus"], "easy": ["neon-medium", "neon-high", "ag-sonnet"], "hard": ["opus", "neon-high", "ag-opus"]},
-    "ops_quick": {"difficulty": "easy", "order": ["helium-high", "hydrogen-medium", "neon-medium", "ag-sonnet"]},
-    "writing_pl": {"difficulty": "easy", "order": [{"model": "opus", "tier": 1}, {"model": "neon-high", "tier": 1}, {"model": "ag-opus", "tier": 2}, {"model": "ag-sonnet", "tier": 3}]}
+    "vision_video_3d": {"difficulty": "hard", "spend_near_limit": true, "order": ["opus", "ag-opus", "astra", "neon-high"]},
+    "coding": {"difficulty": "medium", "order": ["neon-high", "neon-medium", "ag-sonnet"], "easy": ["neon-medium", "hydrogen-medium", "ag-sonnet"]},
+    "architecture_review": {"difficulty": "hard", "spend_near_limit": true, "order": ["neon-high", "neon-medium", "ag-sonnet"]},
+    "research_long_ctx": {"difficulty": "medium", "order": ["neon-high", "neon-medium", "ag-sonnet"], "easy": ["neon-medium", "neon-high", "ag-sonnet"]},
+    "ops_quick": {"difficulty": "easy", "order": ["helium-high", "neon-medium", "hydrogen-medium", "ag-sonnet"]},
+    "writing_pl": {"difficulty": "easy", "order": ["neon-high", "neon-medium", "ag-sonnet"]}
   },
-  "review": {"order": ["neon-high", "opus", "ag-opus", "ag-sonnet"], "effort": {"opus": "medium"}, "allow_same_provider": false}
+  "review": {"order": ["neon-high", "ag-sonnet"], "effort": {"opus": "medium"}, "allow_same_provider": false}
 }

@@ -7180,14 +7180,14 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_and_chained_reviews_skip_a_pinned_reviewer_on_the_authors_provider() {
-        // Opus is next in the review order. The policy's Codex tier comes only after that order.
+        // ag-sonnet is next in the review order. The policy's Codex tier comes only after that order.
         check_explicit_and_chained_review_selection(
             "swarmhub-antigravity",
             "gemini-4-neon-high",
             None,
             Some(("swarmhub-antigravity", "gemini-4-neon-high")),
-            "swarmhub-claude",
-            "opus",
+            "swarmhub-antigravity",
+            "claude-sonnet-5-5-medium",
         )
         .await;
     }
@@ -7238,8 +7238,8 @@ mod tests {
             "gemini-4-neon-high",
             None,
             None,
-            "swarmhub-claude",
-            "opus",
+            "swarmhub-antigravity",
+            "claude-sonnet-5-5-medium",
         )
         .await;
     }

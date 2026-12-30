@@ -700,25 +700,42 @@ mod tests {
             params![EXTRA, value.to_string()]).unwrap();
     }
 
+    fn equal_tier_one(models: &[&str]) -> Vec<Candidate> {
+        models.iter().map(|key| Candidate { key: (*key).into(), tier: Some(1) }).collect()
+    }
+
     #[test]
-    fn opus_goes_first_for_hard_coding_and_architecture_and_equals_only_for_medium_coding_and_polish() {
+    fn opus_is_used_only_for_vision_video_3d_and_other_kinds_route_to_gemini() {
         with(|db, templates, catalog| {
             let matrix = Matrix::built_in();
             let key = |kind, difficulty| pick_at(db, &matrix, templates, catalog, kind, difficulty).unwrap().key;
-            // Opus is on course for 60% and Neon High for 5%.
-            windows(db, "Claude", (12, 4), (0, 100));
-            windows(db, "Antigravity Gemini", (1, 4), (0, 100));
-            assert_eq!(key(Kind::Coding, Difficulty::Hard), "opus");
+            // Even when Claude is nearly idle and Gemini is busier, non-video/3D kinds stay off Opus.
+            windows(db, "Claude", (1, 4), (0, 100));
+            windows(db, "Antigravity Gemini", (12, 4), (0, 100));
             for difficulty in [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard] {
-                assert_eq!(key(Kind::ArchitectureReview, difficulty), "opus", "{difficulty:?}");
+                assert_eq!(key(Kind::VisionVideo3d, difficulty), "opus", "{difficulty:?}");
+                assert_eq!(key(Kind::ArchitectureReview, difficulty), "neon-high", "{difficulty:?}");
                 assert_eq!(key(Kind::WritingPl, difficulty), "neon-high", "{difficulty:?}");
+                assert_eq!(key(Kind::OpsQuick, difficulty), "helium-high", "{difficulty:?}");
             }
+            assert_eq!(key(Kind::Coding, Difficulty::Easy), "neon-medium");
             assert_eq!(key(Kind::Coding, Difficulty::Medium), "neon-high");
+            assert_eq!(key(Kind::Coding, Difficulty::Hard), "neon-high");
+            assert_eq!(key(Kind::ResearchLongCtx, Difficulty::Easy), "neon-medium");
+            assert_eq!(key(Kind::ResearchLongCtx, Difficulty::Medium), "neon-high");
+            assert_eq!(key(Kind::ResearchLongCtx, Difficulty::Hard), "neon-high");
+
+            for kind in Kind::ALL {
+                let row = matrix.row(kind);
+                let has_opus = row.orders().flatten().any(|c| matches!(c.key.as_str(), "opus" | "ag-opus"));
+                assert_eq!(has_opus, kind == Kind::VisionVideo3d, "{kind:?}");
+            }
+            assert!(!matrix.review.order.iter().any(|key| matches!(key.as_str(), "opus" | "ag-opus")));
         });
     }
 
     #[test]
-    fn antigravitys_claude_pool_takes_over_when_opus_is_out() {
+    fn antigravitys_claude_pool_takes_over_when_opus_or_gemini_is_out() {
         with(|db, templates, catalog| {
             let matrix = Matrix::built_in();
             for (key, model) in [("ag-opus", "claude-opus-5-5-high"), ("ag-sonnet", "claude-sonnet-5-5-medium")] {
@@ -727,14 +744,18 @@ mod tests {
             }
             let key = |kind, difficulty| pick_at(db, &matrix, templates, catalog, kind, difficulty).unwrap().key;
             reading(db, "Claude", 100, 0, 48 * HOUR, 0);
-            assert_eq!(key(Kind::Coding, Difficulty::Hard), "ag-opus");
-            assert_eq!(key(Kind::ArchitectureReview, Difficulty::Hard), "ag-opus");
-            assert_eq!(key(Kind::Coding, Difficulty::Medium), "neon-high", "the equal of Opus goes before the next tier");
+            assert_eq!(key(Kind::VisionVideo3d, Difficulty::Hard), "ag-opus");
+            assert_eq!(key(Kind::Coding, Difficulty::Hard), "neon-high");
+            assert_eq!(key(Kind::ArchitectureReview, Difficulty::Hard), "neon-high");
+            assert_eq!(key(Kind::Coding, Difficulty::Medium), "neon-high");
             reading(db, "Antigravity Gemini", 100, 0, 48 * HOUR, 0);
-            assert_eq!(key(Kind::Coding, Difficulty::Medium), "ag-opus");
+            assert_eq!(key(Kind::VisionVideo3d, Difficulty::Hard), "ag-opus");
+            assert_eq!(key(Kind::Coding, Difficulty::Medium), "ag-sonnet");
+            assert_eq!(key(Kind::ArchitectureReview, Difficulty::Hard), "ag-sonnet");
             assert_eq!(key(Kind::OpsQuick, Difficulty::Easy), "ag-sonnet");
             reading(db, "Antigravity Claude and GPT", 100, 0, 48 * HOUR, 0);
             assert!(pick(db, &matrix, templates, catalog, Kind::Coding).is_err());
+            assert!(pick(db, &matrix, templates, catalog, Kind::VisionVideo3d).is_err());
         });
     }
 
@@ -799,8 +820,8 @@ mod tests {
             let matrix = Matrix::built_in();
             assert!(matrix.check().is_ok() && !matrix.enabled && !matrix.review.allow_same_provider);
             for (kind, first) in [
-                (Kind::VisionVideo3d, "opus"), (Kind::Coding, "opus"), (Kind::ArchitectureReview, "opus"),
-                (Kind::ResearchLongCtx, "neon-high"), (Kind::OpsQuick, "helium-high"), (Kind::WritingPl, "opus"),
+                (Kind::VisionVideo3d, "opus"), (Kind::Coding, "neon-high"), (Kind::ArchitectureReview, "neon-high"),
+                (Kind::ResearchLongCtx, "neon-high"), (Kind::OpsQuick, "helium-high"), (Kind::WritingPl, "neon-high"),
             ] {
                 let pick = pick(db, &matrix, templates, catalog, kind).unwrap();
                 assert_eq!((pick.key.as_str(), pick.rank, pick.pool.unknown), (first, 1, true), "{kind:?}");
@@ -816,26 +837,38 @@ mod tests {
     fn a_pool_near_its_limit_is_left_to_the_kinds_that_may_spend_it() {
         with(|db, templates, catalog| {
             let matrix = Matrix::built_in();
-            reading(db, "Claude", 86, 10, 48 * HOUR, 0);
+            reading(db, "Antigravity Gemini", 86, 10, 48 * HOUR, 0);
             let coding = pick(db, &matrix, templates, catalog, Kind::Coding).unwrap();
-            assert_eq!((coding.key.as_str(), coding.rank), ("neon-high", 2));
-            assert_eq!(coding.skipped, [Skipped::new("opus", "near")]);
-            assert!(coding.reason().contains("opus is near its limit"));
+            assert_eq!((coding.key.as_str(), coding.rank), ("ag-sonnet", 3));
+            assert_eq!(coding.skipped, [Skipped::new("neon-high", "near"), Skipped::new("neon-medium", "near")]);
+            assert!(coding.reason().contains("neon-high is near its limit"));
+            assert_eq!(pick(db, &matrix, templates, catalog, Kind::ArchitectureReview).unwrap().key, "neon-high");
+
+            reading(db, "Claude", 86, 10, 48 * HOUR, 0);
             assert_eq!(pick(db, &matrix, templates, catalog, Kind::VisionVideo3d).unwrap().key, "opus");
 
             reading(db, "Claude", 100, 10, 48 * HOUR, 0);
             let video = pick(db, &matrix, templates, catalog, Kind::VisionVideo3d).unwrap();
-            assert_eq!(video.key, "neon-high");
-            assert_eq!(video.skipped.iter().map(|s| (s.model.as_str(), s.why)).collect::<Vec<_>>(), [("opus", "out"), ("astra", "off")]);
+            assert_eq!(video.key, "ag-opus");
+            assert_eq!(video.skipped.iter().map(|s| (s.model.as_str(), s.why)).collect::<Vec<_>>(), [("opus", "out")]);
 
             reading(db, "Antigravity Gemini", 100, 10, 24 * HOUR, 0);
             // The other Antigravity group keeps its room.
-            assert_eq!(pick(db, &matrix, templates, catalog, Kind::Coding).unwrap().key, "ag-opus");
+            assert_eq!(pick(db, &matrix, templates, catalog, Kind::Coding).unwrap().key, "ag-sonnet");
             let state = |model: &str| crate::ai_quota::pool_state(db, "swarmhub-antigravity", model, matrix.near, crate::history::now()).unwrap().level;
             assert_eq!((state("gemini-4-neon-high"), state("claude-sonnet-5-5-medium")), (PoolLevel::Out, PoolLevel::Ok));
             reading(db, "Antigravity Claude and GPT", 100, 10, 24 * HOUR, 0);
             let refused = pick(db, &matrix, templates, catalog, Kind::Coding).unwrap_err();
             assert!(refused.contains("No flat-rate model for coding has quota left. Next reset: 2"), "{refused}");
+
+            // When both Claude and Antigravity Claude are out, video/3D falls back to Gemini.
+            reading(db, "Antigravity Gemini", 10, 10, 24 * HOUR, 0);
+            let fallback = pick(db, &matrix, templates, catalog, Kind::VisionVideo3d).unwrap();
+            assert_eq!(fallback.key, "neon-high");
+            assert_eq!(
+                fallback.skipped.iter().map(|s| (s.model.as_str(), s.why)).collect::<Vec<_>>(),
+                [("opus", "out"), ("ag-opus", "out"), ("astra", "off")]
+            );
         });
     }
 
@@ -863,7 +896,8 @@ mod tests {
     #[test]
     fn of_equal_models_the_one_that_ends_its_period_less_used_starts() {
         with(|db, templates, catalog| {
-            let matrix = Matrix::built_in();
+            let mut matrix = Matrix::built_in();
+            matrix.kinds.get_mut(&Kind::Coding).unwrap().order = equal_tier_one(&["opus", "neon-high"]);
             let coding = || pick(db, &matrix, templates, catalog, Kind::Coding).unwrap();
             // Both have used 40% of their five hours: one with an hour left, one with four.
             windows(db, "Claude", (40, 1), (0, 100));
@@ -886,7 +920,9 @@ mod tests {
         with(|db, templates, catalog| {
             let mut matrix = Matrix::built_in();
             // A kind with equals that may spend a pool near its limit, so only the projection decides.
-            matrix.kinds.get_mut(&Kind::WritingPl).unwrap().spend_near_limit = true;
+            let writing = matrix.kinds.get_mut(&Kind::WritingPl).unwrap();
+            writing.order = equal_tier_one(&["opus", "neon-high"]);
+            writing.spend_near_limit = true;
             let audit = || pick(db, &matrix, templates, catalog, Kind::WritingPl).unwrap().key;
             windows(db, "Claude", (10, 4), (85, 6 * 24));
             windows(db, "Antigravity Gemini", (35, 1), (30, 3 * 24));
@@ -902,15 +938,16 @@ mod tests {
         with(|db, templates, catalog| {
             let matrix = Matrix::built_in();
             let key = |kind: Kind| pick(db, &matrix, templates, catalog, kind).unwrap().key;
-            // On course for 60% against 5%: Opus is the better model for video, and an equal one for writing.
+            // On course for 60% against 5%: Opus is the better tier for video/3D, while non-video kinds use Gemini.
             windows(db, "Claude", (12, 4), (0, 100));
             windows(db, "Antigravity Gemini", (1, 4), (0, 100));
             assert_eq!((key(Kind::VisionVideo3d).as_str(), key(Kind::WritingPl).as_str()), ("opus", "neon-high"));
             windows(db, "Claude", (60, 4), (0, 100));
             assert_eq!(key(Kind::VisionVideo3d), "opus", "on course for 300%, with room now");
             windows(db, "Claude", (100, 4), (0, 100));
+            assert_eq!(key(Kind::VisionVideo3d), "ag-opus");
+            windows(db, "Antigravity Claude and GPT", (100, 4), (0, 100));
             assert_eq!(key(Kind::VisionVideo3d), "neon-high");
-            // The second tier of coding has the same load as its equal in the first.
             assert_eq!(key(Kind::Coding), "neon-high");
         });
     }
@@ -918,7 +955,8 @@ mod tests {
     #[test]
     fn a_model_without_a_recent_reading_keeps_its_place_in_the_order() {
         with(|db, templates, catalog| {
-            let matrix = Matrix::built_in();
+            let mut matrix = Matrix::built_in();
+            matrix.kinds.get_mut(&Kind::WritingPl).unwrap().order = equal_tier_one(&["opus", "neon-high"]);
             let writing = || pick(db, &matrix, templates, catalog, Kind::WritingPl).unwrap();
             windows(db, "Antigravity Gemini", (1, 1), (1, 24));
             assert_eq!(writing().key, "opus", "no reading of the first");
@@ -945,7 +983,8 @@ mod tests {
     #[test]
     fn equal_loads_go_to_the_less_used_one_and_then_to_the_first() {
         with(|db, templates, catalog| {
-            let matrix = Matrix::built_in();
+            let mut matrix = Matrix::built_in();
+            matrix.kinds.get_mut(&Kind::Coding).unwrap().order = equal_tier_one(&["opus", "neon-high"]);
             let coding = || pick(db, &matrix, templates, catalog, Kind::Coding).unwrap();
             // Both are on course for 50%.
             windows(db, "Claude", (40, 1), (0, 100));
@@ -963,8 +1002,8 @@ mod tests {
     fn a_matrix_saved_before_there_were_tiers_is_still_a_strict_order() {
         with(|db, templates, catalog| {
             let mut old = serde_json::to_value(Matrix::built_in()).unwrap();
-            assert_eq!(old["kinds"]["coding"]["order"][0], json!({"model": "opus", "tier": 1}));
-            assert_eq!(old["kinds"]["vision_video_3d"]["order"], json!(["opus", "astra", "neon-high", "ag-opus"]));
+            assert_eq!(old["kinds"]["coding"]["order"][0], json!("neon-high"));
+            assert_eq!(old["kinds"]["vision_video_3d"]["order"], json!(["opus", "ag-opus", "astra", "neon-high"]));
             for (kind, order) in [
                 ("coding", json!(["opus", "neon-high", "neon-medium"])), ("architecture_review", json!(["opus", "neon-high"])),
                 ("writing_pl", json!(["opus", "neon-high"])),
@@ -1024,14 +1063,21 @@ mod tests {
     fn only_claude_can_have_every_tool_call_reviewed() {
         with(|db, templates, catalog| {
             let matrix = Matrix::built_in();
+            let installed = Installed { templates, catalog, discovered: None, tool_review: true };
+            let video = matrix.route(db, Kind::VisionVideo3d, Difficulty::Hard, installed, crate::history::now()).unwrap();
+            assert_eq!(video.tier.template, "swarmhub-claude");
             for kind in [Kind::Coding, Kind::ResearchLongCtx] {
-                let installed = Installed { templates, catalog, discovered: None, tool_review: true };
-                let pick = matrix.route(db, kind, Difficulty::Medium, installed, crate::history::now()).unwrap();
-                assert_eq!(pick.tier.template, "swarmhub-claude");
+                assert!(matrix.route(db, kind, Difficulty::Medium, installed, crate::history::now()).is_err(), "{kind:?}");
             }
+            let mut custom = matrix.clone();
+            custom.kinds.get_mut(&Kind::Coding).unwrap().order =
+                ["neon-high", "opus"].map(|key| Candidate { key: key.into(), tier: None }).to_vec();
+            let pick = custom.route(db, Kind::Coding, Difficulty::Medium, installed, crate::history::now()).unwrap();
+            assert_eq!((pick.tier.template.as_str(), pick.skipped), ("swarmhub-claude", vec![Skipped::new("neon-high", "tool_review")]));
+
             let offered = ["gemini-4-neon-medium".to_owned()];
             let installed = Installed { templates, catalog, discovered: Some(("swarmhub-antigravity", &offered)), tool_review: false };
-            assert_eq!(matrix.route(db, Kind::ResearchLongCtx, Difficulty::Medium, installed, crate::history::now()).unwrap().key, "opus");
+            assert_eq!(matrix.route(db, Kind::ResearchLongCtx, Difficulty::Medium, installed, crate::history::now()).unwrap().key, "neon-medium");
         });
     }
 

@@ -2575,13 +2575,18 @@ async fn a_kind_without_a_difficulty_gets_its_own_time_limit() {
 async fn a_started_helper_has_its_route_and_its_ending_saved() {
     let d = Desk::with_kinds(true).await;
     d.reading("Claude", 86);
-    d.reading("Antigravity Gemini", 10);
+    d.reading("Antigravity Gemini", 86);
+    d.reading("Antigravity Claude and GPT", 10);
     let started = d.start_with(json!({"kind": "coding", "name": "coder"})).await.unwrap();
-    assert!(started.contains("coder (coding, medium: swarmhub-antigravity, model gemini-4-neon-high; choice 2, opus is near its limit)"), "{started}");
+    assert!(
+        started.contains("coder (coding, medium: swarmhub-antigravity, model claude-sonnet-5-5-medium; choice 3, neon-high is near its limit, neon-medium is near its limit)"),
+        "{started}"
+    );
     assert_eq!(d.route("coder"), json!({
-        "template": OLD, "model": "gemini-4-neon-high", "difficulty": "medium", "source": "kind", "kind": "coding",
-        "effort": null, "rev": 2, "rank": 2, "skipped": [{"model": "opus", "why": "near"}], "would_pick": null,
-        "week": 10, "finish": null,
+        "template": OLD, "model": "claude-sonnet-5-5-medium", "difficulty": "medium", "source": "kind", "kind": "coding",
+        "effort": null, "rev": 2, "rank": 3,
+        "skipped": [{"model": "neon-high", "why": "near"}, {"model": "neon-medium", "why": "near"}],
+        "would_pick": null, "week": 10, "finish": null,
     }));
     // The same reading leaves 3D and video on Opus.
     d.start_with(json!({"kind": "vision_video_3d", "name": "video"})).await.unwrap();
@@ -2602,9 +2607,12 @@ async fn of_equal_models_the_one_with_more_quota_left_at_the_reset_starts_and_th
                 [name], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
     };
+    let equal_coding = json!([{"model": "opus", "tier": 1}, {"model": "neon-high", "tier": 1}]);
     let reason = "choice 2, opus is as good but on course to use 56% of its quota by the reset, against 14%";
     // Five of the seven days are gone.
-    let d = Desk::with_kinds(true).await;
+    let d = Desk::with_kinds(false).await;
+    let (status, _) = d.save_matrix(json!({"rev": 1, "enabled": true, "kinds": {"coding": {"order": equal_coding.clone()}}})).await;
+    assert_eq!(status, 200);
     d.reading("Claude", 40);
     d.reading("Antigravity Gemini", 10);
     let started = d.start_with(json!({"kind": "coding", "name": "coder"})).await.unwrap();
@@ -2616,6 +2624,8 @@ async fn of_equal_models_the_one_with_more_quota_left_at_the_reset_starts_and_th
 
     // In the trial the difficulty's model starts, and the reason is that of the model the kind would have got.
     let d = Desk::with_kinds(false).await;
+    let (status, _) = d.save_matrix(json!({"rev": 1, "enabled": false, "kinds": {"coding": {"order": equal_coding}}})).await;
+    assert_eq!(status, 200);
     d.reading("Claude", 40);
     d.reading("Antigravity Gemini", 10);
     d.start_with(json!({"kind": "coding", "name": "trial"})).await.unwrap();
