@@ -1023,31 +1023,64 @@ const SELF_STARTED: &str = "self:";
 pub(crate) fn clear_exited(history: &History, agents: &[Terminal]) -> rusqlite::Result<usize> {
     let mut cleared = 0;
     for agent in agents.iter().filter(|agent| agent.is_holder() && agent.state == "exited") {
-        let Some(key) = agent.launch_key() else { continue };
-        let active: Option<String> = history
-            .reader()?
-            .query_row(
-                "SELECT active_logical FROM structured_launches WHERE launch_key=?1 AND address=?2 AND created_ms=?3",
-                params![key, agent.address, agent.created_ms],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten();
-        let Some(logical) = active else { continue };
-        let mut db = history::connection(history.file())?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let freed = tx.execute(
-            "UPDATE structured_launches SET active_logical=NULL
-             WHERE launch_key=?1 AND address=?2 AND created_ms=?3 AND active_logical=?4",
-            params![key, agent.address, agent.created_ms, logical],
-        )?;
-        if freed == 1 && !logical.starts_with(SELF_STARTED) {
-            clear_session_active_task_on(&tx, key, &logical)?;
-        }
-        tx.commit()?;
-        cleared += freed;
+        cleared += usize::from(clear_ended(history, agent)?);
     }
     Ok(cleared)
+}
+
+/// Frees a session that has just been ended. The holder forgets it with that, so `clear_exited` never sees it.
+pub(crate) fn clear_ended(history: &History, ended: &Terminal) -> rusqlite::Result<bool> {
+    let Some(key) = ended.launch_key() else { return Ok(false) };
+    let created_ms = i64::try_from(ended.created_ms).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    free(history, key, &ended.address, created_ms)
+}
+
+/// Frees the sessions that the holder no longer has: it was started again, or the answer to an end was lost. `agents`
+/// is a list with all sessions of the holder that was asked for after `asked_ms`. A wrapper that still listens keeps
+/// its turn.
+pub(crate) fn clear_forgotten(history: &History, agents: &[Terminal], asked_ms: i64) -> rusqlite::Result<usize> {
+    let busy: Vec<(String, String, i64, Option<String>)> = history
+        .reader()?
+        .prepare_cached(
+            "SELECT launch_key,address,created_ms,endpoint FROM structured_launches
+             WHERE active_logical IS NOT NULL AND address GLOB 'h_*' AND created_ms<?1",
+        )?
+        .query_map([asked_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut cleared = 0;
+    for (key, address, created_ms, endpoint) in busy {
+        let listed = agents.iter().any(|agent| agent.address == address || agent.launch_key() == Some(key.as_str()));
+        let listens = || endpoint.is_some_and(|path| std::os::unix::net::UnixStream::connect(path).is_ok());
+        if !listed && !listens() {
+            cleared += usize::from(free(history, &key, &address, created_ms)?);
+        }
+    }
+    Ok(cleared)
+}
+
+fn free(history: &History, key: &str, address: &str, created_ms: i64) -> rusqlite::Result<bool> {
+    let active: Option<String> = history
+        .reader()?
+        .query_row(
+            "SELECT active_logical FROM structured_launches WHERE launch_key=?1 AND address=?2 AND created_ms=?3",
+            params![key, address, created_ms],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(logical) = active else { return Ok(false) };
+    let mut db = history::connection(history.file())?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let freed = tx.execute(
+        "UPDATE structured_launches SET active_logical=NULL
+         WHERE launch_key=?1 AND address=?2 AND created_ms=?3 AND active_logical=?4",
+        params![key, address, created_ms, logical],
+    )? == 1;
+    if freed && !logical.starts_with(SELF_STARTED) {
+        clear_session_active_task_on(&tx, key, &logical)?;
+    }
+    tx.commit()?;
+    Ok(freed)
 }
 
 const STEER_REFUSED: u8 = 2;
@@ -2782,6 +2815,8 @@ const ACP_FEED_WAIT: Duration = Duration::from_millis(200);
 const ACP_PROBE_INITIAL_DELAY: Duration = Duration::from_millis(10);
 const ACP_PROBE_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_INFLIGHT_APPROVALS: usize = 64;
+/// How long an ACP agent may take to end a turn that it was told to cancel. A busy computer can need minutes.
+const ACP_CANCEL_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 300 });
 
 fn push_bounded(buf: &mut String, chunk: &str, limit: usize) -> bool {
     if chunk.is_empty() || buf.len() >= limit {
@@ -3091,7 +3126,17 @@ impl AcpStream {
                     params![key, event_key],
                     |r| r.get(0),
                 )?;
-                if !covered && !existing {
+                let from_transcript = match task_id {
+                    Some(task) if !covered && !existing => {
+                        crate::antigravity_agent::transcript_reply(&tx, key, session, task, trimmed)?.map(|reply| (reply, task))
+                    }
+                    _ => None,
+                };
+                if let Some((reply, task)) = from_transcript {
+                    // The transcript was faster, but its reply was not matched to the message.
+                    tx.execute("INSERT OR IGNORE INTO task_reply_receipts(task,reply) VALUES(?1,?2)", [task, reply])?;
+                    history::link_reply_to_task(&tx, reply, task)?;
+                } else if !covered && !existing {
                     let (saved, _) = history::publish_hook_reply_on(
                         &tx,
                         key,
@@ -3373,6 +3418,7 @@ async fn run(
     let mut nudge: Option<(u64, UnixStream, String)> = None;
     let mut cancel: Option<(u64, UnixStream)> = None;
     let mut read_deadline = None;
+    let mut cancel_deadline: Option<Instant> = None;
     let mut acp_probe_deadline: Option<Instant> = None;
     let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel::<Value>(MAX_INFLIGHT_APPROVALS);
     let mut approval_tasks = tokio::task::JoinSet::new();
@@ -3385,6 +3431,10 @@ async fn run(
             _ = async { tokio::time::sleep_until(read_deadline.unwrap()).await }, if read_deadline.is_some() => {
                 cancel = None;
                 read_deadline = None;
+            }
+            _ = async { tokio::time::sleep_until(cancel_deadline.unwrap()).await }, if cancel_deadline.is_some() => {
+                // Nothing else ends such a turn, and no message gets past it. The next one starts a new session.
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "The agent did not end the turn that it was told to cancel.").into());
             }
             _ = async { tokio::time::sleep_until(acp_probe_deadline.unwrap()).await }, if acp_probe_deadline.is_some() => {
                 acp_probe_deadline = None;
@@ -3463,6 +3513,7 @@ async fn run(
                         };
                         wire.write_frame(p.cancel(seq,session,turn)).await?;
                         cancel=Some((seq,client));
+                        cancel_deadline=(p==Protocol::Acp).then(|| Instant::now()+ACP_CANCEL_WAIT);
                     }
                     Some("interrupt") if own.as_ref().is_some_and(|own| f["target"] == *own) && active.is_none() && cancel.is_none()=>{
                         wire.write_frame(p.cancel(seq,session,"")).await?;
@@ -3787,6 +3838,7 @@ async fn run(
                     let _=c.write_u8(1).await;
                 }
                 read_deadline = None;
+                cancel_deadline = None;
                 acp_probe_deadline = None;
                 if let Some((_,mut c))=cancel.take() && (interrupted || p != Protocol::Acp) {
                     // "stopped" describes the terminal state, not who ended the turn.
@@ -4277,6 +4329,93 @@ mod tests {
         assert_eq!(clear_exited(&history, &[terminal(true)]).unwrap(), 0);
         assert_eq!(clear_exited(&history, &[terminal(false)]).unwrap(), 1);
         assert_eq!(clear_exited(&history, &[terminal(false)]).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_session_that_the_holder_ended_or_forgot_does_not_keep_its_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (task, key) = history.start_launch("core", "bot", "first", None, "{}", "").unwrap().unwrap();
+        let terminal = |address: &str| Terminal::from_holder(address.into(), 12, 1, true, None, None, None, None,
+            Some("bot".into()), Some("swarmhub-claude".into()), key.clone(), Default::default());
+        let socket = dir.path().join("turn");
+        Protocol::Claude.pin(&history.db().unwrap(), &key).unwrap();
+        history.db().unwrap().execute(
+            "UPDATE structured_launches SET address='h_1',created_ms=12,endpoint=?1", [socket.to_str().unwrap()],
+        ).unwrap();
+        let hold = || {
+            history.db().unwrap()
+                .execute("UPDATE structured_launches SET active_logical=?1", [format!("task:{task}")]).unwrap();
+            history.set_active_task(&key, task, false).unwrap();
+        };
+        let held = || -> (bool, bool) {
+            history.db().unwrap().query_row(
+                "SELECT active_logical IS NOT NULL, EXISTS(SELECT 1 FROM session_active_task) FROM structured_launches",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap()
+        };
+
+        hold();
+        assert!(!clear_ended(&history, &terminal("h_2")).unwrap(), "another session was ended");
+        assert_eq!(held(), (true, true));
+        assert!(clear_ended(&history, &terminal("h_1")).unwrap());
+        assert_eq!(held(), (false, false));
+
+        hold();
+        let forgotten = |agents: &[Terminal], asked_ms| clear_forgotten(&history, agents, asked_ms).unwrap();
+        assert_eq!(forgotten(&[terminal("h_1")], 100), 0, "it is listed");
+        assert_eq!(forgotten(&[], 12), 0, "it can have begun after the list was made");
+        let wrapper = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert_eq!(forgotten(&[], 100), 0, "its wrapper still listens");
+        assert_eq!(held(), (true, true));
+        drop(wrapper);
+        assert_eq!(forgotten(&[], 100), 1);
+        assert_eq!(held(), (false, false));
+        assert_eq!(forgotten(&[], 100), 0);
+    }
+
+    #[tokio::test]
+    async fn an_acp_turn_that_ignores_its_cancel_ends_the_session_instead_of_holding_it() {
+        with_writer(Protocol::Acp, async |d, a, mut frames, replies| {
+            let starts = async {
+                assert_eq!(frames.recv().await.unwrap()["method"], "session/prompt");
+                replies.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root",
+                    "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working"}}}})).await.unwrap();
+            };
+            tokio::join!(d.submit(a, "first", Some("idle")), starts).0.unwrap();
+            assert!(d.busy(a).unwrap());
+            let ignores = async { assert_eq!(frames.recv().await.unwrap()["method"], "session/cancel") };
+            assert!(matches!(tokio::join!(d.interrupt_turn(a), ignores).0, Err(Failure::Uncertain)));
+            idle(&d, a).await;
+        })
+        .await;
+    }
+
+    #[test]
+    fn a_finished_acp_turn_takes_the_reply_that_the_transcript_gave_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (task, key) = history.start_launch("core", "bot", "first", None, "{}", "").unwrap().unwrap();
+        let mut db = history::connection(history.file()).unwrap();
+        let logical = format!("task:{task}");
+        db.execute("INSERT INTO dispatch_sections(logical_delivery,position,task) VALUES(?1,0,?2)", params![logical, task]).unwrap();
+        db.execute(
+            "INSERT INTO antigravity_dispatches(task,launch,conversation,dispatched_ms,after_step,prompt_hash)
+             VALUES(?1,?2,'root',1,4,'hash')", params![task, key],
+        ).unwrap();
+        // The Stop hook could not tell which message it answers.
+        history::publish_reply_on(&db, &key, "Antigravity CLI", "Done.\n", Some("agy:root:6")).unwrap();
+        let mut stream = AcpStream::new(history.file().to_owned(), dir.path().join("replies.sock"));
+        stream.full_reply = "Let me look.Done.".into();
+        stream.on_complete(&mut db, &key, "root", &logical, "5", &json!({"stopReason":"end_turn"}));
+        let replies: Vec<(String, Option<i64>)> = db
+            .prepare("SELECT event_key,(SELECT task FROM task_reply_receipts WHERE reply=journal.id) FROM journal WHERE kind='reply'")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(replies, [("agy:root:6".to_owned(), Some(task))]);
     }
 
     #[test]

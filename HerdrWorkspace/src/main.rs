@@ -441,6 +441,7 @@ impl Workspace {
         if matches!(&result, Ok(_) | Err(Failure::Missing))
             && let Some(key) = agent.launch_key()
         {
+            let _ = dispatch::structured::clear_ended(&self.history, agent);
             let _ = crate::helpers::tmp::remove_for_key_async(self.history.file().to_path_buf(), key.to_owned()).await;
         }
         result

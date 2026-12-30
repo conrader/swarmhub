@@ -2479,3 +2479,87 @@ async fn a_message_is_not_given_up_while_no_session_can_be_started_at_all() {
     }
     assert_eq!(d.counted_starts(), 0);
 }
+
+#[tokio::test]
+async fn a_rollback_to_core_ends_the_idle_holder_session_with_a_note_and_leaves_a_working_one() {
+    let d = desk(Wrapper::Refuses, false).await;
+    let look = async || {
+        let mut agents = d.w.agents().await.unwrap();
+        structured::reconcile_terminals(&d.history, &mut agents);
+        retired_gemini(&d.w, "core", &agents).await;
+    };
+    let busy = |logical: Option<&str>| {
+        d.history.db().unwrap().execute("UPDATE structured_launches SET active_logical=?1", [logical]).unwrap();
+    };
+    d.old_session_replied("The sample build is green.");
+    look().await;
+    assert!(d.old_runs().await, "the bot still uses the holder");
+
+    set_bot_session_backend(&d.history.db().unwrap(), &d.bot.id, SessionBackendKind::Core, false).unwrap();
+    busy(Some("task:1"));
+    look().await;
+    assert!(d.old_runs().await, "a working turn is never ended");
+    assert!(d.notes().is_empty());
+
+    busy(None);
+    look().await;
+    assert!(!d.old_runs().await);
+    let notes = d.notes();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("The sample build is green."), "the next session reads the recent exchanges");
+}
+
+#[tokio::test]
+async fn the_next_message_after_a_rollback_starts_a_session_in_core() {
+    let d = desk(Wrapper::Refuses, false).await;
+    d.old_session_replied("The sample build is green.");
+    set_bot_session_backend(&d.history.db().unwrap(), &d.bot.id, SessionBackendKind::Core, false).unwrap();
+    d.change_program();
+    let agent = resolve_bot_agent_for_person(&d.w, "core", &d.bot.id).await.unwrap().unwrap();
+    assert_eq!((agent.template.as_deref(), agent.is_holder()), (Some(NEW), false));
+    assert!(!d.old_runs().await);
+    assert_eq!(d.terminals.lock().unwrap().len(), 1);
+    assert_eq!(d.notes().len(), 1, "the new session reads the recent exchanges");
+}
+
+#[tokio::test]
+async fn a_bot_that_may_fall_back_keeps_its_core_session_and_a_pinned_one_leaves_it() {
+    let d = desk(Wrapper::Refuses, false).await;
+    let core: Terminal = serde_json::from_value(json!({
+        "address": "t9", "created_ms": 1, "state": "live", "name": "worker", "template": OLD,
+    })).unwrap();
+    for (backend, strict, leaves_holder, leaves_core) in [
+        (SessionBackendKind::Core, false, true, false),
+        (SessionBackendKind::Holder, false, false, false),
+        (SessionBackendKind::Holder, true, false, true),
+    ] {
+        let db = d.history.db().unwrap();
+        set_bot_session_backend(&db, &d.bot.id, backend, strict).unwrap();
+        assert_eq!(left_backend(&db, &d.bot, &d.old), leaves_holder);
+        assert_eq!(left_backend(&db, &d.bot, &core), leaves_core);
+    }
+}
+
+#[tokio::test]
+async fn a_session_ended_in_the_middle_of_a_turn_does_not_stay_busy() {
+    let hold = |d: &Desk| {
+        d.history.db().unwrap()
+            .execute("UPDATE structured_launches SET active_logical='task:1',endpoint='/nonexistent/turn'", []).unwrap();
+    };
+    let held = |d: &Desk| -> bool {
+        d.history.db().unwrap()
+            .query_row("SELECT active_logical IS NOT NULL FROM structured_launches", [], |r| r.get(0)).unwrap()
+    };
+    let d = desk(Wrapper::Refuses, false).await;
+    hold(&d);
+    d.w.end_agent(&d.old).await.unwrap();
+    assert!(!held(&d));
+
+    // The holder ended it, but nobody got the answer. No list shows it any more.
+    let d = desk(Wrapper::Refuses, false).await;
+    hold(&d);
+    d.holder.as_ref().unwrap().end_session(&d.old).await.unwrap();
+    assert!(held(&d));
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    assert!(!held(&d));
+}

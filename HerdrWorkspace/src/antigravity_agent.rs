@@ -3214,6 +3214,68 @@ struct Recovered {
     answered: Option<i64>,
 }
 
+/// `text` as two captures of one reply are compared. The transcript keeps the line break at the end of a reply and
+/// the ACP wrapper cuts it, and SQLite's `trim` cuts only spaces.
+fn bare(text: &str) -> String {
+    history::parse_reply_to_tag(text).1.split_whitespace().collect()
+}
+
+/// When the step `index` was begun.
+fn begun_ms(log: &Transcript, index: u64) -> Option<i64> {
+    log.lines()
+        .rev()
+        .find(|line| serde_json::from_slice::<Value>(line).is_ok_and(|step| step["step_index"] == index))
+        .and_then(step_ms)
+}
+
+/// The reply that the ACP wrapper saved for the turn of a step begun at `begun_ms`, when `text` is in it, and whether
+/// it has its usage. The wrapper saves everything that a turn said as one reply when the turn ends, so the first one
+/// saved after the step began is that of its turn. A step that began later is a reply of its own.
+fn wrapper_reply(
+    conn: &rusqlite::Connection,
+    launch: &str,
+    id: &str,
+    text: &str,
+    begun_ms: Option<i64>,
+) -> rusqlite::Result<Option<(i64, bool)>> {
+    let Some(begun_ms) = begun_ms else { return Ok(None) };
+    let found: Option<(i64, String, bool)> = conn
+        .query_row(
+            "SELECT id,text,usage_thread IS NOT NULL FROM journal
+             WHERE reply_for=?1 AND event_key>=?2||':' AND event_key<?2||';' AND kind='reply' AND at_ms>=?3
+             ORDER BY id LIMIT 1",
+            params![launch, format!("agy-acp:{id}"), begun_ms],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(found
+        .filter(|(_, saved, _)| bare(saved).contains(&bare(text)))
+        .map(|(reply, _, counted)| (reply, counted)))
+}
+
+/// The reply that the transcript already gave for the turn of `task`, when it is what `text`, all that the turn said,
+/// ends with. For the ACP wrapper, which would save it a second time.
+pub(crate) fn transcript_reply(
+    conn: &rusqlite::Connection,
+    launch: &str,
+    id: &str,
+    task: i64,
+    text: &str,
+) -> rusqlite::Result<Option<i64>> {
+    let prefix = format!("agy:{id}:");
+    let found: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT j.id,j.text FROM antigravity_dispatches d JOIN journal j ON j.reply_for=d.launch
+             WHERE d.task=?1 AND d.launch=?2 AND j.kind='reply' AND substr(j.event_key,1,length(?3))=?3
+               AND CAST(substr(j.event_key,length(?3)+1) AS INTEGER)>d.after_step
+             ORDER BY CAST(substr(j.event_key,length(?3)+1) AS INTEGER) DESC LIMIT 1",
+            params![task, launch, prefix],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(found.filter(|(_, saved)| bare(text).ends_with(&bare(saved))).map(|(reply, _)| reply))
+}
+
 /// The dispatch whose turn `input` began, when another reply already answered it. `None` when the match is
 /// not unique, or the same text was already saved for it.
 fn answered_dispatch(
@@ -3243,12 +3305,14 @@ fn answered_dispatch(
     if !first_request_after(log, after_step, input) {
         return Ok(None);
     }
-    let saved: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2 AND trim(text)=trim(?3))",
-        params![launch, task, text],
-        |r| r.get(0),
-    )?;
-    Ok((!saved).then_some(task))
+    let text = bare(text);
+    let mut replies = conn.prepare("SELECT text FROM journal WHERE reply_for=?1 AND kind='reply' AND id>?2")?;
+    for saved in replies.query_map(params![launch, task], |r| r.get::<_, String>(0))? {
+        if bare(&saved?) == text {
+            return Ok(None);
+        }
+    }
+    Ok(Some(task))
 }
 
 // Stop can run while the last visible planner step still has tool calls.
@@ -3298,6 +3362,12 @@ fn recover_replies(
             }
             // Avoid usage scans and write transactions for unrelated history.
             let answered = if matching_recovery_task(&conn, launch, id, &input)?.is_some() {
+                None
+            } else if let Some((_, counted)) = wrapper_reply(&conn, launch, id, &found.text, step_ms(line))? {
+                // `save_final` only adds the usage, which ACP does not report.
+                if counted || step_ms(line).is_none_or(|at| at < fresh_after) {
+                    continue;
+                }
                 None
             } else if !is_helper
                 && !found.truncated
@@ -3591,8 +3661,27 @@ fn save_final(
                 }
             })
             .transpose()?
-            .flatten()
-            .or(answered);
+            .flatten();
+        if task.is_none()
+            && !existing
+            && let Some((reply, _)) = wrapper_reply(&tx, launch, &id, &found.text, begun_ms(transcript, found.index))?
+        {
+            tx.execute(
+                "UPDATE journal SET usage_thread=?2, session_usage=?3 WHERE id=?1",
+                params![reply, id, turn.as_ref().map(|report| json!(report).to_string())],
+            )?;
+            let latest: bool = tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM journal WHERE reply_for=?1 AND event_key GLOB 'agy*' AND id>?2)",
+                params![launch, reply],
+                |r| r.get(0),
+            )?;
+            if latest {
+                report_session(&tx, launch, &id, session.clone())?;
+            }
+            tx.commit()?;
+            return Ok(false);
+        }
+        let task = task.or(answered);
         let (saved, evidence) = if recovery {
             let Some(task) = task else { return Ok(false) };
             history::publish_recovered_hook_reply_on(
@@ -3637,14 +3726,7 @@ fn save_final(
             rusqlite::params![launch, key, prefix, found.index], |r| r.get(0),
         )?;
         if latest {
-            upsert_antigravity_session(&tx, launch, &id)?;
-            Change::Start(id.clone(), None).save_to(&tx, launch)?;
-            if let Some(report) = session.clone() {
-                Change::Report(id.clone(), report).save_to(&tx, launch)?;
-            } else {
-                // A bounded tail may cover the whole turn but only part of the session.
-                tx.execute("UPDATE journal SET session_usage=NULL WHERE launch_key=?", [launch])?;
-            }
+            report_session(&tx, launch, &id, session.clone())?;
         }
         history::commit_hook_reply(tx, db, launch, evidence)?;
         Ok(true)
@@ -3652,6 +3734,24 @@ fn save_final(
     if notified {
         crate::live_reply::notify_reply(db, launch);
         crate::bots::desk::kick();
+    }
+    Ok(())
+}
+
+/// Saves what the newest reply of a launch tells about its whole session.
+fn report_session(
+    tx: &rusqlite::Transaction<'_>,
+    launch: &str,
+    id: &str,
+    session: Option<SessionUsage>,
+) -> rusqlite::Result<()> {
+    upsert_antigravity_session(tx, launch, id)?;
+    Change::Start(id.to_owned(), None).save_to(tx, launch)?;
+    if let Some(report) = session {
+        Change::Report(id.to_owned(), report).save_to(tx, launch)?;
+    } else {
+        // A bounded tail may cover the whole turn but only part of the session.
+        tx.execute("UPDATE journal SET session_usage=NULL WHERE launch_key=?", [launch])?;
     }
     Ok(())
 }
@@ -5537,6 +5637,90 @@ mod tests {
             (format!("agy:{CONVERSATION}:8"), "Already finished.".to_owned(), task),
             (format!("agy:{CONVERSATION}:6"), card.to_owned(), task),
         ]);
+    }
+
+    /// Saves `text` as the reply to `task`, as the ACP wrapper does at the end of a turn.
+    fn wrapper_saves(db: &history::History, launch: &str, task: i64, event: &str, text: &str) {
+        let mut conn = history::connection(db.file()).unwrap();
+        let tx = conn.transaction().unwrap();
+        history::publish_hook_reply_on(&tx, launch, "Antigravity CLI", text, Some(event), None).unwrap();
+        let reply: i64 = tx.query_row("SELECT id FROM journal WHERE event_key=?1", [event], |r| r.get(0)).unwrap();
+        tx.execute("INSERT INTO task_reply_receipts(task,reply) VALUES(?1,?2)", [task, reply]).unwrap();
+        history::link_reply_to_task(&tx, reply, task).unwrap();
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn a_reply_that_the_acp_wrapper_saved_is_not_saved_again_from_the_transcript_and_gets_its_usage() {
+        // The wrapper cuts the line break at the end, and joins all that the turn said.
+        for saved in ["The build is green.", "Let me look.The build is green."] {
+            let (_tmp, db, task, probe, file) = dispatch_fixture();
+            mark_user(&db, task);
+            let event = format!("agy-acp:{CONVERSATION}:46");
+            wrapper_saves(&db, &probe.launch, task, &event, saved);
+            let mut last: Value = serde_json::from_str(&final_line("The build is green.\n", 6, probe.at_ms)).unwrap();
+            for (field, tokens) in [("input_tokens", 10), ("cache_read_tokens", 100), ("output_tokens", 5)] {
+                last[field] = json!(tokens);
+            }
+            fs::write(&file, format!("{}{last}\n", input_line("Audit", 5, probe.at_ms))).unwrap();
+            for _ in 0..2 {
+                drain_replies(db.file(), &probe.launch, CONVERSATION, &file).unwrap();
+            }
+            assert_eq!(linked_replies(&db), [(event.clone(), saved.to_owned(), task)]);
+            // ACP reports no usage, and the rotation of a full session needs it.
+            let context = |column: &str, key: &str| -> Option<i64> {
+                db.db().unwrap().query_row(
+                    &format!("SELECT json_extract(session_usage,'$.context_tokens') FROM journal WHERE {column}=?1"),
+                    [key], |r| r.get(0),
+                ).unwrap()
+            };
+            assert_eq!(context("event_key", &event), Some(115));
+            assert_eq!(context("launch_key", &probe.launch), Some(115));
+        }
+    }
+
+    #[test]
+    fn a_line_break_at_the_end_does_not_make_a_saved_reply_a_new_one() {
+        let (_tmp, db, task, probe, file) = dispatch_fixture();
+        mark_user(&db, task);
+        wrapper_saves(&db, &probe.launch, task, "other:1", "The build is green.");
+        fs::write(&file, format!("{}{}", input_line("Audit", 5, probe.at_ms),
+            final_line("The build is green. \n\n", 6, probe.at_ms))).unwrap();
+        drain_replies(db.file(), &probe.launch, CONVERSATION, &file).unwrap();
+        assert_eq!(linked_replies(&db), [("other:1".to_owned(), "The build is green.".to_owned(), task)]);
+    }
+
+    #[test]
+    fn a_reply_that_began_after_the_acp_turn_ended_is_still_saved() {
+        let (_tmp, db, task, probe, file) = dispatch_fixture();
+        mark_user(&db, task);
+        let event = format!("agy-acp:{CONVERSATION}:46");
+        wrapper_saves(&db, &probe.launch, task, &event, "The build runs. Done.");
+        let system = json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","step_index":7,"content":"Task finished."});
+        fs::write(&file, format!("{}{}{system}\n{}", input_line("Audit", 5, probe.at_ms),
+            final_line("The build runs. Done.\n", 6, probe.at_ms),
+            final_line("Done.", 8, history::now() + 60_000))).unwrap();
+        drain_replies(db.file(), &probe.launch, CONVERSATION, &file).unwrap();
+        assert_eq!(linked_replies(&db), [
+            (event, "The build runs. Done.".to_owned(), task),
+            (format!("agy:{CONVERSATION}:8"), "Done.".to_owned(), task),
+        ]);
+    }
+
+    #[test]
+    fn the_acp_wrapper_finds_the_reply_that_the_transcript_already_gave_for_its_turn() {
+        let (_tmp, db, task, probe, file) = dispatch_fixture();
+        mark_user(&db, task);
+        fs::write(&file, format!("{}{}", input_line("Audit", 5, probe.at_ms),
+            final_line("The build is green.\n", 6, probe.at_ms))).unwrap();
+        drain_replies(db.file(), &probe.launch, CONVERSATION, &file).unwrap();
+        let conn = history::connection(db.file()).unwrap();
+        let found = |text: &str| transcript_reply(&conn, &probe.launch, CONVERSATION, task, text).unwrap();
+        assert!(found("Let me look.The build is green.").is_some());
+        assert_eq!(found("The build is green. One test is slow."), None, "it says more than the transcript did");
+        // The reply of an earlier turn says nothing about this one, even with the same text.
+        conn.execute("UPDATE antigravity_dispatches SET after_step=6 WHERE task=?1", [task]).unwrap();
+        assert_eq!(found("The build is green."), None);
     }
 
     #[test]
