@@ -142,6 +142,14 @@ final class BrowserBoxWebView: WKWebView {
     private(set) var openRequest: UUID?
     private var currentControl = false
     private(set) var consecutiveDecodeFailures = 0
+    /// The last fallback came from this Mac's decoder, not from a slow or broken connection.
+    private(set) var h264DecoderFailed = false
+    /// A new ticket is on its way (`opening`), and nothing is shown with it yet.
+    private var awaitingTicket = false
+    /// How long a VNC screen may take, the page's load and the handshake included. A socket that opened and then went
+    /// quiet reports nothing, so without this the screen says "Connecting" until the person does something.
+    var vncOpenTimeout: Duration = .seconds(20)
+    private var vncOpenTimer: Task<Void, Never>?
     private var lastMacChangeCount: Int?
     private var lastSyncedClipboardText: String?
     nonisolated(unsafe) private var keyWindowObserver: NSObjectProtocol?
@@ -154,6 +162,8 @@ final class BrowserBoxWebView: WKWebView {
     /// Called when H.264 fails before the first keyframe (or hits repeated decode failures) so `BrowserBoxModel`
     /// can transparently re-ticket on VNC without alarming the user.
     var onH264Fallback: ((_ control: Bool) -> Void)?
+    /// Called when an H.264 screen shows its first picture.
+    var onH264Picture: (() -> Void)?
     /// Called when the user double-clicks the canvas while watching (not in Take Control).
     var onCanvasDoubleClick: (() -> Void)?
     var readPasteboard: () -> (text: String?, changeCount: Int) = {
@@ -179,6 +189,7 @@ final class BrowserBoxWebView: WKWebView {
     /// or VNC (`WKWebView`, the default for older servers and fallback sessions).
     func show(path: String, control: Bool, connection: URL, transport requestedTransport: Transport = .vnc) {
         currentControl = control
+        awaitingTicket = false
         switch requestedTransport {
         case .h264:
             showH264(path: path, control: control, connection: connection)
@@ -198,6 +209,7 @@ final class BrowserBoxWebView: WKWebView {
         h264SessionActive = true
         transport = .h264
         consecutiveDecodeFailures = 0
+        h264DecoderFailed = false
         link = .opening(control: control)
 
         let reusingNativeView = _nativeView != nil
@@ -252,6 +264,7 @@ final class BrowserBoxWebView: WKWebView {
             self.currentControl = effectiveControl
             self._nativeView?.updateVideoSize(width: width, height: height)
             self.link = effectiveControl ? .controlling : .watching
+            self.onH264Picture?()
             if effectiveControl {
                 self.syncClipboardToRemote(force: true)
                 if let view = self._nativeView, view.window?.isKeyWindow == true {
@@ -285,6 +298,7 @@ final class BrowserBoxWebView: WKWebView {
         transport = .vnc
         link = .opening(control: control)
         pending = (path, control)
+        armVNCOpenTimer(session: h264SessionID)
 
         let view = webView
         if activeScreenView !== view {
@@ -316,6 +330,26 @@ final class BrowserBoxWebView: WKWebView {
             }
             self.expectingLoad = true
             self.navigation = self.webView.loadHTMLString(assets.page, baseURL: connection)
+        }
+    }
+
+    /// Ends a VNC screen that is still opening after `vncOpenTimeout`; the model's next read then opens it again.
+    private func armVNCOpenTimer(session: UInt64) {
+        vncOpenTimer?.cancel()
+        let limit = vncOpenTimeout
+        vncOpenTimer = Task { [weak self] in
+            try? await Task.sleep(for: limit)
+            // Every open, fallback and disconnect counts the session up.
+            guard !Task.isCancelled, let self, self.h264SessionID == session, self.transport == .vnc,
+                  case .opening = self.link else { return }
+            if self.ready {
+                self.streamID = nil
+                self.pending = nil
+                self.runJS("window.swarmBox && window.swarmBox.disconnect()")
+            } else {
+                self.resetPage()
+            }
+            self.failed("The screen did not answer in time.")
         }
     }
 
@@ -355,12 +389,14 @@ final class BrowserBoxWebView: WKWebView {
     private func handleNativeRecovery(sessionID: UInt64) {
         guard h264SessionActive, h264SessionID == sessionID, transport == .h264 else { return }
         consecutiveDecodeFailures = 0
+        h264DecoderFailed = false
     }
 
     private func handleNativeDecodeIssue(isFailure: Bool, sessionID: UInt64) {
         guard h264SessionActive, h264SessionID == sessionID, transport == .h264, link != .idle else { return }
         if isFailure {
             consecutiveDecodeFailures += 1
+            h264DecoderFailed = true
             if case .opening = link {
                 handleH264Fallback(control: currentControl, reason: "Hardware H.264 decoder failed.")
                 return
@@ -379,7 +415,10 @@ final class BrowserBoxWebView: WKWebView {
         let request = UUID()
         openRequest = request
         currentControl = control
-        streamID = nil // Ignore late events from the superseded socket even during the ticket fetch.
+        // "Try again" while the same VNC screen is on its way: its handshake may end before the new ticket is here, and
+        // then it is the screen (`received`). Any other open ignores late events from the socket it replaces.
+        if transport != .vnc || link != .opening(control: control) { streamID = nil }
+        awaitingTicket = true
         h264SessionID &+= 1
         h264SessionActive = false
         h264Client?.disconnect()
@@ -452,10 +491,16 @@ final class BrowserBoxWebView: WKWebView {
         h264Client?.sendKey(down: down, keysym: keysym)
     }
 
-    func failed(_ message: String) { link = .ended(message) }
+    func failed(_ message: String) {
+        awaitingTicket = false
+        link = .ended(message)
+    }
 
     func disconnect() {
         openRequest = nil
+        awaitingTicket = false
+        vncOpenTimer?.cancel()
+        vncOpenTimer = nil
         streamID = nil
         pending = nil
         h264SessionID &+= 1
@@ -622,7 +667,16 @@ final class BrowserBoxWebView: WKWebView {
         guard let message = body as? [String: Any], let event = message["event"] as? String else { return }
         if let attempt = message["attempt"] as? String {
             guard attempt == streamID else { return }
-            if event == "disconnect" || event == "error" { streamID = nil }
+            if event == "disconnect" || event == "error" {
+                streamID = nil
+                // The socket a retry replaces may end; the retry's own ticket is on its way.
+                if awaitingTicket { return }
+            }
+            if event == "connect", awaitingTicket {
+                // It got there before the retry did: `open` drops the ticket it still waits for.
+                awaitingTicket = false
+                openRequest = nil
+            }
         }
         switch event {
         case "ready": ready = true; applyPause(); flush()
@@ -928,7 +982,9 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
     var serverID: String { endpoint?.id ?? "" }
     private var canResume = false
     private(set) var serverSupportsH264 = false
-    private(set) var h264FallbackTriggered = false
+    private(set) var h264Fallback = BrowserBoxH264Fallback()
+    /// H.264 gave up a moment ago (or for good), so the next open uses VNC.
+    var h264FallbackTriggered: Bool { h264Fallback.isActive() }
     var shouldUseH264: Bool { serverSupportsH264 && !h264FallbackTriggered }
     private var retired = false
     /// The store's client for the box's server.
@@ -985,13 +1041,14 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
             guard let self else { throw HerdrClient.Failure.invalidURL }
             return try self.client()
         }
+        viewer.onH264Picture = { [weak self] in self?.h264Fallback.pictureArrived() }
         viewer.onH264Fallback = { [weak self] control in
             guard let self else { return }
             if self.retired {
                 self.viewer.disconnect()
                 return
             }
-            self.h264FallbackTriggered = true
+            if self.viewer.h264DecoderFailed { self.h264Fallback.turnOff() } else { self.h264Fallback.gaveUp() }
             if self.busy != nil || (control && self.hidden) {
                 self.viewer.disconnect()
                 self.watchedOnce = false
@@ -1164,7 +1221,7 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
         } catch HerdrClient.Failure.http(let statusCode, _)
             where useH264 && [400, 415, 422, 501].contains(statusCode) {
             guard viewer.openRequest == request else { return }
-            h264FallbackTriggered = true
+            h264Fallback.turnOff()
             await open(control: control, forceVNC: true)
             return
         } catch {

@@ -502,8 +502,17 @@ async fn open_box(
         None
     };
     let service = box_service(protocol, control.is_some());
-    let Ok(Ok((stream, watching))) = timeout(BOX_WAIT, browser_box::connect_screen(&w, &bot, service, &door)).await else {
-        return StatusCode::CONFLICT.into_response();
+    let (stream, watching) = match timeout(BOX_WAIT, browser_box::connect_screen(&w, &bot, service, &door)).await {
+        Ok(Ok(opened)) => opened,
+        failed => {
+            let why = match failed {
+                Ok(Err(why)) => why,
+                _ => format!("no answer within {} s", BOX_WAIT.as_secs()),
+            };
+            eprintln!("Browser Box screen for {bot} did not open ({protocol:?}): {why}");
+            // Not 409: the apps take that for another person in control, and then do not try the other stream.
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     };
     let read_limit = box_read_limit(protocol);
     let ws_limit = box_ws_limit(protocol);

@@ -731,6 +731,8 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
 
     #expect(model.h264FallbackTriggered)
     #expect(!model.shouldUseH264)
+    // Only for a while: one slow start must not keep this screen on VNC until the app quits.
+    #expect(!model.h264Fallback.isActive(at: .now.addingTimeInterval(BrowserBoxH264Fallback.firstPause + 1)))
     #expect(model.viewer.transport == .vnc)
     #expect(model.viewer.hasWebView)
     #expect(model.viewer.activeScreenView === model.viewer.webView)
@@ -794,6 +796,65 @@ private final class MockH264Socket: BrowserBoxH264Socket, @unchecked Sendable {
     #expect(requestJSON(posts[1])["protocol"] == nil)
 
     model.close()
+}
+
+// MARK: - VNC screens that do not finish opening
+
+/// A viewer that is opening a VNC screen, and the attempt its page was given. Its scripts run nowhere.
+@MainActor private func openingVNCViewer(control: Bool) throws -> (viewer: BrowserBoxViewer, attempt: String) {
+    let viewer = BrowserBoxViewer()
+    var scripts: [String] = []
+    viewer.evaluateJS = { scripts.append($0) }
+    viewer.readPasteboard = { (nil, 0) }
+    viewer.show(path: vncGoodTicket, control: control, connection: URL(string: "http://127.0.0.1:49152")!, transport: .vnc)
+    viewer.received(["event": "ready"])
+    let sent = scripts.last(where: { $0.contains("connect.apply") })
+    let connect = try #require(sent)
+    let found = connect.range(of: "[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}", options: .regularExpression)
+    let id = try #require(found)
+    return (viewer, String(connect[id]))
+}
+
+@MainActor @Test func vncScreenThatGoesQuietEndsInsteadOfConnectingForever() async throws {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    viewer.evaluateJS = { _ in }
+    viewer.vncOpenTimeout = .milliseconds(100)
+    viewer.show(path: vncGoodTicket, control: false, connection: URL(string: "http://127.0.0.1:49152")!, transport: .vnc)
+    #expect(viewer.link == .opening(control: false))
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline, viewer.link == .opening(control: false) {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    // `.ended` is what the model's next read opens again.
+    #expect(viewer.link == .ended("The screen did not answer in time."))
+    viewer.disconnect()
+}
+
+@MainActor @Test func tryAgainKeepsAVNCScreenThatConnectsBeforeTheNewTicket() throws {
+    _ = NSApplication.shared
+    let (viewer, attempt) = try openingVNCViewer(control: false)
+    let retry = viewer.opening(control: false)
+    #expect(viewer.openRequest == retry)
+    viewer.received(["event": "connect", "control": false, "attempt": attempt])
+    #expect(viewer.link == .watching)
+    #expect(viewer.openRequest == nil) // The ticket on its way is dropped, so it cannot replace the live screen.
+
+    // Taking over is another screen: late events from the watching one are ignored.
+    viewer.opening(control: true)
+    viewer.received(["event": "connect", "control": false, "attempt": attempt])
+    #expect(viewer.link == .opening(control: true))
+    viewer.disconnect()
+}
+
+@MainActor @Test func tryAgainOutlivesTheVNCScreenItReplaces() throws {
+    _ = NSApplication.shared
+    let (viewer, attempt) = try openingVNCViewer(control: false)
+    let retry = viewer.opening(control: false)
+    viewer.received(["event": "disconnect", "attempt": attempt])
+    #expect(viewer.link == .opening(control: false))
+    #expect(viewer.openRequest == retry)
+    viewer.disconnect()
 }
 
 // MARK: - 6. Reparenting BrowserBoxNativeView Without Reconnecting or 0×0 Crashes

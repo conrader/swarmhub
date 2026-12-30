@@ -958,10 +958,50 @@ public final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchec
     }
 }
 
+/// How long a screen stays on VNC after H.264 gave up. One slow start must not cost every later open the faster stream:
+/// VNC needs several round trips more to its first picture.
+public struct BrowserBoxH264Fallback: Equatable, Sendable {
+    /// The first pause; each further failure in a row doubles it, up to `longestPause`.
+    public static let firstPause: TimeInterval = 2 * 60
+    public static let longestPause: TimeInterval = 30 * 60
+
+    private var failures = 0
+    private var pausedUntil: Date?
+    private var off = false
+
+    public init() {}
+
+    /// Whether the next open uses VNC.
+    public func isActive(at now: Date = .now) -> Bool {
+        if off { return true }
+        guard let pausedUntil else { return false }
+        return now < pausedUntil
+    }
+
+    /// The stream was too slow or broke off before its first picture: worth another try later.
+    public mutating func gaveUp(at now: Date = .now) {
+        failures += 1
+        let pause = Self.firstPause * pow(2, Double(min(failures, 10) - 1))
+        pausedUntil = now.addingTimeInterval(min(pause, Self.longestPause))
+    }
+
+    /// This device cannot play the stream, or the server refuses it: no other try.
+    public mutating func turnOff() { off = true }
+
+    public mutating func pictureArrived() { self = BrowserBoxH264Fallback() }
+}
+
 /// Manages the native H.264 binary WebSocket connection to `/desktop/session/<ticket>`,
 /// 409 Conflict detection, first-keyframe timeout + automatic VNC fallback signaling, and FIFO-ordered outbound frames.
 @MainActor public final class BrowserBoxH264Client {
-    public static let defaultFirstFrameTimeout: Duration = .milliseconds(2500)
+    /// How long the server may stay silent before the first picture. The SSH channel, the WebSocket upgrade and the box's
+    /// door each cost a round trip, and a slow link takes most of a second for one. Falling back costs more than waiting:
+    /// a new ticket, a page and the whole RFB handshake.
+    public static let defaultFirstFrameTimeout: Duration = .seconds(8)
+    /// The same once the stream itself answered: only the encoder's start and one keyframe are left.
+    public static let defaultEncoderStartTimeout: Duration = .seconds(5)
+    /// The longest wait for the first picture, whatever keeps arriving.
+    public static let defaultFirstFrameLimit: Duration = .seconds(20)
     public static let defaultPingInterval: Duration = .seconds(20)
     public nonisolated static let conflictMessage = "Another device currently has control."
 
@@ -973,6 +1013,8 @@ public final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchec
     }()
 
     public var firstFrameTimeout: Duration = BrowserBoxH264Client.defaultFirstFrameTimeout
+    public var encoderStartTimeout: Duration = BrowserBoxH264Client.defaultEncoderStartTimeout
+    public var firstFrameLimit: Duration = BrowserBoxH264Client.defaultFirstFrameLimit
     public var pingInterval: Duration = BrowserBoxH264Client.defaultPingInterval
 
     public var makeSocket: @Sendable (URLRequest) -> any BrowserBoxH264Socket = { request in
@@ -1003,6 +1045,10 @@ public final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchec
     private var receiveTask: Task<Void, Never>?
     private var sendTask: Task<Void, Never>?
     private var firstFrameTimerTask: Task<Void, Never>?
+    /// When the wait for the first picture ends for good; set when it begins, cleared while paused.
+    private var firstFrameDeadline: ContinuousClock.Instant?
+    /// The server sent something on this connection.
+    private var streamAnswered = false
     private var pingTask: Task<Void, Never>?
     private var outboundContinuation: AsyncStream<Data>.Continuation?
     private var converterResetFlag: OSAllocatedUnfairLock<Bool>?
@@ -1047,7 +1093,7 @@ public final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchec
                     try await ws.send(frame)
                 } catch {
                     if Task.isCancelled { break }
-                    let conflict = Self.conflictDetail(socketStatus: ws.httpStatusCode, error: error)
+                    let conflict = Self.conflictDetail(control: control, socketStatus: ws.httpStatusCode, error: error)
                     continuation.finish()
                     ws.cancel(with: .abnormalClosure, reason: nil)
                     await self?.handleSendFailed(
@@ -1092,6 +1138,9 @@ public final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchec
                             return
                         }
                     case .data(let chunk):
+                        if !deliveredFirstFrame {
+                            await self?.handleStreamProgress(generation: currentGen)
+                        }
                         let serverMessages = try decoder.decodeServerMessages(chunk)
                         for msg in serverMessages {
                             if Task.isCancelled { return }
@@ -1156,7 +1205,7 @@ public final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchec
                 }
             } catch {
                 if Task.isCancelled { return }
-                let conflict = Self.conflictDetail(socketStatus: ws.httpStatusCode, error: error)
+                let conflict = Self.conflictDetail(control: expectedControl, socketStatus: ws.httpStatusCode, error: error)
                 await self?.handleSocketEnded(
                     generation: currentGen,
                     deliveredFirstFrame: deliveredFirstFrame,
@@ -1184,6 +1233,7 @@ public final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchec
         if paused {
             firstFrameTimerTask?.cancel()
             firstFrameTimerTask = nil
+            firstFrameDeadline = nil
         } else if wasPaused && !hasReceivedFirstFrame && socket != nil {
             armFirstFrameTimer(generation: generation)
         }
@@ -1212,7 +1262,10 @@ public final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchec
         enqueueOutbound(.clipboard(text))
     }
 
-    private nonisolated static func conflictDetail(socketStatus: Int?, error: Error) -> String? {
+    /// Any number of people may watch, so only a controller can meet another one. Older servers answer 409 for every
+    /// screen they could not reach; a watcher then falls back like after any other failure.
+    private nonisolated static func conflictDetail(control: Bool, socketStatus: Int?, error: Error) -> String? {
+        guard control else { return nil }
         if case BrowserBoxH264SocketError.httpStatus(409, let detail) = error {
             return detail ?? conflictMessage
         }
@@ -1262,12 +1315,23 @@ public final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchec
         firstFrameTimerTask?.cancel()
         firstFrameTimerTask = nil
         guard socket != nil, !hasReceivedFirstFrame, !isPaused, self.generation == generation else { return }
-        let timeout = firstFrameTimeout
+        let now = ContinuousClock.now
+        let deadline = firstFrameDeadline ?? now.advanced(by: firstFrameLimit)
+        firstFrameDeadline = deadline
+        let silence = streamAnswered ? min(firstFrameTimeout, encoderStartTimeout) : firstFrameTimeout
+        let end = min(now.advanced(by: silence), deadline)
         firstFrameTimerTask = Task { [weak self] in
-            try? await Task.sleep(for: timeout)
+            try? await Task.sleep(until: end, clock: .continuous)
             guard !Task.isCancelled, let self, self.generation == generation, !self.hasReceivedFirstFrame, !self.isPaused else { return }
             self.triggerFallback(generation: generation, reason: "Timed out waiting for first H.264 keyframe.")
         }
+    }
+
+    /// Something arrived before the first picture: the connection works, so the silence is counted from here.
+    private func handleStreamProgress(generation: UInt64) {
+        guard self.generation == generation, !hasReceivedFirstFrame else { return }
+        streamAnswered = true
+        armFirstFrameTimer(generation: generation)
     }
 
     private func handleSendFailed(generation: UInt64, errorDescription: String, conflictDetail: String?) {
@@ -1326,6 +1390,8 @@ public final class URLSessionBrowserBoxH264Socket: BrowserBoxH264Socket, @unchec
         if incrementGeneration { generation &+= 1 }
         firstFrameTimerTask?.cancel()
         firstFrameTimerTask = nil
+        firstFrameDeadline = nil
+        streamAnswered = false
         pingTask?.cancel()
         pingTask = nil
         receiveTask?.cancel()

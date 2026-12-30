@@ -127,6 +127,13 @@ private func json(_ request: URLRequest) -> [String: Any] {
     #expect(try await c.browserBoxTicket(bot: bot, control: true) == goodTicket)
     let sent = try #require(MockHTTPProtocol.recorded(host).first)
     #expect(json(sent)["control"] as? Bool == true)
+    #expect(sent.timeoutInterval >= 400)
+
+    // A running box starts nothing, so a silent request must not hold the screen for minutes.
+    _ = try await c.browserBoxTicket(bot: bot, control: false, existingOnly: true)
+    let resumed = try #require(MockHTTPProtocol.recorded(host).last)
+    #expect(json(resumed)["existing_only"] as? Bool == true)
+    #expect(resumed.timeoutInterval == BrowserBoxURL.resumeSeconds)
 
     let (bad, _) = client { _ in (200, ["path": "/desktop/session/nope"]) }
     await #expect(throws: BrowserBox.Failure.invalidTicket) { try await bad.browserBoxTicket(bot: bot, control: false) }

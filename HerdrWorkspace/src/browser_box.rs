@@ -3035,7 +3035,8 @@ pub(crate) async fn connect_cdp_for_bot(
 /// Whether `bot` may have a box: it is registered and it is the bot that has the browser (`holder`).
 pub(crate) fn present(history: crate::history::History, folder: PathBuf) -> Present {
     Arc::new(move |bot| {
-        let found = history.db().map_err(|_| ()).and_then(|db| {
+        // Off the writer's lock, like `routes::known`: opening a screen asks this twice.
+        let found = history.reader().map_err(|_| ()).and_then(|db| {
             Ok((crate::bots::one(&db, bot).map_err(|_| ())?, holder(&db, &folder).map_err(|_| ())?))
         });
         match found {

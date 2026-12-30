@@ -307,7 +307,8 @@ extension HerdrClient {
         if existingOnly { options["existing_only"] = true }
         if let streamProtocol { options["protocol"] = streamProtocol }
         let body = try JSONSerialization.data(withJSONObject: options)
-        let answer: Ticket = try await boxCall(request(boxPath(bot), method: "POST", body: body, timeout: BrowserBox.startSeconds),
+        let timeout = existingOnly ? BrowserBoxURL.resumeSeconds : BrowserBox.startSeconds
+        let answer: Ticket = try await boxCall(request(boxPath(bot), method: "POST", body: body, timeout: timeout),
                                                missing: .notOnServer)
         guard let path = answer.path, BrowserBox.validTicketPath(path) else { throw BrowserBox.Failure.invalidTicket }
         return path
