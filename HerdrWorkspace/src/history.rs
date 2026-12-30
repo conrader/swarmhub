@@ -1785,6 +1785,39 @@ impl History {
         tx.commit()
     }
 
+    /// Takes the waiting messages of `bot` off a session that ended before they were typed. From then on they are
+    /// messages to the bot (`bot_message`), so its next session gets them, in the same order. Returns how many moved.
+    pub(crate) fn unbind_person_pending(
+        db: &mut Connection,
+        bot: &str,
+        address: &str,
+        created_ms: u64,
+    ) -> rusqlite::Result<usize> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tasks: Vec<i64> = {
+            let mut rows = tx.prepare(
+                "UPDATE OR IGNORE person_pending SET bot_message=1,core_id='',address='',created_ms=0,
+                    client_id=coalesce(client_id,(SELECT client_message_id FROM journal WHERE id=person_pending.task))
+                 WHERE bot=?1 AND address=?2 AND created_ms=?3 AND bot_message=0 AND state='pending'
+                 RETURNING task",
+            )?;
+            let moved = rows
+                .query_map(params![bot, address, created_ms], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            moved
+        };
+        for task in &tasks {
+            tx.execute(
+                "UPDATE journal SET core_id='',address=NULL,created_ms=NULL,task_origin='user',parent_bot_id=?2,
+                    detail='Waiting for the bot.'
+                 WHERE id=?1 AND state='pending'",
+                params![task, bot],
+            )?;
+        }
+        tx.commit()?;
+        Ok(tasks.len())
+    }
+
     pub(crate) fn finish_person_burst(
         db: &mut Connection,
         batch: &[PersonPending],

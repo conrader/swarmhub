@@ -4087,9 +4087,19 @@ fn steer_not_typed(error: &ApiError) -> bool {
 fn is_input_error(error: &ApiError) -> bool {
     match error {
         ApiError::Recorded(inner, _) => is_input_error(inner),
-        ApiError::Core(Failure::Input(_)) => true,
+        // The message is fine, only its session ended: the bot's queue takes it.
+        ApiError::Core(error @ Failure::Input(_)) => !error.not_running(),
         _ => false,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_steer_into_an_ended_session_is_kept_for_the_bot_and_not_given_back() {
+    let ended = ApiError::from(Failure::Input(core::NOT_RUNNING)).recorded(7);
+    assert!(steer_not_typed(&ended));
+    assert!(!is_input_error(&ended));
+    assert!(is_input_error(&ApiError::from(Failure::Input("Invalid turn reference."))));
 }
 
 fn keep_failed_steer(
@@ -4538,11 +4548,28 @@ async fn send_message(
         .await.map_err(|_| Failure::Uncertain)?
 }
 
+/// The bot whose session this was, also when the session is gone.
+fn session_bot(history: &History, address: &str, created: u64) -> Option<String> {
+    let db = history.reader().ok()?;
+    let key: String = db
+        .query_row(
+            "SELECT launch_key FROM journal WHERE address=?1 AND created_ms=?2 AND launch_key IS NOT NULL
+             ORDER BY id DESC LIMIT 1",
+            rusqlite::params![address, created],
+            |row| row.get(0),
+        )
+        .ok()?;
+    match bots::of_launch(&db, &key) {
+        Ok(bots::Who::Bot(bot)) => Some(bot.id),
+        _ => None,
+    }
+}
+
 async fn send_message_inner(
     w: Workspace,
     id: String,
     created: u64,
-    body: Message,
+    mut body: Message,
     files: Vec<groups::Upload>,
 ) -> Result<Response, ApiError> {
     let arrival = tokio::time::Instant::now();
@@ -4580,7 +4607,21 @@ async fn send_message_inner(
         )
         .into());
     }
-    let agent = messaged_agent(&w, &id, created).await?;
+    let found = messaged_agent(&w, &id, created).await;
+    let ended = match &found {
+        Ok(agent) => agent.require_live().is_err(),
+        Err(error) => matches!(error, ApiError::Core(Failure::Missing))
+            || matches!(error, ApiError::Core(Failure::Rejected(kind, _)) if kind == "not_found"),
+    };
+    // The session ended, its bot did not. Without an ID of its own a repeated message could not be recognized.
+    if ended
+        && body.client_message_id.is_some()
+        && let Some(bot) = session_bot(&w.history, &id, created)
+    {
+        body.expected_core = None;
+        return bot_messages::admit_for_next_session(&w, &bot, body, &files, arrival).map(bot_messages::accepted);
+    }
+    let agent = found?;
     agent.require_live()?;
     let quote = if let Some(target) = body.reply_to {
         if target.core != session_core {
@@ -4948,6 +4989,15 @@ async fn send_message_inner(
             if enqueue_for_blocked(Some(window)) {
                 return Ok(DirectOutcome::Queued);
             }
+        }
+        // The session ended before it took the message. The desk gives it to the bot's next session.
+        if let Err(ref error) = outcome
+            && bot_id.is_some()
+            && agent.is_holder()
+            && bots::desk::ended_unsent(&w, &agent, error).await
+            && enqueue_for_blocked(None)
+        {
+            return Ok(DirectOutcome::Queued);
         }
         let sent = finish_task(&w.history, record, outcome);
         if let Ok(ref delivery) = sent

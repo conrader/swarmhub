@@ -2211,6 +2211,12 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
                AND state IN ('pending','typing','deferred'))",
         [],
     )?;
+    ctx.db.execute(
+        "DELETE FROM bot_state WHERE key GLOB 'person_starts:*' AND NOT EXISTS (
+             SELECT 1 FROM person_pending WHERE task=CAST(substr(bot_state.key,15) AS INTEGER)
+               AND state IN ('pending','delivering'))",
+        [],
+    )?;
     Ok(jobs + uncertain + expired_late + spent.len() + sleeping_dropped)
 }
 

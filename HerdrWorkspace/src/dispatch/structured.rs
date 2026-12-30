@@ -629,7 +629,10 @@ impl Direct<'_> {
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
-const BIND_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long the workspace waits for a session to publish its endpoint. It counts from the start of the session, but the
+/// wrapper's own `START_TIMEOUT` counts only from the start of its provider. On a busy host the wrapper can need half a
+/// minute to get there (#todo-7827: 29 s), so this has to be longer than both together.
+const BIND_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(40);
 
 pub(crate) trait Wire {
@@ -733,7 +736,7 @@ pub(crate) async fn bind(h: &History, a: &Terminal, key: &str) -> Result<(), Fai
     if fenced == 0 && route(h, a, None)?.is_some_and(|d| d.endpoint(a).is_ok()) {
         return Ok(());
     }
-    Err(Failure::Input("The structured provider did not start."))
+    Err(Failure::Input(claude_stream::NOT_STARTED))
 }
 
 /// Why the wrapper ended before it could take a message (`save_start_failure`).
@@ -4323,8 +4326,34 @@ mod tests {
             let result =
                 tokio::join!(open_session(&mut wire, p, "/tmp", None, deadline), provider).0;
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-            assert!(Instant::now() < deadline + (BIND_TIMEOUT - START_TIMEOUT));
+            assert!(Instant::now() < deadline + Duration::from_secs(5));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_but_healthy_start_on_a_busy_host_is_still_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace")).unwrap();
+        let (_, key) = history
+            .start_launch("core", "bot", "first", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let a: Terminal = serde_json::from_value(json!({"address":"t1","created_ms":12,"state":"live","name":"bot","template":"agy","labels":{"swarmhub.launch":key}})).unwrap();
+        Protocol::Acp.pin(&history.db().unwrap(), &key).unwrap();
+        // The wrapper reached its provider after 29 s, and the provider then used nearly all the time it has.
+        let late = Duration::from_secs(29) + START_TIMEOUT - Duration::from_secs(1);
+        let publish = async {
+            tokio::time::sleep(late).await;
+            let published = history.db().unwrap().execute(
+                "UPDATE structured_launches SET endpoint='/tmp/turn',provider_session='late'
+                 WHERE launch_key=?1 AND endpoint IS NULL",
+                [&key],
+            );
+            assert_eq!(published.unwrap(), 1, "the session was given up too early");
+        };
+        let (bound, ()) = tokio::join!(bind(&history, &a, &key), publish);
+        assert!(bound.is_ok());
+        assert!(route(&history, &a, None).unwrap().unwrap().endpoint(&a).is_ok());
     }
 
     #[tokio::test(start_paused = true)]
