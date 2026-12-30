@@ -4,6 +4,8 @@ struct ServerLoadLabel: View {
     @Environment(\.locale) private var locale
     let server: HerdrServer
     let average: Double?
+    /// Only for the tooltip, which says how much of the server the load is.
+    var cores: Int? = nil
     var isLoading = false
 
     var body: some View {
@@ -13,7 +15,7 @@ struct ServerLoadLabel: View {
             Text("Load \(value ?? "—")").fixedSize()
         }
         .monospacedDigit()
-        .help("One-minute load average for \(server.name)")
+        .help(HoverHelp.serverLoad(average: average, cores: cores, server: server.name, isLoading: isLoading, locale: locale))
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isStaticText)
         .accessibilityLabel("One-minute load average for \(server.name)")
@@ -35,7 +37,7 @@ struct WorkingAgentsLabel: View {
             .monospacedDigit()
             .foregroundStyle(counts.total == 0 ? .tertiary : .secondary)
         }
-        .help(counts.summary(locale: L10n.renderLocale))
+        .help(HoverHelp.workingAgents(counts, locale: L10n.renderLocale))
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isStaticText)
         .accessibilityLabel(counts.summary(locale: L10n.renderLocale))
@@ -45,15 +47,15 @@ struct WorkingAgentsLabel: View {
 
 struct QuotaServerLoad: View {
     @EnvironmentObject private var store: AppStore
-    @State private var load: Double?
+    @State private var load: ServerLoadSnapshot?
     let server: HerdrServer
 
-    private func count(_ value: Int?, short: String, label: String) -> some View {
+    private func count(_ value: Int?, short: String, label: String, kind: HoverHelp.ServerCount) -> some View {
         let amount = value.map { String($0) } ?? "—"
         let description = "Working \(label) on \(server.name)"
         return Text("\(short) \(amount)")
             .monospacedDigit().fixedSize()
-            .help("\(description): \(value == nil ? "unavailable" : amount)")
+            .help(HoverHelp.serverCount(value, of: kind, server: server.name))
             .accessibilityLabel(description)
             .accessibilityValue(value == nil ? "Unavailable" : amount)
     }
@@ -61,16 +63,16 @@ struct QuotaServerLoad: View {
     var body: some View {
         let activity = store.helperRosters[server.id]?.activity(for: server)
         HStack(spacing: 6) {
-            if let load {
-                ServerLoadLabel(server: server, average: load).fixedSize()
+            if let load, let average = load.oneMinuteLoadAverage {
+                ServerLoadLabel(server: server, average: average, cores: load.cpuCores).fixedSize()
             }
-            count(activity?.agents, short: "A", label: "agents")
-            count(activity?.helpers, short: "H", label: "helpers")
+            count(activity?.agents, short: "A", label: "agents", kind: .agents)
+            count(activity?.helpers, short: "H", label: "helpers", kind: .helpers)
         }.padding(.leading, 8).task {
             let clock = ContinuousClock()
             while !Task.isCancelled {
                 let nextPoll = clock.now + .seconds(60)
-                let reading = try? await store.herdrClient(for: server).serverLoadAverage()
+                let reading = try? await store.herdrClient(for: server).serverLoad()
                 guard !Task.isCancelled, store.theHerdrServer == server else { return }
                 load = reading
                 do { try await clock.sleep(until: nextPoll) }
@@ -91,13 +93,6 @@ struct AIQuotaFooter: View {
     var workingAgents: (@MainActor () -> WorkingAgentCounts?)? = nil
     var refreshServerLoad: (@Sendable () async -> ServerLoadSnapshot?)? = nil
     @State private var showing = false
-
-    private var helpText: String {
-        if let selected, let window = selected.row.quota.weekly ?? selected.row.quota.shortWindow {
-            return "\(selected.row.quota.provider) (\(selected.row.sourceLabel), \(AIQuota.name(of: window))): \(window.usedPercent)% used — Click for all AI usage limits"
-        }
-        return "AI usage limits"
-    }
 
     private var accessibilityValueText: String {
         let all = quotas.compactMap { entry in
@@ -156,7 +151,7 @@ struct AIQuotaFooter: View {
             }.contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(helpText)
+        .help(HoverHelp.quotaFooter(quotas, selected: selected?.row))
         .accessibilityLabel("AI usage limits")
         .accessibilityValue(accessibilityValueText)
         .popover(isPresented: $showing, arrowEdge: .top) {
@@ -349,6 +344,8 @@ struct AIQuotaDetails: View {
                     .font(.caption2).foregroundStyle(.secondary)
             }
         }
+        .contentShape(Rectangle())
+        .help(HoverHelp.quotaWindow(window) + "\n" + HoverHelp.quotaMeaning)
     }
 
     private func serverLoadSection(_ display: ServerLoadDisplay) -> some View {
@@ -368,16 +365,16 @@ struct AIQuotaDetails: View {
                 }
             }
             if let cpu = display.cpuLine {
-                serverLoadMetric(label: "CPU", value: cpu)
+                serverLoadMetric(label: "CPU", value: cpu, help: HoverHelp.cpuLine)
             }
             if let memory = display.memoryLine {
-                serverLoadMetric(label: "Memory", value: memory)
+                serverLoadMetric(label: "Memory", value: memory, help: HoverHelp.memoryLine)
             }
             if let activity = display.activityLine {
-                serverLoadMetric(label: "Active", value: activity)
+                serverLoadMetric(label: "Active", value: activity, help: HoverHelp.activityLine)
             }
             if let working = display.workingLine {
-                serverLoadMetric(label: L10n.tr("Working"), value: working)
+                serverLoadMetric(label: L10n.tr("Working"), value: working, help: HoverHelp.workingLine)
                     .accessibilityElement(children: .ignore)
                     .accessibilityAddTraits(.isStaticText)
                     .accessibilityLabel(L10n.tr("Working"))
@@ -389,7 +386,7 @@ struct AIQuotaDetails: View {
         .accessibilityIdentifier("quota.popover.serverLoad")
     }
 
-    private func serverLoadMetric(label: String, value: String) -> some View {
+    private func serverLoadMetric(label: String, value: String, help: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(label)
                 .font(.caption)
@@ -404,6 +401,8 @@ struct AIQuotaDetails: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }
+        .contentShape(Rectangle())
+        .help(help)
     }
 }
 

@@ -782,9 +782,8 @@ pub(crate) fn replaced_session(w: &Workspace, bot: &Bot) {
     });
 }
 
-/// Starts the clock and the watch.
+/// Starts the clock and the watch. The server has called `recover_outbox` before.
 pub(crate) fn start_serving(w: Workspace) {
-    recover_outbox(&w.history);
     crate::jobs::start_serving(w.clone());
     tokio::spawn(super::ci::serve(w.history.clone()));
     tokio::spawn(serve_people(w.clone(), PERSON_POLL));
@@ -1066,6 +1065,9 @@ async fn tick(
         };
         let overloaded = agents.is_some() && crate::one_minute_load().zip(std::thread::available_parallelism().ok())
             .is_some_and(|(load, cpus)| load >= 1.5 * cpus.get() as f64);
+        // Git reads outside the transaction below, whose sweep makes Todos of the findings that stay open.
+        let history = w.history.clone();
+        let _ = tokio::task::spawn_blocking(move || super::review_merge::close_settled(&history, now())).await;
         let approved_wa_drafts = super::write(&w.history, |ctx| {
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
@@ -2746,6 +2748,26 @@ async fn person_core(
     Ok((hello.core.id.clone(), Some(hello)))
 }
 
+/// Whether `agent` runs no more. A backend that does not answer says nothing.
+async fn session_has_ended(w: &Workspace, agent: &Terminal) -> bool {
+    use crate::core::Failure;
+    match w.refresh_agent(agent).await {
+        Ok(current) => current.launch_key() != agent.launch_key() || current.require_live().is_err(),
+        Err(Failure::Missing) => true,
+        // Core's word for a terminal it no longer has.
+        Err(Failure::Rejected(kind, _)) => kind == "not_found",
+        Err(_) => false,
+    }
+}
+
+/// Whether a failed send proves that the message was not typed because its session ended, for example when its program
+/// did not start in time. The bot outlives its session, so the next one can take the message. Do not ask this of a
+/// send that may paste the text a second time (`warm::allow_recovery_write`): its error can be about the second paste.
+pub(crate) async fn ended_unsent(w: &Workspace, agent: &Terminal, error: &crate::core::Failure) -> bool {
+    matches!(crate::delivery_failure(error).0, crate::history::State::NotSent)
+        && (error.not_running() || session_has_ended(w, agent).await)
+}
+
 /// Delivers the next queued person turn once its agent is free.
 pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> bool {
     use crate::{core::Failure, history::{History, State}};
@@ -2794,6 +2816,20 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
                 crate::dispatch::structured::reconcile_terminal(&w.history, agent)
             }
             Ok(_) | Err(Failure::Missing) => {
+                // The next session of a bot gets the message. A helper has no next session.
+                if let Some(bot) = item.bot.as_deref() {
+                    let Ok(mut db) = w.history.db() else {
+                        return false;
+                    };
+                    match History::unbind_person_pending(&mut db, bot, &item.address, item.created_ms) {
+                        Ok(moved) if moved > 0 => {
+                            kick();
+                            return false;
+                        }
+                        Ok(_) => {}
+                        Err(_) => return false,
+                    }
+                }
                 return fail("The agent ended before the queued message could be sent.");
             }
             Err(_) => return false,
@@ -2846,7 +2882,12 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
         if !files.is_empty() && request.begin_effects(w, item.task).is_err() {
             return waiting("Waiting for the queue.");
         }
-        match crate::stage_message(w, &agent, &core_id, &item.prompt, &files).await {
+        let prepared = crate::stage_message(w, &agent, &core_id, &item.prompt, &files).await;
+        // A session that ended took its files with it. The next one gets its own copies.
+        if prepared.is_err() && session_has_ended(w, &agent).await {
+            return waiting("Waiting for a live session.");
+        }
+        match prepared {
             Ok(prompt) if crate::core::validate_task(&prompt).is_ok() => (!files.is_empty()).then_some(prompt),
             Ok(_) => return fail("The message with its attachment paths is too long."),
             // Core may already have stored a partial upload. Keep the effects fence
@@ -2932,13 +2973,13 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
         }
     }
     for todo_id in tracked_todo_ids {
-        let tagged = super::todo_autotrack::append_tracking_tag(&prompt, todo_id);
-        let fits = agent
-            .launch_key()
-            .is_none_or(|key| warm::task_fits(&w.history, key, &tagged).unwrap_or(true));
-        if fits {
-            prompt = tagged;
-        }
+        let raw_title = w
+            .history
+            .db()
+            .is_ok_and(|db| super::todo_autotrack::has_raw_title(&db, todo_id).unwrap_or(false));
+        prompt = super::todo_autotrack::append_person_tag(&prompt, todo_id, raw_title, |tagged| {
+            agent.launch_key().is_none_or(|key| warm::task_fits(&w.history, key, tagged).unwrap_or(true))
+        });
     }
     let rollback_tracked = |db: &rusqlite::Connection| {
         if let Some((ref bot_id, ref tasks)) = tracked_person {
@@ -3025,8 +3066,16 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
     } else {
         false
     };
+    // The session ended before it took the message, so the message goes back to the queue and the bot starts a new
+    // session for it. A message of its own to a bot is never pasted twice, and a holder session has no paste.
+    let ended_before_send = match &sent {
+        Err(error) if durable.is_some() || (item.bot.is_some() && agent.is_holder()) => {
+            ended_unsent(w, &agent, error).await
+        }
+        _ => false,
+    };
     let Ok(mut db) = w.history.db() else { return false };
-    if proven_dead_unstarted
+    if (proven_dead_unstarted || ended_before_send)
         && History::release_person_burst(&mut db, &batch, agent.launch_key(), active).is_ok()
     {
         rollback_tracked(&db);
@@ -4892,7 +4941,7 @@ pub(crate) const WATCHED_HELPERS: &str =
                     EXISTS(SELECT 1 FROM journal r WHERE r.reply_for=j.launch_key AND r.kind='reply'
                            AND r.id>(SELECT coalesce(max(t.id),j.id) FROM journal t
                                      WHERE t.kind='task' AND t.core_id=j.core_id AND t.address=j.address
-                                       AND t.created_ms=j.created_ms))
+                                       AND t.created_ms=j.created_ms AND t.state!='not_sent'))
              FROM helpers h JOIN journal j ON j.id=h.launch
              WHERE h.launch>?1 AND +j.core_id=?2 ORDER BY h.launch LIMIT 200";
 
@@ -4937,7 +4986,7 @@ fn helper_answered(db: &rusqlite::Connection, launch: i64, core_id: &str) -> rus
          WHERE r.reply_for=j.launch_key AND r.kind='reply'
            AND r.id>(SELECT coalesce(max(t.id),j.id) FROM journal t
                      WHERE t.kind='task' AND t.core_id=j.core_id AND t.address=j.address
-                       AND t.created_ms=j.created_ms))
+                       AND t.created_ms=j.created_ms AND t.state!='not_sent'))
          FROM journal j WHERE j.id=?1 AND j.core_id=?2",
     )?
     .query_row(params![launch, core_id], |row| row.get(0))
@@ -4948,6 +4997,9 @@ pub(crate) const BLOCKED_WINDOW_WAIT: &str = "Waiting for a window in the bot se
 pub(crate) const SCREEN_WAIT: &str = "Waiting for the session to show its message box.";
 /// The message box is back, or an earlier message goes first.
 pub(crate) const QUEUE_WAIT: &str = "Waiting for its turn in this session.";
+/// What the sender of a message to a structured session in the middle of a turn reads. The message itself waits with
+/// `QUEUE_WAIT`.
+pub(crate) const TURN_WAIT: &str = "Waiting for the running turn to end.";
 /// Why a message that was not typed for lack of a message box still waits. It never expires with one of these.
 pub(crate) const HOLDS: [&str; 3] = [BLOCKED_WINDOW_WAIT, SCREEN_WAIT, QUEUE_WAIT];
 /// How long a window must have been there before a person hears of it. Many close within seconds.

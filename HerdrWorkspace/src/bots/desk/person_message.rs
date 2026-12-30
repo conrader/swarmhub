@@ -11,6 +11,33 @@ pub(super) struct Request {
     fallback: Option<bots::quota_fallback::Target>,
 }
 
+/// How many sessions one message may start. A program that never stays up would otherwise be started for it for good.
+pub(super) const MAX_STARTS: i64 = 3;
+pub(super) const GAVE_UP: &str = "The bot's program was started 3 times for this message and did not stay up, so the message was not sent. Check the bot's program, then send the message again.";
+
+/// How many sessions were started for this message so far. The count outlives a restart of the workspace.
+/// `rules::give_up` deletes it once the message is settled.
+fn starts(w: &Workspace, task: i64) -> Result<i64, StoreError> {
+    Ok(w.history
+        .reader()?
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='person_starts:'||?1",
+            [task],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+fn count_start(w: &Workspace, task: i64) -> Result<(), StoreError> {
+    w.history.db()?.execute(
+        "INSERT INTO bot_state(key,value) VALUES('person_starts:'||?1,'1')
+         ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",
+        [task],
+    )?;
+    Ok(())
+}
+
 pub(super) enum Hold {
     Wait(String),
     Failed(&'static str),
@@ -173,10 +200,22 @@ impl Request {
             CompletionLaunch::Unmapped => Err(hold("Waiting for a unique bot session.")),
             CompletionLaunch::Absent => {
                 let bot = self.current(w, task)?;
+                // Every message that lost its session comes back here for a new one, however that session ended.
+                if starts(w, task).map_err(|_| hold("Waiting for storage."))? >= MAX_STARTS {
+                    return Err(Hold::Failed(GAVE_UP));
+                }
                 self.begin_effects(w, task)?;
-                start_configured(w, &bot, None, true)
-                    .await
-                    .map_err(|e| hold(&format!("Waiting to start the bot. {e}")))
+                let started = start_configured(w, &bot, None, true).await;
+                // Only a program that ran counts. Any other refusal can pass by itself or needs the person (another
+                // start in progress, no free place, Core away, a missing sign-in), and the message waits for that.
+                let ran = match &started {
+                    Ok(_) => true,
+                    Err(why) => why == crate::agent::claude_stream::NOT_STARTED,
+                };
+                if ran {
+                    count_start(w, task).map_err(|_| hold("Waiting for storage."))?;
+                }
+                started.map_err(|e| hold(&format!("Waiting to start the bot. {e}")))
             }
             CompletionLaunch::Current(i) => {
                 let agent = crate::dispatch::structured::reconcile_terminal(

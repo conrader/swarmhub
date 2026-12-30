@@ -689,3 +689,16 @@
 "Belongs to %@" = "Belongs to %@";
 "Link again" = "Link again";
 "Waking up…" = "Waking up…";
+"b = bots answering in their own chat, h = helpers doing a task for a bot. Idle ones are not counted." = "b = bots answering in their own chat, h = helpers doing a task for a bot. Idle ones are not counted.";
+"Working since: %@" = "Working since: %@";
+"Waiting for you since: %@" = "Waiting for you since: %@";
+"Last message: %@" = "Last message: %@";
+"Running since: %@" = "Running since: %@";
+"Waiting for your answer or decision." = "Waiting for your answer or decision.";
+"Working on something right now." = "Working on something right now.";
+"Has news you have not read yet." = "Has news you have not read yet.";
+"Idle and ready for your next message." = "Idle and ready for your next message.";
+"Asleep. Wakes when you write." = "Asleep. Wakes when you write.";
+"Its session is starting. It begins as soon as it is ready." = "Its session is starting. It begins as soon as it is ready.";
+"Message queued…" = "Message queued…";
+"Your message is waiting to be delivered. The bot starts as soon as it has it." = "Your message is waiting to be delivered. The bot starts as soon as it has it.";

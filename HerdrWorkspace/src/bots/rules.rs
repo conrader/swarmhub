@@ -572,6 +572,62 @@ enum Group {
     Opening,
     /// The rows after the first one, which share its group and are not counted again.
     Following(i64),
+    /// A new bot's first brief (`brief`): it counts like an ordinary message, but is a piece of work of its own.
+    Brief { by_person: bool },
+}
+
+/// Hands `receiver`, a bot that was just created, its first brief from the bot that created or proposed it.
+/// A hand-off, because a tell does not wake its receiver. Each brief is its own piece of work: two bots
+/// created together would otherwise share one, which can be handed to a single bot at a time.
+/// `by_person`: the person approved the bot together with this brief.
+pub(crate) fn brief(
+    ctx: &Ctx<'_>,
+    sender: &Bot,
+    receiver: &Bot,
+    text: &str,
+    by_person: bool,
+) -> rusqlite::Result<Result<Sent, SendRefusal>> {
+    if !sender.may_message {
+        return Ok(Err(SendRefusal::Other(
+            "the person turned off messages to other bots for you.".into(),
+        )));
+    }
+    // `clean` would cut a longer text off without a word.
+    let text = match clean(text, blocks::MESSAGE_CHARS) {
+        Some(cleaned) if text.trim().chars().count() <= blocks::MESSAGE_CHARS => cleaned,
+        _ => {
+            return Ok(Err(SendRefusal::Other(
+                "a brief is plain text of up to 4000 characters.".into(),
+            )));
+        }
+    };
+    deliver(
+        ctx,
+        sender,
+        None,
+        Kind::Handoff,
+        receiver,
+        &text,
+        "command",
+        &Default::default(),
+        Group::Brief { by_person },
+    )
+}
+
+/// A piece of work for one brief. No journal row has the id 0, so neither a later message sent without a task
+/// nor one sent in a turn takes this work up again.
+fn brief_work(ctx: &Ctx<'_>, sender: &Bot, by_person: bool) -> rusqlite::Result<Work> {
+    let id: i64 = ctx.db.query_row(
+        "INSERT INTO bot_work (started_by,owner,origin,anchor,chain,started_ms) VALUES (?1,?1,?2,0,?3,?4) RETURNING id",
+        params![
+            sender.id,
+            if by_person { "person" } else { "none" },
+            serde_json::to_string(&[&sender.id]).unwrap_or_default(),
+            ctx.now
+        ],
+        |row| row.get(0),
+    )?;
+    work(ctx.db, id)
 }
 
 /// A tell to every other bot that takes messages and is awake. Each recipient gets exactly what a single tell
@@ -716,7 +772,10 @@ fn deliver(
             }));
         }
     }
-    let work = work_for(ctx, sender, task)?;
+    let work = match group {
+        Group::Brief { by_person } => brief_work(ctx, sender, by_person)?,
+        _ => work_for(ctx, sender, task)?,
+    };
     let (from, name) = (notes::line(&sender.name), notes::line(&receiver.name));
     if work.state != "open" {
         return Ok(Err(SendRefusal::Other(format!(
@@ -804,7 +863,7 @@ fn deliver(
         |row| row.get(0),
     )?;
     match group {
-        Group::Alone => {}
+        Group::Alone | Group::Brief { .. } => {}
         Group::Opening => { ctx.db.execute("INSERT INTO bot_message_groups(message,group_id) VALUES(?1,?1)", [id])?; }
         Group::Following(first) => { ctx.db.execute("INSERT INTO bot_message_groups(message,group_id) VALUES(?1,?2)", params![id, first])?; }
     }
@@ -2211,6 +2270,12 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
                AND state IN ('pending','typing','deferred'))",
         [],
     )?;
+    ctx.db.execute(
+        "DELETE FROM bot_state WHERE key GLOB 'person_starts:*' AND NOT EXISTS (
+             SELECT 1 FROM person_pending WHERE task=CAST(substr(bot_state.key,15) AS INTEGER)
+               AND state IN ('pending','delivering'))",
+        [],
+    )?;
     Ok(jobs + uncertain + expired_late + spent.len() + sleeping_dropped)
 }
 
@@ -2966,6 +3031,8 @@ pub(crate) fn on_reply(
     super::card_defaults::record_isolated(ctx, bot, key, reply, text);
     // Every card of the reply is open until it is answered, replaced, out of date or withdrawn (`card_life`).
     super::card_life::record_isolated(ctx, bot, key, reply, text);
+    // Cards the main bot decides first are no news for the person yet: what it leaves to them notifies then.
+    let hidden_cards = super::card_fallback::hides_all(db, ctx.now, reply)?;
     let turn = turn(db, key, reply, false)?;
     let (ours, only_ours) = (turn.ours(), turn.only_ours());
     let Turn { tasks, typed, newest_person_task } = turn;
@@ -3179,7 +3246,7 @@ pub(crate) fn on_reply(
     if !only_ours && typed.iter().any(|typed| typed.mission.is_some()) && !visible.is_empty() {
         // The journal id lets the app match the person's reply even when the cycle was typed last.
         let prose = cycle.as_ref().map_or(text, |cycle| cycle.text.as_str());
-        entry(ctx, &bot.id, "said", prose, About { journal: Some(reply), ..About::default() }, true, true)?;
+        entry(ctx, &bot.id, "said", prose, About { journal: Some(reply), ..About::default() }, true, !hidden_cards)?;
         return goal_news(ctx);
     }
     if quiet || hidden || (visible.is_empty() && blocks::blocks(text).is_empty()) {
@@ -3195,7 +3262,7 @@ pub(crate) fn on_reply(
                 .query_row("SELECT at_ms FROM journal WHERE id=?1", [reply], |r| r.get(0))
                 .optional()?
                 .unwrap_or(ctx.now);
-            let blocking = notes::blocks_work(text);
+            let blocking = notes::blocks_work(text) && !hidden_cards;
             db.execute(
                 "INSERT INTO bot_history (bot,kind,text,at_ms,unread,notify,code,journal)
                  SELECT ?1,'said',?2,?3,1,
@@ -3226,11 +3293,12 @@ pub(crate) fn on_reply(
     // A mission cycle is shown the same way, unmarked: cycles come around the clock. Its weekly report is news.
     // A question that blocks work (a card with a default and a deadline) alerts the person whatever the turn was.
     let blocking = notes::blocks_work(text);
-    let notify = blocking
-        || match &cycle {
-            Some(cycle) if step.is_none() => cycle.notify,
-            _ => step.is_none() && !matches!(code.as_str(), "ask" | "tell" | "notice"),
-        };
+    let notify = !hidden_cards
+        && (blocking
+            || match &cycle {
+                Some(cycle) if step.is_none() => cycle.notify,
+                _ => step.is_none() && !matches!(code.as_str(), "ask" | "tell" | "notice"),
+            });
     let unread = blocking || step.is_some() || cycle.as_ref().is_none_or(|cycle| cycle.unread);
     let code = match (&step, &cycle) {
         (Some(_), _) => "goal".to_owned(),

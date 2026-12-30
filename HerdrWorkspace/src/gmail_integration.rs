@@ -270,7 +270,7 @@ impl Default for GmailApi {
     }
 }
 
-fn valid_gmail_id(id: &str) -> bool {
+pub(crate) fn valid_gmail_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -416,6 +416,53 @@ pub(crate) struct SendableAccount {
     pub id: String,
     pub email: String,
     pub label: String,
+    /// The account may send (`gmail.send`).
+    pub can_send: bool,
+    /// The account may save drafts (`gmail.compose`).
+    pub can_draft: bool,
+}
+
+/// What the person does with an email card. Each action needs its own Gmail permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PersonAction {
+    Send,
+    SaveDraft,
+}
+
+impl PersonAction {
+    fn allowed(self, scopes: &str) -> bool {
+        match self {
+            Self::Send => gmail_oauth::scopes_allow_send(scopes),
+            Self::SaveDraft => gmail_oauth::scopes_allow_draft(scopes),
+        }
+    }
+
+    /// Why the account the person chose cannot do this.
+    fn refusal(self, scopes: &str) -> &'static str {
+        match self {
+            Self::Send if gmail_oauth::scopes_allow_draft(scopes) => {
+                "The selected Gmail account can save drafts but not send. Reconnect it with send permission enabled."
+            }
+            Self::Send => {
+                "The selected Gmail account is read-only. Reconnect it with send permission enabled."
+            }
+            Self::SaveDraft => {
+                "The selected Gmail account cannot save drafts. Reconnect Gmail in Integrations to allow drafts."
+            }
+        }
+    }
+
+    fn unavailable(self) -> &'static str {
+        match self {
+            Self::Send => "No connected Gmail account with send permission is available.",
+            Self::SaveDraft => "No connected Gmail account with draft permission is available.",
+        }
+    }
+}
+
+/// An email card can use the account: the person can send from it, save a draft in it, or both.
+fn card_scopes(scopes: &str) -> bool {
+    gmail_oauth::scopes_allow_send(scopes) || gmail_oauth::scopes_allow_draft(scopes)
 }
 
 #[derive(Clone, Debug)]
@@ -432,6 +479,7 @@ pub(crate) enum PersonSendAccountError {
     Store(StoreError),
 }
 
+/// The enabled accounts an email card can offer, each with what it may do.
 pub(crate) fn list_sendable_accounts(db: &Connection) -> Result<Vec<SendableAccount>, StoreError> {
     let mut stmt = db.prepare(
         "SELECT id, email, label, scopes
@@ -451,8 +499,14 @@ pub(crate) fn list_sendable_accounts(db: &Connection) -> Result<Vec<SendableAcco
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows
         .into_iter()
-        .filter(|(_, _, _, scopes)| gmail_oauth::scopes_allow_send(scopes))
-        .map(|(id, email, label, _)| SendableAccount { id, email, label })
+        .map(|(id, email, label, scopes)| SendableAccount {
+            id,
+            email,
+            label,
+            can_send: gmail_oauth::scopes_allow_send(&scopes),
+            can_draft: gmail_oauth::scopes_allow_draft(&scopes),
+        })
+        .filter(|acc| acc.can_send || acc.can_draft)
         .collect())
 }
 
@@ -464,7 +518,7 @@ fn bot_sendable_grant_tiers(
     let grants = bot_enabled_grants(db, bot_name, bot_id)?;
     let mut tiers = std::collections::HashMap::new();
     for (acc, access) in grants {
-        if !gmail_oauth::scopes_allow_send(&acc.scopes) {
+        if !card_scopes(&acc.scopes) {
             continue;
         }
         let tier = if access.can_send_direct() {
@@ -484,27 +538,6 @@ fn bot_sendable_grant_tiers(
             .or_insert(tier);
     }
     Ok(tiers)
-}
-
-pub(crate) fn bot_default_sendable_account(
-    db: &Connection,
-    bot_name: &str,
-    bot_id: Option<&str>,
-) -> Result<Option<SendableAccount>, StoreError> {
-    let tiers = bot_sendable_grant_tiers(db, bot_name, bot_id)?;
-    if tiers.is_empty() {
-        return Ok(None);
-    }
-    let all = list_sendable_accounts(db)?;
-    let mut best: Option<(u8, SendableAccount)> = None;
-    for acc in all {
-        if let Some(&tier) = tiers.get(&acc.id)
-            && best.as_ref().is_none_or(|(best_tier, _)| tier < *best_tier)
-        {
-            best = Some((tier, acc));
-        }
-    }
-    Ok(best.map(|(_, acc)| acc))
 }
 
 /// Orders all enabled sendable Gmail accounts for a specific email draft while computing
@@ -541,12 +574,14 @@ pub(crate) fn list_sendable_accounts_for_draft(
     let bot_match = if bot_tiers.is_empty() {
         None
     } else {
-        let mut best: Option<(u8, SendableAccount)> = None;
+        // Between equal grants, an account that can also send comes first.
+        let mut best: Option<((u8, bool), SendableAccount)> = None;
         for acc in &accounts {
-            if let Some(&tier) = bot_tiers.get(&acc.id)
-                && best.as_ref().is_none_or(|(best_tier, _)| tier < *best_tier)
-            {
-                best = Some((tier, acc.clone()));
+            if let Some(&tier) = bot_tiers.get(&acc.id) {
+                let rank = (tier, !acc.can_send);
+                if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                    best = Some((rank, acc.clone()));
+                }
             }
         }
         best.map(|(_, acc)| acc)
@@ -575,8 +610,11 @@ pub(crate) fn list_sendable_accounts_for_draft(
     Ok((accounts, preferred))
 }
 
-pub(crate) fn resolve_person_send_account(
+/// The account an action on an email card uses: the one the person chose, else the draft's own From, else the
+/// bot's granted account, else the Comms sender, else the only account that allows the action.
+pub(crate) fn resolve_person_account(
     db: &Connection,
+    action: PersonAction,
     requested: Option<&str>,
     draft_from: Option<&str>,
     bot: Option<(&str, Option<&str>)>,
@@ -620,10 +658,8 @@ pub(crate) fn resolve_person_send_account(
                 "The selected Gmail account is disabled.",
             ));
         }
-        if !gmail_oauth::scopes_allow_send(&matched.scopes) {
-            return Err(PersonSendAccountError::Conflict(
-                "The selected Gmail account is read-only. Reconnect it with send permission enabled.",
-            ));
+        if !action.allowed(&matched.scopes) {
+            return Err(PersonSendAccountError::Conflict(action.refusal(&matched.scopes)));
         }
         Ok(to_resolved(matched))
     };
@@ -638,18 +674,21 @@ pub(crate) fn resolve_person_send_account(
 
     let sendable: Vec<AccountRecord> = all
         .into_iter()
-        .filter(|acc| acc.enabled && gmail_oauth::scopes_allow_send(&acc.scopes))
+        .filter(|acc| acc.enabled && action.allowed(&acc.scopes))
         .collect();
 
-    if let Some((bot_name, bot_id)) = bot
-        && let Some(bot_acc) = bot_default_sendable_account(db, bot_name, bot_id)
-            .map_err(PersonSendAccountError::Store)?
-        && let Some(matched) = sendable
+    if let Some((bot_name, bot_id)) = bot {
+        let tiers = bot_sendable_grant_tiers(db, bot_name, bot_id)
+            .map_err(PersonSendAccountError::Store)?;
+        // `min_by_key` keeps the first of equal tiers, so the oldest account wins.
+        if let Some(matched) = sendable
             .iter()
-            .find(|acc| acc.id == bot_acc.id)
+            .filter(|acc| tiers.contains_key(&acc.id))
+            .min_by_key(|acc| tiers[&acc.id])
             .cloned()
-    {
-        return Ok(to_resolved(matched));
+        {
+            return Ok(to_resolved(matched));
+        }
     }
 
     if let Some(from) = comms_preferred_from.map(str::trim).filter(|s| !s.is_empty())
@@ -662,9 +701,7 @@ pub(crate) fn resolve_person_send_account(
     }
 
     match sendable.len() {
-        0 => Err(PersonSendAccountError::Conflict(
-            "No connected Gmail account with send permission is available.",
-        )),
+        0 => Err(PersonSendAccountError::Conflict(action.unavailable())),
         1 => Ok(to_resolved(sendable.into_iter().next().unwrap())),
         _ => Err(PersonSendAccountError::BadRequest(
             "Multiple Gmail accounts are connected. Specify account_id to choose the From account.",
@@ -1025,9 +1062,9 @@ fn validate_propose_sender_spec(label: &str, raw: Option<&str>) -> Result<Option
 /// - When enabled Gmail accounts exist:
 ///   - For registered bots (`bot = Some((name, id))`), verifies the bot holds a draft-capable
 ///     grant (`draft_only`, `send_only`, `read_draft`, or `read_send`) and that any explicitly
-///     requested account is enabled, send-capable (has `gmail.send` scope), and granted to the bot.
+///     requested account is enabled, can send or save drafts, and is granted to the bot.
 ///   - For non-bot sessions (`bot = None`), validates any explicitly requested account against
-///     enabled send-capable Gmail accounts.
+///     enabled Gmail accounts that can send or save drafts.
 ///   - Returns `Ok(Some(canonical_email))` when an explicit sender was specified, or `Ok(None)`
 ///     when omitted (so downstream read/pending/send will prioritize the bot's granted default).
 /// - When no enabled Gmail accounts exist (legacy/no-Gmail setups):
@@ -1073,7 +1110,7 @@ pub(crate) fn resolve_propose_email_sender(
                 ));
             }
             if let Some((acc, _)) = matching.iter().find(|(_, access)| access.can_draft()) {
-                if !gmail_oauth::scopes_allow_send(&acc.scopes) {
+                if !card_scopes(&acc.scopes) {
                     return Err(format!(
                         "Gmail draft account `{}` is read-only (missing gmail.send OAuth scope). Reconnect it with send permission enabled.",
                         acc.email
@@ -1129,7 +1166,7 @@ pub(crate) fn resolve_propose_email_sender(
         if !acc.enabled {
             return Err(format!("The requested Gmail account `{}` is disabled.", acc.email));
         }
-        if !gmail_oauth::scopes_allow_send(&acc.scopes) {
+        if !card_scopes(&acc.scopes) {
             return Err(format!(
                 "Gmail draft account `{}` is read-only (missing gmail.send OAuth scope). Reconnect it with send permission enabled.",
                 acc.email
@@ -1184,7 +1221,7 @@ pub(crate) fn gmail_mcp_caps_for_launch(db: &Connection, launch: &str) -> (bool,
             let can_read = grants.iter().any(|(_, access)| access.can_read());
             let can_draft = grants
                 .iter()
-                .any(|(acc, access)| access.can_draft() && gmail_oauth::scopes_allow_draft(&acc.scopes));
+                .any(|(acc, access)| access.can_draft() && card_scopes(&acc.scopes));
             let can_send = grants
                 .iter()
                 .any(|(acc, access)| access.can_send_direct() && gmail_oauth::scopes_allow_send(&acc.scopes));
@@ -1218,11 +1255,6 @@ pub(crate) fn prompt_hint_for_bot(
         .filter(|(a, access)| access.can_send_direct() && gmail_oauth::scopes_allow_send(&a.scopes))
         .map(|(a, _)| format_acc(a))
         .collect();
-    let native_draft_accounts: Vec<String> = grants
-        .iter()
-        .filter(|(a, access)| access.can_draft() && gmail_oauth::scopes_allow_draft(&a.scopes))
-        .map(|(a, _)| format_acc(a))
-        .collect();
     let draft_accounts: Vec<String> = grants
         .iter()
         .filter(|(_, access)| access.can_draft())
@@ -1244,15 +1276,9 @@ pub(crate) fn prompt_hint_for_bot(
             direct_send_accounts.join(", ")
         ));
     }
-    if !native_draft_accounts.is_empty() {
-        parts.push(format!(
-            "save Gmail drafts ({}) via `gmail_draft` or `{cmd} gmail draft`",
-            native_draft_accounts.join(", ")
-        ));
-    }
     if !draft_accounts.is_empty() {
         parts.push(format!(
-            "propose 1-click human-approved emails ({}) via `{cmd} propose-email < draft.json`",
+            "propose or draft any email for the person ({}) via `gmail_draft` (or `{cmd} gmail draft`, `{cmd} propose-email < draft.json`: all make the same Email card, where the person chooses Save as draft in Gmail or Send)",
             draft_accounts.join(", ")
         ));
     }
@@ -1264,6 +1290,9 @@ pub(crate) fn prompt_hint_for_bot(
         hint.push_str(" You cannot send or propose outgoing emails.");
     } else if direct_send_accounts.is_empty() {
         hint.push_str(" Direct autonomous send is disabled; emails require human click approval.");
+    }
+    if !draft_accounts.is_empty() {
+        hint.push_str(" Never write an email as a fenced `draft` block: it is only a preview, without Send or Save.");
     }
     Ok(Some(hint))
 }
@@ -2600,6 +2629,27 @@ pub(crate) async fn send_person_email_with_api(
             )
         }
     }
+}
+
+/// Saves the email of a card as a real Gmail draft, inside its thread when it has one. An error may leave a draft
+/// in Gmail when the answer got lost, so the text for the person must not promise that nothing was saved.
+pub(crate) async fn save_person_draft_with_api(
+    history: &History,
+    vault: &Vault,
+    api: &GmailApi,
+    account: &ResolvedSendAccount,
+    email: &outbound::Email,
+    rfc_message_id: &str,
+    saved_at_ms: i64,
+) -> Result<DraftCreated, String> {
+    let message = outbound_gmail::Message::from_snapshot(email, rfc_message_id, saved_at_ms)
+        .ok_or_else(|| "Could not encode email to RFC-2822.".to_owned())?;
+    let created = api
+        .create_draft(history, vault, &account.vault_token_key, &message)
+        .await
+        .map_err(DirectSendError::into_message)?;
+    record_account_sync(history, &account.id, None, None);
+    Ok(created)
 }
 
 // =============================================================================
@@ -4282,6 +4332,8 @@ async fn execute_direct_send(
     }
 }
 
+/// Saves a draft straight into Gmail. Only the signed-in operator route `POST /api/integrations/gmail/draft` uses it.
+/// A bot's `gmail_draft` makes an Email card instead (`propose_draft_card`).
 #[allow(clippy::too_many_arguments)]
 async fn execute_create_draft(
     history: &History,
@@ -4854,6 +4906,16 @@ pub(crate) async fn answer(
     launch: &str,
     ask: Ask,
 ) -> Result<String, String> {
+    answer_with_api(w, core_id, launch, ask, &GmailApi::default()).await
+}
+
+pub(crate) async fn answer_with_api(
+    w: &Workspace,
+    core_id: Result<String, String>,
+    launch: &str,
+    ask: Ask,
+    api: &GmailApi,
+) -> Result<String, String> {
     core_id.map_err(session_error)?;
     let (bot_name, bot_id) = {
         let db = w
@@ -4873,16 +4935,125 @@ pub(crate) async fn answer(
             }
         }
     };
-    let value = execute_bot_ask(
-        &w.history,
-        w.vault.as_ref(),
-        &GmailApi::default(),
-        &bot_name,
-        bot_id.as_deref(),
-        ask,
-    )
-    .await?;
+    let value = if matches!(ask, Ask::Draft { .. }) {
+        propose_draft_card(w, api, launch, &bot_name, bot_id.as_deref(), ask)
+            .await
+            .map_err(DirectSendError::into_message)?
+    } else {
+        execute_bot_ask(
+            &w.history,
+            w.vault.as_ref(),
+            api,
+            &bot_name,
+            bot_id.as_deref(),
+            ask,
+        )
+        .await?
+    };
     serde_json::to_string_pretty(&value).map_err(|_| "Failed to format Gmail response.".to_owned())
+}
+
+/// `gmail_draft`: puts the email on the same card as `propose-email`. Nothing is written to Gmail here, but a reply
+/// reads its thread now, so the card already shows the subject and holds the headers that both buttons use.
+async fn propose_draft_card(
+    w: &Workspace,
+    api: &GmailApi,
+    launch: &str,
+    bot_name: &str,
+    bot_id: Option<&str>,
+    ask: Ask,
+) -> Result<Value, DirectSendError> {
+    let Ask::Draft { to, subject, body, cc, bcc, in_reply_to, thread_id, account } = ask else {
+        return Err(DirectSendError::Internal("Expected an email draft.".to_owned()));
+    };
+    let mut input = validate_email_inputs(
+        &to,
+        subject.as_deref().unwrap_or(""),
+        &body,
+        cc.as_deref(),
+        bcc.as_deref(),
+        in_reply_to.as_deref(),
+        thread_id.as_deref(),
+    )?;
+    if subject.is_none() && input.thread_id.is_none() {
+        return Err(DirectSendError::InvalidInput(
+            "Missing required `subject` for a new email.".to_owned(),
+        ));
+    }
+    // A thread belongs to one mailbox. Without a thread or an `account`, the person picks From on the card.
+    let account_req = account.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let chosen = if account_req.is_some() || input.thread_id.is_some() {
+        let db = w
+            .history
+            .db()
+            .map_err(|_| DirectSendError::Internal("Could not open workspace database.".to_owned()))?;
+        let (record, access) = resolve_bot_action_account(
+            &db,
+            bot_name,
+            bot_id,
+            account_req,
+            BotAccountAction::NativeDraft,
+        )?;
+        if !card_scopes(&record.scopes) {
+            return Err(DirectSendError::Forbidden(
+                "This Gmail account is read-only. Reconnect Gmail in Integrations to allow drafts or sending."
+                    .to_owned(),
+            ));
+        }
+        Some((record, access))
+    } else {
+        None
+    };
+    if let Some((record, access)) = &chosen
+        && input.thread_id.is_some()
+    {
+        let vault = w
+            .vault
+            .as_ref()
+            .ok_or_else(|| DirectSendError::Internal("SwarmHub Vault is not configured.".to_owned()))?;
+        resolve_reply_threading(api, &w.history, vault, record, access.can_read(), &mut input).await?;
+    }
+    if subject.is_none() && input.subject.is_empty() {
+        return Err(DirectSendError::InvalidInput(
+            "Missing required `subject` for this email.".to_owned(),
+        ));
+    }
+    let list = |addresses: &[String]| (!addresses.is_empty()).then(|| addresses.join(", "));
+    let proposal = crate::email_drafts::ProposeDraft {
+        to: input.to.join(", "),
+        subject: input.subject.clone(),
+        body: input.body,
+        from: chosen.map(|(record, _)| record.email),
+        account: None,
+        cc: list(&input.cc),
+        bcc: list(&input.bcc),
+        in_reply_to: input.in_reply_to,
+        thread_id: input.thread_id.clone(),
+    };
+    let from = proposal.from.clone();
+    let proposed = {
+        let mut db = w
+            .history
+            .db()
+            .map_err(|_| DirectSendError::Internal("Could not open workspace database.".to_owned()))?;
+        crate::email_drafts::propose_for_launch(&mut db, launch, proposal)
+            .map_err(DirectSendError::InvalidInput)?
+    };
+    w.history.notify_changed();
+    Ok(json!({
+        "proposed": true,
+        "already_proposed": !proposed.created,
+        "card_id": proposed.message,
+        "saved_in_gmail": false,
+        "sent": false,
+        "account": from,
+        "to": input.to,
+        "cc": input.cc,
+        "bcc": input.bcc,
+        "subject": input.subject,
+        "thread_id": input.thread_id,
+        "note": "The person now has an Email card with Save as draft in Gmail and Send. Do not write the email again in your answer.",
+    }))
 }
 
 // =============================================================================
@@ -4892,7 +5063,7 @@ pub(crate) async fn answer(
 pub(crate) fn mcp_draft_definition() -> Value {
     json!({
         "name": "gmail_draft",
-        "description": "Save a plain-text draft in the Gmail Drafts folder (optionally inside an existing thread) without sending. Allowed for bots granted `draft_only`, `send_only`, `read_draft`, or `read_send` on an account with Gmail compose permission.",
+        "description": "Propose or draft an email for the person: the one tool for every email the person should see first, new or reply. Puts an Email card in the chat and the Inbox with Save as draft in Gmail, Send, Edit and Dismiss. Nothing reaches Gmail until the person presses a button. Same card as `swarmhub-herdr propose-email`. Allowed for bots granted `draft_only`, `send_only`, `read_draft`, or `read_send`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -4902,7 +5073,7 @@ pub(crate) fn mcp_draft_definition() -> Value {
                 "cc": { "type": "string", "description": "Optional comma-separated CC address(es)." },
                 "bcc": { "type": "string", "description": "Optional comma-separated BCC address(es)." },
                 "in_reply_to": { "type": "string", "description": "Optional RFC-2822 Message-ID (<id@domain>) to reply to (required when thread_id is set without read access)." },
-                "thread_id": { "type": "string", "description": "Optional Gmail thread ID to attach this draft to." },
+                "thread_id": { "type": "string", "description": "Optional Gmail thread ID to reply in; both Save as draft and Send keep the email in this thread." },
                 "account": { "type": "string", "description": "Optional Gmail email, label, or account ID (required when multiple draft-capable accounts are granted)." }
             },
             "required": ["to", "body"],
@@ -4914,7 +5085,7 @@ pub(crate) fn mcp_draft_definition() -> Value {
 pub(crate) fn mcp_send_definition() -> Value {
     json!({
         "name": "gmail_send",
-        "description": "Send a plain-text email directly from a connected Gmail account granted `send_only` or `read_send` to this bot (rate-limited, deduplicated, and durably audited). Requires gmail.send OAuth scope.",
+        "description": "Send a plain-text email at once, without review (to propose or draft one, use `gmail_draft`). Sends from a connected Gmail account granted `send_only` or `read_send` to this bot (rate-limited, deduplicated, and durably audited). Requires gmail.send OAuth scope.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -6485,6 +6656,8 @@ mod tests {
         assert!(draft_hint.contains("propose-email"), "{draft_hint}");
         assert!(draft_hint.contains("cannot read or search Gmail"), "{draft_hint}");
         assert!(!draft_hint.contains("`gmail_send`"), "{draft_hint}");
+        assert!(draft_hint.contains("`gmail_draft`") && draft_hint.contains("Save as draft in Gmail or Send"), "{draft_hint}");
+        assert!(draft_hint.contains("Never write an email as a fenced `draft` block"), "{draft_hint}");
 
         let send_hint = prompt_hint_for_bot(&db, "Sender", Some("b-send"), "swarmhub-herdr")
             .unwrap()

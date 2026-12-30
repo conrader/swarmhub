@@ -20,6 +20,7 @@ const SWEEP_HELPER_BATCH: &str = "sweep_48h_helper_in_review";
 const FAILED_HELPER_KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 const SWEEP_FAILED_HELPER_BATCH: &str = "sweep_7d_failed_helper";
 const SWEEP_FINDINGS_BATCH: &str = "sweep_24h_review_findings";
+const SWEEP_SHIPPED_BATCH: &str = "sweep_24h_review_shipped";
 const ROLLUP_DETAIL_SUFFIX: &str =
     "; start with security, payments and production; reopen what is still broken";
 const CLEANUP_SETTLE_MS: i64 = 60_000;
@@ -2904,12 +2905,22 @@ fn sweep_failed_helpers(db: &Connection, now_ms: i64) -> rusqlite::Result<usize>
     Ok(apply_helper_in_review_rows(db, &rows, SWEEP_FAILED_HELPER_BATCH, now_ms, false)?.0)
 }
 
-/// Gives the owning bot a Todo of its own for review findings that nobody worked on for `STALE_IN_PROGRESS_MS`, and
-/// closes the helper Todo in favour of it. A review with `CONCERNS` or `FAIL` opens the helper Todo again, but wakes
-/// skip helper Todos, so nothing would remind the bot of it.
-///
+/// A helper Todo with review findings that nobody worked on for `STALE_IN_PROGRESS_MS`.
+pub(super) struct IdleFindings {
+    pub(super) id: i64,
+    pub(super) launch: i64,
+    pub(super) updated_ms: i64,
+    bot: String,
+    title: String,
+    helper: String,
+    detail: Option<String>,
+    completed_ms: Option<i64>,
+    review: Option<String>,
+    verdict: ReviewVerdict,
+}
+
 /// A helper that has not answered its newest task, or whose chained review still runs, keeps its Todo.
-fn move_idle_review_findings(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+pub(super) fn idle_review_findings(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<IdleFindings>> {
     let candidates = db
         .prepare_cached(
             "SELECT t.id, t.bot, t.title, t.helper_launch, coalesce(t.helper_name, '?'), t.detail, t.updated_ms, t.completed_ms,
@@ -2942,13 +2953,54 @@ fn move_idle_review_findings(db: &Connection, now_ms: i64) -> rusqlite::Result<u
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut moved = 0;
+    let mut idle = Vec::new();
     for (id, bot, title, launch, helper, detail, updated_ms, completed_ms, review) in candidates {
-        let Some(verdict @ (ReviewVerdict::Concerns | ReviewVerdict::Fail)) =
+        if let Some(verdict @ (ReviewVerdict::Concerns | ReviewVerdict::Fail)) =
             stored_helper_review_verdict(db, launch, detail.as_deref())?
-        else {
+        {
+            idle.push(IdleFindings { id, launch, updated_ms, bot, title, helper, detail, completed_ms, review, verdict });
+        }
+    }
+    Ok(idle)
+}
+
+/// Closes the helper Todos whose findings were dealt with before the work reached main (`review_merge`). `settled` has
+/// the Todo, its `updated_ms` when git was asked, and the evidence; one that changed since then stays. The cleanup
+/// command can undo it as `SWEEP_SHIPPED_BATCH`.
+pub(super) fn close_settled_findings(
+    db: &Connection,
+    settled: &[(i64, i64, String)],
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    let mut closed = 0;
+    for idle in idle_review_findings(db, now_ms)? {
+        let Some((_, _, evidence)) = settled.iter().find(|(id, seen, _)| (*id, *seen) == (idle.id, idle.updated_ms)) else {
             continue;
         };
+        let why = collapse_line(&format!("Review findings settled: {evidence}"), DETAIL_MAX_CHARS);
+        db.execute(
+            "INSERT OR IGNORE INTO bot_todo_status_cleanups (
+                 todo_id, batch, prev_status, new_status, prev_detail,
+                 prev_updated_ms, prev_completed_ms, reason, cleaned_ms
+             ) VALUES (?1, ?2, 'in_progress', 'dismissed', ?3, ?4, ?5, ?6, ?7)",
+            params![idle.id, SWEEP_SHIPPED_BATCH, idle.detail, idle.updated_ms, idle.completed_ms, why, now_ms],
+        )?;
+        closed += db.execute(
+            "UPDATE bot_todos SET status = 'dismissed', detail = ?2, updated_ms = ?3 WHERE id = ?1",
+            params![idle.id, why, now_ms],
+        )?;
+    }
+    Ok(closed)
+}
+
+/// Gives the owning bot a Todo of its own for review findings that nobody worked on for `STALE_IN_PROGRESS_MS`, and
+/// closes the helper Todo in favour of it. A review with `CONCERNS` or `FAIL` opens the helper Todo again, but wakes
+/// skip helper Todos, so nothing would remind the bot of it. Findings that shipped already are closed before this
+/// (`review_merge::close_settled`).
+fn move_idle_review_findings(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+    let mut moved = 0;
+    for idle in idle_review_findings(db, now_ms)? {
+        let IdleFindings { id, updated_ms, bot, title, helper, detail, completed_ms, review, verdict, .. } = idle;
         let findings = reopen_detail_for_verdict(verdict, detail.as_deref());
         let item = PlanItem {
             title: collapse_line(&format!("Settle the review findings: {title}"), TITLE_MAX_CHARS),
@@ -5212,6 +5264,9 @@ fn prompt(db: &Connection, todo: &BotTodo, include_cleanup: bool) -> rusqlite::R
     if let Some(what) = super::todo_waits::waited_for(db, todo)? {
         text.push_str(&format!("\nIt waited for: {what}"));
     }
+    if super::todo_autotrack::has_raw_title(db, todo.id)? {
+        text.push_str(&format!("\nIts title is still the person's message: {}.", super::todo_autotrack::NAME_TODO));
+    }
     if let Some(id) = todo.parent_id
         && let Some(parent) = one(db, &todo.bot_id, id)?
     {
@@ -5568,18 +5623,18 @@ pub(crate) fn advance(ctx: &super::Ctx<'_>) -> rusqlite::Result<usize> {
     advance_as(ctx, crate::update::VERSION)
 }
 
+/// Whether the helper Todos are swept now (`sweep_stale_helper_in_review`).
+pub(super) fn helper_sweep_due(db: &Connection, now_ms: i64) -> rusqlite::Result<bool> {
+    let last: i64 = saved_state(db, STALE_HELPER_SWEEP_STATE_KEY)?.and_then(|v| v.parse().ok()).unwrap_or(0);
+    Ok(last == 0 || now_ms.saturating_sub(last) >= STALE_HELPER_SWEEP_INTERVAL_MS)
+}
+
 fn advance_as(ctx: &super::Ctx<'_>, version: &str) -> rusqlite::Result<usize> {
     let db = ctx.db;
     super::todo_waits::bring_back(ctx)?;
     drop_unsent_person_todos(db)?;
     note_release(ctx, version)?;
-    let last_sweep: i64 = db
-        .prepare_cached("SELECT value FROM bot_state WHERE key = ?1")?
-        .query_row([STALE_HELPER_SWEEP_STATE_KEY], |r| r.get::<_, String>(0))
-        .optional()?
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
-    if last_sweep == 0 || ctx.now.saturating_sub(last_sweep) >= STALE_HELPER_SWEEP_INTERVAL_MS {
+    if helper_sweep_due(db, ctx.now)? {
         let _ = sweep_stale_helper_in_review(db, ctx.now)?;
         db.execute(
             "INSERT INTO bot_state(key, value) VALUES (?1, ?2)
@@ -11184,6 +11239,68 @@ mod tests {
             .query_row("SELECT text FROM bot_outbox WHERE state = 'pending'", [], |r| r.get(0))
             .unwrap();
         assert!(text.contains(&format!("#todo-{} [queued] Settle the review findings", added[0].id)), "{text}");
+    }
+
+    #[test]
+    fn findings_that_shipped_with_a_later_commit_make_no_todo() {
+        let (_dir, history) = setup();
+        let old = LEFTOVER_NOW - STALE_IN_PROGRESS_MS;
+        let repo = super::super::review_merge::fixture::Repo::new();
+        let reviewed = repo.reviewed();
+        let check = crate::helpers::fixture::fingerprint(repo.0.path());
+        repo.commit("fix");
+        repo.merge();
+        {
+            let db = history.db().unwrap();
+            // 931 shipped with a fix, 932 has no commit on file, 933 was reviewed with changes nobody committed.
+            for (id, check) in [
+                (931, Some(check.clone())), (932, None),
+                (933, Some(format!("v2 head={reviewed} ref=refs/heads/work tree={}", "0".repeat(64)))),
+            ] {
+                seed_leftover(&db, id, "alpha", old);
+                seed_answer(&db, id, "Codex", "Finished.");
+                if let Some(check) = check {
+                    let folder = repo.0.path().join(".swarmhub-worktrees/gone");
+                    crate::helpers::fixture::save_check(&db, &format!("h-{id}"), &check, folder.to_str().unwrap());
+                }
+            }
+            db.execute("UPDATE bot_todos SET status = 'in_progress', detail = ?1", [REVIEW_CONCERNS_DETAIL]).unwrap();
+        }
+        assert!(check.contains(&reviewed), "a review keeps its commit");
+        assert_eq!(super::super::review_merge::close_settled(&history, LEFTOVER_NOW).unwrap(), 1);
+        tick(&history, LEFTOVER_NOW);
+
+        let db = history.db().unwrap();
+        let (status, detail, _) = todo_state(&db, 931);
+        assert_eq!(status, "dismissed");
+        assert!(detail.as_deref().unwrap().starts_with(&format!("Review findings settled: {} was reviewed", &reviewed[..8])));
+        let added = open_local(&db, "alpha", 200).unwrap();
+        assert_eq!(added.len(), 2, "only 932 and 933 are still to settle");
+        for (todo, from) in added.iter().zip([932, 933]) {
+            assert!(todo.detail.as_deref().unwrap().contains(&format!("(#todo-{from})")));
+        }
+        assert_eq!(super::super::review_merge::close_settled(&history, LEFTOVER_NOW).unwrap(), 0, "swept just now");
+
+        let undone = cleanup_helper_in_review_undo(&db, SWEEP_SHIPPED_BATCH).unwrap();
+        assert_eq!(undone.restored, 1);
+        assert_eq!(todo_state(&db, 931), ("in_progress".into(), Some(REVIEW_CONCERNS_DETAIL.into()), old));
+    }
+
+    #[test]
+    fn a_nudge_asks_for_a_title_only_while_it_is_the_raw_message() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let (id, _) = super::super::todo_autotrack::track_person_task(
+            &db, "alpha", 77, "could you maybe look at why the export button is so slow", 1000,
+        )
+        .unwrap()
+        .unwrap();
+        let text = |db: &Connection| prompt(db, &one(db, "alpha", id).unwrap().unwrap(), false).unwrap();
+        assert!(text(&db).contains("Its title is still the person's message: first give it a real title with todo_edit"));
+        super::super::todo_waits::keep(&db, id, "title", "old", 2000).unwrap();
+        assert!(!text(&db).contains("Its title is still"));
+        let own = create(&db, "alpha", "Verify the rollout", "queued", "bot", None, 1000).unwrap().unwrap();
+        assert!(!prompt(&db, &own, false).unwrap().contains("Its title is still"));
     }
 
     #[test]

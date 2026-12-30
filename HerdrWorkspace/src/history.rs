@@ -1785,6 +1785,39 @@ impl History {
         tx.commit()
     }
 
+    /// Takes the waiting messages of `bot` off a session that ended before they were typed. From then on they are
+    /// messages to the bot (`bot_message`), so its next session gets them, in the same order. Returns how many moved.
+    pub(crate) fn unbind_person_pending(
+        db: &mut Connection,
+        bot: &str,
+        address: &str,
+        created_ms: u64,
+    ) -> rusqlite::Result<usize> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tasks: Vec<i64> = {
+            let mut rows = tx.prepare(
+                "UPDATE OR IGNORE person_pending SET bot_message=1,core_id='',address='',created_ms=0,
+                    client_id=coalesce(client_id,(SELECT client_message_id FROM journal WHERE id=person_pending.task))
+                 WHERE bot=?1 AND address=?2 AND created_ms=?3 AND bot_message=0 AND state='pending'
+                 RETURNING task",
+            )?;
+            let moved = rows
+                .query_map(params![bot, address, created_ms], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            moved
+        };
+        for task in &tasks {
+            tx.execute(
+                "UPDATE journal SET core_id='',address=NULL,created_ms=NULL,task_origin='user',parent_bot_id=?2,
+                    detail='Waiting for the bot.'
+                 WHERE id=?1 AND state='pending'",
+                params![task, bot],
+            )?;
+        }
+        tx.commit()?;
+        Ok(tasks.len())
+    }
+
     pub(crate) fn finish_person_burst(
         db: &mut Connection,
         batch: &[PersonPending],
@@ -2225,6 +2258,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-whatsapp-media.sql"),
         include_str!("migrate-vault-cards.sql"),
         include_str!("migrate-whatsapp-bot-accounts.sql"),
+        include_str!("migrate-email-drafts-saved.sql"),
     ]
 }
 
@@ -2446,6 +2480,18 @@ pub(crate) fn migrate(
             } else {
                 db.execute_batch(script)?;
             }
+        } else if target == 181 {
+            // It rebuilds the table, so a replay would lose the columns it added.
+            let has_gmail_draft: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('email_drafts') WHERE name = 'gmail_draft_id')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_gmail_draft {
+                db.pragma_update(None, "user_version", target)?;
+            } else {
+                db.execute_batch(script)?;
+            }
         } else {
             db.execute_batch(script)?;
         }
@@ -2485,8 +2531,34 @@ pub(crate) fn migrate(
     }
     metadata.execute_batch(include_str!("migrate-bot-board-inbound.sql"))?;
     metadata.execute_batch(include_str!("migrate-card-fallback.sql"))?;
+    // Added after the table's first release, which ignores them after a rollback.
+    // `route`: jarvis_first or fallback. `gate_until_ms`: the person does not see the card before this, unless
+    // `gate_ended` says how that ended: answered, escalated, expired or person. `class`: routine, unclear, team_send or
+    // person. `matched`: the word that decided it, and where it stands. `team`: the member's key.
+    for (column, kind) in [
+        ("route", "TEXT"),
+        ("gate_until_ms", "INTEGER"),
+        ("gate_ended", "TEXT"),
+        ("class", "TEXT"),
+        ("matched", "TEXT"),
+        ("team", "TEXT"),
+        ("rules_version", "INTEGER"),
+    ] {
+        let there: bool = metadata.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bot_card_fallbacks') WHERE name = ?1)",
+            [column], |row| row.get(0),
+        )?;
+        if !there {
+            metadata.execute_batch(&format!("ALTER TABLE bot_card_fallbacks ADD COLUMN {column} {kind}"))?;
+        }
+    }
+    metadata.execute_batch(
+        "CREATE INDEX IF NOT EXISTS bot_card_fallbacks_gated ON bot_card_fallbacks (gate_until_ms)
+             WHERE gate_ended IS NULL AND gate_until_ms IS NOT NULL",
+    )?;
     metadata.commit()?;
     db.execute_batch(include_str!("history/task-status.sql"))?;
+    crate::helpers::prepare_routes(db)?;
     // Idempotent burst membership schema and hot-path indexes.
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS quota_replays (
@@ -4585,6 +4657,62 @@ mod tests {
             History::finish_person_burst(&mut db, &batch, "delivered", State::Sent, None).unwrap();
         }
         assert!(History::pending_person_messages(&db).unwrap().is_empty());
+    }
+
+    /// Only messages still waiting together go to the bot as one prompt, and each keeps its own journal row.
+    #[test]
+    fn person_messages_combine_only_while_unsent_and_keep_their_own_rows() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("workspace");
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state":"live","address":"t1","created_ms":10
+        })).unwrap();
+        let mut tasks = Vec::new();
+        {
+            let history = History::open_at(&data).unwrap();
+            let mut queue = |text: &str| {
+                let (task, _) = history.start_task("core", &agent, text, None, false, &[]).unwrap();
+                history.enqueue_person_pending(Some("bot"), "core", &agent, task, text).unwrap();
+                tasks.push(task);
+                task
+            };
+
+            // The second message arrives while the first is being delivered, so it goes out alone.
+            let first = queue("First");
+            let mut db = history.db().unwrap();
+            let head = History::pending_person_messages(&db).unwrap().remove(0);
+            let (sent, prompt) = History::claim_person_burst(&mut db, &head, true).unwrap().unwrap();
+            assert_eq!(sent.iter().map(|p| p.task).collect::<Vec<_>>(), vec![first]);
+            assert_eq!(prompt, "First");
+            drop(db);
+            let second = queue("Second");
+            let mut db = history.db().unwrap();
+            assert!(History::pending_person_messages(&db).unwrap().is_empty());
+            History::finish_person_burst(&mut db, &sent, "delivered", State::Sent, None).unwrap();
+
+            // The third joins the second: both are still waiting.
+            drop(db);
+            let third = queue("Third");
+            let mut db = history.db().unwrap();
+            let head = History::pending_person_messages(&db).unwrap().remove(0);
+            let (batch, prompt) = History::claim_person_burst(&mut db, &head, true).unwrap().unwrap();
+            assert_eq!(batch.iter().map(|p| p.task).collect::<Vec<_>>(), vec![second, third]);
+            assert!(!prompt.contains("First"));
+            assert!(prompt.contains("Second") && prompt.contains("Third"));
+            History::finish_person_burst(&mut db, &batch, "delivered", State::Sent, None).unwrap();
+        }
+
+        let reopened = History::open_at(&data).unwrap();
+        let page = reopened.page("core", "t1", 10, None).unwrap();
+        let mut rows: Vec<(i64, String)> = page.items.iter()
+            .filter(|item| item.kind == "task")
+            .map(|item| (item.id, item.text.clone()))
+            .collect();
+        rows.sort();
+        let expected: Vec<(i64, String)> = tasks.into_iter()
+            .zip(["First", "Second", "Third"].map(String::from))
+            .collect();
+        assert_eq!(rows, expected);
     }
 
     #[test]

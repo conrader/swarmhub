@@ -27,9 +27,9 @@ private struct SampleInspectorBody: View {
                 HStack {
                     Text("Context & spend").accessibilityAddTraits(.isHeader)
                     Spacer()
-                    Text("\(profile.contextPercent(in: bot))% ctx").monospacedDigit()
+                    Text("\(profile.contextPercent(in: bot))% ctx").monospacedDigit().help(HoverHelp.contextWindow(percent: profile.contextPercent(in: bot)))
                 }.font(.caption.weight(.semibold))
-                ContextUsageMeter(percent: profile.contextPercent(in: bot))
+                ContextUsageMeter(percent: profile.contextPercent(in: bot)).help(HoverHelp.contextWindow(percent: profile.contextPercent(in: bot)))
                 HStack {
                     Text(verbatim: profile.spend)
                     Spacer()

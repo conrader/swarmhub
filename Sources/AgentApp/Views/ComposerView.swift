@@ -86,6 +86,8 @@ struct ComposerView: View {
         if separatesFollowUps { return L10n.tr("Queue the next message…") }
         if isStreaming && awaitingSteer { return L10n.tr("Add a follow-up…") }
         if isStreaming && !isGroupChat { return L10n.tr("Queue the next message…") }
+        // The bot is at a turn that takes no further message: what is written now waits for its end.
+        if canStop && queueFollowUp != nil { return L10n.tr("Queue the next message…") }
         return L10n.tr("Message %@…", recipient ?? AppConstants.name)
     }
     var followUpHelp: String {

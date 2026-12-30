@@ -27,7 +27,7 @@ pub(crate) const ENV: &str = "SWARMHUB_CLAUDE_STREAM";
 const NOT_SUBSCRIPTION: &str = "Claude Code is not signed in with a Claude subscription here. This session never uses an API key, a cloud provider or extra usage. Sign in to Claude Code with the subscription, or set the bot's session backend to core.";
 const NOT_SIGNED_IN: &str = "Claude Code is not signed in here. Sign in to Claude Code with the Claude subscription, then try again.";
 const CREDITS_REQUIRED: &str = "Claude Code asks for paid usage credits. This session never uses them, so it ended. Wait until the limit of the subscription resets, or choose another model.";
-const NOT_STARTED: &str = "The structured provider did not start.";
+pub(crate) const NOT_STARTED: &str = "The structured provider did not start.";
 
 /// Taken away on top of `ai_accounts::claude_billing_variables`: another address can bill per use. Only a stream
 /// drops it. In a terminal a person can have set it on purpose.

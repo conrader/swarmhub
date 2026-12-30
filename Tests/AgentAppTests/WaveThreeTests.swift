@@ -331,6 +331,26 @@ import Testing
         }
     }
 
+    @Test func helperKindsAreReorderedAndASaveOverANewerRevisionKeepsTheChanges() async throws {
+        let posted = AwaitableLog<String>()
+        let fixture = ServerFixture { request in
+            posted.append((request.httpMethod ?? "") + " " + (request.url?.path ?? ""))
+            return (409, ["error": "Someone saved it after you opened it. Load it again."])
+        }
+        let model = { (name: String) in HerdrHelperMatrix.Model(template: "fixture", model: name, weight: 1, enabled: true) }
+        let matrix = HerdrHelperMatrix(v: 1, rev: 2, enabled: false, near: .init(week: 85, fiveHour: 90, paceFrom: 50),
+                                       models: ["sample-a": model("sample-a"), "sample-b": model("sample-b")],
+                                       kinds: ["coding": .init(difficulty: "medium", order: ["sample-a", "sample-b"])], review: .init(order: ["sample-a"]))
+        try await withAccessibleBlock(HerdrHelperKindsSection(server: fixture.server, preset: .init(matrix: matrix)), fixture: fixture) { host in
+            #expect(try await mountedText(host).contains("By kind of task"))
+            try await press("Move sample-b up in Coding", in: host)
+            try await press("Save models by kind", in: host)
+            let text = try await mountedText(host)
+            #expect(text.contains("Someone saved it after you opened it.") && text.contains("Load again") && text.contains("Revert"))
+            #expect(posted.all == ["POST /api/helper-capabilities"])
+        }
+    }
+
     @Test func reducedMotionReadinessAndCopyFeedback() async throws {
         let fixture = offline(), store = fixture.store
         let bot = Bot(name: "Example", backend: .herdr)

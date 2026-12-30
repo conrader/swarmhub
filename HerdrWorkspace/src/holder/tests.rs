@@ -1002,6 +1002,16 @@ fn supervision_unit_templates_render_cleanly() {
     assert!(plist.contains("<string>holder</string>"));
     assert!(plist.contains("<string>run</string>"));
     assert!(plist.contains("<key>KeepAlive</key>"));
+    let state = "/Users/test/.local/state/swarmhub-herdr-holder";
+    for (key, file) in [("StandardOutPath", "holder-stdout.log"), ("StandardErrorPath", "holder-stderr.log")] {
+        assert!(
+            plist.contains(&format!("<key>{key}</key>\n  <string>{state}/{file}</string>")),
+            "{key} is missing: {plist}"
+        );
+    }
+    // The paths are escaped like the others.
+    let escaped = render_launchd_plist("l", bin, Path::new("/tmp/a&b/holder.sock"));
+    assert!(escaped.contains("<string>/tmp/a&amp;b/holder-stderr.log</string>"));
 
     let unit = render_systemd_unit(bin, sock);
     assert!(unit.contains("ExecStart=/usr/local/bin/swarmhub-herdr holder run --socket"));

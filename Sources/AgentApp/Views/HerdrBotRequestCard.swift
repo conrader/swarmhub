@@ -113,6 +113,7 @@ private struct HerdrBotRequestCardBody: View {
                                 }
                                 if item.taken { Text("You already have a bot with this name. Ask \(manager.name) for another name.").font(.caption).foregroundStyle(AppColor.caution).fixedSize(horizontal: false, vertical: true) }
                                 else { FoldedWords(text: item.request.instructions.isEmpty ? "No special instructions." : item.request.instructions, name: "instructions") }
+                                if !item.taken, let brief = item.request.initialBrief { FoldedWords(text: "First task: " + brief, name: "first task") }
                             }
                             Spacer()
                             if creating.contains(item.id) { ProgressView().controlSize(.small) }

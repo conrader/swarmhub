@@ -42,36 +42,19 @@ struct OutgoingReadSignal: Equatable, Sendable {
     var activeHumanTask: Int? = nil
 }
 
-/// A rendered transcript row after coalescing consecutive unread outgoing user messages into one expanding bubble.
-struct CoalescedTimelineEntry: Identifiable, Equatable {
-    /// Stable SwiftUI identity: day header ID, single line `displayID`, or the first line's `displayID` in a coalesced bubble.
+/// A rendered transcript row: a day header or exactly one line. Two messages never share a bubble here; lines typed
+/// before anything was sent are joined earlier, in `MobileStore.HeldBurst`, and go out as one message.
+struct TimelineDisplayEntry: Identifiable, Equatable {
+    /// Stable SwiftUI identity: day header ID or the line's `displayID`.
     let id: String
     var dayTitle: String? = nil
-    /// Representative line for rendering (`text` joins non-empty coalesced texts with `"\n"`).
     var line: ChatLine? = nil
-    /// Underlying source lines in chronological order (1 for normal rows, 2+ for coalesced outgoing bubbles).
-    var lines: [ChatLine] = []
-    /// Non-empty message texts inside a coalesced outgoing bubble (empty for non-coalesced rows).
-    var coalescedTexts: [String] = []
-    /// Formatted timestamp string (the latest attached message's timestamp for coalesced bubbles).
     var time: String = ""
     /// WhatsApp-style receipt state for outgoing `.person` bubbles (`nil` for bot, system, failed, or uncertain rows).
     var receipt: OutgoingReceiptStatus? = nil
-    /// All server journal IDs represented by this rendered entry.
-    var journalIDs: [Int] = []
-    /// All `displayID`s represented by this rendered entry.
-    var displayIDs: [String] = []
 }
 
 extension MobileStore.Chat {
-    /// Identifies the reply or live turn that marked an outgoing message as `.read`,
-    /// so coalesced bursts answered together never split while follow-ups for a later turn never merge retroactively.
-    private enum ReadBoundary: Equatable {
-        case replyID(Int)
-        case replyEntryIndex(Int)
-        case liveTurn
-    }
-
     private static func targetedReplyUpperBound(for botLine: ChatLine) -> Int? {
         var upper: Int? = botLine.replyToID
         for id in botLine.replyToIDs {
@@ -80,200 +63,93 @@ extension MobileStore.Chat {
         return upper
     }
 
-    private static func coveringBotReply(
+    private static func hasCoveringBotReply(
         for line: ChatLine,
         after index: Int,
         in botEntries: [(index: Int, line: ChatLine)]
-    ) -> (index: Int, line: ChatLine)? {
+    ) -> Bool {
         for candidate in botEntries where candidate.index > index {
             if let targetUpper = targetedReplyUpperBound(for: candidate.line) {
                 // Targeted bot reply: only marks persisted person lines up through its reply target(s) as read.
                 if let lineJournalID = line.journalID, targetUpper >= lineJournalID {
-                    return candidate
+                    return true
                 }
             } else {
                 // Untargeted bot reply (`replyToId == nil`): marks delivered lines before it as read
                 // provided journal ordering (when present on both) is consistent.
                 if let lineJournalID = line.journalID, let botJournalID = candidate.line.journalID {
                     if lineJournalID <= botJournalID {
-                        return candidate
+                        return true
                     }
                 } else {
-                    return candidate
+                    return true
                 }
             }
         }
-        return nil
+        return false
     }
 
-    /// Maps an outgoing `.person` line at `index` in `entries` to its WhatsApp-style receipt state and read boundary.
+    /// Maps an outgoing `.person` line at `index` in `entries` to its WhatsApp-style receipt state.
     /// Returns `nil` for non-person lines and for failed/uncertain deliveries (which show explicit error/review UI).
     private func receiptState(
         for line: ChatLine,
         at index: Int,
         botEntries: [(index: Int, line: ChatLine)],
         readSignal: OutgoingReadSignal
-    ) -> (status: OutgoingReceiptStatus, boundary: ReadBoundary?)? {
+    ) -> OutgoingReceiptStatus? {
         guard line.role == .person else { return nil }
         if let delivery = line.delivery {
             switch delivery {
             case .failed, .uncertain:
                 return nil
             case .waiting, .sending:
-                return (.pending, nil)
+                return .pending
             case .queued:
-                return (.sent, nil)
+                return .sent
             case .accepted:
                 break
             }
         } else if line.pending {
-            return (.sent, nil)
+            return .sent
         }
 
         // Delivered to bot runtime (`.accepted` or settled journal `state == "sent"`).
         // Promote to `.read` when `answerID` is linked, a covering bot reply follows,
         // `activeHumanTask` covers this task, or the bot began responding on a persisted task.
-        if let answerID = line.answerID {
-            return (.read, .replyID(answerID))
-        }
-        if let reply = Self.coveringBotReply(for: line, after: index, in: botEntries) {
-            let boundary: ReadBoundary = reply.line.journalID.map(ReadBoundary.replyID) ?? .replyEntryIndex(reply.index)
-            return (.read, boundary)
+        if line.answerID != nil || Self.hasCoveringBotReply(for: line, after: index, in: botEntries) {
+            return .read
         }
         if let activeTask = readSignal.activeHumanTask {
             if let journalID = line.journalID, journalID <= activeTask {
-                return (.read, .liveTurn)
+                return .read
             }
-            return (.delivered, nil)
+            return .delivered
         }
         if readSignal.botBeganResponding, line.journalID != nil {
-            return (.read, .liveTurn)
+            return .read
         }
-        return (.delivered, nil)
+        return .delivered
     }
 
-    /// Projects `entries` into display rows with WhatsApp-style receipt statuses and unread-bubble coalescing.
-    ///
-    /// While the latest outgoing bubble is not yet `.read`, subsequent outgoing messages immediately expand
-    /// and attach into that same bubble instead of creating separate bubbles. Once a bubble is `.read`
-    /// (or a bot reply follows), the next outgoing message starts a fresh bubble. Already-coalesced bursts
-    /// that were read together (same reply/turn boundary, no intervening bot reply) remain grouped so they
-    /// never flicker or split on refresh.
-    func displayEntries(readSignal: OutgoingReadSignal = OutgoingReadSignal()) -> [CoalescedTimelineEntry] {
+    /// Projects `entries` into display rows with WhatsApp-style receipt statuses, one row per message. Each line was
+    /// sent on its own, so consecutive messages stay in separate bubbles whatever their receipts say.
+    func displayEntries(readSignal: OutgoingReadSignal = OutgoingReadSignal()) -> [TimelineDisplayEntry] {
         let botEntries: [(index: Int, line: ChatLine)] = entries.enumerated().compactMap { index, entry in
             guard let line = entry.line, line.role == .bot else { return nil }
             return (index, line)
         }
-
-        var result: [CoalescedTimelineEntry] = []
-        result.reserveCapacity(entries.count)
-        var lastReadBoundary: ReadBoundary? = nil
-
-        for (index, entry) in entries.enumerated() {
+        return entries.enumerated().compactMap { index, entry in
             if let dayTitle = entry.dayTitle {
-                result.append(CoalescedTimelineEntry(id: entry.id, dayTitle: dayTitle))
-                lastReadBoundary = nil
-                continue
+                return TimelineDisplayEntry(id: entry.id, dayTitle: dayTitle)
             }
-            guard let line = entry.line else { continue }
-            let state = receiptState(
-                for: line,
-                at: index,
-                botEntries: botEntries,
-                readSignal: readSignal
+            guard let line = entry.line else { return nil }
+            return TimelineDisplayEntry(
+                id: entry.id,
+                line: line,
+                time: entry.time,
+                receipt: receiptState(for: line, at: index, botEntries: botEntries, readSignal: readSignal)
             )
-            let status = state?.status
-            let boundary = state?.boundary
-
-            if var previous = result.last,
-               let prevLine = previous.line,
-               let prevStatus = previous.receipt,
-               let nextStatus = status,
-               Self.shouldCoalesceOutgoing(
-                   prevLine: prevLine,
-                   prevStatus: prevStatus,
-                   prevBoundary: lastReadBoundary,
-                   nextLine: line,
-                   nextStatus: nextStatus,
-                   nextBoundary: boundary
-               ) {
-                previous.lines.append(line)
-                previous.time = entry.time
-                previous.receipt = min(prevStatus, nextStatus)
-                if let jid = line.journalID, !previous.journalIDs.contains(jid) {
-                    previous.journalIDs.append(jid)
-                }
-                previous.displayIDs.append(line.displayID)
-
-                let texts = previous.lines.map(\.text).filter { !$0.isEmpty }
-                previous.coalescedTexts = texts.count > 1 ? texts : []
-                let mergedText = texts.joined(separator: "\n")
-                let mergedAttachments = previous.lines.flatMap(\.attachments)
-                let mergedAttachmentNames = previous.lines.flatMap(\.attachmentNames)
-                let first = previous.lines[0]
-                let mergedAnswerID = previous.lines.compactMap(\.answerID).first
-                let mergedLine = ChatLine(
-                    id: first.id,
-                    role: .person,
-                    text: mergedText,
-                    atMs: line.atMs,
-                    answering: nil,
-                    choices: nil,
-                    pending: previous.lines.contains(where: \.pending),
-                    delivery: nil,
-                    localID: first.localID,
-                    journalID: first.journalID,
-                    replyToID: nil,
-                    replyToExcerpt: nil,
-                    answerID: mergedAnswerID,
-                    attachments: mergedAttachments,
-                    attachmentNames: mergedAttachmentNames,
-                    exchange: nil,
-                    emailDraftState: nil,
-                    messageID: nil
-                )
-                previous.line = mergedLine
-                result[result.count - 1] = previous
-            } else {
-                result.append(CoalescedTimelineEntry(
-                    id: entry.id,
-                    dayTitle: nil,
-                    line: line,
-                    lines: [line],
-                    coalescedTexts: [],
-                    time: entry.time,
-                    receipt: status,
-                    journalIDs: line.journalID.map { [$0] } ?? [],
-                    displayIDs: [line.displayID]
-                ))
-                lastReadBoundary = boundary
-            }
         }
-        return result
-    }
-
-    private static func shouldCoalesceOutgoing(
-        prevLine: ChatLine,
-        prevStatus: OutgoingReceiptStatus,
-        prevBoundary: ReadBoundary?,
-        nextLine: ChatLine,
-        nextStatus: OutgoingReceiptStatus,
-        nextBoundary: ReadBoundary?
-    ) -> Bool {
-        guard prevLine.role == .person, nextLine.role == .person else { return false }
-        guard prevLine.answering == nil, nextLine.answering == nil else { return false }
-        // Unread outgoing bubble: immediately attach follow-up messages until read.
-        if prevStatus != .read && nextStatus != .read {
-            return true
-        }
-        // Keep an already-coalesced burst together once read by the same reply or live turn
-        // so it never splits on refresh, while never retroactively merging a later turn's follow-up.
-        if prevStatus == .read && nextStatus == .read,
-           let prevBoundary, let nextBoundary,
-           prevBoundary == nextBoundary {
-            return true
-        }
-        return false
     }
 }
 

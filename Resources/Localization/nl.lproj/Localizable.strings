@@ -689,3 +689,16 @@
 "Belongs to %@" = "Hoort bij %@";
 "Link again" = "Opnieuw koppelen";
 "Waking up…" = "Wordt wakker…";
+"b = bots answering in their own chat, h = helpers doing a task for a bot. Idle ones are not counted." = "b = bots die in hun eigen chat antwoorden, h = helpers die een taak voor een bot doen. Inactieve tellen niet mee.";
+"Working since: %@" = "Aan het werk sinds: %@";
+"Waiting for you since: %@" = "Wacht op je sinds: %@";
+"Last message: %@" = "Laatste bericht: %@";
+"Running since: %@" = "Actief sinds: %@";
+"Waiting for your answer or decision." = "Wacht op je antwoord of beslissing.";
+"Working on something right now." = "Werkt nu ergens aan.";
+"Has news you have not read yet." = "Heeft nieuws dat je nog niet hebt gelezen.";
+"Idle and ready for your next message." = "Inactief en klaar voor je volgende bericht.";
+"Asleep. Wakes when you write." = "Slaapt. Wordt wakker als je schrijft.";
+"Its session is starting. It begins as soon as it is ready." = "De sessie start. Hij begint zodra die klaar is.";
+"Message queued…" = "Bericht in de wachtrij…";
+"Your message is waiting to be delivered. The bot starts as soon as it has it." = "Je bericht wacht op bezorging. De bot begint zodra hij het heeft.";

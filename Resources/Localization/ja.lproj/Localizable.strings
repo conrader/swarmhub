@@ -689,3 +689,16 @@
 "Belongs to %@" = "所有ボット：%@";
 "Link again" = "再リンク";
 "Waking up…" = "起動中…";
+"b = bots answering in their own chat, h = helpers doing a task for a bot. Idle ones are not counted." = "ボットは自分のチャットで応答中のもの、ヘルパーはボットのためにタスクを実行中のものです。待機中のものは含みません。";
+"Working since: %@" = "作業開始：%@";
+"Waiting for you since: %@" = "あなたを待ち始めた時刻：%@";
+"Last message: %@" = "最後のメッセージ：%@";
+"Running since: %@" = "実行開始：%@";
+"Waiting for your answer or decision." = "あなたの回答または判断を待っています。";
+"Working on something right now." = "現在作業中です。";
+"Has news you have not read yet." = "まだ読んでいない新着があります。";
+"Idle and ready for your next message." = "待機中で、次のメッセージを受け取れます。";
+"Asleep. Wakes when you write." = "眠っています。書くと起きます。";
+"Its session is starting. It begins as soon as it is ready." = "セッションを起動しています。準備ができしだい始めます。";
+"Message queued…" = "メッセージは順番待ち中…";
+"Your message is waiting to be delivered. The bot starts as soon as it has it." = "メッセージは配信待ちです。ボットは受け取りしだい始めます。";

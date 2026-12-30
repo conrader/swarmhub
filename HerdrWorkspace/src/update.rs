@@ -83,8 +83,15 @@ const ASSETS: &str = "https://github.com/conrader/swarmhub/releases/download/";
 const MANIFEST: &str = "workspace-manifest.json";
 const MAX_MANIFEST: usize = 64 * 1024;
 const MAX_PROGRAM: u64 = 512 * 1024 * 1024;
-/// How long a new program has to start serving before the watcher puts the previous one back.
-const TRIAL_SECONDS: u64 = 90;
+/// How long a new program has to start serving before the watcher puts the previous one back. A healthy start took
+/// 101 seconds on a loaded Mac with a 3 GB journal. The app gives up on the server after 150 (`restartWait`).
+const TRIAL_SECONDS: u64 = 120;
+/// The journal is backed up in steps of this many pages, with a pause after each, so that a large one does not
+/// take the disk from the running server.
+const BACKUP_PAGES: std::ffi::c_int = 256;
+const BACKUP_PAUSE: Duration = Duration::from_millis(5);
+/// How the name of a backup that is still being written starts. It does not count as one.
+const BACKUP_DRAFT: &str = ".workspace-before-";
 const BACKUPS_KEPT: usize = 1;
 const BACKUPS_KEPT_ENV: &str = "SWARMHUB_UPDATE_BACKUPS_KEPT";
 
@@ -552,7 +559,35 @@ impl Record {
 
 // MARK: Replacing the program
 
-/// Copies the journal as it is now, for a new program's migrations to be tried on and to go back to.
+/// Copies the journal into the empty file `draft`, step by step, while the server goes on writing to it.
+fn copy_journal(journal: &Path, draft: &Path) -> rusqlite::Result<()> {
+    let source = history::connection(journal)?;
+    // SQLite starts a backup over when another connection has written between two steps, so on a busy journal it
+    // would never end. An open read transaction holds every step to the same snapshot, and in WAL mode stops no writer.
+    let snapshot = source.unchecked_transaction()?;
+    snapshot.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    let mut copy = rusqlite::Connection::open_with_flags(
+        draft,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
+    // The caller syncs the finished file once; a draft that is cut short is thrown away.
+    copy.pragma_update(None, "synchronous", "OFF")?;
+    rusqlite::backup::Backup::new(&snapshot, &mut copy)?.run_to_completion(
+        BACKUP_PAGES,
+        BACKUP_PAUSE,
+        None,
+    )?;
+    // The copy says WAL like its source. Without it, the backup is one file, also after it has been read.
+    copy.query_row("PRAGMA journal_mode=DELETE", [], |row| {
+        row.get::<_, String>(0)
+    })?;
+    Ok(())
+}
+
+/// Copies the journal as it is now, for a new program's migrations to be tried on and to go back to. It takes as long
+/// as the journal is large and sleeps in between: only for a thread that may block (`finish`).
 fn back_up(journal: &Path, to: &str) -> Result<PathBuf, Stop> {
     fn failed<E>(_: E) -> Stop {
         Stop::broken("The journal could not be backed up, so nothing was changed.")
@@ -564,10 +599,21 @@ fn back_up(journal: &Path, to: &str) -> Result<PathBuf, Stop> {
         .create(&folder)
         .map_err(failed)?;
     let copy = folder.join(format!("workspace-before-{to}-{}.sqlite3", history::now()));
-    let db = history::connection(journal).map_err(failed)?;
-    db.execute("VACUUM INTO ?1", [copy.to_string_lossy()])
+    // Only one update runs at a time, so a draft that is there was left by one that was killed.
+    for entry in fs::read_dir(&folder).map_err(failed)?.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(BACKUP_DRAFT) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    // Private from its first byte, and gone again if anything below fails.
+    let draft = tempfile::Builder::new()
+        .prefix(BACKUP_DRAFT)
+        .permissions(fs::Permissions::from_mode(0o600))
+        .tempfile_in(&folder)
         .map_err(failed)?;
-    fs::set_permissions(&copy, fs::Permissions::from_mode(0o600)).map_err(failed)?;
+    copy_journal(journal, draft.path()).map_err(failed)?;
+    draft.as_file().sync_all().map_err(failed)?;
+    draft.persist(&copy).map_err(failed)?;
     let mut copies: Vec<_> = fs::read_dir(&folder)
         .map_err(failed)?
         .flatten()
@@ -1598,6 +1644,97 @@ mod tests {
                 && !kept.iter().any(|name| name.contains("1.0.0"))
                 && !kept.iter().any(|name| name.contains("1.0.3"))
         );
+    }
+
+    #[test]
+    fn a_backup_in_steps_is_whole_and_private_while_the_journal_is_written() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = journal(folder.path(), 7);
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let mode: String = db
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        // More pages than several steps copy.
+        db.execute_batch(
+            "CREATE TABLE big (id INTEGER PRIMARY KEY, body BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
+             INSERT INTO big SELECT i, randomblob(4000) FROM n;",
+        )
+        .unwrap();
+        let pages: i64 = db
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        assert!(pages > 4 * i64::from(BACKUP_PAGES), "{pages}");
+        let backups = folder.path().join("backups");
+        fs::create_dir(&backups).unwrap();
+        fs::write(backups.join(format!("{BACKUP_DRAFT}killed")), "half").unwrap();
+
+        // Another connection commits all the time, as the running server does.
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (wrote, first) = std::sync::mpsc::channel();
+        let stop = &done;
+        let (copy, during) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                let mut rows = 0_i64;
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    db.execute("INSERT INTO t VALUES (99)", []).unwrap();
+                    rows += 1;
+                    let _ = wrote.send(());
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                rows
+            });
+            first.recv().unwrap();
+            let copy = back_up(&file, "1.1.0");
+            done.store(true, std::sync::atomic::Ordering::Release);
+            let rows = writer.join().unwrap();
+            (copy.unwrap(), rows)
+        });
+
+        assert_eq!(
+            fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        {
+            let read = rusqlite::Connection::open_with_flags(
+                &copy,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let one = |sql: &str| read.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+            let whole: String = read
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(whole, "ok");
+            assert_eq!(one("PRAGMA user_version"), 7);
+            assert_eq!(one("SELECT count(*) FROM big WHERE length(body)=4000"), 2000);
+            let kept = one("SELECT count(*) FROM t WHERE x=99");
+            assert!((1..during).contains(&kept), "{kept} of {during}");
+        }
+        let left: Vec<_> = fs::read_dir(&backups)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(left, [copy], "no draft, log or index is left beside the backup");
+    }
+
+    #[test]
+    fn a_backup_that_fails_leaves_the_last_one_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = journal(folder.path(), 1);
+        let kept = back_up(&file, "1.0.0").unwrap();
+        let broken = folder.path().join("broken.sqlite3");
+        fs::write(&broken, "this is not a journal, whatever its name says".repeat(100)).unwrap();
+        assert_eq!(back_up(&broken, "1.0.1").unwrap_err().kind, "failed");
+        let left: Vec<_> = fs::read_dir(folder.path().join("backups"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(left, [kept]);
     }
 
     #[test]

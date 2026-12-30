@@ -1680,6 +1680,84 @@ mod tests {
         assert!(texts[1].contains("second result") && texts[1].contains("verify second"));
     }
 
+    /// Every row of `READY_SQL` for the core: the assignment, its reply and whether an earlier reply may cover it.
+    fn ready_rows(db: &rusqlite::Connection, ended: &str) -> Vec<(i64, Option<i64>, bool)> {
+        db.prepare(READY_SQL)
+            .unwrap()
+            .query_map(
+                params![
+                    "core",
+                    ended,
+                    crate::helpers::STOPPED_SOURCE,
+                    crate::helpers::CLOSED_SOURCE,
+                    WHITESPACE
+                ],
+                |row| Ok((row.get(0)?, row.get(5)?, row.get(8)?)),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn several_assignments_find_their_replies_without_reading_every_reply() {
+        let (_scratch, history) = pending_assignment();
+        let db = history.db().unwrap();
+        db.execute_batch(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                  (3,'core','t2',2,'helper','task','sent','second',3),
+                  (4,'core','t2',2,'helper','task','sent','third',4),
+                  (5,'core','t2',2,'helper','task','sent','fourth',5);",
+        )
+        .unwrap();
+        for (task, step) in [(3, "verify second"), (4, "verify third"), (5, "verify fourth")] {
+            insert_for_launch(&db, task, 2, "owner", step).unwrap();
+        }
+        // Reply 10 was captured before 9 at the same boundary, so it comes first. Reply 11 has no boundary row.
+        db.execute_batch(
+            "INSERT INTO journal(id,core_id,reply_for,agent,kind,state,text,at_ms) VALUES
+                  (9,'core','child-key','helper','reply','received','second result',9),
+                  (10,'core','child-key','helper','reply','received','first result',10),
+                  (11,'core','child-key','helper','reply','received','third result',11);
+             INSERT INTO journal_reply_boundaries VALUES(9,4),(10,4);
+             INSERT INTO journal_reply_captures VALUES(9,20),(10,10);",
+        )
+        .unwrap();
+        // Assignment 2 takes reply 10, 3 the next one, 4 the one after it; 5 has no reply of its own.
+        assert_eq!(
+            ready_rows(&db, "[5]"),
+            [(2, Some(10), false), (3, Some(9), true), (4, Some(11), true), (5, None, true)]
+        );
+
+        let steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {READY_SQL}"))
+            .unwrap()
+            .query_map(
+                params![
+                    "core",
+                    "[]",
+                    crate::helpers::STOPPED_SOURCE,
+                    crate::helpers::CLOSED_SOURCE,
+                    WHITESPACE
+                ],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        // The view names the journal `j`: it is only ever searched, never read from end to end.
+        assert!(
+            !steps.iter().any(|step| step.contains("MATERIALIZE helper_replies")
+                || step == "SCAN j"
+                || step.starts_with("SCAN j ")),
+            "{steps:#?}"
+        );
+        assert!(
+            steps.iter().any(|step| step.starts_with("SEARCH prev_b USING INTEGER PRIMARY KEY")),
+            "{steps:#?}"
+        );
+    }
+
     #[test]
     fn provisional_without_terminal_coordinates_stays_with_its_assignment() {
         for missing_launch_coords in [false, true] {

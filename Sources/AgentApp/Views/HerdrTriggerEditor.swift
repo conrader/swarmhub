@@ -346,7 +346,7 @@ struct HerdrTriggerEditor: View {
                     Text("=").foregroundStyle(.secondary)
                     TextField("Value", text: $filter.equals)
                     Button("Remove filter", systemImage: "minus.circle") { draft.filters.removeAll { $0.id == id } }
-                        .labelStyle(.iconOnly)
+                        .labelStyle(.iconOnly).help("Remove filter")
                 }
             }
             Button("Add filter", systemImage: "plus") { draft.filters.append(TriggerDraft.Filter()) }

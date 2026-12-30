@@ -369,3 +369,8 @@
 "Page: %@" = "Page: %@";
 "Payment form: %@" = "Payment form: %@";
 "Fills the card once within 10 minutes, for one press of Pay." = "Fills the card once within 10 minutes, for one press of Pay.";
+"Unknown" = "Unknown";
+"Waits for: %@" = "Waits for: %@";
+"Next check: %@" = "Next check: %@";
+"Continue now" = "Continue now";
+"Continue %@ now" = "Continue %@ now";

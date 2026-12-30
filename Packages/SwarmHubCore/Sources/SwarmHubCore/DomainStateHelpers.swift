@@ -73,9 +73,10 @@ public extension FleetTodosSnapshot {
         Dictionary(trackedTodos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
-    /// Open tracked todos grouped into canonical priority sections (`Failed` → `In review` → `In progress` → `Queued`).
+    /// Open work grouped into canonical priority sections (`Failed` → `In review` → `In progress` → `Queued`).
+    /// What waits is in `waitingTodos`, for a section of its own.
     func groupedOpenSections() -> [FleetTodoGroup<FleetBotTodo>] {
-        FleetTodoGrouping.group(openTrackedTodos, todo: { $0 })
+        FleetTodoGrouping.group(openTrackedTodos.filter(\.isActionable), todo: { $0 })
     }
 
     /// Open tracked todos filtered to a specific bot (or all bots when `botID` is nil).

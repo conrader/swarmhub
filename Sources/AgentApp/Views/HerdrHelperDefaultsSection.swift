@@ -74,11 +74,11 @@ struct HerdrHelperDefaultsSection: View {
                         templatePicker(index: index, current: entry.template).frame(width: 185)
                         TextField("Model id", text: model).textFieldStyle(.roundedBorder).accessibilityLabel("Fallback \(index + 1) model")
                         Button { fallbacks?.move(from: index, to: index - 1) } label: { Image(systemName: "arrow.up") }
-                            .buttonStyle(.appleIcon).controlSize(.small).disabled(index == 0).accessibilityLabel("Move fallback \(index + 1) up")
+                            .buttonStyle(.appleIcon).controlSize(.small).disabled(index == 0).help("Try this fallback earlier").accessibilityLabel("Move fallback \(index + 1) up")
                         Button { fallbacks?.move(from: index, to: index + 1) } label: { Image(systemName: "arrow.down") }
-                            .buttonStyle(.appleIcon).controlSize(.small).disabled(index == (fallbacks?.entries.count ?? 0) - 1).accessibilityLabel("Move fallback \(index + 1) down")
+                            .buttonStyle(.appleIcon).controlSize(.small).disabled(index == (fallbacks?.entries.count ?? 0) - 1).help("Try this fallback later").accessibilityLabel("Move fallback \(index + 1) down")
                         Button(role: .destructive) { fallbacks?.remove(at: index) } label: { Image(systemName: "minus.circle") }
-                            .buttonStyle(.appleIcon).controlSize(.small).accessibilityLabel("Remove fallback \(index + 1)")
+                            .buttonStyle(.appleIcon).controlSize(.small).help("Remove this fallback").accessibilityLabel("Remove fallback \(index + 1)")
                     }
                 }
                 if fallbacks?.entries.isEmpty == true {

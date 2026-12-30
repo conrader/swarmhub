@@ -8,6 +8,8 @@ enum HerdrAgentReadiness: Equatable, Sendable {
     case ready
     /// Running, but showing a prompt in its terminal: it takes no message until the person has answered there.
     case blocked(program: String?)
+    /// The person's newest message has not reached the agent. No server reading says this; `headerReadiness` does.
+    case queued
 
     /// What the server's list says about a bot's agent; nil when it has none.
     init?(_ agent: HerdrClient.Agent?, in workspace: HerdrClient.Workspace) { self.init(agent, program: agent.flatMap(workspace.program(of:))) }
@@ -26,6 +28,7 @@ enum HerdrAgentReadiness: Equatable, Sendable {
         case .starting(let program): "Starting \(program ?? "its agent")…"
         case .ready: "Ready"
         case .blocked: "Check terminal"
+        case .queued: L10n.tr("Message queued…")
         }
     }
 
@@ -34,6 +37,7 @@ enum HerdrAgentReadiness: Equatable, Sendable {
         case .starting: "It is starting. You can write now: your message is delivered as soon as it is ready."
         case .ready: "Ready: a reply starts at once."
         case .blocked(let program): "The terminal status for \(program ?? "this agent") needs another check."
+        case .queued: L10n.tr("Your message is waiting to be delivered. The bot starts as soon as it has it.")
         }
     }
 }

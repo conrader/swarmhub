@@ -2,7 +2,7 @@ import SwarmHubUI
 import SwiftUI
 
 /// Fleet-wide Todos tab: open tracked todos grouped by status (`Failed` → `In review` → `In progress` → `Queued`),
-/// matching macOS `FleetTodosView`.
+/// then the ones that wait, folded; matching macOS `FleetTodosView`.
 struct FleetTodosView: View {
     let connection: UUID
     var isActive = true
@@ -10,6 +10,7 @@ struct FleetTodosView: View {
 
     @Environment(MobileStore.self) private var store
     @State private var updatingTodoIDs: Set<Int> = []
+    @State private var showsWaiting = false
 
     private var snapshot: FleetTodosSnapshot { store.fleetTodos }
 
@@ -25,10 +26,28 @@ struct FleetTodosView: View {
         }
     }
 
+    private func row(_ todo: FleetBotTodo, lookup: [Int: FleetBotTodo]) -> some View {
+        SharedTodoRowView(
+            todo: todo,
+            parent: todo.parentID.flatMap { lookup[$0] },
+            rowIdentifier: "todos.botTodo.\(todo.id)",
+            updating: updatingTodoIDs.contains(todo.id),
+            highlightAllStatuses: true,
+            showETA: true,
+            showFailedDetail: true,
+            onTap: { openBot(todo.botID) },
+            onReopen: { transition(todo, to: "in_progress") },
+            onContinue: { transition(todo, to: "in_progress") },
+            onDismiss: { transition(todo, to: "dismissed") }
+        )
+        .padding(.vertical, 2)
+    }
+
     var body: some View {
         let todos = openTodos
         let lookup = todoLookup
         let sections = snapshot.groupedOpenSections()
+        let waiting = snapshot.waitingTodos
 
         NavigationStack {
             List {
@@ -42,22 +61,7 @@ struct FleetTodosView: View {
 
                 ForEach(sections) { section in
                     Section {
-                        ForEach(section.items) { todo in
-                            let parent = todo.parentID.flatMap { lookup[$0] }
-                            SharedTodoRowView(
-                                todo: todo,
-                                parent: parent,
-                                rowIdentifier: "todos.botTodo.\(todo.id)",
-                                updating: updatingTodoIDs.contains(todo.id),
-                                highlightAllStatuses: true,
-                                showETA: true,
-                                showFailedDetail: true,
-                                onTap: { openBot(todo.botID) },
-                                onReopen: { transition(todo, to: "in_progress") },
-                                onDismiss: { transition(todo, to: "dismissed") }
-                            )
-                            .padding(.vertical, 2)
-                        }
+                        ForEach(section.items) { row($0, lookup: lookup) }
                     } header: {
                         SharedTodoSectionHeader(
                             title: section.statusLabel,
@@ -65,6 +69,22 @@ struct FleetTodosView: View {
                             symbol: section.symbolName,
                             listSectionStyle: true
                         )
+                    }
+                }
+
+                if let first = waiting.first {
+                    Section {
+                        DisclosureGroup(isExpanded: $showsWaiting) {
+                            ForEach(waiting) { row($0, lookup: lookup) }
+                        } label: {
+                            SharedTodoSectionHeader(
+                                title: first.statusLabel,
+                                count: waiting.count,
+                                symbol: first.symbolName,
+                                listSectionStyle: true
+                            )
+                        }
+                        .accessibilityIdentifier("todos.waiting")
                     }
                 }
             }

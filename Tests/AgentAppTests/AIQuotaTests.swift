@@ -408,7 +408,7 @@ func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
     let server = HerdrServer(id: "m1", name: "mini-m1", kind: .ssh, address: "mini-m1")
     let templates = [
         HerdrClient.Template(
-            name: "swarmhub-agy-4a8dc985a444",
+            name: "swarmhub-agy-123456abcdef",
             description: nil,
             error: nil,
             runtime: .init(
@@ -416,7 +416,7 @@ func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
                 provider: "Google",
                 model: nil,
                 displayName: "Antigravity CLI (Alpha)",
-                managedAccountId: "4a8dc985a444"
+                managedAccountId: "123456abcdef"
             )
         ),
         HerdrClient.Template(
@@ -436,9 +436,9 @@ func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
     let feed = Data("""
     [
       {"provider":"Antigravity Gemini","account_email":"konrad@gmail.com","secondary":{"used_percent":20,"window_mins":10080},"updated_ms":100},
-      {"provider":"Antigravity Claude and GPT","template":"swarmhub-agy-4a8dc985a444","managed_account_id":"4a8dc985a444","account_email":"alpha@example.com","secondary":{"used_percent":12,"window_mins":10080},"updated_ms":100},
+      {"provider":"Antigravity Claude and GPT","template":"swarmhub-agy-123456abcdef","managed_account_id":"123456abcdef","account_email":"alpha@example.com","secondary":{"used_percent":12,"window_mins":10080},"updated_ms":100},
       {"provider":"Antigravity Claude and GPT","account_email":"konrad@gmail.com","secondary":{"used_percent":5,"window_mins":10080},"updated_ms":100},
-      {"provider":"Antigravity Gemini","template":"swarmhub-agy-4a8dc985a444","managed_account_id":"4a8dc985a444","account_email":"alpha@example.com","secondary":{"used_percent":70,"window_mins":10080},"updated_ms":100},
+      {"provider":"Antigravity Gemini","template":"swarmhub-agy-123456abcdef","managed_account_id":"123456abcdef","account_email":"alpha@example.com","secondary":{"used_percent":70,"window_mins":10080},"updated_ms":100},
       {"provider":"Antigravity Gemini","template":"swarmhub-agy-999999abcdef","managed_account_id":"999999abcdef","account_email":"same@example.com","secondary":{"used_percent":10,"window_mins":10080},"updated_ms":100},
       {"provider":"Codex","account_id":"9b626512-c590-4d67-9773-5573042f6233","account_email":"konrad@example.com","plan":"pro","secondary":{"used_percent":35,"window_mins":10080},"updated_ms":100}
     ]
@@ -460,17 +460,17 @@ func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
     #expect(rows.map(\.id.template) == [
         nil,
         nil,
-        "swarmhub-agy-4a8dc985a444",
-        "swarmhub-agy-4a8dc985a444",
+        "swarmhub-agy-123456abcdef",
+        "swarmhub-agy-123456abcdef",
         "swarmhub-agy-999999abcdef",
         nil,
     ])
 
     // Default Antigravity shows "mini-m1 · Default (konrad@gmail.com)" when sibling accounts exist.
     #expect(rows[0].displaySourceLabel(hasMultipleAccountsForProvider: true) == "mini-m1 · Default (konrad@gmail.com)")
-    // Older-server fallback resolves 4a8dc985a444 -> "Alpha" from templates and combines with email.
+    // Older-server fallback resolves 123456abcdef -> "Alpha" from templates and combines with email.
     #expect(rows[2].displaySourceLabel(hasMultipleAccountsForProvider: true) == "mini-m1 · Alpha (alpha@example.com)")
-    #expect(!rows[2].sourceLabel.contains("4a8dc985a444"))
+    #expect(!rows[2].sourceLabel.contains("123456abcdef"))
     // Identical label and email do not duplicate.
     #expect(rows[4].displaySourceLabel(hasMultipleAccountsForProvider: true) == "mini-m1 · same@example.com")
     // Single default Codex account shows its email instead of raw UUID.
@@ -487,7 +487,7 @@ func malformedManagedQuotaNeverMatchesDefault(prefix: String) {
     // Popover ordering keeps active managed account's sibling Antigravity buckets adjacent at the top.
     let apexGemini = rows[3]
     let popoverOrdered = ComposerModelQuotaProjection.orderedPopoverQuotas(selected: apexGemini, all: rows)
-    #expect(popoverOrdered.prefix(2).map(\.id.template) == ["swarmhub-agy-4a8dc985a444", "swarmhub-agy-4a8dc985a444"])
+    #expect(popoverOrdered.prefix(2).map(\.id.template) == ["swarmhub-agy-123456abcdef", "swarmhub-agy-123456abcdef"])
     #expect(popoverOrdered[0].id.provider == "Antigravity Gemini")
     #expect(popoverOrdered[1].id.provider == "Antigravity Claude and GPT")
     #expect(popoverOrdered[2].id.template == nil && popoverOrdered[3].id.template == nil)
