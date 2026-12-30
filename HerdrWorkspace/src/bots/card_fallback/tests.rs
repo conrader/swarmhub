@@ -732,6 +732,103 @@ fn the_team_is_excused_and_nobody_else() {
     }
 }
 
+/// One made-up person called Anna, with these aliases.
+fn anna(aliases: &[&str]) -> Team {
+    Team::wanted(&json!({"members":[{"key":"anna","name":"Anna","aliases":aliases,
+        "chats":[{"platform":"whatsapp","account_id":"test-account","chat_id":"test-chat-9@lid"}]}],"groups":[]}))
+    .unwrap()
+}
+
+const DEPLOY_AND_SEND: &str = "Czy wdrożyć na app.example.com zabezpieczenia razem z poprawką skrzynki na faktury i wysłać Annie na WhatsApp powyższą wiadomość?";
+const DEPLOY_AND_SEND_OPTIONS: &str = "Wdróż oba i wyślij Annie\nWdróż tylko zabezpieczenia\nJeszcze nie";
+
+#[test]
+fn a_polish_deploy_and_team_send_card_goes_to_the_main_bot() {
+    let reply = "Wiadomość dla Anny (WhatsApp, test-chat-9@lid): Aniu, skrzynka na faktury już działa.";
+    let marked = DEPLOY_AND_SEND_OPTIONS.replacen("Annie", "Annie (Recommended)", 1);
+    let shorter = "Czy wdrożyć na app.example.com poprawkę skrzynki na faktury i wysłać Annie na WhatsApp powyższą wiadomość?";
+    // The name alone is enough, and so is an alias in any form.
+    let known: [&[&str]; 5] = [&[], &["anna"], &["anna*"], &["annie"], &["ann*"]];
+    for aliases in known {
+        for question in [DEPLOY_AND_SEND, shorter] {
+            for options in [DEPLOY_AND_SEND_OPTIONS, &marked] {
+                let verdict = judge(question, options, reply, &anna(aliases));
+                assert_eq!(
+                    (verdict.class, verdict.team.as_deref(), verdict.name()),
+                    (Class::Routine, Some("anna"), TEAM_SEND),
+                    "{aliases:?}: {question} / {options}"
+                );
+            }
+        }
+    }
+    // The whole way: hidden from the person, put to the main bot, and its answer names the one chat.
+    let f = Fixture::new();
+    f.first();
+    anna(&[]).save(&f.history.db().unwrap()).unwrap();
+    let options: Vec<String> = DEPLOY_AND_SEND_OPTIONS.lines().map(|option| format!("- {option}")).collect();
+    f.reply("Infra", &format!("{reply}\n\n```choices\n{DEPLOY_AND_SEND}\n{}\n```", options.join("\n")), NOON);
+    assert_eq!(f.shown(NOON, 0).0, "with_main_bot");
+    assert_eq!(f.online(NOON), 1);
+    let ask = f.delivered(NOON);
+    assert!(f.close(NOON + MINUTE, ask, Closing::Reply("Wdróż oba i wyślij Annie")).is_ok());
+    let told = f.told("infra-id");
+    assert!(told[0].contains("to Anna, chat id test-chat-9@lid, once."), "{}", told[0]);
+}
+
+#[test]
+fn a_polish_deploy_and_send_card_to_anybody_else_stays_with_the_person() {
+    let person = |question: &str, options: &str, team: &Team| {
+        assert_eq!(judge(question, options, "", team).class, Class::Person(OUTBOUND), "{question} / {options}");
+    };
+    let team = anna(&["annie"]);
+    let to = |whom: &str| {
+        (DEPLOY_AND_SEND.replace("Annie", whom), DEPLOY_AND_SEND_OPTIONS.replace("Annie", whom))
+    };
+    person(DEPLOY_AND_SEND, DEPLOY_AND_SEND_OPTIONS, &Team::default());
+    for whom in ["Kowalskiemu", "Annie i Kowalskiemu", "Annie Kowalskiej", "klientowi", "Annie na grupie Biuro"] {
+        let (question, options) = to(whom);
+        person(&question, &options, &team);
+    }
+    // Another name in one place only: in the options, or far behind the verb.
+    person(DEPLOY_AND_SEND, &to("Kowalskiemu").1, &team);
+    person(&DEPLOY_AND_SEND.replace("wiadomość?", "wiadomość i Kowalskiemu?"), DEPLOY_AND_SEND_OPTIONS, &team);
+    // A messenger Anna has no chat on.
+    person(&DEPLOY_AND_SEND.replace("WhatsApp", "Telegram"), DEPLOY_AND_SEND_OPTIONS, &team);
+    // Two people called Anna: nobody knows which one is meant.
+    let mut two = json!({"members":[],"groups":[]});
+    for (at, name) in ["Anna Testowa", "Anna Druga"].iter().enumerate() {
+        two["members"].as_array_mut().unwrap().push(json!({"key":format!("anna-{at}"),"name":name,
+            "chats":[{"platform":"whatsapp","account_id":"test-account","chat_id":format!("test-chat-{at}@lid")}]}));
+    }
+    person(DEPLOY_AND_SEND, DEPLOY_AND_SEND_OPTIONS, &Team::wanted(&two).unwrap());
+}
+
+#[test]
+fn a_member_is_known_by_the_case_forms_of_their_name() {
+    let called = |name: &str, said: &str| {
+        let team = Team::wanted(&json!({"members":[{"key":"one","name":name,
+            "chats":[{"platform":"whatsapp","account_id":"test-account","chat_id":"test-chat-1@lid"}]}],"groups":[]}));
+        judge(&format!("Wysłać {said} wiadomość na WhatsApp?"), "Tak\nNie", "", &team.unwrap()).team.is_some()
+    };
+    for (name, said) in [
+        ("Helena", "Helenie"), ("Wanda", "Wandzie"), ("Marta", "Marcie"), ("Barbara", "Barbarze"),
+        ("Monika", "Monice"), ("Kinga", "Kindze"), ("Ewa", "Ewie"), ("Ola", "Oli"), ("Maja", "Mai"),
+        ("Zofia", "Zofii"), ("Kasia", "Kasi"), ("Kuba", "Kubie"), ("Adam", "Adamowi"), ("Marek", "Markowi"),
+        ("Paweł", "Pawłowi"), ("Bruno", "Brunowi"), ("Cezary Testowy", "Cezaremu"), ("Antoni", "Antoniemu"),
+    ] {
+        assert!(called(name, said), "{name}: {said}");
+    }
+    for (name, said) in [
+        ("Anna", "Andrzejowi"), ("Adrian", "Adrianie"), ("Wiktor", "Wiktorii"), ("Julia", "Julianowi"),
+        ("Marek", "Marcie"), ("Marek", "marka"), ("Cezary Testowy", "Testowemu"),
+    ] {
+        assert!(!called(name, said), "{name}: {said}");
+    }
+    // A name that says too little needs an alias.
+    assert!(Team::wanted(&json!({"members":[{"key":"al","name":"Al",
+        "chats":[{"platform":"whatsapp","account_id":"test-account","chat_id":"test-chat-1@lid"}]}],"groups":[]})).is_err());
+}
+
 #[test]
 fn a_brand_name_is_one_word() {
     for question in ["Wdrożyć raport InPost?", "Prepare the TestFlight build?"] {

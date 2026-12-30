@@ -25,7 +25,9 @@ pub(crate) struct Team {
 pub(crate) struct Member {
     pub key: String,
     pub name: String,
-    /// How cards name them, without Polish marks: `ann*` is any word that starts with "ann".
+    /// What else cards call them, without Polish marks: `ann*` is any word that starts with "ann". The first word of
+    /// `name` and every alias count in their Polish case forms too (`case_forms`), so "Anna" alone finds "Annie".
+    #[serde(default)]
     pub aliases: Vec<String>,
     pub chats: Vec<Chat>,
 }
@@ -65,6 +67,10 @@ const OUTSIDERS: &[&str] = &[
 ];
 /// How many words after a send verb may not name anybody else.
 const RECIPIENT_REACH: usize = 5;
+/// After one of these a name further on is a recipient too: "send Ann the note above on WhatsApp and Ben".
+const JOINS: &[&str] = &["i", "oraz", "lub", "albo", "czy", "tez", "takze", "do", "and", "or", "also", "to"];
+/// Marks on an option, not names: "Send it to Ann (Recommended)".
+const MARKS: &[&str] = &["recommended", "zalecane", "polecane", "rekomendowane"];
 /// Polish numbers have nine digits.
 const PHONE_DIGITS: usize = 9;
 
@@ -83,9 +89,67 @@ impl Sends<'_> {
 }
 
 impl Member {
-    fn called(&self, word: &str) -> bool {
-        self.aliases.iter().any(|alias| fits(word, &fold(alias)))
+    /// The first word of the name: a surname alone may be somebody else's.
+    fn first_name(&self) -> &str {
+        self.name.split_whitespace().next().unwrap_or_default()
     }
+
+    /// Whether this word of the card names them. A case form counts only with a capital: "Marka" is also a word.
+    fn called(&self, card: &str, (at, word): &Token) -> bool {
+        self.aliases.iter().any(|alias| fits(word, &fold(alias)))
+            || (card[at.clone()].starts_with(char::is_uppercase)
+                && self
+                    .aliases
+                    .iter()
+                    .map(|alias| alias.strip_suffix('*').unwrap_or(alias))
+                    .chain([self.first_name()])
+                    .any(|name| case_forms(name).contains(word)))
+    }
+}
+
+/// A first name in the Polish cases a card may use for a recipient, folded: "Anna", "Anny", "Annie", …; "Marek",
+/// "Marka", "Markowi", …. Whole words, never a stem, so "Adrian" does not take in "Adrianie" (to Adriana). Empty for
+/// what is no name of at least three letters.
+fn case_forms(name: &str) -> Vec<String> {
+    const MASCULINE: &[&str] = &["a", "owi", "em", "iem"];
+    let name = fold(name);
+    if name.chars().count() < 3 || !name.chars().all(char::is_alphabetic) {
+        return Vec::new();
+    }
+    let mut forms = vec![name.clone()];
+    let mut add = |stem: &str, endings: &[&str]| forms.extend(endings.iter().map(|ending| format!("{stem}{ending}")));
+    if let Some(stem) = name.strip_suffix('a') {
+        if stem.ends_with('i') {
+            add(stem, &["", "i", "e"]);
+        } else {
+            add(stem, &["y", "i", "e"]);
+            // The dative softens the last consonant.
+            let softened = [
+                ("d", "dzie"), ("t", "cie"), ("n", "nie"), ("r", "rze"), ("k", "ce"), ("g", "dze"), ("j", "i"),
+                ("b", "bie"), ("p", "pie"), ("w", "wie"), ("m", "mie"), ("f", "fie"), ("s", "sie"), ("z", "zie"),
+            ];
+            for (last, ending) in softened {
+                if let Some(start) = stem.strip_suffix(last) {
+                    add(start, &[ending]);
+                }
+            }
+        }
+    } else if let Some(stem) = name.strip_suffix('y') {
+        add(stem, &["ego", "emu", "ym"]);
+    } else if let Some(stem) = name.strip_suffix('i') {
+        add(stem, &["iego", "iemu", "im"]);
+    } else if let Some(stem) = name.strip_suffix('o') {
+        add(stem, MASCULINE);
+    } else if !name.ends_with(['e', 'u']) {
+        add(&name, MASCULINE);
+        // "Marek" and "Paweł" lose their e.
+        for (last, short) in [("ek", "k"), ("el", "l")] {
+            if let Some(start) = name.strip_suffix(last) {
+                add(&format!("{start}{short}"), MASCULINE);
+            }
+        }
+    }
+    forms
 }
 
 /// Whether a text may hold a phone number: a `+` before a digit, or many digits with nothing but separators between.
@@ -169,8 +233,11 @@ impl Team {
                 let stem = fold(alias.strip_suffix('*').unwrap_or(alias));
                 stem.chars().count() >= 3 && stem.chars().all(char::is_alphabetic)
             };
-            if member.aliases.is_empty() || member.aliases.len() > 10 || !member.aliases.iter().all(alias) {
-                return Some(format!("{TEAM}: give {key} 1 to 10 aliases, each one word of at least 3 letters, with * for any ending."));
+            if member.aliases.len() > 10 || !member.aliases.iter().all(alias) {
+                return Some(format!("{TEAM}: give {key} at most 10 aliases, each one word of at least 3 letters, with * for any ending."));
+            }
+            if member.aliases.is_empty() && case_forms(member.first_name()).is_empty() {
+                return Some(format!("{TEAM}: give {key} an alias, or a name that starts with a word of at least 3 letters."));
             }
             if member.chats.is_empty() || member.chats.len() > 5 {
                 return Some(format!("{TEAM}: give {key} 1 to 5 chats."));
@@ -221,11 +288,11 @@ impl Team {
         let named: Vec<&Member> = self
             .members
             .iter()
-            .filter(|member| clauses.iter().flatten().any(|(_, word)| member.called(word)))
+            .filter(|member| clauses.iter().flatten().any(|token| member.called(card, token)))
             .collect();
         let [member] = named[..] else { return None };
         let verb = |(_, word): &Token| SEND_VERBS.iter().any(|rule| fits(word, rule));
-        let called = |(_, word): &Token| member.called(word);
+        let called = |token: &Token| member.called(card, token);
         if !clauses.iter().any(|clause| clause.iter().any(verb) && clause.iter().any(called)) {
             return None;
         }
@@ -236,11 +303,16 @@ impl Team {
                 && !called(token)
                 && !PLATFORMS.iter().any(|(platform, _)| word.starts_with(platform))
                 && !(word.starts_with("twoj") || word == "ci")
+                && !MARKS.contains(&word.as_str())
                 && !acronym(raw)
         };
         let others = clauses.iter().any(|clause| {
             (0..clause.len()).any(|at| {
-                verb(&clause[at]) && clause.iter().skip(at + 1).take(RECIPIENT_REACH).any(stranger)
+                verb(&clause[at])
+                    && (at + 1..clause.len()).any(|next| {
+                        (next <= at + RECIPIENT_REACH || JOINS.contains(&clause[next - 1].1.as_str()))
+                            && stranger(&clause[next])
+                    })
             })
         });
         if others {
