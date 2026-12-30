@@ -21,7 +21,7 @@ use axum::{
     extract::{Path, Query, State},
     routing::get,
 };
-use matrix::{Kind, Matrix};
+pub(crate) use matrix::{Installed, Kind, Matrix};
 use policy::{Difficulty, Policy, Tier, Unusable};
 use routes::Route;
 use rusqlite::{OptionalExtension, params};
@@ -80,6 +80,14 @@ pub(crate) mod fixture {
     pub(crate) async fn act(w: &Workspace, launch: &str, action: Action) -> Result<String, String> {
         let request = Request { launch: launch.to_owned(), action };
         perform(w, request, false, None).await.map(|(reply, _)| reply.text)
+    }
+
+    /// The owner saves `matrix` (`POST /api/helper-capabilities`): the HTTP status and the answer.
+    pub(crate) async fn save_matrix(w: &Workspace, matrix: &serde_json::Value) -> (u16, serde_json::Value) {
+        let answer = settings::save_matrix(State(w.clone()), matrix.to_string().into()).await;
+        let status = answer.status().as_u16();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
     }
 
     /// A coding helper of the session `parent`, started with `--worktree --chain-review` by the bot `bot`: it has
@@ -2138,8 +2146,10 @@ async fn discover_antigravity_models(
 /// Resolves the reviewer tier for both direct `--review` and automatic `--chain-review`:
 /// 1st: per-bot `bot_agent_settings` (`helper_review_template` / `helper_review_model`), if set.
 /// 2nd: `helper-policy.json`'s `"review"` tier, if set.
-/// 3rd: cross-provider fallback across allowed policy tiers / fleet fallbacks (or installed templates
+/// 3rd: the matrix's review order (`matrix::Review`), whether or not kinds pick models yet.
+/// 4th: cross-provider fallback across allowed policy tiers / fleet fallbacks (or installed templates
 ///      when no `helper-policy.json` exists yet).
+/// Only the owner's `allow_same_provider` lets a pin on the author's own provider count.
 async fn resolve_review_tier(
     w: &Workspace,
     settings: &crate::bot_agent_settings::Settings,
@@ -2149,7 +2159,7 @@ async fn resolve_review_tier(
     catalog: &crate::runtimes::Catalog,
     review_every_tool: bool,
 ) -> Result<Tier, String> {
-    let allow_same_provider = Matrix::load(&*stored(w.history.db())?).0.review.allow_same_provider;
+    let matrix = Matrix::load(&*stored(w.history.db())?).0;
     let (out, ag_claude_tight, bot_settings) = {
         let db = stored(w.history.db())?;
         let now_ms = crate::history::now();
@@ -2159,7 +2169,7 @@ async fn resolve_review_tier(
         let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
         (out, ag_claude_tight, bot_settings)
     };
-    let mut allowed: Vec<Tier> = Vec::new();
+    let mut allowed: Vec<Tier> = matrix.review_order();
     if let Some(p) = loaded_policy {
         if let Ok(easy) = p.tier(Difficulty::Easy) {
             allowed.push(easy.clone());
@@ -2197,7 +2207,7 @@ async fn resolve_review_tier(
         ));
     }
     review_tier_with_rule(
-        allow_same_provider,
+        matrix.review.allow_same_provider,
         bot_pin,
         policy_pin,
         author,
@@ -3730,6 +3740,7 @@ pub(crate) async fn start_from_fast_desk(
     w: &Workspace,
     key: &str,
     name: Option<String>,
+    kind: Option<String>,
     difficulty: Option<String>,
     worktree: bool,
     task: String,
@@ -3741,7 +3752,7 @@ pub(crate) async fn start_from_fast_desk(
     let (reply, _) = start(
         w,
         key.to_owned(),
-        ((None, difficulty.as_deref()), name, task, cwd,
+        ((kind.as_deref(), difficulty.as_deref()), name, task, cwd,
             worktree.then(worktree::Wanted::default), after, None),
         None,
         false,
@@ -7005,13 +7016,14 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_and_chained_reviews_skip_a_pinned_reviewer_on_the_authors_provider() {
+        // Opus is next in the review order. The policy's Codex tier comes only after that order.
         check_explicit_and_chained_review_selection(
             "swarmhub-antigravity",
             "gemini-4-neon-high",
             None,
             Some(("swarmhub-antigravity", "gemini-4-neon-high")),
-            "codex",
-            "gpt-5.4",
+            "swarmhub-claude",
+            "opus",
         )
         .await;
     }
@@ -7062,8 +7074,8 @@ mod tests {
             "gemini-4-neon-high",
             None,
             None,
-            "codex",
-            "gpt-5.4",
+            "swarmhub-claude",
+            "opus",
         )
         .await;
     }
@@ -7076,7 +7088,7 @@ mod tests {
             None,
             None,
             "swarmhub-antigravity",
-            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
         )
         .await;
     }
@@ -7419,6 +7431,7 @@ mod tests {
                             "templates.list" => serde_json::json!({
                                 "templates": [
                                     {"name": "claude", "command": claude_command, "description": "Claude"},
+                                    {"name": "swarmhub-claude", "command": claude_command, "description": "Claude"},
                                     {"name": "codex", "command": codex_command, "description": "Codex"},
                                     {"name": "swarmhub-antigravity", "command": ag_command, "description": "Antigravity"}
                                 ]
@@ -7464,7 +7477,7 @@ mod tests {
                                 // Model Core resolving them only for a name-based run.
                                 let argv = &req["params"]["argv"];
                                 let program = match argv[0].as_str().unwrap() {
-                                    "codex" | "swarmhub-antigravity" | "claude" => "/tmp/replaced/swarmhub-herdr",
+                                    "codex" | "swarmhub-antigravity" | "claude" | "swarmhub-claude" => "/tmp/replaced/swarmhub-herdr",
                                     absolute => absolute,
                                 };
                                 assert!(matches_bridge(
@@ -7478,7 +7491,7 @@ mod tests {
                                 let expected_argv = match review_template {
                                     "codex" => serde_json::json!([program, "run-codex", REVIEW_PUBLISHER, publisher, "--workspace-approvals"]),
                                     "swarmhub-antigravity" => serde_json::json!([program, "run-antigravity", REVIEW_PUBLISHER, publisher]),
-                                    "claude" => serde_json::json!([program, "run-claude", REVIEW_PUBLISHER, publisher, "--workspace-approvals", "--workspace-preview"]),
+                                    "claude" | "swarmhub-claude" => serde_json::json!([program, "run-claude", REVIEW_PUBLISHER, publisher, "--workspace-approvals", "--workspace-preview"]),
                                     other => panic!("unexpected review template: {other}"),
                                 };
                                 assert_eq!(argv, &expected_argv);
@@ -7810,7 +7823,7 @@ mod tests {
         let expected_tag = match expected_template {
             "swarmhub-antigravity" => "antigravity",
             "codex" => "codex",
-            "claude" => "claude",
+            "claude" | "swarmhub-claude" => "claude",
             other => other,
         };
         let expected_launch_model = format!("{expected_tag}:{expected_model}");
@@ -7831,6 +7844,8 @@ mod tests {
             assert_eq!(request["env"]["SWARMHUB_LAUNCH_MODEL"], expected_launch_model);
             let review_effort = if server_pin == Some(("codex", expected_model)) && expected_template == "codex" {
                 "review-depth"
+            } else if (expected_template, expected_model) == ("swarmhub-claude", "opus") {
+                "medium" // The matrix's effort for this reviewer.
             } else {
                 ""
             };

@@ -27,6 +27,8 @@ const NEW: &str = "swarmhub-claude";
 const CODEX: &str = "codex";
 /// Antigravity as the workspace's own wrapper, which reviews need too.
 const AGY: &str = "agy";
+/// The bot runs on Google, so a Gemini reviewer would be passed over (`helpers::review_tier_with_rule`).
+const AGY_REVIEWER: &str = "claude-sonnet-5-5-medium";
 /// Claude as the workspace's own wrapper. `NEW` is that of another installation, so it keeps its terminal in Core.
 const CLAUDE: &str = "claude-own";
 const TEXT: &str = "Please check the build of the sample project.";
@@ -1943,7 +1945,7 @@ async fn a_start_that_the_holder_did_not_answer_is_not_repeated_in_core() {
 #[tokio::test]
 async fn an_antigravity_review_of_a_pinned_bot_starts_without_core() {
     let mut d = desk(Wrapper::Accepts, true).await;
-    d.helper_policy_with_reviewer(AGY, "gemini-test");
+    d.helper_policy_with_reviewer(AGY, AGY_REVIEWER);
     d.next_sessions_publish().await;
     let calls = d.core_goes_away().await;
 
@@ -1989,7 +1991,7 @@ async fn an_antigravity_helper_with_reviewed_tool_calls_runs_without_core() {
 #[tokio::test]
 async fn an_antigravity_review_that_does_not_get_its_brief_is_ended_and_leaves_nothing() {
     let mut d = desk(Wrapper::Refuses, true).await;
-    d.helper_policy_with_reviewer(AGY, "gemini-test");
+    d.helper_policy_with_reviewer(AGY, AGY_REVIEWER);
     d.next_sessions_publish().await;
     let calls = d.core_goes_away().await;
 
@@ -2009,7 +2011,7 @@ async fn an_antigravity_review_that_does_not_get_its_brief_is_ended_and_leaves_n
 #[tokio::test]
 async fn an_antigravity_review_whose_start_was_not_answered_is_ended_and_leaves_nothing() {
     let mut d = desk(Wrapper::Accepts, true).await;
-    d.helper_policy_with_reviewer(AGY, "gemini-test");
+    d.helper_policy_with_reviewer(AGY, AGY_REVIEWER);
     let calls = d.core_goes_away().await;
     d.lose_the_next_start(false).await;
 
@@ -2155,4 +2157,206 @@ async fn a_chained_claude_review_of_a_pinned_bot_starts_without_core() {
     assert!(d.terminals.lock().unwrap().is_empty());
     d.assert_core_rests();
     assert_eq!(calls.load(Ordering::SeqCst), 0, "Core was called");
+}
+
+// Helpers started by kind of task (`helper start --kind`), through a real start.
+
+impl Desk {
+    /// A desk whose helpers start in Core or in the holder, with the owner's built-in order turned on when `on`.
+    async fn with_kinds(on: bool) -> Desk {
+        let mut d = desk(Wrapper::Accepts, true).await;
+        d.helper_policy();
+        d.next_sessions_publish().await;
+        watch_at(&d.w, &mut Seen::default(), later()).await;
+        d.w.templates().await.unwrap();
+        if on {
+            let (status, saved) = d.save_matrix(json!({"rev": 1, "enabled": true})).await;
+            assert_eq!((status, &saved["matrix"]["rev"]), (200, &json!(2)), "{saved}");
+        }
+        d
+    }
+
+    /// The owner saves the built-in order with `change` on top.
+    async fn save_matrix(&self, change: Value) -> (u16, Value) {
+        let matrix = crate::helpers::Matrix::built_in().merged(&change.to_string()).unwrap();
+        crate::helpers::fixture::save_matrix(&self.w, &serde_json::to_value(matrix).unwrap()).await
+    }
+
+    /// Starts a helper with `fields` on top of what the oldest client sends.
+    async fn start_with(&self, fields: Value) -> Result<String, String> {
+        let folder = self.endpoint.as_ref().unwrap().parent().unwrap();
+        let mut start = json!({"do": "start", "name": null, "task": TEXT, "cwd": folder.to_str().unwrap()});
+        start.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        crate::helpers::fixture::act(&self.w, &self.old_key, serde_json::from_value(start).unwrap()).await
+    }
+
+    /// The program of `provider` has used `week` percent of its week, which ends in two days.
+    fn reading(&self, provider: &str, week: i64) {
+        let at = now();
+        let reading = json!({"provider": provider, "updated_ms": at,
+            "primary": {"used_percent": 0, "window_mins": 300, "resets_at": at / 1000 + 3_600},
+            "secondary": {"used_percent": week, "window_mins": 10_080, "resets_at": at / 1000 + 172_800}});
+        self.history.db().unwrap()
+            .execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES('core',?1,?2)",
+                params![format!("{provider}:"), reading.to_string()])
+            .unwrap();
+    }
+
+    /// The saved route of a helper, with what it runs on.
+    fn route(&self, name: &str) -> Value {
+        let row: String = self.history.db().unwrap()
+            .query_row(
+                "SELECT json_object('template',h.template,'model',h.model,'difficulty',h.difficulty,'source',r.source,
+                        'kind',r.kind,'effort',r.effort,'rev',r.config_rev,'rank',r.choice_rank,'skipped',json(r.skipped),
+                        'would_pick',r.would_pick,'week',r.pool_week,'finish',r.finish)
+                 FROM helpers h JOIN helper_routes r ON r.launch=h.launch WHERE h.name=?1",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&row).unwrap()
+    }
+
+    fn saved_helpers(&self) -> (i64, i64) {
+        self.history.db().unwrap()
+            .query_row("SELECT (SELECT count(*) FROM helpers),(SELECT count(*) FROM helper_routes)", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_kind_without_a_difficulty_gets_its_own_time_limit() {
+    let d = Desk::with_kinds(true).await;
+    let started = d.start_with(json!({"kind": "vision_video_3d", "name": "video"})).await.unwrap();
+    assert!(started.contains("video (vision_video_3d, hard: swarmhub-claude, model opus; 1st choice)"), "{started}");
+    let route = d.route("video");
+    assert_eq!((&route["difficulty"], &route["effort"], &route["finish"]), (&json!("hard"), &json!("xhigh"), &Value::Null));
+    // The policy sets no limit of its own for hard tasks, so it is 7,200 seconds.
+    let (key, ..) = d.helper_launch("video");
+    let asked = |seconds_ago: i64| {
+        d.history.db().unwrap()
+            .execute("UPDATE journal SET at_ms=?2 WHERE launch_key=?1", params![key, now() - seconds_ago * 1000])
+            .unwrap();
+    };
+    asked(7_000);
+    crate::helpers::stop_answered(&d.w).await;
+    assert_eq!(d.route("video")["finish"], Value::Null, "an easy or medium helper would have been stopped");
+    asked(7_260);
+    crate::helpers::stop_answered(&d.w).await;
+    assert_eq!(d.route("video")["finish"], "timeout");
+}
+
+#[tokio::test]
+async fn a_started_helper_has_its_route_and_its_ending_saved() {
+    let d = Desk::with_kinds(true).await;
+    d.reading("Claude", 86);
+    d.reading("Antigravity Gemini", 10);
+    let started = d.start_with(json!({"kind": "coding", "name": "coder"})).await.unwrap();
+    assert!(started.contains("coder (coding, medium: swarmhub-antigravity, model gemini-4-neon-high; choice 2, opus is near its limit)"), "{started}");
+    assert_eq!(d.route("coder"), json!({
+        "template": OLD, "model": "gemini-4-neon-high", "difficulty": "medium", "source": "kind", "kind": "coding",
+        "effort": null, "rev": 2, "rank": 2, "skipped": [{"model": "opus", "why": "near"}], "would_pick": null,
+        "week": 10, "finish": null,
+    }));
+    // The same reading leaves 3D and video on Opus.
+    d.start_with(json!({"kind": "vision_video_3d", "name": "video"})).await.unwrap();
+    assert_eq!((&d.route("video")["model"], &d.route("video")["rank"]), (&json!("opus"), &json!(1)));
+    assert_eq!(d.saved_helpers(), (2, 2));
+
+    let (key, ..) = d.helper_launch("coder");
+    crate::history::publish_reply(d.history.file(), &key, "Antigravity", "Done", Some("a")).unwrap();
+    crate::helpers::stop_answered(&d.w).await;
+    assert_eq!((&d.route("coder")["finish"], &d.route("video")["finish"]), (&json!("answered"), &Value::Null));
+}
+
+#[tokio::test]
+async fn no_helper_is_saved_when_every_model_of_the_kind_is_out_of_quota() {
+    let d = Desk::with_kinds(true).await;
+    d.reading("Claude", 100);
+    d.reading("Antigravity Gemini", 100);
+    let refused = d.start_with(json!({"kind": "coding", "name": "coder"})).await.unwrap_err();
+    assert!(refused.contains("No flat-rate model for coding has quota left. Next reset: 2"), "{refused}");
+    assert_eq!(d.saved_helpers(), (0, 0));
+    assert!(d.terminals.lock().unwrap().is_empty() && d.helpers().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_bots_own_helper_model_wins_over_the_kind() {
+    use crate::helpers::{Action, fixture::act};
+    let d = Desk::with_kinds(true).await;
+    {
+        let db = d.history.db().unwrap();
+        db.execute("INSERT INTO bot_agent_settings(bot,helper_template,helper_model) VALUES(?1,?2,'sonnet')", params![d.bot.id, NEW]).unwrap();
+        db.execute("UPDATE journal SET parent_bot_id=?1 WHERE launch_key=?2", params![d.bot.id, d.old_key]).unwrap();
+    }
+    d.start_with(json!({"kind": "coding", "name": "pinned"})).await.unwrap();
+    let route = d.route("pinned");
+    assert_eq!((&route["template"], &route["model"]), (&json!(NEW), &json!("sonnet")));
+    assert_eq!((&route["source"], &route["kind"], &route["rank"]), (&json!("bot_pin"), &json!("coding"), &Value::Null));
+    let listed = act(&d.w, &d.old_key, Action::List).await.unwrap();
+    assert!(listed.contains("pinned · coding, medium · sonnet"), "{listed}");
+}
+
+#[tokio::test]
+async fn a_start_by_difficulty_alone_picks_the_same_tier_as_before() {
+    for on in [false, true] {
+        let d = Desk::with_kinds(on).await;
+        // What the CLI sends for `--difficulty medium`, and MCP for a call that names neither.
+        for (name, fields) in [("cli", json!({"difficulty": "medium"})), ("mcp", json!({}))] {
+            let mut fields = fields;
+            fields["name"] = json!(name);
+            let started = d.start_with(fields).await.unwrap();
+            assert!(started.contains(&format!("{name} (medium: swarmhub-claude, model sonnet)")), "{started}");
+            let route = d.route(name);
+            assert_eq!((&route["source"], &route["kind"], &route["rank"]), (&json!("difficulty"), &Value::Null, &Value::Null));
+        }
+        if !on {
+            // In the trial a kind is only recorded, with the model it would have got.
+            d.start_with(json!({"kind": "vision_video_3d", "name": "trial"})).await.unwrap();
+            let route = d.route("trial");
+            assert_eq!((&route["model"], &route["difficulty"], &route["source"]), (&json!("sonnet"), &json!("medium"), &json!("difficulty")));
+            assert_eq!((&route["kind"], &route["would_pick"]), (&json!("vision_video_3d"), &json!("opus")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_workspace_refuses_a_review_with_a_kind_and_an_unknown_kind() {
+    let d = Desk::with_kinds(true).await;
+    let review = d.start_with(json!({
+        "review": true, "kind": "coding", "task": "main", "diff": "diff --git a/x b/x\n+one line\n", "fingerprint": "head=abc123",
+    })).await.unwrap_err();
+    assert!(review.contains("leave out --kind"), "{review}");
+    let unknown = d.start_with(json!({"kind": "painting", "difficulty": "easy"})).await.unwrap_err();
+    assert!(crate::helpers::Kind::ALL.iter().all(|kind| unknown.contains(kind.name())), "{unknown}");
+    assert_eq!(d.saved_helpers(), (0, 0));
+}
+
+#[tokio::test]
+async fn a_stale_save_gets_409_and_only_the_main_bot_may_change_part_of_the_matrix() {
+    use crate::helpers::{Action, fixture::act};
+    let d = Desk::with_kinds(true).await;
+    // The app still has revision 1.
+    let (status, answer) = d.save_matrix(json!({"rev": 1, "enabled": false})).await;
+    assert_eq!(status, 409, "{answer}");
+    let (status, answer) = d.save_matrix(json!({"rev": 2, "models": {"opus": {"model": "gemini-4-carbon-low"}}})).await;
+    assert!(status == 400 && answer["error"].as_str().unwrap().contains("may not run on"), "{status} {answer}");
+
+    let change = |change: Value| Action::Matrix { change: Some(change.to_string()) };
+    let order = json!({"rev": 2, "kinds": {"coding": {"order": ["neon-high", "opus"]}}});
+    let refused = act(&d.w, &d.old_key, change(order.clone())).await.unwrap_err();
+    assert!(refused.contains("Only the main bot"), "{refused}");
+
+    // The main bot's session runs in Core.
+    d.terminals.lock().unwrap().push(json!({
+        "address": "t1", "created_ms": 42, "name": "chief", "state": "live", "template": OLD, "turn": 1,
+        "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": d.chief_key},
+        "status": {"state": "idle", "app": "antigravity", "msg": ""}, "test_screen": BOX,
+    }));
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    for beyond in [json!({"rev": 2, "models": {"astra": {"enabled": true}}}), json!({"rev": 2, "review": {"allow_same_provider": true}})] {
+        assert!(act(&d.w, &d.chief_key, change(beyond)).await.unwrap_err().contains("person"));
+    }
+    let saved: Value = serde_json::from_str(&act(&d.w, &d.chief_key, change(order)).await.unwrap()).unwrap();
+    assert_eq!((&saved["matrix"]["rev"], &saved["matrix"]["kinds"]["coding"]["order"][0]), (&json!(3), &json!("neon-high")));
 }

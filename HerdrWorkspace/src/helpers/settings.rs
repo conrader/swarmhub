@@ -56,7 +56,7 @@ async fn show_matrix(State(w): State<Workspace>) -> Response {
 }
 
 /// Saves a whole matrix over the revision it names. To undo, send an earlier version with the current `rev`.
-async fn save_matrix(State(w): State<Workspace>, body: axum::body::Bytes) -> Response {
+pub(super) async fn save_matrix(State(w): State<Workspace>, body: axum::body::Bytes) -> Response {
     let next: super::Matrix = match serde_json::from_slice(&body) {
         Ok(next) => next,
         Err(why) => return refused(StatusCode::BAD_REQUEST, &format!("Nothing was saved: {why}")),

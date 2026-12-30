@@ -259,6 +259,11 @@ impl Matrix {
         &self.kinds[&kind]
     }
 
+    /// The models that may review, first choice first, without those that are off.
+    pub(crate) fn review_order(&self) -> Vec<Tier> {
+        self.review.order.iter().filter_map(|key| self.models.get(key)).filter(|model| model.enabled).map(Model::tier).collect()
+    }
+
     /// The matrix effort for a reviewer the order lists.
     pub(crate) fn review_effort(&self, tier: &Tier) -> Option<&CodexEffort> {
         let (key, _) = self.models.iter().find(|(_, model)| model.tier() == *tier)?;
@@ -430,6 +435,17 @@ impl Matrix {
             (key, crate::ai_quota::pool_state(db, &model.template, &model.model, self.near, now).ok())
         }).collect();
         json!({"picks": picks, "pools": pools})
+    }
+
+    /// The kinds as the settings that bots read show them. `pinned`: the bot has its own helper model, which a kind
+    /// does not change.
+    pub(crate) fn for_bots(db: &Connection, installed: Installed<'_>, now: i64, pinned: bool) -> Value {
+        let (matrix, problem) = Self::load(db);
+        let mut kinds = matrix.overview(db, installed, now)["picks"].take();
+        for kind in Kind::ALL {
+            kinds[kind.name()]["difficulty"] = json!(matrix.row(kind).difficulty);
+        }
+        json!({"picks_the_model": matrix.enabled && !pinned, "rev": matrix.rev, "problem": problem, "kinds": kinds})
     }
 
     pub(crate) fn kinds_text(&self, db: &Connection, installed: Installed<'_>, now: i64) -> String {

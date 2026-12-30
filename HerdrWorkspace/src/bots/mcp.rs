@@ -3069,6 +3069,18 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn helper_start_leaves_what_the_agent_left_out_to_the_workspace() {
+        let parsed = |args: Value| match parse_tool_call("helper_start", &args).unwrap() {
+            Action::Start { kind, difficulty, .. } => (kind, difficulty),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(parsed(json!({"task": "x"})), (None, None));
+        assert_eq!(parsed(json!({"task": "x", "difficulty": "Hard"})), (None, Some("hard".into())));
+        assert_eq!(parsed(json!({"task": "x", "kind": "coding"})), (Some("coding".into()), None));
+        assert!(parse_tool_call("helper_start", &json!({"task": "x", "difficulty": "extreme"})).is_err());
+    }
+
+    #[test]
     fn helper_start_takes_a_worktree() {
         let tools = tool_definitions();
         let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == "helper_start").unwrap();

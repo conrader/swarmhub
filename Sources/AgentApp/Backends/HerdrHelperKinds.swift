@@ -1,0 +1,192 @@
+import Foundation
+
+/// Which models the server tries for each kind of helper task, first choice first (`GET` and `POST
+/// /api/helper-capabilities`). The server owns it, checks every save and refuses one made over an older revision.
+/// The app changes the orders and the switches, and sends the other fields back as it read them.
+struct HerdrHelperMatrix: Decodable, Sendable, Equatable {
+    struct Near: Decodable, Sendable, Equatable { var week: Int; var fiveHour: Int; var paceFrom: Int }
+
+    struct Model: Decodable, Sendable, Equatable {
+        var template: String
+        var model: String
+        var weight: Int
+        var enabled: Bool
+        var effort: [String: String]? = nil
+        var note: String? = nil
+
+        var body: [String: Any] {
+            var fields: [String: Any] = ["template": template, "model": model, "weight": weight, "enabled": enabled]
+            fields["effort"] = effort
+            fields["note"] = note
+            return fields
+        }
+    }
+
+    struct Kind: Decodable, Sendable, Equatable {
+        var difficulty: String
+        var spendNearLimit: Bool? = nil
+        var order: [String]
+        /// Orders of their own for easy and hard tasks; nil uses `order`.
+        var easy: [String]? = nil
+        var hard: [String]? = nil
+
+        var body: [String: Any] {
+            var fields: [String: Any] = ["difficulty": difficulty, "order": order]
+            fields["spend_near_limit"] = spendNearLimit
+            fields["easy"] = easy
+            fields["hard"] = hard
+            return fields
+        }
+    }
+
+    struct Review: Decodable, Sendable, Equatable {
+        var order: [String]
+        var effort: [String: String]? = nil
+        var allowSameProvider: Bool? = nil
+
+        var body: [String: Any] {
+            var fields: [String: Any] = ["order": order]
+            fields["effort"] = effort
+            fields["allow_same_provider"] = allowSameProvider
+            return fields
+        }
+    }
+
+    var v: Int
+    /// The revision that was read. The server refuses a save over any other.
+    var rev: Int
+    /// Off: a trial. The difficulty picks the model, and the server only records what a kind would have picked.
+    var enabled: Bool
+    var near: Near
+    /// By the short name that the orders use.
+    var models: [String: Model]
+    var kinds: [String: Kind]
+    var review: Review
+
+    /// The `POST` body, in the bridge's own field names.
+    var body: [String: Any] {
+        ["v": v, "rev": rev, "enabled": enabled,
+         "near": ["week": near.week, "five_hour": near.fiveHour, "pace_from": near.paceFrom],
+         "models": models.mapValues { $0.body }, "kinds": kinds.mapValues { $0.body }, "review": review.body]
+    }
+}
+
+/// What `GET /api/helper-capabilities` answers (a `POST` that saved answers the same). Everything beside the matrix
+/// may be missing.
+struct HerdrHelperKindSettings: Decodable, Sendable, Equatable {
+    /// What a kind starts on now, or why it cannot start.
+    struct Pick: Decodable, Sendable, Equatable {
+        var model: String? = nil
+        var rank: Int? = nil
+        var reason: String? = nil
+        var problem: String? = nil
+    }
+
+    /// The quota that a model spends.
+    struct Pool: Decodable, Sendable, Equatable {
+        var level: String? = nil
+        var unknown: Bool? = nil
+        var week: Int? = nil
+        var fiveHour: Int? = nil
+        var resetsMs: Int64? = nil
+
+        var summary: String {
+            if level == "out" {
+                guard let resetsMs else { return "No quota left" }
+                let reset = Date(timeIntervalSince1970: Double(resetsMs) / 1_000)
+                return "No quota left until \(reset.formatted(date: .abbreviated, time: .shortened))"
+            }
+            let used = [week.map { "\($0)% of the week used" }, fiveHour.map { "\($0)% of 5 hours used" }].compactMap { $0 }.joined(separator: ", ")
+            if unknown == true || used.isEmpty { return "No recent quota reading" }
+            return level == "near" ? "Near its limit: \(used)" : used
+        }
+    }
+
+    struct Now: Decodable, Sendable, Equatable { var picks: [String: Pick]? = nil; var pools: [String: Pool?]? = nil }
+
+    var matrix: HerdrHelperMatrix
+    /// Why the saved matrix cannot be used; the server then shows its built-in one.
+    var problem: String? = nil
+    var now: Now? = nil
+
+    func pool(of model: String) -> Pool? { now?.pools?[model] ?? nil }
+}
+
+extension HerdrHelperMatrix {
+    /// One list that a person puts in order: a kind's own, or the one it uses for easy or for hard tasks.
+    struct List: Hashable, Identifiable, Sendable {
+        enum Level: String, Sendable { case easy, hard }
+        let kind: String
+        var level: Level? = nil
+
+        var id: String { kind + "/" + (level?.rawValue ?? "") }
+        var title: String {
+            let name = HerdrHelperMatrix.kindTitles.first { $0.id == kind }?.title ?? kind
+            return level.map { "\(name): \($0.rawValue) tasks" } ?? name
+        }
+    }
+
+    static let kindTitles: [(id: String, title: String)] = [
+        ("vision_video_3d", "Images, video and 3D"), ("coding", "Coding"), ("architecture_review", "Architecture and audits"),
+        ("research_long_ctx", "Research"), ("ops_quick", "Quick operations"), ("writing_pl", "Writing in Polish"),
+    ]
+
+    /// The known kinds in a fixed order, then any that a newer server added.
+    var lists: [List] {
+        let known = Self.kindTitles.map(\.id)
+        return (known.filter { kinds[$0] != nil } + kinds.keys.filter { !known.contains($0) }.sorted()).flatMap { kind in
+            [List(kind: kind)] + (kinds[kind]?.easy == nil ? [] : [List(kind: kind, level: .easy)])
+                + (kinds[kind]?.hard == nil ? [] : [List(kind: kind, level: .hard)])
+        }
+    }
+
+    subscript(list: List) -> [String] {
+        get {
+            switch list.level {
+            case nil: kinds[list.kind]?.order ?? []
+            case .easy: kinds[list.kind]?.easy ?? []
+            case .hard: kinds[list.kind]?.hard ?? []
+            }
+        }
+        set {
+            switch list.level {
+            case nil: kinds[list.kind]?.order = newValue
+            case .easy: kinds[list.kind]?.easy = newValue
+            case .hard: kinds[list.kind]?.hard = newValue
+            }
+        }
+    }
+
+    /// Moves a model one place up (-1) or down (1); at the end of the list nothing changes.
+    mutating func move(at index: Int, by step: Int, in list: List) {
+        var order = self[list]
+        guard order.indices.contains(index), order.indices.contains(index + step) else { return }
+        order.swapAt(index, index + step)
+        self[list] = order
+    }
+
+    /// Models by name, for the switches and for adding one to a list.
+    var modelNames: [String] { models.keys.sorted() }
+
+    /// The server refuses a list in which every model is off.
+    var problem: String? {
+        lists.first { list in !self[list].contains { models[$0]?.enabled == true } }.map { "Turn on at least one model for \($0.title)." }
+    }
+}
+
+extension HerdrClient {
+    /// nil from an older workspace, which has no kinds of tasks.
+    func helperKinds() async throws -> HerdrHelperKindSettings? {
+        do {
+            let settings: HerdrHelperKindSettings = try await get("/api/helper-capabilities")
+            return settings
+        } catch HerdrClient.Failure.http(404, _) {
+            return nil
+        }
+    }
+
+    /// Saves over the revision that was read. The server answers 409 when someone else saved first.
+    func saveHelperKinds(_ matrix: HerdrHelperMatrix) async throws -> HerdrHelperKindSettings {
+        try await post("/api/helper-capabilities", matrix.body)
+    }
+}

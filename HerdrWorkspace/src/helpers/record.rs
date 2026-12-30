@@ -44,6 +44,9 @@ pub(super) struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) model_label: Option<String>,
     difficulty: String,
+    /// What kind of task its bot said it is, when it said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) is_review: bool,
     task: String,
@@ -78,6 +81,15 @@ pub(super) struct View {
 }
 
 impl View {
+    /// "review", "coding, hard" or "hard".
+    fn tier_label(&self) -> String {
+        match &self.kind {
+            _ if self.is_review => "review".into(),
+            Some(kind) => format!("{kind}, {}", self.difficulty),
+            None => self.difficulty.clone(),
+        }
+    }
+
     pub(super) fn live(&self) -> bool {
         self.state == "live"
     }
@@ -416,7 +428,8 @@ pub(crate) const HELPER_VIEWS: &str =
              UNION SELECT id FROM journal WHERE launch_key IN (SELECT value FROM json_each(?4))
          )
          SELECT j.id,j.launch_key,j.address,j.created_ms,j.agent,j.text,j.at_ms,j.state,
-                h.name,h.difficulty,h.template,h.model,j.detail,h.is_review
+                h.name,h.difficulty,h.template,h.model,j.detail,h.is_review,
+                (SELECT r.kind FROM helper_routes r WHERE r.launch=h.launch)
          FROM selected CROSS JOIN helpers h ON h.launch=selected.launch CROSS JOIN journal j ON j.id=h.launch
          WHERE j.core_id=?2 AND h.parent_key IN (SELECT key FROM parent_keys)
          ORDER BY h.launch DESC";
@@ -528,6 +541,7 @@ fn views_scoped(
             model: row.get(11)?,
             model_label: None,
             difficulty: row.get(9)?,
+            kind: row.get(14)?,
             is_review: row.get::<_, i64>(13)? != 0,
             task: row.get(5)?,
             current_task,
@@ -980,11 +994,10 @@ pub(super) fn list_text(helpers: &[View], limit: Option<usize>, stop_after_secon
         running.len()
     );
     for helper in running {
-        let tier_label = if helper.is_review { "review" } else { &helper.difficulty };
         text.push_str(&format!(
             "\n{} · {} · {} · {} · {} · {}",
             helper.name,
-            tier_label,
+            helper.tier_label(),
             helper.model,
             helper.address,
             helper.phase(),
@@ -1031,7 +1044,7 @@ pub(super) fn read_text(
     let mut text = format!(
         "{} ({}, {} {}, {}): {}\nTask: {}\n",
         helper.name,
-        helper.difficulty,
+        helper.tier_label(),
         helper.template,
         helper.model,
         helper.address,
