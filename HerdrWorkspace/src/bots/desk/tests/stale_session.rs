@@ -1477,7 +1477,8 @@ impl Desk {
         // A folder of the test, so that nothing notes a folder of this computer as trusted.
         let folder = self.endpoint.as_ref().unwrap().parent().unwrap();
         let start = crate::helpers::Action::Start {
-            difficulty: difficulty.into(),
+            kind: None,
+            difficulty: Some(difficulty.into()),
             name: Some(name.into()),
             task: TEXT.into(),
             cwd: Some(folder.to_str().unwrap().into()),
