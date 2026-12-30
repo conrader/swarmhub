@@ -8008,8 +8008,6 @@ mod tests {
             assert_eq!(request["env"]["SWARMHUB_LAUNCH_MODEL"], expected_launch_model);
             let review_effort = if server_pin == Some(("codex", expected_model)) && expected_template == "codex" {
                 "review-depth"
-            } else if (expected_template, expected_model) == ("swarmhub-claude", "opus") {
-                "medium" // The matrix's effort for this reviewer.
             } else {
                 ""
             };

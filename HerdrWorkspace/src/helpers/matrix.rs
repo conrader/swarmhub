@@ -731,6 +731,54 @@ mod tests {
                 assert_eq!(has_opus, kind == Kind::VisionVideo3d, "{kind:?}");
             }
             assert!(!matrix.review.order.iter().any(|key| matches!(key.as_str(), "opus" | "ag-opus")));
+            assert!(matrix.review.effort.is_empty());
+        });
+    }
+
+    #[test]
+    fn when_antigravity_is_out_non_video_kinds_fall_back_to_sonnet_never_opus() {
+        with(|db, templates, catalog| {
+            let matrix = Matrix::built_in();
+            let sonnet = &matrix.models["sonnet"];
+            assert_eq!(
+                (sonnet.template.as_str(), sonnet.model.as_str(), sonnet.weight, sonnet.enabled, sonnet.optional),
+                ("swarmhub-claude", "sonnet", 2, true, false)
+            );
+            assert_eq!(matrix.review.order, ["neon-high", "ag-sonnet", "sonnet"]);
+            assert!(matrix.review.effort.is_empty());
+
+            reading(db, "Antigravity Gemini", 100, 0, 48 * HOUR, 0);
+            reading(db, "Antigravity Claude and GPT", 100, 0, 48 * HOUR, 0);
+            reading(db, "Claude", 20, 10, 48 * HOUR, 0);
+
+            for difficulty in [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard] {
+                let coding = pick_at(db, &matrix, templates, catalog, Kind::Coding, difficulty).unwrap();
+                assert_eq!(
+                    (coding.key.as_str(), coding.tier.template.as_str(), coding.tier.model.as_str()),
+                    ("sonnet", "swarmhub-claude", "sonnet"),
+                    "{difficulty:?}"
+                );
+                assert_ne!(coding.key, "opus");
+            }
+            for (kind, difficulty) in [
+                (Kind::ArchitectureReview, Difficulty::Hard),
+                (Kind::ResearchLongCtx, Difficulty::Medium),
+                (Kind::ResearchLongCtx, Difficulty::Easy),
+                (Kind::WritingPl, Difficulty::Easy),
+            ] {
+                let fallback = pick_at(db, &matrix, templates, catalog, kind, difficulty).unwrap();
+                assert_eq!(
+                    (fallback.key.as_str(), fallback.tier.template.as_str(), fallback.tier.model.as_str()),
+                    ("sonnet", "swarmhub-claude", "sonnet"),
+                    "{kind:?} {difficulty:?}"
+                );
+            }
+
+            let video = pick(db, &matrix, templates, catalog, Kind::VisionVideo3d).unwrap();
+            assert_eq!(
+                (video.key.as_str(), video.tier.template.as_str(), video.tier.model.as_str()),
+                ("opus", "swarmhub-claude", "opus")
+            );
         });
     }
 
@@ -1065,15 +1113,34 @@ mod tests {
             let matrix = Matrix::built_in();
             let installed = Installed { templates, catalog, discovered: None, tool_review: true };
             let video = matrix.route(db, Kind::VisionVideo3d, Difficulty::Hard, installed, crate::history::now()).unwrap();
-            assert_eq!(video.tier.template, "swarmhub-claude");
-            for kind in [Kind::Coding, Kind::ResearchLongCtx] {
-                assert!(matrix.route(db, kind, Difficulty::Medium, installed, crate::history::now()).is_err(), "{kind:?}");
+            assert_eq!(
+                (video.key.as_str(), video.tier.template.as_str(), video.tier.model.as_str()),
+                ("opus", "swarmhub-claude", "opus")
+            );
+            for (kind, difficulty) in [
+                (Kind::Coding, Difficulty::Medium),
+                (Kind::Coding, Difficulty::Easy),
+                (Kind::ResearchLongCtx, Difficulty::Medium),
+                (Kind::ResearchLongCtx, Difficulty::Easy),
+                (Kind::ArchitectureReview, Difficulty::Hard),
+                (Kind::WritingPl, Difficulty::Easy),
+            ] {
+                let pick = matrix.route(db, kind, difficulty, installed, crate::history::now()).unwrap();
+                assert_eq!(
+                    (pick.key.as_str(), pick.tier.template.as_str(), pick.tier.model.as_str()),
+                    ("sonnet", "swarmhub-claude", "sonnet"),
+                    "{kind:?} {difficulty:?}"
+                );
             }
-            let mut custom = matrix.clone();
-            custom.kinds.get_mut(&Kind::Coding).unwrap().order =
-                ["neon-high", "opus"].map(|key| Candidate { key: key.into(), tier: None }).to_vec();
-            let pick = custom.route(db, Kind::Coding, Difficulty::Medium, installed, crate::history::now()).unwrap();
-            assert_eq!((pick.tier.template.as_str(), pick.skipped), ("swarmhub-claude", vec![Skipped::new("neon-high", "tool_review")]));
+            let coding = matrix.route(db, Kind::Coding, Difficulty::Medium, installed, crate::history::now()).unwrap();
+            assert_eq!(
+                coding.skipped,
+                vec![
+                    Skipped::new("neon-high", "tool_review"),
+                    Skipped::new("neon-medium", "tool_review"),
+                    Skipped::new("ag-sonnet", "tool_review"),
+                ]
+            );
 
             let offered = ["gemini-4-neon-medium".to_owned()];
             let installed = Installed { templates, catalog, discovered: Some(("swarmhub-antigravity", &offered)), tool_review: false };
