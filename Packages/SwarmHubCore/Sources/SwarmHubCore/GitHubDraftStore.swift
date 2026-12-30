@@ -21,9 +21,19 @@ public final class GitHubDraftStore {
         self.botName = botName
     }
 
-    /// Waiting for the person, on their way, or with an outcome the person should look at.
+    /// Waiting for the person's answer.
+    public var pending: [GitHubDraft] { drafts.filter { $0.status == .pending } }
+
+    /// Also those on their way, and for a day those with an outcome the person should look at.
     public var open: [GitHubDraft] {
-        drafts.filter { $0.status == .pending || $0.status.isInFlight || $0.status == .unknown || $0.status == .failed }
+        let dayAgo = Int64(Date.now.timeIntervalSince1970 * 1_000) - 86_400_000
+        return drafts.filter { draft in
+            switch draft.status {
+            case .pending, .approved, .sending: true
+            case .failed, .unknown: draft.updatedMs > dayAgo
+            case .sent, .rejected: false
+            }
+        }
     }
 
     public func load() async {

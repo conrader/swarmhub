@@ -118,7 +118,7 @@ struct RootView: View {
                 // an in-flight initial/foreground or post-ChatView refresh and drops straight into a long sleep.
                 await store.refresh(in: connection, lightweight: chatOpen)
                 if !chatOpen {
-                    await store.refreshChannelDrafts(in: connection)
+                    await store.refreshDrafts(in: connection)
                 }
                 guard !Task.isCancelled else { return }
                 needsForegroundRefresh = false
@@ -162,7 +162,7 @@ struct RootView: View {
                         let isOpen = store.isChatOpen
                         await store.refresh(in: connection, lightweight: isOpen)
                         if !isOpen {
-                            await store.refreshChannelDrafts(in: connection)
+                            await store.refreshDrafts(in: connection)
                         }
                         if !isOpen && store.health.failuresInARow == 0 { lastFullRefresh = ContinuousClock.now }
                     }

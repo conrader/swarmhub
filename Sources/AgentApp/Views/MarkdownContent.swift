@@ -1,4 +1,6 @@
 import AppKit
+import SwarmHubCore
+import SwarmHubUI
 import SwiftUI
 
 /// Assistant Markdown with inline cards: choices, drafts, link pills and images (see `ChatCardParser`); swarmhub blocks read
@@ -970,7 +972,53 @@ struct DraftCardView: View {
 
     var body: some View {
         StoreAware { relay in
-            DraftCardViewBody(store: relay.store, message: message, target: target, index: index, draft: draft, shownContent: shownContent)
+            let card = DraftCardViewBody(
+                store: relay.store, message: message, target: target, index: index, draft: draft, shownContent: shownContent
+            )
+            if ChannelBrand.detect(channel: draft.channel, from: draft.from, isEmail: false) == .github,
+               let github = try? relay.store.herdrClient().github {
+                GitHubChatDraftCard(backend: github, text: draft.body) { card }
+            } else {
+                card
+            }
+        }
+    }
+}
+
+/// A draft for GitHub in a chat. The server's own draft replaces it, because only that one can be approved:
+/// it says where the text goes and carries the digest. Until it is found, the bot's text stays visible.
+private struct GitHubChatDraftCard<Fallback: View>: View {
+    let text: String
+    let fallback: Fallback
+    @State private var drafts: GitHubDraftStore
+    @State private var matchedID: String?
+
+    init(backend: any GitHubIntegrationsBackend, text: String, @ViewBuilder fallback: () -> Fallback) {
+        self.text = text
+        self.fallback = fallback()
+        _drafts = State(initialValue: GitHubDraftStore(backend: backend))
+    }
+
+    var body: some View {
+        Group {
+            if let draft = drafts.drafts.first(where: { $0.id == matchedID }) {
+                GitHubDraftCard(draft: draft, store: drafts)
+            } else {
+                fallback
+            }
+        }
+        .task {
+            let wanted = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            while !Task.isCancelled {
+                await drafts.load()
+                // The text changes when the person edits it, so the first match is kept.
+                if matchedID == nil {
+                    matchedID = drafts.drafts.first {
+                        $0.body.trimmingCharacters(in: .whitespacesAndNewlines) == wanted
+                    }?.id
+                }
+                try? await Task.sleep(for: .seconds(20))
+            }
         }
     }
 }

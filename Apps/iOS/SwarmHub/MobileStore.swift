@@ -16,9 +16,11 @@ import SwiftUI
     var pendingEmailDrafts: [PendingEmailDraft] = []
     var vaultRequests: [VaultRequest] = []
     var pendingChannelDrafts: [PendingChannelDraft] = []
+    /// What bots want to post on GitHub, on the paired server.
+    private(set) var gitHubDrafts: GitHubDraftStore?
     var channelDraftActing: [ChannelDraftKey: ChannelDraftActionKind] = [:]
     var channelDraftErrors: [ChannelDraftKey: String] = [:]
-    var pendingApprovalsBadgeCount: Int { approvals.count + pendingEmailDrafts.count + vaultRequests.count + pendingChannelDrafts.count }
+    var pendingApprovalsBadgeCount: Int { approvals.count + pendingEmailDrafts.count + vaultRequests.count + pendingChannelDrafts.count + (gitHubDrafts?.pending.count ?? 0) }
     struct EmailDraftKey: Hashable, Sendable {
         let session: SessionRef
         let message: Int64
@@ -153,6 +155,20 @@ import SwiftUI
         )
     }
 
+    /// Channel drafts and GitHub drafts: different services with the same question for the person.
+    func refreshDrafts(in connection: UUID) async {
+        async let channels: Void = refreshChannelDrafts(in: connection)
+        async let gitHub: Void = refreshGitHubDrafts(in: connection)
+        _ = await (channels, gitHub)
+    }
+
+    private func refreshGitHubDrafts(in connection: UUID) async {
+        guard let api = api(for: connection) else { return }
+        let drafts = gitHubDrafts ?? GitHubDraftStore(backend: SwarmHubIntegrationsClient(transport: api))
+        gitHubDrafts = drafts
+        await drafts.load()
+    }
+
     private func resetPairing() {
         connectionID = UUID()
         activeRefresh = nil
@@ -192,6 +208,7 @@ import SwiftUI
         pendingEmailDrafts = []
         vaultRequests = []
         pendingChannelDrafts = []
+        gitHubDrafts = nil
         channelDraftActing = [:]
         channelDraftErrors = [:]
         emailDraftSuggestions = [:]
