@@ -673,6 +673,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let began = std::time::Instant::now();
     update::init()?;
     let socket = PathBuf::from(
         std::env::var_os("HC_SOCKET")
@@ -736,60 +737,101 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if vault::listen(workspace.clone()).is_err() {
         eprintln!("SwarmHub agent access to the Vault is unavailable.");
     }
-    codex_agent::recover_sessions(workspace.history.file());
     let writer_epoch = dispatch::start_reconciling(workspace.history.clone())?;
     let holder_backend = sessions::holder_for(&workspace.history);
     holder_backend.set_writer_epoch(writer_epoch.max(1) as u64);
-    if let Err(error) = holder_backend.recover_startup().await {
-        eprintln!("SwarmHub session holder startup recovery warning: {error:?}");
-    }
-    routine_routes::start(workspace.clone());
-    results::start(workspace.history.clone());
-    page_share::start_cleanup(workspace.history.clone());
+    // Before the first request: afterwards a row in `typing` may be a delivery of this run.
+    bots::desk::recover_outbox(&workspace.history);
+    let holder_recovered = recover_holder(&workspace, HOLDER_WAIT).await;
     if let Err(error) = live_reply::listen(workspace.clone()) {
         eprintln!(
             "SwarmHub live reply previews unavailable; final replies can still be saved: {error}"
         );
     }
-    turn_steps::start(workspace.clone());
-    antigravity_agent::start_step_polling(workspace.clone());
-    antigravity_agent::start_quota_probe(workspace.clone());
-    codex_agent::start_quota_probe(workspace.clone());
     if let Err(error) = drive_access::listen(workspace.clone()) {
         eprintln!("SwarmHub agent access to Drive is unavailable: {error}");
     }
     if let Err(error) = github_project::access::listen(workspace.clone()) {
         eprintln!("SwarmHub agent access to GitHub is unavailable: {error}");
     }
-    helpers::start_serving(workspace.clone());
-    let startup_metrics = workspace.clone();
-    tokio::spawn(async move {
-        session_metrics::reconcile_startup(&startup_metrics).await;
-    });
+    // Before the first request too: it holds back every browser start until its leftovers are gone. Docker is only
+    // asked by the tasks it starts.
     browser_box::start_serving(workspace.clone());
-    tokio::spawn(ci_push::deliver(workspace.history.clone()));
-    tokio::spawn(alerts::deliver(workspace.history.clone()));
-    bots::start_serving(workspace.clone());
-    episodic_memory::start_serving(workspace.history.clone());
-    triggers::start_serving(workspace.clone());
-    gmail_integration::start_polling(workspace.clone());
-    warm::start_sweeping(workspace.clone());
-    whatsapp_bridge::manager_for(&workspace.history).start_enabled_accounts();
-    telegram_runtime::manager_for(&workspace.history)
-        .start_enabled_accounts(workspace.vault.clone());
-    line_runtime::manager_for(&workspace.history)
-        .start_enabled_accounts(workspace.vault.clone());
-    wechat_runtime::manager_for(&workspace.history)
-        .start_enabled_accounts(workspace.vault.clone());
-    messenger_runtime::manager_for(&workspace.history)
-        .start_enabled_accounts(workspace.vault.clone());
     service::keep_core_running();
     workspace.history.watch_changes();
+    let background = workspace.clone();
     let app = workspace_router(workspace);
     println!("SwarmHub · http://127.0.0.1:{port}");
+    eprintln!("SwarmHub startup: serving after {} ms", began.elapsed().as_millis());
     update::started();
+    tokio::spawn(start_background(background, holder_recovered));
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// How long the start waits for the session holder. One that is slower is asked again once the server serves; until
+/// then its sessions are found in the journal.
+const HOLDER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Reads the sessions that outlived the last run. `false` when the holder did not answer within `wait`.
+async fn recover_holder(w: &Workspace, wait: std::time::Duration) -> bool {
+    let holder = sessions::holder_for(&w.history);
+    match tokio::time::timeout(wait, holder.recover_startup()).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(error)) => {
+            eprintln!("SwarmHub session holder startup recovery warning: {error:?}");
+            true
+        }
+        Err(_) => {
+            eprintln!(
+                "SwarmHub session holder did not answer within {} s of startup.",
+                wait.as_secs()
+            );
+            false
+        }
+    }
+}
+
+/// Everything the server does on its own, apart from answering requests. It starts once the server serves: on a loaded
+/// computer these first rounds wait for the disk, the journal's writer and other programs for longer than an update
+/// may take to start (`update::TRIAL_SECONDS`).
+async fn start_background(w: Workspace, holder_recovered: bool) {
+    if !holder_recovered {
+        recover_holder(&w, std::time::Duration::from_secs(30)).await;
+    }
+    let metrics = w.clone();
+    tokio::spawn(async move {
+        session_metrics::reconcile_startup(&metrics).await;
+    });
+    tokio::spawn(ci_push::deliver(w.history.clone()));
+    tokio::spawn(alerts::deliver(w.history.clone()));
+    // Several of these read or write the journal before they return.
+    if let Err(error) = tokio::task::spawn_blocking(move || start_workers(w)).await {
+        eprintln!("SwarmHub background work did not start completely: {error}");
+    }
+}
+
+fn start_workers(w: Workspace) {
+    // Waiting messages go first.
+    bots::start_serving(w.clone());
+    helpers::start_serving(w.clone());
+    routine_routes::start(w.clone());
+    turn_steps::start(w.clone());
+    results::start(w.history.clone());
+    page_share::start_cleanup(w.history.clone());
+    codex_agent::recover_sessions(w.history.file());
+    antigravity_agent::start_step_polling(w.clone());
+    antigravity_agent::start_quota_probe(w.clone());
+    codex_agent::start_quota_probe(w.clone());
+    episodic_memory::start_serving(w.history.clone());
+    triggers::start_serving(w.clone());
+    gmail_integration::start_polling(w.clone());
+    warm::start_sweeping(w.clone());
+    whatsapp_bridge::manager_for(&w.history).start_enabled_accounts();
+    telegram_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
+    line_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
+    wechat_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
+    messenger_runtime::manager_for(&w.history).start_enabled_accounts(w.vault.clone());
 }
 
 fn workspace_router(workspace: Workspace) -> Router {

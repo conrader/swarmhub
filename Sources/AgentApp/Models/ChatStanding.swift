@@ -111,8 +111,9 @@ extension ChatStanding {
     static let wakingTimeout: TimeInterval = 120
 
     /// What the bot on the message box says: the one place in its chat that tells what it does now. The sentence of its
-    /// plan comes before the single step it is at; a trouble comes before both.
-    func status(of name: String, sleeping: Bool, plan: TurnPlan? = nil, lineMatters: Bool = false, waking: Bool = false) -> String {
+    /// plan comes before the single step it is at; a trouble comes before both. `queued`: the person's newest message has
+    /// not reached the bot, so it is not "ready" (`AppStore.isDeliveryPending`).
+    func status(of name: String, sleeping: Bool, plan: TurnPlan? = nil, lineMatters: Bool = false, waking: Bool = false, queued: Bool = false) -> String {
         if place != .needsYou, let plan, plan.isShownLive, !(place == .working && lineMatters) {
             if plan.isWaiting { return plan.waitingLabel(locale: L10n.renderLocale) }
             if place == .working, let intro = plan.intro { return intro }
@@ -123,6 +124,8 @@ extension ChatStanding {
         case .finished, .resting, .sleeping:
             if waking {
                 L10n.tr("Waking up…")
+            } else if queued {
+                L10n.tr("Message queued…")
             } else {
                 sleeping ? L10n.tr("%@ is asleep and wakes when you write", name) : L10n.tr("%@ is ready", name)
             }

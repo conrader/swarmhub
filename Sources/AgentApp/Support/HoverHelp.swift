@@ -115,8 +115,9 @@ enum HoverHelp {
     }
 
     /// The bot's sentence on the message box: the whole of it, and what stands behind it when it says little.
-    static func standing(_ line: String, place: ListPlace, sentence: String, waking: Bool, locale: String? = nil) -> String {
+    static func standing(_ line: String, place: ListPlace, sentence: String, waking: Bool, queued: Bool = false, locale: String? = nil) -> String {
         if place == .needsYou { return lines(line, sentence == line ? nil : sentence) }
+        if queued { return lines(line, L10n.tr("Your message is waiting to be delivered. The bot starts as soon as it has it.", locale: locale)) }
         return lines(line, waking ? L10n.tr("Its session is starting. It begins as soon as it is ready.", locale: locale) : nil)
     }
 

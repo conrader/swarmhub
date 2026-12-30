@@ -700,3 +700,5 @@
 "Idle and ready for your next message." = "Вільний і готовий до вашого наступного повідомлення.";
 "Asleep. Wakes when you write." = "Спить. Прокинеться, коли ви напишете.";
 "Its session is starting. It begins as soon as it is ready." = "Його сеанс запускається. Він почне, щойно той буде готовий.";
+"Message queued…" = "Повідомлення в черзі…";
+"Your message is waiting to be delivered. The bot starts as soon as it has it." = "Ваше повідомлення очікує на доставку. Бот почне, щойно його отримає.";

@@ -225,6 +225,75 @@ import Testing
         #expect(!store.isWakingUp(bot, now: now.addingTimeInterval(5)))
     }
 
+    @Test func aQueuedMessageIsNeverShownAsReady() {
+        let store = AppStore(storeURL: scratchURL(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        store.launchWorkEnabled = false
+        let bot = Bot(name: "Quill", backend: .herdr), other = Bot(name: "Fern", backend: .herdr)
+        store.bots = [bot, other]
+        let server = store.herdrServer(for: bot)
+        store.herdrReadiness = [bot.id: .ready, other.id: .ready]
+        #expect(!store.isDeliveryPending(bot) && store.headerReadiness(for: bot) == .ready)
+
+        // The message box says the same as the header; waking and work come first.
+        let queued = L10n.tr("Message queued…"), resting = ChatStanding(ChatFacts())
+        #expect(HerdrAgentReadiness.queued.word == queued)
+        #expect(resting.status(of: "Quill", sleeping: false, queued: true) == queued)
+        #expect(resting.status(of: "Quill", sleeping: true, queued: true) == queued)
+        #expect(resting.status(of: "Quill", sleeping: false, waking: true, queued: true) == L10n.tr("Waking up…"))
+        #expect(ChatStanding(ChatFacts(works: true, workingLine: "Running a tool")).status(of: "Quill", sleeping: false, queued: true) == "Running a tool")
+
+        // "Message received." from the send itself, before any roster.
+        let user = ChatMessage(role: .user, content: "hi", createdAt: now, metadata: [HerdrMessageDelivery.key: HerdrMessageDelivery.queued.rawValue])
+        user.workspaceLine = "Message received."
+        user.confirmWorkspaceTask(10, server: server.id)
+        let placeholder = ChatMessage(role: .assistant, content: "", createdAt: now, metadata: [TurnKey.forUser: user.id.uuidString], turnState: .incomplete)
+        placeholder.checkingSavedReply = true
+        bot.messages = [user, placeholder]
+        #expect(store.isDeliveryPending(bot) && store.headerReadiness(for: bot) == .queued)
+        #expect(!store.isDeliveryPending(other) && store.headerReadiness(for: other) == .ready)
+        store.herdrReadiness[bot.id] = nil
+        #expect(store.headerReadiness(for: bot) == .queued, "also before the bot has an agent")
+        store.herdrReadiness[bot.id] = .starting(program: "Codex")
+        #expect(store.headerReadiness(for: bot) == .starting(program: "Codex"))
+        store.herdrReadiness[bot.id] = .ready
+
+        // What the server says about the task decides from here on.
+        func project(_ state: String, delivery: String?, cancellable: Bool?, waking: Bool?, deliveredMs: Int64? = nil) {
+            user.workspaceStatus = HerdrClient.TaskStatus(
+                bot: bot.id.uuidString.lowercased(), clientId: user.id.uuidString, taskId: 10, revision: "r1", state: state,
+                text: "Message received.", final: false, delivery: delivery, cancellable: cancellable, waking: waking, deliveredMs: deliveredMs
+            )
+        }
+        project("received", delivery: "pending", cancellable: true, waking: false)
+        #expect(store.headerReadiness(for: bot) == .queued)
+        project("queued_behind_active_work", delivery: "pending", cancellable: true, waking: false)
+        #expect(store.headerReadiness(for: bot) == .queued)
+        project("received", delivery: nil, cancellable: nil, waking: nil)
+        #expect(store.headerReadiness(for: bot) == .queued, "an older server says only that it has the message")
+        project("received", delivery: "sent", cancellable: false, waking: true, deliveredMs: Int64(Date.now.timeIntervalSince1970 * 1000))
+        #expect(!store.isDeliveryPending(bot) && store.isWakingUp(bot) && store.headerReadiness(for: bot) == nil)
+        project("received", delivery: "sent", cancellable: false, waking: false, deliveredMs: 1)
+        #expect(store.headerReadiness(for: bot) == .ready, "delivered long ago: it never stays queued")
+
+        // A message held on this Mac waits as well.
+        user.workspaceStatus = nil
+        user.metadata = [TurnWaitCopy.key: "waiting"]
+        #expect(store.isDeliveryPending(bot))
+
+        // An answer, a stop or a failed send ends it; an old message without delivery state never was queued.
+        user.metadata = [HerdrMessageDelivery.key: HerdrMessageDelivery.queued.rawValue]
+        bot.messages.append(ChatMessage(role: .assistant, content: "Done!", createdAt: now.addingTimeInterval(3), turnState: .finished))
+        #expect(!store.isDeliveryPending(bot))
+        bot.messages = [user]
+        store.herdrStoppingBots.insert(bot.id)
+        #expect(!store.isDeliveryPending(bot))
+        store.herdrStoppingBots.remove(bot.id)
+        user.metadata[HerdrMessageDelivery.key] = HerdrMessageDelivery.failed.rawValue
+        #expect(!store.isDeliveryPending(bot))
+        bot.messages = [ChatMessage(role: .user, content: "old", createdAt: now)]
+        #expect(!store.isDeliveryPending(bot) && store.headerReadiness(for: bot) == .ready)
+    }
+
     private func scratchURL() -> URL { FileManager.default.temporaryDirectory.appending(path: "standing-\(UUID().uuidString)/store.json") }
 }
 
