@@ -454,7 +454,12 @@ pub(crate) fn decided(
     let text = match decision.outcome {
         ProposalOutcome::Declined => notes::proposal_declined(name),
         ProposalOutcome::Created => {
-            let Some(id) = decision.bot.as_deref().map(|id| id.trim().to_ascii_lowercase()) else {
+            let Some(id) = decision
+                .bot
+                .as_deref()
+                .map(|id| id.trim().to_ascii_lowercase())
+                .filter(|id| !id.is_empty())
+            else {
                 return Ok(Err(DecisionRefusal::Invalid("Send the new bot's id.")));
             };
             if id == proposer.id {
@@ -882,6 +887,20 @@ mod tests {
         let waiting = outbox(&history);
         assert_eq!(waiting.len(), 1);
         assert!(waiting[0].3.contains("NOT delivered") && waiting[0].3.contains("4000 characters"), "{}", waiting[0].3);
+    }
+
+    #[test]
+    fn a_created_proposal_without_a_bot_id_is_invalid() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        for bot in [json!(null), json!(""), json!(" \n\t ")] {
+            let sent = json!({"proposal": "m1#scout", "name": "Scout", "outcome": "created", "bot": bot});
+            assert_eq!(
+                decide(&history, sent),
+                Err(DecisionRefusal::Invalid("Send the new bot's id.")),
+                "{bot}"
+            );
+        }
+        assert!(outbox(&history).is_empty());
     }
 
     #[test]
