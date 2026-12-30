@@ -36,6 +36,29 @@ pub(crate) fn prompt_tracking_tag(todo_id: i64) -> String {
     format!("[Tracked as #todo-{todo_id} — update/close this ID, do NOT call todo_add]")
 }
 
+/// What a bot is asked for while its Todo still has a person's raw words as the title.
+pub(crate) const NAME_TODO: &str = "first give it a real title with todo_edit: one line of at most 80 characters \
+     that starts with a verb, in the language of the message";
+
+/// The tag for a person's message whose Todo has no written title yet. The Todo keeps its link to the message.
+fn prompt_naming_tag(todo_id: i64) -> String {
+    format!(
+        "[Tracked as #todo-{todo_id} — update/close this ID, do NOT call todo_add. If this is work, {NAME_TODO}, \
+         and the detail \"Done when: ...\"]"
+    )
+}
+
+/// Whether the title is still what the server took from a person's message. Every change of a title is kept in
+/// `bot_todo_edits`, whoever made it.
+pub(crate) fn has_raw_title(db: &Connection, todo_id: i64) -> rusqlite::Result<bool> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM bot_todos t
+             WHERE t.id = ?1 AND t.source = 'bot' AND t.external_ref GLOB 'journal:*'
+               AND NOT EXISTS (SELECT 1 FROM bot_todo_edits e WHERE e.todo_id = t.id AND e.field = 'title'))",
+    )?
+    .query_row([todo_id], |r| r.get(0))
+}
+
 /// Removes tracking tags, only in the exact form SwarmHub adds, with the blank line before them,
 /// so a person never sees them in a chat. Similar words typed by a person stay.
 pub(crate) fn strip_tracking_tags(mut text: String) -> String {
@@ -43,14 +66,16 @@ pub(crate) fn strip_tracking_tags(mut text: String) -> String {
     let mut from = 0;
     while let Some(start) = text[from..].find(PREFIX).map(|at| from + at) {
         let digits = text[start + PREFIX.len()..].bytes().take_while(u8::is_ascii_digit).count();
-        let tag = text[start + PREFIX.len()..][..digits].parse::<i64>().ok().map(prompt_tracking_tag);
+        let tag = text[start + PREFIX.len()..][..digits].parse::<i64>().ok().and_then(|id| {
+            [prompt_tracking_tag(id), prompt_naming_tag(id)].into_iter().find(|tag| text[start..].starts_with(tag.as_str()))
+        });
         match tag {
-            Some(tag) if text[start..].starts_with(&tag) => {
+            Some(tag) => {
                 let before = text[..start].trim_end_matches('\n').len();
                 text.replace_range(before..start + tag.len(), "");
                 from = before;
             }
-            _ => from = start + PREFIX.len(),
+            None => from = start + PREFIX.len(),
         }
     }
     text
@@ -79,12 +104,28 @@ pub(crate) fn extract_tracked_todo_ids(prompt: &str) -> Vec<i64> {
 /// Appends the compact tracking tag without breaking trailing `Before finishing your turn, ...`
 /// hand-off closing instructions and without duplicating an existing tag for the same ID.
 pub(crate) fn append_tracking_tag(prompt: &str, todo_id: i64) -> String {
+    append_tag(prompt, todo_id, &prompt_tracking_tag(todo_id))
+}
+
+/// The same for a person's message: with a raw title the bot is asked for a real one. The longer tag gives way to the
+/// plain one where it does not fit.
+pub(crate) fn append_person_tag(prompt: &str, todo_id: i64, raw_title: bool, fits: impl Fn(&str) -> bool) -> String {
+    if raw_title {
+        let tagged = append_tag(prompt, todo_id, &prompt_naming_tag(todo_id));
+        if tagged != prompt && fits(&tagged) {
+            return tagged;
+        }
+    }
+    let tagged = append_tracking_tag(prompt, todo_id);
+    if fits(&tagged) { tagged } else { prompt.to_owned() }
+}
+
+fn append_tag(prompt: &str, todo_id: i64, tag: &str) -> String {
     let needle = format!("[Tracked as #todo-{todo_id} ");
     if prompt.contains(&needle) {
         return prompt.to_owned();
     }
-    let tag = prompt_tracking_tag(todo_id);
-    let combined = notes::append_dynamic(prompt, &tag);
+    let combined = notes::append_dynamic(prompt, tag);
     if crate::core::validate_task(&combined).is_ok() {
         combined
     } else {
@@ -3330,6 +3371,53 @@ mod tests {
         for typed in ["Why [Tracked as #todo-7]?", "[Tracked as #todo-", "[Tracked as #todo-ż", "[Tracked as #todo-99999999999999999999 — x]", ""] {
             assert_eq!(strip_tracking_tags(typed.to_owned()), typed);
         }
+    }
+
+    #[test]
+    fn a_bot_is_asked_once_for_a_real_title_and_the_message_stays_linked() {
+        let (_dir, history) = testing::journal(&["Alpha"]);
+        let bot = testing::bot(&history, "Alpha");
+        let now = 1_700_000_000_000_i64;
+        let raw = "and please also add a csv export to the invoice page because the accountant asked me for it";
+        let id = {
+            let db = history.db().unwrap();
+            let (id, created) = track_person_task(&db, &bot.id, 812, raw, now).unwrap().unwrap();
+            assert!(created && has_raw_title(&db, id).unwrap());
+            id
+        };
+        let asked = append_person_tag(raw, id, true, |_| true);
+        assert!(asked.starts_with(raw) && asked.contains("todo_edit") && asked.contains("Done when: ..."), "{asked}");
+        assert_eq!(extract_tracked_todo_ids(&asked), [id]);
+        assert_eq!(strip_tracking_tags(asked.clone()), raw, "a person never sees the tag");
+        assert_eq!(append_person_tag(&asked, id, true, |_| true), asked, "one tag is enough");
+        assert_eq!(append_person_tag(raw, id, false, |_| true), append_tracking_tag(raw, id));
+        let plain = append_tracking_tag(raw, id);
+        assert_eq!(append_person_tag(raw, id, true, |text| text.len() <= plain.len()), plain, "the short tag still fits");
+        assert_eq!(append_person_tag(raw, id, true, |_| false), raw);
+
+        let set = super::super::Settings::default();
+        let edit = |title: Option<&str>, detail: Option<&str>| {
+            testing::at(&history, now + 1_000, &set, |ctx| {
+                todo_waits::edit(ctx, &bot.id, id, title.map(Into::into), detail.map(Into::into), None)
+            })
+            .unwrap()
+            .unwrap()
+        };
+        edit(None, Some("Done when: the button downloads all invoices of the month"));
+        assert!(has_raw_title(&history.db().unwrap(), id).unwrap(), "only a title counts");
+        edit(Some("Add a CSV export to the invoice page"), None);
+        for n in 0..15 {
+            edit(None, Some(&format!("Done when: step {n} works")));
+        }
+        let db = history.db().unwrap();
+        assert!(!has_raw_title(&db, id).unwrap(), "also after many later edits");
+        let todo = todos::one(&db, &bot.id, id).unwrap().unwrap();
+        assert_eq!(todo.title, "Add a CSV export to the invoice page");
+        assert_eq!(todo.external_ref.as_deref(), Some("journal:812"));
+        assert_eq!(track_person_task(&db, &bot.id, 812, raw, now + 2_000).unwrap(), Some((id, false)));
+        drop(db);
+        let earlier = testing::at(&history, now + 3_000, &set, |ctx| todo_waits::edit(ctx, &bot.id, id, None, None, None));
+        assert!(earlier.unwrap().unwrap().contains(raw), "the person's words are still there");
     }
 
     #[test]

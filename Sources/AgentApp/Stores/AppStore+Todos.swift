@@ -185,7 +185,7 @@ extension AppStore {
         guard let fleet else { return result }
 
         // 3. Current bot's queued bot todos
-        for todo in ownOpenTodos where todo.isQueued {
+        for todo in ownOpenTodos where todo.isNotStarted {
             appendUnique(Self.makeTodoMention(todo, serverID: serverID, includeBotName: false, isCurrentBot: true))
         }
 
@@ -224,7 +224,7 @@ extension AppStore {
                 ))
             }
         }
-        for todo in otherOpenTodos where todo.isQueued {
+        for todo in otherOpenTodos where todo.isNotStarted {
             appendUnique(Self.makeTodoMention(todo, serverID: serverID, includeBotName: true, isCurrentBot: false))
         }
         for promise in Self.sortedPromises(otherPromises) {
@@ -288,7 +288,7 @@ extension AppStore {
         // Member bots' queued todos, promises, goals, check-ins (hand-offs are excluded from todos)
         for server in servers {
             guard let fleet = fleetTodosByServer[server.id] else { continue }
-            let memberQueued = Self.sortedBotTodos(fleet.todos.filter { $0.isQueued && matchesAnyMember(botID: $0.botID, botName: $0.botName) })
+            let memberQueued = Self.sortedBotTodos(fleet.todos.filter { $0.isNotStarted && matchesAnyMember(botID: $0.botID, botName: $0.botName) })
             for todo in memberQueued {
                 appendUnique(Self.makeTodoMention(todo, serverID: server.id, includeBotName: true, isCurrentBot: true))
             }
@@ -321,7 +321,7 @@ extension AppStore {
                     ))
                 }
             }
-            for todo in otherTodos where todo.isQueued {
+            for todo in otherTodos where todo.isNotStarted {
                 appendUnique(Self.makeTodoMention(todo, serverID: server.id, includeBotName: true, isCurrentBot: false))
             }
             for promise in Self.sortedPromises(fleet.promises.filter { !matchesAnyMember(botID: $0.botID, botName: $0.botName) }) {
@@ -364,6 +364,8 @@ extension AppStore {
         if todo.parsedSource == .helper { parts.append("Helper") }
         if let eta = todo.eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty, todo.isQueued {
             parts.append("ETA \(eta)")
+        } else if let what = todo.waiting?.what.trimmingCharacters(in: .whitespacesAndNewlines), !what.isEmpty, todo.isWaiting {
+            parts.append(TodoMention.truncatedTitle(what, limit: 36))
         } else if let detail = todo.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty,
                   todo.isFailed || todo.isInReview {
             parts.append(TodoMention.truncatedTitle(detail, limit: 36))

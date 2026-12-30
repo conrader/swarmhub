@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 pub(crate) const WAITING: &str = "waiting";
 const WHAT_MAX_CHARS: usize = 240;
 const REASON_MAX_CHARS: usize = 300;
+/// The newest replaced texts of a Todo. Its first title is kept as well (`keep`).
 const EDITS_KEPT: i64 = 10;
 const DISMISSED_SHOWN: i64 = 5;
 
@@ -350,23 +351,30 @@ pub(super) fn edit(
                 continue;
             }
             let old = old.unwrap_or_default();
-            db.execute(
-                "INSERT INTO bot_todo_edits(todo_id, field, old_text, at_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![id, field, old, ctx.now],
-            )?;
+            keep(db, id, field, &old, ctx.now)?;
             said.push(if old.is_empty() { field.to_owned() } else { format!("{field} (was: {old})") });
         }
-        db.execute(
-            "DELETE FROM bot_todo_edits WHERE todo_id = ?1 AND id NOT IN (
-                 SELECT id FROM bot_todo_edits WHERE todo_id = ?1 ORDER BY id DESC LIMIT ?2)",
-            params![id, EDITS_KEPT],
-        )?;
         Ok(Ok(Some(if said.is_empty() {
             format!("#todo-{id} already says that.")
         } else {
             format!("Edited #todo-{id}: {}.", said.join("; "))
         })))
     })
+}
+
+/// Keeps a text that a change replaces. The first title always stays: it is what the Todo came from.
+pub(super) fn keep(db: &Connection, id: i64, field: &str, old: &str, now: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO bot_todo_edits(todo_id, field, old_text, at_ms) VALUES (?1, ?2, ?3, ?4)",
+        params![id, field, old, now],
+    )?;
+    db.execute(
+        "DELETE FROM bot_todo_edits WHERE todo_id = ?1
+           AND id NOT IN (SELECT id FROM bot_todo_edits WHERE todo_id = ?1 ORDER BY id DESC LIMIT ?2)
+           AND id IS NOT (SELECT min(id) FROM bot_todo_edits WHERE todo_id = ?1 AND field = 'title')",
+        params![id, EDITS_KEPT],
+    )?;
+    Ok(())
 }
 
 fn earlier_texts(ctx: &Ctx<'_>, todo: &BotTodo) -> rusqlite::Result<String> {
@@ -691,7 +699,7 @@ mod tests {
             edit(Some(&format!("Title {round}")), None, None).unwrap();
         }
         let earlier = edit(None, None, None).unwrap();
-        assert_eq!(earlier.lines().count(), 1 + EDITS_KEPT as usize, "{earlier}");
+        assert_eq!(earlier.lines().count(), 2 + EDITS_KEPT as usize, "the newest ones and the first title: {earlier}");
         let other = Ask::TodoEdit { id, title: Some("Mine".into()), detail: None, eta: None };
         assert!(bots.ask(T0, "Beta", other).is_err(), "not its own todo");
     }

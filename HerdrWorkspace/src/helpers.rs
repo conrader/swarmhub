@@ -64,6 +64,15 @@ pub(crate) mod fixture {
         spool::listen_at(w, folder).unwrap()
     }
 
+    /// What a review keeps of the checkout in `dir`.
+    pub(crate) fn fingerprint(dir: &std::path::Path) -> String {
+        cli::fingerprint(dir).unwrap()
+    }
+
+    pub(crate) fn save_check(db: &rusqlite::Connection, helper_key: &str, fingerprint: &str, folder: &str) {
+        super::save_check(db, helper_key, fingerprint, folder).unwrap();
+    }
+
     /// What `helper read NAME` finds for a bot whose helpers have all ended.
     pub(crate) fn read_ended(history: &crate::history::History, core_id: &str, key: &str, agent: &str, name: &str) -> Option<String> {
         let helpers = bot_helpers(history, core_id, key, agent, &[], Some(name)).ok().unwrap();
@@ -2569,6 +2578,14 @@ pub(crate) fn review_check(
     helper_key: &str,
 ) -> rusqlite::Result<Option<(String, String)>> {
     saved_check_strict(db, helper_key)
+}
+
+/// The commit, the branch ref (empty without one) and the folder a review looked at, if the commit is all there was to
+/// see: a checkout with other changes has no commit that stands for it.
+pub(crate) fn reviewed_commit(db: &rusqlite::Connection, helper_key: &str) -> Option<(String, String, String)> {
+    let (check, folder) = saved_check_strict(db, helper_key).ok()??;
+    let (commit, branch) = cli::clean_commit(&check)?;
+    Some((commit, branch, folder))
 }
 
 /// The fingerprint and the folder kept for a review helper.

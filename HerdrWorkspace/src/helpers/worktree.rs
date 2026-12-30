@@ -652,7 +652,8 @@ mod tests {
     }
 
     /// The workspace never runs a program, git included, nor deletes anything for helpers, worktrees or their
-    /// follow-ups. The deletes it does make are of its own files, allowed line by line.
+    /// follow-ups. The deletes it does make are of its own files, allowed line by line. Only `bots/review_merge.rs`
+    /// asks git about a finished review: it reads history and changes nothing.
     #[test]
     fn the_workspace_runs_no_git_and_deletes_nothing_for_worktrees() {
         let sources = [

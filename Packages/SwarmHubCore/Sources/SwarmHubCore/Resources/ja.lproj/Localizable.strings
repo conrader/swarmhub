@@ -369,3 +369,8 @@
 "Page: %@" = "ページ: %@";
 "Payment form: %@" = "支払いフォーム: %@";
 "Fills the card once within 10 minutes, for one press of Pay." = "10分以内に1回だけカードを入力します。支払いは1回分です。";
+"Unknown" = "不明";
+"Waits for: %@" = "待っている内容: %@";
+"Next check: %@" = "次の確認: %@";
+"Continue now" = "今すぐ続ける";
+"Continue %@ now" = "%@を今すぐ続ける";

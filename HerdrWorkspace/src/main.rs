@@ -4554,15 +4554,15 @@ fn track_person_delivery(
     let Some(bot_id) = bot_id else {
         return (prompt, None);
     };
-    let todo_id = history.db().ok().and_then(|db| {
-        bots::todo_autotrack::track_person_task(&db, bot_id, task_id, raw_text, history::now())
+    let tracked = history.db().ok().and_then(|db| {
+        let (id, _) = bots::todo_autotrack::track_person_task(&db, bot_id, task_id, raw_text, history::now())
             .ok()
-            .flatten()
-            .map(|(id, _)| id)
+            .flatten()?;
+        Some((id, bots::todo_autotrack::has_raw_title(&db, id).unwrap_or(false)))
     });
-    if let Some(todo_id) = todo_id {
+    if let Some((todo_id, raw_title)) = tracked {
         (
-            bots::todo_autotrack::append_tracking_tag(&prompt, todo_id),
+            bots::todo_autotrack::append_person_tag(&prompt, todo_id, raw_title, |_| true),
             Some(bot_id.to_owned()),
         )
     } else {

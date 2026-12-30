@@ -197,6 +197,21 @@ import Testing
     #expect(!helper.isApprovalGate)
 }
 
+@Test func waitingTodosHaveTheirOwnSectionAndDoNotCountInTheBadge() throws {
+    let snapshot = try WorkspaceAPI.decoder.decode(FleetTodosSnapshot.self, from: Data(#"""
+    {"todos":[
+      {"id":1,"bot_id":"b","bot_name":"Bot","title":"Fix the login page","status":"in_progress","source":"bot"},
+      {"id":2,"bot_id":"b","bot_name":"Bot","title":"Send the offer","status":"waiting","source":"bot",
+       "waiting":{"for":"the customer's reply","next":"2031-05-04","next_ms":1000,"since_ms":5}}
+    ]}
+    """#.utf8))
+    #expect(snapshot.openBadgeCount == 1)
+    #expect(snapshot.groupedOpenSections().flatMap(\.items).map(\.id) == [1])
+    #expect(snapshot.waitingTodos.map(\.id) == [2])
+    #expect(snapshot.waitingTodos.first?.waiting?.what == "the customer's reply")
+    #expect(snapshot.waitingTodos.first?.isQueued == false)
+}
+
 @Test func fleetTodosSnapshotHandlesEmptyAndLegacyPayloads() throws {
     let empty = try WorkspaceAPI.decoder.decode(FleetTodosSnapshot.self, from: Data("{}".utf8))
     #expect(empty.generatedMs == 0)
