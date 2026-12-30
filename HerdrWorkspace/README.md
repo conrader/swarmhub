@@ -1389,7 +1389,11 @@ An agent can suggest an email with `swarmhub-herdr propose-email < draft.json` f
 {"to":"reviewer@example.test","subject":"Release review","body":"Could you review the release notes on Tuesday?"}
 ```
 
-Choose **Review email draft** in the agent’s direct conversation to edit the recipients, subject, or message. Use simple addresses separated by commas, or leave **To** blank. **Download .eml draft** stores your edits on that same card and downloads a plain-text file you can open in your mail app. **Dismiss draft** removes the saved fields. These actions work while Herdr Core is offline. SwarmHub does not connect to a mail account or send the draft.
+Choose **Review email draft** in the agent’s direct conversation to edit the recipients, subject, or message. Use simple addresses separated by commas, or leave **To** blank. **Download .eml draft** stores your edits on that same card and downloads a plain-text file you can open in your mail app. **Dismiss draft** removes the saved fields. These actions work while Herdr Core is offline.
+
+With a Gmail account connected in Integrations, the card has two more buttons. **Save as draft in Gmail** writes the email, with your edits, to Gmail Drafts and closes the card. **Send** sends it from the chosen account. A reply stays in its thread. A button is off when the account lacks that permission, and the card says why.
+
+A bot uses the same card with the `gmail_draft` tool or `swarmhub-herdr gmail draft`. Optional JSON fields for `propose-email` are `account`, `cc`, `bcc`, `in_reply_to`, and `thread_id`. An email in a fenced `draft` block is only a preview.
 
 ## React to a message
 

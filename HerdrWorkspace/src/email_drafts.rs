@@ -2,7 +2,7 @@ use crate::{
     ApiError, Workspace, agent, bots,
     core::Failure,
     file_download_response,
-    gmail_integration::{self, GmailApi, SendableAccount},
+    gmail_integration::{self, GmailApi, PersonAction, SendableAccount},
     history::{self, StoreError, now},
     outbound::{self, Email, Payload, Version},
     parks,
@@ -34,6 +34,10 @@ const CHANGED: ApiError = ApiError::Conflict(
     "This email draft changed. Close and reopen it to review the latest version.",
 );
 const SENDING_CONFLICT: &str = "This email draft is already being sent.";
+const SAVING_CONFLICT: &str = "This email draft is already being saved in Gmail.";
+const SAVED_CONFLICT: &str = "This email draft was already saved in Gmail. Open Gmail Drafts to change or send it.";
+/// A save cut off by a restart must not hold the card for good. Gmail requests give up well before this.
+const SAVE_STALE_MS: i64 = 5 * 60_000;
 const UNCERTAIN_CONFLICT: &str =
     "Delivery could not be confirmed; check Gmail Sent before resending.";
 
@@ -53,18 +57,42 @@ pub(crate) struct Draft {
     pub(crate) body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) from: Option<String>,
+    // The bot sets these. The person sees them on the card, and both Gmail actions keep them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bcc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) in_reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) thread_id: Option<String>,
 }
 
+/// What a bot proposes, from `propose-email` (as JSON) or from the `gmail_draft` tool.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProposeDraft {
-    to: String,
-    subject: String,
-    body: String,
+pub(crate) struct ProposeDraft {
+    pub(crate) to: String,
+    pub(crate) subject: String,
+    pub(crate) body: String,
     #[serde(default)]
-    from: Option<String>,
+    pub(crate) from: Option<String>,
     #[serde(default)]
-    account: Option<String>,
+    pub(crate) account: Option<String>,
+    #[serde(default)]
+    pub(crate) cc: Option<String>,
+    #[serde(default)]
+    pub(crate) bcc: Option<String>,
+    #[serde(default)]
+    pub(crate) in_reply_to: Option<String>,
+    #[serde(default)]
+    pub(crate) thread_id: Option<String>,
+}
+
+pub(crate) struct Proposed {
+    /// False when the same email already had a card.
+    pub(crate) created: bool,
+    pub(crate) message: i64,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +108,7 @@ struct Dismiss {
     revision: i64,
 }
 
+/// Body of `/send` and `/save-draft`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendDraft {
@@ -92,6 +121,44 @@ struct SendDraft {
     subject: Option<String>,
     #[serde(default)]
     body: Option<String>,
+    // The Cc and Bcc the app showed. An app from before them leaves both out.
+    #[serde(default)]
+    cc: Option<Vec<String>>,
+    #[serde(default)]
+    bcc: Option<Vec<String>>,
+}
+
+impl SendDraft {
+    fn into_edits(self) -> (i64, CardEdits) {
+        let copies = match (self.cc, self.bcc) {
+            (None, None) => Copies::NotShown,
+            (cc, bcc) => Copies::Shown(cc.unwrap_or_default(), bcc.unwrap_or_default()),
+        };
+        let edits = CardEdits {
+            account_id: self.account_id,
+            to: self.to,
+            subject: self.subject,
+            body: self.body,
+            copies,
+        };
+        (self.revision, edits)
+    }
+}
+
+/// Whether the one who decides has seen the Cc and Bcc.
+enum Copies {
+    NotShown,
+    Shown(Vec<String>, Vec<String>),
+    /// The main bot read them in `inbox_list`.
+    Listed,
+}
+
+struct CardEdits {
+    account_id: Option<String>,
+    to: Option<Vec<String>>,
+    subject: Option<String>,
+    body: Option<String>,
+    copies: Copies,
 }
 
 #[derive(Deserialize)]
@@ -130,6 +197,14 @@ pub(crate) struct PendingEmailDraft {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) preferred_account_id: Option<String>,
     pub(crate) to: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cc: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) bcc: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) in_reply_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) thread_id: Option<String>,
     pub(crate) subject: String,
     pub(crate) body_preview: String,
     pub(crate) body: String,
@@ -157,6 +232,12 @@ pub(crate) struct Suggestion {
     pub(crate) sent_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sent_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) saved_account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) saved_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) gmail_draft_id: Option<String>,
     pub(crate) gmail_accounts: Vec<SendableAccount>,
 }
 
@@ -166,6 +247,7 @@ pub fn routes() -> Router<Workspace> {
 
 pub(crate) fn routes_with_gmail_api(api: GmailApi) -> Router<Workspace> {
     let send_api = Arc::new(api);
+    let save_api = send_api.clone();
     Router::new()
         .route(
             "/email-drafts.js",
@@ -202,6 +284,14 @@ pub(crate) fn routes_with_gmail_api(api: GmailApi) -> Router<Workspace> {
             .layer(DefaultBodyLimit::max(REQUEST_LIMIT)),
         )
         .route(
+            "/api/history/{core}/{id}/{created}/email-drafts/{message}/save-draft",
+            post(move |state, path, body| {
+                let api = save_api.clone();
+                async move { save_draft_with_api(state, path, body, api).await }
+            })
+            .layer(DefaultBodyLimit::max(REQUEST_LIMIT)),
+        )
+        .route(
             "/api/history/{core}/{id}/{created}/email-drafts/{message}/dismiss",
             post(dismiss),
         )
@@ -209,7 +299,8 @@ pub(crate) fn routes_with_gmail_api(api: GmailApi) -> Router<Workspace> {
 
 fn suggestion(db: &Connection, at: &Location) -> Result<Suggestion, ApiError> {
     db.query_row(
-        "SELECT d.state,d.revision,d.recipients,d.subject,d.body,d.sent_account,d.sent_at_ms,d.sent_message_id,d.requested_from
+        "SELECT d.state,d.revision,d.recipients,d.subject,d.body,d.sent_account,d.sent_at_ms,d.sent_message_id,d.requested_from,
+                d.cc,d.bcc,d.in_reply_to,d.thread_id,d.saved_account,d.saved_at_ms,d.gmail_draft_id
          FROM email_drafts d
          JOIN journal j ON j.id=d.message
          WHERE j.id=?1 AND j.core_id=?2 AND j.address=?3 AND j.created_ms=?4",
@@ -221,6 +312,10 @@ fn suggestion(db: &Connection, at: &Location) -> Result<Suggestion, ApiError> {
                     subject: row.get(3)?,
                     body: row.get(4)?,
                     from: row.get(8)?,
+                    cc: row.get(9)?,
+                    bcc: row.get(10)?,
+                    in_reply_to: row.get(11)?,
+                    thread_id: row.get(12)?,
                 })
             } else {
                 None
@@ -238,6 +333,9 @@ fn suggestion(db: &Connection, at: &Location) -> Result<Suggestion, ApiError> {
                 sent_account: row.get(5)?,
                 sent_at_ms: row.get(6)?,
                 sent_message_id: row.get(7)?,
+                saved_account: row.get(13)?,
+                saved_at_ms: row.get(14)?,
+                gmail_draft_id: row.get(15)?,
                 gmail_accounts: Vec::new(),
             })
         },
@@ -245,6 +343,17 @@ fn suggestion(db: &Connection, at: &Location) -> Result<Suggestion, ApiError> {
     .optional()
     .map_err(StoreError::from)?
     .ok_or(ApiError::NotFound)
+}
+
+/// Gives a card back when its save never finished (the server stopped in between). The worst case is a second draft
+/// in Gmail, never a second email.
+fn release_stale_saves(db: &Connection, now_ms: i64) -> Result<(), StoreError> {
+    db.execute(
+        "UPDATE email_drafts SET state='suggested',revision=revision+1,saving_since_ms=NULL
+         WHERE state='saving' AND coalesce(saving_since_ms,0)<=?1",
+        [now_ms - SAVE_STALE_MS],
+    )?;
+    Ok(())
 }
 
 fn draft_bot_for_message(
@@ -314,6 +423,7 @@ async fn read(
     Path(at): Path<Location>,
 ) -> Result<Json<Suggestion>, parks::Error> {
     let mut db = w.history.db()?;
+    release_stale_saves(&db, now())?;
     let tx = db.transaction()?;
     let mut result = suggestion(&tx, &at).map_err(park_error)?;
     populate_suggestion_context(&w, &tx, at.message, &mut result)?;
@@ -392,24 +502,43 @@ pub(crate) fn mailbox(address: &str) -> bool {
         })
 }
 
+fn address_list(raw: &str) -> Result<String, Failure> {
+    if raw.len() > 1024 || raw.chars().any(control) {
+        return Err(Failure::Input(
+            "Enter up to ten email addresses separated by commas.",
+        ));
+    }
+    let raw = raw.trim();
+    let addresses: Vec<_> = if raw.is_empty() {
+        Vec::new()
+    } else {
+        raw.split(',').map(str::trim).collect()
+    };
+    if addresses.len() > 10 || !addresses.iter().all(|address| mailbox(address)) {
+        return Err(Failure::Input(
+            "Use simple email addresses separated by commas, without names or brackets.",
+        ));
+    }
+    Ok(addresses.join(", "))
+}
+
+fn copy_list(raw: Option<String>) -> Result<Option<String>, Failure> {
+    let list = address_list(raw.as_deref().unwrap_or(""))?;
+    Ok(Some(list).filter(|list| !list.is_empty()))
+}
+
+/// A reply header the bot gave: trimmed, `None` when blank, refused when it is not valid.
+fn reply_id(raw: Option<String>, valid: fn(&str) -> bool) -> Result<Option<String>, Failure> {
+    match raw.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(None),
+        Some(value) if valid(value) => Ok(Some(value.to_owned())),
+        Some(_) => Err(Failure::Input("Use a valid Message-ID and Gmail thread ID for a reply.")),
+    }
+}
+
 impl Draft {
     fn normalize(self) -> Result<Self, Failure> {
-        if self.to.len() > 1024 || self.to.chars().any(control) {
-            return Err(Failure::Input(
-                "Enter up to ten email addresses separated by commas.",
-            ));
-        }
-        let raw = self.to.trim();
-        let addresses: Vec<_> = if raw.is_empty() {
-            Vec::new()
-        } else {
-            raw.split(',').map(str::trim).collect()
-        };
-        if addresses.len() > 10 || !addresses.iter().all(|address| mailbox(address)) {
-            return Err(Failure::Input(
-                "Use simple email addresses separated by commas, without names or brackets.",
-            ));
-        }
+        let to = address_list(&self.to)?;
         if self.subject.len() > 240 || self.subject.chars().any(control) {
             return Err(Failure::Input(
                 "Use one line of plain text up to 240 bytes for the subject.",
@@ -443,10 +572,14 @@ impl Draft {
             None => None,
         };
         Ok(Self {
-            to: addresses.join(", "),
+            to,
             subject: self.subject.trim().to_owned(),
             body,
             from,
+            cc: copy_list(self.cc)?,
+            bcc: copy_list(self.bcc)?,
+            in_reply_to: reply_id(self.in_reply_to, outbound::message_id)?,
+            thread_id: reply_id(self.thread_id, gmail_integration::valid_gmail_id)?,
         })
     }
 }
@@ -466,6 +599,12 @@ fn eml(draft: &Draft) -> Vec<u8> {
         address_header(&mut headers, "From", from);
     }
     address_header(&mut headers, "To", &draft.to);
+    address_header(&mut headers, "Cc", draft.cc.as_deref().unwrap_or(""));
+    address_header(&mut headers, "Bcc", draft.bcc.as_deref().unwrap_or(""));
+    if let Some(reply) = draft.in_reply_to.as_deref() {
+        address_header(&mut headers, "In-Reply-To", reply);
+        address_header(&mut headers, "References", reply);
+    }
     plain_eml(headers, &draft.subject, &draft.body)
 }
 
@@ -513,7 +652,7 @@ async fn download(
     Path(at): Path<Location>,
     Json(review): Json<Review>,
 ) -> Result<Response, ApiError> {
-    let draft = review.draft.normalize()?;
+    let mut draft = review.draft.normalize()?;
     let revision = {
         let mut db = w.history.db()?;
         let tx = db
@@ -525,8 +664,17 @@ async fn download(
             "sent" => return Err(ApiError::Conflict("This email draft was already sent.")),
             "sending" => return Err(ApiError::Conflict(SENDING_CONFLICT)),
             "uncertain" => return Err(ApiError::Conflict(UNCERTAIN_CONFLICT)),
+            "saving" => return Err(ApiError::Conflict(SAVING_CONFLICT)),
+            "saved_draft" => return Err(ApiError::Conflict(SAVED_CONFLICT)),
             "suggested" | "reviewed" => {}
             _ => return Err(CHANGED),
+        }
+        if let Some(saved) = &current.draft {
+            // The review form edits only To, Subject and the message.
+            draft.cc = saved.cc.clone();
+            draft.bcc = saved.bcc.clone();
+            draft.in_reply_to = saved.in_reply_to.clone();
+            draft.thread_id = saved.thread_id.clone();
         }
         if outbound::latest_legacy(&tx, at.message).map_err(|_| StoreError)?.is_some() {
             return Err(ApiError::Conflict("Open the staged draft to download its saved revision."));
@@ -596,6 +744,8 @@ fn dismiss_loaded_in_tx(
         "sent" => Err(ApiError::Conflict("This email draft was already sent.")),
         "sending" => Err(ApiError::Conflict(SENDING_CONFLICT)),
         "uncertain" => Err(ApiError::Conflict(UNCERTAIN_CONFLICT)),
+        "saving" => Err(ApiError::Conflict(SAVING_CONFLICT)),
+        "saved_draft" => Err(ApiError::Conflict(SAVED_CONFLICT)),
         "dismissed" => Ok((true, current.revision)),
         "suggested" | "reviewed" => {
             if let Some(rev) = expected_revision
@@ -605,7 +755,7 @@ fn dismiss_loaded_in_tx(
             }
             let updated: Option<i64> = tx
                 .query_row(
-                    "UPDATE email_drafts SET recipients=NULL,subject=NULL,body=NULL,requested_from=NULL,state='dismissed',revision=revision+1
+                    "UPDATE email_drafts SET recipients=NULL,subject=NULL,body=NULL,requested_from=NULL,cc=NULL,bcc=NULL,in_reply_to=NULL,thread_id=NULL,state='dismissed',revision=revision+1
                      WHERE message=?1 AND revision=?2 AND state IN ('suggested','reviewed')
                      RETURNING revision",
                     params![message, current.revision],
@@ -669,6 +819,7 @@ async fn dismiss(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(StoreError::from)?;
+    release_stale_saves(&tx, now())?;
     let current = suggestion(&tx, &at)?;
     let (already_dismissed, _) =
         dismiss_loaded_in_tx(&tx, at.message, &current, Some(review.revision))?;
@@ -689,16 +840,36 @@ pub(crate) fn publish_for_launch(
     input: &str,
 ) -> Result<bool, String> {
     let raw: ProposeDraft = serde_json::from_str(input).map_err(|_| {
-        "Use JSON with to, subject, and body (optional from/account).".to_owned()
+        "Use JSON with to, subject, and body (optional from/account, cc, bcc, in_reply_to, thread_id).".to_owned()
     })?;
+    propose_for_launch(db, launch, raw).map(|proposed| proposed.created)
+}
+
+/// Puts an email from a bot on a card in its chat and in the Inbox. `propose-email` and `gmail_draft` both end here.
+/// Nothing is sent or written to Gmail.
+pub(crate) fn propose_for_launch(
+    db: &mut Connection,
+    launch: &str,
+    raw: ProposeDraft,
+) -> Result<Proposed, String> {
     let mut draft = Draft {
         to: raw.to,
         subject: raw.subject,
         body: raw.body,
         from: None,
+        cc: raw.cc,
+        bcc: raw.bcc,
+        in_reply_to: raw.in_reply_to,
+        thread_id: raw.thread_id,
     }
     .normalize()
-    .map_err(|_| "Check the draft addresses, subject, and plain-text body.".to_owned())?;
+    .map_err(|_| "Check the draft addresses, subject, plain-text body, and reply IDs.".to_owned())?;
+    if draft.thread_id.is_some() && draft.in_reply_to.is_none() {
+        return Err(
+            "A reply with `thread_id` also needs `in_reply_to` (<id@domain>) here. `gmail_draft` fills it in from the thread."
+                .to_owned(),
+        );
+    }
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| publish_error(e).to_owned())?;
@@ -733,18 +904,22 @@ pub(crate) fn publish_for_launch(
         )?,
     };
     draft.from = resolved_from;
+    if draft.thread_id.is_some() && draft.from.is_none() {
+        return Err("A reply with `thread_id` needs the Gmail `account` that holds the thread.".to_owned());
+    }
     let encoded =
         serde_json::to_vec(&draft).map_err(|_| "Could not encode email draft.".to_owned())?;
     let fingerprint = digest(&SHA256, &encoded);
-    if tx
+    let existing: Option<i64> = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM email_drafts WHERE launch=?1 AND fingerprint=?2)",
+            "SELECT message FROM email_drafts WHERE launch=?1 AND fingerprint=?2",
             params![launch, fingerprint.as_ref()],
-            |row| row.get::<_, bool>(0),
+            |row| row.get(0),
         )
-        .map_err(|e| publish_error(e).to_owned())?
-    {
-        return Ok(false);
+        .optional()
+        .map_err(|e| publish_error(e).to_owned())?;
+    if let Some(message) = existing {
+        return Ok(Proposed { created: false, message });
     }
     if tx
         .query_row(
@@ -769,12 +944,16 @@ pub(crate) fn publish_for_launch(
         .map_err(|e| publish_error(e).to_owned())?
         .ok_or_else(|| "The receiving agent session is unavailable.".to_owned())?;
     tx.execute(
-        "INSERT INTO email_drafts(message,launch,recipients,subject,body,requested_from,fingerprint) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![message, launch, draft.to, draft.subject, draft.body, draft.from, fingerprint.as_ref()],
+        "INSERT INTO email_drafts(message,launch,recipients,subject,body,requested_from,fingerprint,cc,bcc,in_reply_to,thread_id)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            message, launch, draft.to, draft.subject, draft.body, draft.from, fingerprint.as_ref(),
+            draft.cc, draft.bcc, draft.in_reply_to, draft.thread_id
+        ],
     )
     .map_err(|e| publish_error(e).to_owned())?;
     tx.commit().map_err(|e| publish_error(e).to_owned())?;
-    Ok(true)
+    Ok(Proposed { created: true, message })
 }
 
 pub fn publish() -> Result<(), Box<dyn std::error::Error>> {
@@ -786,7 +965,7 @@ pub fn publish() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = history::connection(&path).map_err(publish_error)?;
     match publish_for_launch(&mut db, &launch, &input) {
         Ok(true) => {
-            println!("Email draft added to the conversation for review. Nothing was sent.");
+            println!("Email card added to the conversation and the Inbox, with Save as draft in Gmail and Send. Nothing was saved in Gmail or sent.");
             Ok(())
         }
         Ok(false) => {
@@ -809,6 +988,8 @@ fn parse_recipients_csv(raw: &str) -> Vec<String> {
 pub(crate) enum SendError {
     BadRequest(&'static str),
     Api(ApiError),
+    /// Gmail refused or did not answer.
+    Upstream(String),
 }
 
 pub(crate) fn api_error_message(err: &ApiError) -> String {
@@ -835,6 +1016,7 @@ impl SendError {
         match self {
             Self::BadRequest(msg) => (*msg).to_owned(),
             Self::Api(err) => api_error_message(err),
+            Self::Upstream(msg) => msg.clone(),
         }
     }
 }
@@ -872,6 +1054,9 @@ impl IntoResponse for SendError {
                 (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
             }
             Self::Api(err) => err.into_response(),
+            Self::Upstream(error) => {
+                (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response()
+            }
         }
     }
 }
@@ -963,18 +1148,18 @@ async fn send_with_api(
     Json(input): Json<SendDraft>,
     api: Arc<GmailApi>,
 ) -> Result<Json<Suggestion>, SendError> {
-    let result = send_location_with_api(
-        w,
-        at,
-        Some(input.revision),
-        input.account_id,
-        input.to,
-        input.subject,
-        input.body,
-        api,
-    )
-    .await?;
-    Ok(Json(result))
+    let (revision, edits) = input.into_edits();
+    Ok(Json(send_location_with_api(w, at, Some(revision), edits, api).await?))
+}
+
+async fn save_draft_with_api(
+    State(w): State<Workspace>,
+    Path(at): Path<Location>,
+    Json(input): Json<SendDraft>,
+    api: Arc<GmailApi>,
+) -> Result<Json<Suggestion>, SendError> {
+    let (revision, edits) = input.into_edits();
+    Ok(Json(save_location_with_api(w, at, Some(revision), edits, api).await?))
 }
 
 pub(crate) async fn send_by_message_with_api(
@@ -988,38 +1173,226 @@ pub(crate) async fn send_by_message_with_api(
         let db = w.history.db()?;
         location_for_message(&db, message)?
     };
-    send_location_with_api(w, at, expected_revision, account_id, None, None, None, api).await
+    let edits = CardEdits { account_id, to: None, subject: None, body: None, copies: Copies::Listed };
+    send_location_with_api(w, at, expected_revision, edits, api).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn send_location_with_api(
-    w: Workspace,
-    at: Location,
+fn stored_copies(raw: Option<&str>) -> Vec<String> {
+    raw.map(parse_recipients_csv).unwrap_or_default()
+}
+
+/// A Gmail draft may still lack its recipients. A sent email may not.
+fn card_recipients(action: PersonAction, list: &[String]) -> Result<Vec<String>, SendError> {
+    if action == PersonAction::SaveDraft && list.is_empty() {
+        return Ok(Vec::new());
+    }
+    normalize_send_recipients_list(list)
+}
+
+fn card_subject(action: PersonAction, raw: &str) -> Result<String, SendError> {
+    if action == PersonAction::SaveDraft && raw.trim().is_empty() {
+        return Ok(String::new());
+    }
+    normalize_send_subject(raw)
+}
+
+/// A card held for one Gmail request, with the exact email to send or save.
+struct Claimed {
+    email: Email,
+    account: gmail_integration::ResolvedSendAccount,
+    previous_state: String,
+    source_revision: i64,
+    claimed_revision: i64,
+}
+
+/// Applies the person's edits and holds the card, so that no second press can send or save the same email.
+fn claim_card(
+    w: &Workspace,
+    at: &Location,
     expected_revision: Option<i64>,
-    account_id: Option<String>,
-    to_override: Option<Vec<String>>,
-    subject_override: Option<String>,
-    body_override: Option<String>,
-    api: Arc<GmailApi>,
-) -> Result<Suggestion, SendError> {
-    if let Some(ref account_id) = account_id
+    edits: CardEdits,
+    action: PersonAction,
+) -> Result<Claimed, SendError> {
+    if let Some(ref account_id) = edits.account_id
         && (account_id.len() > 254 || account_id.chars().any(control))
     {
         return Err(SendError::BadRequest("Invalid Gmail account identifier."));
     }
-    let override_to = match to_override.as_deref() {
-        Some(list) => Some(normalize_send_recipients_list(list)?),
+    let override_to = match edits.to.as_deref() {
+        Some(list) => Some(card_recipients(action, list)?),
         None => None,
     };
-    let override_subject = match subject_override.as_deref() {
-        Some(subject) => Some(normalize_send_subject(subject)?),
+    let override_subject = match edits.subject.as_deref() {
+        Some(subject) => Some(card_subject(action, subject)?),
         None => None,
     };
-    let override_body = match body_override.as_deref() {
+    let override_body = match edits.body.as_deref() {
         Some(body) => Some(normalize_send_body(body)?),
         None => None,
     };
 
+    let mut db = w.history.db()?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StoreError::from)?;
+    release_stale_saves(&tx, now())?;
+    let current = suggestion(&tx, at)?;
+    if outbound::latest_legacy(&tx, at.message)
+        .map_err(|_| StoreError)?
+        .is_some()
+    {
+        return Err(ApiError::Conflict("Manage the staged draft from Approvals.").into());
+    }
+    match current.state.as_str() {
+        "sent" => return Err(ApiError::Conflict("This email draft was already sent.").into()),
+        "sending" => return Err(ApiError::Conflict(SENDING_CONFLICT).into()),
+        "uncertain" => return Err(ApiError::Conflict(UNCERTAIN_CONFLICT).into()),
+        "saving" => return Err(ApiError::Conflict(SAVING_CONFLICT).into()),
+        "saved_draft" => return Err(ApiError::Conflict(SAVED_CONFLICT).into()),
+        "dismissed" => return Err(ApiError::Conflict("This email draft was dismissed.").into()),
+        "suggested" | "reviewed" => {}
+        _ => return Err(CHANGED.into()),
+    }
+    let source_revision = match expected_revision {
+        Some(rev) => {
+            if current.revision != rev {
+                return Err(CHANGED.into());
+            }
+            rev
+        }
+        None => current.revision,
+    };
+    let stored = current
+        .draft
+        .ok_or(ApiError::Conflict("This email draft has no content."))?;
+    let cc = stored_copies(stored.cc.as_deref());
+    let bcc = stored_copies(stored.bcc.as_deref());
+    match edits.copies {
+        // Saving is safe without them: the person sees them in Gmail before anything goes out.
+        Copies::NotShown
+            if action == PersonAction::Send && !(cc.is_empty() && bcc.is_empty()) =>
+        {
+            return Err(ApiError::Conflict(
+                "This email has Cc or Bcc recipients that this app does not show. Update SwarmHub to send it, or save it as a draft in Gmail.",
+            )
+            .into());
+        }
+        Copies::Shown(shown_cc, shown_bcc) if shown_cc != cc || shown_bcc != bcc => {
+            return Err(CHANGED.into());
+        }
+        _ => {}
+    }
+
+    let recipients = match override_to {
+        Some(list) => list,
+        None if action == PersonAction::SaveDraft && stored.to.trim().is_empty() => Vec::new(),
+        None => normalize_send_recipients_csv(&stored.to)?,
+    };
+    let subject = match override_subject {
+        Some(value) => value,
+        None => card_subject(action, &stored.subject)?,
+    };
+    let body = match override_body {
+        Some(value) => value,
+        None => normalize_send_body(&stored.body)?,
+    };
+
+    let preferred_from = w
+        .parks
+        .outbound_executor()
+        .filter(|executor| executor.is_comms())
+        .and_then(|executor| executor.resolve_sender(None));
+    let bot = draft_bot_for_message(&tx, at.message)?;
+    let bot_ref = bot
+        .as_ref()
+        .map(|(name, id)| (name.as_str(), id.as_deref()));
+    let account = gmail_integration::resolve_person_account(
+        &tx,
+        action,
+        edits.account_id.as_deref(),
+        stored.from.as_deref(),
+        bot_ref,
+        preferred_from.as_deref(),
+    )?;
+    // The thread is only in the mailbox the bot named. From another account the reply headers still link the email.
+    let thread_id = stored.thread_id.filter(|_| {
+        stored
+            .from
+            .as_deref()
+            .is_some_and(|from| from.eq_ignore_ascii_case(&account.email))
+    });
+
+    let (held, since) = match action {
+        PersonAction::Send => ("sending", None),
+        PersonAction::SaveDraft => ("saving", Some(now())),
+    };
+    let claimed_revision: i64 = tx
+        .query_row(
+            "UPDATE email_drafts
+             SET recipients=?2,
+                 subject=?3,
+                 body=?4,
+                 state=?6,
+                 saving_since_ms=?7,
+                 revision=revision+1
+             WHERE message=?1 AND revision=?5 AND state IN ('suggested','reviewed')
+             RETURNING revision",
+            params![at.message, recipients.join(", "), subject, body, source_revision, held, since],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)?
+        .ok_or(CHANGED)?;
+    tx.commit().map_err(StoreError::from)?;
+    Ok(Claimed {
+        email: Email {
+            sender: account.email.clone(),
+            to: recipients,
+            cc,
+            bcc,
+            subject,
+            in_reply_to: stored.in_reply_to,
+            thread_id,
+            body,
+        },
+        account,
+        previous_state: current.state,
+        source_revision,
+        claimed_revision,
+    })
+}
+
+/// Ends the hold on a card whose email neither went out nor was saved, or whose delivery is unknown.
+fn release_card(
+    w: &Workspace,
+    message: i64,
+    claimed_revision: i64,
+    state: &str,
+) -> Result<(), SendError> {
+    let mut db = w.history.db()?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StoreError::from)?;
+    tx.execute(
+        "UPDATE email_drafts
+         SET state=?2,
+             saving_since_ms=NULL,
+             revision=revision+1
+         WHERE message=?1 AND revision=?3 AND state IN ('sending','saving')",
+        params![message, state, claimed_revision],
+    )
+    .map_err(StoreError::from)?;
+    tx.commit().map_err(StoreError::from)?;
+    Ok(())
+}
+
+async fn send_location_with_api(
+    w: Workspace,
+    at: Location,
+    expected_revision: Option<i64>,
+    edits: CardEdits,
+    api: Arc<GmailApi>,
+) -> Result<Suggestion, SendError> {
     let vault = w
         .vault
         .as_ref()
@@ -1027,126 +1400,22 @@ async fn send_location_with_api(
             "SwarmHub Vault must be configured to send Gmail messages.",
         ))?
         .clone();
-
-    let (recipients, subject, body, account, previous_state, source_revision, sending_revision) = {
-        let mut db = w.history.db()?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StoreError::from)?;
-        let current = suggestion(&tx, &at)?;
-        if outbound::latest_legacy(&tx, at.message)
-            .map_err(|_| StoreError)?
-            .is_some()
-        {
-            return Err(ApiError::Conflict("Manage the staged draft from Approvals.").into());
-        }
-        match current.state.as_str() {
-            "sent" => return Err(ApiError::Conflict("This email draft was already sent.").into()),
-            "sending" => return Err(ApiError::Conflict(SENDING_CONFLICT).into()),
-            "uncertain" => return Err(ApiError::Conflict(UNCERTAIN_CONFLICT).into()),
-            "dismissed" => return Err(ApiError::Conflict("This email draft was dismissed.").into()),
-            "suggested" | "reviewed" => {}
-            _ => return Err(CHANGED.into()),
-        }
-        let source_revision = match expected_revision {
-            Some(rev) => {
-                if current.revision != rev {
-                    return Err(CHANGED.into());
-                }
-                rev
-            }
-            None => current.revision,
-        };
-        let stored = current
-            .draft
-            .ok_or(ApiError::Conflict("This email draft has no content."))?;
-
-        let recipients = match override_to {
-            Some(list) => list,
-            None => normalize_send_recipients_csv(&stored.to)?,
-        };
-        let subject = match override_subject {
-            Some(value) => value,
-            None => normalize_send_subject(&stored.subject)?,
-        };
-        let body = match override_body {
-            Some(value) => value,
-            None => normalize_send_body(&stored.body)?,
-        };
-
-        let preferred_from = w
-            .parks
-            .outbound_executor()
-            .filter(|executor| executor.is_comms())
-            .and_then(|executor| executor.resolve_sender(None));
-        let bot = draft_bot_for_message(&tx, at.message)?;
-        let bot_ref = bot
-            .as_ref()
-            .map(|(name, id)| (name.as_str(), id.as_deref()));
-        let account = gmail_integration::resolve_person_send_account(
-            &tx,
-            account_id.as_deref(),
-            stored.from.as_deref(),
-            bot_ref,
-            preferred_from.as_deref(),
-        )?;
-
-        let recipients_csv = recipients.join(", ");
-        let previous_state = current.state;
-        let sending_revision: i64 = tx
-            .query_row(
-                "UPDATE email_drafts
-                 SET recipients=?2,
-                     subject=?3,
-                     body=?4,
-                     state='sending',
-                     revision=revision+1
-                 WHERE message=?1 AND revision=?5 AND state IN ('suggested','reviewed')
-                 RETURNING revision",
-                params![at.message, recipients_csv, subject, body, source_revision],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(StoreError::from)?
-            .ok_or(CHANGED)?;
-        tx.commit().map_err(StoreError::from)?;
-        (
-            recipients,
-            subject,
-            body,
-            account,
-            previous_state,
-            source_revision,
-            sending_revision,
-        )
-    };
-
+    let claimed = claim_card(&w, &at, expected_revision, edits, PersonAction::Send)?;
     let send_ts = now();
     let rfc_message_id = format!(
         "<draft-{}-r{}-{}@outbound.swarmhub.invalid>",
-        at.message, source_revision, send_ts
+        at.message, claimed.source_revision, send_ts
     );
-    let email = Email {
-        sender: account.email.clone(),
-        to: recipients,
-        cc: Vec::new(),
-        bcc: Vec::new(),
-        subject,
-        in_reply_to: None,
-        thread_id: None,
-        body,
-    };
 
     // Run the Gmail HTTP POST and post-send SQLite state transition in a detached task
     // so client disconnect mid-request never loses durable 'sent'/'uncertain'/rollback state.
-    let task_w = w.clone();
     let handle: tokio::task::JoinHandle<Result<Suggestion, SendError>> = tokio::spawn(async move {
         let outcome = gmail_integration::send_person_email_with_api(
-            &task_w.history,
+            &w.history,
             &vault,
             &api,
-            &account,
-            &email,
+            &claimed.account,
+            &claimed.email,
             &rfc_message_id,
             send_ts,
         )
@@ -1157,8 +1426,7 @@ async fn send_location_with_api(
                 let sent_message_id = provider_id
                     .filter(|id| !id.is_empty())
                     .unwrap_or(rfc_message_id);
-                let recorded_ts = now();
-                let mut db = task_w.history.db()?;
+                let mut db = w.history.db()?;
                 let tx = db
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(StoreError::from)?;
@@ -1173,10 +1441,10 @@ async fn send_location_with_api(
                          WHERE message=?1 AND revision=?5 AND state='sending'",
                         params![
                             at.message,
-                            account.email,
-                            recorded_ts,
+                            claimed.account.email,
+                            now(),
                             sent_message_id,
-                            sending_revision
+                            claimed.claimed_revision
                         ],
                     )
                     .map_err(StoreError::from)?;
@@ -1184,51 +1452,106 @@ async fn send_location_with_api(
                     return Err(CHANGED.into());
                 }
                 let mut result = suggestion(&tx, &at)?;
-                populate_suggestion_context(&task_w, &tx, at.message, &mut result)?;
+                populate_suggestion_context(&w, &tx, at.message, &mut result)?;
                 tx.commit().map_err(StoreError::from)?;
                 Ok(result)
             }
             gmail_integration::PersonSendOutcome::DefiniteFailure(err_msg) => {
-                let mut db = task_w.history.db()?;
-                let tx = db
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(StoreError::from)?;
-                let _ = tx
-                    .execute(
-                        "UPDATE email_drafts
-                         SET state=?2,
-                             revision=revision+1
-                         WHERE message=?1 AND revision=?3 AND state='sending'",
-                        params![at.message, previous_state, sending_revision],
-                    )
-                    .map_err(StoreError::from)?;
-                tx.commit().map_err(StoreError::from)?;
+                release_card(&w, at.message, claimed.claimed_revision, &claimed.previous_state)?;
                 Err(ApiError::ConnectedFiles(err_msg).into())
             }
             gmail_integration::PersonSendOutcome::Uncertain(err_msg) => {
-                let mut db = task_w.history.db()?;
-                let tx = db
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(StoreError::from)?;
-                let _ = tx
-                    .execute(
-                        "UPDATE email_drafts
-                         SET state='uncertain',
-                             revision=revision+1
-                         WHERE message=?1 AND revision=?2 AND state='sending'",
-                        params![at.message, sending_revision],
-                    )
-                    .map_err(StoreError::from)?;
-                tx.commit().map_err(StoreError::from)?;
+                release_card(&w, at.message, claimed.claimed_revision, "uncertain")?;
                 Err(ApiError::ConnectedFiles(err_msg).into())
             }
         }
     });
 
     match handle.await {
-        Ok(Ok(result)) => Ok(result),
-        Ok(Err(err)) => Err(err),
+        Ok(result) => result,
         Err(_) => Err(ApiError::ConnectedFiles(UNCERTAIN_CONFLICT).into()),
+    }
+}
+
+/// Save as draft in Gmail: writes the card, with the person's edits, to the Drafts folder of the chosen account and
+/// settles it as `saved_draft`. After an error the card is open again: a second try can at worst add a second draft.
+async fn save_location_with_api(
+    w: Workspace,
+    at: Location,
+    expected_revision: Option<i64>,
+    edits: CardEdits,
+    api: Arc<GmailApi>,
+) -> Result<Suggestion, SendError> {
+    let vault = w
+        .vault
+        .as_ref()
+        .ok_or(ApiError::Conflict(
+            "SwarmHub Vault must be configured to save Gmail drafts.",
+        ))?
+        .clone();
+    let claimed = claim_card(&w, &at, expected_revision, edits, PersonAction::SaveDraft)?;
+    let saved_ts = now();
+    let rfc_message_id = format!(
+        "<draft-{}-r{}-{}@outbound.swarmhub.invalid>",
+        at.message, claimed.source_revision, saved_ts
+    );
+
+    // Detached like a send: when the app goes away in between, the card still settles.
+    let handle: tokio::task::JoinHandle<Result<Suggestion, SendError>> = tokio::spawn(async move {
+        let created = match gmail_integration::save_person_draft_with_api(
+            &w.history,
+            &vault,
+            &api,
+            &claimed.account,
+            &claimed.email,
+            &rfc_message_id,
+            saved_ts,
+        )
+        .await
+        {
+            Ok(created) => created,
+            Err(message) => {
+                release_card(&w, at.message, claimed.claimed_revision, &claimed.previous_state)?;
+                return Err(SendError::Upstream(message));
+            }
+        };
+        let mut db = w.history.db()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        let updated = tx
+            .execute(
+                "UPDATE email_drafts
+                 SET state='saved_draft',
+                     revision=revision+1,
+                     saving_since_ms=NULL,
+                     saved_account=?2,
+                     saved_at_ms=?3,
+                     gmail_draft_id=?4
+                 WHERE message=?1 AND revision=?5 AND state='saving'",
+                params![
+                    at.message,
+                    claimed.account.email,
+                    now(),
+                    created.draft_id,
+                    claimed.claimed_revision
+                ],
+            )
+            .map_err(StoreError::from)?;
+        if updated != 1 {
+            return Err(CHANGED.into());
+        }
+        let mut result = suggestion(&tx, &at)?;
+        populate_suggestion_context(&w, &tx, at.message, &mut result)?;
+        tx.commit().map_err(StoreError::from)?;
+        Ok(result)
+    });
+
+    match handle.await {
+        Ok(result) => result,
+        Err(_) => Err(SendError::Upstream(
+            "Could not confirm the Gmail draft. Check Gmail Drafts before saving again.".to_owned(),
+        )),
     }
 }
 
@@ -1279,7 +1602,8 @@ pub(crate) fn list_pending_drafts(
     let mut stmt = db
         .prepare(
             "SELECT d.message, l.agent, j.core_id, j.address, j.created_ms,
-                    d.state, d.revision, j.at_ms, d.recipients, d.subject, d.body, d.requested_from
+                    d.state, d.revision, j.at_ms, d.recipients, d.subject, d.body, d.requested_from,
+                    d.cc, d.bcc, d.in_reply_to, d.thread_id
              FROM email_drafts d
              JOIN journal j ON j.id = d.message
              JOIN journal l ON l.launch_key = d.launch
@@ -1314,6 +1638,10 @@ pub(crate) fn list_pending_drafts(
         let subject: Option<String> = row.get(9).map_err(StoreError::from)?;
         let body: Option<String> = row.get(10).map_err(StoreError::from)?;
         let requested_from: Option<String> = row.get(11).map_err(StoreError::from)?;
+        let cc: Option<String> = row.get(12).map_err(StoreError::from)?;
+        let bcc: Option<String> = row.get(13).map_err(StoreError::from)?;
+        let in_reply_to: Option<String> = row.get(14).map_err(StoreError::from)?;
+        let thread_id: Option<String> = row.get(15).map_err(StoreError::from)?;
 
         let (gmail_accounts, preferred) = gmail_integration::list_sendable_accounts_for_draft(
             db,
@@ -1348,6 +1676,10 @@ pub(crate) fn list_pending_drafts(
             preferred_from,
             preferred_account_id,
             to,
+            cc: stored_copies(cc.as_deref()),
+            bcc: stored_copies(bcc.as_deref()),
+            in_reply_to,
+            thread_id,
             subject,
             body_preview: body_preview(&body),
             body,
@@ -1371,6 +1703,7 @@ async fn pending(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let db = w.history.db()?;
+    release_stale_saves(&db, now())?;
     let drafts = list_pending_drafts(&db, bot_filter, query.max_age_hours, now())?;
     Ok(Json(PendingResponse { drafts }))
 }
@@ -1442,16 +1775,14 @@ mod tests {
         }
     }
 
-    async fn start_workspace_server_with_policy(
+    fn test_workspace(
         root: &std::path::Path,
         history: History,
         vault: Option<Vault>,
-        api: GmailApi,
         fleet_policy: Option<crate::fleet_policy::Authority>,
-    ) -> TestServer {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let workspace = Workspace {
+        port: u16,
+    ) -> Workspace {
+        Workspace {
             core: Core(root.join("core.sock")),
             history,
             worker_core: None,
@@ -1468,7 +1799,19 @@ mod tests {
             browser_boxes: Default::default(),
             port,
             token: TEST_TOKEN.to_owned(),
-        };
+        }
+    }
+
+    async fn start_workspace_server_with_policy(
+        root: &std::path::Path,
+        history: History,
+        vault: Option<Vault>,
+        api: GmailApi,
+        fleet_policy: Option<crate::fleet_policy::Authority>,
+    ) -> TestServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let workspace = test_workspace(root, history, vault, fleet_policy, port);
         let app = routes_with_gmail_api(api)
             .layer(middleware::from_fn_with_state(
                 workspace.clone(),
@@ -3250,5 +3593,486 @@ mod tests {
             .unwrap();
         assert_eq!(state, "dismissed");
         assert!(req_from_after.is_none());
+    }
+
+    /// Records every write that reaches Gmail as `{"to": "drafts" | "send", "body": …}`. `status` is the answer to a
+    /// new draft. The thread `thread-9` holds one message.
+    async fn start_mock_gmail_drafts(
+        status: StatusCode,
+    ) -> (GmailApi, Arc<StdMutex<Vec<Value>>>, JoinHandle<()>) {
+        let (mut api, _, unused) = start_mock_gmail().await;
+        unused.abort();
+        let writes: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let (drafts, sends) = (writes.clone(), writes.clone());
+        let app = Router::new()
+            .route(
+                "/gmail/v1/users/me/drafts",
+                axum_post(move |Json(body): Json<Value>| {
+                    let drafts = drafts.clone();
+                    async move {
+                        let thread = body["message"]["threadId"].clone();
+                        drafts.lock().unwrap().push(json!({ "to": "drafts", "body": body }));
+                        (
+                            status,
+                            Json(json!({ "id": "r-77", "message": { "id": "m-77", "threadId": thread } })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/gmail/v1/users/me/messages/send",
+                axum_post(move |Json(body): Json<Value>| {
+                    let sends = sends.clone();
+                    async move {
+                        sends.lock().unwrap().push(json!({ "to": "send", "body": body }));
+                        Json(json!({ "id": "sent-1", "threadId": "thread-9" }))
+                    }
+                }),
+            )
+            .route(
+                "/gmail/v1/users/me/threads/{id}",
+                axum::routing::get(|| async {
+                    Json(json!({
+                        "id": "thread-9",
+                        "messages": [{
+                            "id": "m-1",
+                            "threadId": "thread-9",
+                            "payload": { "headers": [
+                                { "name": "Message-ID", "value": "<last@example.com>" },
+                                { "name": "Subject", "value": "Lease terms" }
+                            ] }
+                        }]
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        api.api_base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (api, writes, task)
+    }
+
+    fn set_scopes(history: &History, account: &str, scopes: &str) {
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE gmail_accounts SET scopes=?2 WHERE id=?1", params![account, scopes])
+            .unwrap();
+    }
+
+    fn grant(history: &History, account: &str, bot: &str, access: &str) {
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO gmail_bot_grants (account_id, bot_name, access, updated_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![account, bot, access, now()],
+            )
+            .unwrap();
+    }
+
+    fn only_card(history: &History) -> i64 {
+        history
+            .db()
+            .unwrap()
+            .query_row("SELECT message FROM email_drafts", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// The headers of the email in a recorded Gmail write.
+    fn headers_of(write: &Value) -> String {
+        let message = if write["to"] == "drafts" { &write["body"]["message"] } else { &write["body"] };
+        let eml = gmail_integration::decode_gmail_base64(message["raw"].as_str().unwrap()).unwrap();
+        eml.split("\r\n\r\n").next().unwrap().to_owned()
+    }
+
+    const REPLY: &str = r#"{"to":"ana@example.com","subject":"Re: Lease terms","body":"Hi Ana","account":"ops@example.com",
+        "cc":"cc@example.com","bcc":"bcc@example.com","thread_id":"thread-9","in_reply_to":"<last@example.com>"}"#;
+
+    /// Save as draft in Gmail writes the edited reply into its thread, once, and the card leaves the Inbox.
+    #[tokio::test]
+    async fn save_draft_writes_the_edited_reply_to_gmail_and_settles_the_card() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        seed_gmail_account(&history, &vault, "acc", "ops@example.com", "Ops", true, true);
+        grant(&history, "acc", "Alpha", "draft_only");
+        {
+            let mut db = history.db().unwrap();
+            seed_bot_launch(&db, "bot-alpha", "Alpha", "alpha-agent", "launch-a", "t1", 101, None);
+            assert!(publish_for_launch(&mut db, "launch-a", REPLY).unwrap());
+            // The same email again keeps the one card.
+            assert!(!publish_for_launch(&mut db, "launch-a", REPLY).unwrap());
+        }
+        let message = only_card(&history);
+        let (api, writes, mock) = start_mock_gmail_drafts(StatusCode::OK).await;
+        let server = start_workspace_server(temp.path(), history.clone(), Some(vault), api).await;
+        let path = format!("/api/history/local/t1/101/email-drafts/{message}");
+
+        let (status, pending) = server.get_auth("/api/email-drafts/pending").await;
+        assert_eq!(status, StatusCode::OK);
+        let card = &pending["drafts"][0];
+        assert_eq!(card["cc"], json!(["cc@example.com"]));
+        assert_eq!(card["bcc"], json!(["bcc@example.com"]));
+        assert_eq!(card["thread_id"], "thread-9");
+        assert_eq!(card["gmail_accounts"][0]["can_send"], true);
+        assert_eq!(card["gmail_accounts"][0]["can_draft"], true);
+
+        let (status, saved) = server
+            .post_json(
+                &format!("{path}/save-draft"),
+                &server.origin,
+                Some(TEST_TOKEN),
+                &json!({
+                    "revision": 1,
+                    "account_id": "acc",
+                    "to": ["edited@example.com"],
+                    "subject": "Re: Lease terms",
+                    "body": "Edited body",
+                    "cc": ["cc@example.com"],
+                    "bcc": ["bcc@example.com"]
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "body: {saved}");
+        assert_eq!(saved["state"], "saved_draft");
+        assert_eq!(saved["revision"], 3);
+        assert_eq!(saved["saved_account"], "ops@example.com");
+        assert_eq!(saved["gmail_draft_id"], "r-77");
+        assert!(saved["saved_at_ms"].is_i64());
+        assert_eq!(saved["draft"]["to"], "edited@example.com");
+        assert_eq!(saved["draft"]["body"], "Edited body");
+        assert!(saved.get("sent_at_ms").is_none());
+        {
+            let writes = writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0]["to"], "drafts");
+            assert_eq!(writes[0]["body"]["message"]["threadId"], "thread-9");
+            let headers = headers_of(&writes[0]);
+            for line in [
+                "From: ops@example.com",
+                "To: edited@example.com",
+                "Cc: cc@example.com",
+                "Bcc: bcc@example.com",
+                "In-Reply-To: <last@example.com>",
+                "References: <last@example.com>",
+            ] {
+                assert!(headers.lines().any(|have| have == line), "{line} in {headers}");
+            }
+        }
+
+        let (_, pending) = server.get_auth("/api/email-drafts/pending").await;
+        assert_eq!(pending["drafts"], json!([]));
+        for action in ["save-draft", "send", "dismiss"] {
+            let (status, refused) = server
+                .post_json(
+                    &format!("{path}/{action}"),
+                    &server.origin,
+                    Some(TEST_TOKEN),
+                    &json!({ "revision": 3 }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{action}");
+            assert_eq!(refused["error"], SAVED_CONFLICT, "{action}");
+        }
+        assert_eq!(writes.lock().unwrap().len(), 1);
+        mock.abort();
+    }
+
+    /// Send keeps the thread and the copies too, but only when the app showed the copies to the person.
+    #[tokio::test]
+    async fn send_keeps_the_thread_and_refuses_copies_the_app_did_not_show() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        seed_gmail_account(&history, &vault, "acc", "ops@example.com", "Ops", true, true);
+        seed_gmail_account(&history, &vault, "other", "two@example.com", "Two", true, true);
+        grant(&history, "acc", "Alpha", "draft_only");
+        {
+            let mut db = history.db().unwrap();
+            seed_bot_launch(&db, "bot-alpha", "Alpha", "alpha-agent", "launch-a", "t1", 101, None);
+            assert!(publish_for_launch(&mut db, "launch-a", REPLY).unwrap());
+        }
+        let message = only_card(&history);
+        let (api, writes, mock) = start_mock_gmail_drafts(StatusCode::OK).await;
+        let server = start_workspace_server(temp.path(), history.clone(), Some(vault), api).await;
+        let send = format!("/api/history/local/t1/101/email-drafts/{message}/send");
+        let shown = json!({
+            "revision": 1, "account_id": "other", "cc": ["cc@example.com"], "bcc": ["bcc@example.com"]
+        });
+        for (request, reason) in [
+            (json!({ "revision": 1 }), "Cc or Bcc"),
+            (json!({ "revision": 1, "cc": ["cc@example.com"] }), "changed"),
+        ] {
+            let (status, refused) = server
+                .post_json(&send, &server.origin, Some(TEST_TOKEN), &request)
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(refused["error"].as_str().unwrap().contains(reason), "{refused}");
+        }
+        assert!(writes.lock().unwrap().is_empty());
+
+        let (status, sent) = server.post_json(&send, &server.origin, Some(TEST_TOKEN), &shown).await;
+        assert_eq!(status, StatusCode::OK, "body: {sent}");
+        assert_eq!(sent["state"], "sent");
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes[0]["to"], "send");
+        // The thread is in the mailbox the bot named, not in the one the person chose.
+        assert!(writes[0]["body"].get("threadId").is_none());
+        assert!(headers_of(&writes[0]).contains("In-Reply-To: <last@example.com>"));
+        mock.abort();
+    }
+
+    /// Each button follows the permission it needs, and the refusal says what to do.
+    #[tokio::test]
+    async fn save_and_send_follow_the_permissions_of_the_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        seed_gmail_account(&history, &vault, "acc", "ops@example.com", "Ops", true, true);
+        let message = {
+            let db = history.db().unwrap();
+            seed_bot_launch(&db, "bot-alpha", "Alpha", "alpha-agent", "launch-a", "t1", 101, None);
+            // No recipient yet: a draft may lack it, a sent email may not.
+            seed_draft(&db, "launch-a", "t1", 101, "alpha-agent", "", "", "Body", "suggested", 1)
+        };
+        let (api, writes, mock) = start_mock_gmail_drafts(StatusCode::OK).await;
+        let server = start_workspace_server(temp.path(), history.clone(), Some(vault), api).await;
+        let path = format!("/api/history/local/t1/101/email-drafts/{message}");
+        let ready = json!({ "revision": 1, "to": ["ana@example.com"], "subject": "Hi" });
+
+        // Connected before drafts were allowed: send only.
+        set_scopes(&history, "acc", &gmail_oauth::scope_string_for(true, false));
+        let (_, card) = server.get_auth(&path).await;
+        assert_eq!(card["gmail_accounts"][0]["can_send"], true);
+        assert_eq!(card["gmail_accounts"][0]["can_draft"], false);
+        for request in [json!({ "revision": 1 }), json!({ "revision": 1, "account_id": "acc" })] {
+            let (status, refused) = server
+                .post_json(&format!("{path}/save-draft"), &server.origin, Some(TEST_TOKEN), &request)
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(refused["error"].as_str().unwrap().contains("draft"), "{refused}");
+        }
+
+        // Drafts only: the card still offers the account, and Send says why it cannot.
+        set_scopes(&history, "acc", &gmail_oauth::scope_string_for(false, true));
+        let (_, card) = server.get_auth(&path).await;
+        assert_eq!(card["preferred_account_id"], Value::Null);
+        assert_eq!(card["gmail_accounts"][0]["can_send"], false);
+        assert_eq!(card["gmail_accounts"][0]["can_draft"], true);
+        let mut chosen = ready.clone();
+        chosen["account_id"] = json!("acc");
+        let (status, refused) = server
+            .post_json(&format!("{path}/send"), &server.origin, Some(TEST_TOKEN), &chosen)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(refused["error"].as_str().unwrap().contains("save drafts but not send"), "{refused}");
+        let (status, saved) = server
+            .post_json(
+                &format!("{path}/save-draft"),
+                &server.origin,
+                Some(TEST_TOKEN),
+                &json!({ "revision": 1 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "body: {saved}");
+        assert_eq!(saved["state"], "saved_draft");
+        assert_eq!(writes.lock().unwrap().len(), 1);
+        mock.abort();
+    }
+
+    /// A save that Gmail refuses keeps the edits and opens the card again. One that never ended does so later.
+    #[tokio::test]
+    async fn a_failed_or_interrupted_save_opens_the_card_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        seed_gmail_account(&history, &vault, "acc", "ops@example.com", "Ops", true, true);
+        let message = {
+            let db = history.db().unwrap();
+            seed_bot_launch(&db, "bot-alpha", "Alpha", "alpha-agent", "launch-a", "t1", 101, None);
+            seed_draft(&db, "launch-a", "t1", 101, "alpha-agent", "a@example.com", "S", "B", "suggested", 1)
+        };
+        let (api, _writes, mock) = start_mock_gmail_drafts(StatusCode::FORBIDDEN).await;
+        let server = start_workspace_server(temp.path(), history.clone(), Some(vault), api).await;
+        let path = format!("/api/history/local/t1/101/email-drafts/{message}");
+        let (status, refused) = server
+            .post_json(
+                &format!("{path}/save-draft"),
+                &server.origin,
+                Some(TEST_TOKEN),
+                &json!({ "revision": 1, "body": "Edited" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(refused["error"].as_str().unwrap().contains("403"), "{refused}");
+        let (_, card) = server.get_auth(&path).await;
+        assert_eq!(card["state"], "suggested");
+        assert_eq!(card["draft"]["body"], "Edited");
+        assert_eq!(card["revision"], 3);
+
+        let hold = |since: i64| {
+            history
+                .db()
+                .unwrap()
+                .execute(
+                    "UPDATE email_drafts SET state='saving',saving_since_ms=?2 WHERE message=?1",
+                    params![message, since],
+                )
+                .unwrap();
+        };
+        hold(now());
+        let (_, pending) = server.get_auth("/api/email-drafts/pending").await;
+        assert_eq!(pending["drafts"], json!([]));
+        let (status, busy) = server
+            .post_json(&format!("{path}/send"), &server.origin, Some(TEST_TOKEN), &json!({ "revision": 3 }))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(busy["error"], SAVING_CONFLICT);
+        hold(now() - SAVE_STALE_MS - 1);
+        let (_, pending) = server.get_auth("/api/email-drafts/pending").await;
+        assert_eq!(pending["drafts"][0]["state"], "suggested");
+        assert_eq!(pending["drafts"][0]["revision"], 4);
+        mock.abort();
+    }
+
+    /// The `gmail_draft` tool makes the same card as `propose-email` and writes nothing to Gmail. A bot that can read
+    /// the thread gets its subject and Message-ID filled in.
+    #[tokio::test]
+    async fn gmail_draft_tool_makes_the_same_card_and_leaves_gmail_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let vault = Vault::fixture();
+        seed_gmail_account(&history, &vault, "acc", "ops@example.com", "Ops", true, true);
+        grant(&history, "acc", "Alpha", "read_draft");
+        seed_bot_launch(
+            &history.db().unwrap(), "bot-alpha", "Alpha", "alpha-agent", "launch-a", "t1", 101, None,
+        );
+        let (api, writes, mock) = start_mock_gmail_drafts(StatusCode::OK).await;
+        let workspace = test_workspace(temp.path(), history.clone(), Some(vault), None, 0);
+        let draft = |args: Value| {
+            let (workspace, api) = (&workspace, &api);
+            async move {
+                let ask = gmail_integration::parse_mcp_call("gmail_draft", &args).unwrap().unwrap();
+                let answer = gmail_integration::answer_with_api(
+                    workspace, Ok("local".to_owned()), "launch-a", ask, api,
+                )
+                .await?;
+                Ok::<Value, String>(serde_json::from_str(&answer).unwrap())
+            }
+        };
+
+        let reply = draft(json!({
+            "to": "ana@example.com", "body": "Hi Ana", "cc": "cc@example.com", "bcc": "bcc@example.com",
+            "thread_id": "thread-9", "account": "Ops"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(reply["proposed"], true);
+        assert_eq!(reply["saved_in_gmail"], false);
+        assert_eq!(reply["sent"], false);
+        assert_eq!(reply["subject"], "Re: Lease terms");
+        assert_eq!(reply["account"], "ops@example.com");
+        // `propose-email` with the same reply finds that card.
+        assert!(!publish_for_launch(&mut history.db().unwrap(), "launch-a", REPLY).unwrap());
+        {
+            let db = history.db().unwrap();
+            let cards = list_pending_drafts(&db, None, None, now()).unwrap();
+            assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0].message, reply["card_id"].as_i64().unwrap());
+            assert_eq!(cards[0].in_reply_to.as_deref(), Some("<last@example.com>"));
+            assert_eq!(cards[0].from.as_deref(), Some("ops@example.com"));
+        }
+
+        let fresh = draft(json!({ "to": "ana@example.com", "subject": "New", "body": "Hi" })).await.unwrap();
+        assert_eq!(fresh["account"], Value::Null);
+        let error = draft(json!({ "to": "ana@example.com", "body": "No subject" })).await.unwrap_err();
+        assert!(error.contains("subject"), "{error}");
+        let error = draft(json!({
+            "to": "ana@example.com", "subject": "S", "body": "B", "account": "someone@else.com"
+        }))
+        .await
+        .unwrap_err();
+        assert!(error.contains("denied"), "{error}");
+        assert!(writes.lock().unwrap().is_empty());
+        mock.abort();
+    }
+
+    #[test]
+    fn a_reply_proposal_needs_its_headers_and_its_mailbox() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = History::open_at(&temp.path().join("workspace")).unwrap();
+        let mut db = history.db().unwrap();
+        seed_bot_launch(&db, "bot-alpha", "Alpha", "alpha-agent", "launch-a", "t1", 101, None);
+        for (extra, reason) in [
+            (r#""thread_id":"thread-9","from":"ops@example.com""#, "in_reply_to"),
+            (r#""thread_id":"thread-9","in_reply_to":"<a@b.com>""#, "account"),
+            (r#""thread_id":"../x","in_reply_to":"<a@b.com>""#, "reply IDs"),
+            (r#""in_reply_to":"<a@b.com>\r\nBcc: x@example.com""#, "reply IDs"),
+            (r#""bcc":"Ana <ana@example.com>""#, "addresses"),
+            (r#""unknown":1"#, "Use JSON"),
+        ] {
+            let input = format!(r#"{{"to":"a@example.com","subject":"S","body":"B",{extra}}}"#);
+            let error = publish_for_launch(&mut db, "launch-a", &input).unwrap_err();
+            assert!(error.contains(reason), "{extra}: {error}");
+        }
+    }
+
+    /// Version 181 keeps every card, and a replay keeps the columns it added.
+    #[test]
+    fn migration_181_keeps_cards_and_can_be_replayed() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        history::migrate(&db, None).unwrap();
+        // Back to the columns of version 180.
+        for column in [
+            "cc", "bcc", "in_reply_to", "thread_id", "saving_since_ms", "saved_account", "saved_at_ms", "gmail_draft_id",
+        ] {
+            db.execute_batch(&format!("ALTER TABLE email_drafts DROP COLUMN {column};")).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms, launch_key)
+                 VALUES (1, 'local', 't1', 100, 'bot', 'task', 'sent', 'launch', 100, 'L1');
+             INSERT INTO journal (id, reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+                 VALUES (2, 'L1', 'local', 't1', 100, 'bot', 'reply', 'received', 'draft', 'Email draft', 101);
+             INSERT INTO email_drafts (message, launch, recipients, subject, body, fingerprint, state, sent_account, requested_from)
+                 VALUES (2, 'L1', 'a@example.com', 'S', 'B', x'01', 'sent', 'ops@example.com', 'ops@example.com');
+             INSERT INTO outbound_drafts (id, owner, project, legacy_message)
+                 VALUES ('00000000000000000000000000000001', 'bot', 'proj', 2);
+             PRAGMA user_version = 180;",
+        )
+        .unwrap();
+        history::migrate(&db, None).unwrap();
+        let kept: (String, String, String) = db
+            .query_row(
+                "SELECT state, sent_account, requested_from FROM email_drafts WHERE message = 2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, ("sent".into(), "ops@example.com".into(), "ops@example.com".into()));
+        let broken = db
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(broken, 0);
+
+        db.execute_batch(
+            "UPDATE email_drafts SET state='saved_draft', gmail_draft_id='r-1', cc='cc@example.com';
+             PRAGMA user_version = 180;",
+        )
+        .unwrap();
+        history::migrate(&db, None).unwrap();
+        let saved: (String, String, String) = db
+            .query_row(
+                "SELECT state, gmail_draft_id, cc FROM email_drafts WHERE message = 2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(saved, ("saved_draft".into(), "r-1".into(), "cc@example.com".into()));
     }
 }

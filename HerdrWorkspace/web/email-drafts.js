@@ -25,13 +25,15 @@
       <input id="email-draft-thread" hidden maxlength="128" autocomplete="off">
       <label for="email-draft-body">Message</label>
       <textarea id="email-draft-body" rows="8" maxlength="24576" required spellcheck="true"></textarea>
-      <p id="email-draft-download-help" class="subtle">Download saves your edits and creates a plain-text draft file. SwarmHub doesn’t send email.</p>
+      <p id="email-draft-copies" class="subtle" hidden></p>
+      <p id="email-draft-gmail-help" class="subtle" hidden></p>
+      <p id="email-draft-download-help" class="subtle">Download saves your edits and creates a plain-text draft file. It doesn’t send email.</p>
       <p id="email-draft-stage-help" class="subtle" hidden>Stage a revision for signed approval or download a draft for manual delivery. Sending is disabled.</p>
       <p id="email-draft-receipt" role="status" hidden></p>
       <ul id="email-draft-inflight" hidden></ul>
       <p id="email-draft-error" class="error" role="alert" hidden></p>
       <button type="button" id="email-draft-dismiss">Dismiss draft</button>
-      <div class="dialog-actions"><button type="button" id="email-draft-cancel">Close</button><button type="button" id="email-draft-preview" hidden>Open approval preview</button><button type="button" id="email-draft-stage" hidden>Stage for approval</button><button type="submit" id="email-draft-download" class="primary">Download .eml draft</button></div>
+      <div class="dialog-actions"><button type="button" id="email-draft-cancel">Close</button><button type="button" id="email-draft-preview" hidden>Open approval preview</button><button type="button" id="email-draft-stage" hidden>Stage for approval</button><button type="submit" id="email-draft-download">Download .eml draft</button><button type="button" id="email-draft-save" hidden>Save as draft in Gmail</button><button type="button" id="email-draft-send" class="primary" hidden>Send</button></div>
     </form>`;
   document.body.append(dialog);
 
@@ -59,6 +61,33 @@
       if (match?.email) return match.email;
     }
     return result.preferred_from || result.draft?.from || result.verified_from || accounts[0]?.email || "";
+  }
+
+  // Which Gmail buttons the card can use. Servers from before drafts list only accounts that can send.
+  function gmailActions(result) {
+    const accounts = Array.isArray(result.gmail_accounts) ? result.gmail_accounts : [];
+    const from = preferredFrom(result);
+    const account = accounts.find((acc) => acc.email === from) || (accounts.length === 1 ? accounts[0] : null);
+    if (!account || result.staged || !["suggested", "reviewed"].includes(result.state)) {
+      return {account: null, save: false, send: false, help: ""};
+    }
+    const save = account.can_draft === true;
+    const send = account.can_send !== false;
+    const help = save && send ? `Save or send as ${account.email}.`
+      : send ? "Reconnect Gmail in Integrations to save drafts."
+        : `${account.email} can save drafts but not send. Reconnect it with send permission.`;
+    return {account, save, send, help};
+  }
+
+  function settledText(result) {
+    switch (result.state) {
+      case "saved_draft": return `Saved in Gmail${result.saved_account ? " Drafts of " + result.saved_account : ""}.`;
+      case "sent": return `Sent${result.sent_account ? " via " + result.sent_account : ""}.`;
+      case "saving": return "Saving in Gmail…";
+      case "sending": return "Sending via Gmail…";
+      case "uncertain": return "Delivery could not be confirmed. Check Gmail Sent before resending.";
+      default: return "";
+    }
   }
 
   function showStageControls(enabled, comms = false, hasFrom = false) {
@@ -140,6 +169,9 @@
     current = null;
     showStageControls(false);
     show("email-draft-receipt", "");
+    show("email-draft-copies", "");
+    show("email-draft-gmail-help", "");
+    $("email-draft-save").hidden = $("email-draft-send").hidden = true;
     for (const field of fields) field.value = "";
     $("email-draft-inflight").replaceChildren();
     $("email-draft-inflight").hidden = true;
@@ -153,6 +185,7 @@
   function label(button, state) {
     button.disabled = state === "dismissed";
     button.textContent = state === "dismissed" ? "Email draft dismissed"
+      : state === "saved_draft" ? "Email saved in Gmail" : state === "sent" ? "Email sent"
       : state === "reviewed" ? "Open email draft" : "Review email draft";
   }
 
@@ -187,6 +220,17 @@
         return;
       }
       current = {path, revision: result.revision, staged: result.staged, canStage: result.can_stage === true, visible};
+      if (settledText(result)) {
+        current = null;
+        $("email-draft-heading").textContent = "Email draft";
+        show("email-draft-status", settledText(result));
+        mark(path, result.state);
+        return;
+      }
+      const gmail = gmailActions(result);
+      current.gmail = gmail;
+      current.cc = result.draft.cc || "";
+      current.bcc = result.draft.bcc || "";
       const defaultFrom = preferredFrom(result);
       showStageControls(current.canStage, result.comms, Boolean(defaultFrom));
       sender.value = defaultFrom;
@@ -195,6 +239,12 @@
       subject.value = result.draft.subject;
       body.value = result.draft.body;
       show("email-draft-status", "");
+      $("email-draft-save").hidden = $("email-draft-send").hidden = !gmail.account;
+      $("email-draft-save").disabled = !gmail.save;
+      $("email-draft-send").disabled = !gmail.send;
+      show("email-draft-gmail-help", gmail.help);
+      show("email-draft-copies", [current.cc && "Cc: " + current.cc, current.bcc && "Bcc: " + current.bcc,
+        result.draft.thread_id && "Reply in its Gmail thread"].filter(Boolean).join(" · "));
       if (current.staged) showStage(current.staged);
       form.hidden = false;
       to.focus();
@@ -215,6 +265,8 @@
     for (const field of fields) field.disabled = active;
     for (const id of ["email-draft-close", "email-draft-cancel", "email-draft-dismiss",
       "email-draft-download", "email-draft-stage", "email-draft-preview"]) $(id).disabled = active;
+    $("email-draft-save").disabled = active || !current?.gmail?.save;
+    $("email-draft-send").disabled = active || !current?.gmail?.send;
   }
 
   function close() { if (!saving) dialog.close(); }
@@ -313,6 +365,44 @@
     }
   });
 
+  async function finishInGmail(action) {
+    const target = current;
+    if (!target?.visible() || saving || !target.gmail?.account) return;
+    const addresses = (text) => text.split(",").map((value) => value.trim()).filter(Boolean);
+    const request = {revision: target.revision, account_id: target.gmail.account.id,
+      to: addresses(to.value), subject: subject.value, body: body.value};
+    if (target.cc || target.bcc) Object.assign(request, {cc: addresses(target.cc), bcc: addresses(target.bcc)});
+    busy(true);
+    show("email-draft-status", action === "send" ? "Sending via Gmail…" : "Saving in Gmail…");
+    show("email-draft-error", "");
+    try {
+      const result = await api(target.path + "/" + action, request);
+      mark(target.path, result.state);
+      if (!target.visible()) return;
+      clear();
+      show("email-draft-status", settledText(result));
+    } catch (error) {
+      if (!target.visible()) return;
+      // The server may have kept the edits under a new revision, or lost track of a send.
+      const latest = await api(target.path).catch(() => null);
+      if (!target.visible()) return;
+      show("email-draft-status", "");
+      if (latest && settledText(latest)) {
+        mark(target.path, latest.state);
+        clear();
+        show("email-draft-status", settledText(latest));
+      } else if (latest) {
+        target.revision = latest.revision;
+      }
+      show("email-draft-error", error.message);
+    } finally {
+      busy(false);
+      if (target.visible() && form.hidden) $("email-draft-close").focus();
+    }
+  }
+  $("email-draft-save").addEventListener("click", () => finishInGmail("save-draft"));
+  $("email-draft-send").addEventListener("click", () => finishInGmail("send"));
+
   $("email-draft-dismiss").addEventListener("click", async () => {
     const target = current;
     if (!target?.visible() || saving) return;
@@ -332,5 +422,5 @@
     }
   });
 
-  window.workspaceEmailDrafts = { label, lockIfNeeded, open, preferredFrom };
+  window.workspaceEmailDrafts = { label, lockIfNeeded, open, preferredFrom, gmailActions };
 })();

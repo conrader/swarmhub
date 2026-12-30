@@ -2225,6 +2225,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-whatsapp-media.sql"),
         include_str!("migrate-vault-cards.sql"),
         include_str!("migrate-whatsapp-bot-accounts.sql"),
+        include_str!("migrate-email-drafts-saved.sql"),
     ]
 }
 
@@ -2443,6 +2444,18 @@ pub(crate) fn migrate(
             if has_recent_hops {
                 // The column, pair ledger and backfill were committed together.
                 db.pragma_update(None, "user_version", 142)?;
+            } else {
+                db.execute_batch(script)?;
+            }
+        } else if target == 181 {
+            // It rebuilds the table, so a replay would lose the columns it added.
+            let has_gmail_draft: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('email_drafts') WHERE name = 'gmail_draft_id')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_gmail_draft {
+                db.pragma_update(None, "user_version", target)?;
             } else {
                 db.execute_batch(script)?;
             }
