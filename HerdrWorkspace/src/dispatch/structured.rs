@@ -6449,7 +6449,7 @@ mod tests {
     }
 
     /// Hands an ACP provider the first message and has it say `text`. Returns the id of the prompt, which is still open.
-    async fn start_acp(
+    async fn start_acp_prompt(
         d: &Direct<'_>,
         a: &Terminal,
         frames: &mut Receiver<Value>,
@@ -6487,7 +6487,7 @@ mod tests {
             assert_eq!(d.held_by(a).unwrap(), None);
             assert!(!d.settle(a, "task:999").await.unwrap(), "there is nothing left to free");
 
-            let id = start_acp(&d, a, &mut frames, &replies, "Working on it.").await;
+            let id = start_acp_prompt(&d, a, &mut frames, &replies, "Working on it.").await;
             let (logical, _) = d.held_by(a).unwrap().unwrap();
             assert!(!d.settle(a, &logical).await.unwrap());
             assert!(d.busy(a).unwrap(), "a turn that runs is never freed");
@@ -6507,7 +6507,7 @@ mod tests {
     #[tokio::test]
     async fn an_acp_turn_whose_reply_the_transcript_already_gave_frees_the_session() {
         with_writer(Protocol::Acp, async |d, a, mut frames, replies| {
-            let id = start_acp(&d, a, &mut frames, &replies, "The build is green.").await;
+            let id = start_acp_prompt(&d, a, &mut frames, &replies, "The build is green.").await;
             let task = d.task.unwrap();
             d.history.set_active_task(&d.key, task, false).unwrap();
             {
