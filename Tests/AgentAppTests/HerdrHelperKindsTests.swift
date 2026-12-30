@@ -96,6 +96,21 @@ private func sentBody(_ request: URLRequest) -> [String: Any] {
     #expect(matrix[coding].map(\.model) == ["opus", "astra", "neon-high"] && matrix.tiers(of: coding) == [1, 1, 2], "the tier belongs to the place")
 }
 
+@Test func helperKindsKeepAnOptionalAccountAndNoListDependsOnIt() throws {
+    let json = matrixJSON.replacingOccurrences(of: #""note":"No flat-rate plan"}},"#, with: #"""
+        "note":"No flat-rate plan"},
+          "neon-high-bkk":{"template":"swarmhub-agy-4a8dc985a444","model":"gemini-4-neon-high","weight":4,"enabled":true,"optional":true}},
+        """#)
+    var matrix = try decoded(HerdrHelperMatrix.self, json)
+    #expect(matrix.models["neon-high-bkk"]?.optional == true && matrix.models["opus"]?.optional == nil)
+    var original = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+    original["owner_enabled"] = nil
+    #expect(NSDictionary(dictionary: matrix.body) == NSDictionary(dictionary: original), "the server gets the field back")
+    #expect(matrix.title(of: "neon-high-bkk") != matrix.title(of: "neon-high") && matrix.title(of: "neon-high-bkk").contains("neon-high-bkk"), "the same model of two accounts")
+    matrix[.init(kind: "later_kind")] = ["neon-high-bkk"]
+    #expect(matrix.problem == "Turn on at least one model for later_kind.")
+}
+
 @Test func helperKindsShowEachModelsQuota() throws {
     let settings = try decoded(HerdrHelperKindSettings.self, settingsJSON)
     #expect(settings.pool(of: "opus")?.summary == "Near its limit: 86% of the week used, 12% of 5 hours used")

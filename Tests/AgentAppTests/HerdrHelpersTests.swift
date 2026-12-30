@@ -161,6 +161,7 @@ private let listingJSON = """
     #expect(note.contains("helper after NAME") && note.contains("before ending your turn"))
     #expect(note.contains("easy for small mechanical edits, medium for normal features and fixes, hard for design-heavy or risky work"))
     #expect(note.contains("the person's helper model choice for this bot or its default for the difficulty") && note.contains("stops a helper a short while after it has answered"))
+    #expect(note.contains("easy|medium|hard --kind KIND ") && note.contains("KIND: vision_video_3d, coding, architecture_review, research_long_ctx, ops_quick or writing_pl."))
     let once = (marker: HerdrHelperNote.marker, note: note)
     #expect(HerdrClient.notes(reminder: nil, once: [once], tasks: ["hello"]) == [note], "a running agent that never read it is told")
     #expect(HerdrClient.notes(reminder: "r", once: [once], tasks: ["Standing instructions…\n" + note, "hello"]) == ["r"], "one that read it is not told again")

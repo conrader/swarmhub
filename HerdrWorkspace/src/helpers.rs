@@ -1605,11 +1605,16 @@ fn with_quota_fallbacks(tiers: &[Tier], settings: &crate::bots::Settings) -> Vec
         .collect()
 }
 
+/// What medium and hard helpers fall back to before the easy tier.
+const STRONG_FALLBACK: (&str, &str) = ("swarmhub-antigravity", "gemini-4-neon-high");
+
 /// The tier to start a helper on: `tier`, unless its provider is out of quota; then the policy's other tiers
-/// and the fleet's fallback list, in order, the first that has quota and that Herdr can start.
+/// and the fleet's fallback list, in order, the first that has quota and that Herdr can start. A medium or hard
+/// helper tries `STRONG_FALLBACK` before these, where the person lets helpers or reviewers use that program.
 fn with_quota<'a>(
     db: &rusqlite::Connection,
     tier: &'a Tier,
+    difficulty: Difficulty,
     policy: &Policy,
     templates: &[core::Template],
     catalog: &crate::runtimes::Catalog,
@@ -1620,8 +1625,14 @@ fn with_quota<'a>(
     }
     let settings = crate::bots::Settings::load(db).unwrap_or_default();
     let others: Vec<Tier> = policy.tiers().map(|(_, tier)| tier.clone()).collect();
-    with_quota_fallbacks(&others, &settings)
+    let others = with_quota_fallbacks(&others, &settings);
+    let (template, model) = STRONG_FALLBACK;
+    let strong = (difficulty != Difficulty::Easy
+        && others.iter().chain(policy.review_tier()).any(|allowed| allowed.template == template))
+    .then(|| Tier { template: template.into(), model: model.into() });
+    strong
         .into_iter()
+        .chain(others)
         .find(|next| !tier_out(&out, next) && fit(templates, catalog, next).is_ok())
         .map_or(std::borrow::Cow::Borrowed(tier), std::borrow::Cow::Owned)
 }
@@ -2126,18 +2137,24 @@ fn on_demand_review_candidates(
     candidates
 }
 
+/// The Antigravity template whose offered models are read: the computer's own account, and an added account only
+/// where there is no other, because that one may have ended.
+fn antigravity_template<'a>(
+    templates: &'a [core::Template],
+    catalog: &crate::runtimes::Catalog,
+) -> Option<&'a core::Template> {
+    templates
+        .iter()
+        .filter(|t| t.error.is_none() && is_antigravity_template(&t.name, templates, catalog))
+        .min_by_key(|t| crate::ai_accounts::managed_id(&t.name).is_some())
+}
+
 async fn discover_antigravity_models(
     w: &Workspace,
     templates: &[core::Template],
     catalog: &crate::runtimes::Catalog,
 ) -> Option<Vec<String>> {
-    match templates.iter().find(|t| {
-        t.error.is_none()
-            && matches!(
-                catalog.model_target(t),
-                Some(crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity))
-            )
-    }) {
+    match antigravity_template(templates, catalog) {
         Some(ag_template) => crate::runtimes::model_discovery::discovered_model_ids(w, catalog, ag_template).await,
         None => None,
     }
@@ -3162,9 +3179,7 @@ async fn start(
                     true => discover_antigravity_models(w, &templates, &catalog).await,
                     false => None,
                 };
-                let discovered = templates
-                    .iter()
-                    .find(|t| t.error.is_none() && is_antigravity_template(&t.name, &templates, &catalog))
+                let discovered = antigravity_template(&templates, &catalog)
                     .and_then(|t| Some((t.name.as_str(), offered.as_deref()?)));
                 let installed = matrix::Installed {
                     templates: &templates, catalog: &catalog, discovered, tool_review: review_every_tool,
@@ -3205,7 +3220,7 @@ async fn start(
                     None => policy.tier(difficulty)?,
                 };
                 let db = stored(w.history.db())?;
-                let tier = with_quota(&db, selected, &policy, &templates, &catalog).into_owned();
+                let tier = with_quota(&db, selected, difficulty, &policy, &templates, &catalog).into_owned();
                 refuse_used_up(&db, &tier)?;
                 tier
             }
@@ -4510,7 +4525,7 @@ mod tests {
             }
         }"#).unwrap();
         let easy = policy.tier(Difficulty::Easy).unwrap();
-        assert_eq!(with_quota(&db, easy, &policy, &templates, &catalog).model, "gpt-6.2-sol");
+        assert_eq!(with_quota(&db, easy, Difficulty::Easy, &policy, &templates, &catalog).model, "gpt-6.2-sol");
         let allowed = with_quota_fallbacks(&[], &set);
         let reviewer = |bot_pin| review_tier_with_pins(
             bot_pin, policy.review_tier(), Some("openai"), &allowed, &templates, &catalog, &[], false, false, None,
@@ -4549,10 +4564,79 @@ mod tests {
         set.save(&db).unwrap();
         let opus = Tier { template: "swarmhub-claude".into(), model: "opus".into() };
         let policy = Policy::on_demand_default(opus.clone());
-        assert_eq!(*with_quota(&db, &opus, &policy, &templates, &catalog), opus, "never the full Codex plan");
+        assert_eq!(*with_quota(&db, &opus, Difficulty::Medium, &policy, &templates, &catalog), opus, "never the full Codex plan");
         let codex_tier = Tier { template: "swarmhub-codex".into(), model: "gpt-6.1-sol".into() };
         assert!(refuse_used_up(&db, &codex_tier).unwrap_err().contains("Next reset"));
         assert_eq!(refuse_used_up(&db, &opus), Ok(()));
+    }
+
+    #[test]
+    fn medium_and_hard_helpers_try_neon_high_before_the_easy_tier() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (_, catalog) = crate::bots::testing::codex_catalog(&history);
+        let template = |name: &str, command: &str| -> core::Template {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "description": "", "command": format!("/usr/bin/swarmhub-herdr {command}")
+            }))
+            .unwrap()
+        };
+        let templates = [template("swarmhub-claude", "run-claude"), template("swarmhub-antigravity", "run-antigravity")];
+        let db = history.db().unwrap();
+        let policy = |easy: &str, model: &str| {
+            Policy::parse(
+                serde_json::json!({"max_running": 2, "difficulties": {
+                    "easy": {"template": easy, "model": model},
+                    "medium": {"template": "swarmhub-claude", "model": "opus"},
+                    "hard": {"template": "swarmhub-claude", "model": "opus"},
+                }})
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        let usual = policy("swarmhub-antigravity", "gemini-helium-high");
+        let model = |policy: &Policy, difficulty| {
+            with_quota(&db, policy.tier(difficulty).unwrap(), difficulty, policy, &templates, &catalog).into_owned().model
+        };
+        assert_eq!(model(&usual, Difficulty::Hard), "opus", "Claude has room");
+        let out = |provider: &str| {
+            db.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,?2)",
+                params![format!("quota_out:{provider}"), (crate::history::now() + 3_600_000).to_string()],
+            )
+            .unwrap();
+        };
+        out("Claude");
+        for difficulty in [Difficulty::Medium, Difficulty::Hard] {
+            assert_eq!(model(&usual, difficulty), "gemini-4-neon-high", "{difficulty:?}");
+        }
+        assert_eq!(model(&usual, Difficulty::Easy), "gemini-helium-high");
+        // A program the person did not choose stays unused.
+        let claude_only = policy("swarmhub-claude", "haiku");
+        assert_eq!(model(&claude_only, Difficulty::Hard), "opus");
+        // With Gemini used up too, nothing is left: the tier stays, and `refuse_used_up` has the last word.
+        let now = crate::history::now();
+        let full = serde_json::json!({"provider": "Antigravity Gemini", "updated_ms": now,
+            "secondary": {"used_percent": 100, "window_mins": 10080, "resets_at": now / 1000 + 86_400}});
+        db.execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES('core','agy',?1)", [full.to_string()]).unwrap();
+        assert_eq!(model(&usual, Difficulty::Hard), "opus");
+    }
+
+    #[test]
+    fn the_models_offered_are_read_from_the_main_antigravity_account() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let agy = |name: &str| -> core::Template {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "description": "", "command": "/usr/bin/swarmhub-herdr run-antigravity"
+            }))
+            .unwrap()
+        };
+        let name = |templates: &[core::Template]| antigravity_template(templates, &catalog).map(|t| t.name.clone());
+        let (added, main) = (agy("swarmhub-agy-4a8dc985a444"), agy("swarmhub-antigravity"));
+        assert_eq!(name(&[added.clone(), codex.clone(), main]).as_deref(), Some("swarmhub-antigravity"));
+        assert_eq!(name(&[added]).as_deref(), Some("swarmhub-agy-4a8dc985a444"));
+        assert_eq!(name(&[codex]), None);
     }
 
     #[test]
@@ -4597,9 +4681,9 @@ mod tests {
         assert_eq!(tier(&db), Tier { template: "swarmhub-claude".into(), model: "haiku".into() });
         // A policy's tier out of quota gives way to its next tier.
         let policy = Policy::on_demand_default(Tier { template: "swarmhub-claude".into(), model: "opus".into() });
-        assert_eq!(*with_quota(&db, &codex_tier, &policy, &templates, &catalog), Tier { template: "swarmhub-claude".into(), model: "opus".into() });
+        assert_eq!(*with_quota(&db, &codex_tier, Difficulty::Medium, &policy, &templates, &catalog), Tier { template: "swarmhub-claude".into(), model: "opus".into() });
         db.execute("DELETE FROM bot_state WHERE key='quota_out:Codex'", []).unwrap();
-        assert_eq!(*with_quota(&db, &codex_tier, &policy, &templates, &catalog), codex_tier);
+        assert_eq!(*with_quota(&db, &codex_tier, Difficulty::Medium, &policy, &templates, &catalog), codex_tier);
     }
 
     #[test]
@@ -5553,7 +5637,7 @@ mod tests {
             template: "swarmhub-antigravity".into(),
             model: "gemini-4-carbon-low".into(),
         };
-        for banned in ["gemini-4-carbon-low", "GEMINI-4-CARBON-HIGH", "google/gemini-4-carbon-low"] {
+        for banned in ["gemini-4-carbon-low", "GEMINI-4-CARBON-HIGH", "google/gemini-4-carbon-low", "gemini-pro-orchestrator"] {
             let banned = Tier { template: "swarmhub-antigravity".into(), model: banned.into() };
             assert!(matches!(fit(&templates, &catalog, &banned), Err(Unfit::Model)), "{}", banned.model);
         }

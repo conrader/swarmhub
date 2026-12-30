@@ -69,6 +69,10 @@ pub(crate) struct Model {
     /// Shown and reported only. It does not pick a model.
     pub weight: u32,
     pub enabled: bool,
+    /// An account that may go away, for spillover only: nothing depends on it. It is skipped unless its template is
+    /// installed and its quota was read in the last 24 hours, and it blocks neither a save nor the account's removal.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effort: BTreeMap<Difficulty, CodexEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -343,8 +347,8 @@ impl Matrix {
             if let Some(unknown) = order.iter().find(|key| !self.models.contains_key(**key)) {
                 return Err(format!("{what} names {unknown:?}, which is not a listed model"));
             }
-            if !order.iter().any(|key| self.models[*key].enabled) {
-                return Err(format!("{what} needs at least one model that is on"));
+            if !order.iter().any(|key| self.models[*key].enabled && !self.models[*key].optional) {
+                return Err(format!("{what} needs at least one model that is on and not optional"));
             }
             Ok(())
         };
@@ -423,6 +427,10 @@ impl Matrix {
                     passed.push((rank, Skipped::new(key, "out")));
                     continue;
                 }
+                if model.optional && pool.unknown {
+                    passed.push((rank, Skipped::new(key, "no_reading")));
+                    continue;
+                }
                 let has_room = pool.level == PoolLevel::Ok || row.spend_near_limit;
                 let pick = Pick {
                     key: key.to_owned(), tier, rank, skipped: Vec::new(), effort: model.effort.get(&difficulty).cloned(), pool,
@@ -462,8 +470,8 @@ impl Matrix {
             next.owner_enabled = Some(on(&next));
         }
         next.check().map_err(|why| SaveError::Refused(format!("Nothing was saved: {why}.")))?;
-        // A model that is off may name a program that is not installed (any more).
-        if let Some((key, model)) = next.models.iter().find(|(_, m)| m.enabled && fit(templates, catalog, &m.tier()).is_err()) {
+        // A model that is off, or optional, may name a program that is not installed (any more).
+        if let Some((key, model)) = next.models.iter().find(|(_, m)| m.enabled && !m.optional && fit(templates, catalog, &m.tier()).is_err()) {
             return Err(SaveError::Refused(format!(
                 "Nothing was saved: {key} cannot start here with the template {} and the model {}.", model.template, model.model
             )));
@@ -596,10 +604,10 @@ impl Matrix {
     }
 }
 
-/// The matrix rows that use `template`, for the check before an AI account is removed.
+/// The matrix rows that need `template`, for the check before an AI account is removed. An optional row does not.
 pub(crate) fn accounts_in_use(db: &Connection, template: &str) -> Vec<String> {
     let matrix = Matrix::load(db).0;
-    matrix.models.iter().filter(|(_, m)| m.template == template).map(|(key, _)| format!("Helper kinds: {key}")).collect()
+    matrix.models.iter().filter(|(_, m)| m.template == template && !m.optional).map(|(key, _)| format!("Helper kinds: {key}")).collect()
 }
 
 #[cfg(test)]
@@ -657,8 +665,116 @@ mod tests {
     }
 
     fn pick(db: &Connection, matrix: &Matrix, templates: &[core::Template], catalog: &Catalog, kind: Kind) -> Result<Pick, String> {
+        pick_at(db, matrix, templates, catalog, kind, matrix.row(kind).difficulty)
+    }
+
+    fn pick_at(
+        db: &Connection, matrix: &Matrix, templates: &[core::Template], catalog: &Catalog, kind: Kind, difficulty: Difficulty,
+    ) -> Result<Pick, String> {
         let installed = Installed { templates, catalog, discovered: None, tool_review: false };
-        matrix.route(db, kind, matrix.row(kind).difficulty, installed, crate::history::now())
+        matrix.route(db, kind, difficulty, installed, crate::history::now())
+    }
+
+    const BKK: &str = "swarmhub-agy-4a8dc985a444";
+
+    /// A reading of the second Antigravity account's Gemini quota, `age` ms old.
+    fn bkk_reading(db: &Connection, week: i64, age: i64) {
+        let now = crate::history::now();
+        let value = json!({"provider": "Antigravity Gemini", "template": BKK, "updated_ms": now - age,
+            "secondary": {"used_percent": week, "window_mins": 10080, "resets_at": (now + 48 * HOUR) / 1000}});
+        db.execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES('core',?1,?2) ON CONFLICT(core_id,account_id) DO UPDATE SET reading=excluded.reading",
+            params![BKK, value.to_string()]).unwrap();
+    }
+
+    #[test]
+    fn opus_goes_first_for_hard_coding_and_architecture_and_equals_only_for_medium_coding_and_polish() {
+        with(|db, templates, catalog| {
+            let matrix = Matrix::built_in();
+            let key = |kind, difficulty| pick_at(db, &matrix, templates, catalog, kind, difficulty).unwrap().key;
+            // Opus is on course for 60% and Neon High for 5%.
+            windows(db, "Claude", (12, 4), (0, 100));
+            windows(db, "Antigravity Gemini", (1, 4), (0, 100));
+            assert_eq!(key(Kind::Coding, Difficulty::Hard), "opus");
+            for difficulty in [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard] {
+                assert_eq!(key(Kind::ArchitectureReview, difficulty), "opus", "{difficulty:?}");
+                assert_eq!(key(Kind::WritingPl, difficulty), "neon-high", "{difficulty:?}");
+            }
+            assert_eq!(key(Kind::Coding, Difficulty::Medium), "neon-high");
+        });
+    }
+
+    #[test]
+    fn antigravitys_claude_pool_takes_over_when_opus_is_out() {
+        with(|db, templates, catalog| {
+            let matrix = Matrix::built_in();
+            for (key, model) in [("ag-opus", "claude-opus-5-5-high"), ("ag-sonnet", "claude-sonnet-5-5-medium")] {
+                let row = &matrix.models[key];
+                assert_eq!((row.template.as_str(), row.model.as_str(), row.enabled, row.optional), ("swarmhub-antigravity", model, true, false));
+            }
+            let key = |kind, difficulty| pick_at(db, &matrix, templates, catalog, kind, difficulty).unwrap().key;
+            reading(db, "Claude", 100, 0, 48 * HOUR, 0);
+            assert_eq!(key(Kind::Coding, Difficulty::Hard), "ag-opus");
+            assert_eq!(key(Kind::ArchitectureReview, Difficulty::Hard), "ag-opus");
+            assert_eq!(key(Kind::Coding, Difficulty::Medium), "neon-high", "the equal of Opus goes before the next tier");
+            reading(db, "Antigravity Gemini", 100, 0, 48 * HOUR, 0);
+            assert_eq!(key(Kind::Coding, Difficulty::Medium), "ag-opus");
+            assert_eq!(key(Kind::OpsQuick, Difficulty::Easy), "ag-sonnet");
+            reading(db, "Antigravity Claude and GPT", 100, 0, 48 * HOUR, 0);
+            assert!(pick(db, &matrix, templates, catalog, Kind::Coding).is_err());
+        });
+    }
+
+    #[test]
+    fn the_second_antigravity_account_takes_what_is_left_over_and_nothing_depends_on_it() {
+        with(|db, templates, catalog| {
+            let matrix = Matrix::built_in();
+            let mut both = templates.to_vec();
+            both.push(template(BKK, "run-antigravity"));
+            assert!(fit(&both, catalog, &matrix.models["neon-high-bkk"].tier()).is_ok());
+            let why = |pick: &Pick| pick.skipped.iter().find(|s| s.model == "neon-high-bkk").map(|s| s.why);
+
+            bkk_reading(db, 5, 0);
+            assert_eq!(pick(db, &matrix, &both, catalog, Kind::OpsQuick).unwrap().key, "helium-high", "the main accounts go first");
+            for provider in ["Claude", "Antigravity Gemini", "Antigravity Claude and GPT"] {
+                reading(db, provider, 100, 0, 48 * HOUR, 0);
+            }
+            for kind in Kind::ALL {
+                for difficulty in [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard] {
+                    let spill = pick_at(db, &matrix, &both, catalog, kind, difficulty).unwrap();
+                    assert_eq!((spill.key.as_str(), spill.tier.template.as_str()), ("neon-high-bkk", BKK), "{kind:?} {difficulty:?}");
+                    // Without the account the answer is the usual one: when there is quota again.
+                    let refused = pick_at(db, &matrix, templates, catalog, kind, difficulty).unwrap_err();
+                    assert!(refused.contains("has quota left. Next reset"), "{refused}");
+                }
+            }
+            // An account that ended is not read any more, and one that is used up or off is skipped too.
+            bkk_reading(db, 5, 25 * HOUR);
+            assert!(pick(db, &matrix, &both, catalog, Kind::Coding).is_err());
+            bkk_reading(db, 100, 0);
+            assert!(pick(db, &matrix, &both, catalog, Kind::Coding).is_err());
+            bkk_reading(db, 5, 0);
+            let mut off = matrix.clone();
+            off.models.get_mut("neon-high-bkk").unwrap().enabled = false;
+            assert!(off.check().is_ok() && pick(db, &off, &both, catalog, Kind::Coding).is_err());
+
+            // First in an order it is still only skipped.
+            reading(db, "Claude", 10, 0, 48 * HOUR, 0);
+            let mut first = matrix.clone();
+            first.kinds.get_mut(&Kind::Coding).unwrap().order = ["neon-high-bkk", "opus"]
+                .map(|key| Candidate { key: key.into(), tier: None }).to_vec();
+            let missing = pick(db, &first, templates, catalog, Kind::Coding).unwrap();
+            assert_eq!((missing.key.as_str(), why(&missing)), ("opus", Some("unavailable")));
+            bkk_reading(db, 5, 25 * HOUR);
+            let ended = pick(db, &first, &both, catalog, Kind::Coding).unwrap();
+            assert_eq!((ended.key.as_str(), why(&ended)), ("opus", Some("no_reading")));
+
+            // It holds up neither a save without its template nor the removal of the account.
+            assert!(Matrix::save(matrix.clone(), db, templates, catalog, false).is_ok());
+            assert!(accounts_in_use(db, BKK).is_empty() && !accounts_in_use(db, "swarmhub-antigravity").is_empty());
+            // An order may not consist of it alone.
+            first.kinds.get_mut(&Kind::Coding).unwrap().order.truncate(1);
+            assert!(first.check().unwrap_err().contains("not optional"));
+        });
     }
 
     #[test]
@@ -697,11 +813,13 @@ mod tests {
             assert_eq!(video.skipped.iter().map(|s| (s.model.as_str(), s.why)).collect::<Vec<_>>(), [("opus", "out"), ("astra", "off")]);
 
             reading(db, "Antigravity Gemini", 100, 10, 24 * HOUR, 0);
-            let refused = pick(db, &matrix, templates, catalog, Kind::Coding).unwrap_err();
-            assert!(refused.contains("No flat-rate model for coding has quota left. Next reset: 2"), "{refused}");
             // The other Antigravity group keeps its room.
+            assert_eq!(pick(db, &matrix, templates, catalog, Kind::Coding).unwrap().key, "ag-opus");
             let state = |model: &str| crate::ai_quota::pool_state(db, "swarmhub-antigravity", model, matrix.near, crate::history::now()).unwrap().level;
             assert_eq!((state("gemini-4-neon-high"), state("claude-sonnet-5-5-medium")), (PoolLevel::Out, PoolLevel::Ok));
+            reading(db, "Antigravity Claude and GPT", 100, 10, 24 * HOUR, 0);
+            let refused = pick(db, &matrix, templates, catalog, Kind::Coding).unwrap_err();
+            assert!(refused.contains("No flat-rate model for coding has quota left. Next reset: 2"), "{refused}");
         });
     }
 
@@ -750,9 +868,10 @@ mod tests {
     #[test]
     fn the_more_strained_of_the_five_hours_and_the_week_counts() {
         with(|db, templates, catalog| {
-            let matrix = Matrix::built_in();
-            // This kind may spend a pool near its limit, so only the projection decides.
-            let audit = || pick(db, &matrix, templates, catalog, Kind::ArchitectureReview).unwrap().key;
+            let mut matrix = Matrix::built_in();
+            // A kind with equals that may spend a pool near its limit, so only the projection decides.
+            matrix.kinds.get_mut(&Kind::WritingPl).unwrap().spend_near_limit = true;
+            let audit = || pick(db, &matrix, templates, catalog, Kind::WritingPl).unwrap().key;
             windows(db, "Claude", (10, 4), (85, 6 * 24));
             windows(db, "Antigravity Gemini", (35, 1), (30, 3 * 24));
             assert_eq!(audit(), "neon-high", "a week that is nearly gone on its first day");
@@ -829,7 +948,7 @@ mod tests {
         with(|db, templates, catalog| {
             let mut old = serde_json::to_value(Matrix::built_in()).unwrap();
             assert_eq!(old["kinds"]["coding"]["order"][0], json!({"model": "opus", "tier": 1}));
-            assert_eq!(old["kinds"]["vision_video_3d"]["order"], json!(["opus", "astra", "neon-high"]));
+            assert_eq!(old["kinds"]["vision_video_3d"]["order"], json!(["opus", "astra", "neon-high", "ag-opus", "neon-high-bkk"]));
             for (kind, order) in [
                 ("coding", json!(["opus", "neon-high", "neon-medium"])), ("architecture_review", json!(["opus", "neon-high"])),
                 ("writing_pl", json!(["opus", "neon-high"])),
@@ -934,6 +1053,7 @@ mod tests {
                 r#"{"rev":2,"models":{"new":{"template":"swarmhub-claude","model":"haiku","weight":1,"enabled":false}}}"#,
                 r#"{"rev":2,"kinds":{"coding":{"order":["missing"]}}}"#,
                 r#"{"rev":2,"models":{"opus":{"model":"gemini-4-carbon-low"}}}"#,
+                r#"{"rev":2,"models":{"opus":{"optional":true}}}"#,
                 r#"{"kinds":{}}"#,
             ] {
                 assert!(matches!(by_bot(db, refused), Err(SaveError::Refused(_))), "{refused}");
@@ -943,8 +1063,12 @@ mod tests {
             assert!(by_bot(db, r#"{"rev":3,"models":{"hydrogen-medium":{"enabled":true}}}"#).ok().unwrap().models["hydrogen-medium"].enabled);
 
             let mut carbon = Matrix::load(db).0;
-            carbon.models.get_mut("astra").unwrap().model = "GEMINI-4-CARBON-HIGH".into();
-            assert!(matches!(Matrix::save(carbon, db, templates, catalog, false), Err(SaveError::Refused(_))));
+            for banned in ["GEMINI-4-CARBON-HIGH", "gemini-pro-orchestrator"] {
+                carbon.models.get_mut("astra").unwrap().model = banned.into();
+                assert!(matches!(Matrix::save(carbon.clone(), db, templates, catalog, false), Err(SaveError::Refused(_))), "{banned}");
+            }
+            carbon.models.get_mut("astra").unwrap().model = "gemini-pro-orchestrator-neon".into();
+            assert!(Matrix::save(carbon, db, templates, catalog, false).is_ok());
         });
     }
 }

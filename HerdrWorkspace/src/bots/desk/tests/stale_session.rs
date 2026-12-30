@@ -2304,6 +2304,7 @@ async fn no_helper_is_saved_when_every_model_of_the_kind_is_out_of_quota() {
     let d = Desk::with_kinds(true).await;
     d.reading("Claude", 100);
     d.reading("Antigravity Gemini", 100);
+    d.reading("Antigravity Claude and GPT", 100);
     let refused = d.start_with(json!({"kind": "coding", "name": "coder"})).await.unwrap_err();
     assert!(refused.contains("No flat-rate model for coding has quota left. Next reset: 2"), "{refused}");
     assert_eq!(d.saved_helpers(), (0, 0));

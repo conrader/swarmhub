@@ -98,7 +98,7 @@ struct HerdrHelperKindsSection: View {
     }
 
     private func name(_ model: String, in matrix: HerdrHelperMatrix) -> String {
-        HerdrModelNames.label(matrix.models[model]?.model).flatMap { $0.isEmpty ? nil : $0 } ?? model
+        matrix.title(of: model)
     }
 
     /// What the saved list starts on now. The server says it for the kind's own difficulty only.

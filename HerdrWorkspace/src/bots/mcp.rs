@@ -2719,7 +2719,7 @@ fn tool_definitions_for(
                     "kind": {
                         "type": "string",
                         "enum": ["vision_video_3d", "coding", "architecture_review", "research_long_ctx", "ops_quick", "writing_pl"],
-                        "description": "Kind of task: the workspace picks the model for it."
+                        "description": "Kind of task: the workspace picks the model for it. Always give it, with `difficulty`."
                     },
                     "difficulty": {
                         "type": "string",

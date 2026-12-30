@@ -11,11 +11,14 @@ struct HerdrHelperMatrix: Decodable, Sendable, Equatable {
         var model: String
         var weight: Int
         var enabled: Bool
+        /// An account that may go away: the server skips it when it is missing, and no list may depend on it.
+        var optional: Bool? = nil
         var effort: [String: String]? = nil
         var note: String? = nil
 
         var body: [String: Any] {
             var fields: [String: Any] = ["template": template, "model": model, "weight": weight, "enabled": enabled]
+            fields["optional"] = optional
             fields["effort"] = effort
             fields["note"] = note
             return fields
@@ -216,9 +219,15 @@ extension HerdrHelperMatrix {
     /// Models by name, for the switches and for adding one to a list.
     var modelNames: [String] { models.keys.sorted() }
 
-    /// The server refuses a list in which every model is off.
+    /// What a person reads for a model. Two accounts can offer the same one; then the short name tells them apart.
+    func title(of model: String) -> String {
+        guard let row = models[model], let label = HerdrModelNames.label(row.model), !label.isEmpty else { return model }
+        return models.values.filter { $0.model == row.model }.count > 1 ? "\(label) (\(model))" : label
+    }
+
+    /// The server refuses a list in which every model is off or optional.
     var problem: String? {
-        lists.first { list in !self[list].contains { models[$0.model]?.enabled == true } }.map { "Turn on at least one model for \($0.title)." }
+        lists.first { list in !self[list].contains { models[$0.model]?.enabled == true && models[$0.model]?.optional != true } }.map { "Turn on at least one model for \($0.title)." }
     }
 }
 
