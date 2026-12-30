@@ -40,12 +40,17 @@ public final class IntegrationsViewModel {
     private let brokerOrigin: String
     private let oauthTimeout: Duration
     private var activeListener: GoogleOAuthLoopbackListener?
+    /// GitHub sign-in on this screen. Nil for a backend without it.
+    public private(set) var gitHubSignIn: GitHubSignInModel?
+    /// GitHub's page for revoking a sign-in, after its account was disconnected here.
+    public private(set) var gitHubRevokeURL: URL?
 
     public init(
         backend: any IntegrationsBackendProtocol,
         extraBotNames: [String] = [],
         brokerOrigin: String = GoogleOAuthValidator.defaultBrokerOrigin,
         oauthTimeout: Duration = .seconds(300),
+        gitHubPollDelay: Duration? = nil,
         listenerFactory: @escaping () throws -> GoogleOAuthLoopbackListener = { try GoogleOAuthLoopbackListener() }
     ) {
         self.backend = backend
@@ -53,6 +58,11 @@ public final class IntegrationsViewModel {
         self.brokerOrigin = brokerOrigin
         self.oauthTimeout = oauthTimeout
         self.listenerFactory = listenerFactory
+        if let github = backend as? any GitHubIntegrationsBackend {
+            gitHubSignIn = GitHubSignInModel(backend: github, pollDelay: gitHubPollDelay) { [weak self] in
+                await self?.refresh(provider: .github)
+            }
+        }
     }
 
     public var allAccounts: [MobileIntegrationAccount] {
@@ -78,6 +88,7 @@ public final class IntegrationsViewModel {
     public func clearBanner() {
         bannerMessage = nil
         bannerIsError = false
+        gitHubRevokeURL = nil
     }
 
     // MARK: - Loading
@@ -130,18 +141,7 @@ public final class IntegrationsViewModel {
                     if firstOfflineMessage == nil, Self.isConnectivityError(error) {
                         firstOfflineMessage = message
                     }
-                    let existing = listings[provider]
-                    listings[provider] = MobileIntegrationListing(
-                        provider: provider,
-                        ready: existing?.ready ?? false,
-                        vaultReady: existing?.vaultReady ?? true,
-                        oauthMode: existing?.oauthMode,
-                        bridgeHint: existing?.bridgeHint,
-                        bots: existing?.bots ?? [],
-                        accounts: existing?.accounts ?? [],
-                        unsupportedByServer: false,
-                        loadError: message
-                    )
+                    listings[provider] = .failed(provider, keeping: listings[provider], error: message)
                 }
             }
         }
@@ -176,17 +176,8 @@ public final class IntegrationsViewModel {
                     unsupportedByServer: true
                 )
             } else {
-                let existing = listings[provider]
-                listings[provider] = MobileIntegrationListing(
-                    provider: provider,
-                    ready: existing?.ready ?? false,
-                    vaultReady: existing?.vaultReady ?? true,
-                    oauthMode: existing?.oauthMode,
-                    bridgeHint: existing?.bridgeHint,
-                    bots: existing?.bots ?? [],
-                    accounts: existing?.accounts ?? [],
-                    unsupportedByServer: false,
-                    loadError: Self.userFacingError(error)
+                listings[provider] = .failed(
+                    provider, keeping: listings[provider], error: Self.userFacingError(error)
                 )
             }
         }
@@ -236,10 +227,18 @@ public final class IntegrationsViewModel {
         defer { isBusy = false }
         accountFeedback[account.id] = nil
         do {
-            try await backend.disconnectAccount(provider: account.provider, accountID: account.id)
+            var revokeURL: URL?
+            if account.provider == .github, let gitHubBackend {
+                let reply = try await gitHubBackend.disconnectGitHub(accountID: account.id)
+                revokeURL = GitHubLink.validated(reply.revokeURL) ?? account.gitHubAuth?.revokeURL
+            } else {
+                try await backend.disconnectAccount(provider: account.provider, accountID: account.id)
+            }
             await refresh(provider: account.provider)
-            bannerMessage = SwarmHubL10n.tr(account.isGoogle ? "Account disconnected." : "Account paused.")
+            let isRemoved = account.isGoogle || account.provider == .github
+            bannerMessage = SwarmHubL10n.tr(isRemoved ? "Account disconnected." : "Account paused.")
             bannerIsError = false
+            gitHubRevokeURL = revokeURL
             return true
         } catch {
             accountFeedback[account.id] = Self.userFacingError(error)
@@ -442,6 +441,41 @@ public final class IntegrationsViewModel {
             await refresh(provider: account.provider)
             accountFeedback[account.id] = Self.userFacingError(error)
             accountFeedbackIsError[account.id] = true
+        }
+    }
+
+    // MARK: - GitHub
+
+    /// Repositories, rights and drafts of GitHub accounts. Nil for a backend without them.
+    public var gitHubBackend: (any GitHubIntegrationsBackend)? {
+        backend as? any GitHubIntegrationsBackend
+    }
+
+    /// GitHub's page for choosing which repositories the app may see.
+    public var gitHubInstallURL: URL? { GitHubLink.validated(listings[.github]?.installURL) }
+
+    /// Saves a bot's tier together with its repositories. Returns what went wrong, or nil.
+    /// Use `setBotAccess` to change the tier alone: that keeps the saved repositories.
+    public func setGitHubAccess(
+        account: MobileIntegrationAccount,
+        botName: String,
+        access: MobileIntegrationAccess,
+        repos: GitHubRepoChoice
+    ) async -> String? {
+        guard let gitHubBackend, !isBusy, !pendingBotNames.contains(botName) else {
+            return SwarmHubL10n.tr("Another change is being saved. Try again.")
+        }
+        pendingBotNames.insert(botName)
+        defer { pendingBotNames.remove(botName) }
+        accountFeedback[account.id] = nil
+        do {
+            try await gitHubBackend.setGitHubGrant(
+                accountID: account.id, botName: botName, access: access, repos: repos
+            )
+            await refresh(provider: .github)
+            return nil
+        } catch {
+            return Self.userFacingError(error)
         }
     }
 

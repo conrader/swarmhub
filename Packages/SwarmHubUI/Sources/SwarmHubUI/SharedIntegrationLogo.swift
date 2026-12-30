@@ -1,7 +1,7 @@
 import SwarmHubCore
 import SwiftUI
 
-/// Shared vector service logos for all 8 SwarmHub integrations, used on both macOS and iOS.
+/// Shared vector service logos for all 9 SwarmHub integrations, used on both macOS and iOS.
 public struct SharedIntegrationLogo: View {
     public let provider: MobileIntegrationProvider
     public var size: CGFloat
@@ -24,6 +24,7 @@ public struct SharedIntegrationLogo: View {
             case .line: line(in: context)
             case .wechat: wechat(in: context)
             case .messenger: messenger(in: context)
+            case .github: github(in: context)
             }
         }
         .frame(width: size, height: size)
@@ -51,6 +52,22 @@ public struct SharedIntegrationLogo: View {
             path.closeSubpath()
         }
         context.fill(path, with: .color(color))
+    }
+
+    /// The octocat's head: ears, face and tail inside a dark disc.
+    private func github(in context: GraphicsContext) {
+        let ink = Color(red: 0.141, green: 0.161, blue: 0.184)
+        context.fill(Path(ellipseIn: CGRect(x: 8, y: 8, width: 32, height: 32)), with: .color(ink))
+        fill(context, .white, [(15.5, 14), (21, 17), (15, 22)])
+        fill(context, .white, [(32.5, 14), (27, 17), (33, 22)])
+        context.fill(Path(ellipseIn: CGRect(x: 14.5, y: 16, width: 19, height: 15)), with: .color(.white))
+        let body = Path(roundedRect: CGRect(x: 20, y: 28, width: 8, height: 11), cornerRadius: 2.5)
+        context.fill(body, with: .color(.white))
+        let tail = Path { path in
+            path.move(to: CGPoint(x: 20.5, y: 35))
+            path.addQuadCurve(to: CGPoint(x: 14, y: 31.5), control: CGPoint(x: 15.5, y: 36))
+        }
+        context.stroke(tail, with: .color(.white), style: StrokeStyle(lineWidth: 2, lineCap: .round))
     }
 
     private func gmail(in context: GraphicsContext) {

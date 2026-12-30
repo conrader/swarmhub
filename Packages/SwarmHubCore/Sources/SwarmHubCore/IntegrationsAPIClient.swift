@@ -210,6 +210,20 @@ public struct SwarmHubIntegrationsClient<Transport: SwarmHubHTTPTransport>: Inte
             throw IntegrationsAPIError.serverError(
                 result.error?.nonEmptyTrimmed ?? result.message?.nonEmptyTrimmed ?? SwarmHubL10n.tr("Connection test failed")
             )
+        case .github:
+            let response = try await run(
+                path: "/api/integrations/github/accounts/\(safeID)/test",
+                method: .post,
+                timeout: 30
+            )
+            let result = try JSONDecoder().decode(GitHubTestWire.self, from: response.data)
+            if result.ok == true {
+                // Signed in is not the same as usable: the listing shows which repositories are missing.
+                return SwarmHubL10n.tr("Connection verified")
+            }
+            throw IntegrationsAPIError.serverError(
+                result.lastError?.nonEmptyTrimmed ?? SwarmHubL10n.tr("Connection test failed")
+            )
         case .messenger:
             let response = try await run(
                 path: "/api/integrations/messenger/accounts/\(safeID)/status?refresh=1",
@@ -236,7 +250,7 @@ public struct SwarmHubIntegrationsClient<Transport: SwarmHubHTTPTransport>: Inte
                 jsonBody: ["enabled": enabled],
                 timeout: 15
             )
-        case .whatsapp, .telegram, .line, .wechat, .messenger:
+        case .whatsapp, .telegram, .line, .wechat, .messenger, .github:
             _ = try await run(
                 path: "/api/integrations/\(provider.apiSegment)/accounts/\(safeID)",
                 method: .patch,
@@ -249,7 +263,7 @@ public struct SwarmHubIntegrationsClient<Transport: SwarmHubHTTPTransport>: Inte
     public func disconnectAccount(provider: MobileIntegrationProvider, accountID: String) async throws {
         let safeID = try Self.validatedAccountID(accountID)
         switch provider {
-        case .gmail, .drive, .calendar:
+        case .gmail, .drive, .calendar, .github:
             _ = try await run(
                 path: "/api/integrations/\(provider.apiSegment)/accounts/\(safeID)",
                 method: .delete,
@@ -390,6 +404,9 @@ public struct SwarmHubIntegrationsClient<Transport: SwarmHubHTTPTransport>: Inte
                 jsonBody: ["bot_name": botName, "access": wireAccess, "allow_groups": allowGroups],
                 timeout: 15
             )
+        case .github:
+            // The tier alone: the server keeps the saved repositories.
+            try await setGitHubGrant(accountID: safeID, botName: botName, access: access, repos: nil)
         case .telegram, .line, .wechat, .messenger:
             var entry: [String: Any] = [
                 "bot_name": botName,
@@ -435,6 +452,15 @@ public struct SwarmHubIntegrationsClient<Transport: SwarmHubHTTPTransport>: Inte
                 timeout: 20
             )
             return updates.count
+        case .github:
+            try await putGitHubGrants(
+                accountID: safeID,
+                Dictionary(
+                    updates.map { ($0.bot, GitHubRequestBody.Grant(access: $0.access.rawValue)) },
+                    uniquingKeysWith: { _, last in last }
+                )
+            )
+            return updates.count
         case .telegram, .line, .wechat, .messenger:
             let payload: [[String: Any]] = updates.map { u in
                 var item: [String: Any] = [
@@ -472,6 +498,14 @@ public struct SwarmHubIntegrationsClient<Transport: SwarmHubHTTPTransport>: Inte
     private struct SimpleTestWire: Decodable {
         let ok: Bool?
         let error: String?
+    }
+    private struct GitHubTestWire: Decodable {
+        let ok: Bool?
+        let lastError: String?
+        enum CodingKeys: String, CodingKey {
+            case ok
+            case lastError = "last_error"
+        }
     }
     private struct WhatsAppQRWire: Decodable {
         let status: String?

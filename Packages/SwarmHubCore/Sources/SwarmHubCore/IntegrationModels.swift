@@ -1,6 +1,6 @@
 import Foundation
 
-/// All 8 service integrations supported by HerdrWorkspace and SwarmHub.
+/// All 9 service integrations supported by HerdrWorkspace and SwarmHub.
 public enum MobileIntegrationProvider: String, CaseIterable, Identifiable, Codable, Sendable {
     case gmail
     case drive
@@ -10,13 +10,14 @@ public enum MobileIntegrationProvider: String, CaseIterable, Identifiable, Codab
     case line
     case wechat
     case messenger
+    case github
 
     public var id: Self { self }
 
     public var isGoogle: Bool {
         switch self {
         case .gmail, .drive, .calendar: true
-        case .whatsapp, .telegram, .line, .wechat, .messenger: false
+        case .whatsapp, .telegram, .line, .wechat, .messenger, .github: false
         }
     }
 
@@ -30,6 +31,7 @@ public enum MobileIntegrationProvider: String, CaseIterable, Identifiable, Codab
         case .line: "line"
         case .wechat: "wechat"
         case .messenger: "messenger"
+        case .github: "github"
         }
     }
 
@@ -43,6 +45,7 @@ public enum MobileIntegrationProvider: String, CaseIterable, Identifiable, Codab
         case .line: "LINE"
         case .wechat: "WeChat"
         case .messenger: "Facebook Messenger"
+        case .github: "GitHub"
         }
     }
 
@@ -56,13 +59,14 @@ public enum MobileIntegrationProvider: String, CaseIterable, Identifiable, Codab
         case .line: "Connect Official API or personal accounts"
         case .wechat: "Connect WeCom, Official, or personal accounts"
         case .messenger: "Personal chats via Browser Box"
+        case .github: "Read repositories, propose comments, issues, and pull requests"
         }
     }
 
     /// Plain-language explanation shown on iPhone for actions that require SwarmHub for Mac.
     public var macOnlyConnectReasonKey: String? {
         switch self {
-        case .gmail, .drive, .calendar, .whatsapp:
+        case .gmail, .drive, .calendar, .whatsapp, .github:
             return nil
         case .telegram:
             return "To add a Telegram account, use SwarmHub for Mac: it needs a bot token or a sign-in code entered there."
@@ -80,6 +84,7 @@ public enum MobileIntegrationProvider: String, CaseIterable, Identifiable, Codab
         case .gmail: .readDraft
         case .drive, .calendar: .readWrite
         case .whatsapp, .telegram, .line, .wechat, .messenger: .readSend
+        case .github: .write
         }
     }
 
@@ -100,6 +105,8 @@ public enum MobileIntegrationProvider: String, CaseIterable, Identifiable, Codab
                 : [.none, .read]
         case .whatsapp, .telegram, .line, .wechat, .messenger:
             return [.none, .read, .readDraft, .readSend, .sendOnly]
+        case .github:
+            return [.none, .read, .comment, .write]
         }
     }
 
@@ -124,6 +131,10 @@ public enum MobileIntegrationAccess: String, CaseIterable, Identifiable, Codable
     case readDraft = "read_draft"
     case readSend = "read_send"
     case readWrite = "read_write"
+    /// GitHub: read, and propose comments. A person approves each one.
+    case comment
+    /// GitHub: read, and propose comments, issues, and pull requests. A person approves each one.
+    case write
 
     public var id: Self { self }
 
@@ -145,6 +156,8 @@ public enum MobileIntegrationAccess: String, CaseIterable, Identifiable, Codable
         case .readDraft: "Read & Draft"
         case .readSend: "Read & Send"
         case .readWrite: "Read & Write"
+        case .comment: "Comment"
+        case .write: "Write"
         }
     }
 
@@ -161,6 +174,8 @@ public enum MobileIntegrationAccess: String, CaseIterable, Identifiable, Codable
 public enum MobileIntegrationAccountState: Equatable, Sendable {
     case connected
     case needsReconnect(String?)
+    /// Signed in to GitHub, but no repository was chosen for the app there yet.
+    case needsRepositories
     case off
     case pairing
     case error(String)
@@ -169,6 +184,7 @@ public enum MobileIntegrationAccountState: Equatable, Sendable {
         switch self {
         case .connected: "Connected"
         case .needsReconnect: "Needs reconnect"
+        case .needsRepositories: "Choose repositories"
         case .off: "Off"
         case .pairing: "Pairing"
         case .error: "Error"
@@ -179,7 +195,7 @@ public enum MobileIntegrationAccountState: Equatable, Sendable {
         switch self {
         case .needsReconnect(let message): message
         case .error(let message): message
-        case .connected, .off, .pairing: nil
+        case .connected, .needsRepositories, .off, .pairing: nil
         }
     }
 }
@@ -206,18 +222,28 @@ public struct MobileIntegrationBotGrant: Equatable, Sendable {
     public let access: MobileIntegrationAccess
     public let allowGroups: Bool
     public let chatAllowlist: [String]
+    /// GitHub only.
+    public let repoScope: MobileIntegrationRepoScope
+    public let repos: [AllowedRepo]
 
     public init(
         botName: String,
         access: MobileIntegrationAccess,
         allowGroups: Bool = false,
-        chatAllowlist: [String] = []
+        chatAllowlist: [String] = [],
+        repoScope: MobileIntegrationRepoScope = .selected,
+        repos: [AllowedRepo] = []
     ) {
         self.botName = botName
         self.access = access
         self.allowGroups = allowGroups
         self.chatAllowlist = chatAllowlist
+        self.repoScope = repoScope
+        self.repos = repos
     }
+
+    /// No repository is allowed yet, so a GitHub tier alone would give the bot nothing.
+    public var needsRepositories: Bool { repoScope == .selected && repos.isEmpty }
 }
 
 public struct MobileIntegrationAccount: Identifiable, Equatable, Sendable {
@@ -248,6 +274,8 @@ public struct MobileIntegrationAccount: Identifiable, Equatable, Sendable {
     public let messageCount: Int64?
     /// Owner, policy and linking of a WhatsApp number.
     public let whatsApp: WhatsAppAccount?
+    /// How a GitHub account signed in. Nil for other services.
+    public let gitHubAuth: GitHubAuthKind?
 
     public init(
         id: String,
@@ -275,7 +303,8 @@ public struct MobileIntegrationAccount: Identifiable, Equatable, Sendable {
         takeControlHint: String? = nil,
         chatCount: Int64? = nil,
         messageCount: Int64? = nil,
-        whatsApp: WhatsAppAccount? = nil
+        whatsApp: WhatsAppAccount? = nil,
+        gitHubAuth: GitHubAuthKind? = nil
     ) {
         self.id = id
         self.provider = provider
@@ -303,6 +332,7 @@ public struct MobileIntegrationAccount: Identifiable, Equatable, Sendable {
         self.chatCount = chatCount
         self.messageCount = messageCount
         self.whatsApp = whatsApp
+        self.gitHubAuth = gitHubAuth
     }
 
     public var isGoogle: Bool { provider.isGoogle }
@@ -328,6 +358,13 @@ public struct MobileIntegrationAccount: Identifiable, Equatable, Sendable {
         }
         if requiresTakeControl {
             return .needsReconnect(takeControlHint ?? trimmedError)
+        }
+        if provider == .github {
+            switch rawStatus {
+            case "needs_install": return .needsRepositories
+            case "needs_reconnect": return .needsReconnect(trimmedError)
+            default: break
+            }
         }
         switch rawStatus {
         case "connected":
@@ -378,6 +415,11 @@ public struct MobileIntegrationAccount: Identifiable, Equatable, Sendable {
         grant(for: botName).access
     }
 
+    /// A GitHub tier needs repositories: ask for them before giving a bot its first rights.
+    public func asksForRepositories(botName: String, access: MobileIntegrationAccess) -> Bool {
+        provider == .github && access != .none && grant(for: botName).needsRepositories
+    }
+
     public func allowGroups(for botName: String) -> Bool {
         grant(for: botName).allowGroups
     }
@@ -413,6 +455,10 @@ public struct MobileIntegrationListing: Equatable, Sendable {
     public let accounts: [MobileIntegrationAccount]
     public let unsupportedByServer: Bool
     public let loadError: String?
+    /// GitHub: this server can sign in with the GitHub App. A pasted token works without it.
+    public let gitHubAppReady: Bool
+    /// GitHub: the page where the person chooses repositories for the app.
+    public let installURL: String?
 
     public init(
         provider: MobileIntegrationProvider,
@@ -423,7 +469,9 @@ public struct MobileIntegrationListing: Equatable, Sendable {
         bots: [String] = [],
         accounts: [MobileIntegrationAccount] = [],
         unsupportedByServer: Bool = false,
-        loadError: String? = nil
+        loadError: String? = nil,
+        gitHubAppReady: Bool = false,
+        installURL: String? = nil
     ) {
         self.provider = provider
         self.ready = ready
@@ -434,6 +482,26 @@ public struct MobileIntegrationListing: Equatable, Sendable {
         self.accounts = accounts
         self.unsupportedByServer = unsupportedByServer
         self.loadError = loadError
+        self.gitHubAppReady = gitHubAppReady
+        self.installURL = installURL
+    }
+
+    /// What was last known, after a failed load.
+    static func failed(
+        _ provider: MobileIntegrationProvider, keeping existing: MobileIntegrationListing?, error: String
+    ) -> MobileIntegrationListing {
+        MobileIntegrationListing(
+            provider: provider,
+            ready: existing?.ready ?? false,
+            vaultReady: existing?.vaultReady ?? true,
+            oauthMode: existing?.oauthMode,
+            bridgeHint: existing?.bridgeHint,
+            bots: existing?.bots ?? [],
+            accounts: existing?.accounts ?? [],
+            loadError: error,
+            gitHubAppReady: existing?.gitHubAppReady ?? false,
+            installURL: existing?.installURL
+        )
     }
 
     public static func googleReady(mode: String?, legacy: Bool) -> Bool {
@@ -541,7 +609,7 @@ public enum MobileBotAccessPlan {
     }
 }
 
-// MARK: - Wire Decoding (All 8 Providers)
+// MARK: - Wire Decoding (All 9 Providers)
 
 public enum MobileIntegrationWireDecoder {
     public static func decodeListing(for provider: MobileIntegrationProvider, from data: Data) throws -> MobileIntegrationListing {
@@ -863,7 +931,47 @@ public enum MobileIntegrationWireDecoder {
                     )
                 }
             )
+
+        case .github:
+            return gitHubListing(try decoder.decode(GitHubListingWire.self, from: data))
         }
+    }
+
+    private static func gitHubListing(_ wire: GitHubListingWire) -> MobileIntegrationListing {
+        MobileIntegrationListing(
+            provider: .github,
+            ready: true,
+            vaultReady: wire.vaultConfigured ?? true,
+            bots: (wire.bots ?? []).map(\.name),
+            accounts: wire.accounts.map { a in
+                let auth = GitHubAuthKind(rawValue: a.authKind ?? "") ?? .app
+                return MobileIntegrationAccount(
+                    id: a.id,
+                    provider: .github,
+                    name: "@\(a.login)",
+                    label: nonEmpty(a.label),
+                    handle: "@\(a.login)",
+                    enabled: a.enabled ?? true,
+                    updatedMs: a.updatedMs ?? 0,
+                    lastSyncMs: a.lastSyncMs,
+                    elevatedAccess: true,
+                    modeBadge: auth.labelKey,
+                    rawStatus: a.status ?? "connected",
+                    lastError: nonEmpty(a.lastError),
+                    grants: (a.grants ?? [:]).map { bot, grant in
+                        MobileIntegrationBotGrant(
+                            botName: bot,
+                            access: MobileIntegrationAccess(wireValue: grant.access),
+                            repoScope: MobileIntegrationRepoScope(wireValue: grant.repoScope),
+                            repos: grant.repos ?? []
+                        )
+                    }.sorted { $0.botName < $1.botName },
+                    gitHubAuth: auth
+                )
+            },
+            gitHubAppReady: wire.appConfigured ?? false,
+            installURL: nonEmpty(wire.installURL)
+        )
     }
 
     private static func nonEmpty(_ value: String?) -> String? {
@@ -885,6 +993,50 @@ public enum MobileIntegrationWireDecoder {
             case botName = "bot_name"
             case allowGroups = "allow_groups"
             case chatAllowlist = "chat_allowlist"
+        }
+    }
+
+    private struct GitHubGrantWire: Decodable {
+        let access: String
+        let repoScope: String?
+        let repos: [AllowedRepo]?
+        enum CodingKeys: String, CodingKey {
+            case access, repos
+            case repoScope = "repo_scope"
+        }
+    }
+
+    private struct GitHubAccountWire: Decodable {
+        let id: String
+        let login: String
+        let label: String?
+        let authKind: String?
+        let enabled: Bool?
+        let status: String?
+        let lastSyncMs: Int64?
+        let lastError: String?
+        let updatedMs: Int64?
+        let grants: [String: GitHubGrantWire]?
+        enum CodingKeys: String, CodingKey {
+            case id, login, label, enabled, status, grants
+            case authKind = "auth_kind"
+            case lastSyncMs = "last_sync_ms"
+            case lastError = "last_error"
+            case updatedMs = "updated_ms"
+        }
+    }
+
+    private struct GitHubListingWire: Decodable {
+        let appConfigured: Bool?
+        let installURL: String?
+        let vaultConfigured: Bool?
+        let bots: [BotSummaryWire]?
+        let accounts: [GitHubAccountWire]
+        enum CodingKeys: String, CodingKey {
+            case bots, accounts
+            case appConfigured = "app_configured"
+            case installURL = "install_url"
+            case vaultConfigured = "vault_configured"
         }
     }
 
