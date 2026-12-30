@@ -388,6 +388,8 @@ import AppKit
     @Published var missionEditor: MissionEditorRequest?
     /// New bots whose mission is being set on their server right now.
     var missionDeliveries: Set<String> = []
+    /// Decided bot proposals that are being reported to their server right now (`AppStore+BotProposals.swift`).
+    var proposalDeliveries: Set<String> = []
     var herdrHelperPoll: Task<Void, Never>?; var herdrHelperFailures: [String: Int] = [:]
     /// The bots whose running turn is on the bridge's event stream, which owns their helper lists during the turn.
     var herdrStreamingParents: Set<HerdrHelperParent> = []

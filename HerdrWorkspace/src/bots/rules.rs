@@ -572,6 +572,62 @@ enum Group {
     Opening,
     /// The rows after the first one, which share its group and are not counted again.
     Following(i64),
+    /// A new bot's first brief (`brief`): it counts like an ordinary message, but is a piece of work of its own.
+    Brief { by_person: bool },
+}
+
+/// Hands `receiver`, a bot that was just created, its first brief from the bot that created or proposed it.
+/// A hand-off, because a tell does not wake its receiver. Each brief is its own piece of work: two bots
+/// created together would otherwise share one, which can be handed to a single bot at a time.
+/// `by_person`: the person approved the bot together with this brief.
+pub(crate) fn brief(
+    ctx: &Ctx<'_>,
+    sender: &Bot,
+    receiver: &Bot,
+    text: &str,
+    by_person: bool,
+) -> rusqlite::Result<Result<Sent, SendRefusal>> {
+    if !sender.may_message {
+        return Ok(Err(SendRefusal::Other(
+            "the person turned off messages to other bots for you.".into(),
+        )));
+    }
+    // `clean` would cut a longer text off without a word.
+    let text = match clean(text, blocks::MESSAGE_CHARS) {
+        Some(cleaned) if text.trim().chars().count() <= blocks::MESSAGE_CHARS => cleaned,
+        _ => {
+            return Ok(Err(SendRefusal::Other(
+                "a brief is plain text of up to 4000 characters.".into(),
+            )));
+        }
+    };
+    deliver(
+        ctx,
+        sender,
+        None,
+        Kind::Handoff,
+        receiver,
+        &text,
+        "command",
+        &Default::default(),
+        Group::Brief { by_person },
+    )
+}
+
+/// A piece of work for one brief. No journal row has the id 0, so neither a later message sent without a task
+/// nor one sent in a turn takes this work up again.
+fn brief_work(ctx: &Ctx<'_>, sender: &Bot, by_person: bool) -> rusqlite::Result<Work> {
+    let id: i64 = ctx.db.query_row(
+        "INSERT INTO bot_work (started_by,owner,origin,anchor,chain,started_ms) VALUES (?1,?1,?2,0,?3,?4) RETURNING id",
+        params![
+            sender.id,
+            if by_person { "person" } else { "none" },
+            serde_json::to_string(&[&sender.id]).unwrap_or_default(),
+            ctx.now
+        ],
+        |row| row.get(0),
+    )?;
+    work(ctx.db, id)
 }
 
 /// A tell to every other bot that takes messages and is awake. Each recipient gets exactly what a single tell
@@ -716,7 +772,10 @@ fn deliver(
             }));
         }
     }
-    let work = work_for(ctx, sender, task)?;
+    let work = match group {
+        Group::Brief { by_person } => brief_work(ctx, sender, by_person)?,
+        _ => work_for(ctx, sender, task)?,
+    };
     let (from, name) = (notes::line(&sender.name), notes::line(&receiver.name));
     if work.state != "open" {
         return Ok(Err(SendRefusal::Other(format!(
@@ -804,7 +863,7 @@ fn deliver(
         |row| row.get(0),
     )?;
     match group {
-        Group::Alone => {}
+        Group::Alone | Group::Brief { .. } => {}
         Group::Opening => { ctx.db.execute("INSERT INTO bot_message_groups(message,group_id) VALUES(?1,?1)", [id])?; }
         Group::Following(first) => { ctx.db.execute("INSERT INTO bot_message_groups(message,group_id) VALUES(?1,?2)", params![id, first])?; }
     }

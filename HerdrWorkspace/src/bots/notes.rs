@@ -252,7 +252,7 @@ pub(crate) fn standing_with_playbooks(
         note.push_str(&format!("\n- Jobs: `{cmd} bot job submit KEY -`, `bot job review -`, `bot completion inbox`, `bot completion ack JOB:ATTEMPT`, `{cmd} bot park file ID -`. Escalate at the limit."));
     }
     if bot.main {
-        note.push_str(&format!("\n- When the person directly asks you to create a bot, create it immediately via MCP `bot_create` or `{cmd} bot create NAME --instructions TEXT` (no separate approval card), unless your instructions say to confirm first."));
+        note.push_str(&format!("\n- When the person directly asks you to create a bot, create it immediately via MCP `bot_create` or `{cmd} bot create NAME --instructions TEXT` (no separate approval card), unless your instructions say to confirm first. `initial_brief` hands it its first task; after a proposal card, SwarmHub wakes you."));
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
         note.push_str(&format!("\n- Bot admin: settings (`bot_settings_show`/`bot_settings_models`/`bot_settings_set` or `{cmd} bot settings show|models|set ...`), idle renew (`bot_session_renew` / `{cmd} bot renew BOT`), integration rights for Gmail/Drive/Calendar/WhatsApp/Telegram/LINE/WeChat (`bot_rights_show`/`bot_rights_set` / `{cmd} bot rights show|set ...`)."));
         note.push_str(&format!("\n- Pending SwarmHub Inbox items (drafts, proposals, open bot cards): MCP `inbox_list`/`inbox_approve`/`inbox_dismiss` or `{cmd} bot inbox list|approve|dismiss ...`."));
@@ -784,6 +784,42 @@ pub(crate) fn given_back_still_open(to: &str, receiver: &str, id: i64) -> String
         "{SERVER_LEAD} Your hand-off #{id} to {to} is still open: {to} has had no turn in the day since SwarmHub gave it back. \
          If it is no longer needed, ask the person to cancel it in SwarmHub (POST /api/bots/{}/exchanges/{id}/cancel). No reply needed.",
         line(receiver)
+    )
+}
+
+/// What became of the first brief of a new bot.
+pub(crate) enum Brief<'a> {
+    None,
+    /// The hand-off that carries it.
+    Delivered(i64),
+    /// Why it was not sent.
+    Refused(&'a str),
+}
+
+/// For the bot that proposed a new bot, once it exists. `by_person`: the person chose Create on its card.
+pub(crate) fn proposal_created(cmd: &str, name: &str, id: &str, brief: &Brief<'_>, by_person: bool) -> String {
+    let name = line(name);
+    let who = if by_person { "The person approved your proposal: the" } else { "The" };
+    let next = match brief {
+        Brief::None => format!(
+            "It is ready for your brief: none was included, so it has not been told what to do first. If it has work to start, send that now with {cmd} bot handoff \"{name}\" -"
+        ),
+        Brief::Delivered(handoff) => format!(
+            "Its initial_brief was delivered as hand-off #{handoff}, so do not send it again. Its result comes to you later as a message."
+        ),
+        Brief::Refused(why) => format!(
+            "Its initial_brief was NOT delivered: {why} Until it is briefed, it has not been told what to do first."
+        ),
+    };
+    format!("{SERVER_LEAD} {who} bot \"{name}\" now exists (id {id}).\n{next}")
+}
+
+/// For the bot that proposed a new bot the person did not want.
+pub(crate) fn proposal_declined(name: &str) -> String {
+    format!(
+        "{SERVER_LEAD} The person dismissed your proposal for a bot named \"{}\". No bot was created and no brief was sent.\n\
+         (Do not propose it again unless the person asks. Go on without it.)",
+        line(name)
     )
 }
 

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server; the person can read them in both chats):
   swarmhub-herdr bot list                     who you can write to, and what is open
-  swarmhub-herdr bot create NAME --instructions TEXT [--template T] [--model M] [--mission TEXT] [--autonomy careful|balanced|full] [--document-read-only]
+  swarmhub-herdr bot create NAME --instructions TEXT [--initial-brief TEXT] [--template T] [--model M] [--mission TEXT] [--autonomy careful|balanced|full] [--document-read-only]
       Main bot only: create a new bot immediately (also accepts `-` for JSON on stdin, or `-` for --instructions/--mission).
   swarmhub-herdr bot policy show [BOT]
   swarmhub-herdr bot policy set BOT [--internal-spend-cap USD] [--internal-spend-scope ITEM,...] [--ephemeral-tokens BOOL] [--deploy TARGET,...]
