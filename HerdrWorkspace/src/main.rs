@@ -841,6 +841,7 @@ fn start_workers(w: &Workspace) {
     triggers::start_serving(w.clone());
     gmail_integration::start_polling(w.clone());
     warm::start_sweeping(w.clone());
+    bots::live_watchdog::start_serving(w.history.clone());
 }
 
 /// The work whose start reads or writes the journal, or waits for the session holder. On a loaded computer that can
@@ -960,6 +961,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(memory_proposals::routes())
         .merge(email_drafts::routes())
         .merge(session_metrics::routes())
+        .merge(bots::live_watchdog::routes())
         .merge(runtimes::model_discovery::routes())
         .merge(ai_accounts::routes())
         .merge(runtime_account::routes().merge(ai_sign_in::routes()))

@@ -41,6 +41,7 @@ pub(crate) struct BotsCache {
     agents: std::sync::Mutex<Option<(i64, Arc<HashMap<String, Vec<String>>>)>>,
     fleet: tokio::sync::Mutex<Option<Arc<FleetDbSnapshot>>>,
     presence: super::card_fallback::Presence,
+    live_watchdog: super::live_watchdog::Watchdog,
     #[cfg(test)]
     fleet_recomputes: std::sync::atomic::AtomicU64,
 }
@@ -48,6 +49,10 @@ pub(crate) struct BotsCache {
 impl BotsCache {
     pub(crate) fn presence(&self) -> &super::card_fallback::Presence {
         &self.presence
+    }
+
+    pub(crate) fn live_watchdog(&self) -> &super::live_watchdog::Watchdog {
+        &self.live_watchdog
     }
 }
 

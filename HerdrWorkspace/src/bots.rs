@@ -41,6 +41,7 @@ pub(crate) mod desk;
 pub(crate) mod fleet_todos;
 pub(crate) mod goals;
 pub(crate) mod inbox;
+pub(crate) mod live_watchdog;
 pub(crate) mod memory;
 pub(crate) mod missions;
 pub(crate) mod mcp;
