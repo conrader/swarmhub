@@ -2159,6 +2159,7 @@ impl Desk {
     /// The program of the old session dies. The holder still lists the session, as exited.
     async fn old_program_dies(&self) {
         let pid = self.old.saved()["pid"].as_i64().unwrap() as i32;
+        assert!(pid > 0, "expected positive pid, got {pid}");
         // SAFETY: this is the `sh` that this test started for the old session.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
         for _ in 0..250 {

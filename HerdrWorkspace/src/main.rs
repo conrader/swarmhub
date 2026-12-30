@@ -4610,7 +4610,8 @@ async fn send_message_inner(
     let found = messaged_agent(&w, &id, created).await;
     let ended = match &found {
         Ok(agent) => agent.require_live().is_err(),
-        Err(error) => matches!(error, ApiError::Core(Failure::Missing)),
+        Err(error) => matches!(error, ApiError::Core(Failure::Missing))
+            || matches!(error, ApiError::Core(Failure::Rejected(kind, _)) if kind == "not_found"),
     };
     // The session ended, its bot did not. Without an ID of its own a repeated message could not be recognized.
     if ended

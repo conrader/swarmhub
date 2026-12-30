@@ -2815,14 +2815,18 @@ pub(super) async fn deliver_person(w: &Workspace, item: &crate::history::PersonP
             }
             Ok(_) | Err(Failure::Missing) => {
                 // The next session of a bot gets the message. A helper has no next session.
-                if let Some(bot) = item.bot.as_deref()
-                    && w.history.db().is_ok_and(|mut db| {
-                        History::unbind_person_pending(&mut db, bot, &item.address, item.created_ms)
-                            .is_ok_and(|moved| moved > 0)
-                    })
-                {
-                    kick();
-                    return false;
+                if let Some(bot) = item.bot.as_deref() {
+                    let Ok(mut db) = w.history.db() else {
+                        return false;
+                    };
+                    match History::unbind_person_pending(&mut db, bot, &item.address, item.created_ms) {
+                        Ok(moved) if moved > 0 => {
+                            kick();
+                            return false;
+                        }
+                        Ok(_) => {}
+                        Err(_) => return false,
+                    }
                 }
                 return fail("The agent ended before the queued message could be sent.");
             }
