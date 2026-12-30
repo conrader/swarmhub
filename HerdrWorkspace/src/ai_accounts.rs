@@ -1928,7 +1928,7 @@ mod tests {
 
         let real_home = FilePath::new("/Users/example-test-user01");
         let shadow_home = real_home
-            .join(".local/state/swarmhub-herdr/ai-accounts/4a8dc985a444");
+            .join(".local/state/swarmhub-herdr/ai-accounts/123456abcdef");
 
         // Without XDG_STATE_HOME pinned, herdr-core's socket and holder socket under shadow HOME
         // exceed macOS's 103-byte sockaddr_un.sun_path limit.

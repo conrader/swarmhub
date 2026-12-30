@@ -6733,10 +6733,10 @@ mod tests {
         person(&f, "Worker", "Run ops", Options::default());
 
         // Set person timezone to Asia/Bangkok (UTC+7).
-        // 17:30 UTC == 00:30 BKK (inside 23:00–07:00 BKK quiet hours, even though 17:30 UTC is daytime!).
-        let bkk_0030 = NOON + 5 * HOUR + 30 * MINUTE;
-        // 01:00 UTC next day == 08:00 BKK (waking hours in BKK).
-        let bkk_0800 = NOON + 13 * HOUR;
+        // 17:30 UTC == 00:30 ICT (inside 23:00–07:00 ICT quiet hours, even though 17:30 UTC is daytime!).
+        let ict_0030 = NOON + 5 * HOUR + 30 * MINUTE;
+        // 01:00 UTC next day == 08:00 ICT (waking hours in ICT).
+        let ict_0800 = NOON + 13 * HOUR;
         let j_mid = f.mission("Jarvis").id;
         {
             let db = f.history.db().unwrap();
@@ -6767,14 +6767,14 @@ mod tests {
             .unwrap();
             db.execute(
                 "UPDATE bot_missions SET next_ms=?1 WHERE bot=?2",
-                params![bkk_0030, jarvis_id],
+                params![ict_0030, jarvis_id],
             )
             .unwrap();
         }
 
-        // At 00:30 BKK (17:30 UTC), quiet hours skip Jarvis with 0 tokens, log `skipped_quiet_hours`,
-        // and advance next_ms to 07:00 BKK (00:00 UTC next day = NOON + 12h).
-        assert_eq!(f.at(bkk_0030, advance), 0);
+        // At 00:30 ICT (17:30 UTC), quiet hours skip Jarvis with 0 tokens, log `skipped_quiet_hours`,
+        // and advance next_ms to 07:00 ICT (00:00 UTC next day = NOON + 12h).
+        assert_eq!(f.at(ict_0030, advance), 0);
         assert!(!f.mission("Jarvis").running);
         assert!(pending(&f.history).is_empty());
         assert_eq!(f.mission("Jarvis").next_ms, NOON + 12 * HOUR);
@@ -6782,8 +6782,8 @@ mod tests {
         assert_eq!(j_log.last().unwrap().kind, "skipped_quiet_hours");
         assert!(j_log.last().unwrap().text.contains("Asia/Bangkok"), "{}", j_log.last().unwrap().text);
 
-        // Now fire a NEW urgent trigger AFTER Jarvis's last cycle (at 00:45 BKK) -> bypasses quiet hours!
-        let bkk_0045 = bkk_0030 + 15 * MINUTE;
+        // Now fire a NEW urgent trigger AFTER Jarvis's last cycle (at 00:45 ICT) -> bypasses quiet hours!
+        let ict_0045 = ict_0030 + 15 * MINUTE;
         {
             let db = f.history.db().unwrap();
             let trig_id: i64 = db
@@ -6792,30 +6792,30 @@ mod tests {
             db.execute(
                 "INSERT INTO trigger_events (trigger_id, dedupe_key, severity, summary, created_ms, updated_ms)
                  VALUES (?1, 'new-alert', 'urgent', 'Checkout down', ?2, ?2)",
-                params![trig_id, bkk_0045 - MINUTE],
+                params![trig_id, ict_0045 - MINUTE],
             )
             .unwrap();
             db.execute(
                 "UPDATE bot_missions SET next_ms=?1 WHERE bot=?2",
-                params![bkk_0045, jarvis_id],
+                params![ict_0045, jarvis_id],
             )
             .unwrap();
         }
-        assert_eq!(f.at(bkk_0045, advance), 1, "new urgent trigger must bypass BKK quiet hours");
-        let (_, tok) = f.typed("Jarvis", bkk_0045);
+        assert_eq!(f.at(ict_0045, advance), 1, "new urgent trigger must bypass ICT quiet hours");
+        let (_, tok) = f.typed("Jarvis", ict_0045);
         f.replies(
             "Jarvis",
-            bkk_0045 + MINUTE,
+            ict_0045 + MINUTE,
             &format!(r#"{{"cycle":"{tok}","outcome":"progress","value":"productive","did":"Handled alert"}}"#),
         );
 
-        // Verify waking hours (08:00 BKK) wakes normally without quiet-hours skip.
+        // Verify waking hours (08:00 ICT) wakes normally without quiet-hours skip.
         f.history
             .db()
             .unwrap()
-            .execute("UPDATE bot_missions SET next_ms=?1 WHERE bot=?2", params![bkk_0800, jarvis_id])
+            .execute("UPDATE bot_missions SET next_ms=?1 WHERE bot=?2", params![ict_0800, jarvis_id])
             .unwrap();
-        assert_eq!(f.at(bkk_0800, advance), 1);
+        assert_eq!(f.at(ict_0800, advance), 1);
     }
 
     #[test]

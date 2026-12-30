@@ -675,15 +675,29 @@ mod tests {
         matrix.route(db, kind, difficulty, installed, crate::history::now())
     }
 
-    const BKK: &str = "swarmhub-agy-4a8dc985a444";
+    /// A made-up second Antigravity account. Its id has the form of a managed account's, so its quota is its own.
+    const EXTRA: &str = "swarmhub-agy-123456abcdef";
+
+    /// The built-in matrix with that account last in every kind's orders, as an owner may add one for spillover.
+    fn with_extra_account() -> Matrix {
+        let mut matrix = Matrix::built_in();
+        let extra = Model { template: EXTRA.into(), optional: true, ..matrix.models["neon-high"].clone() };
+        matrix.models.insert("neon-high-extra".into(), extra);
+        for row in matrix.kinds.values_mut() {
+            for order in [Some(&mut row.order), row.easy.as_mut(), row.hard.as_mut()].into_iter().flatten() {
+                order.push(Candidate { key: "neon-high-extra".into(), tier: None });
+            }
+        }
+        matrix
+    }
 
     /// A reading of the second Antigravity account's Gemini quota, `age` ms old.
-    fn bkk_reading(db: &Connection, week: i64, age: i64) {
+    fn extra_reading(db: &Connection, week: i64, age: i64) {
         let now = crate::history::now();
-        let value = json!({"provider": "Antigravity Gemini", "template": BKK, "updated_ms": now - age,
+        let value = json!({"provider": "Antigravity Gemini", "template": EXTRA, "updated_ms": now - age,
             "secondary": {"used_percent": week, "window_mins": 10080, "resets_at": (now + 48 * HOUR) / 1000}});
         db.execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES('core',?1,?2) ON CONFLICT(core_id,account_id) DO UPDATE SET reading=excluded.reading",
-            params![BKK, value.to_string()]).unwrap();
+            params![EXTRA, value.to_string()]).unwrap();
     }
 
     #[test]
@@ -726,14 +740,16 @@ mod tests {
 
     #[test]
     fn the_second_antigravity_account_takes_what_is_left_over_and_nothing_depends_on_it() {
+        assert!(Matrix::built_in().models.values().all(|model| !model.optional), "a server adds its own extra account");
         with(|db, templates, catalog| {
-            let matrix = Matrix::built_in();
+            let matrix = with_extra_account();
+            assert_eq!(matrix.check(), Ok(()));
             let mut both = templates.to_vec();
-            both.push(template(BKK, "run-antigravity"));
-            assert!(fit(&both, catalog, &matrix.models["neon-high-bkk"].tier()).is_ok());
-            let why = |pick: &Pick| pick.skipped.iter().find(|s| s.model == "neon-high-bkk").map(|s| s.why);
+            both.push(template(EXTRA, "run-antigravity"));
+            assert!(fit(&both, catalog, &matrix.models["neon-high-extra"].tier()).is_ok());
+            let why = |pick: &Pick| pick.skipped.iter().find(|s| s.model == "neon-high-extra").map(|s| s.why);
 
-            bkk_reading(db, 5, 0);
+            extra_reading(db, 5, 0);
             assert_eq!(pick(db, &matrix, &both, catalog, Kind::OpsQuick).unwrap().key, "helium-high", "the main accounts go first");
             for provider in ["Claude", "Antigravity Gemini", "Antigravity Claude and GPT"] {
                 reading(db, provider, 100, 0, 48 * HOUR, 0);
@@ -741,36 +757,36 @@ mod tests {
             for kind in Kind::ALL {
                 for difficulty in [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard] {
                     let spill = pick_at(db, &matrix, &both, catalog, kind, difficulty).unwrap();
-                    assert_eq!((spill.key.as_str(), spill.tier.template.as_str()), ("neon-high-bkk", BKK), "{kind:?} {difficulty:?}");
+                    assert_eq!((spill.key.as_str(), spill.tier.template.as_str()), ("neon-high-extra", EXTRA), "{kind:?} {difficulty:?}");
                     // Without the account the answer is the usual one: when there is quota again.
                     let refused = pick_at(db, &matrix, templates, catalog, kind, difficulty).unwrap_err();
                     assert!(refused.contains("has quota left. Next reset"), "{refused}");
                 }
             }
             // An account that ended is not read any more, and one that is used up or off is skipped too.
-            bkk_reading(db, 5, 25 * HOUR);
+            extra_reading(db, 5, 25 * HOUR);
             assert!(pick(db, &matrix, &both, catalog, Kind::Coding).is_err());
-            bkk_reading(db, 100, 0);
+            extra_reading(db, 100, 0);
             assert!(pick(db, &matrix, &both, catalog, Kind::Coding).is_err());
-            bkk_reading(db, 5, 0);
+            extra_reading(db, 5, 0);
             let mut off = matrix.clone();
-            off.models.get_mut("neon-high-bkk").unwrap().enabled = false;
+            off.models.get_mut("neon-high-extra").unwrap().enabled = false;
             assert!(off.check().is_ok() && pick(db, &off, &both, catalog, Kind::Coding).is_err());
 
             // First in an order it is still only skipped.
             reading(db, "Claude", 10, 0, 48 * HOUR, 0);
             let mut first = matrix.clone();
-            first.kinds.get_mut(&Kind::Coding).unwrap().order = ["neon-high-bkk", "opus"]
+            first.kinds.get_mut(&Kind::Coding).unwrap().order = ["neon-high-extra", "opus"]
                 .map(|key| Candidate { key: key.into(), tier: None }).to_vec();
             let missing = pick(db, &first, templates, catalog, Kind::Coding).unwrap();
             assert_eq!((missing.key.as_str(), why(&missing)), ("opus", Some("unavailable")));
-            bkk_reading(db, 5, 25 * HOUR);
+            extra_reading(db, 5, 25 * HOUR);
             let ended = pick(db, &first, &both, catalog, Kind::Coding).unwrap();
             assert_eq!((ended.key.as_str(), why(&ended)), ("opus", Some("no_reading")));
 
             // It holds up neither a save without its template nor the removal of the account.
             assert!(Matrix::save(matrix.clone(), db, templates, catalog, false).is_ok());
-            assert!(accounts_in_use(db, BKK).is_empty() && !accounts_in_use(db, "swarmhub-antigravity").is_empty());
+            assert!(accounts_in_use(db, EXTRA).is_empty() && !accounts_in_use(db, "swarmhub-antigravity").is_empty());
             // An order may not consist of it alone.
             first.kinds.get_mut(&Kind::Coding).unwrap().order.truncate(1);
             assert!(first.check().unwrap_err().contains("not optional"));
@@ -948,7 +964,7 @@ mod tests {
         with(|db, templates, catalog| {
             let mut old = serde_json::to_value(Matrix::built_in()).unwrap();
             assert_eq!(old["kinds"]["coding"]["order"][0], json!({"model": "opus", "tier": 1}));
-            assert_eq!(old["kinds"]["vision_video_3d"]["order"], json!(["opus", "astra", "neon-high", "ag-opus", "neon-high-bkk"]));
+            assert_eq!(old["kinds"]["vision_video_3d"]["order"], json!(["opus", "astra", "neon-high", "ag-opus"]));
             for (kind, order) in [
                 ("coding", json!(["opus", "neon-high", "neon-medium"])), ("architecture_review", json!(["opus", "neon-high"])),
                 ("writing_pl", json!(["opus", "neon-high"])),

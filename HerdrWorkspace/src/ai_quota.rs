@@ -2068,7 +2068,7 @@ mod tests {
 
         db.execute(
             "INSERT INTO ai_accounts (id,program,label,template_name,cred_dir,created_ms) VALUES
-             ('4a8dc985a444','antigravity','Apex','swarmhub-agy-4a8dc985a444',?1,100),
+             ('123456abcdef','antigravity','Apex','swarmhub-agy-123456abcdef',?1,100),
              ('aabbcc112233','codex','Team Codex','swarmhub-codex-aabbcc112233',?2,200)",
             params![managed_agy_dir.to_string_lossy(), managed_codex_dir.to_string_lossy()],
         ).unwrap();
@@ -2086,7 +2086,7 @@ mod tests {
             history.file(),
             "core",
             &usage,
-            Some("swarmhub-antigravity-4a8dc985a444"),
+            Some("swarmhub-antigravity-123456abcdef"),
             Some("apex@example.com"),
         ).unwrap();
 
@@ -2120,7 +2120,7 @@ mod tests {
         assert!(default_agy.iter().all(|q| q.account_email.as_deref() == Some("konrad@gmail.com")));
 
         // Legacy template name still resolves managed label by managed_account_id and avoids duplicate placeholder.
-        let managed_agy: Vec<_> = rows.iter().filter(|q| q.managed_account_id.as_deref() == Some("4a8dc985a444")).collect();
+        let managed_agy: Vec<_> = rows.iter().filter(|q| q.managed_account_id.as_deref() == Some("123456abcdef")).collect();
         assert_eq!(managed_agy.len(), 2);
         assert!(managed_agy.iter().all(|q| q.account_label.as_deref() == Some("Apex") && q.account_email.as_deref() == Some("apex@example.com")));
 
@@ -2128,9 +2128,9 @@ mod tests {
         assert_eq!(claude.account_email.as_deref(), Some("claude-user@example.com"));
 
         // Renaming the managed account in ai_accounts immediately updates account_label.
-        db.execute("UPDATE ai_accounts SET label='Apex Renamed' WHERE id='4a8dc985a444'", []).unwrap();
+        db.execute("UPDATE ai_accounts SET label='Apex Renamed' WHERE id='123456abcdef'", []).unwrap();
         let renamed = readings_at_with_host(&db, "core", crate::history::now(), &host).unwrap();
-        let renamed_agy: Vec<_> = renamed.iter().filter(|q| q.managed_account_id.as_deref() == Some("4a8dc985a444")).collect();
+        let renamed_agy: Vec<_> = renamed.iter().filter(|q| q.managed_account_id.as_deref() == Some("123456abcdef")).collect();
         assert!(renamed_agy.iter().all(|q| q.account_label.as_deref() == Some("Apex Renamed")));
     }
 }

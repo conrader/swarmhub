@@ -72,7 +72,7 @@ pub(super) fn finish(db: &Connection, key: &str, finish: &str, now: i64) {
     let saved = db.execute(
         "UPDATE helper_routes SET finish=?2, ended_ms=?3,
              verdict=CASE WHEN (SELECT is_review FROM helpers h WHERE h.launch=helper_routes.launch)=1 THEN 'none' END
-         WHERE launch=(SELECT id FROM journal WHERE launch_key=?1) AND finish IS NULL",
+         WHERE launch IN (SELECT id FROM journal WHERE launch_key=?1) AND finish IS NULL",
         params![key, finish, now],
     );
     if let Err(error) = saved {
@@ -237,6 +237,29 @@ mod tests {
         assert_eq!(report["helpers"][0]["finish_rate"], 0.2);
         assert_eq!(report["reviews"][0]["verdicts"]["CONCERNS"], 1);
         assert_eq!(["Looks fine", "FAILED", "- FAIL: x"].map(verdict), ["none", "none", "FAIL"]);
+    }
+
+    #[test]
+    fn a_helpers_ending_is_recorded_when_another_journal_row_has_its_key() {
+        // The journal keeps `launch_key` unique, so these tables leave that out: the ending may not depend on it.
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE journal(id INTEGER PRIMARY KEY, launch_key TEXT);
+             CREATE TABLE helpers(launch INTEGER PRIMARY KEY, is_review INTEGER NOT NULL);
+             INSERT INTO journal VALUES(1,'same'),(2,'same'),(3,'other');
+             INSERT INTO helpers VALUES(2,1),(3,0);",
+        ).unwrap();
+        prepare(&db).unwrap();
+        for launch in [2, 3] {
+            save(&db, launch, Difficulty::Medium, &Route { source: "review", ..Route::default() }, 1000).unwrap();
+        }
+        finish(&db, "same", "timeout", 5000);
+        finish(&db, "same", "killed", 6000);
+        let ended = |launch: i64| db.query_row(
+            "SELECT finish,verdict,ended_ms FROM helper_routes WHERE launch=?1", [launch],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<i64>>(2)?))).unwrap();
+        assert_eq!(ended(2), (Some("timeout".into()), Some("none".into()), Some(5000)));
+        assert_eq!(ended(3), (None, None, None), "another helper is still open");
     }
 
     #[test]

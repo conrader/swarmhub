@@ -1239,21 +1239,22 @@ async fn matrix_request(w: &Workspace, key: &str, change: Option<Option<String>>
     let mut db = stored(w.history.db())?;
     let (current, problem) = Matrix::load(&db);
     let now = crate::history::now();
-    let shown = |matrix: &Matrix, db: &rusqlite::Connection| {
+    let shown = |matrix: &Matrix, db: &rusqlite::Connection, problem: Option<&str>| {
         serde_json::to_string_pretty(&serde_json::json!({
             "matrix": matrix, "problem": problem, "now": matrix.overview(db, installed, now)
         })).map_err(|_| STORAGE.to_owned())
     };
     match change {
         None => Ok(current.kinds_text(&db, installed, now)),
-        Some(None) => shown(&current, &db),
+        Some(None) => shown(&current, &db, problem.as_deref()),
         Some(Some(change)) => {
             if !matches!(crate::bots::of_launch(&db, key), Ok(crate::bots::Who::Bot(bot)) if bot.main) {
                 return Err("Only the main bot can change which models helpers use.".into());
             }
             let next = current.merged(&change)?;
             match Matrix::save(next, &mut db, &templates, &catalog, true) {
-                Ok(saved) => shown(&saved, &db),
+                // What was wrong with the row before is gone: a valid one has replaced it.
+                Ok(saved) => shown(&saved, &db, None),
                 Err(matrix::SaveError::Stale) => Err("Someone saved it after you read it. Read it again with helper_matrix_show.".into()),
                 Err(matrix::SaveError::Refused(why)) => Err(why),
                 Err(matrix::SaveError::Storage) => Err(STORAGE.into()),
@@ -4634,9 +4635,9 @@ mod tests {
             .unwrap()
         };
         let name = |templates: &[core::Template]| antigravity_template(templates, &catalog).map(|t| t.name.clone());
-        let (added, main) = (agy("swarmhub-agy-4a8dc985a444"), agy("swarmhub-antigravity"));
+        let (added, main) = (agy("swarmhub-agy-123456abcdef"), agy("swarmhub-antigravity"));
         assert_eq!(name(&[added.clone(), codex.clone(), main]).as_deref(), Some("swarmhub-antigravity"));
-        assert_eq!(name(&[added]).as_deref(), Some("swarmhub-agy-4a8dc985a444"));
+        assert_eq!(name(&[added]).as_deref(), Some("swarmhub-agy-123456abcdef"));
         assert_eq!(name(&[codex]), None);
     }
 
@@ -6556,7 +6557,7 @@ mod tests {
 
         let managed = [
             (
-                "swarmhub-agy-4a8dc985a444",
+                "swarmhub-agy-123456abcdef",
                 "SWARMHUB_MANAGED_ANTIGRAVITY_HOME",
                 "run-antigravity",
                 ModelAgent::Antigravity,
@@ -6618,7 +6619,7 @@ mod tests {
         }
 
         // Tampered managed templates (extra env overrides, wrong template label, wrong supplier home) are rejected.
-        let agy_name = "swarmhub-agy-4a8dc985a444";
+        let agy_name = "swarmhub-agy-123456abcdef";
         let base_agy = review_command("run-antigravity");
         for bad_cmd in [
             format!("SWARMHUB_MANAGED_ANTIGRAVITY_HOME=abc SWARMHUB_LAUNCH_MODEL=other {base_agy}"),

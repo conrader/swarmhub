@@ -6500,7 +6500,7 @@ for raw in sys.stdin:
         std::fs::create_dir_all(default_home.join(unified).parent().unwrap()).unwrap();
         std::fs::write(default_home.join(unified), b"default-token").unwrap();
 
-        let acct_id = "4a8dc985a444";
+        let acct_id = "123456abcdef";
         let template = format!("swarmhub-agy-{acct_id}");
         let cred_dir = crate::ai_accounts::credential_dir(journal, &template).unwrap();
         std::fs::create_dir_all(cred_dir.join(".gemini/antigravity-cli")).unwrap();
@@ -6658,7 +6658,7 @@ for line in sys.stdin:
             lock_wait: Duration::from_secs(1),
         };
 
-        for acct in ["default:/home/a", "default:/home/a", "managed:/state/4a8dc985a444", "managed:/state/4a8dc985a444"] {
+        for acct in ["default:/home/a", "default:/home/a", "managed:/state/123456abcdef", "managed:/state/123456abcdef"] {
             let bin = script.clone();
             let acct_owned = acct.to_owned();
             let res = pool

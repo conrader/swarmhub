@@ -101,12 +101,11 @@ struct HerdrHelperKindsSection: View {
         matrix.title(of: model)
     }
 
-    /// What the saved list starts on now. The server says it for the kind's own difficulty only.
+    /// What the saved list starts on now. The server says it for the kind's own difficulty only, so only on the list that decides it.
     private func startsOn(_ list: HerdrHelperMatrix.List) -> String? {
-        guard let kind = saved?.matrix.kinds[list.kind], kind.difficulty == (list.level?.rawValue ?? kind.difficulty),
-              let pick = saved?.now?.picks?[list.kind] else { return nil }
+        guard let matrix = saved?.matrix, matrix.usesOwnDifficulty(list), let pick = saved?.now?.picks?[list.kind] else { return nil }
         if let problem = pick.problem { return problem }
-        guard let model = pick.model, let matrix = saved?.matrix else { return nil }
+        guard let model = pick.model else { return nil }
         return "Starts on \(name(model, in: matrix)) now" + (pick.reason.map { " (\($0))." } ?? ".")
     }
 

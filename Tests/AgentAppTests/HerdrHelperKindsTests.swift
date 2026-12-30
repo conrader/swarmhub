@@ -99,16 +99,30 @@ private func sentBody(_ request: URLRequest) -> [String: Any] {
 @Test func helperKindsKeepAnOptionalAccountAndNoListDependsOnIt() throws {
     let json = matrixJSON.replacingOccurrences(of: #""note":"No flat-rate plan"}},"#, with: #"""
         "note":"No flat-rate plan"},
-          "neon-high-bkk":{"template":"swarmhub-agy-4a8dc985a444","model":"gemini-4-neon-high","weight":4,"enabled":true,"optional":true}},
+          "neon-high-extra":{"template":"swarmhub-agy-123456abcdef","model":"gemini-4-neon-high","weight":4,"enabled":true,"optional":true}},
         """#)
     var matrix = try decoded(HerdrHelperMatrix.self, json)
-    #expect(matrix.models["neon-high-bkk"]?.optional == true && matrix.models["opus"]?.optional == nil)
+    #expect(matrix.models["neon-high-extra"]?.optional == true && matrix.models["opus"]?.optional == nil)
     var original = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
     original["owner_enabled"] = nil
     #expect(NSDictionary(dictionary: matrix.body) == NSDictionary(dictionary: original), "the server gets the field back")
-    #expect(matrix.title(of: "neon-high-bkk") != matrix.title(of: "neon-high") && matrix.title(of: "neon-high-bkk").contains("neon-high-bkk"), "the same model of two accounts")
-    matrix[.init(kind: "later_kind")] = ["neon-high-bkk"]
+    #expect(matrix.title(of: "neon-high-extra") != matrix.title(of: "neon-high") && matrix.title(of: "neon-high-extra").contains("neon-high-extra"), "the same model of two accounts")
+    matrix[.init(kind: "later_kind")] = ["neon-high-extra"]
     #expect(matrix.problem == "Turn on at least one model for later_kind.")
+}
+
+@Test func helperKindsSayWhatStartsOnTheOneListTheKindsOwnDifficultyUses() throws {
+    var matrix = try decoded(HerdrHelperMatrix.self, matrixJSON)
+    let coding = HerdrHelperMatrix.List(kind: "coding"), easy = HerdrHelperMatrix.List(kind: "coding", level: .easy)
+    func using() -> [HerdrHelperMatrix.List] { matrix.lists.filter { $0.kind == "coding" && matrix.usesOwnDifficulty($0) } }
+    #expect(using() == [coding], "medium has no list of its own")
+    matrix.kinds["coding"]?.difficulty = "easy"
+    #expect(using() == [easy], "the general list does not decide while easy tasks have their own")
+    matrix.kinds["coding"]?.difficulty = "hard"
+    #expect(using() == [coding], "without a list for hard tasks the general one decides")
+    matrix.kinds["coding"]?.hard = ["opus"]
+    #expect(using() == [.init(kind: "coding", level: .hard)])
+    #expect(!matrix.usesOwnDifficulty(.init(kind: "missing")))
 }
 
 @Test func helperKindsShowEachModelsQuota() throws {

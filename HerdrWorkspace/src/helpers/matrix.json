@@ -11,16 +11,15 @@
     "hydrogen-medium": {"template": "swarmhub-antigravity", "model": "gemini-4-hydrogen-medium", "weight": 1, "enabled": true},
     "astra": {"template": "swarmhub-codex", "model": "gpt-6.3-astra", "weight": 10, "enabled": false, "note": "No flat-rate plan"},
     "ag-sonnet": {"template": "swarmhub-antigravity", "model": "claude-sonnet-5-5-medium", "weight": 2, "enabled": true},
-    "ag-opus": {"template": "swarmhub-antigravity", "model": "claude-opus-5-5-high", "weight": 4, "enabled": true},
-    "neon-high-bkk": {"template": "swarmhub-agy-4a8dc985a444", "model": "gemini-4-neon-high", "weight": 4, "enabled": true, "optional": true, "note": "Second Antigravity account (bkk), temporary. Skipped while it is missing or has no recent quota reading."}
+    "ag-opus": {"template": "swarmhub-antigravity", "model": "claude-opus-5-5-high", "weight": 4, "enabled": true}
   },
   "kinds": {
-    "vision_video_3d": {"difficulty": "hard", "spend_near_limit": true, "order": ["opus", "astra", "neon-high", "ag-opus", "neon-high-bkk"]},
-    "coding": {"difficulty": "medium", "order": [{"model": "opus", "tier": 1}, {"model": "neon-high", "tier": 1}, {"model": "ag-opus", "tier": 2}, {"model": "ag-sonnet", "tier": 3}, {"model": "neon-medium", "tier": 4}, {"model": "neon-high-bkk", "tier": 5}], "easy": ["neon-medium", "hydrogen-medium", "ag-sonnet", "opus", "neon-high-bkk"], "hard": ["opus", "ag-opus", "neon-high", "ag-sonnet", "neon-high-bkk"]},
-    "architecture_review": {"difficulty": "hard", "spend_near_limit": true, "order": ["opus", "ag-opus", "neon-high", "neon-high-bkk"]},
-    "research_long_ctx": {"difficulty": "medium", "order": ["neon-high", "opus", "ag-opus", "neon-high-bkk"], "easy": ["neon-medium", "neon-high", "ag-sonnet", "neon-high-bkk"], "hard": ["opus", "neon-high", "ag-opus", "neon-high-bkk"]},
-    "ops_quick": {"difficulty": "easy", "order": ["helium-high", "hydrogen-medium", "neon-medium", "ag-sonnet", "neon-high-bkk"]},
-    "writing_pl": {"difficulty": "easy", "order": [{"model": "opus", "tier": 1}, {"model": "neon-high", "tier": 1}, {"model": "ag-opus", "tier": 2}, {"model": "ag-sonnet", "tier": 3}, {"model": "neon-high-bkk", "tier": 4}]}
+    "vision_video_3d": {"difficulty": "hard", "spend_near_limit": true, "order": ["opus", "astra", "neon-high", "ag-opus"]},
+    "coding": {"difficulty": "medium", "order": [{"model": "opus", "tier": 1}, {"model": "neon-high", "tier": 1}, {"model": "ag-opus", "tier": 2}, {"model": "ag-sonnet", "tier": 3}, {"model": "neon-medium", "tier": 4}], "easy": ["neon-medium", "hydrogen-medium", "ag-sonnet", "opus"], "hard": ["opus", "ag-opus", "neon-high", "ag-sonnet"]},
+    "architecture_review": {"difficulty": "hard", "spend_near_limit": true, "order": ["opus", "ag-opus", "neon-high"]},
+    "research_long_ctx": {"difficulty": "medium", "order": ["neon-high", "opus", "ag-opus"], "easy": ["neon-medium", "neon-high", "ag-sonnet"], "hard": ["opus", "neon-high", "ag-opus"]},
+    "ops_quick": {"difficulty": "easy", "order": ["helium-high", "hydrogen-medium", "neon-medium", "ag-sonnet"]},
+    "writing_pl": {"difficulty": "easy", "order": [{"model": "opus", "tier": 1}, {"model": "neon-high", "tier": 1}, {"model": "ag-opus", "tier": 2}, {"model": "ag-sonnet", "tier": 3}]}
   },
   "review": {"order": ["neon-high", "opus", "ag-opus", "ag-sonnet"], "effort": {"opus": "medium"}, "allow_same_provider": false}
 }

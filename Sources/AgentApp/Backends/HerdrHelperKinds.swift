@@ -173,6 +173,18 @@ extension HerdrHelperMatrix {
         }
     }
 
+    /// Whether the kind's own difficulty is decided by this list: by its easy or hard list if there is one for that
+    /// difficulty, else by the general one.
+    func usesOwnDifficulty(_ list: List) -> Bool {
+        guard let kind = kinds[list.kind] else { return false }
+        let own: List.Level? = switch List.Level(rawValue: kind.difficulty) {
+        case .easy where kind.easy != nil: .easy
+        case .hard where kind.hard != nil: .hard
+        default: nil
+        }
+        return list.level == own
+    }
+
     subscript(list: List) -> [Candidate] {
         get {
             switch list.level {
