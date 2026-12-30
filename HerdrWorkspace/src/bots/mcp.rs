@@ -2165,7 +2165,7 @@ fn tool_definitions_for(
         },
         {
             "name": "bot_create",
-            "description": "Create a new bot on this server immediately (main bot only). Use when the person asks you to create a bot without waiting for a separate approval card.",
+            "description": "Create a new bot on this server immediately (main bot only). Use when the person asks you to create a bot without waiting for a separate approval card. The answer has its name and id; without initial_brief it waits for your bot_handoff.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2174,6 +2174,7 @@ fn tool_definitions_for(
                     "template": { "type": "string", "description": "Optional runtime template name; defaults to the main bot's template." },
                     "model": { "type": "string", "description": "Optional model ID; defaults to the main bot's model when template matches, or the server default." },
                     "mission": { "type": "string", "description": "Optional initial standing mission objective." },
+                    "initial_brief": { "type": "string", "maxLength": 4000, "description": "Optional first task, handed to the new bot from you as soon as it exists." },
                     "autonomy": { "type": "string", "enum": ["careful", "balanced", "full"], "description": "Optional autonomy level." },
                     "document_read_only": { "type": "boolean", "default": false, "description": "Optional read-only document review mode." }
                 },

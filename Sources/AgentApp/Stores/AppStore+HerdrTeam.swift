@@ -108,6 +108,7 @@ extension AppStore {
             ensureError = error
             ready = true
         }
+        if ensureError == nil { await deliverProposalDecisions(on: server, coordinated: ready) }
         guard ready, let client = try? herdrClient(for: server) else {
             if let ensureError {
                 let reason = ensureError.localizedDescription

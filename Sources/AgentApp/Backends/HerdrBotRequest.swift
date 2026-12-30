@@ -23,13 +23,15 @@ struct HerdrBotRequest: Codable, Equatable, Sendable {
     /// The lasting direction the new bot works on in cycles (`bots/missions.rs`); nil creates it without one.
     var missionReason: String?
     var mission: String?
+    /// The first task, handed to the new bot by the bot that proposed it. nil leaves the briefing to that bot.
+    var initialBrief: String?
     /// The main bot wrote `"decision":"decided"`: it created the bot on its own decision. False asks the person.
     var decided = false
 
     static let op = "create_bot", nameLimit = 40, instructionsLimit = 6_000, perReply = 8
     static let decidedWord = "decided", askWord = "ask"
     /// Active sessions that only received the older creation instructions need the updated note.
-    static let marker = "\"mission\":\""
+    static let marker = "\"initial_brief\""
 
     /// Every creation request in a reply, in order; one per name. A fence that is not valid JSON, or still being
     /// written, yields nothing.
@@ -89,6 +91,8 @@ struct HerdrBotRequest: Codable, Equatable, Sendable {
         runtime = word(object["runtime"]); model = word(object["model"], limit: 160)
         missionReason = word(object["mission_reason"], limit: 800)
         mission = word(object["mission"], limit: MissionCopy.objectiveLimit)
+        // Kept whole: the server refuses one that is too long and tells the bot, instead of cutting a task short.
+        initialBrief = word(object["initial_brief"], limit: .max)
         if object["review_reason"] != nil {
             let reason = (object["review_reason"] as? String)?.split(whereSeparator: \.isWhitespace).joined(separator: " ") ?? ""
             reviewReason = reason.isEmpty ? "The main bot flagged this role for your review." : String(reason.prefix(500))
@@ -146,10 +150,11 @@ struct HerdrBotRequest: Codable, Equatable, Sendable {
         ```
 
         \(decision) For payments, credentials, access grants or production changes, always add "review_reason" explaining the sensitive responsibility, even when the person requested the role. A flagged bot is only proposed until the person chooses Create. Omit this field for routine roles. \
-        Limit the name to \(nameLimit) characters. Address the standing instructions to the new bot. Always add "mission": the lasting direction the bot works on around the clock. For a decided role, add "mission_reason" explaining why this direction is needed. Only if the person asks for a look: "avatar":{"shape":"","colour":""}. Shapes: \(shapes.joined(separator: ", ")). Colours: \(colours.joined(separator: ", ")). \
-        For read-only document review, set "document_read_only":true and "runtime":"OpenCode". The workspace limits model tools to reading files. This can be combined with spend_cap_usd.
-        Optional "runtime" names an agent program such as Claude, Codex, Antigravity or OpenCode; default is yours. Set "model" only for an explicitly requested model ID; otherwise use Recommended. For a capped OpenCode role include "spend_cap_usd" in USD. Put multiple proposals in one JSON array. The app hides the block. \
-        Other bots cannot create bots and ask you instead. Such a request reaches you as a message that starts with \
+        Names: at most \(nameLimit) characters. Address the instructions to the new bot. \
+        Optional "initial_brief": its first task, sent on creation. SwarmHub wakes you after Create or Dismiss. Always add "mission": the lasting direction the bot works on around the clock. For a decided role, add "mission_reason" explaining why this direction is needed. Only if the person asks for a look: "avatar":{"shape":"","colour":""}. Shapes: \(shapes.joined(separator: ", ")). Colours: \(colours.joined(separator: ", ")). \
+        For read-only document review, set "document_read_only":true and "runtime":"OpenCode". Its tools only read files. Combines with spend_cap_usd.
+        Optional "runtime" names a program such as Claude, Codex, Antigravity or OpenCode; default is yours. Set "model" only for an explicitly requested model ID; otherwise use Recommended. For a capped OpenCode role set "spend_cap_usd". Put several in one JSON array; the app hides the block. \
+        Other bots cannot create bots and ask you instead. Such a request starts with \
         "\(HerdrBotRelay.requestLead)". Answer it with a create_bot block, or refuse with \
         {"op":"\(HerdrBotDecline.op)","name":"…","reason":"…"} in the same kind of block; SwarmHub tells the asking bot the outcome. \
         Do not start agents or write files to create a bot yourself.

@@ -1,7 +1,7 @@
 //! Bots for the app: the directory it registers its bots in, each bot's history, check-ins and promises, the
 //! settings, and one stream of events for all bots. The README has the contract ("Bots on the server").
 
-use super::{Bot, Refused, Registration, Settings, desk, goals, missions, plans, playbooks, rules};
+use super::{Bot, Refused, Registration, Settings, create, desk, goals, missions, plans, playbooks, rules};
 use crate::Workspace;
 use axum::{
     Json, Router,
@@ -68,6 +68,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/{id}/remove", post(remove))
         .route("/api/bots/{id}/stop", post(stop))
         .route("/api/bots/{id}/read", post(read))
+        .route("/api/bots/{id}/proposals/decision", post(decide_proposal))
         .route("/api/bots/{id}/journal", get(bot_journal))
         .route("/api/bots/{id}/playbooks", get(list_playbooks).post(upsert_playbook))
         .route("/api/bots/{id}/playbooks/{slug}/verify", post(verify_playbook))
@@ -1247,6 +1248,26 @@ async fn stop(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
         })?;
         desk::kick();
         Ok(Json(json!({"ended":ended})).into_response())
+    })())
+}
+
+/// The person's answer to a bot's proposal for a new bot, reported by the app that showed the card and created it.
+async fn decide_proposal(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
+    answered((|| {
+        let decision: create::ProposalDecision = body(
+            &bytes,
+            "Send proposal, name and outcome (created or declined), for a created bot its id as bot, and optionally initial_brief and by_person.",
+        )?;
+        let answer = for_bot(&w, &id, |ctx, bot| create::decided(ctx, bot, &decision))?.map_err(|why| match why {
+            create::DecisionRefusal::NotRegistered => refusal(
+                StatusCode::CONFLICT,
+                "bot_not_registered",
+                "The new bot is not registered on this server yet. Register it, then send this again.",
+            ),
+            create::DecisionRefusal::Invalid(why) => invalid(why),
+        })?;
+        desk::kick();
+        Ok(Json(json!({"decision":answer})).into_response())
     })())
 }
 
