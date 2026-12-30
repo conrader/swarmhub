@@ -115,7 +115,6 @@ extension AppStore {
         captureAttachments(user, readers: [bot.id])
         pinSubmission(user, bot: bot)
         user.metadata[SteerKey.steer] = "sent"
-        stampOutgoingBubbleGroupIfUnread(user, in: bot)
         let activeTurn = turn(in: bot)
         let activeOrigin = steerOrigin(activeTurn)
         let placeholder: ChatMessage? = activeOrigin == nil

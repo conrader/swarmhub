@@ -277,7 +277,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
             if oldValue[TurnWaitCopy.key] != metadata[TurnWaitCopy.key]
                 || oldValue[OutgoingMessageReceipt.deliveredKey] != metadata[OutgoingMessageReceipt.deliveredKey]
                 || oldValue[OutgoingMessageReceipt.readKey] != metadata[OutgoingMessageReceipt.readKey]
-                || oldValue[OutgoingMessageReceipt.attachedToKey] != metadata[OutgoingMessageReceipt.attachedToKey]
+                || oldValue[QuickAckKey.held] != metadata[QuickAckKey.held]
                 || oldValue[SteerKey.steer] != metadata[SteerKey.steer]
                 || oldValue[AppStore.herdrTaskIDKey] != metadata[AppStore.herdrTaskIDKey]
                 || oldValue[HerdrMessageDelivery.key] != metadata[HerdrMessageDelivery.key]

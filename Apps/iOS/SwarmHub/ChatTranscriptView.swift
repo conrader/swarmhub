@@ -45,9 +45,9 @@ struct ChatTranscriptView: View {
         }
     }
 
-    private func resolvedEntryID(forJournalID id: Int, in displayEntries: [CoalescedTimelineEntry]) -> String? {
-        if let entry = displayEntries.first(where: { $0.journalIDs.contains(id) && $0.line?.role == .person })
-            ?? displayEntries.first(where: { $0.journalIDs.contains(id) }) {
+    private func resolvedEntryID(forJournalID id: Int, in displayEntries: [TimelineDisplayEntry]) -> String? {
+        if let entry = displayEntries.first(where: { $0.line?.journalID == id && $0.line?.role == .person })
+            ?? displayEntries.first(where: { $0.line?.journalID == id }) {
             return entry.id
         }
         return chat.entryID(forJournalID: id)
@@ -148,9 +148,7 @@ struct ChatTranscriptView: View {
                             DayLine(title: day).equatable()
                         } else if let line = entry.line {
                             let item = outboxByID[line.displayID]
-                            let queuedCancelID = entry.displayIDs.reversed()
-                                .compactMap { outboxByID[$0] }
-                                .first { $0.session?.core == "" && $0.delivery == .queued && $0.taskID != nil }?.id
+                            let isCancellable = item.map { $0.session?.core == "" && $0.delivery == .queued && $0.taskID != nil } == true
                             let exchangeSender = line.exchange.flatMap { store?.partyLook(id: $0.fromID, name: $0.from) }
                             let exchangeReceiver = line.exchange.flatMap { store?.partyLook(id: $0.toID, name: $0.to) }
                             LineView(line: line, time: entry.time,
@@ -160,10 +158,10 @@ struct ChatTranscriptView: View {
                                      reviewed: item?.reviewed == true,
                                      review: item?.needsReview == true ? { allowAnotherSend?(line.displayID) } : nil,
                                      dismissFailure: chat.showsSendFailureBadge(for: line) ? dismissSendFailure : nil,
-                                     cancelQueuedID: queuedCancelID,
+                                     cancelQueuedID: isCancellable ? item?.id : nil,
                                      cancelQueued: cancelQueued,
                                      isHighlighted: highlightedEntryID == entry.id,
-                                     isAwaitingAnswer: entry.displayIDs.contains(where: { awaitingAnswerIDs.contains($0) }),
+                                     isAwaitingAnswer: awaitingAnswerIDs.contains(line.displayID),
                                      choiceState: line.choices != nil ? chat.choiceState(for: line.id) : .open(),
                                      onJump: { jumpToJournalID($0) },
                                      exchangeSender: exchangeSender,
@@ -172,7 +170,6 @@ struct ChatTranscriptView: View {
                                      toggleExchange: { toggleExchange(line.displayID) },
                                      emailDraftSession: chat.session,
                                      emailDraftConnection: connection,
-                                     coalescedTexts: entry.coalescedTexts,
                                      receiptStatus: entry.receipt,
                                      tint: tint,
                                      choose: { option, choices in answer(option, choices, line.id) })

@@ -4659,6 +4659,62 @@ mod tests {
         assert!(History::pending_person_messages(&db).unwrap().is_empty());
     }
 
+    /// Only messages still waiting together go to the bot as one prompt, and each keeps its own journal row.
+    #[test]
+    fn person_messages_combine_only_while_unsent_and_keep_their_own_rows() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("workspace");
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state":"live","address":"t1","created_ms":10
+        })).unwrap();
+        let mut tasks = Vec::new();
+        {
+            let history = History::open_at(&data).unwrap();
+            let mut queue = |text: &str| {
+                let (task, _) = history.start_task("core", &agent, text, None, false, &[]).unwrap();
+                history.enqueue_person_pending(Some("bot"), "core", &agent, task, text).unwrap();
+                tasks.push(task);
+                task
+            };
+
+            // The second message arrives while the first is being delivered, so it goes out alone.
+            let first = queue("First");
+            let mut db = history.db().unwrap();
+            let head = History::pending_person_messages(&db).unwrap().remove(0);
+            let (sent, prompt) = History::claim_person_burst(&mut db, &head, true).unwrap().unwrap();
+            assert_eq!(sent.iter().map(|p| p.task).collect::<Vec<_>>(), vec![first]);
+            assert_eq!(prompt, "First");
+            drop(db);
+            let second = queue("Second");
+            let mut db = history.db().unwrap();
+            assert!(History::pending_person_messages(&db).unwrap().is_empty());
+            History::finish_person_burst(&mut db, &sent, "delivered", State::Sent, None).unwrap();
+
+            // The third joins the second: both are still waiting.
+            drop(db);
+            let third = queue("Third");
+            let mut db = history.db().unwrap();
+            let head = History::pending_person_messages(&db).unwrap().remove(0);
+            let (batch, prompt) = History::claim_person_burst(&mut db, &head, true).unwrap().unwrap();
+            assert_eq!(batch.iter().map(|p| p.task).collect::<Vec<_>>(), vec![second, third]);
+            assert!(!prompt.contains("First"));
+            assert!(prompt.contains("Second") && prompt.contains("Third"));
+            History::finish_person_burst(&mut db, &batch, "delivered", State::Sent, None).unwrap();
+        }
+
+        let reopened = History::open_at(&data).unwrap();
+        let page = reopened.page("core", "t1", 10, None).unwrap();
+        let mut rows: Vec<(i64, String)> = page.items.iter()
+            .filter(|item| item.kind == "task")
+            .map(|item| (item.id, item.text.clone()))
+            .collect();
+        rows.sort();
+        let expected: Vec<(i64, String)> = tasks.into_iter()
+            .zip(["First", "Second", "Third"].map(String::from))
+            .collect();
+        assert_eq!(rows, expected);
+    }
+
     #[test]
     fn person_pending_expires_after_ten_minute_ttl() {
         let dir = tempfile::tempdir().unwrap();

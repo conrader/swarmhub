@@ -190,172 +190,93 @@ import Testing
     #expect(attachments.isEmpty)
 }
 
-// MARK: - Unread Outgoing Bubble Coalescing (#55347)
+// MARK: - Only an unsent burst shares a bubble (#81566)
 
-@Test @MainActor func optimisticSendsCoalesceIntoUnreadBubbleUntilReadOrReplied() {
-    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
-    let bot = Bot(name: "Jarvis", backend: .herdr)
-    store.bots = [bot]
-
-    // First message: sent (✓), NOT yet read
-    let m1 = ChatMessage(role: .user, content: "First part")
-    m1.confirmWorkspaceTask(10, server: "srv")
-    m1.metadata[HerdrMessageDelivery.key] = HerdrMessageDelivery.queued.rawValue
-    store.stampOutgoingBubbleGroupIfUnread(m1, in: bot)
-    bot.messages.append(m1)
-
-    // Second message sent while m1 is still `.sent` (✓) -> attaches to m1 immediately
-    let m2 = ChatMessage(role: .user, content: "Second part")
-    m2.confirmWorkspaceTask(11, server: "srv")
-    m2.metadata[HerdrMessageDelivery.key] = HerdrMessageDelivery.sent.rawValue // delivered ✓✓, still unread
-    store.stampOutgoingBubbleGroupIfUnread(m2, in: bot)
-    bot.messages.append(m2)
-    #expect(m2.metadata[OutgoingMessageReceipt.attachedToKey] == m1.id.uuidString)
-
-    // Third message sent while bubble is still unread (`.pending`) -> attaches to same root m1
-    let m3 = ChatMessage(role: .user, content: "Third part")
-    store.stampOutgoingBubbleGroupIfUnread(m3, in: bot)
-    bot.messages.append(m3)
-    #expect(m3.metadata[OutgoingMessageReceipt.attachedToKey] == m1.id.uuidString)
-
-    let unreadProjection = ChatQueuePresentation(bot.messages)
-    #expect(unreadProjection.coalescedFollowersByLeadID[m1.id]?.map(\.id) == [m2.id, m3.id])
-    #expect(unreadProjection.coalescedHiddenIDs == [m2.id, m3.id])
-    // Aggregate receipt uses least-advanced state (`m3` is still pending)
-    #expect(OutgoingMessageReceipt.resolve(for: [m1, m2, m3]) == .pending)
-
-    // Once m1..m3 are read (blue ✓✓), they STAY coalesced together, and m4 starts a FRESH bubble!
-    m1.markReceiptRead()
-    m2.markReceiptRead()
-    m3.markReceiptRead()
-    #expect(OutgoingMessageReceipt.resolve(for: [m1, m2, m3]) == .read)
-
-    let m4 = ChatMessage(role: .user, content: "Fresh bubble after read")
-    m4.markReceiptDelivered()
-    store.stampOutgoingBubbleGroupIfUnread(m4, in: bot)
-    bot.messages.append(m4)
-    #expect(m4.metadata[OutgoingMessageReceipt.attachedToKey] == nil)
-
-    let afterReadProjection = ChatQueuePresentation(bot.messages)
-    #expect(afterReadProjection.coalescedFollowersByLeadID[m1.id]?.map(\.id) == [m2.id, m3.id])
-    #expect(afterReadProjection.coalescedFollowersByLeadID[m4.id] == nil)
-    #expect(!afterReadProjection.coalescedHiddenIDs.contains(m4.id))
-
-    // Once a bot reply appears after delivered m4, m5 starts a FRESH bubble and delivered m4 becomes `.read`
-    let reply = ChatMessage(role: .assistant, content: "Got it!", turnState: .finished)
-    bot.messages.append(reply)
-    let m5 = ChatMessage(role: .user, content: "Fresh bubble after bot reply")
-    store.stampOutgoingBubbleGroupIfUnread(m5, in: bot)
-    bot.messages.append(m5)
-    #expect(m5.metadata[OutgoingMessageReceipt.attachedToKey] == nil)
-
-    let afterReplyProjection = ChatQueuePresentation(bot.messages)
-    #expect(afterReplyProjection.hasFollowingAssistantReplyByID.contains(m4.id))
-    #expect(!afterReplyProjection.coalescedHiddenIDs.contains(m5.id))
-    #expect(OutgoingMessageReceipt.resolve(for: m4, hasFollowingAssistantReply: true) == .read)
+@MainActor private func expectSeparateBubbles(_ messages: [ChatMessage], _ comment: Comment? = nil,
+                                              sourceLocation: SourceLocation = #_sourceLocation) {
+    let shown = ChatQueuePresentation(messages)
+    #expect(shown.coalescedHiddenIDs.isEmpty, comment, sourceLocation: sourceLocation)
+    #expect(shown.coalescedFollowersByLeadID.isEmpty, comment, sourceLocation: sourceLocation)
+    #expect(shown.coalescedLeadByFollowerID.isEmpty, comment, sourceLocation: sourceLocation)
 }
 
-@Test @MainActor func reconciledJournalItemsCoalesceWhenUnreadAndSplitAfterReadOrReply() {
-    // Reconciled journal items arriving from server (no local `attachedToKey` stamped):
+@Test @MainActor func messageSentAfterAnEarlierOneKeepsItsOwnBubbleInEveryState() {
+    let first = ChatMessage(role: .user, content: "First")
+    let second = ChatMessage(role: .user, content: "Second")
+    expectSeparateBubbles([first, second], "two submissions on their way")
+
+    first.confirmWorkspaceTask(10, server: "srv")
+    first.metadata[HerdrMessageDelivery.key] = HerdrMessageDelivery.queued.rawValue
+    expectSeparateBubbles([first, second], "first is sent")
+
+    first.markReceiptDelivered()
+    expectSeparateBubbles([first, second], "first is delivered")
+
+    second.confirmWorkspaceTask(11, server: "srv")
+    second.markReceiptDelivered()
+    expectSeparateBubbles([first, second], "both are delivered, neither is read")
+
+    first.markReceiptRead()
+    second.markReceiptRead()
+    expectSeparateBubbles([first, second], "both are read")
+
+    // A line held for the next burst does not join a message that was already sent.
+    let held = ChatMessage(role: .user, content: "Third", metadata: [QuickAckKey.held: UUID().uuidString])
+    expectSeparateBubbles([first, second, held])
+}
+
+@Test @MainActor func reloadedJournalMessagesStaySeparateEvenWithASharedReply() {
     let j1 = ChatMessage(role: .user, content: "Hey from phone", metadata: [
         AppStore.herdrTaskIDKey: "srv:201",
-        "herdrJournal": "srv:201",
-        HerdrMessageDelivery.key: HerdrMessageDelivery.queued.rawValue
+        HerdrMessageDelivery.key: HerdrMessageDelivery.sent.rawValue
     ])
     let j2 = ChatMessage(role: .user, content: "Also check staging", metadata: [
         AppStore.herdrTaskIDKey: "srv:202",
-        "herdrJournal": "srv:202",
-        HerdrMessageDelivery.key: HerdrMessageDelivery.sent.rawValue
+        HerdrMessageDelivery.key: HerdrMessageDelivery.queued.rawValue
     ])
+    expectSeparateBubbles([j1, j2])
 
-    // Both unread -> coalesce into one expanded bubble; aggregate receipt is `.sent` (min of sent & delivered).
-    let unread = ChatQueuePresentation([j1, j2])
-    #expect(unread.coalescedFollowersByLeadID[j1.id]?.map(\.id) == [j2.id])
-    #expect(unread.coalescedHiddenIDs == [j2.id])
-    #expect(OutgoingMessageReceipt.resolve(for: [j1, j2]) == .sent)
+    let sharedReply = ChatMessage(role: .assistant, content: "Checked both!", metadata: [
+        "herdrJournal": "srv:203",
+        "sharedWorkspaceQuestionIDs": "\(j1.id.uuidString),\(j2.id.uuidString)"
+    ], turnState: .finished)
+    expectSeparateBubbles([j1, j2, sharedReply])
+}
 
-    // Reconciled shared reply answering both j1 and j2 -> stay coalesced and turn `.read` (blue ✓✓).
-    let sharedReply = ChatMessage(
-        role: .assistant,
-        content: "Checked both!",
-        metadata: [
-            "herdrJournal": "srv:203",
-            "sharedWorkspaceQuestionIDs": "\(j1.id.uuidString),\(j2.id.uuidString)"
-        ],
-        turnState: .finished
-    )
-    let j3 = ChatMessage(role: .user, content: "Next question", metadata: [
-        AppStore.herdrTaskIDKey: "srv:204",
-        "herdrJournal": "srv:204"
+@Test @MainActor func groupStampSavedByAnEarlierVersionNoLongerMergesSentMessages() throws {
+    let first = ChatMessage(role: .user, content: "First", metadata: [AppStore.herdrTaskIDKey: "srv:301"])
+    let second = ChatMessage(role: .user, content: "Second", metadata: [
+        AppStore.herdrTaskIDKey: "srv:302",
+        "outgoingBubbleGroup": first.id.uuidString
     ])
-    let afterSharedReply = ChatQueuePresentation([j1, j2, sharedReply, j3])
-    #expect(afterSharedReply.coalescedFollowersByLeadID[j1.id]?.map(\.id) == [j2.id])
-    #expect(afterSharedReply.coalescedHiddenIDs == [j2.id])
-    #expect(!afterSharedReply.coalescedHiddenIDs.contains(j3.id))
-    #expect(OutgoingMessageReceipt.resolve(
-        for: [j1, j2],
-        answerByQuestionID: afterSharedReply.answerByQuestionID,
-        hasFollowingAssistantReply: true
-    ) == .read)
-    #expect(OutgoingMessageReceipt.resolve(for: j3) == .sent)
+    let data = try JSONEncoder().encode([first, second])
+    let reloaded = try JSONDecoder().decode([ChatMessage].self, from: data)
+    #expect(reloaded.map(\.content) == ["First", "Second"])
+    expectSeparateBubbles(reloaded)
+}
 
-    // Reconciled message already read before next message arrived -> fresh bubble (no coalescing).
-    let readJournal = ChatMessage(role: .user, content: "Already read", metadata: [
-        AppStore.herdrTaskIDKey: "srv:301",
-        OutgoingMessageReceipt.readKey: "1"
-    ])
-    let nextJournal = ChatMessage(role: .user, content: "Separate message", metadata: [
-        AppStore.herdrTaskIDKey: "srv:302"
-    ])
-    let split = ChatQueuePresentation([readJournal, nextJournal])
-    #expect(split.coalescedFollowersByLeadID[readJournal.id] == nil)
-    #expect(split.coalescedHiddenIDs.isEmpty)
+@Test @MainActor func linesOfOneUnsentBurstShareABubbleAndAnotherBurstDoesNotJoin() {
+    let burst = UUID().uuidString
+    let b1 = ChatMessage(role: .user, content: "Burst lead", metadata: [QuickAckKey.held: burst])
+    let b2 = ChatMessage(role: .user, content: "Burst follower", metadata: [QuickAckKey.held: burst])
+    let other = ChatMessage(role: .user, content: "Next burst", metadata: [QuickAckKey.held: UUID().uuidString])
+
+    let shown = ChatQueuePresentation([b1, b2, other])
+    #expect(shown.coalescedFollowersByLeadID[b1.id]?.map(\.id) == [b2.id])
+    #expect(shown.coalescedLeadByFollowerID == [b2.id: b1.id])
+    #expect(shown.coalescedHiddenIDs == [b2.id])
+    #expect(OutgoingMessageReceipt.resolve(for: [b1, b2]) == .pending)
+
+    // The burst's receipt follows its lead.
+    b1.confirmWorkspaceTask(501, server: "srv")
+    #expect(OutgoingMessageReceipt.resolve(for: [b1, b2]) == .sent)
+    b1.markReceiptDelivered()
+    #expect(OutgoingMessageReceipt.resolve(for: [b1, b2]) == .delivered)
+    b1.markReceiptRead()
+    #expect(OutgoingMessageReceipt.resolve(for: [b1, b2]) == .read)
 }
 
 // MARK: - Review-17 Regression Tests
-
-@Test @MainActor func burstFollowerReceiptProgressesWithBurstLeadAndSplitsAfterRead() {
-    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
-    let bot = Bot(name: "Jarvis", backend: .herdr)
-    store.bots = [bot]
-
-    let burstToken = UUID().uuidString
-    let b1 = ChatMessage(role: .user, content: "Burst lead", metadata: [QuickAckKey.held: burstToken])
-    store.stampOutgoingBubbleGroupIfUnread(b1, in: bot)
-    bot.messages.append(b1)
-
-    let b2 = ChatMessage(role: .user, content: "Burst follower", metadata: [QuickAckKey.held: burstToken])
-    store.stampOutgoingBubbleGroupIfUnread(b2, in: bot)
-    bot.messages.append(b2)
-    #expect(b2.metadata[OutgoingMessageReceipt.attachedToKey] == b1.id.uuidString)
-
-    // Initially both pending
-    #expect(OutgoingMessageReceipt.resolve(for: [b1, b2]) == .pending)
-
-    // Lead acked by server -> group advances to .sent (not stuck on .pending due to b2)
-    b1.confirmWorkspaceTask(501, server: "srv")
-    #expect(OutgoingMessageReceipt.resolve(for: [b1, b2]) == .sent)
-
-    // Lead delivered -> group advances to .delivered
-    b1.markReceiptDelivered()
-    #expect(OutgoingMessageReceipt.resolve(for: [b1, b2]) == .delivered)
-
-    // Lead enters working/read BEFORE any visible reply text arrives -> group advances to .read
-    b1.markReceiptRead()
-    #expect(OutgoingMessageReceipt.resolve(for: [b1, b2]) == .read)
-
-    // A new message sent after the burst was read (even while b2 itself has no readKey and no visible reply exists)
-    // MUST start a fresh bubble instead of attaching to the read burst!
-    let fresh = ChatMessage(role: .user, content: "Sent after burst was read")
-    store.stampOutgoingBubbleGroupIfUnread(fresh, in: bot)
-    bot.messages.append(fresh)
-    #expect(fresh.metadata[OutgoingMessageReceipt.attachedToKey] == nil)
-
-    let projection = ChatQueuePresentation(bot.messages)
-    #expect(projection.coalescedFollowersByLeadID[b1.id]?.map(\.id) == [b2.id])
-    #expect(!projection.coalescedHiddenIDs.contains(fresh.id))
-    #expect(projection.coalescedFollowersByLeadID[fresh.id] == nil)
-}
 
 @Test @MainActor func pendingAndQueuedMessagesAreNeverFalselyMarkedReadByUnlinkedAssistantReply() {
     // 1. Local pending message followed by a proactive/earlier bot reply stays `.pending`
@@ -387,15 +308,10 @@ import Testing
 }
 
 @Test @MainActor func paginationBoundaryNeverHidesFollowerWhoseLeadIsOutsideMountedPage() {
-    let m1 = ChatMessage(role: .user, content: "Lead off-page", metadata: [AppStore.herdrTaskIDKey: "srv:701"])
-    let m2 = ChatMessage(role: .user, content: "First in-page follower", metadata: [
-        AppStore.herdrTaskIDKey: "srv:702",
-        OutgoingMessageReceipt.attachedToKey: m1.id.uuidString
-    ])
-    let m3 = ChatMessage(role: .user, content: "Second in-page follower", metadata: [
-        AppStore.herdrTaskIDKey: "srv:703",
-        OutgoingMessageReceipt.attachedToKey: m1.id.uuidString
-    ])
+    let burst = [QuickAckKey.held: UUID().uuidString]
+    let m1 = ChatMessage(role: .user, content: "Lead off-page", metadata: burst)
+    let m2 = ChatMessage(role: .user, content: "First in-page follower", metadata: burst)
+    let m3 = ChatMessage(role: .user, content: "Second in-page follower", metadata: burst)
     let reply = ChatMessage(role: .assistant, content: "Done", turnState: .finished)
     let transcript = [m1, m2, m3, reply]
 
@@ -416,11 +332,9 @@ import Testing
 
 @Test @MainActor func followerFailureAndReceiptTransitionsInvalidateProjectionAndUncoalesceImmediately() {
     let bot = Bot(name: "Jarvis", backend: .herdr)
-    let m1 = ChatMessage(role: .user, content: "First", metadata: [AppStore.herdrTaskIDKey: "srv:801"])
-    let m2 = ChatMessage(role: .user, content: "Second", metadata: [
-        AppStore.herdrTaskIDKey: "srv:802",
-        OutgoingMessageReceipt.attachedToKey: m1.id.uuidString
-    ])
+    let burst = [QuickAckKey.held: UUID().uuidString]
+    let m1 = ChatMessage(role: .user, content: "First", metadata: burst)
+    let m2 = ChatMessage(role: .user, content: "Second", metadata: burst)
     bot.messages = [m1, m2]
 
     var structureInvalidations = 0
@@ -453,7 +367,7 @@ import Testing
     #expect(!afterNotSent.coalescedHiddenIDs.contains(m2.id))
 }
 
-@Test @MainActor func goalContextStoppedNonHerdrAndGroupChatEdgeCases() {
+@Test @MainActor func goalContextAndStoppedNonHerdrEdgeCases() {
     // 1. SteerKey.steer == "goalContext" does not stay stuck on .pending clock
     let goalNote = ChatMessage(role: .user, content: "Focus on tests", metadata: [SteerKey.steer: "goalContext"])
     #expect(OutgoingMessageReceipt.resolve(for: goalNote) == .delivered)
@@ -463,13 +377,4 @@ import Testing
     let localPrompt = ChatMessage(role: .user, content: "Stopped early")
     let stoppedReply = ChatMessage(role: .assistant, content: "", metadata: [TurnKey.forUser: localPrompt.id.uuidString], turnState: .stopped)
     #expect(OutgoingMessageReceipt.resolve(for: localPrompt, answerMessage: stoppedReply) == nil)
-
-    // 3. Group chats do not stamp outgoingBubbleGroup (GroupChatView does not coalesce)
-    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
-    let group = GroupChat(name: "Team", memberIDs: [])
-    let g1 = ChatMessage(role: .user, content: "First group msg", metadata: [AppStore.herdrTaskIDKey: "srv:901"])
-    group.messages.append(g1)
-    let g2 = ChatMessage(role: .user, content: "Second group msg")
-    store.stampOutgoingBubbleGroupIfUnread(g2, in: group)
-    #expect(g2.metadata[OutgoingMessageReceipt.attachedToKey] == nil)
 }
