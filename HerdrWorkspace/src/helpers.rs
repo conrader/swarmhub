@@ -7276,7 +7276,7 @@ mod tests {
             "gpt-6.2-sol",
             None,
             Some(("codex", "gpt-5.4")),
-            Some(("codex", "gpt-5.4")),
+            Some(("swarmhub-antigravity", "gemini-4-neon-high")),
             false,
             true,
             None,
