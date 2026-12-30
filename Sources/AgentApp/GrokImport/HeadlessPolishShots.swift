@@ -286,7 +286,7 @@ extension HeadlessPolishShots {
         store.selectedBot = team.jarvis
         write(readme[4], await png(AnyView(SidebarView(selection: .constant(team.jarvis)).frame(width: sidebar.width, height: sidebar.height)), store, sidebar))
 
-        let helper = store.herdrHelpers[team.jarvis.id]?.helpers.last ?? teamHelpers()[2], opened = NSSize(width: 760, height: 640)
+        let helper = store.herdrHelpers[team.jarvis.id]?.helpers.last ?? teamHelpers()[2], opened = NSSize(width: 760, height: 720)
         let log = HerdrClient.HelperLog(tasks: [.init(id: 1, kind: "task", text: helper.task ?? "")],
                                         replies: [.init(id: 9, kind: "reply", text: "Renamed **14 call sites** in 6 files; the build passes.\n\n- `CSVReader.swift`\n- `ImportQueue.swift`")],
                                         tools: [.init(seq: 1, tool: "Grep", detail: "fetchAll", finished: true, failed: false), .init(seq: 2, tool: "Edit", detail: "Sources/Importer/CSVReader.swift", finished: true, failed: false),
@@ -302,7 +302,7 @@ extension HeadlessPolishShots {
             revision: 1, createdMs: milliseconds(ago: 120), to: ["supplier@example.com"], subject: "Two changes to the supplier terms",
             bodyPreview: "Hello, we would like to change two clauses before we sign: the notice period and the liability cap.",
             body: "Hello, we would like to change two clauses before we sign: the notice period and the liability cap.",
-            gmailAccounts: [HerdrEmailDraft.Account(id: "g1", email: "team@example.com", label: "Work")])
+            gmailAccounts: [HerdrEmailDraft.Account(id: "g1", email: "team@example.com", label: "Work", canSend: true, canDraft: true)])
         let purchase = Data(#"{"id":"v1","bot":"Scout","name":"team_card","label":"Team card","description":"Domain renewal for one year","needsValue":false,"purchase":{"merchant":"Example Domains","amount":"12.00","currency":"USD","description":"Domain renewal","brand":"visa","last4":"4242","pageOrigin":"https://domains.example.com","frameOrigins":["https://pay.example.com"]}}"#.utf8)
         let cards = NSSize(width: 520, height: 680)
         if let request = try? JSONDecoder().decode(HerdrVault.Request.self, from: purchase) {
