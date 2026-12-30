@@ -34,6 +34,9 @@ use tokio::sync::watch;
 pub(crate) const DEFAULT_LAUNCHD_LABEL: &str = "com.swarmhub.herdr.holder";
 pub(crate) const SOCKET_ENV: &str = "SWARMHUB_HOLDER_SOCKET";
 pub(crate) const STATE_DIR_ENV: &str = "SWARMHUB_HOLDER_STATE_DIR";
+/// The logs of the holder under launchd. systemd keeps them in its journal.
+pub(crate) const STDOUT_LOG: &str = "holder-stdout.log";
+pub(crate) const STDERR_LOG: &str = "holder-stderr.log";
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -78,11 +81,14 @@ pub(crate) fn default_socket_path() -> Result<PathBuf, Box<dyn std::error::Error
     Ok(default_state_dir()?.join("holder.sock"))
 }
 
-/// Render a standalone launchd agent plist for independent supervision of the holder.
+/// Render a standalone launchd agent plist for independent supervision of the holder. Its logs go next to the socket,
+/// into the private state directory. launchd creates the files, but not the directory.
 pub(crate) fn render_launchd_plist(label: &str, bin: &Path, socket: &Path) -> String {
     let bin_s = xml_escape(&bin.to_string_lossy());
     let sock_s = xml_escape(&socket.to_string_lossy());
     let label_s = xml_escape(label);
+    let stdout_s = xml_escape(&socket.with_file_name(STDOUT_LOG).to_string_lossy());
+    let stderr_s = xml_escape(&socket.with_file_name(STDERR_LOG).to_string_lossy());
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -104,6 +110,10 @@ pub(crate) fn render_launchd_plist(label: &str, bin: &Path, socket: &Path) -> St
   <true/>
   <key>ProcessType</key>
   <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>{stdout_s}</string>
+  <key>StandardErrorPath</key>
+  <string>{stderr_s}</string>
 </dict>
 </plist>
 "#
@@ -211,7 +221,15 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| env::current_exe().unwrap_or_else(|_| PathBuf::from("swarmhub-herdr")));
             match platform.as_str() {
-                "macos" | "launchd" => print!("{}", render_launchd_plist(&label, &bin, &socket)),
+                "macos" | "launchd" => {
+                    if let Some(folder) = socket.parent().filter(|folder| !folder.is_dir()) {
+                        eprintln!(
+                            "Create {} with mode 0700 before you load this plist: launchd cannot open the holder's logs without it.",
+                            folder.display()
+                        );
+                    }
+                    print!("{}", render_launchd_plist(&label, &bin, &socket));
+                }
                 "linux" | "systemd" => print!("{}", render_systemd_unit(&bin, &socket)),
                 other => return Err(format!("unsupported platform '{other}'; use macos or linux").into()),
             }

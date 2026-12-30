@@ -1448,6 +1448,117 @@ async fn a_bot_that_may_fall_back_to_core_still_asks_it_for_each_launch() {
     assert!(crate::core_rest::of(&d.history).is_none());
 }
 
+/// What is kept of a launch whose session in the holder did not start.
+#[derive(Debug)]
+struct Dead {
+    key: String,
+    state: String,
+    detail: Option<String>,
+    kind: Option<String>,
+    text: Option<String>,
+}
+
+impl Desk {
+    /// The program of the next session in the holder ends before it can take a message, as one without a login does.
+    async fn holder_programs_end(&self) {
+        let script = "echo 'agy: the account has no login' >&2; exit 3";
+        self.holder.as_ref().unwrap()
+            .register_template_command(OLD, vec!["/bin/sh".into(), "-c".into(), script.into()]).await;
+    }
+
+    /// The wrapper of a session in Core listens where the old session's did. Those in the holder stay silent.
+    fn core_sessions_publish(&mut self) {
+        let (history, endpoint) = (self.history.clone(), self.endpoint.clone().unwrap());
+        self.tasks.push(tokio::spawn(async move {
+            loop {
+                let _ = history.db().unwrap().execute(
+                    "UPDATE structured_launches SET endpoint=?1,provider_session='core-session'
+                     WHERE endpoint IS NULL AND address IS NOT NULL AND NOT EXISTS(
+                         SELECT 1 FROM session_launches s WHERE s.launch_key=structured_launches.launch_key)",
+                    [endpoint.to_str().unwrap()],
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }));
+    }
+
+    /// The launches after the old session's that the holder had a session for.
+    fn dead_in_holder(&self) -> Vec<Dead> {
+        let db = self.history.db().unwrap();
+        let mut rows = db
+            .prepare(
+                "SELECT j.launch_key,j.state,j.detail,l.error_kind,l.error_text
+                 FROM journal j JOIN session_launches s ON s.launch_key=j.launch_key AND s.backend='holder'
+                 JOIN structured_launches l ON l.launch_key=j.launch_key
+                 WHERE j.launch_key!=?1 ORDER BY j.id",
+            )
+            .unwrap();
+        rows.query_map([&self.old_key], |r| {
+            Ok(Dead { key: r.get(0)?, state: r.get(1)?, detail: r.get(2)?, kind: r.get(3)?, text: r.get(4)? })
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_bot_whose_session_does_not_come_up_in_the_holder_starts_in_core() {
+    let mut d = desk(Wrapper::Accepts, false).await;
+    d.holder_programs_end().await;
+    d.core_sessions_publish();
+    watch_at(&d.w, &mut Seen::default(), later()).await;
+    assert!(crate::core_rest::of(&d.history).is_some());
+    d.w.end_agent(&d.old).await.unwrap();
+    let before = d.launches();
+
+    let started = start(&d.w, &d.bot, None).await.unwrap();
+    assert!(!started.is_holder());
+    assert_eq!(d.terminals.lock().unwrap().len(), 1);
+    assert_eq!(d.launches(), before + 2, "the launch in Core is one of its own");
+    assert_eq!(d.holder.as_ref().unwrap().fallback_count(), 1);
+    assert!(crate::core_rest::of(&d.history).is_none(), "Core has a session now");
+    let key = started.launch_key().unwrap().to_owned();
+    assert_eq!(structured::pinned(&d.history.db().unwrap(), &key).unwrap(), Some(Protocol::Acp));
+
+    // The failed launch keeps its reason and has no session left that a message could go to.
+    let dead = d.dead_in_holder();
+    assert_eq!(dead.len(), 1, "{dead:?}");
+    let dead = &dead[0];
+    assert_ne!(dead.key, key);
+    assert_eq!(dead.state, "not_sent");
+    assert_eq!(dead.detail.as_deref(), Some(crate::STARTED_IN_CORE));
+    assert_eq!(dead.kind.as_deref(), Some("session_exited"));
+    let text = dead.text.as_deref().unwrap();
+    assert!(text.contains("exit code 3") && text.contains("agy: the account has no login"), "{text}");
+    assert!(d.w.launched_session(&dead.key).await.unwrap().is_none());
+    assert!(d.holder.as_ref().unwrap().list().await.unwrap().is_empty());
+
+    // The next message goes to the session in Core and starts nothing.
+    let next = resolve_bot_agent_for_person(&d.w, "core", &d.bot.id).await.unwrap().unwrap();
+    assert_eq!(next.address, started.address);
+    assert_eq!(d.launches(), before + 2);
+}
+
+#[tokio::test]
+async fn a_bot_pinned_to_the_holder_does_not_start_in_core_when_its_session_does_not_come_up() {
+    let mut d = desk(Wrapper::Accepts, true).await;
+    d.holder_programs_end().await;
+    d.core_sessions_publish();
+    d.w.end_agent(&d.old).await.unwrap();
+    let before = d.launches();
+
+    let refused = start(&d.w, &d.bot, None).await.unwrap_err();
+    assert!(refused.contains("The structured provider did not start."), "{refused}");
+    assert!(d.terminals.lock().unwrap().is_empty(), "nothing was started in Core");
+    assert_eq!(d.launches(), before + 1);
+    assert_eq!(d.holder.as_ref().unwrap().fallback_count(), 0);
+    let dead = d.dead_in_holder();
+    assert_eq!(dead.len(), 1, "{dead:?}");
+    assert_eq!((dead[0].state.as_str(), dead[0].kind.as_deref()), ("not_sent", Some("session_exited")));
+    assert!(dead[0].text.as_deref().unwrap().contains("agy: the account has no login"));
+}
+
 impl Desk {
     /// Easy helpers run the program of "Worker", medium ones Claude, which has no structured transport, and hard ones
     /// Codex, as reviews do.

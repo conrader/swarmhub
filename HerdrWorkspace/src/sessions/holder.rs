@@ -296,6 +296,11 @@ impl HolderBackend {
         self.fallback_to_core_count.load(Ordering::Relaxed)
     }
 
+    /// Counts a launch that Core took over although the holder had started its session (`launch_agent`).
+    pub(crate) fn count_fallback(&self) {
+        self.fallback_to_core_count.fetch_add(1, Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     pub(crate) async fn register_template_command(&self, template: impl Into<String>, argv: Vec<String>) {
         self.template_commands
