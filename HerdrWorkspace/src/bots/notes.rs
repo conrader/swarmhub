@@ -36,7 +36,7 @@ const CARDS: &str = "- `choices` cards are only for what these rules leave to th
 const HANDOFF_TEMPLATE: &str = "delegate, reports back. <=900 chars: TASK | APPROVAL (verbatim scope, approver, ref, explicit exclusions or none) | TARGET | CONTEXT REF (workspace file or Page path, never paste raw logs/diffs) | DONE WHEN. Never infer or widen consent.";
 
 /// Fan-out & helper-first rule, folded into the helper line: keep main turns lean, fast human replies (<20s), offload on step 1, parallelize, a worktree each, no stash, a build cap.
-const FAN_OUT: &str = "Keep main turns lean (<20 tool calls); reply <20s (no inline web/CLI scans): offload step 1 to parallel helpers (`--worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. --worktree for code, no git stash, ≤2 release builds/host.";
+const FAN_OUT: &str = "KIND: `helper kinds`. Keep main turns lean (<20 tool calls); reply <20s (no inline web/CLI scans): offload step 1 to parallel helpers (`--worktree --after \"NEXT STEP\"`) & end turn; avoid `helper wait` in chat. --worktree for code, no git stash, ≤2 release builds/host.";
 
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME`. The merge still follows your autonomy rules; PASS is not permission to merge.\n\
 - Every `choices` card names `recommended: OPTION`. SwarmHub never clicks or auto-answers a card for the person — wait for their reply. When your situation changes (new version, decided elsewhere), withdraw cards that no longer apply (incl. cancelled/replaced `draft`s): `bot card withdraw ID WHY` (`bot card list`); 24h expiry unless `bot card keep ID`.\n";
@@ -225,12 +225,12 @@ pub(crate) fn standing_with_playbooks(
              {cmd} bot ask NAME \"TEXT\" ask; don't poll\n  \
              {cmd} bot tell NAME \"TEXT\" FYI, no answer\n  \
              {cmd} bot handoff NAME \"TEXT\" {HANDOFF_TEMPLATE}\n  \
-             {cmd} helper start --difficulty easy|medium|hard \"TASK\" {FAN_OUT}\n  \
+             {cmd} helper start --difficulty easy|medium|hard --kind KIND \"TASK\" {FAN_OUT}\n  \
              Never answer a tell, not even with \"noted\".\n"
         ));
     } else {
         note.push_str(&format!(
-            "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. Run work via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard \"TASK\"` (not scripts) so steps show in the sidebar. {FAN_OUT}\n"
+            "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. Run work via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard --kind KIND \"TASK\"` (not scripts) so steps show in the sidebar. {FAN_OUT}\n"
         ));
     }
     if bot.takes_initiative {
@@ -1202,6 +1202,8 @@ mod tests {
             let note = standing(bot, "swarmhub-herdr", false, Autonomy::Balanced, &[]);
             for said in [
                 FAN_OUT,
+                "helper start --difficulty easy|medium|hard --kind KIND \"TASK\"",
+                "KIND: `helper kinds`",
                 "Keep main turns lean (<20 tool calls)",
                 "reply <20s",
                 "offload step 1",

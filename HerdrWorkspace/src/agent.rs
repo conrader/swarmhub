@@ -796,6 +796,9 @@ fn claude_status_line() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
     let status: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+    if status["context_window"].is_object() && let Ok((journal, launch)) = session() {
+        let _ = crate::session_usage::save_claude_helper(&journal, &launch, &status);
+    }
     if status["rate_limits"].is_object()
         && let Ok((journal, launch)) = session()
         && let Some(home) = env::var_os("HOME").map(PathBuf::from)

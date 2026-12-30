@@ -44,6 +44,9 @@ pub(super) struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) model_label: Option<String>,
     difficulty: String,
+    /// What kind of task its bot said it is, when it said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) is_review: bool,
     task: String,
@@ -78,6 +81,15 @@ pub(super) struct View {
 }
 
 impl View {
+    /// "review", "coding, hard" or "hard".
+    fn tier_label(&self) -> String {
+        match &self.kind {
+            _ if self.is_review => "review".into(),
+            Some(kind) => format!("{kind}, {}", self.difficulty),
+            None => self.difficulty.clone(),
+        }
+    }
+
     pub(super) fn live(&self) -> bool {
         self.state == "live"
     }
@@ -251,6 +263,7 @@ pub(super) fn admit(
 /// Like `admit`, with explicit `is_review` (used for automatic `--chain-review` helpers that review a
 /// worktree directly) and optional persisted `chain_review_base`. `holder_only` says that only the session holder may
 /// start this helper (`sessions::bound::mark_holder_only`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn admit_with_options(
     db: &mut Connection,
     policy: &Policy,
@@ -259,6 +272,21 @@ pub(super) fn admit_with_options(
     is_review: bool,
     chain_review_base: Option<&str>,
     holder_only: bool,
+) -> Result<Result<Admitted, String>, StoreError> {
+    admit_routed(db, policy, live, wanted, is_review, chain_review_base, holder_only, None)
+}
+
+/// Like `admit_with_options`, and records in the same transaction why the helper runs on this model.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn admit_routed(
+    db: &mut Connection,
+    policy: &Policy,
+    live: &HashSet<&str>,
+    wanted: &Wanted<'_>,
+    is_review: bool,
+    chain_review_base: Option<&str>,
+    holder_only: bool,
+    route: Option<&super::routes::Route>,
 ) -> Result<Result<Admitted, String>, StoreError> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mine: Vec<(String, String, String)> = tx
@@ -281,7 +309,14 @@ pub(super) fn admit_with_options(
     let name = match wanted.name {
         Some(name) => name.to_owned(),
         None if is_review => format!("review-{}", mine.len() + 1),
-        None => format!("{}-{}", wanted.difficulty.name(), mine.len() + 1),
+        // A kind's first word: its whole name would not fit the 20 characters.
+        None => format!(
+            "{}-{}",
+            route.and_then(|route| route.kind)
+                .and_then(|kind| kind.name().split('_').next())
+                .unwrap_or(wanted.difficulty.name()),
+            mine.len() + 1
+        ),
     };
     if running.contains(&name.as_str()) {
         return Ok(Err(format!(
@@ -314,6 +349,9 @@ pub(super) fn admit_with_options(
             chain_review_base
         ],
     )?;
+    if let Some(route) = route {
+        super::routes::save(&tx, record, wanted.difficulty, route, at)?;
+    }
     if holder_only {
         crate::sessions::bound::mark_holder_only(&tx, &key)?;
     }
@@ -390,7 +428,8 @@ pub(crate) const HELPER_VIEWS: &str =
              UNION SELECT id FROM journal WHERE launch_key IN (SELECT value FROM json_each(?4))
          )
          SELECT j.id,j.launch_key,j.address,j.created_ms,j.agent,j.text,j.at_ms,j.state,
-                h.name,h.difficulty,h.template,h.model,j.detail,h.is_review
+                h.name,h.difficulty,h.template,h.model,j.detail,h.is_review,
+                (SELECT r.kind FROM helper_routes r WHERE r.launch=h.launch)
          FROM selected CROSS JOIN helpers h ON h.launch=selected.launch CROSS JOIN journal j ON j.id=h.launch
          WHERE j.core_id=?2 AND h.parent_key IN (SELECT key FROM parent_keys)
          ORDER BY h.launch DESC";
@@ -503,6 +542,7 @@ fn views_scoped(
             model: row.get(11)?,
             model_label: None,
             difficulty: row.get(9)?,
+            kind: row.get(14)?,
             is_review: row.get::<_, i64>(13)? != 0,
             task: row.get(5)?,
             current_task,
@@ -952,7 +992,7 @@ pub(super) fn live_unanswered_antigravity<'a>(
 /// `helper list` for the agent: the running helpers, then the names of ended ones whose answers it can still read.
 pub(super) fn list_text(helpers: &[View], limit: Option<usize>, stop_after_seconds: u64) -> String {
     if helpers.is_empty() {
-        return "You have no helpers. Start one with: swarmhub-herdr helper start --difficulty easy|medium|hard TASK".into();
+        return "You have no helpers. Start one with: swarmhub-herdr helper start --kind KIND TASK (or --difficulty easy|medium|hard)".into();
     }
     let running: Vec<&View> = helpers
         .iter()
@@ -965,11 +1005,10 @@ pub(super) fn list_text(helpers: &[View], limit: Option<usize>, stop_after_secon
         running.len()
     );
     for helper in running {
-        let tier_label = if helper.is_review { "review" } else { &helper.difficulty };
         text.push_str(&format!(
             "\n{} · {} · {} · {} · {} · {}",
             helper.name,
-            tier_label,
+            helper.tier_label(),
             helper.model,
             helper.address,
             helper.phase(),
@@ -1016,7 +1055,7 @@ pub(super) fn read_text(
     let mut text = format!(
         "{} ({}, {} {}, {}): {}\nTask: {}\n",
         helper.name,
-        helper.difficulty,
+        helper.tier_label(),
         helper.template,
         helper.model,
         helper.address,
@@ -1538,7 +1577,7 @@ mod tests {
         assert!(!any(&history).unwrap());
         assert_eq!(
             list_text(&[], Some(3), 60),
-            "You have no helpers. Start one with: swarmhub-herdr helper start --difficulty easy|medium|hard TASK"
+            "You have no helpers. Start one with: swarmhub-herdr helper start --kind KIND TASK (or --difficulty easy|medium|hard)"
         );
     }
 

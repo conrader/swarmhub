@@ -325,12 +325,12 @@ enum HerdrHelperNote {
 
     static let text = """
         Delegate a self-contained task in your shell (human msgs: reply <20s — no inline research, web searches, or `npx`/build/test scans first; offload step 1 via SwarmHub helpers, not detached shell scripts, so steps show in the sidebar):
-        swarmhub-herdr helper start --difficulty \(difficulties.joined(separator: "|")) [--name NAME] [--dir PATH|--here] [--worktree[=BRANCH]] [--after "NEXT STEP"] "TASK"
+        swarmhub-herdr helper start --difficulty \(difficulties.joined(separator: "|")) --kind KIND [--name NAME] [--dir PATH|--here] [--worktree[=BRANCH]] [--after "NEXT STEP"] "TASK"
 
-        \(marker) starts, its result appears in chat. Pass `--after "NEXT STEP"` on `helper start` (or run `helper after NAME "NEXT STEP"` before ending your turn), then end your main turn immediately and leave chat available. Avoid `helper wait NAME` in main chat (it caps at 20–30s and blocks the user). \
-        `helper list` lists helpers, `helper read NAME` reads the result, `helper send NAME "TEXT"` assigns more work, and `helper stop NAME` ends it. Include the context the helper needs in TASK. Use `--worktree` for code changes.
-        Choose easy for small mechanical edits, medium for normal features and fixes, hard for design-heavy or risky work. \
-        The server uses the person's helper model choice for this bot or its default for the difficulty. It limits concurrent helpers and stops a helper a short while after it has answered. Check the saved answer before relying on it.
+        \(marker) starts, its result appears in chat. Pass `--after "NEXT STEP"` (or run `helper after NAME "NEXT STEP"` before ending your turn), then end your main turn immediately. Avoid `helper wait NAME` in main chat (it blocks the user). \
+        `helper list`, `helper read NAME` reads the result, `helper send NAME "TEXT"` adds work, `helper stop NAME` ends it. Give TASK all needed context. Use `--worktree` for code changes.
+        Choose easy for small mechanical edits, medium for normal features and fixes, hard for design-heavy or risky work. KIND: vision_video_3d, coding, architecture_review, research_long_ctx, ops_quick or writing_pl. \
+        The server uses the person's helper model choice for this bot or its default for the difficulty. It limits helpers and stops a helper a short while after it has answered. Check the saved answer before relying on it.
         If an optional helper is unavailable, continue authorized work directly. Ask for a decision only when it blocks the user’s objective.
         """
 }

@@ -103,6 +103,16 @@ pub(crate) struct Tier {
     pub model: String,
 }
 
+/// The id of "Orchestrator (Carbon)", which does not say that it is Carbon. `gemini-pro-orchestrator-neon` is Neon.
+const CARBON_ALIAS: &str = "gemini-pro-orchestrator";
+
+/// Models no helper may run on, whatever a setting says. Matches every spelling: `gemini-4-carbon-low`,
+/// `GEMINI-4-CARBON-HIGH`, `google/gemini-4-carbon-low`, and `CARBON_ALIAS` alone or behind a provider.
+pub(crate) fn banned_model(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.contains("carbon") || model.rsplit('/').next() == Some(CARBON_ALIAS)
+}
+
 /// Keep effort on policy tiers only. A bot’s model choice has its own independent override.
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -325,6 +335,22 @@ mod tests {
     const SAMPLE: &str = r#"{"max_running":3,"difficulties":{
         "easy":{"template":"swarmhub-claude","model":"sonnet"},
         "medium":{"template":"swarmhub-codex","model":"gpt-6.1-sol"}}}"#;
+
+    #[test]
+    fn carbon_is_banned_under_every_name_and_neon_is_not() {
+        for banned in [
+            "gemini-4-carbon-low", "GEMINI-4-CARBON-HIGH", "google/gemini-4-carbon-low",
+            "gemini-pro-orchestrator", "Gemini-Pro-Orchestrator", "google/gemini-pro-orchestrator",
+        ] {
+            assert!(banned_model(banned), "{banned}");
+        }
+        for allowed in [
+            "gemini-pro-orchestrator-neon", "GEMINI-PRO-ORCHESTRATOR-NEON", "google/gemini-pro-orchestrator-neon",
+            "gemini-4-neon-high", "claude-opus-5-5-high",
+        ] {
+            assert!(!banned_model(allowed), "{allowed}");
+        }
+    }
 
     #[test]
     fn the_policy_decides_template_and_model_for_a_difficulty() {

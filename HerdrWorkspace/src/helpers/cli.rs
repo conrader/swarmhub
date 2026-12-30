@@ -9,8 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const USAGE: &str = "Helpers (another agent for one task; the workspace picks its model from the difficulty):
-  swarmhub-herdr helper start --difficulty easy|medium|hard [--name NAME] [--here|--dir PATH] [--worktree[=BRANCH]] [--chain-review[=BASE]] [--after \"NEXT STEP\"] TASK
+pub(crate) const USAGE: &str = "Helpers (another agent for one task; the workspace picks its model from the kind of task or the difficulty):
+  swarmhub-herdr helper start --kind KIND|--difficulty easy|medium|hard [--name NAME] [--here|--dir PATH] [--worktree[=BRANCH]] [--chain-review[=BASE]] [--after \"NEXT STEP\"] TASK
+      KIND: vision_video_3d, coding, architecture_review, research_long_ctx, ops_quick or writing_pl; with it, --difficulty is optional.
       TASK `-` reads standard input. --here starts it in this folder; --dir PATH starts it in PATH (or names the repo for --worktree).
       --worktree starts it in its own git worktree of this folder's repository, on a new branch (BRANCH, or one named
       after the helper). The helper makes it and removes it when it finishes cleanly without commits; after a stop
@@ -22,6 +23,7 @@ pub(crate) const USAGE: &str = "Helpers (another agent for one task; the workspa
   swarmhub-herdr helper start --review [BASE] [--after \"NEXT STEP\"]
       Before a merge: a cheap helper on another AI provider reviews `git diff BASE...HEAD` (BASE defaults to main) and answers PASS, CONCERNS or FAIL.
   swarmhub-herdr helper managed KEY -           queue an enrolled fixture job from JSON on stdin
+  swarmhub-herdr helper kinds                     the kinds, the model each starts on now, and the quota left
   swarmhub-herdr helper list
   swarmhub-herdr helper wait NAME [--seconds N]   wait for its answer (default 20s, max 30s); prefer --after so chat stays available
   swarmhub-herdr helper after NAME NEXT_STEP     resume your bot when this assignment finishes
@@ -181,8 +183,8 @@ fn parse(
     let command = match verb.as_str() {
         "--help" | "-h" | "help" => return Ok(Command::Help),
         "start" if review => {
-            if option("difficulty").is_some() || here || worktree.is_some() || chain_review.is_some() {
-                return Err("--review picks the helper itself: leave out --difficulty, --here, --worktree and --chain-review.".into());
+            if option("kind").is_some() || option("difficulty").is_some() || here || worktree.is_some() || chain_review.is_some() {
+                return Err("--review picks the helper itself: leave out --kind, --difficulty, --here, --worktree and --chain-review.".into());
             }
             let after = option("after");
             if let Some((unknown, _)) = options.first() {
@@ -195,9 +197,13 @@ fn parse(
             }
         }
         "start" => {
-            let difficulty = option("difficulty").ok_or(
-                "Choose how hard the task is: --difficulty easy|medium|hard. The workspace picks the model.",
-            )?;
+            let kind = option("kind");
+            let difficulty = option("difficulty");
+            if let Some(kind) = &kind {
+                super::matrix::Kind::parse(kind)?;
+            } else if difficulty.is_none() {
+                return Err("Say what kind of task it is (--kind coding; `helper kinds` lists them) or how hard it is: --difficulty easy|medium|hard. The workspace picks the model.".into());
+            }
             let helper = option("name");
             let dir = option("dir");
             let after = option("after");
@@ -236,6 +242,7 @@ fn parse(
                 }
             };
             Command::Call(Action::Start {
+                kind,
                 difficulty,
                 name: helper,
                 task,
@@ -247,6 +254,10 @@ fn parse(
                 after,
                 chain_review,
             })
+        }
+        "kinds" => {
+            alone(&words, 0)?;
+            Command::Call(Action::Kinds)
         }
         "list" => {
             alone(&words, 0)?;
@@ -339,7 +350,7 @@ fn parse(
     };
     match options.first() {
         Some((unknown, _)) => Err(format!(
-            "--{} is not an option of `helper {verb}`. The model and template cannot be chosen here; only the difficulty can.\n{USAGE}",
+            "--{} is not an option of `helper {verb}`. The model and template cannot be chosen here; only the kind and the difficulty can.\n{USAGE}",
             unknown.chars().take(40).collect::<String>()
         )),
         None => Ok(command),
@@ -858,7 +869,8 @@ fn review_action(
     check_diff_size(&diff, base)?;
     let folder = folder.ok_or("This folder cannot be used: run `helper start --review` in the branch's folder.")?;
     let action = Action::Start {
-        difficulty: "easy".into(),
+        kind: None,
+        difficulty: Some("easy".into()),
         name: None,
         task: base.to_owned(),
         cwd: Some(folder),
@@ -1039,7 +1051,8 @@ mod tests {
 
     fn start(difficulty: &str, name: Option<&str>, task: &str) -> Result<Command, String> {
         Ok(Command::Call(Action::Start {
-            difficulty: difficulty.into(),
+            kind: None,
+            difficulty: Some(difficulty.into()),
             name: name.map(str::to_owned),
             task: task.into(),
             cwd: None,
@@ -1079,7 +1092,8 @@ mod tests {
         assert_eq!(
             parsed("start --here --difficulty easy x"),
             Ok(Command::Call(Action::Start {
-                difficulty: "easy".into(),
+                kind: None,
+                difficulty: Some("easy".into()),
                 name: None,
                 task: "x".into(),
                 cwd: Some("/work".into()),
@@ -1094,7 +1108,13 @@ mod tests {
         let args = ["start", "--difficulty", "easy", "--here", "x"].map(str::to_owned);
         assert!(parse(&args, None, || unreachable!()).is_err());
         assert!(parsed("start --here --here --difficulty easy x").is_err());
-        assert!(parsed("start do it").unwrap_err().contains("--difficulty"));
+        let neither = parsed("start do it").unwrap_err();
+        assert!(neither.contains("--difficulty") && neither.contains("--kind"));
+        let Ok(Command::Call(Action::Start { kind, difficulty, .. })) = parsed("start --kind coding fix it") else { panic!() };
+        assert_eq!((kind.as_deref(), difficulty), (Some("coding"), None));
+        assert!(parsed("start --kind painting --difficulty easy x").unwrap_err().contains("vision_video_3d"));
+        assert!(parsed("start --review --kind coding").unwrap_err().contains("--kind"));
+        assert_eq!(parsed("kinds"), Ok(Command::Call(Action::Kinds)));
         assert!(
             parsed("start --difficulty easy")
                 .unwrap_err()
@@ -1162,7 +1182,7 @@ mod tests {
         let Action::Start { difficulty, task, cwd, review, diff, fingerprint, after, .. } = &action else { panic!("{action:?}") };
         assert_eq!(fingerprint.as_deref(), Some("head=1"));
         assert_eq!(after.as_deref(), Some("merge if green"));
-        assert_eq!((difficulty.as_str(), task.as_str(), cwd.as_deref(), *review), ("easy", "main", Some("/work/repo"), true));
+        assert_eq!((difficulty.as_deref(), task.as_str(), cwd.as_deref(), *review), (Some("easy"), "main", Some("/work/repo"), true));
         assert_eq!(diff.as_deref(), Some("diff --git a/x b/x\n+1\n"));
         assert!(serde_json::to_string(&action).unwrap().len() < REQUEST_LIMIT);
         // Without a usable folder the reviewer cannot read the branch's checkout.
@@ -1466,7 +1486,8 @@ mod tests {
     fn a_worktree_start_sends_the_folder_it_runs_in() {
         let in_worktree = |branch: Option<&str>, task: &str| {
             Ok(Command::Call(Action::Start {
-                difficulty: "easy".into(),
+                kind: None,
+                difficulty: Some("easy".into()),
                 name: None,
                 task: task.into(),
                 cwd: Some("/work".into()),
@@ -1517,7 +1538,8 @@ mod tests {
                 || unreachable!(),
             ),
             Ok(Command::Call(Action::Start {
-                difficulty: "medium".into(),
+                kind: None,
+                difficulty: Some("medium".into()),
                 name: None,
                 task: "fix bug".into(),
                 cwd: Some("/repos/app".into()),
@@ -1537,7 +1559,8 @@ mod tests {
                 || unreachable!(),
             ),
             Ok(Command::Call(Action::Start {
-                difficulty: "easy".into(),
+                kind: None,
+                difficulty: Some("easy".into()),
                 name: None,
                 task: "audit".into(),
                 cwd: Some("/work/swarmhub".into()),
@@ -1692,7 +1715,8 @@ mod tests {
     fn chain_review_flag_parses_default_and_explicit_base_and_requires_worktree() {
         let expected = |base: &str, task: &str, after: Option<&str>| {
             Ok(Command::Call(Action::Start {
-                difficulty: "medium".into(),
+                kind: None,
+                difficulty: Some("medium".into()),
                 name: None,
                 task: task.into(),
                 cwd: Some("/work".into()),

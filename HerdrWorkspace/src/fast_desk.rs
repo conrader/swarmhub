@@ -605,7 +605,7 @@ pub(crate) enum QuickAction {
     TodoDismiss { id: i64 },
     TodoStart { id: i64, force: Option<bool> },
     InterruptTurn { follow_up: Option<String> },
-    HelperStart { name: Option<String>, difficulty: Option<String>, worktree: Option<bool>, task: String, after: Option<String> },
+    HelperStart { name: Option<String>, kind: Option<String>, difficulty: Option<String>, worktree: Option<bool>, task: String, after: Option<String> },
     HelperStop { name: String },
 }
 
@@ -624,8 +624,9 @@ impl QuickAction {
             Self::InterruptTurn { follow_up } => {
                 follow_up.as_deref().is_none_or(|text| text.trim().is_empty() || plain(text))
             }
-            Self::HelperStart { name, difficulty, task, after, .. } => {
+            Self::HelperStart { name, kind, difficulty, task, after, .. } => {
                 name.as_deref().is_none_or(|name| crate::helpers::valid_helper_name(name) && plain(name))
+                    && kind.as_deref().is_none_or(|kind| crate::helpers::Kind::parse(kind).is_ok())
                     && difficulty.as_deref().is_none_or(|tier| matches!(tier, "easy" | "medium" | "hard"))
                     && plain(task) && optional(after)
             }
@@ -977,7 +978,7 @@ fn build_triage_prompts(ctx: &TriageContext, allow_actions: bool) -> (String, St
            todo_dismiss: id\n\
            todo_start: id, force? (only if the user explicitly says to force)\n\
            interrupt_turn: follow_up? (copy any separate follow-up verbatim from the new user message)\n\
-           helper_start: name?, difficulty? (easy, medium, hard), worktree?, task, after? (copy an explicitly requested next step)\n\
+           helper_start: name?, kind? (vision_video_3d, coding, architecture_review, research_long_ctx, ops_quick, writing_pl), difficulty? (easy, medium, hard), worktree?, task, after? (copy an explicitly requested next step)\n\
            helper_stop: name\n\
          - Use the JSON key op with the exact operation name. Todo IDs are positive integers and helper names are strings. Never guess a target. Starting a helper needs an explicit request to start a helper and a safe task quoted verbatim from the new user message.\n",
             "- For ACTION: write one concise confirmation of success on the next line. The workspace verifies the result before responding.\n",
@@ -1649,7 +1650,7 @@ impl PendingAction<'_> {
                 self.receipt()(&w.history, reply)?;
                 (reply.into(), follow_up.map(str::to_owned))
             }
-            QuickAction::HelperStart { name, difficulty, worktree, task, after } => {
+            QuickAction::HelperStart { name, kind, difficulty, worktree, task, after } => {
                 if !self.user_message.contains(task.trim())
                     || after.as_ref().is_some_and(|step| !self.user_message.contains(step.trim()))
                 {
@@ -1662,7 +1663,7 @@ impl PendingAction<'_> {
                     None => crate::core::agent_cwd().map_err(|_| StoreError)?,
                 };
                 let name = crate::helpers::start_from_fast_desk(
-                    w, self.key, name, difficulty, worktree.unwrap_or(false),
+                    w, self.key, name, kind, difficulty, worktree.unwrap_or(false),
                     secret_mask::mask(&task), after.map(|step| secret_mask::mask(&step)), cwd,
                     (agent.address.clone(), agent.created_ms, gate), *self,
                 ).await.map_err(|_| StoreError)?;
@@ -2102,6 +2103,7 @@ mod tests {
             json!({"op":"todo_start","id":9,"force":true}),
             json!({"op":"interrupt_turn","follow_up":"Review"}),
             json!({"op":"helper_start","name":"review","difficulty":"medium","task":task,"worktree":true,"after":"Summarize"}),
+            json!({"op":"helper_start","task":"Inspect docs","kind":"research_long_ctx"}),
             json!({"op":"helper_stop","name":"review"}),
         ] {
             let expected = serde_json::from_value::<QuickAction>(action.clone()).unwrap();
@@ -2124,6 +2126,7 @@ mod tests {
             r#"{"op":"todo_add","title":"private-key-for-test"}"#,
             r#"{"op":"todo_start","id":9"#,
             r#"{"op":"helper_start","task":"Inspect docs","difficulty":"extreme"}"#,
+            r#"{"op":"helper_start","task":"Inspect docs","kind":"painting"}"#,
             r#"{"op":"helper_start","task":"Inspect docs","name":"../foreign"}"#,
             r#"{"op":"helper_stop","name":""}"#,
             r#"{"op":"helper_stop","name":"a","launch_key":"foreign"}"#,
@@ -2330,7 +2333,7 @@ mod tests {
         let w = action_workspace(&history, socket);
         let real_guard = resolved_gate.clone().write_owned().await;
         let action = QuickAction::HelperStart {
-            name: Some("docs".into()), difficulty: None, worktree: None,
+            name: Some("docs".into()), kind: None, difficulty: None, worktree: None,
             task: "inspect docs".into(), after: None,
         };
         let start = route_busy_message(&w, "core-1", &agent, active, pending, false, Some(Outcome::Action(action)));
@@ -2445,7 +2448,7 @@ mod tests {
         for action in [
             QuickAction::TodoDone { id: 983 },
             QuickAction::HelperStart {
-                name: None, difficulty: None, worktree: None, task: "inspect docs".into(), after: None,
+                name: None, kind: None, difficulty: None, worktree: None, task: "inspect docs".into(), after: None,
             },
             QuickAction::HelperStop { name: "missing-helper".into() },
         ] {
@@ -6499,7 +6502,7 @@ for raw in sys.stdin:
         std::fs::create_dir_all(default_home.join(unified).parent().unwrap()).unwrap();
         std::fs::write(default_home.join(unified), b"default-token").unwrap();
 
-        let acct_id = "4a8dc985a444";
+        let acct_id = "123456abcdef";
         let template = format!("swarmhub-agy-{acct_id}");
         let cred_dir = crate::ai_accounts::credential_dir(journal, &template).unwrap();
         std::fs::create_dir_all(cred_dir.join(".gemini/antigravity-cli")).unwrap();
@@ -6657,7 +6660,7 @@ for line in sys.stdin:
             lock_wait: Duration::from_secs(1),
         };
 
-        for acct in ["default:/home/a", "default:/home/a", "managed:/state/4a8dc985a444", "managed:/state/4a8dc985a444"] {
+        for acct in ["default:/home/a", "default:/home/a", "managed:/state/123456abcdef", "managed:/state/123456abcdef"] {
             let bin = script.clone();
             let acct_owned = acct.to_owned();
             let res = pool

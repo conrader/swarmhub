@@ -457,11 +457,11 @@ When there is no policy file and the workspace starts a helper on the agent’s 
 
 The workspace reads the file again for every request, so an edit applies to the next helper without a restart. A file it cannot read as a policy turns helpers off; the agent is told so.
 
-Tell an agent about the command in its task or standing instructions, for example: “For a self-contained subtask, run `swarmhub-herdr helper start --difficulty easy|medium|hard "TASK"`, record any next step with `swarmhub-herdr helper after NAME "NEXT STEP"`, then acknowledge the handoff and keep the conversation available. Use `swarmhub-herdr helper wait NAME` when your current answer depends on the result.” The agent runs these in its own terminal:
+Tell an agent about the command in its task or standing instructions, for example: “For a self-contained subtask, run `swarmhub-herdr helper start --difficulty easy|medium|hard --kind KIND "TASK"`, record any next step with `swarmhub-herdr helper after NAME "NEXT STEP"`, then acknowledge the handoff and keep the conversation available. Use `swarmhub-herdr helper wait NAME` when your current answer depends on the result.” The agent runs these in its own terminal:
 
 | Command | What it does |
 | --- | --- |
-| `swarmhub-herdr helper start --difficulty easy\|medium\|hard [--name NAME] [--here] [--worktree[=BRANCH]] TASK` | Starts a helper and gives it the task. `-` as the task reads standard input. The helper starts in the folder where the workspace starts every agent; with `--here` it starts in the folder the command runs in; with `--worktree` in its own git worktree ([Helpers in their own worktrees](#helpers-in-their-own-worktrees)). |
+| `swarmhub-herdr helper start --difficulty easy\|medium\|hard [--kind KIND] [--name NAME] [--here] [--worktree[=BRANCH]] TASK` | Starts a helper and gives it the task. `-` as the task reads standard input. `swarmhub-herdr helper kinds` lists the kinds of task. The helper starts in the folder where the workspace starts every agent; with `--here` it starts in the folder the command runs in; with `--worktree` in its own git worktree ([Helpers in their own worktrees](#helpers-in-their-own-worktrees)). |
 | `swarmhub-herdr helper list` | Lists the agent’s running helpers, and names the ended ones whose answers it can still read. |
 | `swarmhub-herdr helper wait NAME [--seconds N]` | Waits for the helper’s answer (100 seconds unless you say otherwise), then prints it. |
 | `swarmhub-herdr helper read NAME [--lines N]` | Prints the helper’s latest answer, also after the helper has ended, or the last lines of its terminal screen. |
