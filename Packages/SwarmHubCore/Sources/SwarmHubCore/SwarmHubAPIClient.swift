@@ -342,10 +342,11 @@ public struct SwarmHubAPIClient<Transport: SwarmHubHTTPTransport>: Sendable {
         session: WorkspaceSessionRef,
         message: Int64,
         request payload: EmailDraftSendRequest,
+        action: EmailDraftGmailAction = .send,
         timeout: TimeInterval? = nil,
         as type: Suggestion.Type = Suggestion.self
     ) async throws -> Suggestion {
-        let endpoint = try build { try .sendEmailDraft(session: session, message: message, request: payload, timeout: timeout) }
+        let endpoint = try build { try .sendEmailDraft(session: session, message: message, request: payload, action: action, timeout: timeout) }
         return try await send(endpoint, as: type, allowEmptyObject: false)
     }
 

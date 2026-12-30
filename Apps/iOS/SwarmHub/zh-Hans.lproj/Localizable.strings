@@ -64,6 +64,8 @@
 "Subject" = "主题";
 "Body" = "正文";
 "Edit & Send" = "编辑并发送";
+"Save as draft in Gmail" = "在 Gmail 中存为草稿";
+"Saved in Gmail" = "已保存到 Gmail";
 "Email Drafts" = "邮件草稿";
 "Channel Drafts" = "频道草稿";
 "Tool Approvals" = "工具审批";
