@@ -956,8 +956,10 @@ fn the_person_wins_during_the_gate() {
     let reply = f.reply("Infra", MERGE, NOON);
     f.online(NOON);
     let ask = f.delivered(NOON);
-    let db = f.history.db().unwrap();
-    assert!(card_life::answer_choice(&db, NOON + MINUTE, "infra-id", Some(reply), Some(0), None, "Wait for the review").unwrap());
+    assert!(
+        card_life::answer_choice(&f.history.db().unwrap(), NOON + MINUTE, "infra-id", Some(reply), Some(0), None, "Wait for the review")
+            .unwrap()
+    );
     assert!(f.close(NOON + 2 * MINUTE, ask, Closing::Reply("Merge it")).is_err(), "too late");
     assert_eq!(f.states(), ["answered"]);
     assert_eq!(f.one::<String>("SELECT gate_ended FROM bot_card_fallbacks"), "person");
