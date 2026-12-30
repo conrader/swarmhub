@@ -193,6 +193,11 @@ impl Account {
             || (!self.label.is_empty() && self.label.eq_ignore_ascii_case(hint))
     }
 
+    /// The login with the id: the same person can be connected more than once.
+    fn shown(&self) -> String {
+        format!("{} ({})", self.login, self.id)
+    }
+
     fn is_app(&self) -> bool {
         self.auth_kind == AuthKind::App.as_str()
     }
@@ -393,7 +398,7 @@ fn permitted(
     let needs = need.tier();
     let mut fitting: Vec<_> = covering.into_iter().filter(|(_, access, _)| *access >= needs).collect();
     if fitting.len() > 1 {
-        return Err(AccessError::Ambiguous(fitting.into_iter().map(|(account, ..)| account.login).collect()));
+        return Err(AccessError::Ambiguous(fitting.iter().map(|(account, ..)| account.shown()).collect()));
     }
     let Some((account, _, id)) = fitting.pop() else {
         return Err(AccessError::Tier { has, needs });
@@ -487,7 +492,7 @@ fn change_targets(db: &Connection, account: Option<&str>) -> rusqlite::Result<Re
     }
     let asked = account.map(str::trim).filter(|asked| !asked.is_empty());
     let logins = |accounts: &[Account]| {
-        accounts.iter().map(|a| format!("{} ({})", a.login, a.id)).collect::<Vec<_>>().join(", ")
+        accounts.iter().map(Account::shown).collect::<Vec<_>>().join(", ")
     };
     Ok(match asked {
         Some(asked) if asked.eq_ignore_ascii_case("all") => Ok(accounts),
@@ -596,6 +601,8 @@ async fn look_up_repos_with(
         targets.remove(0)
     };
     repos.look_up(history, vault.ok_or(NO_VAULT)?, api, &target.id).await?;
+    // These numbers are what this account sees. Another one connected meanwhile must not receive them.
+    *account = Some(target.id);
     Ok(ask)
 }
 
@@ -821,6 +828,7 @@ async fn take_turn(
             // Unknown counts as installed; "Test" says otherwise later.
             let status = if installed == Ok(false) { "needs_install" } else { "connected" };
             save_account(history, vault, &bundle, user.id, &user.login, Some(&turn.label), None, status)
+                .await
                 .map(|id| (id, status))
                 .map_err(|_| "The workspace could not save this GitHub sign-in. Start again.")
         }
@@ -841,9 +849,9 @@ async fn cancel_device(Path(attempt_id): Path<String>) -> Result<Json<Value>, Ap
 }
 
 /// Saves a sign-in: over `replace`, over the same person's App account, or as a new account. The token goes
-/// to the Vault first, so an account row never points at nothing.
+/// to the Vault first, so an account row never points at nothing. `NotFound` when `replace` was disconnected.
 #[allow(clippy::too_many_arguments)]
-fn save_account(
+async fn save_account(
     history: &History,
     vault: &Vault,
     bundle: &TokenBundle,
@@ -855,16 +863,20 @@ fn save_account(
 ) -> Result<String, ApiError> {
     let known: Option<String> = match replace {
         Some(id) => Some(id.to_owned()),
-        None if bundle.kind == AuthKind::App => history
-            .db()?
-            .query_row(
-                "SELECT id FROM github_accounts WHERE github_user_id=?1 AND auth_kind='app'",
-                [user_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(StoreError::from)?,
+        None if bundle.kind == AuthKind::App => app_account_id(history, user_id)?,
         None => None,
+    };
+    let lock = known.as_deref().map(github_auth::refresh_lock);
+    let _turn = match &lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    // From here on nothing waits, so the token and the row are saved together. The account may have been
+    // disconnected before: a replacement ends there, a new sign-in through the App gets a new account.
+    let known = match known {
+        Some(id) if github_auth::account_exists(history, &id)? => Some(id),
+        Some(_) if replace.is_some() => return Err(ApiError::NotFound),
+        _ => None,
     };
     let id = match &known {
         Some(id) => id.clone(),
@@ -872,20 +884,48 @@ fn save_account(
     };
     github_auth::save_bundle(history, vault, &id, bundle)?;
     let at = now();
-    let saved = history.db()?.execute(
-        "INSERT INTO github_accounts(id,github_user_id,login,label,auth_kind,enabled,vault_token_key,status,last_sync_ms,created_ms,updated_ms)
-         VALUES(?1,?2,?3,coalesce(?4,''),?5,1,?6,?7,?8,?8,?8)
-         ON CONFLICT(id) DO UPDATE SET login=excluded.login,label=coalesce(nullif(?4,''),label),status=excluded.status,
-           last_sync_ms=excluded.last_sync_ms,last_error=NULL,updated_ms=excluded.updated_ms",
-        params![id, user_id, login, label, bundle.kind.as_str(), github_auth::vault_token_key(&id), status, at],
-    );
-    if let Err(error) = saved {
-        if known.is_none() {
-            let _ = vault.remove_connector(history, &github_auth::vault_token_key(&id));
+    let key = github_auth::vault_token_key(&id);
+    let saved = history.db().and_then(|db| {
+        let changed = if known.is_some() {
+            db.execute(
+                "UPDATE github_accounts SET login=?2,label=coalesce(nullif(?3,''),label),status=?4,
+                   last_sync_ms=?5,last_error=NULL,updated_ms=?5 WHERE id=?1",
+                params![id, login, label, status, at],
+            )
+        } else {
+            db.execute(
+                "INSERT INTO github_accounts(id,github_user_id,login,label,auth_kind,enabled,vault_token_key,status,last_sync_ms,created_ms,updated_ms)
+                 VALUES(?1,?2,?3,coalesce(?4,''),?5,1,?6,?7,?8,?8,?8)",
+                params![id, user_id, login, label, bundle.kind.as_str(), key, status, at],
+            )
+        };
+        changed.map_err(StoreError::from)
+    });
+    match saved {
+        Ok(1) => Ok(id),
+        // No row holds this token, so the Vault must not keep it.
+        Ok(_) => {
+            vault.remove_connector(history, &key)?;
+            Err(ApiError::NotFound)
         }
-        return Err(StoreError::from(error).into());
+        Err(error) => {
+            if known.is_none() {
+                let _ = vault.remove_connector(history, &key);
+            }
+            Err(error.into())
+        }
     }
-    Ok(id)
+}
+
+fn app_account_id(history: &History, user_id: i64) -> Result<Option<String>, StoreError> {
+    let db = history.db()?;
+    Ok(db
+        .query_row(
+            "SELECT id FROM github_accounts WHERE github_user_id=?1 AND auth_kind='app'",
+            [user_id],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 async fn connect_pat(
@@ -913,6 +953,7 @@ async fn save_pat(history: &History, vault: &Vault, api: &GitHubApi, pat: PatBod
     }
     let replace = old.as_ref().map(|old| old.id.as_str());
     save_account(history, vault, &TokenBundle::pat(token), user.id, &user.login, label.as_deref(), replace, "connected")
+        .await
 }
 
 async fn edit_account(
@@ -937,7 +978,7 @@ async fn edit_account(
 }
 
 async fn disconnect(State(w): State<Workspace>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    let removed = remove_account(&w.history, w.vault.as_ref(), &id)?;
+    let removed = remove_account(&w.history, w.vault.as_ref(), &id).await?;
     // Without a client secret this server cannot revoke the token at GitHub, so the reply says where to.
     let revoke_url = if removed.is_app() {
         "https://github.com/settings/apps/authorizations"
@@ -947,7 +988,10 @@ async fn disconnect(State(w): State<Workspace>, Path(id): Path<String>) -> Resul
     Ok(Json(json!({"deleted": true, "id": id, "revoke_url": revoke_url})))
 }
 
-fn remove_account(history: &History, vault: Option<&Vault>, id: &str) -> Result<Account, ApiError> {
+async fn remove_account(history: &History, vault: Option<&Vault>, id: &str) -> Result<Account, ApiError> {
+    // A refresh or a new sign-in under way finishes first, so it cannot save a token after this removal.
+    let lock = github_auth::refresh_lock(id);
+    let _turn = lock.lock().await;
     let account = account(history, id)?;
     // The token first: if that fails, the account stays visible and can be disconnected again.
     vault
@@ -1015,10 +1059,13 @@ async fn check_account(
     }
 }
 
-/// Shows a failure on the account. `NeedsReconnect` is already recorded with its status.
+/// Shows a failure on the account. `NeedsReconnect` is already recorded with its status. A storage failure
+/// says nothing about the account, so it is an error of the request instead.
 fn failed(history: &History, account: &Account, error: AuthError) -> Result<Result<(), AuthError>, ApiError> {
-    if matches!(error, AuthError::GitHub(_)) {
-        set_status(history, &account.id, &account.status, Some(error.message()))?;
+    match error {
+        AuthError::Storage => return Err(auth_failure(error)),
+        AuthError::GitHub(_) => set_status(history, &account.id, &account.status, Some(error.message()))?,
+        AuthError::NeedsReconnect => {}
     }
     Ok(Err(error))
 }

@@ -22,11 +22,12 @@ use std::{
 
 pub(crate) const VAULT_PREFIX: &str = "github connector ";
 
-/// The public client ID of the SwarmHub GitHub App. Empty until that App is registered; until then the
-/// device flow needs `SWARMHUB_GITHUB_APP_CLIENT_ID`.
-const APP_CLIENT_ID: &str = "";
+/// The public client ID of the SwarmHub GitHub App. `SWARMHUB_GITHUB_APP_CLIENT_ID` replaces it, and an
+/// empty value there turns the device flow off.
+const APP_CLIENT_ID: &str = "Iv23licBOrILrgBWbJSC";
 const APP_CLIENT_ID_ENV: &str = "SWARMHUB_GITHUB_APP_CLIENT_ID";
 /// The App's name in its github.com address, for the page where a person chooses repositories.
+const APP_SLUG: &str = "swarmhub-workspace";
 const APP_SLUG_ENV: &str = "SWARMHUB_GITHUB_APP_SLUG";
 
 const FINE_GRAINED_PREFIX: &str = "github_pat_";
@@ -45,16 +46,27 @@ pub(crate) fn vault_token_key(account_id: &str) -> String {
 }
 
 pub(crate) fn client_id() -> Option<String> {
-    let id = std::env::var(APP_CLIENT_ID_ENV).unwrap_or_else(|_| APP_CLIENT_ID.to_owned());
-    let id = id.trim();
+    client_id_from(std::env::var(APP_CLIENT_ID_ENV).ok().as_deref())
+}
+
+fn client_id_from(configured: Option<&str>) -> Option<String> {
+    let id = configured.unwrap_or(APP_CLIENT_ID).trim();
     ((1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'))
         .then(|| id.to_owned())
 }
 
 /// The page where a person installs the App and chooses its repositories.
 pub(crate) fn install_url() -> Option<String> {
-    let slug = std::env::var(APP_SLUG_ENV).ok()?;
-    let slug = slug.trim();
+    install_url_from(client_id().as_deref(), std::env::var(APP_SLUG_ENV).ok().as_deref())
+}
+
+fn install_url_from(client_id: Option<&str>, configured: Option<&str>) -> Option<String> {
+    let slug = match configured {
+        Some(slug) => slug.trim(),
+        None if client_id == Some(APP_CLIENT_ID) => APP_SLUG,
+        // Another App signs people in, so installing the built-in one would not help them.
+        None => return None,
+    };
     ((1..=64).contains(&slug.len()) && slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .then(|| format!("https://github.com/apps/{slug}/installations/new"))
 }
@@ -441,12 +453,18 @@ impl From<ApiError> for AuthError {
     }
 }
 
-fn refresh_lock(account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+/// Held by whoever refreshes, replaces or removes one account's sign-in, so that none of them undoes another.
+pub(crate) fn refresh_lock(account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Mutex::default);
     let mut locks = LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // Locks nobody holds or waits for are dropped, so removed accounts leave nothing behind.
     locks.retain(|_, lock| Arc::strong_count(lock) > 1);
     locks.entry(account_id.to_owned()).or_default().clone()
+}
+
+pub(crate) fn account_exists(history: &History, account_id: &str) -> Result<bool, StoreError> {
+    let db = history.db()?;
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM github_accounts WHERE id=?1)", [account_id], |row| row.get(0))?)
 }
 
 /// Records that an account cannot sign in until the person reconnects it.
@@ -513,6 +531,16 @@ async fn refresh(
         )
         .await
         .map_err(AuthError::GitHub)?;
+    // This answer is about the token that was sent. It must not bring back an account that was removed
+    // meanwhile, nor overwrite or blame a newer sign-in.
+    if !account_exists(history, account_id).map_err(|_| AuthError::Storage)? {
+        return Err(AuthError::NeedsReconnect);
+    }
+    match read_bundle(history, vault, account_id)? {
+        Some(current) if current.refresh_token == bundle.refresh_token => {}
+        Some(current) if current.usable(now()) => return Ok(current.access_token),
+        _ => return Err(AuthError::GitHub(GitHubError::Unavailable)),
+    }
     if reply.error.is_some() {
         // Spent, expired or revoked. If a reply was lost earlier, this is where it shows.
         return Err(needs_reconnect(history, account_id));

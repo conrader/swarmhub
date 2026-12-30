@@ -181,3 +181,68 @@ async fn a_refused_token_needs_the_person_only_while_it_is_the_current_one() {
     assert_eq!(refused(&history, &vault, "acc", "old-access"), AuthError::NeedsReconnect);
     assert_eq!(status(&history), "needs_reconnect");
 }
+
+#[test]
+fn the_built_in_app_is_used_unless_another_is_configured() {
+    assert_eq!(client_id_from(None).as_deref(), Some("Iv23licBOrILrgBWbJSC"));
+    assert_eq!(client_id_from(Some(" Iv1.other ")).as_deref(), Some("Iv1.other"));
+    for off in ["", " ", "not an id"] {
+        assert_eq!(client_id_from(Some(off)), None, "{off:?}");
+    }
+    let page = |slug: &str| Some(format!("https://github.com/apps/{slug}/installations/new"));
+    assert_eq!(install_url_from(Some(APP_CLIENT_ID), None), page("swarmhub-workspace"));
+    assert_eq!(install_url_from(Some("Iv1.other"), Some("other-app")), page("other-app"));
+    // Another App without its name, or no App at all, never leads to the built-in one.
+    assert_eq!(install_url_from(Some("Iv1.other"), None), None);
+    assert_eq!(install_url_from(None, None), None);
+    assert_eq!(install_url_from(Some(APP_CLIENT_ID), Some("")), None);
+}
+
+#[tokio::test]
+async fn a_refresh_never_brings_back_a_removed_account() {
+    for answer in [
+        json!({"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 28_800}),
+        json!({"error": "bad_refresh_token"}),
+    ] {
+        let (api, hits) = sign_in_server(vec![answer]).await;
+        let (_dir, history, vault) = seeded(now());
+        let (got, ()) = tokio::join!(access_token(&history, &vault, &api, "acc"), async {
+            while hits.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            assert!(vault.remove_connector(&history, &vault_token_key("acc")).is_ok());
+            history.db().unwrap().execute("DELETE FROM github_accounts", []).unwrap();
+        });
+        assert_eq!(got, Err(AuthError::NeedsReconnect));
+        assert!(matches!(read_bundle(&history, &vault, "acc"), Ok(None)));
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_keeps_a_newer_sign_in() {
+    for answer in [
+        json!({"access_token": "late-access", "refresh_token": "late-refresh", "expires_in": 28_800}),
+        json!({"error": "bad_refresh_token"}),
+    ] {
+        let (api, hits) = sign_in_server(vec![answer]).await;
+        let (_dir, history, vault) = seeded(now());
+        let (got, ()) = tokio::join!(access_token(&history, &vault, &api, "acc"), async {
+            while hits.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            let newer = TokenBundle {
+                kind: AuthKind::App,
+                client_id: Some("Iv1.test".into()),
+                access_token: "newer-access".into(),
+                refresh_token: Some("newer-refresh".into()),
+                expires_at_ms: Some(now() + 28_800_000),
+                refresh_expires_at_ms: None,
+            };
+            assert!(save_bundle(&history, &vault, "acc", &newer).is_ok());
+        });
+        assert_eq!(got.as_deref(), Ok("newer-access"));
+        let Ok(Some(saved)) = read_bundle(&history, &vault, "acc") else { panic!("still saved") };
+        assert_eq!(saved.refresh_token.as_deref(), Some("newer-refresh"));
+        assert_eq!(status(&history), "connected");
+    }
+}

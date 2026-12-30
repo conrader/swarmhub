@@ -12,7 +12,7 @@ const WEB: &str = "https://github.com/";
 const API_VERSION: &str = "2022-11-28";
 const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 const PER_PAGE: usize = 100;
-/// The most pages one repository listing reads, over all installations.
+/// The most pages of repositories one listing reads, over all installations, and the most of installations.
 const MAX_PAGES: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,21 +158,36 @@ impl GitHubApi {
 
     /// Whether the person installed the App anywhere: authorizing it does not install it.
     pub(crate) async fn installed(&self, token: &str) -> Result<bool, GitHubError> {
-        Ok(!self.installations(token).await?.is_empty())
+        Ok(!self.installations(token, 1).await?.is_empty())
     }
 
-    async fn installations(&self, token: &str) -> Result<Vec<Installation>, GitHubError> {
+    async fn installations(&self, token: &str, page: usize) -> Result<Vec<Installation>, GitHubError> {
         let found: Installations = self
-            .get(token, &["user", "installations"], &[("per_page", "100")])
+            .get(token, &["user", "installations"], &[("per_page", "100"), ("page", &page.to_string())])
             .await?;
         Ok(found.installations)
     }
 
+    /// The installations `MAX_PAGES` pages hold, and whether there may be more.
+    async fn all_installations(&self, token: &str) -> Result<(Vec<Installation>, bool), GitHubError> {
+        let mut all = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let found = self.installations(token, page).await?;
+            let last = found.len() < PER_PAGE;
+            all.extend(found);
+            if last {
+                return Ok((all, false));
+            }
+        }
+        Ok((all, true))
+    }
+
     /// The repositories the App was installed on.
     pub(crate) async fn app_repos(&self, token: &str) -> Result<RepoListing, GitHubError> {
-        let mut listing = RepoListing { repos: Vec::new(), truncated: false };
+        let (installations, truncated) = self.all_installations(token).await?;
+        let mut listing = RepoListing { repos: Vec::new(), truncated };
         let mut pages = 0;
-        for installation in self.installations(token).await? {
+        for installation in installations {
             let id = installation.id.to_string();
             for page in 1.. {
                 if pages == MAX_PAGES {
@@ -243,3 +258,6 @@ async fn read<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, Git
         .map_err(|_| GitHubError::Unreadable)?;
     serde_json::from_slice(&bytes).map_err(|_| GitHubError::Unreadable)
 }
+
+#[cfg(test)]
+mod tests;

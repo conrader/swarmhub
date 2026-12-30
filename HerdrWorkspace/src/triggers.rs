@@ -2961,7 +2961,7 @@ mod tests {
 
     const T0: i64 = 1_763_400_000_000;
 
-    fn github_watch(history: &History) -> Trigger {
+    fn github_watch(history: &crate::history::History) -> Trigger {
         create(
             &history.db().unwrap(),
             &CreateTrigger {

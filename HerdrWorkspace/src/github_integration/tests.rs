@@ -62,7 +62,7 @@ async fn a_token_is_checked_kept_in_the_vault_and_removed_with_its_account() {
     save_grants(&history, Some(&vault), &api, &id, grants(json!({"grants": {"Shop": {"access": "read", "repos": ["*"]}}})))
         .await
         .unwrap_or_else(|_| panic!("granted"));
-    remove_account(&history, Some(&vault), &id).unwrap_or_else(|_| panic!("removed"));
+    remove_account(&history, Some(&vault), &id).await.unwrap_or_else(|_| panic!("removed"));
     assert!(vault.lookup(&history, &key).ok().flatten().is_none());
     let left: i64 =
         history.db().unwrap().query_row("SELECT count(*) FROM github_bot_grants", [], |r| r.get(0)).unwrap();
@@ -157,7 +157,7 @@ async fn bulk_grants_are_all_or_nothing_and_reject_unknown_fields() {
 
 #[tokio::test]
 async fn rights_commands_look_repositories_up_and_only_github_takes_them() {
-    let (_dir, history, vault, api, _id) = connected().await;
+    let (_dir, history, vault, api, id) = connected().await;
     let change = |provider: &str, access: &str, repos: Option<&[&str]>| Ask::RightsSet {
         provider: provider.into(),
         bot: "Shop".into(),
@@ -190,6 +190,8 @@ async fn rights_commands_look_repositories_up_and_only_github_takes_them() {
         look_up_repos_with(&api, &history, Some(&vault), None, change("github", "comment", Some(&["acme/api"])))
             .await
             .unwrap();
+    // The change is for the account that was asked, whatever is connected before it is applied.
+    assert!(matches!(&looked_up, Ask::RightsSet { account: Some(account), .. } if *account == id));
     let done: Value = serde_json::from_str(&apply(looked_up).unwrap()).unwrap();
     assert_eq!(done["updated"][0]["repos"], json!([{"id": 11, "full_name": "acme/api"}]));
     let missing = change("github", "read", Some(&["acme/missing"]));
@@ -204,4 +206,54 @@ async fn rights_commands_look_repositories_up_and_only_github_takes_them() {
     assert_eq!(rights[0]["grants"][0]["repos"][0]["id"], 11);
     apply(change("github", "none", None)).unwrap();
     assert_eq!(list_rights(&history.db().unwrap(), Some("Shop")).unwrap()[0]["grants"], json!([]));
+}
+
+#[tokio::test]
+async fn a_replaced_token_does_not_bring_back_a_disconnected_account() {
+    let (_dir, history, vault, _api, id) = connected().await;
+    remove_account(&history, Some(&vault), &id).await.unwrap_or_else(|_| panic!("removed"));
+    // GitHub was still answering about the new token when the account was disconnected.
+    let late =
+        save_account(&history, &vault, &TokenBundle::pat(TOKEN), 7, "octo-example", None, Some(&id), "connected").await;
+    assert!(matches!(late, Err(ApiError::NotFound)));
+    assert!(vault.lookup(&history, &github_auth::vault_token_key(&id)).ok().flatten().is_none());
+    assert!(Account::all(&history.db().unwrap()).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn disconnecting_and_replacing_wait_for_a_refresh_under_way() {
+    let (_dir, history, vault, api, id) = connected().await;
+    let wait = std::time::Duration::from_millis(50);
+    let lock = github_auth::refresh_lock(&id);
+    let refreshing = lock.lock().await;
+    assert!(tokio::time::timeout(wait, remove_account(&history, Some(&vault), &id)).await.is_err());
+    assert!(tokio::time::timeout(wait, save_pat(&history, &vault, &api, pat(TOKEN, Some(&id)))).await.is_err());
+    assert!(vault.lookup(&history, &github_auth::vault_token_key(&id)).ok().flatten().is_some());
+    drop(refreshing);
+    assert!(remove_account(&history, Some(&vault), &id).await.is_ok());
+}
+
+#[tokio::test]
+async fn accounts_with_the_same_login_are_told_apart_by_id() {
+    let (_dir, history, vault, api, first) = connected().await;
+    let second = save_pat(&history, &vault, &api, pat(TOKEN, None)).await.unwrap_or_else(|_| panic!("connects"));
+    for id in [&first, &second] {
+        let all = grants(json!({"grants": {"Shop": {"access": "read", "repos": ["*"]}}}));
+        save_grants(&history, Some(&vault), &api, id, all).await.unwrap_or_else(|_| panic!("granted"));
+    }
+    let db = history.db().unwrap();
+    let Err(AccessError::Ambiguous(names)) = permitted(&db, "Shop", "acme/api", Need::Read, None) else {
+        panic!("ambiguous")
+    };
+    for id in [&first, &second] {
+        assert!(names.contains(&format!("octo-example ({id})")), "{names:?}");
+        assert_eq!(permitted(&db, "Shop", "acme/api", Need::Read, Some(id)).unwrap().0.id, *id);
+    }
+}
+
+#[tokio::test]
+async fn a_test_that_cannot_read_the_vault_is_an_error_not_an_answer() {
+    let (_dir, history, vault, api, id) = connected().await;
+    history.db().unwrap().execute_batch("ALTER TABLE vault_secrets RENAME TO vault_secrets_away").unwrap();
+    assert!(matches!(check_account(&history, &vault, &api, &id).await, Err(ApiError::Storage(_))));
 }
