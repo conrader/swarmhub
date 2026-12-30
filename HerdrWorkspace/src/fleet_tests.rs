@@ -1177,7 +1177,12 @@ mod job_delivery {
 
     /// A one-off check-in of `OWNER` that came due now, 20 minutes into its agent's turn: its outbox row.
     fn checkin_due(w: &Workspace, db: &Connection) -> i64 {
-        db.execute("UPDATE journal SET at_ms=at_ms-1200000", []).unwrap();
+        checkin_due_in_turn(w, db, 1_200_000)
+    }
+
+    /// The same, `turn_ms` into its agent's turn.
+    fn checkin_due_in_turn(w: &Workspace, db: &Connection, turn_ms: i64) -> i64 {
+        db.execute("UPDATE journal SET at_ms=at_ms-?1", [turn_ms]).unwrap();
         let (set, now) = (bots::Settings::default(), history::now());
         let bot = bots::one(db, OWNER).unwrap().unwrap();
         bots::testing::at(&w.history, now - 120_000, &set, |ctx| {
@@ -1244,6 +1249,31 @@ mod job_delivery {
         assert_eq!(state, "typed");
         assert_eq!(checkin_clocks(&w), (0, 0));
         assert_eq!(checkin_alarms(&db), (0, 0));
+    }
+
+    /// #todo-7970: a check-in that came due 19 seconds into a turn moved back by minutes, while the turn ended soon
+    /// after and the bot sat idle. It is typed at the first look at the idle agent.
+    #[tokio::test]
+    async fn a_one_off_checkin_due_early_in_a_turn_is_typed_as_soon_as_it_ends() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let mut agent = session(&w.history, OWNER, "t1", 1, "working");
+        core.agents(vec![agent.clone()]);
+        let row = checkin_due_in_turn(&w, &db, 19_000);
+        core.screen("Answering the question");
+        observe(&w).await;
+        drain(&w).await;
+        assert!(core.writes().is_empty(), "nothing is typed into the running turn");
+
+        core.screen(">");
+        agent["status"]["state"] = json!("idle");
+        core.agents(vec![agent]);
+        observe(&w).await;
+        drain(&w).await;
+        assert_eq!(core.writes().len(), 1);
+        assert!(core.writes()[0]["text"].as_str().unwrap().contains("Check the deploy."));
+        let state: String = db.query_row("SELECT state FROM bot_outbox WHERE id=?", [row], |r| r.get(0)).unwrap();
+        assert_eq!(state, "typed");
     }
 
     /// An agent that says it works while only its spinner and timer move is stuck: two delivery windows after the
