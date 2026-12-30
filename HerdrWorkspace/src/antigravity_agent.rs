@@ -4414,6 +4414,47 @@ fn reply_finished_in(history: &history::History, agent: &crate::core::Terminal, 
         .is_some_and(|log| final_step(log.lines().rev()).is_some())
 }
 
+/// How long the model of an ACP session has rested since the reply that ended its work on the turn begun at `since_ms`.
+/// At most background tasks of that turn still run then. `None` while the model works, and when nothing shows that it
+/// does not. Unlike for `reply_finished`, any later step counts: the end of a background task starts the model again.
+pub(crate) fn resting(
+    history: &history::History,
+    agent: &crate::core::Terminal,
+    conversation: &str,
+    since_ms: i64,
+    home: &Path,
+) -> Option<std::time::Duration> {
+    let home = transcript_home(history.file(), agent.launch_key(), agent.template.as_deref(), home);
+    let path = compact_path(&home, conversation)?;
+    let log = Transcript::read(&path, STEPS_READ_LIMIT).ok().flatten()?;
+    if !rests(&log, since_ms) {
+        return None;
+    }
+    // Asked after the read: a step written in between makes the rest shorter, never longer.
+    fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok()
+}
+
+fn rests(log: &Transcript, since_ms: i64) -> bool {
+    if !log.bytes.ends_with(b"\n") {
+        return false;
+    }
+    let Some(reply) = final_step(log.lines().rev()) else { return false };
+    // Only the order of the lines tells what is newer. The news that a background task ended can have a lower index
+    // than the reply before it. After the reply, only news of a tool call from before it leaves the model at rest.
+    let quiet = log
+        .lines()
+        .rev()
+        .filter(|line| !line.is_empty())
+        .map_while(|line| serde_json::from_slice::<Value>(line).ok())
+        .take_while(|step| step["type"] != "PLANNER_RESPONSE")
+        .all(|step| {
+            matches!(step["type"].as_str(), Some("GENERIC" | "RUN_COMMAND" | "TOOL_CALL"))
+                && step["step_index"].as_u64().is_some_and(|index| index < reply.index)
+        });
+    // The transcript keeps whole seconds.
+    quiet && begun_ms(log, reply.index).is_some_and(|at| at + 999 >= since_ms)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct HelperBudgetMetrics {
     pub(crate) llm_calls: u32,
@@ -5788,6 +5829,34 @@ mod tests {
         // The reply of an earlier turn says nothing about this one, even with the same text.
         conn.execute("UPDATE antigravity_dispatches SET after_step=6 WHERE task=?1", [task]).unwrap();
         assert_eq!(found("The build is green."), None);
+    }
+
+    #[test]
+    fn the_model_rests_only_after_the_newest_step_of_its_own_turn() {
+        let at = 1_900_000_000_000;
+        let rests = |text: &str, since: i64| {
+            super::rests(&Transcript { bytes: text.as_bytes().to_vec(), partial: false }, since)
+        };
+        let step = |kind: &str, status: &str, index: i64| {
+            format!("{}\n", json!({"type":kind,"status":status,"step_index":index,"content":"Task id"}))
+        };
+        let works = format!("{}{}", input_line("Audit", 5, at), step("GENERIC", "RUNNING", 6));
+        let replied = format!("{works}{}", final_line("The render runs.", 7, at));
+        assert!(!rests(&works, at));
+        assert!(rests(&replied, at), "a background task may still run");
+        assert!(rests(&format!("{replied}{}", step("GENERIC", "DONE", 6)), at), "news of an older step");
+        for index in [6, 8] {
+            let woken = format!("{replied}{}", step("SYSTEM_MESSAGE", "DONE", index));
+            assert!(!rests(&woken, at), "the end of a task wakes the model, whatever its index is");
+            assert!(!rests(&format!("{woken}{}", step("GENERIC", "DONE", 6)), at));
+        }
+        assert!(!rests(&format!("{replied}{}", step("GENERIC", "RUNNING", 8)), at), "a new tool call");
+        let newer = format!("{}{replied}", step("GENERIC", "DONE", 9));
+        assert!(rests(&newer, at), "an earlier line can have a higher index");
+        assert!(!rests(&format!("{replied}{}", input_line("Next", 8, at)), at));
+        assert!(!rests(&replied, at + 5_000), "the reply of a turn before");
+        assert!(!rests(replied.trim_end(), at), "a line that is still being written");
+        assert!(!rests("", at));
     }
 
     #[test]

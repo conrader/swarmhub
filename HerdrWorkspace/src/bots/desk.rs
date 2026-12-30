@@ -6082,6 +6082,7 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
             kick();
         }
     }
+    super::turn_guard::release_answered_turns(w, &agents);
     if seen.round.is_multiple_of(3) {
         refresh_background(w, &core_id, &agents, snapshot_at, &mut seen.background);
     }
@@ -12350,6 +12351,146 @@ Done — finished background check-in.\n\
             .expect("structured desk readiness test timed out");
             core_server.abort();
         }
+    }
+
+    /// Antigravity keeps an ACP turn open while a background task of it runs, also long after the reply (#todo-8491).
+    #[tokio::test]
+    async fn a_waiting_person_gets_past_an_answered_acp_turn_but_never_past_one_that_works() {
+        use crate::{
+            bots::turn_guard::release_answered_turn,
+            dispatch::{TurnTransport, structured::{self, Protocol, Wire}},
+        };
+        use serde_json::{Value, json};
+        use std::{sync::{Arc, Mutex}, time::SystemTime};
+        use tokio::sync::mpsc::{self, Receiver, Sender};
+
+        struct TestWire(Sender<Value>, Receiver<Value>);
+        impl Wire for TestWire {
+            async fn send(&mut self, v: Value) -> std::io::Result<()> {
+                self.0.send(v).await.map_err(std::io::Error::other)
+            }
+            async fn recv(&mut self) -> std::io::Result<Value> {
+                self.1.recv().await.ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+            }
+        }
+
+        const CONVERSATION: &str = "11111111-2222-4333-8444-555555555555";
+        let (scratch, history) = testing::journal(&["Alpha"]);
+        let key = testing::session(&history, "Alpha", "t91");
+        let bot = testing::bot(&history, "Alpha");
+        Protocol::Acp.pin(&history.db().unwrap(), &key).unwrap();
+        let listed = json!({
+            "address": "t91", "created_ms": 42, "name": bot.agent_name, "state": "live", "template": "antigravity",
+            "turn": 1, "status": null, "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let agent: Terminal = serde_json::from_value(listed.clone()).unwrap();
+        let socket = scratch.path().join("core.sock");
+        let core_server = spawn_mock_error_core(
+            socket.clone(), Arc::new(Mutex::new(vec![listed])), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())),
+        );
+        let w = test_workspace(&history, socket.clone());
+
+        let home = tempfile::tempdir().unwrap();
+        let logs = home.path().join(".gemini/antigravity-cli/brain").join(CONVERSATION).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        // The steps of the turn, the newest one written `age` seconds ago.
+        let transcript = |steps: &[Value], age: u64| {
+            let at = chrono::DateTime::from_timestamp_millis(now()).unwrap().to_rfc3339();
+            let lines: String = steps.iter().enumerate().map(|(index, step)| {
+                let mut step = step.clone();
+                step["step_index"] = json!(index);
+                step["created_at"] = json!(at);
+                format!("{step}\n")
+            }).collect();
+            let path = logs.join("transcript.jsonl");
+            std::fs::write(&path, lines).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        };
+        let asked = json!({"type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRender it\n</USER_REQUEST>"});
+        let task_runs = json!({"type":"GENERIC","status":"RUNNING",
+            "content":format!("Tool is running as a background task with task id: {CONVERSATION}/task-1")});
+        let reply = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"The render runs."});
+        let task_ended = json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE",
+            "content":format!("Task id \"{CONVERSATION}/task-1\" finished with result")});
+        let rested = [asked.clone(), task_runs.clone(), reply.clone()];
+
+        let (out, mut frames) = mpsc::channel(8);
+        let (replies, input) = mpsc::channel(8);
+        let provider = structured::serve(TestWire(out, input), Protocol::Acp, history.file(), &key, CONVERSATION);
+        let says = |text: &str| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":CONVERSATION,
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}});
+        let client = async {
+            structured::bind(&history, &agent, &key).await.unwrap();
+            let (first, _) = history.start_task("core", &agent, "Render it", None, false, &[]).unwrap();
+            history.set_active_task(&key, first, false).unwrap();
+            let direct = structured::route(&history, &agent, Some(first)).unwrap().unwrap();
+            let starts = async {
+                let prompt = frames.recv().await.unwrap();
+                replies.send(says("The render runs.")).await.unwrap();
+                prompt["id"].clone()
+            };
+            let (sent, prompt) = tokio::join!(direct.submit(&agent, "Render it", None), starts);
+            sent.unwrap();
+            history.finish(first, crate::history::State::Sent, None, Some(&agent)).unwrap();
+            let logical = format!("task:{first}");
+
+            let body = json!({"text": "When can I see it?", "client_message_id": "msg-waits"});
+            let task = crate::bot_messages::admit(&history, &bot.id, serde_json::from_value(body).unwrap(), &[]).unwrap();
+            let head = crate::History::pending_person_messages(&history.db().unwrap()).unwrap().remove(0);
+            assert_eq!(head.task, task);
+
+            // No reply is saved yet, whatever the transcript shows.
+            transcript(&rested, 60);
+            assert!(!release_answered_turn(&w, &agent, home.path()).await);
+
+            {
+                let db = history.db().unwrap();
+                db.execute(
+                    "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms,event_key)
+                     VALUES(?1,'core','t91',42,?2,'reply','received','The render runs.',?3,?4)",
+                    params![key, bot.agent_name, now(), format!("agy:{CONVERSATION}:2")],
+                ).unwrap();
+                db.execute("INSERT INTO task_reply_receipts(task,reply) VALUES(?1,?2)", [first, db.last_insert_rowid()]).unwrap();
+            }
+            assert!(!release_answered_turn(&w, &agent, home.path()).await, "a message is still marked as worked on");
+            history.db().unwrap().execute("DELETE FROM session_active_task", []).unwrap();
+            assert!(direct.answered(&logical).unwrap().is_some());
+
+            // The background task ended, so the model works on the same turn again.
+            transcript(&[asked.clone(), task_runs.clone(), reply.clone(), task_ended.clone()], 60);
+            assert!(!release_answered_turn(&w, &agent, home.path()).await);
+            // The reply is only just there. The turn may end by itself.
+            transcript(&rested, 0);
+            assert!(!release_answered_turn(&w, &agent, home.path()).await);
+            assert!(!deliver_person(&w, &head).await);
+            assert!(direct.busy(&agent).unwrap(), "the turn was left alone");
+            assert!(frames.try_recv().is_err(), "the provider was told nothing");
+
+            // The server starts again. The wrapper and the turn that it holds survive that.
+            let w = test_workspace(&history, socket.clone());
+            transcript(&rested, 60);
+            let ends = async {
+                assert_eq!(frames.recv().await.unwrap()["method"], "session/cancel");
+                replies.send(json!({"jsonrpc":"2.0","id":prompt,"result":{"stopReason":"cancelled"}})).await.unwrap();
+            };
+            assert!(tokio::join!(release_answered_turn(&w, &agent, home.path()), ends).0);
+            assert!(!direct.busy(&agent).unwrap());
+
+            let answers = async {
+                let prompt = frames.recv().await.unwrap();
+                assert_eq!(prompt["method"], "session/prompt");
+                replies.send(says("In an hour.")).await.unwrap();
+                replies.send(json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}})).await.unwrap();
+            };
+            assert!(tokio::join!(deliver_person(&w, &head), answers).0, "the message goes to the same session");
+            drop(replies);
+        };
+        let (ended, ()) = tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(provider, client) })
+            .await
+            .expect("the message never got through");
+        assert!(ended.is_err());
+        core_server.abort();
     }
 
     #[tokio::test]

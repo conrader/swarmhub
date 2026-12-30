@@ -1383,6 +1383,79 @@ impl Direct<'_> {
     }
 }
 
+impl Direct<'_> {
+    /// The message whose turn holds the session, as the journal names it. A turn without a message is none.
+    pub(crate) fn held_by(&self, a: &Terminal) -> rusqlite::Result<Option<(String, i64)>> {
+        let logical: Option<String> = self
+            .history
+            .reader()?
+            .query_row(
+                "SELECT active_logical FROM structured_launches WHERE launch_key=?1 AND address=?2 AND created_ms=?3",
+                params![self.key, a.address, a.created_ms],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(logical.and_then(|logical| {
+            let task: i64 = logical.strip_prefix("task:")?.parse().ok()?;
+            Some((logical, task))
+        }))
+    }
+
+    /// When the turn `logical` was sent, if its reply is saved and no later message is on its way to the session. The
+    /// model can still work: a turn can have several replies. `antigravity_agent::resting` tells.
+    pub(crate) fn answered(&self, logical: &str) -> rusqlite::Result<Option<i64>> {
+        self.history
+            .reader()?
+            .query_row(
+                "SELECT a.queued_ms FROM dispatch_attempts a
+                 WHERE a.logical_delivery=?1 AND a.launch_key=?2 AND a.phase='acknowledged'
+                   AND NOT EXISTS(SELECT 1 FROM dispatch_attempts b
+                       WHERE b.logical_delivery=a.logical_delivery AND b.attempt>a.attempt)
+                   AND EXISTS(SELECT 1 FROM journal j
+                       WHERE j.id IN (SELECT reply FROM task_reply_receipts WHERE task=a.task
+                                      UNION ALL SELECT reply_id FROM journal_reply_links WHERE task_id=a.task)
+                         AND +j.reply_for=a.launch_key AND j.kind='reply' AND j.detail IS NOT 'fast_desk')
+                   AND NOT EXISTS(SELECT 1 FROM session_active_task t WHERE t.launch_key=a.launch_key)",
+                params![logical, self.key],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Asks the wrapper whether it runs the turn `logical`, and has it free the session when it runs none. True when
+    /// the session was freed. A wrapper from before this command answers like one that runs the turn.
+    pub(crate) async fn settle(&self, a: &Terminal, logical: &str) -> Result<bool, Failure> {
+        Ok(self.ask(a, "settle", logical).await? == 1)
+    }
+
+    /// Has the wrapper end the turn `logical` and no other. True when it has ended. A provider that takes longer than
+    /// this call still ends it, or loses its session after `ACP_CANCEL_WAIT`.
+    pub(crate) async fn stop(&self, a: &Terminal, logical: &str) -> Result<bool, Failure> {
+        Ok(self.ask(a, "interrupt", logical).await? == 1)
+    }
+
+    async fn ask(&self, a: &Terminal, op: &str, logical: &str) -> Result<u8, Failure> {
+        if a.launch_key() != Some(self.key.as_str()) {
+            return Err(Failure::Missing);
+        }
+        a.require_live()?;
+        let (endpoint, session) = self.endpoint(a).map_err(|_| Failure::Unreachable)?;
+        private_socket(Path::new(&endpoint)).map_err(|_| Failure::Unreachable)?;
+        let frame = json!({"op": op, "session": session, "target": logical});
+        let answer = timeout(CALL_TIMEOUT, async {
+            let mut stream = UnixStream::connect(&endpoint).await?;
+            stream.write_all(format!("{frame}\n").as_bytes()).await?;
+            stream.read_u8().await
+        })
+        .await;
+        match answer {
+            Ok(Ok(answer)) => Ok(answer),
+            _ => Err(Failure::Uncertain),
+        }
+    }
+}
+
 impl TurnTransport for Direct<'_> {
     async fn submit(
         &self,
@@ -2815,6 +2888,8 @@ const ACP_FEED_WAIT: Duration = Duration::from_millis(200);
 const ACP_PROBE_INITIAL_DELAY: Duration = Duration::from_millis(10);
 const ACP_PROBE_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_INFLIGHT_APPROVALS: usize = 64;
+/// How long a wrapper that ends tries to free its session while other processes hold the database.
+const FREE_BUDGET: Duration = Duration::from_secs(20);
 /// How long an ACP agent may take to end a turn that it was told to cancel. A busy computer can need minutes.
 const ACP_CANCEL_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 300 });
 
@@ -3345,7 +3420,8 @@ async fn serve_with_approval_socket_and_probe(
     .await;
     // The pinned session has a single writer. A fatal wire or protocol error
     // must release its busy state and session_active_task even if the turn
-    // was never acknowledged or never published a reply.
+    // was never acknowledged or never published a reply. The error can come from
+    // a locked database, so this waits longer for it than the turn itself did.
     let active_logical: Option<String> = db
         .query_row(
             "SELECT active_logical FROM structured_launches
@@ -3365,15 +3441,24 @@ async fn serve_with_approval_socket_and_probe(
         }
         crate::live_reply::notify_reply(path, key);
     }
-    if let Some(logical) = active_logical.filter(|logical| !logical.starts_with(SELF_STARTED)) {
-        clear_session_active_task(&mut db, key, &logical);
+    if let Some(logical) = active_logical {
+        history::run_queued_write_with_budget(path, FREE_BUDGET, |db| free_turn(db, key, &logical))?;
     }
-    db.execute(
-        "UPDATE structured_launches SET active_logical=NULL
-         WHERE launch_key=?1 AND provider_session=?2 AND active_logical IS NOT NULL",
-        params![key, session],
-    )?;
     result
+}
+
+/// Ends the turn `logical` in the journal. False when the journal names another one, or none.
+fn free_turn(db: &mut Connection, key: &str, logical: &str) -> rusqlite::Result<bool> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let freed = tx.execute(
+        "UPDATE structured_launches SET active_logical=NULL WHERE launch_key=?1 AND active_logical=?2",
+        params![key, logical],
+    )? == 1;
+    if freed && !logical.starts_with(SELF_STARTED) {
+        clear_session_active_task_on(&tx, key, logical)?;
+    }
+    tx.commit()?;
+    Ok(freed)
 }
 
 fn end_own_turn(db: &Connection, key: &str, name: &str) -> rusqlite::Result<()> {
@@ -3538,6 +3623,13 @@ async fn run(
                         let turn = active.as_ref().and_then(|t| t.receipt.turn.clone()).ok_or_else(invalid)?;
                         wire.write_frame(json!({"id":seq,"method":"turn/steer","params":{"threadId":session,"expectedTurnId":turn,"input":[{"type":"text","text":f["text"]}]}})).await?;
                         nudge = Some((seq, client, turn));
+                    }
+                    Some("settle") => {
+                        // Only this process starts turns in the session. While it runs none, one that the journal
+                        // still names is over.
+                        let freed = active.is_none() && own.is_none()
+                            && f["target"].as_str().is_some_and(|logical| free_turn(db, key, logical).unwrap_or(false));
+                        let _ = client.write_u8(u8::from(freed)).await;
                     }
                     Some("submit") if !f["guard"].is_null() && f["guard"] != "working" && active.is_some() => {
                         let _ = client.write_u8(STATUS_MISMATCH).await;
@@ -6351,6 +6443,92 @@ mod tests {
             .unwrap();
         assert_eq!(remaining_task, None);
         assert_eq!(remaining_logical, None);
+    }
+
+    /// Hands an ACP provider the first message and has it say `text`. Returns the id of the prompt, which is still open.
+    async fn start_acp(
+        d: &Direct<'_>,
+        a: &Terminal,
+        frames: &mut Receiver<Value>,
+        replies: &Sender<Value>,
+        text: &str,
+    ) -> Value {
+        let provider = async {
+            let frame = frames.recv().await.unwrap();
+            assert_eq!(frame["method"], "session/prompt");
+            replies
+                .send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root",
+                    "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}}))
+                .await
+                .unwrap();
+            frame["id"].clone()
+        };
+        let (sent, id) = tokio::join!(d.submit(a, "first", Some("idle")), provider);
+        sent.unwrap();
+        assert!(d.busy(a).unwrap());
+        id
+    }
+
+    #[tokio::test]
+    async fn the_wrapper_frees_a_turn_that_it_does_not_run_and_keeps_the_one_that_it_runs() {
+        with_writer(Protocol::Acp, async |d, a, mut frames, replies| {
+            // Left in the journal, while nothing runs here. No message would ever get past it.
+            d.history.db().unwrap().execute("UPDATE structured_launches SET active_logical='task:999'", []).unwrap();
+            assert_eq!(d.held_by(a).unwrap(), Some(("task:999".into(), 999)));
+            assert!(!d.settle(a, "task:998").await.unwrap(), "the journal names another turn");
+            assert!(d.busy(a).unwrap());
+            assert!(d.settle(a, "task:999").await.unwrap());
+            assert_eq!(d.held_by(a).unwrap(), None);
+            assert!(!d.settle(a, "task:999").await.unwrap(), "there is nothing left to free");
+
+            let id = start_acp(&d, a, &mut frames, &replies, "Working on it.").await;
+            let (logical, _) = d.held_by(a).unwrap().unwrap();
+            assert!(!d.settle(a, &logical).await.unwrap());
+            assert!(d.busy(a).unwrap(), "a turn that runs is never freed");
+            assert!(!d.stop(a, "task:999").await.unwrap(), "only the named turn is stopped");
+            assert!(frames.try_recv().is_err(), "the provider was told nothing");
+
+            let cancelled = async {
+                assert_eq!(frames.recv().await.unwrap()["method"], "session/cancel");
+                replies.send(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"cancelled"}})).await.unwrap();
+            };
+            assert!(tokio::join!(d.stop(a, &logical), cancelled).0.unwrap());
+            assert!(!d.busy(a).unwrap());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_acp_turn_whose_reply_the_transcript_already_gave_frees_the_session() {
+        with_writer(Protocol::Acp, async |d, a, mut frames, replies| {
+            let id = start_acp(&d, a, &mut frames, &replies, "The build is green.").await;
+            let task = d.task.unwrap();
+            d.history.set_active_task(&d.key, task, false).unwrap();
+            {
+                let db = d.history.db().unwrap();
+                db.execute(
+                    "INSERT OR REPLACE INTO antigravity_dispatches(task,launch,conversation,dispatched_ms,after_step,prompt_hash)
+                     VALUES(?1,?2,'root',?3,-1,'hash')",
+                    params![task, d.key, now()],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO journal(reply_for,core_id,agent,kind,state,text,at_ms,event_key)
+                     VALUES(?1,'core','bot','reply','received','The build is green.',?2,'agy:root:3')",
+                    params![d.key, now()],
+                )
+                .unwrap();
+            }
+            replies.send(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+            idle(&d, a).await;
+
+            let db = d.history.db().unwrap();
+            let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+            assert_eq!(count("SELECT count(*) FROM journal WHERE kind='reply'"), 1, "it is not saved twice");
+            assert_eq!(count("SELECT count(*) FROM task_reply_receipts"), 1);
+            assert_eq!(count("SELECT count(*) FROM session_active_task"), 0);
+        })
+        .await;
     }
 
     #[tokio::test]
