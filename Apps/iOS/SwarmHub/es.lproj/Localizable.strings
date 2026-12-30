@@ -64,6 +64,8 @@
 "Subject" = "Asunto";
 "Body" = "Cuerpo";
 "Edit & Send" = "Editar y enviar";
+"Save as draft in Gmail" = "Guardar como borrador en Gmail";
+"Saved in Gmail" = "Guardado en Gmail";
 "Email Drafts" = "Borradores de correo";
 "Channel Drafts" = "Borradores de canales";
 "Tool Approvals" = "Aprobaciones de herramientas";

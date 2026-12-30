@@ -141,7 +141,7 @@ const LAST_ANSWER_BEFORE: &str =
          ORDER BY boundary DESC,captured_ns DESC,id DESC LIMIT 1)
      WHERE h.parent_key IN (SELECT key FROM parent_keys) AND j.core_id=?2
        AND r.boundary>=coalesce((SELECT max(t.id) FROM journal t WHERE t.kind='task' AND t.core_id=j.core_id
-         AND t.address=j.address AND t.created_ms=j.created_ms),j.id)
+         AND t.address=j.address AND t.created_ms=j.created_ms AND t.state!='not_sent'),j.id)
      ORDER BY r.id DESC LIMIT 1";
 const RECENT_MESSAGES_BEFORE: &str =
     "SELECT kind, text FROM (

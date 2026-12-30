@@ -8,6 +8,8 @@ enum HerdrEmailDraft {
         case sending
         case sent
         case uncertain
+        case saving
+        case savedDraft = "saved_draft"
         case dismissed
 
         var isActionable: Bool {
@@ -16,7 +18,7 @@ enum HerdrEmailDraft {
 
         /// Terminal states that resolve a pending draft out of Needs Attention and auto-dismiss the edit sheet.
         var isResolved: Bool {
-            self == .sent || self == .dismissed
+            self == .sent || self == .savedDraft || self == .dismissed
         }
 
         var badgeLabel: String {
@@ -25,6 +27,8 @@ enum HerdrEmailDraft {
             case .sending: "Sending…"
             case .sent: "Sent"
             case .uncertain: "Unconfirmed — check Gmail Sent"
+            case .saving: "Saving…"
+            case .savedDraft: "Saved in Gmail"
             case .dismissed: "Dismissed"
             }
         }
@@ -123,6 +127,8 @@ enum HerdrEmailDraft {
         let sentAtMs: Int64?
         let sentMessageId: String?
         let gmailAccounts: [Account]
+        let savedAccount: String?
+        let savedAtMs: Int64?
 
         init(
             state: State,
@@ -137,8 +143,12 @@ enum HerdrEmailDraft {
             sentAccount: String? = nil,
             sentAtMs: Int64? = nil,
             sentMessageId: String? = nil,
-            gmailAccounts: [Account] = []
+            gmailAccounts: [Account] = [],
+            savedAccount: String? = nil,
+            savedAtMs: Int64? = nil
         ) {
+            self.savedAccount = savedAccount
+            self.savedAtMs = savedAtMs
             self.state = state
             self.revision = revision
             self.draft = draft
@@ -174,6 +184,10 @@ enum HerdrEmailDraft {
             case sent_at_ms
             case sentMessageId
             case sent_message_id
+            case savedAccount
+            case saved_account
+            case savedAtMs
+            case saved_at_ms
             case gmailAccounts
             case gmail_accounts
         }
@@ -199,6 +213,10 @@ enum HerdrEmailDraft {
                 ?? (try c.decodeIfPresent(Int64.self, forKey: .sent_at_ms))
             sentMessageId = try c.decodeIfPresent(String.self, forKey: .sentMessageId)
                 ?? (try c.decodeIfPresent(String.self, forKey: .sent_message_id))
+            savedAccount = try c.decodeIfPresent(String.self, forKey: .savedAccount)
+                ?? (try c.decodeIfPresent(String.self, forKey: .saved_account))
+            savedAtMs = try c.decodeIfPresent(Int64.self, forKey: .savedAtMs)
+                ?? (try c.decodeIfPresent(Int64.self, forKey: .saved_at_ms))
             gmailAccounts = try c.decodeIfPresent([Account].self, forKey: .gmailAccounts)
                 ?? (try c.decodeIfPresent([Account].self, forKey: .gmail_accounts))
                 ?? []
@@ -207,6 +225,9 @@ enum HerdrEmailDraft {
         var statusBadgeText: String {
             if state == .sent, let account = sentAccount, !account.isEmpty {
                 return "Sent via \(account)"
+            }
+            if state == .savedDraft, let account = savedAccount, !account.isEmpty {
+                return "Saved in Gmail · \(account)"
             }
             return state.badgeLabel
         }
@@ -260,11 +281,26 @@ enum HerdrEmailDraft {
             )
         }
 
+        /// Set after `init` only by decoding; empty from a server that does not know them.
+        private(set) var cc: [String] = []
+        private(set) var bcc: [String] = []
+        private(set) var inReplyTo: String?
+        private(set) var threadId: String?
+
         var asSuggestion: Suggestion {
             Suggestion(
                 state: state,
                 revision: revision,
-                draft: Draft(to: toCSV, subject: subject, body: body, from: from),
+                draft: Draft(
+                    to: toCSV,
+                    subject: subject,
+                    body: body,
+                    from: from,
+                    cc: cc.isEmpty ? nil : cc.joined(separator: ", "),
+                    bcc: bcc.isEmpty ? nil : bcc.joined(separator: ", "),
+                    inReplyTo: inReplyTo,
+                    threadId: threadId
+                ),
                 preferredFrom: preferredFrom,
                 preferredAccountId: preferredAccountId,
                 gmailAccounts: gmailAccounts
@@ -322,6 +358,12 @@ enum HerdrEmailDraft {
             case preferredAccountId
             case preferred_account_id
             case to
+            case cc
+            case bcc
+            case inReplyTo
+            case in_reply_to
+            case threadId
+            case thread_id
             case subject
             case bodyPreview
             case body_preview
@@ -357,6 +399,12 @@ enum HerdrEmailDraft {
             preferredAccountId = try c.decodeIfPresent(String.self, forKey: .preferredAccountId)
                 ?? (try c.decodeIfPresent(String.self, forKey: .preferred_account_id))
             to = try c.decodeIfPresent([String].self, forKey: .to) ?? []
+            cc = try c.decodeIfPresent([String].self, forKey: .cc) ?? []
+            bcc = try c.decodeIfPresent([String].self, forKey: .bcc) ?? []
+            inReplyTo = try c.decodeIfPresent(String.self, forKey: .inReplyTo)
+                ?? (try c.decodeIfPresent(String.self, forKey: .in_reply_to))
+            threadId = try c.decodeIfPresent(String.self, forKey: .threadId)
+                ?? (try c.decodeIfPresent(String.self, forKey: .thread_id))
             subject = try c.decodeIfPresent(String.self, forKey: .subject) ?? ""
             bodyPreview = try c.decodeIfPresent(String.self, forKey: .bodyPreview)
                 ?? (try c.decodeIfPresent(String.self, forKey: .body_preview))
@@ -471,12 +519,14 @@ extension HerdrClient {
     func sendEmailDraft(
         session: HerdrEmailDraft.Session,
         message: Int64,
-        request payload: HerdrEmailDraft.SendRequest
+        request payload: HerdrEmailDraft.SendRequest,
+        action: EmailDraftGmailAction = .send
     ) async throws -> HerdrEmailDraft.Suggestion {
         try await snakeCaseCoreAPI.sendEmailDraft(
             session: session.workspaceSessionRef,
             message: message,
             request: payload,
+            action: action,
             timeout: 35,
             as: HerdrEmailDraft.Suggestion.self
         )
@@ -489,7 +539,9 @@ extension HerdrClient {
         accountId: String? = nil,
         to: [String]? = nil,
         subject: String? = nil,
-        body: String? = nil
+        body: String? = nil,
+        copies: (cc: [String], bcc: [String])? = nil,
+        action: EmailDraftGmailAction = .send
     ) async throws -> HerdrEmailDraft.Suggestion {
         try await sendEmailDraft(
             session: session,
@@ -499,8 +551,11 @@ extension HerdrClient {
                 accountId: accountId,
                 to: to,
                 subject: subject,
-                body: body
-            )
+                body: body,
+                cc: copies?.cc,
+                bcc: copies?.bcc
+            ),
+            action: action
         )
     }
 

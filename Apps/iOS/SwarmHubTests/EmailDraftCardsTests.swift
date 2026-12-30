@@ -634,3 +634,52 @@ private final class EmailDraftRequests: URLProtocol, @unchecked Sendable {
         try await EmailDraftRequests.next(path, method: method, host: host)
     }
 }
+
+/// A saved card is settled, and Cc, Bcc and the thread reach the card (#todo-7808).
+@Test func savedDraftStateAndReplyFieldsDecode() throws {
+    let decoder = SwarmHubWire.makeSnakeCaseDecoder()
+    let saved = try decoder.decode(EmailDraftSuggestion.self, from: Data(#"""
+    {"state":"saved_draft","revision":3,"comms":false,"saved_account":"ops@example.com","saved_at_ms":5,
+     "draft":{"to":"a@example.com","subject":"S","body":"B","cc":"c@example.com","thread_id":"t9","in_reply_to":"<m@example.com>"},
+     "gmail_accounts":[{"id":"a","email":"ops@example.com","label":"Ops","can_send":false,"can_draft":true}]}
+    """#.utf8))
+    #expect(saved.draftState == .savedDraft && !saved.isActionable && saved.badgeLabel == "Saved in Gmail")
+    #expect(saved.savedAccount == "ops@example.com")
+    #expect(saved.savedAtMs == 5 && saved.draft?.isReply == true)
+    #expect(saved.draft?.shownCopies?.cc == ["c@example.com"] && saved.draft?.shownCopies?.bcc == [])
+    #expect(EmailDraftState.saving.badgeLabel == "Saving…" && !EmailDraftState.saving.isActionable)
+
+    let pending = try decoder.decode(PendingEmailDraft.self, from: Data(#"""
+    {"message":7,"bot_id":"b","bot_name":"Bot","session":{"core":"local","address":"t1","created_ms":1},"state":"suggested",
+     "revision":1,"created_ms":1,"to":["a@example.com"],"bcc":["x@example.com"],"thread_id":"t9","subject":"S",
+     "body_preview":"B","body":"B","gmail_accounts":[]}
+    """#.utf8))
+    let shown = try #require(Optional(pending.payload))
+    #expect(shown.bcc == "x@example.com" && shown.cc == nil && shown.threadId == "t9" && shown.isReply)
+}
+
+/// Each button follows the account, and an older server keeps Send without offering a save it cannot do.
+@Test func gmailButtonsFollowTheAccountAndOlderServers() throws {
+    func account(_ flags: String) throws -> EmailDraftAccount {
+        try SwarmHubWire.makeSnakeCaseDecoder().decode(
+            EmailDraftAccount.self, from: Data("{\"id\":\"a\",\"email\":\"o@example.com\",\"label\":\"\"\(flags)}".utf8))
+    }
+    let both = try account(",\"can_send\":true,\"can_draft\":true")
+    #expect(both.allows(.send) && both.allows(.saveDraft) && both.blockedReason == nil)
+    let draftOnly = try account(",\"can_send\":false,\"can_draft\":true")
+    #expect(!draftOnly.allows(.send) && draftOnly.allows(.saveDraft))
+    #expect(draftOnly.blockedReason?.contains("only save drafts") == true)
+    let sendOnly = try account(",\"can_send\":true,\"can_draft\":false")
+    #expect(sendOnly.allows(.send) && !sendOnly.allows(.saveDraft))
+    let older = try account("")
+    #expect(older.allows(.send) && !older.allows(.saveDraft))
+    #expect(older.blockedReason(for: .saveDraft)?.contains("Update this workspace server") == true)
+
+    let session = WorkspaceSessionRef(core: "local", address: "t1", createdMs: 1)
+    let request = EmailDraftSendRequest(revision: 1, cc: ["c@example.com"], bcc: [])
+    let save = try SwarmHubEndpoint.sendEmailDraft(session: session, message: 7, request: request, action: .saveDraft)
+    #expect(save.path == "/api/history/local/t1/1/email-drafts/7/save-draft")
+    let send = try SwarmHubEndpoint.sendEmailDraft(session: session, message: 7, request: .init(revision: 1))
+    #expect(send.path.hasSuffix("/7/send"))
+    #expect(send.body.map { !String(decoding: $0, as: UTF8.self).contains("cc") } == true)
+}

@@ -39,6 +39,8 @@ fn holder_cli_run_status_print_unit_and_clean_shutdown() {
     let plist = String::from_utf8_lossy(&plist_out.stdout);
     assert!(plist.contains("com.swarmhub.herdr.holder"));
     assert!(plist.contains(socket.to_str().unwrap()));
+    assert!(plist.contains(socket.with_file_name("holder-stdout.log").to_str().unwrap()));
+    assert!(plist.contains(socket.with_file_name("holder-stderr.log").to_str().unwrap()));
 
     let unit_out = Command::new(herdr_bin())
         .args([

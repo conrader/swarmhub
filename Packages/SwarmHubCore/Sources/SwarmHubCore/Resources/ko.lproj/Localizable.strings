@@ -369,3 +369,8 @@
 "Page: %@" = "페이지: %@";
 "Payment form: %@" = "결제 양식: %@";
 "Fills the card once within 10 minutes, for one press of Pay." = "10분 안에 한 번만 카드를 입력하며, 결제 한 번에만 유효합니다.";
+"Unknown" = "알 수 없음";
+"Waits for: %@" = "기다리는 항목: %@";
+"Next check: %@" = "다음 확인: %@";
+"Continue now" = "지금 계속하기";
+"Continue %@ now" = "%@ 지금 계속하기";

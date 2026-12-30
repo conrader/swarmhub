@@ -689,3 +689,16 @@
 "Belongs to %@" = "Należy do: %@";
 "Link again" = "Połącz ponownie";
 "Waking up…" = "Budzi się…";
+"b = bots answering in their own chat, h = helpers doing a task for a bot. Idle ones are not counted." = "b = boty odpowiadające we własnym czacie, p = pomocnicy wykonujący zadanie dla bota. Bezczynni nie są liczeni.";
+"Working since: %@" = "Pracuje od: %@";
+"Waiting for you since: %@" = "Czeka na ciebie od: %@";
+"Last message: %@" = "Ostatnia wiadomość: %@";
+"Running since: %@" = "Działa od: %@";
+"Waiting for your answer or decision." = "Czeka na twoją odpowiedź lub decyzję.";
+"Working on something right now." = "Właśnie nad czymś pracuje.";
+"Has news you have not read yet." = "Ma wiadomości, których jeszcze nie przeczytano.";
+"Idle and ready for your next message." = "Bezczynny i gotowy na twoją następną wiadomość.";
+"Asleep. Wakes when you write." = "Śpi. Obudzi się, gdy napiszesz.";
+"Its session is starting. It begins as soon as it is ready." = "Jego sesja się uruchamia. Zacznie, gdy tylko będzie gotowa.";
+"Message queued…" = "Wiadomość w kolejce…";
+"Your message is waiting to be delivered. The bot starts as soon as it has it." = "Twoja wiadomość czeka na dostarczenie. Bot zacznie, gdy tylko ją dostanie.";

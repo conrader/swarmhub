@@ -64,6 +64,8 @@
 "Subject" = "件名";
 "Body" = "本文";
 "Edit & Send" = "編集して送信";
+"Save as draft in Gmail" = "Gmailに下書き保存";
+"Saved in Gmail" = "Gmailに保存済み";
 "Email Drafts" = "メール下書き";
 "Channel Drafts" = "チャンネル下書き";
 "Tool Approvals" = "ツール承認";

@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.275`)
+## At a Glance (`v0.8.277`)
 
 | Pillar | What's built in |
 | --- | --- |
@@ -76,11 +76,12 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.275](docs/releases/v0.8.275.md) *(build 307)*
-- Prepares main Claude bots for the upgrade-surviving session holder over `claude_stream`: surfaces API, rate-limit, auth, and billing errors cleanly in chat, tracks self-started turns and early interrupts, streams live reply drafts, and reports context and account-limit usage.
-- Adds a read-only structured activity view, non-terminal model-switch handling, and clear Claude error notices in the macOS and iOS apps for background sessions that run without a terminal.
+### [SwarmHub 0.8.277](docs/releases/v0.8.277.md) *(build 309)*
+- Shows waiting Todos in their own **Waiting** section across macOS and iOS (excluding them from the open badge), asks bots for short actionable titles instead of raw transcripts, and suppresses stale findings from already-shipped review commits.
+- Adds capability-based helper routing (`--kind`), projected quota-load tie-breaking across equally capable models, and a configurable macOS helper-kinds matrix; routes routine choice cards through the main bot before interrupting the person; and delivers `create_bot` approval outcomes and optional `initial_brief` hand-offs automatically.
+- Eliminates multi-minute workspace stalls caused by unindexed `helper_replies` view materialization and full-database `VACUUM INTO` backups (replaced with stepped SQLite backups and faster startup), keeps sent messages as separate chat bubbles, and accurately reflects queued and late-acknowledged turns in chat standing.
 
-[Everything in 0.8.275](docs/releases/v0.8.275.md)
+[Everything in 0.8.277](docs/releases/v0.8.277.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.158` – `v0.8.162`)

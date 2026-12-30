@@ -107,6 +107,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_program_that_ends_instead_of_opening_a_session_leaves_its_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal.sqlite");
+        let refused = launch(std::process::Command::new("false"), &journal, "key", None, Policy::default())
+            .unwrap_err()
+            .to_string();
+        assert!(refused.starts_with("Antigravity ended before it opened a session (exit status: 1)"), "{refused}");
+    }
+
     struct Fixture(Vec<Value>, std::collections::VecDeque<Value>);
     impl Wire for Fixture {
         async fn send(&mut self, frame: Value) -> io::Result<()> {
@@ -375,6 +385,44 @@ async fn configure(
     Ok(())
 }
 
+/// Opens the session and sets its model, all before `deadline`. Returns the id of the session.
+async fn open(
+    wire: &mut impl Wire,
+    servers: &[Value],
+    model: Option<&str>,
+    effort: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> Result<String, super::Error> {
+    let cwd = std::env::current_dir()?;
+    let result = structured::open_session_with_mcp(
+        wire,
+        Protocol::Acp,
+        cwd.to_str().ok_or("Invalid folder")?,
+        None,
+        servers,
+        deadline,
+    )
+    .await?;
+    let session = result["sessionId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("ACP did not bind a session")?
+        .to_owned();
+    tokio::time::timeout_at(deadline, configure(wire, &session, result, model, effort)).await??;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+    }
+    Ok(session)
+}
+
+/// Why no session was opened. A program that ended says more than the pipe that it closed.
+async fn not_opened(child: &mut tokio::process::Child, error: super::Error) -> super::Error {
+    match tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await {
+        Ok(Ok(status)) => format!("Antigravity ended before it opened a session ({status}): {error}").into(),
+        _ => error,
+    }
+}
+
 pub(super) fn launch(
     cmd: std::process::Command,
     path: &Path,
@@ -404,33 +452,13 @@ pub(super) fn launch(
                 input: child.stdin.take().unwrap(),
                 output: BufReader::new(child.stdout.take().unwrap()).lines(),
             };
-            let p = Protocol::Acp;
-            let cwd = std::env::current_dir()?;
-            let result = structured::open_session_with_mcp(
-                &mut wire,
-                p,
-                cwd.to_str().ok_or("Invalid folder")?,
-                None,
-                policy.mcp_servers,
-                deadline,
-            )
-            .await?;
-            let session = result["sessionId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or("ACP did not bind a session")?
-                .to_owned();
-            tokio::time::timeout_at(
-                deadline,
-                configure(&mut wire, &session, result, model, effort),
-            )
-            .await??;
-            if tokio::time::Instant::now() >= deadline {
-                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
-            }
+            let session = match open(&mut wire, policy.mcp_servers, model, effort, deadline).await {
+                Ok(session) => session,
+                Err(error) => return Err(not_opened(&mut child, error).await),
+            };
             structured::serve_with_acp_policy(
                 wire,
-                p,
+                Protocol::Acp,
                 path,
                 key,
                 &session,

@@ -21,6 +21,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 mod blocks;
+mod review_merge;
 pub(crate) mod admin;
 pub(crate) mod board;
 pub(crate) mod browser;

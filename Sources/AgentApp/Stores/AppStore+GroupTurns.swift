@@ -166,13 +166,17 @@ extension AppStore {
         if state == .finished && !text.isEmpty {
             AvatarReactions.shared.completed(bot)
             if ChoiceFallback.blocksWork(reply.content) {
-                notifyBlockingCard(bot: bot, group: group, reply: reply)
+                alertUnlessWithMainBot(bot: bot, reply: reply) { [weak self] in
+                    self?.notifyBlockingCard(bot: bot, group: group, reply: reply)
+                }
             } else {
                 let kind = NotificationClassifier.classifyReply(reply.content)
-                let body = kind == .decision
-                    ? NotificationClassifier.decisionBody(from: reply.content)
-                    : reply.finalText.trimmingCharacters(in: .whitespacesAndNewlines)
-                notify(bot: bot, group: group, kind: kind, body: body)
+                guard kind == .decision else {
+                    return notify(bot: bot, group: group, kind: kind, body: reply.finalText.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                alertUnlessWithMainBot(bot: bot, reply: reply) { [weak self] in
+                    self?.notify(bot: bot, group: group, kind: kind, body: NotificationClassifier.decisionBody(from: reply.content))
+                }
             }
         }
     }

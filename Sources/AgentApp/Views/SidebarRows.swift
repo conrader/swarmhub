@@ -58,8 +58,8 @@ private struct RowText: View {
     /// Quiet text would fall under 4.5:1 on a tinted row.
     private var quiet: Color { selected ? AppColor.secondaryText : AppColor.quietText }
 
-    private func mark(_ symbol: String, _ label: String) -> some View {
-        Image(systemName: symbol).font(.system(size: 9, weight: .medium)).foregroundStyle(quiet).help(label).accessibilityLabel(label)
+    private func mark(_ symbol: String, _ label: String, help: String? = nil) -> some View {
+        Image(systemName: symbol).font(.system(size: 9, weight: .medium)).foregroundStyle(quiet).help(help ?? label).accessibilityLabel(label)
     }
 
     var body: some View {
@@ -70,14 +70,14 @@ private struct RowText: View {
                     .foregroundStyle(AppColor.text).lineLimit(1).help(name).layoutPriority(1)
                 if let main = marks.mainBot { HerdrMainBotStar(label: main) }
                 if marks.browser { mark("globe", BrowserBotBadge.label) }
-                if marks.sleeping { mark("moon.zzz", L10n.tr("Sleeping")) }
+                if marks.sleeping { mark("moon.zzz", L10n.tr("Sleeping"), help: HoverHelp.place(.sleeping)) }
                 if marks.muted { mark("bell.slash", L10n.tr("Muted")) }
                 if marks.pinned { mark("pin", L10n.tr("Pinned")) }
                 Spacer(minLength: 2)
                 if marks.draft { mark("pencil", L10n.tr("Unsent draft")) }
                 if let since = standing.since {
                     Text(verbatim: ListTime.text(since, now: now)).font(.system(size: 11).monospacedDigit()).foregroundStyle(quiet)
-                        .lineLimit(1).fixedSize().help(since.formatted(date: .complete, time: .shortened))
+                        .lineLimit(1).fixedSize().help(HoverHelp.chatTime(standing.place, moment: since.hoverMoment))
                 }
             }.padding(.trailing, headerInset)
             // An empty sentence still takes its line, so every row is the same height.
@@ -121,9 +121,9 @@ private struct MainBotTile<Face: View>: View {
     let selected: Bool; let hovering: Bool; let tint: BotTint
     @ViewBuilder let face: () -> Face
 
-    private func mark(_ symbol: String, _ label: String) -> some View {
+    private func mark(_ symbol: String, _ label: String, help: String? = nil) -> some View {
         Image(systemName: symbol).font(.system(size: 9, weight: .medium)).foregroundStyle(selected ? AppColor.secondaryText : AppColor.quietText)
-            .help(label).accessibilityLabel(label)
+            .help(help ?? label).accessibilityLabel(label)
     }
 
     var body: some View {
@@ -134,10 +134,10 @@ private struct MainBotTile<Face: View>: View {
                     .foregroundStyle(AppColor.text).lineLimit(1).help(name).layoutPriority(1)
                 if let main = marks.mainBot { HerdrMainBotStar(label: main) }
                 if marks.browser { mark("globe", BrowserBotBadge.label) }
-                if marks.sleeping { mark("moon.zzz", L10n.tr("Sleeping")) }
+                if marks.sleeping { mark("moon.zzz", L10n.tr("Sleeping"), help: HoverHelp.place(.sleeping)) }
                 if marks.draft { mark("pencil", L10n.tr("Unsent draft")) }
                 // No title over it says that it has finished.
-                if marks.unread { SidebarStatusDot(unread: true).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 } }
+                if marks.unread { SidebarStatusDot(unread: true).help(HoverHelp.place(.finished)).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 } }
             }
             // An empty sentence still takes its line, so the list under it stays where it is.
             Text(verbatim: standing.sentence.isEmpty ? " " : standing.sentence).font(.system(size: SidebarMetrics.fragmentSize))

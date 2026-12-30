@@ -44,6 +44,9 @@ pub(super) struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) model_label: Option<String>,
     difficulty: String,
+    /// What kind of task its bot said it is, when it said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) is_review: bool,
     task: String,
@@ -78,6 +81,15 @@ pub(super) struct View {
 }
 
 impl View {
+    /// "review", "coding, hard" or "hard".
+    fn tier_label(&self) -> String {
+        match &self.kind {
+            _ if self.is_review => "review".into(),
+            Some(kind) => format!("{kind}, {}", self.difficulty),
+            None => self.difficulty.clone(),
+        }
+    }
+
     pub(super) fn live(&self) -> bool {
         self.state == "live"
     }
@@ -251,6 +263,7 @@ pub(super) fn admit(
 /// Like `admit`, with explicit `is_review` (used for automatic `--chain-review` helpers that review a
 /// worktree directly) and optional persisted `chain_review_base`. `holder_only` says that only the session holder may
 /// start this helper (`sessions::bound::mark_holder_only`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn admit_with_options(
     db: &mut Connection,
     policy: &Policy,
@@ -259,6 +272,21 @@ pub(super) fn admit_with_options(
     is_review: bool,
     chain_review_base: Option<&str>,
     holder_only: bool,
+) -> Result<Result<Admitted, String>, StoreError> {
+    admit_routed(db, policy, live, wanted, is_review, chain_review_base, holder_only, None)
+}
+
+/// Like `admit_with_options`, and records in the same transaction why the helper runs on this model.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn admit_routed(
+    db: &mut Connection,
+    policy: &Policy,
+    live: &HashSet<&str>,
+    wanted: &Wanted<'_>,
+    is_review: bool,
+    chain_review_base: Option<&str>,
+    holder_only: bool,
+    route: Option<&super::routes::Route>,
 ) -> Result<Result<Admitted, String>, StoreError> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mine: Vec<(String, String, String)> = tx
@@ -281,7 +309,14 @@ pub(super) fn admit_with_options(
     let name = match wanted.name {
         Some(name) => name.to_owned(),
         None if is_review => format!("review-{}", mine.len() + 1),
-        None => format!("{}-{}", wanted.difficulty.name(), mine.len() + 1),
+        // A kind's first word: its whole name would not fit the 20 characters.
+        None => format!(
+            "{}-{}",
+            route.and_then(|route| route.kind)
+                .and_then(|kind| kind.name().split('_').next())
+                .unwrap_or(wanted.difficulty.name()),
+            mine.len() + 1
+        ),
     };
     if running.contains(&name.as_str()) {
         return Ok(Err(format!(
@@ -314,6 +349,9 @@ pub(super) fn admit_with_options(
             chain_review_base
         ],
     )?;
+    if let Some(route) = route {
+        super::routes::save(&tx, record, wanted.difficulty, route, at)?;
+    }
     if holder_only {
         crate::sessions::bound::mark_holder_only(&tx, &key)?;
     }
@@ -390,7 +428,8 @@ pub(crate) const HELPER_VIEWS: &str =
              UNION SELECT id FROM journal WHERE launch_key IN (SELECT value FROM json_each(?4))
          )
          SELECT j.id,j.launch_key,j.address,j.created_ms,j.agent,j.text,j.at_ms,j.state,
-                h.name,h.difficulty,h.template,h.model,j.detail,h.is_review
+                h.name,h.difficulty,h.template,h.model,j.detail,h.is_review,
+                (SELECT r.kind FROM helper_routes r WHERE r.launch=h.launch)
          FROM selected CROSS JOIN helpers h ON h.launch=selected.launch CROSS JOIN journal j ON j.id=h.launch
          WHERE j.core_id=?2 AND h.parent_key IN (SELECT key FROM parent_keys)
          ORDER BY h.launch DESC";
@@ -429,13 +468,14 @@ fn views_scoped(
              SELECT max(id) FROM (
                  SELECT id FROM journal WHERE id=?1 AND kind='task'
                  UNION ALL SELECT max(id) FROM journal WHERE kind='task' AND core_id=?2
-                     AND address=?3 AND created_ms=?4
+                     AND address=?3 AND created_ms=?4 AND state!='not_sent'
              ))",
     )?;
     let mut latest_reply = db.prepare(
         "SELECT id,substr(text,1,?5),at_ms,
                 boundary>=(SELECT coalesce(max(id),0) FROM journal task
-                    WHERE task.kind='task' AND task.core_id=?2 AND task.address=?3 AND task.created_ms=?4)
+                    WHERE task.kind='task' AND task.core_id=?2 AND task.address=?3 AND task.created_ms=?4
+                      AND task.state!='not_sent')
          FROM helper_replies WHERE reply_for=?1 ORDER BY boundary DESC,captured_ns DESC,id DESC LIMIT 1",
     )?;
     let mut helpers = Vec::new();
@@ -502,6 +542,7 @@ fn views_scoped(
             model: row.get(11)?,
             model_label: None,
             difficulty: row.get(9)?,
+            kind: row.get(14)?,
             is_review: row.get::<_, i64>(13)? != 0,
             task: row.get(5)?,
             current_task,
@@ -548,7 +589,7 @@ pub(crate) const LAST_ANSWER: &str =
                  ORDER BY boundary DESC,captured_ns DESC,id DESC LIMIT 1)
                AND coalesce((SELECT after_id FROM journal_reply_boundaries WHERE reply_id=r.id),r.id)
                  >=coalesce((SELECT max(t.id) FROM journal t WHERE t.kind='task' AND t.core_id=j.core_id
-                 AND t.address=j.address AND t.created_ms=j.created_ms),j.id)
+                 AND t.address=j.address AND t.created_ms=j.created_ms AND t.state!='not_sent'),j.id)
              ORDER BY r.id DESC LIMIT 1";
 
 impl ViewCache {
@@ -699,13 +740,23 @@ pub(super) fn any(history: &History) -> Result<bool, StoreError> {
 
 // Find the launch row by its primary key and the latest session task using the session index. An OR with
 // ORDER BY id DESC makes SQLite walk every newer task by kind while the bridge holds the journal lock.
+// A follow-up that was refused never reached the helper: it still works on the task before.
 const LATEST_TASK: &str = "SELECT id,at_ms FROM journal WHERE id=(
     SELECT max(id) FROM (
         SELECT id FROM journal WHERE id=?1 AND kind='task'
         UNION ALL
         SELECT max(id) FROM journal WHERE core_id=?2 AND address=?3 AND created_ms=?4 AND kind='task'
+            AND state!='not_sent'
     )
 )";
+
+/// The task `helper` works on, or worked on last.
+pub(super) fn working_on(history: &History, core_id: &str, helper: &View) -> Result<i64, StoreError> {
+    let db = history.reader()?;
+    let launch: i64 =
+        db.query_row("SELECT id FROM journal WHERE launch_key=?1", [&helper.launch_key], |row| row.get(0))?;
+    Ok(db.query_row(LATEST_TASK, params![launch, core_id, helper.address, helper.created_ms], |row| row.get(0))?)
+}
 
 /// Ended helpers in `agents` whose latest task has no saved reply after it, with that task's id.
 pub(super) fn ended_unanswered<'a>(
@@ -941,7 +992,7 @@ pub(super) fn live_unanswered_antigravity<'a>(
 /// `helper list` for the agent: the running helpers, then the names of ended ones whose answers it can still read.
 pub(super) fn list_text(helpers: &[View], limit: Option<usize>, stop_after_seconds: u64) -> String {
     if helpers.is_empty() {
-        return "You have no helpers. Start one with: swarmhub-herdr helper start --difficulty easy|medium|hard TASK".into();
+        return "You have no helpers. Start one with: swarmhub-herdr helper start --kind KIND TASK (or --difficulty easy|medium|hard)".into();
     }
     let running: Vec<&View> = helpers
         .iter()
@@ -954,11 +1005,10 @@ pub(super) fn list_text(helpers: &[View], limit: Option<usize>, stop_after_secon
         running.len()
     );
     for helper in running {
-        let tier_label = if helper.is_review { "review" } else { &helper.difficulty };
         text.push_str(&format!(
             "\n{} · {} · {} · {} · {} · {}",
             helper.name,
-            tier_label,
+            helper.tier_label(),
             helper.model,
             helper.address,
             helper.phase(),
@@ -1005,7 +1055,7 @@ pub(super) fn read_text(
     let mut text = format!(
         "{} ({}, {} {}, {}): {}\nTask: {}\n",
         helper.name,
-        helper.difficulty,
+        helper.tier_label(),
         helper.template,
         helper.model,
         helper.address,
@@ -1474,6 +1524,52 @@ mod tests {
         assert_eq!(due(i64::MIN, later), 1);
     }
 
+    /// Two follow-ups were refused while a helper worked. It read as "running, but its task was not delivered", and
+    /// the bot that asked for it stopped it in the middle of its work.
+    #[test]
+    fn a_refused_follow_up_leaves_a_helper_at_the_task_it_works_on() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let policy = Policy::parse(POLICY.as_bytes()).unwrap();
+        let (_, parent) = history.start_launch("core", "lead", "Lead", None, "{}", "").unwrap().unwrap();
+        let admitted =
+            admit(&mut history.db().unwrap(), &policy, &HashSet::new(), &wanted(&parent, Some("blueprint")))
+                .unwrap()
+                .unwrap();
+        let live = terminal("t8", &admitted.key, "live", Some("working"));
+        history.finish(admitted.record, DeliveryState::Sent, None, Some(&live)).unwrap();
+        let agents = [live];
+        let view = || views(&history, "core", &parent, &agents, 50, RECENT_LAUNCHES).unwrap().remove(0);
+        for text in ["Use PIP as the narrator", "Use PIP as the narrator, again"] {
+            let (refused, _) = history.start_task("core", &agents[0], text, None, false, &[]).unwrap();
+            history
+                .finish(refused, DeliveryState::NotSent, Some("The provider is busy or the intended turn ended."), None)
+                .unwrap();
+        }
+        let working = view();
+        assert_eq!(working.phase(), "working");
+        assert!(working.working() && !working.answered);
+        assert_eq!(working_on(&history, "core", &working).unwrap(), admitted.record);
+
+        // Its answer to the task it was given is an answer, although the refused ones are newer.
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES(?1,'core','t8',42,'blueprint-t7','reply','received','Two files written',?2)",
+                params![admitted.key, now()],
+            )
+            .unwrap();
+            let reply = db.last_insert_rowid();
+            assert_eq!(crate::history::record_reply_boundary_on(&db, reply, admitted.record).unwrap(), 1);
+        }
+        let answered = view();
+        assert!(answered.answered);
+        assert_eq!(answered.phase(), "answered");
+        let ended = [terminal("t8", &admitted.key, "finished", None)];
+        assert!(ended_unanswered(&history, "core", &ended).unwrap().is_empty());
+    }
+
     #[test]
     fn a_workspace_without_helpers_has_nothing_to_stop() {
         let scratch = tempfile::tempdir().unwrap();
@@ -1481,7 +1577,7 @@ mod tests {
         assert!(!any(&history).unwrap());
         assert_eq!(
             list_text(&[], Some(3), 60),
-            "You have no helpers. Start one with: swarmhub-herdr helper start --difficulty easy|medium|hard TASK"
+            "You have no helpers. Start one with: swarmhub-herdr helper start --kind KIND TASK (or --difficulty easy|medium|hard)"
         );
     }
 

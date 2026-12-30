@@ -12,10 +12,22 @@ extension AppStore {
             return .card(card.kind, title: card.title, since: card.date)
         }
         if let row = attentionCache.turnAttentionRows(in: chat).last(where: { !isDismissed(.turn($0, in: chat)) }) {
+            if case .bot(let bot) = chat, hasMessageUnderway(bot) { return nil }
             return .unfinished(detail: row.turnAttentionDetail, since: row.createdAt)
         }
-        if case .bot(let bot) = chat, hasConfirmedSendFailure(bot) { return .unfinished(detail: TurnKey.notSentLabel, since: nil) }
+        if case .bot(let bot) = chat, hasConfirmedSendFailure(bot), !hasMessageUnderway(bot) {
+            return .unfinished(detail: TurnKey.notSentLabel, since: nil)
+        }
         return nil
+    }
+
+    /// The person's newest message is with the workspace or the bot, and its reply is still to come. Then an older
+    /// message that failed does not make the bot wait for the person. Needs Attention lists that one all the same.
+    func hasMessageUnderway(_ bot: Bot) -> Bool {
+        guard let user = bot.messages.last(where: OpenCardIndex.personWrote),
+              let reply = bot.messages.last(where: { $0.role == .assistant && $0.metadata[TurnKey.forUser] == user.id.uuidString })
+        else { return false }
+        return reply.isStreaming || (reply.turnState == .incomplete && reply.deliveryReceipt != nil && reply.metadata[TurnKey.why] != "error")
     }
 
     func works(_ chat: SidebarChat) -> Bool {
@@ -25,27 +37,7 @@ extension AppStore {
     /// True after a human message is delivered (non-cancellable) while the bot has not yet entered working/busy,
     /// stopped, errored, replied, or timed out (#todo-7428).
     func isWakingUp(_ bot: Bot, now date: Date = .now) -> Bool {
-        guard bot.backend == .herdr, !bot.isReadOnlyArchive,
-              !isWorking(bot), !herdrStoppingBots.contains(bot.id),
-              need(of: .bot(bot)) == nil else { return false }
-        let messages = bot.messages
-        guard let lastUserIndex = messages.lastIndex(where: { $0.role == .user }) else { return false }
-        let user = messages[lastUserIndex]
-        guard OutgoingMessageReceipt.isHumanOutgoing(user),
-              !OutgoingMessageReceipt.isFailed(user),
-              !user.workspaceRetired,
-              user.turnState != .stopped,
-              user.turnState != .notSent else { return false }
-        // Any assistant reply after this user message with real content, activity, finish, stop, or error ends waking.
-        for message in messages[(lastUserIndex + 1)...] where message.role == .assistant {
-            if message.turnState == .finished || message.turnState == .stopped || message.turnState == .notSent {
-                return false
-            }
-            if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || message.activity != nil || message.publishedResults != nil || !message.attachments.isEmpty {
-                return false
-            }
-        }
+        guard let user = unansweredMessage(to: bot) else { return false }
         // Authoritative server task status when present.
         if let status = user.workspaceStatus {
             if status.state != "received" { return false }
@@ -65,6 +57,59 @@ extension AppStore {
         }
         let elapsed = date.timeIntervalSince(anchor)
         return elapsed >= 0 && elapsed < ChatStanding.wakingTimeout
+    }
+
+    /// True while the person's newest message waits, here or on the workspace, and the bot does not have it yet: the
+    /// chat then says that it is queued, not that the bot is ready. After delivery `isWakingUp` takes over.
+    func isDeliveryPending(_ bot: Bot) -> Bool {
+        guard let user = unansweredMessage(to: bot) else { return false }
+        if let status = user.workspaceStatus { return status.isUndelivered }
+        if user.isQueuedUserMessage { return true }
+        // Only what says so counts: an old message without any delivery state is not waiting.
+        return switch HerdrMessageDelivery(user) {
+        case .queued, .acknowledged: true
+        case .sent, .delivered, .failed, .unknown, .unconfirmed: false
+        // The workspace has taken it, and no read since then has dropped its line.
+        case nil: user.workspaceConfirmedAt != nil && user.workspaceLine != nil
+        }
+    }
+
+    /// What the chat header says about the bot's agent; nil when it says nothing.
+    func headerReadiness(for bot: Bot) -> HerdrAgentReadiness? {
+        guard bot.backend == .herdr, !isAnswering(bot) else { return nil }
+        let readiness = herdrReadiness[bot.id]
+        if let readiness, readiness != .ready { return readiness }
+        // Waking comes before queued, as in `ChatBotStand`.
+        guard !isWakingUp(bot) else { return nil }
+        if isDeliveryPending(bot) { return .queued }
+        guard readiness == .ready, herdrPresence(for: bot)?.isActive != true else { return nil }
+        return .ready
+    }
+
+    /// The person's newest message to a bot that neither works, stops nor needs them, while nothing has come back for it.
+    private func unansweredMessage(to bot: Bot) -> ChatMessage? {
+        guard bot.backend == .herdr, !bot.isReadOnlyArchive,
+              !isWorking(bot), !herdrStoppingBots.contains(bot.id),
+              need(of: .bot(bot)) == nil else { return nil }
+        let messages = bot.messages
+        guard let lastUserIndex = messages.lastIndex(where: { $0.role == .user }) else { return nil }
+        let user = messages[lastUserIndex]
+        guard OutgoingMessageReceipt.isHumanOutgoing(user),
+              !OutgoingMessageReceipt.isFailed(user),
+              !user.workspaceRetired,
+              user.turnState != .stopped,
+              user.turnState != .notSent else { return nil }
+        // Any assistant reply after this user message with real content, activity, finish, stop, or error ends waking.
+        for message in messages[(lastUserIndex + 1)...] where message.role == .assistant {
+            if message.turnState == .finished || message.turnState == .stopped || message.turnState == .notSent {
+                return nil
+            }
+            if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || message.activity != nil || message.publishedResults != nil || !message.attachments.isEmpty {
+                return nil
+            }
+        }
+        return user
     }
 
     func listPlace(of chat: SidebarChat) -> ListPlace {

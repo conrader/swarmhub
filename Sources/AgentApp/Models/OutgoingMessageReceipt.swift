@@ -18,8 +18,6 @@ enum OutgoingMessageReceipt: Int, Comparable, Equatable, Sendable {
     /// Additive, backwards-compatible metadata keys persisted on outgoing user `ChatMessage` rows.
     static let deliveredKey = "herdrReceiptDelivered"
     static let readKey = "herdrReceiptRead"
-    /// Root user message ID when an outgoing message was sent while the previous outgoing bubble was still unread.
-    static let attachedToKey = "outgoingBubbleGroup"
 
     var accessibilityLabel: String {
         switch self {
@@ -187,8 +185,8 @@ extension ChatMessage {
     }
 }
 
-/// Coalesces consecutive outgoing user messages into one expanding bubble until the bubble is read (blue ✓✓)
-/// or a bot reply appears after it. Works identically for optimistic local sends and reconciled journal items.
+/// Draws the lines of one held burst (not sent yet, going out together as one message) as one bubble. A message that
+/// was sent on its own always keeps its own bubble, whether or not the bot has received, read or answered it.
 enum OutgoingBubbleCoalescer {
     struct Projection {
         var followersByLeadID: [UUID: [ChatMessage]] = [:]
@@ -206,191 +204,50 @@ enum OutgoingBubbleCoalescer {
         return false
     }
 
-    /// Returns the root outgoing user message to attach a newly sent message to, if the latest outgoing bubble
-    /// is still unread (pending / sent / delivered) and no bot reply has appeared after it.
-    /// If the lead or any member of the trailing outgoing group is already `.read` (even before visible reply text),
-    /// returns `nil` so the newly sent message starts a fresh bubble.
-    static func unreadGroupRoot(
-        in messages: [ChatMessage],
-        replyToID: UUID? = nil
-    ) -> String? {
-        guard replyToID == nil else { return nil }
-        var trailingGroupID: String?
-        var trailingMembers: [ChatMessage] = []
-        var trailingAnswers: [UUID: ChatMessage] = [:]
-
-        for message in messages.reversed() {
-            if message.isSilent || message.hidesQueuedReplyPlaceholder { continue }
-            if message.role == .system {
-                if message.metadata[TurnWaitCopy.key] == "line" { continue }
-                // A warning/status system line breaks coalescing.
-                break
-            }
-            if message.role == .assistant {
-                if isVisibleAssistantReply(message) { break }
-                // Empty pre-read streaming placeholder: if it already entered working/finishing after the latest
-                // outgoing bubble, the bubble is already read.
-                if trailingMembers.isEmpty,
-                   let agent = message.metadata[TurnKey.agent].flatMap(HerdrTurnStatus.init(code:)) {
-                    switch agent {
-                    case .working, .finishing: return nil
-                    default: break
-                    }
-                }
-                for qID in message.answeredQuestionIDs where trailingAnswers[qID] == nil {
-                    trailingAnswers[qID] = message
-                }
-                if let forUser = message.metadata[TurnKey.forUser].flatMap(UUID.init(uuidString:)),
-                   trailingAnswers[forUser] == nil {
-                    trailingAnswers[forUser] = message
-                }
-                continue
-            }
-            guard OutgoingMessageReceipt.isHumanOutgoing(message),
-                  !OutgoingMessageReceipt.isFailed(message),
-                  message.replyToID == nil else {
-                break
-            }
-            let messageGroupID = message.metadata[OutgoingMessageReceipt.attachedToKey] ?? message.id.uuidString
-            if let currentGroupID = trailingGroupID {
-                if messageGroupID != currentGroupID { break }
-            } else {
-                trailingGroupID = messageGroupID
-            }
-            trailingMembers.append(message)
-            if message.id.uuidString == trailingGroupID { break }
-        }
-
-        guard let groupID = trailingGroupID, !trailingMembers.isEmpty else { return nil }
-        // Check chronological members (lead first) so burst-lead receipt resolution applies, and reject attaching
-        // whenever the lead or any member in the trailing group is already `.read` (or non-receipted).
-        let chronological = Array(trailingMembers.reversed())
-        var burstLeadReceipts: [String: OutgoingMessageReceipt] = [:]
-        for member in chronological {
-            guard var receipt = OutgoingMessageReceipt.resolve(
-                for: member,
-                answerMessage: trailingAnswers[member.id],
-                hasFollowingAssistantReply: false
-            ) else { return nil }
-            if let burstToken = member.metadata[QuickAckKey.held], !burstToken.isEmpty {
-                if let leadReceipt = burstLeadReceipts[burstToken] {
-                    if receipt == .pending && leadReceipt > .pending {
-                        receipt = leadReceipt
-                    }
-                } else {
-                    burstLeadReceipts[burstToken] = receipt
-                }
-            }
-            guard receipt != .read else { return nil }
-        }
-        return groupID
+    /// True when both rows are lines of the same held burst. Receipts, a shared answer and the group stamps that
+    /// earlier versions saved (`outgoingBubbleGroup`) say nothing about being sent together, so they never count.
+    static func isSameUnsentBurst(_ lead: ChatMessage, _ next: ChatMessage) -> Bool {
+        guard let burst = lead.metadata[QuickAckKey.held], !burst.isEmpty else { return false }
+        return next.metadata[QuickAckKey.held] == burst && next.replyToID == lead.replyToID
     }
 
     /// Projects display coalescing over a transcript in O(N).
-    static func project(
-        _ transcript: [ChatMessage],
-        answerByQuestionID: [UUID: ChatMessage]
-    ) -> Projection {
+    static func project(_ transcript: [ChatMessage]) -> Projection {
         var result = Projection()
-        var receiptAnswers = answerByQuestionID
 
-        // Pass 1 (reverse): find every user message that has a visible assistant reply after it,
-        // and index `TurnKey.forUser` assistant rows for receipt resolution.
+        // Pass 1 (reverse): find every user message that has a visible assistant reply after it.
         var seenAssistantReply = false
         for message in transcript.reversed() {
             if message.role == .assistant {
-                if let forUser = message.metadata[TurnKey.forUser].flatMap(UUID.init(uuidString:)),
-                   receiptAnswers[forUser] == nil {
-                    receiptAnswers[forUser] = message
-                }
-                if isVisibleAssistantReply(message) {
-                    seenAssistantReply = true
-                }
+                if isVisibleAssistantReply(message) { seenAssistantReply = true }
             } else if message.role == .user && seenAssistantReply {
                 result.hasFollowingAssistantReplyByID.insert(message.id)
             }
         }
 
-        // Pass 2 (forward): coalesce consecutive outgoing user messages while the lead bubble is unread,
-        // or when explicitly attached before read (preserving the merged bubble after it turns blue ✓✓),
-        // or when reconciled journal tasks share the exact same bot reply.
+        // Pass 2 (forward): join consecutive lines of one held burst.
         var lead: ChatMessage?
-        var leadGroupID: String?
-        var leadMembers: [ChatMessage] = []
-        // How far the members of this group were checked, so a long run of messages is read once, not once per message.
-        var checkedMembers = 0, membersUnread = true
-        var burstLeadReceipts: [String: OutgoingMessageReceipt] = [:]
-
-        func startGroup(_ message: ChatMessage?, id: String?) {
-            lead = message
-            leadGroupID = id
-            leadMembers = message.map { [$0] } ?? []
-            checkedMembers = 0
-            membersUnread = true
-            burstLeadReceipts = [:]
-        }
-
-        func resetLead() { startGroup(nil, id: nil) }
-
-        func isUnread(_ member: ChatMessage) -> Bool {
-            guard var r = OutgoingMessageReceipt.resolve(
-                for: member,
-                answerMessage: receiptAnswers[member.id],
-                hasFollowingAssistantReply: result.hasFollowingAssistantReplyByID.contains(member.id)
-            ) else { return false }
-            if let burstToken = member.metadata[QuickAckKey.held], !burstToken.isEmpty {
-                if let leadR = burstLeadReceipts[burstToken] {
-                    if r == .pending && leadR > .pending { r = leadR }
-                } else {
-                    burstLeadReceipts[burstToken] = r
-                }
-            }
-            return r != .read
-        }
-
         for message in transcript {
             if message.role == .assistant {
-                if isVisibleAssistantReply(message) { resetLead() }
+                if isVisibleAssistantReply(message) { lead = nil }
                 continue
             }
             if message.role == .system {
-                if message.metadata[TurnWaitCopy.key] != "line" { resetLead() }
+                if message.metadata[TurnWaitCopy.key] != "line" { lead = nil }
                 continue
             }
             guard OutgoingMessageReceipt.isHumanOutgoing(message),
                   !OutgoingMessageReceipt.isFailed(message) else {
-                resetLead()
+                lead = nil
                 continue
             }
-
-            if let currentLead = lead, let currentGroupID = leadGroupID {
-                let explicitMatch = message.metadata[OutgoingMessageReceipt.attachedToKey] == currentGroupID
-                let sharedAnswerMatch: Bool = {
-                    guard message.replyToID == nil, currentLead.replyToID == nil,
-                          let a1 = answerByQuestionID[currentLead.id],
-                          let a2 = answerByQuestionID[message.id] else { return false }
-                    return a1.id == a2.id
-                }()
-                let implicitUnreadMatch: Bool = {
-                    guard message.replyToID == nil, currentLead.replyToID == nil else { return false }
-                    // Reconciled or local consecutive outgoing user messages before any read/reply:
-                    while membersUnread && checkedMembers < leadMembers.count {
-                        membersUnread = isUnread(leadMembers[checkedMembers])
-                        checkedMembers += 1
-                    }
-                    return membersUnread
-                }()
-
-                if explicitMatch || sharedAnswerMatch || implicitUnreadMatch {
-                    result.followersByLeadID[currentLead.id, default: []].append(message)
-                    result.leadIDByFollowerID[message.id] = currentLead.id
-                    result.hiddenIDs.insert(message.id)
-                    leadMembers.append(message)
-                    continue
-                }
+            if let lead, isSameUnsentBurst(lead, message) {
+                result.followersByLeadID[lead.id, default: []].append(message)
+                result.leadIDByFollowerID[message.id] = lead.id
+                result.hiddenIDs.insert(message.id)
+            } else {
+                lead = message
             }
-
-            startGroup(message, id: message.metadata[OutgoingMessageReceipt.attachedToKey] ?? message.id.uuidString)
         }
 
         return result

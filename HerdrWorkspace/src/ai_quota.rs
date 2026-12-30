@@ -979,6 +979,226 @@ pub(crate) fn group_exhausted(db: &Connection, template: &str, model: &str, now:
     Ok(false)
 }
 
+/// A reading older than this says nothing about what a helper may start on.
+const FLAT_RATE_STALE_MS: i64 = 24 * 3_600_000;
+const WEEK_MINS: i64 = 7 * 24 * 60;
+const FIVE_HOURS_MINS: i64 = 5 * 60;
+/// The least share of a window that counts as gone, so that the first prompts of a window are not taken for its pace.
+const LEAST_ELAPSED: f64 = 0.05;
+
+/// The quota a template's model spends, named as its readings are.
+pub(crate) fn pool_name(template: &str, model: &str) -> Option<&'static str> {
+    let provider = crate::bots::quota_fallback::provider(template)?;
+    if provider != "Antigravity" {
+        return Some(provider);
+    }
+    let model = model.to_ascii_lowercase();
+    if model.contains("gemini") {
+        Some("Antigravity Gemini")
+    } else if model.contains("claude") || model.contains("gpt") {
+        Some("Antigravity Claude and GPT")
+    } else {
+        None
+    }
+}
+
+/// When a reading's last used-up window resets (ms), whether or not the account could go on with credits. A full
+/// window that names no reset holds as long as the reading does.
+fn flat_rate_full_until(quota: &Quota, now_ms: i64) -> Option<i64> {
+    [&quota.primary, &quota.secondary]
+        .into_iter()
+        .flatten()
+        .filter(|window| window.used_percent >= 100 && window_active(window, now_ms))
+        .map(|window| {
+            window
+                .resets_at
+                .and_then(|at| at.checked_mul(1_000))
+                .unwrap_or(quota.updated_ms.saturating_add(FLAT_RATE_STALE_MS))
+        })
+        .max()
+}
+
+/// The readings of the last 24 hours that count for `template` (`None`: the default accounts) and `pool`.
+/// Several default Claude accounts can be in use at once, so all of theirs count; otherwise only the newest does.
+fn flat_rate_readings<'a>(all: &'a [Quota], template: Option<&str>, pool: &str, now_ms: i64) -> Vec<&'a Quota> {
+    let mut fresh: Vec<&Quota> = all
+        .iter()
+        .filter(|q| q.template.as_deref() == template && q.provider == pool)
+        .filter(|q| now_ms.saturating_sub(q.updated_ms) <= FLAT_RATE_STALE_MS)
+        .collect();
+    if pool != "Claude" {
+        fresh.sort_by_key(|q| std::cmp::Reverse(q.updated_ms));
+        fresh.truncate(1);
+    }
+    fresh
+}
+
+fn saved_readings(db: &Connection) -> rusqlite::Result<Vec<Quota>> {
+    let mut query = db.prepare_cached("SELECT reading FROM codex_quota")?;
+    let readings = query
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(readings.iter().filter_map(|json| serde_json::from_str(json).ok()).collect())
+}
+
+/// The name under which a pool is listed as out: its own, or `TEMPLATE POOL` for a managed account.
+fn pool_scope(template: Option<&str>, pool: &str) -> String {
+    template.map_or_else(|| pool.to_owned(), |template| format!("{template} {pool}"))
+}
+
+/// The pools whose flat-rate quota is used up by a reading, and until when (ms). Unlike `exhausted`, which decides
+/// for bots, this ignores credits and extra usage: a helper never spends them.
+pub(crate) fn flat_rate_full(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(String, i64)>> {
+    let all = saved_readings(db)?;
+    let pools: std::collections::BTreeSet<(Option<&str>, &str)> =
+        all.iter().map(|q| (q.template.as_deref(), q.provider.as_str())).collect();
+    Ok(pools
+        .into_iter()
+        .filter_map(|(template, pool)| {
+            let readings = flat_rate_readings(&all, template, pool, now_ms);
+            // With several accounts, one that has room keeps the pool open; the first reset opens it again.
+            let until = readings
+                .iter()
+                .map(|q| flat_rate_full_until(q, now_ms))
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .min()?;
+            Some((pool_scope(template, pool), until))
+        })
+        .collect())
+}
+
+/// Everything a helper may not start on now: full pools (`flat_rate_full`) and providers marked out of quota.
+pub(crate) fn helper_out(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(String, i64)>> {
+    let mut out = crate::bots::quota_fallback::marked_out(db, now_ms)?;
+    out.extend(flat_rate_full(db, now_ms)?);
+    Ok(out)
+}
+
+/// Until when `out` (`helper_out` or `flat_rate_full`) rules out this template's model, if it does.
+pub(crate) fn out_until(out: &[(String, i64)], template: &str, model: &str) -> Option<i64> {
+    let managed = crate::ai_accounts::managed_id(template).map(|_| template);
+    let pool = pool_name(template, model).map(|pool| pool_scope(managed, pool));
+    out.iter()
+        .filter(|(scope, _)| {
+            crate::bots::quota_fallback::is_scope(scope, template)
+                || pool.as_deref().is_some_and(|pool| scope.eq_ignore_ascii_case(pool))
+        })
+        .map(|(_, until)| *until)
+        .max()
+}
+
+/// From which use on a pool counts as near its limit, in percent (`helpers::matrix`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NearLimits {
+    pub week: i64,
+    pub five_hour: i64,
+    /// Weekly use from which the pace counts too.
+    pub pace_from: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PoolLevel {
+    Ok,
+    Near,
+    Out,
+}
+
+/// What the readings say about the quota one template's model spends.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct PoolState {
+    pub pool: Option<String>,
+    pub level: PoolLevel,
+    /// No reading of the last 24 hours. Such a pool counts as `Ok`.
+    pub unknown: bool,
+    pub week: Option<i64>,
+    pub five_hour: Option<i64>,
+    /// The use in percent its most burdened window ends with at the pace so far (`projected_load`).
+    pub projected_pct: Option<f64>,
+    /// When a pool that is out opens again (ms).
+    pub resets_ms: Option<i64>,
+}
+
+/// The active five-hour and weekly windows. A program may name its only window first, so the length decides.
+fn five_hour_and_week(quota: &Quota, now_ms: i64) -> (Option<&Window>, Option<&Window>) {
+    let long = |window: &Window, second: bool| window.window_mins.map_or(second, |mins| mins >= 24 * 60);
+    let mut found = (None, None);
+    for (window, second) in [(&quota.primary, false), (&quota.secondary, true)] {
+        let Some(window) = window.as_ref().filter(|window| window_active(window, now_ms)) else { continue };
+        if long(window, second) { found.1 = Some(window) } else { found.0 = Some(window) }
+    }
+    found
+}
+
+/// Whether the use so far, continued at the same rate, reaches 100% before the window resets.
+fn runs_out(window: &Window, now_ms: i64) -> bool {
+    let length = window.window_mins.filter(|mins| *mins > 0).unwrap_or(WEEK_MINS).saturating_mul(60_000);
+    let Some(reset) = window.resets_at.and_then(|at| at.checked_mul(1_000)) else { return false };
+    let elapsed = length - (reset - now_ms);
+    elapsed > 0 && i128::from(window.used_percent) * i128::from(length) >= 100 * i128::from(elapsed)
+}
+
+/// The use in percent a window ends with if it goes on at the pace so far; above 100 it runs out before it resets.
+/// `length_mins` counts when the program does not say how long the window is.
+fn projected_pct(window: &Window, length_mins: i64, now_ms: i64) -> f64 {
+    let used = window.used_percent.max(0) as f64;
+    // Without a reset nothing says how much of the window is left: it ends with at least what is used now.
+    let Some(reset) = window.resets_at.and_then(|at| at.checked_mul(1_000)) else { return used };
+    let length = window.window_mins.filter(|mins| *mins > 0).unwrap_or(length_mins) as f64 * 60_000.0;
+    let left = reset.saturating_sub(now_ms) as f64;
+    used / ((length - left) / length).clamp(LEAST_ELAPSED, 1.0)
+}
+
+/// How burdened a reading's account is at the end of its quota periods, to a tenth of a percent: the highest
+/// projection of its windows, so that a strained week counts although the five hours are fresh, and the reverse. A
+/// window that has reset since the reading counts as unused. `None`: the reading names no window.
+fn projected_load(quota: &Quota, now_ms: i64) -> Option<f64> {
+    [(&quota.primary, FIVE_HOURS_MINS), (&quota.secondary, WEEK_MINS)]
+        .into_iter()
+        .filter_map(|(window, length_mins)| {
+            let window = window.as_ref()?;
+            Some(if window_active(window, now_ms) { projected_pct(window, length_mins, now_ms) } else { 0.0 })
+        })
+        .reduce(f64::max)
+        .map(|pct| (pct * 10.0).round() / 10.0)
+}
+
+pub(crate) fn pool_state(
+    db: &Connection, template: &str, model: &str, near: NearLimits, now_ms: i64,
+) -> rusqlite::Result<PoolState> {
+    let managed = crate::ai_accounts::managed_id(template).map(|_| template);
+    let pool = pool_name(template, model);
+    let all = saved_readings(db)?;
+    let readings = pool.map(|pool| flat_rate_readings(&all, managed, pool, now_ms)).unwrap_or_default();
+    // The account with the most room decides, as in `flat_rate_full`.
+    let best = readings
+        .into_iter()
+        .map(|quota| {
+            let (five_hour, week) = five_hour_and_week(quota, now_ms);
+            let is_near = week.is_some_and(|w| {
+                w.used_percent >= near.week || (w.used_percent >= near.pace_from && runs_out(w, now_ms))
+            }) || five_hour.is_some_and(|w| w.used_percent >= near.five_hour);
+            let full = flat_rate_full_until(quota, now_ms).is_some();
+            let level = if full { PoolLevel::Out } else if is_near { PoolLevel::Near } else { PoolLevel::Ok };
+            let used = (level, week.map(|w| w.used_percent), five_hour.map(|w| w.used_percent));
+            (used, projected_load(quota, now_ms))
+        })
+        .min_by_key(|(used, _)| *used);
+    let resets_ms = out_until(&helper_out(db, now_ms)?, template, model);
+    let ((level, week, five_hour), projected_pct) = best.unwrap_or(((PoolLevel::Ok, None, None), None));
+    Ok(PoolState {
+        pool: pool.map(|pool| pool_scope(managed, pool)),
+        level: if resets_ms.is_some() { PoolLevel::Out } else { level },
+        unknown: best.is_none(),
+        week,
+        five_hour,
+        projected_pct,
+        resets_ms,
+    })
+}
+
 /// Weekly Antigravity Claude usage threshold at which `--review` helpers avoid burning AG Claude quota.
 pub(crate) const AG_CLAUDE_WEEKLY_GUARD_PERCENT: i64 = 80;
 /// Five-hour Antigravity Claude usage threshold at which `--review` helpers avoid burning AG Claude quota.
@@ -1066,6 +1286,33 @@ pub(crate) fn exhausted(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(S
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_window_is_projected_to_the_use_it_ends_with() {
+        const HOUR: i64 = 3_600_000;
+        let now = 1_800_000_000_000;
+        let window = |used_percent: i64, mins: Option<i64>, left_hours: i64| Window {
+            used_percent, window_mins: mins, resets_at: Some((now + left_hours * HOUR) / 1_000),
+        };
+        for (used, left_hours, projected) in [
+            (40, 1, 50.0), (40, 4, 200.0), (0, 4, 0.0), (0, 5, 0.0), (90, 0, 90.0),
+            // The start of a window counts as a twentieth of it, and so does a reset further away than the window is long.
+            (2, 5, 40.0), (2, 9, 40.0),
+        ] {
+            let found = projected_pct(&window(used, Some(300), left_hours), WEEK_MINS, now);
+            assert!((found - projected).abs() < 1e-9, "{used}% with {left_hours} hours left: {found}");
+        }
+        assert_eq!(projected_pct(&window(40, None, 1), FIVE_HOURS_MINS, now), projected_pct(&window(40, Some(300), 1), WEEK_MINS, now));
+        assert_eq!(projected_pct(&Window { used_percent: 30, window_mins: Some(300), resets_at: None }, 300, now), 30.0);
+
+        let load = |primary, secondary| projected_load(&Quota { primary, secondary, ..Quota::default() }, now);
+        let week = |used, left_hours| Some(window(used, Some(WEEK_MINS), left_hours));
+        assert_eq!(load(Some(window(10, Some(300), 4)), week(85, 144)), Some(595.0), "the week");
+        assert_eq!(load(Some(window(80, Some(300), 4)), week(30, 72)), Some(400.0), "the five hours");
+        assert_eq!(load(Some(window(100, Some(300), -1)), week(30, 72)), Some(52.5), "the five hours have reset");
+        assert_eq!(load(Some(window(100, Some(300), -1)), None), Some(0.0));
+        assert_eq!(load(None, None), None);
+    }
 
     #[test]
     fn managed_codex_readings_keep_template_metadata_and_scope() {
@@ -1821,7 +2068,7 @@ mod tests {
 
         db.execute(
             "INSERT INTO ai_accounts (id,program,label,template_name,cred_dir,created_ms) VALUES
-             ('4a8dc985a444','antigravity','Apex','swarmhub-agy-4a8dc985a444',?1,100),
+             ('123456abcdef','antigravity','Apex','swarmhub-agy-123456abcdef',?1,100),
              ('aabbcc112233','codex','Team Codex','swarmhub-codex-aabbcc112233',?2,200)",
             params![managed_agy_dir.to_string_lossy(), managed_codex_dir.to_string_lossy()],
         ).unwrap();
@@ -1839,7 +2086,7 @@ mod tests {
             history.file(),
             "core",
             &usage,
-            Some("swarmhub-antigravity-4a8dc985a444"),
+            Some("swarmhub-antigravity-123456abcdef"),
             Some("apex@example.com"),
         ).unwrap();
 
@@ -1873,7 +2120,7 @@ mod tests {
         assert!(default_agy.iter().all(|q| q.account_email.as_deref() == Some("konrad@gmail.com")));
 
         // Legacy template name still resolves managed label by managed_account_id and avoids duplicate placeholder.
-        let managed_agy: Vec<_> = rows.iter().filter(|q| q.managed_account_id.as_deref() == Some("4a8dc985a444")).collect();
+        let managed_agy: Vec<_> = rows.iter().filter(|q| q.managed_account_id.as_deref() == Some("123456abcdef")).collect();
         assert_eq!(managed_agy.len(), 2);
         assert!(managed_agy.iter().all(|q| q.account_label.as_deref() == Some("Apex") && q.account_email.as_deref() == Some("apex@example.com")));
 
@@ -1881,9 +2128,9 @@ mod tests {
         assert_eq!(claude.account_email.as_deref(), Some("claude-user@example.com"));
 
         // Renaming the managed account in ai_accounts immediately updates account_label.
-        db.execute("UPDATE ai_accounts SET label='Apex Renamed' WHERE id='4a8dc985a444'", []).unwrap();
+        db.execute("UPDATE ai_accounts SET label='Apex Renamed' WHERE id='123456abcdef'", []).unwrap();
         let renamed = readings_at_with_host(&db, "core", crate::history::now(), &host).unwrap();
-        let renamed_agy: Vec<_> = renamed.iter().filter(|q| q.managed_account_id.as_deref() == Some("4a8dc985a444")).collect();
+        let renamed_agy: Vec<_> = renamed.iter().filter(|q| q.managed_account_id.as_deref() == Some("123456abcdef")).collect();
         assert!(renamed_agy.iter().all(|q| q.account_label.as_deref() == Some("Apex Renamed")));
     }
 }

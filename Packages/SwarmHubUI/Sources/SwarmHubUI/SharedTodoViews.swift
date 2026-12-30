@@ -25,7 +25,7 @@ public enum SharedTodoTone: Equatable, Hashable, Sendable {
 public enum SharedTodoPresentation {
     /// SF Symbol name for a todo row icon: locked items show `lock.fill`, otherwise `todo.symbolName`.
     public static func iconName(for todo: FleetBotTodo) -> String {
-        todo.isBlocked ? "lock.fill" : todo.symbolName
+        todo.isBlocked && !todo.isWaiting ? "lock.fill" : todo.symbolName
     }
 
     /// Semantic tone for a todo's status icon and badges.
@@ -74,6 +74,27 @@ public enum SharedTodoPresentation {
             return nil
         }
         return detail
+    }
+
+    /// What a waiting todo waits for, in its bot's words.
+    public static func waitingReason(for todo: FleetBotTodo) -> String? {
+        guard todo.isWaiting,
+              let what = todo.waiting?.what.trimmingCharacters(in: .whitespacesAndNewlines),
+              !what.isEmpty else {
+            return nil
+        }
+        return SwarmHubL10n.tr("Waits for: %@", what)
+    }
+
+    /// When the bot of a waiting todo looks at it again.
+    public static func nextCheck(for todo: FleetBotTodo, locale: Locale = .autoupdatingCurrent) -> String? {
+        guard todo.isWaiting, let next = todo.waiting?.nextCheckText(locale: locale) else { return nil }
+        return SwarmHubL10n.tr("Next check: %@", next)
+    }
+
+    /// VoiceOver label for ending the wait of a todo.
+    public static func continueAccessibilityLabel(for todo: FleetBotTodo, parent: FleetBotTodo? = nil) -> String {
+        SwarmHubL10n.tr("Continue %@ now", todo.displayTitle(parent: parent))
     }
 
     /// Tooltip/help copy derived from blocked reference badges.
@@ -126,8 +147,8 @@ public struct SharedTodoStatusBadge: View {
             case .inReview: return "checkmark.shield.fill"
             case .inProgress: return todo.parsedSource == .helper ? "bolt.circle.fill" : "circle.dotted"
             case .queued: return todo.isBlocked ? "lock.fill" : "circle"
+            case .waiting, .unknown, .dismissed: return todo.symbolName
             case .done: return "checkmark.circle.fill"
-            case .dismissed: return "minus.circle"
             }
         }
         return SharedTodoPresentation.iconName(for: todo)
@@ -153,6 +174,31 @@ public struct SharedTodoStatusBadge: View {
             icon.symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
         } else {
             icon
+        }
+    }
+}
+
+/// Why a todo waits and when its bot looks at it again. Shows nothing for a todo that does not wait.
+public struct SharedTodoWaitLines: View {
+    public let todo: FleetBotTodo
+    public let font: Font
+
+    public init(todo: FleetBotTodo, font: Font = .caption) {
+        self.todo = todo
+        self.font = font
+    }
+
+    public var body: some View {
+        if let reason = SharedTodoPresentation.waitingReason(for: todo) {
+            Text(verbatim: reason)
+                .font(font)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if let next = SharedTodoPresentation.nextCheck(for: todo) {
+            Label(next, systemImage: "calendar")
+                .font(font)
+                .foregroundStyle(.secondary)
         }
     }
 }
@@ -237,6 +283,7 @@ public struct SharedTodoRowView: View {
     public let showFailedDetail: Bool
     public let onTap: (() -> Void)?
     public let onReopen: (() -> Void)?
+    public let onContinue: (() -> Void)?
     public let onDismiss: (() -> Void)?
 
     public init(
@@ -249,6 +296,7 @@ public struct SharedTodoRowView: View {
         showFailedDetail: Bool = true,
         onTap: (() -> Void)? = nil,
         onReopen: (() -> Void)? = nil,
+        onContinue: (() -> Void)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.todo = todo
@@ -260,6 +308,7 @@ public struct SharedTodoRowView: View {
         self.showFailedDetail = showFailedDetail
         self.onTap = onTap
         self.onReopen = onReopen
+        self.onContinue = onContinue
         self.onDismiss = onDismiss
     }
 
@@ -327,6 +376,8 @@ public struct SharedTodoRowView: View {
                 }
             }
 
+            SharedTodoWaitLines(todo: todo)
+
             if let blockedText = todo.blockedReferencesText {
                 let badge = SharedPillBadge(
                     blockedText,
@@ -369,9 +420,17 @@ public struct SharedTodoRowView: View {
         .accessibilityIdentifier("\(rowIdentifier).reopen")
     }
 
-    /// Dismissing is rare and hides the task, so it sits in a menu instead of beside every row.
+    /// Dismissing is rare and hides the task, so it sits in a menu instead of beside every row. So does ending a wait:
+    /// a waiting todo has no Start button, because nothing is to be done yet.
     private func dismissButton(action: @escaping () -> Void) -> some View {
         Menu {
+            if todo.isWaiting, !todo.isBlocked, let onContinue {
+                Button(action: onContinue) {
+                    Label(SwarmHubL10n.tr("Continue now"), systemImage: "play")
+                }
+                .accessibilityLabel(SharedTodoPresentation.continueAccessibilityLabel(for: todo, parent: parent))
+                .accessibilityIdentifier("\(rowIdentifier).continue")
+            }
             Button(role: .destructive, action: action) {
                 Label(SwarmHubL10n.tr("Dismiss"), systemImage: "xmark")
             }

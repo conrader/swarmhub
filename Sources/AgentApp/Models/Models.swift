@@ -183,6 +183,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     var workspaceStatus: HerdrClient.TaskStatus? {
         didSet {
             guard oldValue?.state != workspaceStatus?.state
+                || oldValue?.isUndelivered != workspaceStatus?.isUndelivered
                 || (oldValue == nil) != (workspaceStatus == nil) else { return }
             contentRevision &+= 1
             objectWillChange.send()
@@ -198,6 +199,8 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
         }
     }
     var workspaceRead: ContinuousClock.Instant?
+    /// When this app first read that the workspace could not confirm this message (memory only).
+    var workspaceUnconfirmedSince: Date?
     var workspaceTimerArmed = false
     var workspaceRetired = false
     weak var workspaceQuestion: ChatMessage?
@@ -277,7 +280,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
             if oldValue[TurnWaitCopy.key] != metadata[TurnWaitCopy.key]
                 || oldValue[OutgoingMessageReceipt.deliveredKey] != metadata[OutgoingMessageReceipt.deliveredKey]
                 || oldValue[OutgoingMessageReceipt.readKey] != metadata[OutgoingMessageReceipt.readKey]
-                || oldValue[OutgoingMessageReceipt.attachedToKey] != metadata[OutgoingMessageReceipt.attachedToKey]
+                || oldValue[QuickAckKey.held] != metadata[QuickAckKey.held]
                 || oldValue[SteerKey.steer] != metadata[SteerKey.steer]
                 || oldValue[AppStore.herdrTaskIDKey] != metadata[AppStore.herdrTaskIDKey]
                 || oldValue[HerdrMessageDelivery.key] != metadata[HerdrMessageDelivery.key]

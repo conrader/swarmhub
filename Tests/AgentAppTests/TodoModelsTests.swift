@@ -357,6 +357,15 @@ import Testing
     #expect(try decoder.decode(FleetBotTodo.self, from: JSONEncoder().encode(todo)) == todo)
 }
 
+@Test func macBadgeCountsOpenWorkWithoutWhatWaits() {
+    let response = FleetTodosResponse(todos: [
+        waterfallTodo(1), waterfallTodo(2, status: "waiting"), waterfallTodo(3, status: "in_progress"),
+        waterfallTodo(4, status: "waiting"), waterfallTodo(5, status: "waiting", source: "helper"), waterfallTodo(6, status: "done"),
+    ])
+    #expect(response.openBadgeCount == 2)
+    #expect(response.openBadgeCount == FleetTodosSnapshot(todos: response.todos).openBadgeCount)
+}
+
 @Test func waterfallTodoStatusHelpers() {
     #expect(waterfallTodo(1, status: "in_review").isApprovalGate)
     #expect(!waterfallTodo(1, status: "in_review", source: "helper").isApprovalGate)

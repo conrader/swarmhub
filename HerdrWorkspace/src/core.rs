@@ -56,7 +56,15 @@ pub enum Failure {
     Input(&'static str),
 }
 
+/// The session a message, a file or a key press was for has ended. This is found out before anything is written to it.
+pub(crate) const NOT_RUNNING: &str = "This agent process is not running.";
+
 impl Failure {
+    /// The session had ended before anything was written to it (`Terminal::require_live`).
+    pub(crate) fn not_running(&self) -> bool {
+        matches!(self, Self::Input(why) if *why == NOT_RUNNING)
+    }
+
     /// Core checks for quiet PTY output before it starts typing. Other
     /// "unavailable" errors can occur after input has already been written.
     pub(crate) fn output_unsettled(&self) -> bool {
@@ -3249,7 +3257,7 @@ impl Terminal {
         if self.state == "live" && self.reason.is_none() {
             Ok(())
         } else {
-            Err(Failure::Input("This agent process is not running."))
+            Err(Failure::Input(NOT_RUNNING))
         }
     }
 

@@ -457,11 +457,11 @@ When there is no policy file and the workspace starts a helper on the agent’s 
 
 The workspace reads the file again for every request, so an edit applies to the next helper without a restart. A file it cannot read as a policy turns helpers off; the agent is told so.
 
-Tell an agent about the command in its task or standing instructions, for example: “For a self-contained subtask, run `swarmhub-herdr helper start --difficulty easy|medium|hard "TASK"`, record any next step with `swarmhub-herdr helper after NAME "NEXT STEP"`, then acknowledge the handoff and keep the conversation available. Use `swarmhub-herdr helper wait NAME` when your current answer depends on the result.” The agent runs these in its own terminal:
+Tell an agent about the command in its task or standing instructions, for example: “For a self-contained subtask, run `swarmhub-herdr helper start --difficulty easy|medium|hard --kind KIND "TASK"`, record any next step with `swarmhub-herdr helper after NAME "NEXT STEP"`, then acknowledge the handoff and keep the conversation available. Use `swarmhub-herdr helper wait NAME` when your current answer depends on the result.” The agent runs these in its own terminal:
 
 | Command | What it does |
 | --- | --- |
-| `swarmhub-herdr helper start --difficulty easy\|medium\|hard [--name NAME] [--here] [--worktree[=BRANCH]] TASK` | Starts a helper and gives it the task. `-` as the task reads standard input. The helper starts in the folder where the workspace starts every agent; with `--here` it starts in the folder the command runs in; with `--worktree` in its own git worktree ([Helpers in their own worktrees](#helpers-in-their-own-worktrees)). |
+| `swarmhub-herdr helper start --difficulty easy\|medium\|hard [--kind KIND] [--name NAME] [--here] [--worktree[=BRANCH]] TASK` | Starts a helper and gives it the task. `-` as the task reads standard input. `swarmhub-herdr helper kinds` lists the kinds of task. The helper starts in the folder where the workspace starts every agent; with `--here` it starts in the folder the command runs in; with `--worktree` in its own git worktree ([Helpers in their own worktrees](#helpers-in-their-own-worktrees)). |
 | `swarmhub-herdr helper list` | Lists the agent’s running helpers, and names the ended ones whose answers it can still read. |
 | `swarmhub-herdr helper wait NAME [--seconds N]` | Waits for the helper’s answer (100 seconds unless you say otherwise), then prints it. |
 | `swarmhub-herdr helper read NAME [--lines N]` | Prints the helper’s latest answer, also after the helper has ended, or the last lines of its terminal screen. |
@@ -655,7 +655,7 @@ At the pair limit, an authorized launch of either participant can file a summary
 
 - `{"op":"message_bot","to":…,"message":…}` in a saved reply is sent as an ask (or, with `"kind":"tell"` or `"kind":"handoff"`, as that), under the same rules. A block that cannot be sent leaves a notice and is told to the agent once.
 - `{"op":"request_bot","name":…,"purpose":…}` is sent to the main bot as an ask.
-- `create_bot` and `decline_bot` are not touched. The app reads them from the main bot's replies, as before.
+- `create_bot` and `decline_bot` are not touched. The app reads them from the main bot's replies, as before. When the person has answered the card of a proposed bot, the app reports it with `POST /api/bots/{id}/proposals/decision` (`{id}` is the proposing bot): `{"proposal": "<the client's id>", "name": "…", "outcome": "created|declined", "bot": "<the new bot's id>", "initial_brief": "…"}`. The workspace hands the optional `initial_brief` (up to 4,000 characters) to the new bot as a hand-off from the proposing bot, and wakes the proposing bot with the outcome: the name, the id and whether the brief was delivered. The same `proposal` again changes nothing. `409` with kind `bot_not_registered` means the new bot has to be registered first. `"by_person": false` is for a bot the main bot decided on itself. The MCP tool `bot_create` and `bot create --initial-brief TEXT` take the same brief; their answer says what became of it, so no note follows.
 - What a bot writes at the end of its turn is never taken for its answer to another bot: "I will look into it" is not an answer. A bot whose turn was started by an ask or a hand-off and ended with it still open, without a message to any bot, is reminded once that its own chat does not reach the bot that asked, and how to answer. After that the ask stays open until it is answered, declined or out of time.
 
 ### Searching a bot's episodic memory
@@ -994,13 +994,22 @@ A promise's `state` is `open`, `raised` (due, and the bot was reminded), `overdu
 | `card_jarvis_fallback_minutes` | 10 | 0 to 1440 | A routine `choices` card nobody answered goes to the main bot after this long. 0: never. |
 | `card_jarvis_offline_immediate` | `true` | `true`, `false` | While the person is offline such a card goes to the main bot at once. |
 | `person_offline_grace_minutes` | 5 | 1 to 1440 | The person is offline when no app of theirs has asked this server for anything for longer than this. |
+| `card_jarvis_first` | `false` | `true`, `false` | A card the main bot may decide goes to it at once, and the person does not see it meanwhile. |
+| `card_jarvis_hold_minutes` | 7 | 1 to 60 | The person sees such a card after this long, answered or not. |
+| `internal_team` | No members | `{"members":[{"key","name","aliases","chats":[{"platform","account_id","chat_id"}]}],"groups":[]}` | The person's own team: a card that only writes to one of them is no hard brake. Only the person can change it. Groups are refused. |
 | `timezone` | The server's (`TZ`, `/etc/timezone`), else `UTC` | An IANA name | The time zone of clock times in commands and of times the workspace writes to agents. Set it to the person's. |
 
-The three `card_jarvis_…`/`person_offline_…` settings are kept under their own key, so an older server still reads the rest.
+The `card_jarvis_…`/`person_offline_…` settings and `internal_team` are kept under their own keys, so an older server still reads the rest.
 
-**Unanswered cards.** `bots/card_fallback.rs` puts an open `choices` card to the main bot as one ask, once per card. It fails closed: only a card whose own words name routine internal work (merge, test, review, docs, …) or getting past a routine web popup goes, and only when neither the card nor its reply shows a hard brake: money, anything sent outside, secrets or sign-in, data loss, legal, tax or employment matters, a release or deployment, a line such as `hard_brake: true`, or words the server cannot read. A popup is routine when the card names a cookie or consent banner or a "Welcome to …" modal and shows no brake beside it. Its "terms modal" counts only on a card that says it only reads or connects no apps. Linking an app, allowing access or accepting for a company stays with the person. Every other card waits for the person, and so do the main bot's own cards, drafts and quota choices. The main bot's answer goes to the card's bot and withdraws the card ("Resolved by Jarvis (timeout fallback): …"), with an unread line in that bot's history. `ESCALATE_PERSON`, a decline or no answer in time leaves the card open, and the main bot is not asked again. The person's own answer always wins: it ends the ask, and a later answer to it is refused. A card's own default (`bot_card_defaults`) goes before the fallback.
+**Unanswered cards.** `bots/card_fallback.rs` puts an open `choices` card to the main bot as one ask, once per card. A card whose own words show a hard brake stays with the person: money, anything sent outside, secrets or sign-in, data loss, legal, tax or employment matters, a line such as `hard_brake: true` (in the card or its reply), or words the server cannot read. A noun such as "invoice", "transfer", "access" or "data" is only a topic: it counts with an act beside it ("approve the invoice", "fakturę zatwierdzić"), as the act itself ("merge and transfer the domain"), or on a card that names no work. Signing in is work only when "SSH" stands beside it. A card that names work (merge, test, review, prepare, import, deploy, release, …) or getting past a routine web popup goes to the main bot, and the hard-brake words of the reply above it are listed in the ask. A card that does not say what it is about ("Go ahead?") goes there marked as unclear, unless its reply shows a hard brake. A popup is routine when the card names a cookie or consent banner or a "Welcome to …" modal and shows no brake beside it. Its "terms modal" counts only on a card that says it only reads or connects no apps. Linking an app, allowing access or accepting for a company stays with the person, and so do the main bot's own cards, drafts and quota choices.
 
-`bot_card_fallbacks` has one row per card for the audit: `eligible`, `hard_brake_blocked`, `blocked_by`, `asked_ms`, `fallback_reason` (`timeout`, `person_offline`), `fallback_ms`, `fallback_msg_id`, `resolved_by_jarvis_ms`, `choice`, `jarvis_escalated`, `obsolete_ms`. No hard-brake card was ever passed on when `SELECT count(*) FROM bot_card_fallbacks WHERE hard_brake_blocked=1 AND fallback_ms IS NOT NULL` is 0; the table refuses such a row.
+**The person's team.** A card that writes to exactly one member of `internal_team`, named in a sentence with a send verb, may go to the main bot too. The first word of `name` and each alias also count in their Polish case forms ("Anna" finds "Annie"), so `aliases` is only needed for nicknames; `ann*` is any word that starts with "ann". A card two members could be meant by stays with the person. An address, a phone number, a group, a customer or any other capitalised name beside the verb, before or after it, keeps it with the person, and so does every other hard brake ("send Ann the password"). The answer then names the member's chat id: one message, to that chat only. This is an instruction to the bot, not a technical lock. When the member left the team before the main bot answered, the card goes back to the person. Group, channel and broadcast chat ids are refused.
+
+**The main bot first.** With `card_jarvis_first` such a card goes to the main bot as soon as it is posted. Until it answers, and for `card_jarvis_hold_minutes` at most, the feed sends the card as `state: "with_main_bot"` ("Jarvis is deciding (until 12:07)"), the inbox leaves it out, and nothing notifies. Its bot still sees it as open. When the main bot gives it back, or the time is up, the card is `open` and the person is notified, once. A card shows at once when the main bot sleeps or takes no messages, or its bot may not write to other bots, or while the card waits for its own default. Turning the setting off shows every hidden card at the next tick.
+
+The main bot's answer goes to the card's bot and withdraws the card ("Resolved by Jarvis (timeout fallback): …"), with an unread line in that bot's history. `ESCALATE_PERSON`, a decline or no answer in time leaves the card open, and the main bot is not asked again. The person's own answer always wins: it ends the ask, and a later answer to it is refused. A card's own default (`bot_card_defaults`) goes before the fallback. `GET /api/bots/card-decisions` lists what the main bot decided in the last seven days.
+
+`bot_card_fallbacks` has one row per card for the audit: `eligible`, `hard_brake_blocked`, `blocked_by`, `class` (`routine`, `unclear`, `team_send`, `person`), `matched` (the word that decided it, in the card or the reply), `team`, `rules_version`, `asked_ms`, `route` (`jarvis_first`, `fallback`), `fallback_reason` (`timeout`, `person_offline`; none for `jarvis_first`), `fallback_ms`, `fallback_msg_id`, `gate_until_ms`, `gate_ended` (`answered`, `escalated`, `expired`, `person`), `resolved_by_jarvis_ms`, `choice`, `jarvis_escalated`, `obsolete_ms`. No hard-brake card was ever passed on when `SELECT count(*) FROM bot_card_fallbacks WHERE hard_brake_blocked=1 AND fallback_ms IS NOT NULL` is 0; the table refuses such a row.
 
 **Questions in plain words.** A bot often ends a reply with a question in its text instead of a `choices` card, and the person does not see it. `bots/text_question.rs` reads the end of every reply of a registered bot that is not the main bot and holds no `choices`, `draft` or email draft card. A question there that waits for the person ("Czy mam wdrożyć poprawkę?", "Should I run the migration now?", "Daj znać, którą opcję wybierasz.") goes to the main bot as one ask with the end of the reply, and its answer goes back to the bot as its next message. Code, links, quoted words, headings, tables and `Verified:` lines are never read as questions, nor are "Anything else?" and a question the bot answers itself. A question that shows a hard brake by the word lists of the cards, or is about the person's taste (design, names, colours), is the person's: the bot's chat gets an unread line "Needs your decision (…)" with a notification. So does every question the main bot gives back (`ESCALATE_PERSON`), does not answer in time or does not get to within 30 minutes.
 
@@ -1396,7 +1405,11 @@ An agent can suggest an email with `swarmhub-herdr propose-email < draft.json` f
 {"to":"reviewer@example.test","subject":"Release review","body":"Could you review the release notes on Tuesday?"}
 ```
 
-Choose **Review email draft** in the agent’s direct conversation to edit the recipients, subject, or message. Use simple addresses separated by commas, or leave **To** blank. **Download .eml draft** stores your edits on that same card and downloads a plain-text file you can open in your mail app. **Dismiss draft** removes the saved fields. These actions work while Herdr Core is offline. SwarmHub does not connect to a mail account or send the draft.
+Choose **Review email draft** in the agent’s direct conversation to edit the recipients, subject, or message. Use simple addresses separated by commas, or leave **To** blank. **Download .eml draft** stores your edits on that same card and downloads a plain-text file you can open in your mail app. **Dismiss draft** removes the saved fields. These actions work while Herdr Core is offline.
+
+With a Gmail account connected in Integrations, the card has two more buttons. **Save as draft in Gmail** writes the email, with your edits, to Gmail Drafts and closes the card. **Send** sends it from the chosen account. A reply stays in its thread. A button is off when the account lacks that permission, and the card says why.
+
+A bot uses the same card with the `gmail_draft` tool or `swarmhub-herdr gmail draft`. Optional JSON fields for `propose-email` are `account`, `cc`, `bcc`, `in_reply_to`, and `thread_id`. An email in a fenced `draft` block is only a preview.
 
 ## React to a message
 
@@ -2062,6 +2075,19 @@ remain in place. Unhandled native permission requests are declined. A lost
 response must be investigated using `dispatch_attempts` and
 `dispatch_evidence`. A successful socket write does not confirm delivery.
 There is no automatic conversion to Core input or automatic session transfer.
+
+When a session in the holder does not come up, `structured_launches` keeps why
+in `error_kind` and `error_text`, with the end of the wrapper's output, and the
+server writes a line that starts with `holder_canary_fault` to its log. The
+session is ended. A bot set to `holder` without `--strict` is then started in
+Core as a launch of its own (`holder_canary_fallback` in the log). A bot set
+with `--strict` is not, and neither is one whose Claude account was refused.
+
+`swarmhub-herdr holder print-unit` prints the launchd plist or systemd unit of
+the holder. Under launchd its output goes to `holder-stdout.log` and
+`holder-stderr.log` next to its socket. A plist from an older version has no
+log paths: print it again and load it while no session runs in the holder,
+because its sessions end with it.
 
 `swarmhub-herdr dispatch status` (`GET /api/dispatch/status`) reports under
 `core_calls` every call that the workspace server made to Herdr Core: `total`,

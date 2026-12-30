@@ -64,6 +64,8 @@
 "Subject" = "Тема";
 "Body" = "Текст";
 "Edit & Send" = "Редагувати й надіслати";
+"Save as draft in Gmail" = "Зберегти як чернетку в Gmail";
+"Saved in Gmail" = "Збережено в Gmail";
 "Email Drafts" = "Чернетки листів";
 "Channel Drafts" = "Чернетки каналів";
 "Tool Approvals" = "Схвалення інструментів";

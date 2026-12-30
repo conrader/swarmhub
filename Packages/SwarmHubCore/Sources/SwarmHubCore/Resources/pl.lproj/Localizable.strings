@@ -369,3 +369,8 @@
 "Page: %@" = "Strona: %@";
 "Payment form: %@" = "Formularz płatności: %@";
 "Fills the card once within 10 minutes, for one press of Pay." = "Wypełnia kartę raz w ciągu 10 minut, na jedno naciśnięcie Zapłać.";
+"Unknown" = "Nieznany stan";
+"Waits for: %@" = "Czeka na: %@";
+"Next check: %@" = "Następne sprawdzenie: %@";
+"Continue now" = "Kontynuuj teraz";
+"Continue %@ now" = "Kontynuuj teraz: %@";

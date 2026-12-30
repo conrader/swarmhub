@@ -24,10 +24,12 @@ private struct BotUsageOverviewContent: View {
             HStack {
                 Text("Context & spend").accessibilityAddTraits(.isHeader)
                 Spacer()
-                if let percent = usage?.contextPercent { Text("\(percent)% ctx").monospacedDigit() }
+                if let percent = usage?.contextPercent {
+                    Text("\(percent)% ctx").monospacedDigit().help(contextHelp(usage, percent: percent))
+                }
             }.font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             if let percent = usage?.contextPercent {
-                ContextUsageMeter(percent: percent)
+                ContextUsageMeter(percent: percent).help(contextHelp(usage, percent: percent))
             }
             if let presence, !bot.isReadOnlyArchive, store.helperRosters[server.id] != .unavailable {
                 let template = presence.session == nil ? store.herdrTemplate(for: bot) : presence.template
@@ -38,8 +40,8 @@ private struct BotUsageOverviewContent: View {
             }
             if let usage {
                 ViewThatFits(in: .horizontal) {
-                    HStack { cost(usage); Spacer(minLength: 6); total(usage) }
-                    VStack(alignment: .leading, spacing: 3) { cost(usage); total(usage) }
+                    HStack { costLabel(usage); Spacer(minLength: 6); totalLabel(usage) }
+                    VStack(alignment: .leading, spacing: 3) { costLabel(usage); totalLabel(usage) }
                 }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             if bot.documentReadOnly { Label("Read-only documents", systemImage: "doc.text.magnifyingglass").font(.caption) }
@@ -61,6 +63,16 @@ private struct BotUsageOverviewContent: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("overview.sessionUsage")
     }
+
+    private func contextHelp(_ usage: HerdrClient.SessionUsage?, percent: Int) -> String {
+        HoverHelp.contextWindow(percent: percent, used: usage?.contextTokens, window: usage?.windowTokens)
+    }
+
+    @ViewBuilder private func costLabel(_ usage: HerdrClient.SessionUsage) -> some View {
+        if usage.estimatedCost == nil { cost(usage) } else { cost(usage).help(HoverHelp.estimatedCost) }
+    }
+
+    private func totalLabel(_ usage: HerdrClient.SessionUsage) -> some View { total(usage).help(HoverHelp.totalTokens) }
 
     private func cost(_ usage: HerdrClient.SessionUsage) -> Text {
         if let amount = usage.estimatedCost { return Text("Est. \(amount)") }

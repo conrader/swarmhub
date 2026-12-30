@@ -689,3 +689,16 @@
 "Belongs to %@" = "소유 봇: %@";
 "Link again" = "다시 연결";
 "Waking up…" = "깨어나는 중…";
+"b = bots answering in their own chat, h = helpers doing a task for a bot. Idle ones are not counted." = "봇은 자신의 채팅에서 답하는 중인 봇이고, 도우미는 봇을 위해 작업을 수행하는 중인 도우미입니다. 쉬고 있는 것은 세지 않습니다.";
+"Working since: %@" = "작업 시작: %@";
+"Waiting for you since: %@" = "대기 시작: %@";
+"Last message: %@" = "마지막 메시지: %@";
+"Running since: %@" = "실행 시작: %@";
+"Waiting for your answer or decision." = "답변이나 결정을 기다리고 있습니다.";
+"Working on something right now." = "지금 작업 중입니다.";
+"Has news you have not read yet." = "아직 읽지 않은 새 소식이 있습니다.";
+"Idle and ready for your next message." = "쉬는 중이며 다음 메시지를 받을 준비가 되었습니다.";
+"Asleep. Wakes when you write." = "자고 있습니다. 글을 쓰면 깨어납니다.";
+"Its session is starting. It begins as soon as it is ready." = "세션을 시작하는 중입니다. 준비되는 대로 시작합니다.";
+"Message queued…" = "메시지 대기 중…";
+"Your message is waiting to be delivered. The bot starts as soon as it has it." = "메시지가 전달되기를 기다리고 있습니다. 봇은 받는 대로 시작합니다.";

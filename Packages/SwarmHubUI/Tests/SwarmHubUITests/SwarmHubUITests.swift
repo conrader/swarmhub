@@ -35,6 +35,22 @@ struct SwarmHubUITests {
 
     // MARK: - SharedTodoPresentation
 
+    @Test func waitingTodoShowsItsReasonAndNextCheckAndNoLock() {
+        let waiting = FleetBotTodo(
+            id: 5, botID: "bot-1", botName: "Builder", title: "Send the offer", status: "waiting", source: "bot",
+            eta: "~10m", blockedBy: [7], waiting: FleetTodoWait(what: " the customer's reply ", next: "2031-05-04")
+        )
+        #expect(SharedTodoPresentation.waitingReason(for: waiting) == "Waits for: the customer's reply")
+        #expect(SharedTodoPresentation.nextCheck(for: waiting, locale: Locale(identifier: "en_US")) == "Next check: May 4, 2031")
+        #expect(SharedTodoPresentation.iconName(for: waiting) == "hourglass")
+        #expect(SharedTodoPresentation.tone(for: waiting) == .neutral)
+        #expect(SharedTodoPresentation.formattedETA(for: waiting) == nil)
+        #expect(SharedTodoPresentation.continueAccessibilityLabel(for: waiting) == "Continue Send the offer now")
+
+        let queued = makeTodo(status: "queued")
+        #expect(SharedTodoPresentation.waitingReason(for: queued) == nil && SharedTodoPresentation.nextCheck(for: queued) == nil)
+    }
+
     private func makeTodo(
         id: Int = 1,
         title: String = "Ship build",

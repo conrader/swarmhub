@@ -15,6 +15,7 @@ struct FleetTodosView: View {
     @State private var updatingTodos: Set<String> = []
     @State private var actionError: String?
     @State private var query = ""
+    @State private var showsWaiting = false
 
     private struct ScopedItem<Item: Identifiable & Sendable>: Identifiable, Sendable {
         let server: HerdrServer
@@ -135,13 +136,31 @@ struct FleetTodosView: View {
                         }
                     } else {
                         let lookup = todoLookupByServer
-                        let sections = FleetTodoGrouping.group(todos) { $0.item }
+                        let sections = FleetTodoGrouping.group(todos.filter(\.item.isActionable)) { $0.item }
+                        // Sorted by next check within a server, and here across all of them.
+                        let waiting = todos.filter(\.item.isWaiting).sorted { $0.item.nextCheckMs < $1.item.nextCheckMs }
                         ForEach(sections) { section in
                             sectionHeader(section.statusLabel, count: section.items.count, symbol: section.symbolName)
                             ForEach(section.items) { scoped in
                                 let parent = scoped.item.parentID.flatMap { lookup[scoped.server.id]?[$0] }
                                 botTodoRow(scoped, parent: parent)
                             }
+                        }
+                        if let first = waiting.first?.item {
+                            // A search shows what it found, also when the section is folded.
+                            DisclosureGroup(isExpanded: Binding(
+                                get: { showsWaiting || !query.isEmpty }, set: { showsWaiting = $0 }
+                            )) {
+                                LazyVStack(alignment: .leading, spacing: 14) {
+                                    ForEach(waiting) { scoped in
+                                        botTodoRow(scoped, parent: scoped.item.parentID.flatMap { lookup[scoped.server.id]?[$0] })
+                                    }
+                                }
+                                .padding(.top, 10)
+                            } label: {
+                                sectionHeader(first.statusLabel, count: waiting.count, symbol: first.symbolName)
+                            }
+                            .accessibilityIdentifier("todos.waiting")
                         }
                     }
                 }
@@ -186,6 +205,9 @@ struct FleetTodosView: View {
             showETA: true,
             showFailedDetail: false,
             onReopen: {
+                Task { await transitionTodo(scoped, to: "in_progress") }
+            },
+            onContinue: {
                 Task { await transitionTodo(scoped, to: "in_progress") }
             },
             onDismiss: {

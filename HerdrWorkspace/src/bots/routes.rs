@@ -1,7 +1,7 @@
 //! Bots for the app: the directory it registers its bots in, each bot's history, check-ins and promises, the
 //! settings, and one stream of events for all bots. The README has the contract ("Bots on the server").
 
-use super::{Bot, Refused, Registration, Settings, desk, goals, missions, plans, playbooks, rules};
+use super::{Bot, Refused, Registration, Settings, create, desk, goals, missions, plans, playbooks, rules};
 use crate::Workspace;
 use axum::{
     Json, Router,
@@ -57,6 +57,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots", get(list).post(sync))
         .route("/api/bots/settings", get(settings).post(set_settings))
         .route("/api/bots/history", get(history))
+        .route("/api/bots/card-decisions", get(card_decisions))
         .route("/api/bots/fleet-policy", get(fleet_policy))
         .route("/api/bots/fleet-notes", get(fleet_notes).post(set_fleet_note))
         .route("/api/fleet/todos", get(super::fleet_todos::route))
@@ -67,6 +68,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/{id}/remove", post(remove))
         .route("/api/bots/{id}/stop", post(stop))
         .route("/api/bots/{id}/read", post(read))
+        .route("/api/bots/{id}/proposals/decision", post(decide_proposal))
         .route("/api/bots/{id}/journal", get(bot_journal))
         .route("/api/bots/{id}/playbooks", get(list_playbooks).post(upsert_playbook))
         .route("/api/bots/{id}/playbooks/{slug}/verify", post(verify_playbook))
@@ -1249,6 +1251,26 @@ async fn stop(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
     })())
 }
 
+/// The person's answer to a bot's proposal for a new bot, reported by the app that showed the card and created it.
+async fn decide_proposal(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
+    answered((|| {
+        let decision: create::ProposalDecision = body(
+            &bytes,
+            "Send proposal, name and outcome (created or declined), for a created bot its id as bot, and optionally initial_brief and by_person.",
+        )?;
+        let answer = for_bot(&w, &id, |ctx, bot| create::decided(ctx, bot, &decision))?.map_err(|why| match why {
+            create::DecisionRefusal::NotRegistered => refusal(
+                StatusCode::CONFLICT,
+                "bot_not_registered",
+                "The new bot is not registered on this server yet. Register it, then send this again.",
+            ),
+            create::DecisionRefusal::Invalid(why) => invalid(why),
+        })?;
+        desk::kick();
+        Ok(Json(json!({"decision":answer})).into_response())
+    })())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Read {
@@ -1290,6 +1312,14 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
     crate::history_http::read(&w.history, move |db| history_payload(db, &query))
         .await
         .map(|body| Json(body).into_response())
+        .unwrap_or_else(IntoResponse::into_response)
+}
+
+/// What the main bot decided for the person in the last seven days. Nothing of it notifies.
+async fn card_decisions(State(w): State<Workspace>) -> Response {
+    crate::history_http::read(&w.history, |db| super::card_fallback::decisions(db, crate::history::now()))
+        .await
+        .map(|decisions| Json(json!({"decisions": decisions})).into_response())
         .unwrap_or_else(IntoResponse::into_response)
 }
 
@@ -1344,7 +1374,9 @@ fn history_payload(db: &rusqlite::Connection, query: &HistoryQuery) -> rusqlite:
     let cards = super::card_life::feed(db, crate::history::now())?;
     let max_id: i64 = db.query_row("SELECT coalesce(max(id), 0) FROM bot_history", [], |row| row.get(0))?;
     Ok(json!({"items":items,"more":more,"max_id":max_id,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
-            "quota_fallbacks":fallbacks,"blocked_windows":windows,"bot_revisions":revisions,"cards":cards}))
+            "quota_fallbacks":fallbacks,"blocked_windows":windows,"bot_revisions":revisions,"cards":cards,
+            // The app then waits for a card's state before it alerts: the main bot may have the card first.
+            "card_jarvis_first":super::card_fallback::Config::load(db)?.card_jarvis_first}))
 }
 
 #[derive(Deserialize)]
@@ -1972,6 +2004,12 @@ async fn update_todo(
                 },
                 ctx.now,
             )?;
+            // A title the person writes is as good as one from the bot, which is then not asked for one.
+            if let (Some(before), Ok(Some(change))) = (&before, &updated)
+                && before.title != change.todo.title
+            {
+                super::todo_waits::keep(ctx.db, todo, "title", &before.title, ctx.now)?;
+            }
             if let Ok(Some(change)) = &updated
                 && (!change.unblocked.is_empty() || change.parent_complete.as_ref().is_some_and(super::todos::actionable)
                     || (super::todos::actionable(&change.todo)
@@ -2032,6 +2070,7 @@ fn settings_answer(db: &rusqlite::Connection, set: &Settings) -> rusqlite::Resul
     shown["trigger_quiet_seconds"] = json!(quiet.seconds);
     shown["trigger_quiet_max_seconds"] = json!(quiet.max_seconds);
     super::card_fallback::Config::load(db)?.show(&mut shown);
+    shown[super::card_fallback::TEAM] = json!(super::card_fallback::Team::load(db)?);
     Ok(json!({"settings":shown,"bounds":bounds(),"trigger_quiet_changed":crate::triggers::quiet_changed(db)?}))
 }
 
@@ -2056,6 +2095,8 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
         .iter()
         .filter_map(|name| wanted.remove(*name).map(|value| ((*name).to_owned(), value)))
         .collect();
+    // Only the person comes here: no bot tool knows this name (`bot_settings_set` refuses it).
+    let team_wanted = wanted.remove(super::card_fallback::TEAM);
     super::attempt(history, |ctx| {
         let mut merged = serde_json::to_value(ctx.set).unwrap_or(Value::Null);
         for (name, value) in &wanted {
@@ -2079,6 +2120,10 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
             Ok(fallback) => fallback,
             Err(why) => return Ok(Err(why)),
         };
+        let team = match team_wanted.as_ref().map(super::card_fallback::Team::wanted).transpose() {
+            Ok(team) => team,
+            Err(why) => return Ok(Err(why)),
+        };
         if set.fallback_models != ctx.set.fallback_models {
             for fallback in &set.fallback_models {
                 if !crate::ai_accounts::template_registered(ctx.db, &fallback.template)? {
@@ -2092,6 +2137,9 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
         }
         if !fallback_wanted.is_empty() {
             fallback.save(ctx.db)?;
+        }
+        if let Some(team) = &team {
+            team.save(ctx.db)?;
         }
         if quiet != before {
             quiet.save(ctx.db)?;
@@ -3058,7 +3106,7 @@ mod tests {
         assert_eq!(shown()["settings"]["person_offline_grace_minutes"], 5);
         assert_eq!(shown()["bounds"]["card_jarvis_fallback_minutes"], json!([0, 1440]));
         save_settings(&history, br#"{"card_jarvis_fallback_minutes":0,"card_jarvis_offline_immediate":false}"#).unwrap();
-        let saved = Config { card_jarvis_fallback_minutes: 0, card_jarvis_offline_immediate: false, person_offline_grace_minutes: 5 };
+        let saved = Config { card_jarvis_fallback_minutes: 0, card_jarvis_offline_immediate: false, ..Config::default() };
         assert_eq!(Config::load(&db()).unwrap(), saved);
         for bad in [
             r#"{"card_jarvis_fallback_minutes":-1}"#,
@@ -3072,6 +3120,73 @@ mod tests {
         // The fleet settings an older server reads carry none of it.
         save_settings(&history, br#"{"ask_seconds":700}"#).unwrap();
         assert!(!Settings::saved(&db()).unwrap().unwrap().contains("card_jarvis"));
+    }
+
+    #[test]
+    fn the_main_bot_first_is_off_until_the_person_turns_it_on() {
+        use crate::bots::card_fallback::Config;
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = || crate::history::connection(history.file()).unwrap();
+        let shown = || settings_answer(&db(), &Settings::load(&db()).unwrap()).unwrap();
+        let feed = || history_payload(&db(), &HistoryQuery {
+            bot: None, kind: None, after: None, before: None, limit: None, include_person: None, compact: None,
+        }).unwrap();
+        assert_eq!((&shown()["settings"]["card_jarvis_first"], &shown()["settings"]["card_jarvis_hold_minutes"]), (&json!(false), &json!(7)));
+        assert_eq!(shown()["bounds"]["card_jarvis_hold_minutes"], json!([1, 60]));
+        assert_eq!(feed()["card_jarvis_first"], false);
+        save_settings(&history, br#"{"card_jarvis_first":true,"card_jarvis_hold_minutes":12}"#).unwrap();
+        let saved = Config { card_jarvis_first: true, card_jarvis_hold_minutes: 12, ..Config::default() };
+        assert_eq!(Config::load(&db()).unwrap(), saved);
+        assert_eq!(feed()["card_jarvis_first"], true, "the app hears that a card may be with the main bot first");
+        for bad in [
+            r#"{"card_jarvis_first":"yes"}"#,
+            r#"{"card_jarvis_hold_minutes":0}"#,
+            r#"{"card_jarvis_hold_minutes":61}"#,
+            r#"{"card_jarvis_hold_minutes":1.5}"#,
+        ] {
+            assert!(save_settings(&history, bad.as_bytes()).is_err(), "{bad}");
+        }
+        assert_eq!(Config::load(&db()).unwrap(), saved, "a refused change saves nothing");
+    }
+
+    #[test]
+    fn the_persons_team_is_empty_until_they_fill_it_in_and_names_people_not_groups() {
+        use crate::bots::card_fallback::Team;
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = || crate::history::connection(history.file()).unwrap();
+        let shown = || settings_answer(&db(), &Settings::load(&db()).unwrap()).unwrap()["settings"]["internal_team"].clone();
+        assert_eq!(shown(), json!({"members":[],"groups":[]}));
+        let team = |key: &str, alias: &str, platform: &str, chat: &str| {
+            json!({"members":[{"key":key,"name":"Halina","aliases":[alias],
+                "chats":[{"platform":platform,"account_id":"test-account","chat_id":chat}]}],"groups":[]})
+        };
+        let save = |team: &Value| save_settings(&history, json!({"internal_team":team}).to_string().as_bytes());
+        let good = team("halina", "halin*", "whatsapp", "test-chat-1@lid");
+        save(&good).unwrap();
+        assert_eq!(shown(), good);
+        let mut group = good.clone();
+        group["groups"] = json!([good["members"][0]["chats"][0]]);
+        let mut twice = good.clone();
+        twice["members"] = json!([good["members"][0], good["members"][0]]);
+        for bad in [
+            json!(null),
+            json!({"members":"Halina"}),
+            json!({"members":[],"note":"x"}),
+            team("Halina", "halin*", "whatsapp", "test-chat-1@lid"),
+            team("halina", "h*", "whatsapp", "test-chat-1@lid"),
+            team("halina", "halin*", "email", "test-chat-1@lid"),
+            team("halina", "halin*", "whatsapp", ""),
+            team("halina", "halin*", "whatsapp", "test-group@g.us"),
+            group,
+            twice,
+        ] {
+            assert!(save(&bad).is_err(), "{bad}");
+        }
+        assert_eq!(shown(), good, "a refused change saves nothing");
+        // The fleet settings an older server reads carry none of it, and a value nobody can read excuses nobody.
+        assert!(!Settings::saved(&db()).unwrap().unwrap().contains("internal_team"));
+        db().execute("UPDATE bot_state SET value='{' WHERE key='internal_team'", []).unwrap();
+        assert_eq!(Team::load(&db()).unwrap(), Team::default());
     }
 
     #[test]

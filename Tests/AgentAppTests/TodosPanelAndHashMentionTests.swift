@@ -31,6 +31,24 @@ import Testing
                 == [.forceStart, .markDone, .rename, .dismiss])
     }
 
+    @Test func waitingTodosOfferToContinueAndNeverToStart() {
+        for isGroupParent in [true, false] {
+            for blockedBy in [[], [2]] {
+                #expect(GroupedTodoAction.available(for: groupedTodo(status: "waiting", blockedBy: blockedBy), isGroupParent: isGroupParent)
+                        == [.continueNow, .markDone, .rename, .dismiss])
+            }
+        }
+    }
+
+    @Test func waitingTodosCanStillBeMentionedWithTheirReason() {
+        let todo = FleetBotTodo(id: 9, botID: "bot", botName: "Bot", title: "Send the offer", status: "waiting", source: "bot",
+                                waiting: FleetTodoWait(what: "the customer's reply", next: "2031-05-04"))
+        let mention = AppStore.makeTodoMention(todo, serverID: "s", includeBotName: false, isCurrentBot: true)
+        #expect(todo.isNotStarted)
+        #expect(mention.token == "#todo-9")
+        #expect(mention.subtitle == "Waiting · the customer's reply")
+    }
+
     private func groupedTodo(
         status: String = "queued", source: String = "user", parentID: Int? = nil, blockedBy: [Int] = []
     ) -> FleetBotTodo {

@@ -369,3 +369,8 @@
 "Page: %@" = "Сторінка: %@";
 "Payment form: %@" = "Платіжна форма: %@";
 "Fills the card once within 10 minutes, for one press of Pay." = "Заповнює картку один раз протягом 10 хвилин, для одного платежу.";
+"Unknown" = "Невідомо";
+"Waits for: %@" = "Очікує на: %@";
+"Next check: %@" = "Наступна перевірка: %@";
+"Continue now" = "Продовжити зараз";
+"Continue %@ now" = "Продовжити зараз: %@";

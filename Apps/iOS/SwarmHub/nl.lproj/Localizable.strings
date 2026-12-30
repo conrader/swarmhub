@@ -64,6 +64,8 @@
 "Subject" = "Onderwerp";
 "Body" = "Berichttekst";
 "Edit & Send" = "Bewerken en verzenden";
+"Save as draft in Gmail" = "Opslaan als concept in Gmail";
+"Saved in Gmail" = "Opgeslagen in Gmail";
 "Email Drafts" = "E-mailconcepten";
 "Channel Drafts" = "Kanaalconcepten";
 "Tool Approvals" = "Toolgoedkeuringen";

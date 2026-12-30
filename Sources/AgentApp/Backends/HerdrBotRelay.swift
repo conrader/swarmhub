@@ -125,6 +125,13 @@ enum HerdrBotRelay {
         "\(appLead)\nThis server has no main bot, so your request for a bot named \"\(ask.name)\" was not passed on. Tell the person: they can make one bot the main bot in its settings.\n\(noReply)"
     }
 
+    /// What came of the main bot's own proposal, for a server that does not tell it itself.
+    static func proposal(_ name: String, created id: String?, briefed: Bool, byPerson: Bool) -> String {
+        guard let id else { return "\(appLead)\nThe person dismissed your proposal for a bot named \"\(name)\". No bot was created. Do not propose it again unless they ask." }
+        let next = briefed ? "Its initial_brief was sent to it: do not send it again." : "It is ready for your brief: it has not been told what to do first."
+        return "\(appLead)\n\(byPerson ? "The person approved your proposal: the" : "The") bot \"\(name)\" now exists (id \(id)). \(next)"
+    }
+
     static let noReply = "This is information for you, not a new request: do not ask for this bot again."
 
     /// What the main bot's reply to a passed-on request asks the app to do, in order: bots to create (decided, or to

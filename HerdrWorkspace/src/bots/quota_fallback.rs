@@ -455,14 +455,20 @@ pub(super) fn template_changed(
     Ok(())
 }
 
-/// The providers out of quota now, and until when, by name.
-pub(crate) fn out_of_quota(db: &Connection, now: i64) -> rusqlite::Result<Vec<(String, i64)>> {
-    let mut out: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
-    let marked = db
+/// The providers whose agents reported a used-up quota, and until when, by name.
+pub(crate) fn marked_out(db: &Connection, now: i64) -> rusqlite::Result<Vec<(String, i64)>> {
+    let mut marked = db
         .prepare("SELECT substr(key,11),CAST(value AS INTEGER) FROM bot_state WHERE key LIKE 'quota\\_out:%' ESCAPE '\\'")?
         .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (provider, until) in marked.into_iter().chain(crate::ai_quota::exhausted(db, now)?) {
+    marked.retain(|(_, until)| *until > now);
+    Ok(marked)
+}
+
+/// The providers out of quota now, and until when, by name.
+pub(crate) fn out_of_quota(db: &Connection, now: i64) -> rusqlite::Result<Vec<(String, i64)>> {
+    let mut out: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for (provider, until) in marked_out(db, now)?.into_iter().chain(crate::ai_quota::exhausted(db, now)?) {
         if until > now {
             let slot = out.entry(provider).or_insert(until);
             *slot = (*slot).max(until);
@@ -474,6 +480,11 @@ pub(crate) fn out_of_quota(db: &Connection, now: i64) -> rusqlite::Result<Vec<(S
 /// Whether the provider of this template is out of quota in `out`.
 pub(crate) fn is_out(out: &[(String, i64)], template: &str) -> bool {
     quota_scope(template).is_some_and(|name| out.iter().any(|(out, _)| out == name))
+}
+
+/// Whether `scope` names the quota of this template as a whole.
+pub(crate) fn is_scope(scope: &str, template: &str) -> bool {
+    quota_scope(template) == Some(scope)
 }
 
 fn choose_target(
