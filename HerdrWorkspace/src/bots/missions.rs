@@ -1204,6 +1204,47 @@ fn transitioned_non_helper_todos_since(
     .query_row(params![bot_id, since_ms], |r| r.get(0))
 }
 
+const UNANSWERED_HELPERS_SQL: &str = "WITH candidates AS (
+             SELECT h.launch AS id
+             FROM journal p
+             JOIN helpers h ON h.parent_key = p.launch_key
+             WHERE p.agent = ?2
+               AND p.launch_key IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM bot_todos m
+                   WHERE m.helper_launch = h.launch
+                     AND m.status IN ('done', 'dismissed', 'failed', 'in_review')
+               )
+             UNION
+             SELECT j.id AS id
+             FROM journal j
+             JOIN helpers h ON h.launch = j.id
+             WHERE j.parent_bot_id = ?1
+               AND EXISTS (SELECT 1 FROM journal p WHERE p.launch_key = h.parent_key)
+               AND NOT EXISTS (
+                   SELECT 1 FROM bot_todos m
+                   WHERE m.helper_launch = j.id
+                     AND m.status IN ('done', 'dismissed', 'failed', 'in_review')
+               )
+         )
+         SELECT j.launch_key, j.state = 'pending'
+         FROM candidates c
+         JOIN journal j ON j.id = c.id
+         WHERE j.state != 'not_sent'
+           AND NOT EXISTS (
+               SELECT 1 FROM helper_replies r
+               WHERE r.reply_for = j.launch_key
+                 AND r.id > j.id
+                 AND r.boundary >= coalesce((
+                     SELECT max(s.id) FROM journal s
+                     WHERE s.core_id = j.core_id
+                       AND s.address = j.address
+                       AND s.created_ms = j.created_ms
+                       AND s.kind = 'task'
+                       AND s.state != 'not_sent'
+                 ), j.id)
+           )";
+
 /// The bot's helpers that were started and have not brought their result: launch key, and whether the launch is still
 /// being made. One whose terminal ended without a reply is among them.
 fn unanswered_helpers(
@@ -1211,33 +1252,11 @@ fn unanswered_helpers(
     bot_id: &str,
     agent_name: &str,
 ) -> rusqlite::Result<Vec<(Option<String>, bool)>> {
-    db.prepare_cached(
-        "SELECT j.launch_key, j.state = 'pending' FROM helpers h
-             JOIN journal j ON j.id = h.launch
-             JOIN journal p ON p.launch_key = h.parent_key
-             WHERE (p.agent = ?2 OR j.parent_bot_id = ?1)
-               AND j.state != 'not_sent'
-               AND NOT EXISTS (
-                   SELECT 1 FROM bot_todos m
-                   WHERE m.helper_launch = j.id
-                     AND m.status IN ('done', 'dismissed', 'failed', 'in_review')
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM helper_replies r
-                   WHERE r.reply_for = j.launch_key
-                     AND r.id > j.id
-                     AND r.boundary >= coalesce((
-                         SELECT max(s.id) FROM journal s
-                         WHERE s.core_id = j.core_id
-                           AND s.address = j.address
-                           AND s.created_ms = j.created_ms
-                           AND s.kind = 'task'
-                           AND s.state != 'not_sent'
-                     ), j.id)
-               )",
-    )?
-    .query_map(params![bot_id, agent_name], |r| Ok((r.get(0)?, r.get(1)?)))?
-    .collect()
+    // Keep both ownership predicates in separate indexed UNION branches (never a cross-table OR
+    // that forces SQLite into a full `SCAN journal` across the multi-GiB journal table).
+    db.prepare_cached(UNANSWERED_HELPERS_SQL)?
+        .query_map(params![bot_id, agent_name], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
 }
 
 fn has_active_helper_or_handoff(
@@ -1301,10 +1320,9 @@ fn stale_todos_for_bot(
 ) -> rusqlite::Result<StaleTodos> {
     let cutoff_24h = now.saturating_sub(STALE_TODO_MS);
     let cutoff_6h = now.saturating_sub(STALE_IN_PROGRESS_MS);
-    let active_work = has_active_helper_or_handoff(db, bot_id, agent_name)?;
-    let rows: Vec<(String, i64)> = db
+    let mut rows: Vec<(String, String, i64)> = db
         .prepare_cached(
-            "SELECT t.title, t.updated_ms
+            "SELECT t.title, t.status, t.updated_ms
              FROM bot_todos t
              WHERE t.bot = ?1
                AND t.source IN ('user', 'bot')
@@ -1314,19 +1332,28 @@ fn stale_todos_for_bot(
                )
                AND NOT (t.status = 'queued' AND EXISTS (SELECT 1 FROM bot_todo_waits w WHERE w.todo_id = t.id))
                AND (
-                   (t.status IN ('queued', 'in_progress') AND t.updated_ms < ?2)
-                   OR (?4 = 0 AND t.status = 'in_progress' AND t.updated_ms < ?3)
+                   (t.status = 'queued' AND t.updated_ms < ?2)
+                   OR (t.status = 'in_progress' AND t.updated_ms < ?3)
                )
              ORDER BY t.updated_ms ASC, t.id ASC",
         )?
-        .query_map(params![bot_id, cutoff_24h, cutoff_6h, i64::from(active_work)], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+        .query_map(params![bot_id, cutoff_24h, cutoff_6h], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<Result<_, _>>()?;
-    let oldest_age_hours = rows.first().map(|(_, updated_ms)| {
+    // Only check active helpers/handoffs when an `in_progress` todo sits in the 6h..24h window
+    // where active work suppresses staleness.
+    if rows
+        .iter()
+        .any(|(_, status, updated_ms)| status == "in_progress" && *updated_ms >= cutoff_24h)
+        && has_active_helper_or_handoff(db, bot_id, agent_name)?
+    {
+        rows.retain(|(_, status, updated_ms)| status != "in_progress" || *updated_ms < cutoff_24h);
+    }
+    let oldest_age_hours = rows.first().map(|(_, _, updated_ms)| {
         ((now - *updated_ms).max(0) as f64 / 3_600_000.0 * 10.0).round() / 10.0
     });
-    let top_title = rows.first().map(|(title, _)| plans::one_line(title, 60));
+    let top_title = rows.first().map(|(title, _, _)| plans::one_line(title, 60));
     Ok(StaleTodos {
         count: rows.len(),
         oldest_age_hours,
@@ -7452,5 +7479,136 @@ mod tests {
         })
         .unwrap();
         assert_eq!(f.mission("Worker").last_cycle_value, Some(CycleValue::Productive));
+    }
+
+    #[test]
+    fn unanswered_helpers_query_plan_never_scans_journal_or_helpers() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let db = f.history.db().unwrap();
+        let plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {UNANSWERED_HELPERS_SQL}"))
+            .unwrap()
+            .query_map(params!["bot-1", "Worker"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!plan.is_empty());
+        for step in &plan {
+            for forbidden in ["SCAN j", "SCAN p", "SCAN h", "SCAN journal", "SCAN helpers"] {
+                assert!(
+                    !step.starts_with(forbidden),
+                    "unanswered_helpers must stay index-backed, got `{step}` in plan: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unanswered_helpers_matches_agent_and_parent_bot_deduplicated() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let worker = f.bot("Worker");
+        let db = f.history.db().unwrap();
+
+        // Parent launch owned by Worker agent.
+        db.execute(
+            "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms, launch_key)
+             VALUES (100, 'c', 'a', 1, ?1, 'task', 'sent', 'parent', 1000, 'parent-k1')",
+            params![worker.agent_name],
+        )
+        .unwrap();
+        // Another parent launch with a different agent (so match relies on parent_bot_id).
+        db.execute(
+            "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms, launch_key)
+             VALUES (101, 'c', 'a', 2, 'OldName', 'task', 'sent', 'parent2', 1001, 'parent-k2')",
+            [],
+        )
+        .unwrap();
+
+        // Helper 200 matches BOTH p.agent and j.parent_bot_id -> must be deduplicated to 1 row.
+        db.execute(
+            "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms, launch_key, parent_bot_id)
+             VALUES (200, 'c', 'h1', 10, 'h1', 'task', 'pending', 'work', 1010, 'hk-both', ?1)",
+            params![worker.id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch, parent_key, name, difficulty, template, model) VALUES (200, 'parent-k1', 'h1', 'medium', 't', 'm')",
+            [],
+        )
+        .unwrap();
+
+        // Helper 201 matches only via parent_bot_id.
+        db.execute(
+            "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms, launch_key, parent_bot_id)
+             VALUES (201, 'c', 'h2', 11, 'h2', 'task', 'sent', 'work', 1011, 'hk-botid', ?1)",
+            params![worker.id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch, parent_key, name, difficulty, template, model) VALUES (201, 'parent-k2', 'h2', 'medium', 't', 'm')",
+            [],
+        )
+        .unwrap();
+
+        // Helper 202 has state = 'not_sent' -> excluded.
+        db.execute(
+            "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms, launch_key, parent_bot_id)
+             VALUES (202, 'c', 'h3', 12, 'h3', 'task', 'not_sent', 'work', 1012, 'hk-notsent', ?1)",
+            params![worker.id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch, parent_key, name, difficulty, template, model) VALUES (202, 'parent-k1', 'h3', 'medium', 't', 'm')",
+            [],
+        )
+        .unwrap();
+
+        // Helper 203 has terminal bot_todos row -> excluded.
+        db.execute(
+            "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms, launch_key, parent_bot_id)
+             VALUES (203, 'c', 'h4', 13, 'h4', 'task', 'sent', 'work', 1013, 'hk-done', ?1)",
+            params![worker.id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch, parent_key, name, difficulty, template, model) VALUES (203, 'parent-k1', 'h4', 'medium', 't', 'm')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_todos (bot, title, status, source, created_ms, updated_ms, helper_launch)
+             VALUES (?1, 'done helper', 'done', 'helper', 1013, 1014, 203)",
+            params![worker.id],
+        )
+        .unwrap();
+
+        // Helper 204 has a reply -> excluded.
+        db.execute(
+            "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms, launch_key, parent_bot_id)
+             VALUES (204, 'c', 'h5', 14, 'h5', 'task', 'sent', 'work', 1014, 'hk-replied', ?1)",
+            params![worker.id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch, parent_key, name, difficulty, template, model) VALUES (204, 'parent-k1', 'h5', 'medium', 't', 'm')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO journal (id, core_id, address, created_ms, agent, kind, state, text, at_ms, reply_for)
+             VALUES (205, 'c', 'h5', 14, 'h5', 'reply', 'sent', 'answer', 1015, 'hk-replied')",
+            [],
+        )
+        .unwrap();
+
+        let mut got = unanswered_helpers(&db, &worker.id, &worker.agent_name).unwrap();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                (Some("hk-both".to_owned()), true),
+                (Some("hk-botid".to_owned()), false),
+            ]
+        );
     }
 }

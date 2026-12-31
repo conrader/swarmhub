@@ -44,15 +44,38 @@ fn unavailable() -> Response {
     refused(StatusCode::INTERNAL_SERVER_ERROR, super::STORAGE)
 }
 
+async fn load_matrix_response(
+    history: crate::history::History,
+    templates: Vec<crate::core::Template>,
+    now_ms: i64,
+) -> Option<Value> {
+    tokio::task::spawn_blocking(move || {
+        let catalog = crate::runtimes::Catalog::load(history.file());
+        let installed = super::matrix::Installed {
+            templates: &templates,
+            catalog: &catalog,
+            discovered: None,
+            tool_review: false,
+        };
+        history.read_snapshot(|db| {
+            let (matrix, problem) = super::Matrix::load(db);
+            let now = matrix.overview(db, installed, now_ms);
+            let past = super::Matrix::past(db);
+            Ok(json!({"matrix": matrix, "problem": problem, "now": now, "past": past}))
+        })
+    })
+    .await
+    .ok()?
+    .ok()
+}
+
 /// The matrix, what is wrong with the saved one, what each kind starts on now, and earlier versions for undo.
 async fn show_matrix(State(w): State<Workspace>) -> Response {
     let templates = w.templates().await.unwrap_or_default();
-    let catalog = crate::runtimes::Catalog::load(w.history.file());
-    let installed = super::matrix::Installed { templates: &templates, catalog: &catalog, discovered: None, tool_review: false };
-    let Ok(db) = w.history.db() else { return unavailable() };
-    let (matrix, problem) = super::Matrix::load(&db);
-    let now = matrix.overview(&db, installed, crate::history::now());
-    Json(json!({"matrix": matrix, "problem": problem, "now": now, "past": super::Matrix::past(&db)})).into_response()
+    match load_matrix_response(w.history.clone(), templates, crate::history::now()).await {
+        Some(body) => Json(body).into_response(),
+        None => unavailable(),
+    }
 }
 
 /// Saves a whole matrix over the revision it names. To undo, send an earlier version with the current `rev`.
@@ -83,10 +106,16 @@ struct Days {
 }
 
 async fn route_report(State(w): State<Workspace>, axum::extract::Query(asked): axum::extract::Query<Days>) -> Response {
-    let Ok(db) = w.history.db() else { return unavailable() };
-    match super::routes::report(&db, asked.days.unwrap_or(14).clamp(1, 366), crate::history::now()) {
-        Ok(report) => Json(report).into_response(),
-        Err(_) => unavailable(),
+    let history = w.history.clone();
+    let days = asked.days.unwrap_or(14).clamp(1, 366);
+    let now_ms = crate::history::now();
+    let loaded = tokio::task::spawn_blocking(move || {
+        history.read_snapshot(|db| super::routes::report(db, days, now_ms))
+    })
+    .await;
+    match loaded {
+        Ok(Ok(report)) => Json(report).into_response(),
+        _ => unavailable(),
     }
 }
 
@@ -288,5 +317,25 @@ mod tests {
             shown_json["policy"]["review"],
             json!({"template": "swarmhub-antigravity", "model": "gemini-4-neon-medium"})
         );
+    }
+
+    #[tokio::test]
+    async fn show_matrix_does_not_block_on_writer_lock() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = crate::history::History::open_at(&scratch.path().join("workspace.sqlite3")).unwrap();
+        let writer_guard = history.db().unwrap();
+        writer_guard.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            load_matrix_response(history.clone(), Vec::new(), 1_700_000_000_000),
+        )
+        .await
+        .expect("/api/helper-capabilities must not block on writer lock")
+        .expect("matrix snapshot should succeed");
+        assert!(body.get("matrix").is_some());
+        assert!(body.get("now").is_some());
+
+        writer_guard.execute_batch("ROLLBACK;").unwrap();
     }
 }

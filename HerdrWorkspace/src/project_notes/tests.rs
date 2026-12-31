@@ -4983,3 +4983,21 @@ async fn cross_project_telemetry_batches_in_single_tx_and_bounded_under_writer_l
         writer_guard.execute_batch("ROLLBACK;").unwrap();
     }
 }
+
+#[tokio::test]
+async fn note_projects_list_does_not_block_on_writer_lock() {
+    let p = Notes::new();
+    let writer_guard = p.history.db().unwrap();
+    writer_guard.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let items = tokio::time::timeout(
+        Duration::from_secs(3),
+        web::load_project_list(&p.history),
+    )
+    .await
+    .expect("/api/library/note-projects must not block on writer lock")
+    .unwrap();
+    assert!(!items.is_empty(), "expected at least the test project");
+
+    writer_guard.execute_batch("ROLLBACK;").unwrap();
+}

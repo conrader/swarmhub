@@ -64,21 +64,28 @@ pub(crate) fn routes() -> Router<Workspace> {
         )
 }
 
-async fn project_list(State(w): State<Workspace>) -> Result<Json<Value>, ApiError> {
-    let db = w.history.db()?;
-    let items = db
-        .prepare("SELECT id,name,auto_approve_trusted_bots FROM projects ORDER BY name,id")
-        .map_err(StoreError::from)?
-        .query_map([], |r| {
-            Ok(json!({
-                "id": r.get::<_, i64>(0)?,
-                "name": r.get::<_, String>(1)?,
-                "auto_approve_trusted_bots": r.get::<_, i64>(2)? != 0,
-            }))
+pub(super) async fn load_project_list(history: &crate::history::History) -> Result<Vec<Value>, StoreError> {
+    let history = history.clone();
+    tokio::task::spawn_blocking(move || {
+        history.read_snapshot(|db| {
+            db.prepare_cached("SELECT id,name,auto_approve_trusted_bots FROM projects ORDER BY name,id")?
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "auto_approve_trusted_bots": r.get::<_, i64>(2)? != 0,
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()
         })
-        .map_err(StoreError::from)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(StoreError::from)?;
+    })
+    .await
+    .map_err(|_| StoreError)?
+    .map_err(StoreError::from)
+}
+
+async fn project_list(State(w): State<Workspace>) -> Result<Json<Value>, ApiError> {
+    let items = load_project_list(&w.history).await?;
     Ok(Json(json!(items)))
 }
 
@@ -90,14 +97,24 @@ fn in_project(
     write: bool,
     run: impl FnOnce(&Connection) -> Result<Value, ApiError>,
 ) -> Result<Json<Value>, ApiError> {
+    if !write {
+        let mut db = w.history.reader().map_err(StoreError::from)?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+            .map_err(StoreError::from)?;
+        if projects::one(&tx, project)
+            .map_err(StoreError::from)?
+            .is_none()
+        {
+            return Err(ApiError::NotFound);
+        }
+        let result = run(&tx)?;
+        tx.commit().map_err(StoreError::from)?;
+        return Ok(Json(result));
+    }
     let mut db = w.history.db()?;
-    let behavior = if write {
-        rusqlite::TransactionBehavior::Immediate
-    } else {
-        rusqlite::TransactionBehavior::Deferred
-    };
     let tx = db
-        .transaction_with_behavior(behavior)
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(StoreError::from)?;
     if projects::one(&tx, project)
         .map_err(StoreError::from)?
@@ -988,7 +1005,7 @@ async fn reindex(
             .map_err(|_| Failure::Input("Invalid reindex parameters."))?
     };
     {
-        let db = w.history.db()?;
+        let db = w.history.reader().map_err(StoreError::from)?;
         if projects::one(&db, project)
             .map_err(StoreError::from)?
             .is_none()
