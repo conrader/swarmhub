@@ -1084,6 +1084,22 @@ pub(crate) fn grant_post_busy_grace(ctx: &Ctx<'_>, message_id: i64) -> rusqlite:
     Ok(true)
 }
 
+const GRANT_POST_BUSY_GRACE_LAUNCH_SQL: &str =
+    "SELECT m.id FROM bot_messages m
+     CROSS JOIN bot_state s ON s.key = 'busy_queued_msg:' || m.id
+     CROSS JOIN bot_outbox o ON o.message = m.id AND o.cause = 'message' AND o.state = 'typed'
+     CROSS JOIN journal t ON t.id = o.task
+     CROSS JOIN journal l ON l.launch_key = ?2
+     WHERE m.receiver = ?1 AND m.kind IN ('ask','handoff') AND m.state = 'open'
+       AND t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms
+     ORDER BY m.id";
+
+const GRANT_POST_BUSY_GRACE_ALL_SQL: &str =
+    "SELECT m.id FROM bot_messages m
+     CROSS JOIN bot_state s ON s.key = 'busy_queued_msg:' || m.id
+     WHERE m.receiver = ?1 AND m.kind IN ('ask','handoff') AND m.state = 'open'
+     ORDER BY m.id";
+
 /// Grants post-busy grace for every open ask/handoff queued into `bot`'s terminal while `bot` was
 /// working on a prior turn, once `bot` transitions to idle (`Turn::Ready`).
 pub(crate) fn grant_post_busy_grace_for_bot(
@@ -1093,26 +1109,12 @@ pub(crate) fn grant_post_busy_grace_for_bot(
 ) -> rusqlite::Result<usize> {
     let ids: Vec<i64> = if let Some(key) = launch_key {
         ctx.db
-            .prepare_cached(
-                "SELECT m.id FROM bot_messages m
-                 JOIN bot_state s ON s.key = 'busy_queued_msg:' || m.id
-                 JOIN bot_outbox o ON o.message = m.id AND o.cause = 'message' AND o.state = 'typed'
-                 JOIN journal t ON t.id = o.task
-                 JOIN journal l ON l.launch_key = ?2
-                 WHERE m.receiver = ?1 AND m.kind IN ('ask','handoff') AND m.state = 'open'
-                   AND t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms
-                 ORDER BY m.id",
-            )?
+            .prepare_cached(GRANT_POST_BUSY_GRACE_LAUNCH_SQL)?
             .query_map(params![bot, key], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         ctx.db
-            .prepare_cached(
-                "SELECT m.id FROM bot_messages m
-                 JOIN bot_state s ON s.key = 'busy_queued_msg:' || m.id
-                 WHERE m.receiver = ?1 AND m.kind IN ('ask','handoff') AND m.state = 'open'
-                 ORDER BY m.id",
-            )?
+            .prepare_cached(GRANT_POST_BUSY_GRACE_ALL_SQL)?
             .query_map([bot], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
@@ -2268,17 +2270,8 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         ctx.db.execute("UPDATE bot_outbox SET state='pending' WHERE id=?1", [id])?;
         untyped(ctx, *id, HELD_EXPIRED)?;
     }
-    ctx.db.execute(
-        "DELETE FROM bot_state WHERE key LIKE 'riding:%' AND (CAST(value AS INTEGER)<=?1-3600000
-           OR NOT EXISTS (SELECT 1 FROM bot_outbox WHERE id=CAST(substr(bot_state.key,8) AS INTEGER)
-                          AND state='deferred'))",
-        [ctx.now],
-    )?;
-    ctx.db.execute(
-        "DELETE FROM bot_state WHERE key LIKE 'held_outcome:%' AND NOT EXISTS (SELECT 1 FROM bot_outbox
-         WHERE id=CAST(substr(bot_state.key,14) AS INTEGER) AND state IN ('pending','typing','deferred'))",
-        [],
-    )?;
+    ctx.db.execute(CLEANUP_RIDING_STATE_SQL, [ctx.now])?;
+    ctx.db.execute(CLEANUP_HELD_OUTCOME_STATE_SQL, [])?;
     ctx.db.execute(
         "DELETE FROM bot_state WHERE (key GLOB 'dispatch_until:*' OR key GLOB 'retry_task:*'
              OR key GLOB 'retry_count:*' OR key GLOB 'delivery_warned:*') AND NOT EXISTS (
@@ -2294,6 +2287,15 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     )?;
     Ok(jobs + uncertain + expired_late + spent.len() + sleeping_dropped)
 }
+
+const CLEANUP_RIDING_STATE_SQL: &str =
+    "DELETE FROM bot_state WHERE key GLOB 'riding:*' AND (CAST(value AS INTEGER)<=?1-3600000
+       OR NOT EXISTS (SELECT 1 FROM bot_outbox WHERE id=CAST(substr(bot_state.key,8) AS INTEGER)
+                      AND state='deferred'))";
+
+const CLEANUP_HELD_OUTCOME_STATE_SQL: &str =
+    "DELETE FROM bot_state WHERE key GLOB 'held_outcome:*' AND NOT EXISTS (SELECT 1 FROM bot_outbox
+     WHERE id=CAST(substr(bot_state.key,14) AS INTEGER) AND state IN ('pending','typing','deferred'))";
 
 /// Minimum positive grace window enforced after wake so an outbox row never expires with "0 seconds after wake".
 pub(crate) const MIN_WAKE_GRACE_MS: i64 = 120 * 1_000;
@@ -4599,6 +4601,64 @@ mod tests {
         assert!(by_id || by_state, "{steps:?}");
         assert!(steps.iter().any(|s| s.contains("bot_outbox_uncertain")), "{steps:?}");
         assert!(!steps.iter().any(|s| s.starts_with("SCAN o ") || s.starts_with("SCAN bot_outbox ")), "{steps:?}");
+    }
+
+    #[test]
+    fn post_busy_grace_and_state_cleanup_use_indexed_plans() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = history.db().unwrap();
+
+        let launch_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {GRANT_POST_BUSY_GRACE_LAUNCH_SQL}"))
+            .unwrap()
+            .query_map(params!["bot-id", "launch-key"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            launch_steps
+                .first()
+                .is_some_and(|s| s.contains("bot_messages_open_by_receiver")),
+            "grant_post_busy_grace_for_bot must drive from bot_messages_open_by_receiver: {launch_steps:?}"
+        );
+
+        let all_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {GRANT_POST_BUSY_GRACE_ALL_SQL}"))
+            .unwrap()
+            .query_map(["bot-id"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            all_steps
+                .first()
+                .is_some_and(|s| s.contains("bot_messages_open_by_receiver")),
+            "grant_post_busy_grace_for_bot (no launch) must drive from bot_messages_open_by_receiver: {all_steps:?}"
+        );
+
+        let riding_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {CLEANUP_RIDING_STATE_SQL}"))
+            .unwrap()
+            .query_map([1_000_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            riding_steps.iter().any(|s| s.contains("SEARCH bot_state USING PRIMARY KEY")),
+            "riding cleanup must range-scan bot_state PK via GLOB: {riding_steps:?}"
+        );
+
+        let held_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {CLEANUP_HELD_OUTCOME_STATE_SQL}"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            held_steps.iter().any(|s| s.contains("SEARCH bot_state USING PRIMARY KEY")),
+            "held_outcome cleanup must range-scan bot_state PK via GLOB: {held_steps:?}"
+        );
     }
 
     fn count(history: &History, sql: &str) -> i64 {

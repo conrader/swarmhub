@@ -25,7 +25,7 @@ const BOOT_WAITING_MAX_ITEMS: usize = 3;
 pub(crate) const STEER_SETTLE_GRACE_MS: i64 = 3 * 1_000;
 pub(crate) const HELPER_FOLLOWUP_RETRY_DEADLINE_MS: i64 = 30 * 60 * 1_000;
 /// A message typed into a session that ended is given to the next session only this long.
-const LOST_STEER_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
+pub(super) const LOST_STEER_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
 
 const PERSON_TITLE_MAX_CHARS: usize = 180;
 const ASK_TITLE_MAX_CHARS: usize = 180;

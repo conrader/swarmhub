@@ -1553,6 +1553,24 @@ fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Resu
 const HANDOFF_BUSY_CAP_MS: i64 = rules::BUSY_WORKING_CAP_MS;
 const ASK_BUSY_CAP_MS: i64 = rules::BUSY_WORKING_CAP_MS;
 
+const OBSERVE_HANDOFF_BUSY_DELETE_SQL: &str =
+    "DELETE FROM bot_handoff_busy WHERE message IN
+     (SELECT id FROM bot_messages WHERE receiver=?1 AND state='open')";
+
+const OBSERVE_HANDOFF_BUSY_INSERT_SQL: &str =
+    "INSERT INTO bot_handoff_busy(message,until_ms)
+     SELECT m.id,min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE max(m.deadline_ms,m.delivered_ms+?5) END,?3+10000)
+     FROM bot_messages m
+     CROSS JOIN bot_outbox o ON o.message=m.id AND o.cause='message' AND o.state='typed'
+     CROSS JOIN journal t ON t.id=o.task
+     CROSS JOIN journal l ON l.launch_key=?2
+     WHERE m.receiver=?1 AND m.kind IN ('handoff','ask') AND m.state='open'
+       AND m.delivered_ms<=?3 AND m.deadline_ms IS NOT NULL
+       AND t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
+       AND min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE max(m.deadline_ms,m.delivered_ms+?5) END,?3+10000)>m.deadline_ms
+       AND EXISTS (SELECT 1 FROM bots WHERE id=?1 AND NOT sleeping)
+     ON CONFLICT(message) DO UPDATE SET until_ms=excluded.until_ms";
+
 /// Refresh a short lease on delivered open hand-offs and asks while their launch is actively
 /// working (up to the 60m hard ceiling). When a bot finishes a prior turn (`Turn::Ready`) during
 /// which an ask/handoff was queued into its working terminal, grant a fresh grace window so the
@@ -1566,25 +1584,12 @@ pub(super) fn observe_handoff_turn(
     if turn == Turn::Ready {
         let _ = rules::grant_post_busy_grace_for_bot(ctx, bot, launch)?;
     }
-    ctx.db.execute(
-        "DELETE FROM bot_handoff_busy WHERE message IN
-        (SELECT id FROM bot_messages WHERE receiver=?1 AND state='open')",
-        [bot],
-    )?;
+    ctx.db.execute(OBSERVE_HANDOFF_BUSY_DELETE_SQL, [bot])?;
     if turn == Turn::Working
         && let Some(key) = launch
     {
         ctx.db.execute(
-            "INSERT INTO bot_handoff_busy(message,until_ms)
-             SELECT m.id,min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE max(m.deadline_ms,m.delivered_ms+?5) END,?3+10000)
-             FROM bot_messages m JOIN bot_outbox o ON o.message=m.id AND o.cause='message' AND o.state='typed'
-             JOIN journal t ON t.id=o.task JOIN journal l ON l.launch_key=?2
-             WHERE m.receiver=?1 AND m.kind IN ('handoff','ask') AND m.state='open'
-               AND m.delivered_ms<=?3 AND m.deadline_ms IS NOT NULL
-               AND t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
-               AND min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE max(m.deadline_ms,m.delivered_ms+?5) END,?3+10000)>m.deadline_ms
-               AND EXISTS (SELECT 1 FROM bots WHERE id=?1 AND NOT sleeping)
-             ON CONFLICT(message) DO UPDATE SET until_ms=excluded.until_ms",
+            OBSERVE_HANDOFF_BUSY_INSERT_SQL,
             params![bot, key, ctx.now, ASK_BUSY_CAP_MS, HANDOFF_BUSY_CAP_MS],
         )?;
     }
@@ -1626,20 +1631,36 @@ pub(crate) fn unanswered_rider(
 }
 
 pub(crate) const NUDGE_TURN: &str =
-    "SELECT t.id, t.task_origin
-                     FROM journal l
-                     JOIN journal t
-                       ON t.id = l.id
-                       OR (t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms)
-                     WHERE l.launch_key = ?1
-                       AND +t.kind = 'task'
-                       AND t.state IN ('sent', 'unconfirmed')
-                       AND t.detail IS NOT 'fast_desk_direct'
-                       AND t.detail IS NOT 'fast_desk_action'
-                       AND t.detail IS NOT 'quota_choice'
-                       AND t.detail IS NOT 'trigger_steer'
-                       AND NOT EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = t.id AND w.first_task_ms IS NULL)
-                     ORDER BY t.id DESC LIMIT 1";
+    "SELECT id, task_origin FROM (
+         SELECT t.id, t.task_origin
+         FROM journal l
+         JOIN journal t ON t.id = l.id
+         WHERE l.launch_key = ?1
+           AND +t.kind = 'task'
+           AND t.state IN ('sent', 'unconfirmed')
+           AND t.detail IS NOT 'fast_desk_direct'
+           AND t.detail IS NOT 'fast_desk_action'
+           AND t.detail IS NOT 'quota_choice'
+           AND t.detail IS NOT 'trigger_steer'
+           AND NOT EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = t.id AND w.first_task_ms IS NULL)
+         UNION ALL
+         SELECT id, task_origin FROM (
+             SELECT t.id, t.task_origin
+             FROM journal l
+             CROSS JOIN journal t
+               ON t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms
+             WHERE l.launch_key = ?1
+               AND +t.kind = 'task'
+               AND t.state IN ('sent', 'unconfirmed')
+               AND t.detail IS NOT 'fast_desk_direct'
+               AND t.detail IS NOT 'fast_desk_action'
+               AND t.detail IS NOT 'quota_choice'
+               AND t.detail IS NOT 'trigger_steer'
+               AND NOT EXISTS (SELECT 1 FROM warm_launches w WHERE w.launch = t.id AND w.first_task_ms IS NULL)
+             ORDER BY t.id DESC LIMIT 1
+         )
+     )
+     ORDER BY id DESC LIMIT 1";
 
 /// When a bot finishes a helper wakeup (`session_active_task.is_user = 0` and the wakeup reply has
 /// `reply_to_id IS NULL`) and becomes `Turn::Ready` while an older unanswered user question exists,
@@ -1904,6 +1925,34 @@ fn on_turn_ready(
     Ok(requeued > 0 || nudged)
 }
 
+const OBSERVE_TARGETS_SQL: &str =
+    "SELECT DISTINCT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot
+     WHERE o.state='pending' AND NOT b.sleeping AND ((o.cause='outcome' AND o.message IS NULL)
+       OR EXISTS (SELECT 1 FROM bot_outbox_busy WHERE outbox=o.id))
+       AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id AND d.state='acknowledged')
+     UNION SELECT receiver FROM bot_messages WHERE kind IN ('handoff','ask') AND state='open' AND delivered_ms IS NOT NULL
+     UNION SELECT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot JOIN bot_state s ON s.key='held_outcome:'||o.id
+     WHERE o.state='deferred' AND NOT b.sleeping
+     UNION SELECT p.bot FROM person_pending p WHERE p.state='pending' AND p.bot IS NOT NULL
+     UNION SELECT ts.bot FROM task_status ts
+     CROSS JOIN bots b ON b.id=ts.bot
+     CROSS JOIN journal j ON j.id=ts.task
+     WHERE ts.state='steer_accepted' AND NOT b.sleeping AND b.removed_ms IS NULL
+       AND j.kind='task' AND j.detail='steer' AND j.state IN ('sent','start_not_observed')
+       AND NOT EXISTS (SELECT 1 FROM bot_state s WHERE s.key='steer_redelivered:'||ts.task)
+       AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.task=ts.task)
+       AND NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id=ts.task)
+       AND NOT EXISTS (SELECT 1 FROM task_reply_receipts tr WHERE tr.task=ts.task)
+       AND (
+           j.at_ms > ?1
+           OR b.noted_launch IS NULL
+           OR EXISTS (
+               SELECT 1 FROM journal l
+               WHERE l.launch_key = b.noted_launch
+                 AND l.core_id = j.core_id AND l.address = j.address AND l.created_ms = j.created_ms
+           )
+       )";
+
 /// Follow terminals holding queued outcomes and check-ins, or delivered handoffs and asks. Core
 /// signals a change on subscription too, closing the gap between the status read and subscribing.
 /// The clock also polls for older Cores and lost connections. No database lock is held across a
@@ -1911,19 +1960,9 @@ fn on_turn_ready(
 pub(crate) async fn observe_turns(
     w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
 ) -> Result<(), crate::StoreError> {
-    let mut targets: Vec<String> = w.history.reader()?.prepare_cached(
-        "SELECT DISTINCT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot
-         WHERE o.state='pending' AND NOT b.sleeping AND ((o.cause='outcome' AND o.message IS NULL)
-           OR EXISTS (SELECT 1 FROM bot_outbox_busy WHERE outbox=o.id))
-           AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id AND d.state='acknowledged')
-         UNION SELECT receiver FROM bot_messages WHERE kind IN ('handoff','ask') AND state='open' AND delivered_ms IS NOT NULL
-         UNION SELECT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot JOIN bot_state s ON s.key='held_outcome:'||o.id
-         WHERE o.state='deferred' AND NOT b.sleeping
-         UNION SELECT p.bot FROM person_pending p WHERE p.state='pending' AND p.bot IS NOT NULL
-         UNION SELECT ts.bot FROM task_status ts JOIN bots b ON b.id=ts.bot
-         WHERE ts.state='steer_accepted' AND NOT b.sleeping AND b.removed_ms IS NULL
-           AND NOT EXISTS (SELECT 1 FROM bot_state s WHERE s.key='steer_redelivered:'||ts.task)",
-    )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let steer_cutoff = now().saturating_sub(super::todo_autotrack::LOST_STEER_MAX_AGE_MS);
+    let mut targets: Vec<String> = w.history.reader()?.prepare_cached(OBSERVE_TARGETS_SQL)?
+        .query_map([steer_cutoff], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     let checkins: BTreeSet<String> = w.history.reader()?.prepare_cached(
         "SELECT DISTINCT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot
          WHERE o.state='pending' AND o.cause='checkin' AND NOT b.sleeping",
@@ -8044,6 +8083,143 @@ pub(crate) mod tests {
             !steps.iter().any(|s| s.contains("MULTI-INDEX OR")),
             "recover_outbox check-in query must not use MULTI-INDEX OR: {steps:?}"
         );
+    }
+
+    #[test]
+    fn desk_hot_write_queries_use_indexed_plans_without_session_or_message_scans() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = history.db().unwrap();
+
+        // NUDGE_TURN must reverse-scan by_session with LIMIT 1 instead of MULTI-INDEX OR.
+        let nudge_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {NUDGE_TURN}"))
+            .unwrap()
+            .query_map(["launch-key"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            !nudge_steps.iter().any(|s| s.contains("MULTI-INDEX OR")),
+            "NUDGE_TURN must not use MULTI-INDEX OR: {nudge_steps:?}"
+        );
+        assert!(
+            nudge_steps.iter().any(|s| s.contains("by_session")),
+            "NUDGE_TURN must use by_session index: {nudge_steps:?}"
+        );
+
+        // observe_handoff_turn DELETE and INSERT must drive via bot_messages_open_by_receiver.
+        let del_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {OBSERVE_HANDOFF_BUSY_DELETE_SQL}"))
+            .unwrap()
+            .query_map(["bot-id"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            del_steps.iter().any(|s| s.contains("bot_messages_open_by_receiver")),
+            "observe_handoff_turn DELETE must use bot_messages_open_by_receiver: {del_steps:?}"
+        );
+
+        let ins_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {OBSERVE_HANDOFF_BUSY_INSERT_SQL}"))
+            .unwrap()
+            .query_map(params!["bot-id", "launch-key", 1_000_i64, 1_000_i64, 1_000_i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            ins_steps
+                .first()
+                .is_some_and(|s| s.contains("bot_messages_open_by_receiver")),
+            "observe_handoff_turn INSERT must drive from bot_messages_open_by_receiver: {ins_steps:?}"
+        );
+    }
+
+    #[test]
+    fn observe_targets_skips_stale_ended_session_steers_and_keeps_active_ones() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Backlot"]);
+        let jarvis = testing::bot(&history, "Jarvis");
+        let backlot = testing::bot(&history, "Backlot");
+        let current_key = testing::session(&history, "Jarvis", "t-cur");
+        let old_key = testing::session(&history, "Backlot", "t-old");
+        let new_key = testing::session(&history, "Backlot", "t-new");
+        super::super::noted(&history, &jarvis.id, &current_key).unwrap();
+        super::super::noted(&history, &backlot.id, &new_key).unwrap();
+
+        let db = history.db().unwrap();
+        let now_ms = 10_000_000_000_i64;
+        let cutoff = now_ms - super::super::todo_autotrack::LOST_STEER_MAX_AGE_MS;
+        let (c_core, c_addr, c_created): (String, String, i64) = db
+            .query_row(
+                "SELECT core_id, address, created_ms FROM journal WHERE launch_key=?1",
+                [&current_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let (o_core, o_addr, o_created): (String, String, i64) = db
+            .query_row(
+                "SELECT core_id, address, created_ms FROM journal WHERE launch_key=?1",
+                [&old_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        // Backlot has a 5-day-old steer on an ended session -> must NOT be selected.
+        db.execute(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,detail,text,at_ms)
+             VALUES (501,?1,?2,?3,?4,'task','sent','steer','old steer',?5)",
+            params![o_core, o_addr, o_created, backlot.agent_name, cutoff - 10_000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO task_status(task,bot,state,updated_ms) VALUES (501,?1,'steer_accepted',?2)",
+            params![backlot.id, cutoff - 10_000],
+        )
+        .unwrap();
+        // Jarvis has a steer on its current noted_launch session -> MUST be selected even if old.
+        db.execute(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,detail,text,at_ms)
+             VALUES (502,?1,?2,?3,?4,'task','sent','steer','current session steer',?5)",
+            params![c_core, c_addr, c_created, jarvis.agent_name, cutoff - 10_000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO task_status(task,bot,state,updated_ms) VALUES (502,?1,'steer_accepted',?2)",
+            params![jarvis.id, cutoff - 10_000],
+        )
+        .unwrap();
+
+        let targets: Vec<String> = db
+            .prepare(OBSERVE_TARGETS_SQL)
+            .unwrap()
+            .query_map([cutoff], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(targets.contains(&jarvis.id), "current-session steer must stay observed: {targets:?}");
+        assert!(!targets.contains(&backlot.id), "stale ended-session steer must be skipped: {targets:?}");
+
+        // A recent (<24h) ended-session steer for Backlot MUST still be selected.
+        db.execute(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,detail,text,at_ms)
+             VALUES (503,?1,?2,?3,?4,'task','sent','steer','recent ended steer',?5)",
+            params![o_core, o_addr, o_created, backlot.agent_name, cutoff + 10_000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO task_status(task,bot,state,updated_ms) VALUES (503,?1,'steer_accepted',?2)",
+            params![backlot.id, cutoff + 10_000],
+        )
+        .unwrap();
+        let targets2: Vec<String> = db
+            .prepare(OBSERVE_TARGETS_SQL)
+            .unwrap()
+            .query_map([cutoff], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(targets2.contains(&backlot.id), "recent ended-session steer must be observed: {targets2:?}");
     }
 
     #[test]

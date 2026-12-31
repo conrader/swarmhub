@@ -2861,17 +2861,18 @@ pub(crate) fn sweep_stale_helper_in_review(
 /// - one that another cleanup batch tracks, because its saved old values belong to that batch's undo.
 ///
 /// Unlike the `in_review` sweep this also takes Todos from before `bot_todo_sweep_start`: they have no result to lose.
+const SWEEP_FAILED_HELPERS_SQL: &str =
+    "SELECT t.id, t.bot, t.helper_launch, t.detail, t.updated_ms, t.completed_ms, t.parent_id
+     FROM bot_todos t
+     WHERE t.source = 'helper' AND t.status = 'failed' AND t.updated_ms <= ?1
+       AND NOT EXISTS (SELECT 1 FROM bot_todo_status_cleanups c WHERE c.todo_id = t.id)
+       AND NOT EXISTS (SELECT 1 FROM bot_todo_deps d JOIN bot_todos w ON w.id = d.todo_id
+                       WHERE d.depends_on_id = t.id AND w.status NOT IN ('done', 'dismissed'))
+     ORDER BY t.id";
+
 fn sweep_failed_helpers(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
     let candidates = db
-        .prepare_cached(
-            "SELECT t.id, t.bot, t.helper_launch, t.detail, t.updated_ms, t.completed_ms, t.parent_id
-             FROM bot_todos t
-             WHERE t.source = 'helper' AND t.status = 'failed' AND t.updated_ms <= ?1
-               AND NOT EXISTS (SELECT 1 FROM bot_todo_status_cleanups c WHERE c.todo_id = t.id)
-               AND NOT EXISTS (SELECT 1 FROM bot_todo_deps d JOIN bot_todos w ON w.id = d.todo_id
-                               WHERE d.depends_on_id = t.id AND w.status NOT IN ('done', 'dismissed'))
-             ORDER BY t.id",
-        )?
+        .prepare_cached(SWEEP_FAILED_HELPERS_SQL)?
         .query_map([now_ms.saturating_sub(FAILED_HELPER_KEEP_MS)], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -5127,13 +5128,14 @@ fn available(db: &Connection, bot: &str, own: Option<i64>, now: i64, requested: 
            AND NOT EXISTS (
                SELECT 1 FROM journal p CROSS JOIN helpers h ON h.parent_key=p.launch_key
                CROSS JOIN journal j ON j.id=h.launch
-               WHERE p.agent=b.agent_name AND p.launch_key IS NOT NULL AND j.state!='not_sent'
-                 AND NOT EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=j.id
+               WHERE p.agent=b.agent_name AND p.launch_key IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=h.launch
                      AND m.status IN ('done','dismissed','failed','in_review'))
+                 AND j.state!='not_sent'
                  AND (coalesce((SELECT max(s.at_ms) FROM journal s
                          WHERE s.core_id=j.core_id AND s.address=j.address AND s.created_ms=j.created_ms
                            AND s.kind='task' AND s.state!='not_sent'),j.at_ms)>?4
-                     OR EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=j.id
+                     OR EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=h.launch
                          AND m.status IN ('queued','in_progress')))
                  AND NOT EXISTS (SELECT 1 FROM helper_replies r WHERE r.reply_for=j.launch_key
                      AND r.id>j.id AND r.boundary>=coalesce((SELECT max(s.id) FROM journal s
@@ -5398,18 +5400,20 @@ fn note_release(ctx: &super::Ctx<'_>, version: &str) -> rusqlite::Result<usize> 
     Ok(noted)
 }
 
+const DROP_UNSENT_PERSON_TODOS_SQL: &str =
+    "SELECT t.bot, j.id FROM bot_todos t
+     JOIN journal j ON j.id = CAST(substr(t.external_ref, 9) AS INTEGER)
+     WHERE t.status = 'in_progress' AND t.source = 'bot' AND t.external_ref IS NOT NULL
+       AND t.external_ref LIKE 'journal:%'
+       AND t.created_ms = t.updated_ms AND j.kind = 'task' AND j.state = 'not_sent'
+       AND NOT EXISTS (SELECT 1 FROM person_pending p
+                       WHERE p.task = j.id AND p.state IN ('pending', 'delivering'))";
+
 /// Takes back the Todo of a person's message that ended as not sent: the bot never saw it, and the person is
 /// told so and sends it again. Queued messages can end this way long after their Todo was made.
 fn drop_unsent_person_todos(db: &Connection) -> rusqlite::Result<usize> {
     let unsent = db
-        .prepare_cached(
-            "SELECT t.bot, j.id FROM bot_todos t
-             JOIN journal j ON j.id = CAST(substr(t.external_ref, 9) AS INTEGER)
-             WHERE t.status = 'in_progress' AND t.source = 'bot' AND t.external_ref LIKE 'journal:%'
-               AND t.created_ms = t.updated_ms AND j.kind = 'task' AND j.state = 'not_sent'
-               AND NOT EXISTS (SELECT 1 FROM person_pending p
-                               WHERE p.task = j.id AND p.state IN ('pending', 'delivering'))",
-        )?
+        .prepare_cached(DROP_UNSENT_PERSON_TODOS_SQL)?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut dropped = 0;
@@ -5645,6 +5649,10 @@ pub(super) fn helper_sweep_due(db: &Connection, now_ms: i64) -> rusqlite::Result
     Ok(last == 0 || now_ms.saturating_sub(last) >= STALE_HELPER_SWEEP_INTERVAL_MS)
 }
 
+const RECENT_TODO_NUDGES_SQL: &str =
+    "SELECT count(*) FROM bot_todo_nudges n CROSS JOIN bot_outbox o ON o.id=n.outbox
+     WHERE n.last_nudged_ms>?1 AND o.state IN ('pending','typing','typed')";
+
 fn advance_as(ctx: &super::Ctx<'_>, version: &str) -> rusqlite::Result<usize> {
     let db = ctx.db;
     super::todo_waits::bring_back(ctx)?;
@@ -5676,10 +5684,7 @@ fn advance_as(ctx: &super::Ctx<'_>, version: &str) -> rusqlite::Result<usize> {
     // Pending reservations pace enqueue bursts. Dropped or failed attempts release
     // their slots immediately and never enter the delivered retry history.
     let recent: usize = db
-        .prepare_cached(
-            "SELECT count(*) FROM bot_todo_nudges n JOIN bot_outbox o ON o.id=n.outbox
-             WHERE n.last_nudged_ms>?1 AND o.state IN ('pending','typing','typed')",
-        )?
+        .prepare_cached(RECENT_TODO_NUDGES_SQL)?
         .query_row([ctx.now - 30_000], |r| r.get(0))?;
     if recent >= 2 {
         return Ok(0);
@@ -8274,6 +8279,54 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert!(steps.iter().any(|s| s.contains("SEARCH j USING INTEGER PRIMARY KEY")), "{steps:?}");
+    }
+
+    #[test]
+    fn todo_tick_queries_use_indexed_plans_without_outbox_or_todo_scans() {
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+
+        let recent_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {RECENT_TODO_NUDGES_SQL}"))
+            .unwrap()
+            .query_map([1_000_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            recent_steps
+                .first()
+                .is_some_and(|s| s.contains("todo_nudges_time")),
+            "recent todo nudges must drive from todo_nudges_time: {recent_steps:?}"
+        );
+        assert!(
+            !recent_steps.iter().any(|s| s.contains("bot_outbox_by_state")),
+            "recent todo nudges must never scan bot_outbox_by_state: {recent_steps:?}"
+        );
+
+        let unsent_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {DROP_UNSENT_PERSON_TODOS_SQL}"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            unsent_steps.iter().any(|s| s.contains("bot_todos_unsent_person")),
+            "drop_unsent_person_todos must use partial index bot_todos_unsent_person: {unsent_steps:?}"
+        );
+
+        let failed_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {SWEEP_FAILED_HELPERS_SQL}"))
+            .unwrap()
+            .query_map([1_000_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            failed_steps.iter().any(|s| s.contains("bot_todos_failed_helpers")),
+            "sweep_failed_helpers must use partial index bot_todos_failed_helpers: {failed_steps:?}"
+        );
     }
 
     #[test]

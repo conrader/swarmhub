@@ -2664,7 +2664,13 @@ const POLL_INDEXES: &str =
      CREATE INDEX IF NOT EXISTS journal_usage_by_agent ON journal(agent, id) WHERE session_usage IS NOT NULL;
      CREATE INDEX IF NOT EXISTS bot_checkins_by_bot ON bot_checkins(bot, last_fired_ms);
      CREATE INDEX IF NOT EXISTS bot_outbox_checkins ON bot_outbox(checkin, created_ms) WHERE cause='checkin';
-     CREATE INDEX IF NOT EXISTS bot_goal_subtasks_by_state ON bot_goal_subtasks(state, id);";
+     CREATE INDEX IF NOT EXISTS bot_goal_subtasks_by_state ON bot_goal_subtasks(state, id);
+     CREATE INDEX IF NOT EXISTS bot_messages_open_by_receiver ON bot_messages(receiver, id) WHERE state='open';
+     CREATE INDEX IF NOT EXISTS bot_todos_helper_launch_status ON bot_todos(helper_launch, status) WHERE helper_launch IS NOT NULL;
+     CREATE INDEX IF NOT EXISTS bot_todos_unsent_person ON bot_todos(id)
+         WHERE status='in_progress' AND source='bot' AND external_ref IS NOT NULL;
+     CREATE INDEX IF NOT EXISTS bot_todos_failed_helpers ON bot_todos(updated_ms, id)
+         WHERE source='helper' AND status='failed';";
 
 /// The `user_version` a migration script ends with.
 pub(crate) fn declared_version(script: &str) -> Option<usize> {
