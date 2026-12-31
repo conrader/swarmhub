@@ -35,7 +35,8 @@ struct UIStateConsistencyTests {
         #expect(auditor.evaluateStanding(snapshot, now: baseTime) == nil)
         #expect(auditor.evaluateStanding(snapshot, now: baseTime.addingTimeInterval(15)) == nil)
 
-        let finding = try #require(auditor.evaluateStanding(snapshot, now: baseTime.addingTimeInterval(15.5)))
+        let result = auditor.evaluateStanding(snapshot, now: baseTime.addingTimeInterval(15.5))
+        let finding = try #require(result)
         #expect(finding.kind == .standingContradiction)
         #expect(finding.botID == botID)
         #expect(finding.botName == "Orion")
@@ -66,7 +67,8 @@ struct UIStateConsistencyTests {
         #expect(auditor.evaluateStanding(snapshot, now: baseTime.addingTimeInterval(5)) == nil)
 
         // At +6s, queued message is 16s old (> 15s) -> contradiction detected.
-        let finding = try #require(auditor.evaluateStanding(snapshot, now: baseTime.addingTimeInterval(6)))
+        let result = auditor.evaluateStanding(snapshot, now: baseTime.addingTimeInterval(6))
+        let finding = try #require(result)
         #expect(finding.kind == .standingContradiction)
         #expect(finding.botID == botID)
         #expect(finding.reason == "ready_while_undelivered_message")
@@ -95,7 +97,8 @@ struct UIStateConsistencyTests {
         #expect(auditor.evaluateStanding(snapshot, now: baseTime) == nil)
         #expect(auditor.evaluateStanding(snapshot, now: baseTime.addingTimeInterval(30)) == nil)
 
-        let finding = try #require(auditor.evaluateStanding(snapshot, now: baseTime.addingTimeInterval(31)))
+        let result = auditor.evaluateStanding(snapshot, now: baseTime.addingTimeInterval(31))
+        let finding = try #require(result)
         #expect(finding.kind == .standingContradiction)
         #expect(finding.botID == botID)
         #expect(finding.botName == "Atlas")
@@ -122,7 +125,8 @@ struct UIStateConsistencyTests {
         #expect(auditor.evaluateUnread(snapshot, now: baseTime) == nil)
         #expect(auditor.evaluateUnread(snapshot, now: baseTime.addingTimeInterval(5)) == nil)
 
-        let finding = try #require(auditor.evaluateUnread(snapshot, now: baseTime.addingTimeInterval(5.5)))
+        let result = auditor.evaluateUnread(snapshot, now: baseTime.addingTimeInterval(5.5))
+        let finding = try #require(result)
         #expect(finding.kind == .unreadContradiction)
         #expect(finding.botID == botID)
         #expect(finding.botName == "Jarvis")
@@ -187,7 +191,8 @@ struct UIStateConsistencyTests {
         )
         #expect(auditor.evaluateBrowserBox(connecting, now: baseTime.addingTimeInterval(5)) == nil)
 
-        let finding = try #require(auditor.evaluateBrowserBox(connecting, now: baseTime.addingTimeInterval(5.5)))
+        let result = auditor.evaluateBrowserBox(connecting, now: baseTime.addingTimeInterval(5.5))
+        let finding = try #require(result)
         #expect(finding.kind == .browserBoxConnectingHang)
         #expect(finding.botID == botID)
         #expect(finding.reason == "connecting_waiting_for_first_frame")
@@ -339,7 +344,8 @@ struct UIStateConsistencyTests {
         // First incident for botA: onset at t=0, fires at t=16.
         #expect(auditor.evaluateStanding(brokenA, now: baseTime) == nil)
         #expect(auditor.evaluateStanding(brokenB, now: baseTime) == nil)
-        let firstA = try #require(auditor.evaluateStanding(brokenA, now: baseTime.addingTimeInterval(16)))
+        let firstAResult = auditor.evaluateStanding(brokenA, now: baseTime.addingTimeInterval(16))
+        let firstA = try #require(firstAResult)
         #expect(firstA.kind == .standingContradiction)
 
         // Duplicate evaluations within 60s cooldown (t=20, t=45, t=75) are suppressed for botA.
@@ -348,11 +354,13 @@ struct UIStateConsistencyTests {
         #expect(auditor.evaluateStanding(brokenA, now: baseTime.addingTimeInterval(75)) == nil)
 
         // Independent key (botB) is NOT suppressed by botA's cooldown.
-        let firstB = try #require(auditor.evaluateStanding(brokenB, now: baseTime.addingTimeInterval(20)))
+        let firstBResult = auditor.evaluateStanding(brokenB, now: baseTime.addingTimeInterval(20))
+        let firstB = try #require(firstBResult)
         #expect(firstB.botID == botB)
 
         // Once 60s cooldown elapses (16 + 60 = 76) while still broken, botA re-emits once and re-arms cooldown.
-        let afterCooldownA = try #require(auditor.evaluateStanding(brokenA, now: baseTime.addingTimeInterval(76)))
+        let afterCooldownAResult = auditor.evaluateStanding(brokenA, now: baseTime.addingTimeInterval(76))
+        let afterCooldownA = try #require(afterCooldownAResult)
         #expect(afterCooldownA.botID == botA)
         #expect(auditor.evaluateStanding(brokenA, now: baseTime.addingTimeInterval(90)) == nil)
 
@@ -362,7 +370,8 @@ struct UIStateConsistencyTests {
         // Recurrence starts at t=96: silent until >15s, then re-emits at t=112 even though <60s since t=76.
         #expect(auditor.evaluateStanding(brokenA, now: baseTime.addingTimeInterval(96)) == nil)
         #expect(auditor.evaluateStanding(brokenA, now: baseTime.addingTimeInterval(110)) == nil)
-        let recurredA = try #require(auditor.evaluateStanding(brokenA, now: baseTime.addingTimeInterval(112)))
+        let recurredAResult = auditor.evaluateStanding(brokenA, now: baseTime.addingTimeInterval(112))
+        let recurredA = try #require(recurredAResult)
         #expect(recurredA.kind == .standingContradiction)
         #expect(recurredA.botID == botA)
     }
