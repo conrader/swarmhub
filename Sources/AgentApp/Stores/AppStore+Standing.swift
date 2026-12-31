@@ -187,4 +187,140 @@ extension AppStore {
         return bot.transcriptCache.sidebarFragment(messages: bot.messages, revision: bot.historyRevision, draft: "", isWorking: false,
                                                    archiveNewest: archive, working: nil)
     }
+
+    // MARK: - Live UI-vs-Server State Consistency Auditing (#todo-8504)
+
+    /// Captures one bot's current UI standing alongside a fresh server workspace snapshot for
+    /// `UIStateConsistencyAuditor` (zero network I/O, zero MainActor blocking).
+    func botStandingSnapshot(
+        for bot: Bot,
+        workspace: HerdrClient.Workspace,
+        directAgent: HerdrClient.Agent?,
+        groupInTurn: Bool = false,
+        now date: Date = Date()
+    ) -> UIStateConsistencyAuditor.BotStandingSnapshot {
+        let chat = SidebarChat.bot(bot)
+        let works = isWorking(bot)
+        let needsYou = need(of: chat) != nil
+        let sleeping = isSleeping(bot)
+        let waking = !works && !needsYou && isWakingUp(bot, now: date)
+        let queued = !works && !needsYou && !waking && isDeliveryPending(bot)
+        let atMessage = !works && !needsYou && !waking && !queued && isAtNewestMessage(bot)
+
+        let uiStanding: UIStateConsistencyAuditor.BotStandingSnapshot.UIStanding
+        if needsYou {
+            uiStanding = .needsYou
+        } else if works || atMessage {
+            uiStanding = .working
+        } else if waking {
+            uiStanding = .waking
+        } else if queued {
+            uiStanding = .queued
+        } else if sleeping {
+            uiStanding = .sleeping
+        } else if herdrReadiness[bot.id]?.isStarting == true || herdrReadiness[bot.id]?.isBlocked == true {
+            uiStanding = .other
+        } else {
+            uiStanding = .ready
+        }
+
+        let localTurn = runningTurns.values.first { $0.botID == bot.id && !$0.stopping }
+        let uiWorkingSince = localTurn?.assistant?.createdAt
+
+        let hasLiveHelperOnServer = directAgent.map { direct in
+            workspace.agents.contains { $0.isLive && $0.parent == direct.ref }
+        } ?? false
+
+        let botTasks = (workspace.taskStatuses ?? []).filter {
+            !$0.final && UUID(uuidString: $0.bot) == bot.id
+        }
+        let taskWorking = botTasks.contains { $0.state == "working" }
+        let serverHasActiveTurn = (directAgent?.isInTurn == true)
+            || groupInTurn
+            || taskWorking
+            || hasWorkingHelper(bot)
+            || hasLiveHelperOnServer
+        let serverIsStartingOrBlocked = (directAgent?.isStarting == true) || (directAgent?.status?.state == "blocked")
+
+        let undeliveredTasks = botTasks.filter {
+            $0.isUndelivered || $0.state == "received" || $0.state == "queued_behind_active_work"
+        }
+        var serverHasPendingMessage = !undeliveredTasks.isEmpty
+        var oldestUndeliveredAt: Date?
+
+        if !undeliveredTasks.isEmpty {
+            let messagesByID = Dictionary(
+                bot.messages.filter { $0.role == .user }.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for task in undeliveredTasks {
+                let candidateDate: Date?
+                if let clientUUID = UUID(uuidString: task.clientId), let msg = messagesByID[clientUUID] {
+                    candidateDate = msg.createdAt
+                } else if let deliveredMs = task.deliveredMs, deliveredMs > 0 {
+                    candidateDate = Date(timeIntervalSince1970: Double(deliveredMs) / 1000.0)
+                } else {
+                    candidateDate = nil
+                }
+                if let candidateDate {
+                    oldestUndeliveredAt = oldestUndeliveredAt.map { min($0, candidateDate) } ?? candidateDate
+                }
+            }
+        }
+
+        if !serverHasPendingMessage {
+            let localQueuedDates = bot.messages.compactMap { msg -> Date? in
+                guard msg.role == .user,
+                      !msg.workspaceRetired,
+                      OutgoingMessageReceipt.isHumanOutgoing(msg),
+                      !OutgoingMessageReceipt.isFailed(msg),
+                      msg.turnState != .stopped,
+                      msg.turnState != .notSent else { return nil }
+                if msg.isQueuedUserMessage || msg.workspaceStatus?.isUndelivered == true {
+                    return msg.createdAt
+                }
+                return nil
+            }
+            if let earliestLocal = localQueuedDates.min() {
+                serverHasPendingMessage = true
+                oldestUndeliveredAt = oldestUndeliveredAt.map { min($0, earliestLocal) } ?? earliestLocal
+            }
+        }
+
+        return UIStateConsistencyAuditor.BotStandingSnapshot(
+            botID: bot.id,
+            botName: bot.name,
+            uiStanding: uiStanding,
+            uiWorkingSince: uiWorkingSince,
+            serverHasActiveTurn: serverHasActiveTurn,
+            serverHasPendingMessage: serverHasPendingMessage,
+            oldestUndeliveredMessageAt: oldestUndeliveredAt,
+            serverIsStartingOrBlocked: serverIsStartingOrBlocked,
+            serverAgentState: directAgent?.status?.state,
+            serverTaskState: botTasks.first?.state
+        )
+    }
+
+    /// Captures unread-badge vs foreground-visibility state for all non-archived bots.
+    func botUnreadSnapshots(isAppInBackground: Bool? = nil) -> [UIStateConsistencyAuditor.BotUnreadSnapshot] {
+        let background = isAppInBackground ?? AppForeground.shared.isBackground
+        return bots.filter { !$0.isReadOnlyArchive && !$0.isHidden }.map { bot in
+            UIStateConsistencyAuditor.BotUnreadSnapshot(
+                botID: bot.id,
+                botName: bot.name,
+                unreadCount: bot.unreadCount,
+                isVisibleInActiveForegroundChat: !background && showsDirectChat(bot)
+            )
+        }
+    }
+
+    /// Audits foreground unread badge consistency and records any contradictions through `diagnostics`.
+    @discardableResult
+    func auditForegroundUnreadConsistency(
+        now date: Date? = nil,
+        isAppInBackground: Bool? = nil,
+        diagnostics: UIClickDiagnostics = .shared
+    ) -> [UIStateConsistencyAuditor.Finding] {
+        diagnostics.auditBotUnreads(botUnreadSnapshots(isAppInBackground: isAppInBackground), now: date ?? now())
+    }
 }

@@ -91,7 +91,9 @@ final class BrowserBoxWebView: WKWebView {
 
     static let maxClipboardCharacters = 512_000
 
-    @Published private(set) var link = Link.idle
+    @Published private(set) var link = Link.idle {
+        didSet { updateConnectingHangTracking() }
+    }
     @Published private(set) var transport = Transport.vnc
     @Published private(set) var activeScreenView: NSView?
 
@@ -150,6 +152,16 @@ final class BrowserBoxWebView: WKWebView {
     /// quiet reports nothing, so without this the screen says "Connecting" until the person does something.
     var vncOpenTimeout: Duration = .seconds(20)
     private var vncOpenTimer: Task<Void, Never>?
+    /// Threshold after which a viewer still in Connecting / waiting-for-first-frame records a diagnostic hang.
+    var connectingHangThreshold: Duration = .seconds(UIStateConsistencyAuditor.defaultBrowserBoxConnectingThreshold)
+    var diagnostics: UIClickDiagnostics = .shared
+    var botID: UUID?
+    var serverID: String?
+    var boxStateProvider: (() -> BrowserBoxState?)?
+    private var connectingHangStartedAt: Date?
+    private var connectingHangStartedInstant: ContinuousClock.Instant?
+    private var connectingHangTimer: Task<Void, Never>?
+    private var connectingHangGeneration: UInt64 = 0
     private var lastMacChangeCount: Int?
     private var lastSyncedClipboardText: String?
     nonisolated(unsafe) private var keyWindowObserver: NSObjectProtocol?
@@ -426,6 +438,87 @@ final class BrowserBoxWebView: WKWebView {
         guard self.paused != paused else { return }
         self.paused = paused
         applyPause()
+        updateConnectingHangTracking()
+    }
+
+    private var isWaitingForFirstFrame: Bool {
+        guard !paused, case .opening = link else { return false }
+        if awaitingTicket, boxStateProvider?() == .starting {
+            return false
+        }
+        return true
+    }
+
+    private func updateConnectingHangTracking() {
+        guard isWaitingForFirstFrame, case .opening = link else {
+            let hadActive = connectingHangStartedAt != nil || connectingHangTimer != nil
+            connectingHangTimer?.cancel()
+            connectingHangTimer = nil
+            connectingHangStartedAt = nil
+            connectingHangStartedInstant = nil
+            connectingHangGeneration &+= 1
+            if hadActive {
+                diagnostics.auditBrowserBox(
+                    UIStateConsistencyAuditor.BrowserBoxSnapshot(
+                        botID: botID,
+                        serverID: serverID,
+                        transport: transport == .h264 ? "h264" : "vnc",
+                        control: currentControl,
+                        isConnecting: false,
+                        isPaused: paused,
+                        connectingSince: nil,
+                        boxState: boxStateProvider?().map { String(describing: $0) }
+                    )
+                )
+            }
+            return
+        }
+
+        guard connectingHangStartedAt == nil else { return }
+        let startedAt = Date()
+        let startedInstant = ContinuousClock.now
+        connectingHangStartedAt = startedAt
+        connectingHangStartedInstant = startedInstant
+        connectingHangGeneration &+= 1
+        let generation = connectingHangGeneration
+        let threshold = connectingHangThreshold
+        let thresholdSeconds = Self.durationSeconds(threshold)
+        connectingHangTimer?.cancel()
+        connectingHangTimer = Task { [weak self] in
+            try? await Task.sleep(for: threshold)
+            guard !Task.isCancelled, let self, self.connectingHangGeneration == generation else { return }
+            if let instant = self.connectingHangStartedInstant {
+                let elapsed = ContinuousClock.now - instant
+                if elapsed < threshold {
+                    try? await Task.sleep(for: threshold - elapsed)
+                }
+            }
+            guard !Task.isCancelled,
+                  self.connectingHangGeneration == generation,
+                  self.isWaitingForFirstFrame,
+                  case .opening(let activeControl) = self.link,
+                  let anchor = self.connectingHangStartedAt else { return }
+            let now = Date()
+            let measured = max(now.timeIntervalSince(anchor), thresholdSeconds + 0.001)
+            let evalNow = anchor.addingTimeInterval(measured)
+            self.diagnostics.auditBrowserBox(
+                UIStateConsistencyAuditor.BrowserBoxSnapshot(
+                    botID: self.botID,
+                    serverID: self.serverID,
+                    transport: self.transport == .h264 ? "h264" : "vnc",
+                    control: activeControl,
+                    isConnecting: true,
+                    isPaused: self.paused,
+                    connectingSince: anchor,
+                    boxState: self.boxStateProvider?().map { String(describing: $0) }
+                ),
+                now: evalNow
+            )
+        }
+    }
+
+    private static func durationSeconds(_ duration: Duration) -> TimeInterval {
+        Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
     }
 
     /// Whether painting is paused; applied once the stream/page is ready if asked before.
@@ -1043,6 +1136,9 @@ private struct BrowserBoxExpandEscapeHost: NSViewRepresentable {
             guard let self else { throw HerdrClient.Failure.invalidURL }
             return try self.client()
         }
+        viewer.botID = bot
+        viewer.serverID = endpoint?.id
+        viewer.boxStateProvider = { [weak self] in self?.state }
         viewer.onH264Picture = { [weak self] in self?.h264Fallback.pictureArrived() }
         viewer.onH264Fallback = { [weak self] control in
             guard let self else { return }

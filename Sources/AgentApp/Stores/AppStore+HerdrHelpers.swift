@@ -702,6 +702,7 @@ extension AppStore {
         var presence = herdrAgentPresence.filter { botIDs.contains($0.key) }
         var readiness: [UUID: HerdrAgentReadiness?] = [:]
         var groupNames: [HerdrHelperParent: String] = [:]
+        var auditInputs: [(bot: Bot, direct: HerdrClient.Agent?, groupInTurn: Bool)] = []
         let usableTemplates = workspace?.templates.filter { $0.error == nil } ?? []
         for bot in group {
             if let efforts = workspace?.botReasoningEfforts {
@@ -711,6 +712,11 @@ extension AppStore {
             }
             let direct = workspace.flatMap { client?.liveAgent(named: bot.herdrAgentName, in: $0) }
             let names = groupHelperParents(of: bot)
+            let groupSessions = Set(names.keys.compactMap(\.groupRuntime))
+            let groupInTurn = workspace?.agents.contains(where: { $0.isLive && $0.parent == nil && $0.isInTurn && groupSessions.contains($0.name) }) == true
+            if workspace != nil {
+                auditInputs.append((bot: bot, direct: direct, groupInTurn: groupInTurn))
+            }
             if let workspace, HerdrAgentPresence.matchesAfterAutoPopulate(previousPresence[bot.id], herdrAgentPresence[bot.id]) {
                 let nextTemplate = herdrTemplate(for: bot)
                 let template: HerdrClient.Template?
@@ -720,8 +726,7 @@ extension AppStore {
                     template = HerdrAgentReading.template(own: nextTemplate, shared: nil, in: usableTemplates).template
                 }
                 presence[bot.id] = HerdrAgentPresence(server: activeServer, agent: direct, program: template?.programName, nextTemplate: nextTemplate)
-                let groupSessions = Set(names.keys.compactMap(\.groupRuntime))
-                if workspace.agents.contains(where: { $0.isLive && $0.parent == nil && $0.isInTurn && groupSessions.contains($0.name) }) {
+                if groupInTurn {
                     presence[bot.id]?.isInTurn = true
                 }
                 if workspace.currentTurnSteer == true, workspace.taskStatuses != nil, let direct, direct.isLive, direct.opencodeApi != true,
@@ -760,6 +765,14 @@ extension AppStore {
         }
         if presence != herdrAgentPresence { herdrAgentPresence = presence }
         if workspace != nil { noteHerdrReadiness(readiness, watched: group, on: activeServer) }
+        if let workspace {
+            let auditNow = now()
+            let standingSnapshots = auditInputs.map {
+                botStandingSnapshot(for: $0.bot, workspace: workspace, directAgent: $0.direct, groupInTurn: $0.groupInTurn, now: auditNow)
+            }
+            UIClickDiagnostics.shared.auditBotStandings(standingSnapshots, now: auditNow)
+            auditForegroundUnreadConsistency(now: auditNow)
+        }
 
         if let workspace, let core = workspace.core {
             let live = workspace.agents.filter { $0.isLive && $0.parent != nil }

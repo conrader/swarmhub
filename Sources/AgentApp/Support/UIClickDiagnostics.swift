@@ -205,6 +205,7 @@ import Foundation
 
     private weak var attachedStore: AppStore?
     private var warmPools: [WeakWarmPool] = []
+    var consistencyAuditor = UIStateConsistencyAuditor()
 
     /// Test hook: when true, dead-click evaluation ignores live `NSEvent.pressedMouseButtons`.
     var ignorePressedMouseButtonsForTesting = false
@@ -232,6 +233,7 @@ import Foundation
         recentEntries.removeAll()
         pendingClicks.removeAll()
         latestUnpairedClickID = nil
+        consistencyAuditor.reset()
     }
 
     func attach(store: AppStore) {
@@ -436,6 +438,71 @@ import Foundation
         var fields = Self.sanitizeDetails(details)
         fields["anomaly"] = Self.sanitizeShort(anomaly, limit: 64)
         append(kind: "warm_pool_anomaly", fields: fields)
+    }
+
+    func recordStateContradiction(_ finding: UIStateConsistencyAuditor.Finding) {
+        var fields = Self.sanitizeDetails(finding.details)
+        fields["reason"] = Self.sanitizeShort(finding.reason, limit: 96)
+        fields["elapsed_s"] = String(format: "%.1f", max(0, finding.elapsedSeconds))
+        if let botID = finding.botID { fields["bot_id"] = botID.uuidString }
+        if let botName = finding.botName, !botName.isEmpty {
+            fields["bot_name"] = Self.sanitizeShort(botName, limit: 48)
+        }
+        append(kind: finding.kind.rawValue, fields: fields)
+    }
+
+    @discardableResult
+    func auditBotStanding(
+        _ snapshot: UIStateConsistencyAuditor.BotStandingSnapshot,
+        now: Date = Date()
+    ) -> UIStateConsistencyAuditor.Finding? {
+        guard let finding = consistencyAuditor.evaluateStanding(snapshot, now: now) else { return nil }
+        recordStateContradiction(finding)
+        return finding
+    }
+
+    @discardableResult
+    func auditBotStandings(
+        _ snapshots: [UIStateConsistencyAuditor.BotStandingSnapshot],
+        now: Date = Date()
+    ) -> [UIStateConsistencyAuditor.Finding] {
+        let findings = consistencyAuditor.evaluateStandings(snapshots, now: now)
+        for finding in findings {
+            recordStateContradiction(finding)
+        }
+        return findings
+    }
+
+    @discardableResult
+    func auditBotUnread(
+        _ snapshot: UIStateConsistencyAuditor.BotUnreadSnapshot,
+        now: Date = Date()
+    ) -> UIStateConsistencyAuditor.Finding? {
+        guard let finding = consistencyAuditor.evaluateUnread(snapshot, now: now) else { return nil }
+        recordStateContradiction(finding)
+        return finding
+    }
+
+    @discardableResult
+    func auditBotUnreads(
+        _ snapshots: [UIStateConsistencyAuditor.BotUnreadSnapshot],
+        now: Date = Date()
+    ) -> [UIStateConsistencyAuditor.Finding] {
+        let findings = consistencyAuditor.evaluateUnreads(snapshots, now: now)
+        for finding in findings {
+            recordStateContradiction(finding)
+        }
+        return findings
+    }
+
+    @discardableResult
+    func auditBrowserBox(
+        _ snapshot: UIStateConsistencyAuditor.BrowserBoxSnapshot,
+        now: Date = Date()
+    ) -> UIStateConsistencyAuditor.Finding? {
+        guard let finding = consistencyAuditor.evaluateBrowserBox(snapshot, now: now) else { return nil }
+        recordStateContradiction(finding)
+        return finding
     }
 
     func recordDeadClick(

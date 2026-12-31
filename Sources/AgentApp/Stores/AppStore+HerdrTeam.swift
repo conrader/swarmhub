@@ -140,6 +140,7 @@ extension AppStore {
             }
         }
         await syncSidebarLayout(server)
+        auditForegroundUnreadConsistency(now: now())
     }
 
     private func teamSyncSignature(_ local: [Bot], on server: HerdrServer) -> Int {
