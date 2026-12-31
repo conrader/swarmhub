@@ -2939,7 +2939,21 @@ pub(crate) async fn connect_screen(
 ) -> Result<(TcpStream, ViewerHeld), String> {
     let boxes = &w.browser_boxes;
     let data = data(w);
-    boxes.open_screen(data, bot, service, door).await
+    let op = match service {
+        Service::View => "screen_view",
+        Service::Control => "screen_control",
+        Service::ViewH264 => "screen_view_h264",
+        Service::ControlH264 => "screen_control_h264",
+        Service::Tool => "screen_tool",
+    };
+    let started = std::time::Instant::now();
+    let result = boxes.open_screen(data, bot, service, door).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let watchdog = w.history.bots_cache().live_watchdog();
+    if elapsed_ms > watchdog.browser_box_hang_warn_ms() {
+        watchdog.record_browser_box_hang(bot, op, elapsed_ms);
+    }
+    result
 }
 
 pub(crate) async fn import_logins(w: &Workspace, bot: &str, logins: &[Login]) -> Result<Imported, String> {

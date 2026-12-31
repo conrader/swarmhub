@@ -511,13 +511,21 @@ impl History {
             Err(std::sync::TryLockError::Poisoned(_)) => return Err(StoreError),
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current()
+        let wait_started = std::time::Instant::now();
+        let guard = if let Ok(handle) = tokio::runtime::Handle::try_current()
             && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
             && let Ok(_slot) = WAITS.try_acquire()
         {
-            return tokio::task::block_in_place(|| self.0.db.lock().map_err(|_| StoreError));
+            tokio::task::block_in_place(|| self.0.db.lock().map_err(|_| StoreError))
+        } else {
+            self.0.db.lock().map_err(|_| StoreError)
+        }?;
+        let wait_ms = wait_started.elapsed().as_millis() as u64;
+        let watchdog = self.0.bots_cache.live_watchdog();
+        if wait_ms > watchdog.server_stall_warn_ms() {
+            watchdog.record_sqlite_writer_stall("lock_wait", wait_ms);
         }
-        self.0.db.lock().map_err(|_| StoreError)
+        Ok(guard)
     }
 
     pub(crate) fn reader_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {

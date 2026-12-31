@@ -108,6 +108,7 @@ def run_checks(
     active_warn = 0
     last_sweep_ms: int | None = None
     active_items: list[dict[str, Any]] = []
+    by_kind: dict[str, int] = {}
     if error is None and status == 200 and isinstance(payload, dict):
         active_raw = payload.get("active")
         counts = payload.get("counts")
@@ -127,18 +128,35 @@ def run_checks(
             critical_items = [
                 item for item in active_items if item.get("severity") == "critical"
             ]
+            warn_items = [
+                item for item in active_items if item.get("severity") == "warn"
+            ]
             reported_critical = counts.get("active_critical", len(critical_items))
-            reported_warn = counts.get("active_warn", 0)
+            reported_warn = counts.get("active_warn", len(warn_items))
+            raw_by_kind = counts.get("by_kind")
+            if isinstance(raw_by_kind, dict):
+                by_kind = {
+                    str(k): v
+                    for k, v in raw_by_kind.items()
+                    if isinstance(v, int) and not isinstance(v, bool)
+                }
             active_critical = max(
                 len(critical_items),
                 reported_critical if isinstance(reported_critical, int) else 0,
             )
-            active_warn = reported_warn if isinstance(reported_warn, int) else 0
+            active_warn = max(
+                len(warn_items),
+                reported_warn if isinstance(reported_warn, int) else 0,
+            )
             anomalies_ok = active_critical == 0
             if anomalies_ok:
+                warn_kinds = ", ".join(
+                    sorted({str(item.get("kind", "unknown")) for item in warn_items})
+                )
+                warn_suffix = f": {warn_kinds}" if warn_kinds else ""
                 detail = (
                     f"HTTP 200 in {elapsed_ms:.1f}ms "
-                    f"(active_critical=0, active_warn={active_warn})"
+                    f"(active_critical=0, active_warn={active_warn}{warn_suffix})"
                 )
             else:
                 kinds = ", ".join(
@@ -161,6 +179,7 @@ def run_checks(
             "last_sweep_ms": last_sweep_ms,
             "active_critical": active_critical,
             "active_warn": active_warn,
+            "by_kind": by_kind,
             "active": active_items,
             "detail": detail,
         }

@@ -167,6 +167,118 @@ class LiveConsistencyCheckTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertFalse(summary["ok"])
 
+    def test_reports_server_stall_delivery_delay_and_browser_box_hang(self) -> None:
+        warn_payload = _healthy_anomalies(
+            active=[
+                {
+                    "kind": "server_stall",
+                    "key": "api:GET /api/bots",
+                    "severity": "warn",
+                    "subject": "GET /api/bots",
+                    "detail": "API request GET /api/bots took 750ms",
+                },
+                {
+                    "kind": "delivery_delay",
+                    "key": "outbox:42",
+                    "severity": "warn",
+                    "subject": "bot:alpha outbox:42",
+                    "detail": "Unblocked bot_outbox #42 waited 25s",
+                },
+                {
+                    "kind": "browser_box_hang",
+                    "key": "browser_box:alpha:browser_snapshot",
+                    "severity": "warn",
+                    "subject": "bot:alpha browser_snapshot",
+                    "detail": "Browser Box operation took 6500ms",
+                },
+            ],
+            counts={
+                "active": 3,
+                "active_warn": 3,
+                "active_critical": 0,
+                "recent": 3,
+                "total_detected": 3,
+                "by_kind": {
+                    "server_stall": 1,
+                    "delivery_delay": 1,
+                    "browser_box_hang": 1,
+                },
+            },
+        )
+        with _MockWorkspaceServer(
+            {
+                "/api/update": (200, {"ok": True}),
+                "/api/metrics/live-anomalies": (200, warn_payload),
+                "/api/integrations/github/accounts": (200, {"accounts": []}),
+            }
+        ) as srv:
+            code, summary = self._run_cli(srv.url)
+        self.assertEqual(code, 0)
+        self.assertTrue(summary["ok"])
+        anomalies = next(c for c in summary["checks"] if c["name"] == "live_anomalies")
+        self.assertEqual(anomalies["active_warn"], 3)
+        self.assertEqual(anomalies["active_critical"], 0)
+        self.assertEqual(anomalies["by_kind"]["server_stall"], 1)
+        self.assertEqual(anomalies["by_kind"]["delivery_delay"], 1)
+        self.assertEqual(anomalies["by_kind"]["browser_box_hang"], 1)
+        self.assertIn("browser_box_hang", anomalies["detail"])
+        self.assertIn("delivery_delay", anomalies["detail"])
+        self.assertIn("server_stall", anomalies["detail"])
+
+        crit_payload = _healthy_anomalies(
+            active=[
+                {
+                    "kind": "server_stall",
+                    "key": "sqlite:bots_write_hold",
+                    "severity": "critical",
+                    "subject": "sqlite:bots_write_hold",
+                    "detail": "SQLite writer bots_write_hold stalled 2500ms",
+                },
+                {
+                    "kind": "delivery_delay",
+                    "key": "person_pending:7",
+                    "severity": "critical",
+                    "subject": "bot:alpha task:99",
+                    "detail": "Unblocked person_pending #7 waited 120s",
+                },
+                {
+                    "kind": "browser_box_hang",
+                    "key": "browser_box:alpha:ticket",
+                    "severity": "critical",
+                    "subject": "bot:alpha ticket",
+                    "detail": "Browser Box operation took 16000ms",
+                },
+            ],
+            counts={
+                "active": 3,
+                "active_warn": 0,
+                "active_critical": 3,
+                "recent": 3,
+                "total_detected": 3,
+                "by_kind": {
+                    "server_stall": 1,
+                    "delivery_delay": 1,
+                    "browser_box_hang": 1,
+                },
+            },
+        )
+        with _MockWorkspaceServer(
+            {
+                "/api/update": (200, {"ok": True}),
+                "/api/metrics/live-anomalies": (200, crit_payload),
+                "/api/integrations/github/accounts": (200, {"accounts": []}),
+            }
+        ) as srv:
+            code, summary = self._run_cli(srv.url)
+        self.assertEqual(code, 1)
+        self.assertFalse(summary["ok"])
+        anomalies = next(c for c in summary["checks"] if c["name"] == "live_anomalies")
+        self.assertFalse(anomalies["passed"])
+        self.assertEqual(anomalies["active_critical"], 3)
+        self.assertIn("browser_box_hang", anomalies["detail"])
+        self.assertIn("delivery_delay", anomalies["detail"])
+        self.assertIn("server_stall", anomalies["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

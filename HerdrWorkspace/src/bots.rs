@@ -1468,6 +1468,7 @@ pub(crate) fn write<T>(
     work: impl FnOnce(&Ctx<'_>) -> rusqlite::Result<T>,
 ) -> Result<T, StoreError> {
     let mut db = history.db()?;
+    let hold_started = std::time::Instant::now();
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let set = Settings::load(&tx)?;
     let cmd = command();
@@ -1479,6 +1480,12 @@ pub(crate) fn write<T>(
         cmd: &cmd,
     })?;
     tx.commit()?;
+    drop(db);
+    let hold_ms = hold_started.elapsed().as_millis() as u64;
+    let watchdog = history.bots_cache().live_watchdog();
+    if hold_ms > watchdog.server_stall_warn_ms() {
+        watchdog.record_sqlite_writer_stall("bots_write_hold", hold_ms);
+    }
     Ok(done)
 }
 
@@ -1488,6 +1495,7 @@ pub(crate) fn attempt<T, E>(
     work: impl FnOnce(&Ctx<'_>) -> rusqlite::Result<Result<T, E>>,
 ) -> Result<Result<T, E>, StoreError> {
     let mut db = history.db()?;
+    let hold_started = std::time::Instant::now();
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let set = Settings::load(&tx)?;
     let cmd = command();
@@ -1500,6 +1508,14 @@ pub(crate) fn attempt<T, E>(
     })?;
     if done.is_ok() {
         tx.commit()?;
+    } else {
+        drop(tx);
+    }
+    drop(db);
+    let hold_ms = hold_started.elapsed().as_millis() as u64;
+    let watchdog = history.bots_cache().live_watchdog();
+    if hold_ms > watchdog.server_stall_warn_ms() {
+        watchdog.record_sqlite_writer_stall("bots_attempt_hold", hold_ms);
     }
     Ok(done)
 }

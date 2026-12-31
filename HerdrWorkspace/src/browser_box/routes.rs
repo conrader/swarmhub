@@ -354,11 +354,29 @@ async fn ticket(
         )
             .into_response());
     }
+    let was_running = super::state(&w, &bot) == "running";
+    let started = std::time::Instant::now();
     let handback = desktop::handback_seq(&desktop::Screen::Box { bot: bot.clone() }.key());
     let door = match super::prepare_screen(&w, &bot, open.existing_only).await {
         Ok(door) => door,
-        Err(why) => return Ok((StatusCode::CONFLICT, Json(json!({"error":why}))).into_response()),
+        Err(why) => {
+            if was_running {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let watchdog = w.history.bots_cache().live_watchdog();
+                if elapsed_ms > watchdog.browser_box_hang_warn_ms() {
+                    watchdog.record_browser_box_hang(&bot, "ticket", elapsed_ms);
+                }
+            }
+            return Ok((StatusCode::CONFLICT, Json(json!({"error":why}))).into_response());
+        }
     };
+    if was_running {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let watchdog = w.history.bots_cache().live_watchdog();
+        if elapsed_ms > watchdog.browser_box_hang_warn_ms() {
+            watchdog.record_browser_box_hang(&bot, "ticket", elapsed_ms);
+        }
+    }
     let path = desktop::issue(
         desktop::Target::Box {
             bot,

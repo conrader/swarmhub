@@ -1620,6 +1620,8 @@ struct Pending {
     _flight: Option<super::vault_capture::Flight>,
     id: Value,
     method: String,
+    tool: Option<String>,
+    started: Instant,
 }
 
 struct Relay {
@@ -1824,12 +1826,28 @@ impl Relay {
         }
     }
 
+    fn record_hang(&self, op: &str, elapsed_ms: u64) {
+        if op == "browser_wait_for" {
+            return;
+        }
+        if let Some(history) = self.vault_ctx.history.as_ref() {
+            let watchdog = history.bots_cache().live_watchdog();
+            if elapsed_ms > watchdog.browser_box_hang_warn_ms() {
+                watchdog.record_browser_box_hang(&self.bot, op, elapsed_ms);
+            }
+        }
+    }
+
     /// Lets go of the box connection and answers every request it still owed; `owner` (the
     /// id of an answer too large to pass) gets `owner_text`, the rest `text`.
     async fn drop_upstream(&mut self, text: &str, owner: Option<(String, &str)>) -> bool {
         self.upstream = None;
         let pending: Vec<(String, Pending)> = self.pending.drain().collect();
         for (key, request) in pending {
+            self.record_hang(
+                request.tool.as_deref().unwrap_or(request.method.as_str()),
+                request.started.elapsed().as_millis() as u64,
+            );
             let text = match &owner {
                 Some((owner, owner_text)) if *owner == key => owner_text,
                 _ => text,
@@ -1886,6 +1904,10 @@ impl Relay {
                     && let Some(id) = reply.get("id")
                     && let Some(request) = self.pending.remove(&id.to_string())
                 {
+                    self.record_hang(
+                        request.tool.as_deref().unwrap_or(request.method.as_str()),
+                        request.started.elapsed().as_millis() as u64,
+                    );
                     // An answer is a use too: a long call is not idle when it ends.
                     self.boxes.touch(&self.bot);
                     if let Some(up) = self.upstream.as_mut() {
@@ -3272,8 +3294,22 @@ impl Relay {
                 Ok(sent) => sent,
             };
             if sent {
-                self.upstream.as_mut().unwrap().last_call = Instant::now();
-                self.pending.insert(id.to_string(), Pending { held_tabs, _flight: flight, id: id.clone(), method: method.clone() });
+                let now_inst = Instant::now();
+                let tool = (method == "tools/call")
+                    .then(|| message["params"]["name"].as_str().map(str::to_owned))
+                    .flatten();
+                self.upstream.as_mut().unwrap().last_call = now_inst;
+                self.pending.insert(
+                    id.to_string(),
+                    Pending {
+                        held_tabs,
+                        _flight: flight,
+                        id: id.clone(),
+                        method: method.clone(),
+                        tool,
+                        started: now_inst,
+                    },
+                );
                 if method == "tools/call" {
                     self.boxes.touch(&self.bot);
                 }

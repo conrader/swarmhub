@@ -14,6 +14,14 @@
 //!    `session_active_task` is empty for that launch and a `person_pending` row has waited >60s.
 //! 5. `long_person_wait`: `person_pending` row waiting >120s while no active task is running
 //!    for that bot's own launch/session (ignoring child helper sessions).
+//! 6. `delivery_delay`: unblocked queued `bot_outbox` or `person_pending` item waiting >15s
+//!    (warn >15s, critical >90s), strictly using existing indexed columns.
+//! 7. `server_stall`: runtime Axum `/api/*` latency (excluding streaming/SSE/websocket/upgrade
+//!    endpoints) or SQLite writer lock wait/hold exceeding 500ms (warn >500ms, critical >2000ms),
+//!    recorded in-memory with automatic 5m TTL expiry.
+//! 8. `browser_box_hang`: warm Browser Box tool/ticket/screen operations exceeding 5s
+//!    (warn >5s, critical >15s; excludes cold container boot/install), recorded in-memory with
+//!    automatic 5m TTL expiry.
 //!
 //! Findings are kept in a bounded in-memory ring buffer (default 200 events), deduplicated in
 //! place per `(kind, key)` while active, and exposed read-only at `GET /api/metrics/live-anomalies`
@@ -25,8 +33,9 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Query, State},
-    http::StatusCode,
+    extract::{MatchedPath, Query, Request, State},
+    http::{Method, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -37,7 +46,7 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, TryLockError},
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
@@ -46,6 +55,9 @@ pub(crate) const KIND_SPOOL_BACKLOG: &str = "spool_backlog";
 pub(crate) const KIND_STUCK_USER_TURN: &str = "stuck_user_turn";
 pub(crate) const KIND_STALE_ACTIVE_LOGICAL: &str = "stale_active_logical";
 pub(crate) const KIND_LONG_PERSON_WAIT: &str = "long_person_wait";
+pub(crate) const KIND_DELIVERY_DELAY: &str = "delivery_delay";
+pub(crate) const KIND_SERVER_STALL: &str = "server_stall";
+pub(crate) const KIND_BROWSER_BOX_HANG: &str = "browser_box_hang";
 
 const SWEEP_EVERY: Duration = Duration::from_secs(30);
 const DEFAULT_WAL_BLOAT_BYTES: u64 = 80 * 1024 * 1024;
@@ -54,6 +66,13 @@ const DEFAULT_STUCK_USER_TURN_MS: i64 = 90_000;
 const DEFAULT_STUCK_USER_TURN_WINDOW_MS: i64 = 2 * 60 * 60 * 1_000;
 const DEFAULT_STALE_ACTIVE_LOGICAL_WAIT_MS: i64 = 60_000;
 const DEFAULT_LONG_PERSON_WAIT_MS: i64 = 120_000;
+const DEFAULT_DELIVERY_DELAY_WARN_MS: i64 = 15_000;
+const DEFAULT_DELIVERY_DELAY_CRITICAL_MS: i64 = 90_000;
+const DEFAULT_SERVER_STALL_WARN_MS: u64 = 500;
+const DEFAULT_SERVER_STALL_CRITICAL_MS: u64 = 2_000;
+const DEFAULT_BROWSER_BOX_HANG_WARN_MS: u64 = 5_000;
+const DEFAULT_BROWSER_BOX_HANG_CRITICAL_MS: u64 = 15_000;
+const DEFAULT_RUNTIME_EVENT_TTL_MS: i64 = 5 * 60 * 1_000;
 const DEFAULT_RING_CAPACITY: usize = 200;
 
 /// Drives from tiny `task_status` into `journal` by integer primary key via `CROSS JOIN`
@@ -138,6 +157,67 @@ const LONG_PERSON_WAIT_SQL: &str = "SELECT p.id, p.bot, p.task, p.created_at_ms
     ORDER BY p.created_at_ms ASC
     LIMIT 100";
 
+/// Drives from `bot_outbox` (`bot_outbox_by_state` index on `(state, id)`) with PK/index lookups
+/// on `bots`, `bot_outbox_wake`, `bot_outbox_busy`, `job_deliveries`, `person_pending`, and
+/// `session_active_task`. Never scans `bot_outbox`, `person_pending`, or `journal`.
+const DELIVERY_DELAY_OUTBOX_SQL: &str = "SELECT o.id,
+           o.bot,
+           o.cause,
+           max(o.created_ms, coalesce(w.wake_ms, 0), o.retry_after_ms, o.coalesce_hold_until_ms) AS ready_ms
+    FROM bot_outbox o
+    JOIN bots b ON b.id = o.bot
+    LEFT JOIN bot_outbox_wake w ON w.outbox = o.id
+    WHERE o.state = 'pending'
+      AND b.removed_ms IS NULL
+      AND coalesce(b.sleeping, 0) = 0
+      AND o.give_up_ms > ?1
+      AND o.retry_after_ms <= ?1
+      AND o.coalesce_hold_until_ms <= ?1
+      AND max(o.created_ms, coalesce(w.wake_ms, 0), o.retry_after_ms, o.coalesce_hold_until_ms) < ?2
+      AND NOT EXISTS (
+          SELECT 1 FROM bot_outbox_busy busy
+          WHERE busy.outbox = o.id AND busy.reason != 'ready'
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM job_deliveries d
+          WHERE d.outbox = o.id AND d.state = 'acknowledged'
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM person_pending p
+          WHERE p.bot = o.bot AND p.state IN ('pending', 'delivering')
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM session_active_task sat
+          WHERE b.noted_launch IS NOT NULL AND sat.launch_key = b.noted_launch
+      )
+    ORDER BY o.id ASC
+    LIMIT 100";
+
+/// Drives from `person_pending` (`person_pending_waiting` partial index on `(state, id)`)
+/// with PK lookup on `bots` and unique `launch_key` lookup into `journal`.
+/// Never scans `person_pending` or `journal`.
+const DELIVERY_DELAY_PERSON_SQL: &str = "SELECT p.id, p.bot, p.task, p.created_at_ms
+    FROM person_pending p
+    LEFT JOIN bots b ON b.id = p.bot AND b.removed_ms IS NULL
+    WHERE p.state = 'pending'
+      AND p.created_at_ms < ?1
+      AND coalesce(b.sleeping, 0) = 0
+      AND NOT EXISTS (
+          SELECT 1
+          FROM session_active_task sat
+          LEFT JOIN journal l ON l.launch_key = sat.launch_key
+          WHERE (b.noted_launch IS NOT NULL AND sat.launch_key = b.noted_launch)
+             OR (
+                 p.bot IS NOT NULL
+                 AND b.agent_name IS NOT NULL
+                 AND l.agent = b.agent_name
+                 AND NOT EXISTS (SELECT 1 FROM helpers h WHERE h.launch = l.id)
+             )
+             OR (p.address != '' AND l.core_id = p.core_id AND l.address = p.address AND l.created_ms = p.created_ms)
+      )
+    ORDER BY p.id ASC
+    LIMIT 100";
+
 pub(crate) const CLI_USAGE: &str = "Live metrics:
   swarmhub-herdr metrics anomalies [--refresh]   inspect live-usage watchdog anomalies as JSON";
 
@@ -149,6 +229,13 @@ pub(crate) struct Config {
     pub stuck_user_turn_window_ms: i64,
     pub stale_active_logical_wait_ms: i64,
     pub long_person_wait_ms: i64,
+    pub delivery_delay_warn_ms: i64,
+    pub delivery_delay_critical_ms: i64,
+    pub server_stall_warn_ms: u64,
+    pub server_stall_critical_ms: u64,
+    pub browser_box_hang_warn_ms: u64,
+    pub browser_box_hang_critical_ms: u64,
+    pub runtime_event_ttl_ms: i64,
     pub ring_capacity: usize,
 }
 
@@ -161,6 +248,13 @@ impl Default for Config {
             stuck_user_turn_window_ms: DEFAULT_STUCK_USER_TURN_WINDOW_MS,
             stale_active_logical_wait_ms: DEFAULT_STALE_ACTIVE_LOGICAL_WAIT_MS,
             long_person_wait_ms: DEFAULT_LONG_PERSON_WAIT_MS,
+            delivery_delay_warn_ms: DEFAULT_DELIVERY_DELAY_WARN_MS,
+            delivery_delay_critical_ms: DEFAULT_DELIVERY_DELAY_CRITICAL_MS,
+            server_stall_warn_ms: DEFAULT_SERVER_STALL_WARN_MS,
+            server_stall_critical_ms: DEFAULT_SERVER_STALL_CRITICAL_MS,
+            browser_box_hang_warn_ms: DEFAULT_BROWSER_BOX_HANG_WARN_MS,
+            browser_box_hang_critical_ms: DEFAULT_BROWSER_BOX_HANG_CRITICAL_MS,
+            runtime_event_ttl_ms: DEFAULT_RUNTIME_EVENT_TTL_MS,
             ring_capacity: DEFAULT_RING_CAPACITY,
         }
     }
@@ -213,12 +307,19 @@ struct Finding {
     detail: String,
 }
 
+struct RingEntry {
+    event: AnomalyEvent,
+    /// `Some(deadline_ms)` for TTL-expiring runtime events (`server_stall`, `browser_box_hang`);
+    /// `None` for sweep-managed state anomalies resolved on the next clean sweep.
+    expires_at_ms: Option<i64>,
+}
+
 struct WatchdogState {
     config: Config,
     last_sweep_ms: Option<i64>,
     sweep_duration_ms: u64,
     total_detected: u64,
-    ring: VecDeque<AnomalyEvent>,
+    ring: VecDeque<RingEntry>,
 }
 
 impl WatchdogState {
@@ -232,28 +333,41 @@ impl WatchdogState {
         }
     }
 
-    fn apply(&mut self, findings: Vec<Finding>, now_ms: i64, duration_ms: u64, capacity: usize) {
-        let cap = capacity.max(1);
-        let mut seen: HashSet<(&'static str, String)> = HashSet::with_capacity(findings.len());
-
-        for finding in findings {
-            let id = (finding.kind, finding.key.clone());
-            if !seen.insert(id) {
-                continue;
+    fn expire_runtime(&mut self, now_ms: i64) {
+        for entry in &mut self.ring {
+            if entry.event.resolved_ms.is_none()
+                && let Some(deadline) = entry.expires_at_ms
+                && now_ms >= deadline
+            {
+                entry.event.resolved_ms = Some(deadline);
             }
-            if let Some(existing) = self.ring.iter_mut().find(|event| {
-                event.resolved_ms.is_none()
-                    && event.kind == finding.kind
-                    && event.key == finding.key
-            }) {
-                existing.last_seen_ms = now_ms;
-                existing.severity = finding.severity;
-                existing.subject = finding.subject;
-                existing.detail = finding.detail;
-            } else {
-                self.total_detected = self.total_detected.saturating_add(1);
-                self.evict_for_insert(cap);
-                self.ring.push_back(AnomalyEvent {
+        }
+    }
+
+    fn record_runtime(&mut self, finding: Finding, now_ms: i64) {
+        self.expire_runtime(now_ms);
+        let cap = self.config.ring_capacity.max(1);
+        let ttl_ms = self.config.runtime_event_ttl_ms.max(1);
+        let deadline = now_ms.saturating_add(ttl_ms);
+
+        if let Some(existing) = self.ring.iter_mut().find(|entry| {
+            entry.expires_at_ms.is_some()
+                && entry.event.resolved_ms.is_none()
+                && entry.event.kind == finding.kind
+                && entry.event.key == finding.key
+        }) {
+            existing.event.last_seen_ms = now_ms;
+            if finding.severity == Severity::Critical || existing.event.severity == Severity::Warn {
+                existing.event.severity = finding.severity;
+                existing.event.subject = finding.subject;
+                existing.event.detail = finding.detail;
+                existing.expires_at_ms = Some(deadline);
+            }
+        } else {
+            self.total_detected = self.total_detected.saturating_add(1);
+            self.evict_for_insert(cap);
+            self.ring.push_back(RingEntry {
+                event: AnomalyEvent {
                     kind: finding.kind,
                     key: finding.key,
                     severity: finding.severity,
@@ -262,13 +376,61 @@ impl WatchdogState {
                     first_seen_ms: now_ms,
                     last_seen_ms: now_ms,
                     resolved_ms: None,
+                },
+                expires_at_ms: Some(deadline),
+            });
+        }
+
+        while self.ring.len() > cap {
+            self.evict_one();
+        }
+    }
+
+    fn apply(&mut self, findings: Vec<Finding>, now_ms: i64, duration_ms: u64, capacity: usize) {
+        self.expire_runtime(now_ms);
+        let cap = capacity.max(1);
+        let mut seen: HashSet<(&'static str, String)> = HashSet::with_capacity(findings.len());
+
+        for finding in findings {
+            let id = (finding.kind, finding.key.clone());
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(existing) = self.ring.iter_mut().find(|entry| {
+                entry.expires_at_ms.is_none()
+                    && entry.event.resolved_ms.is_none()
+                    && entry.event.kind == finding.kind
+                    && entry.event.key == finding.key
+            }) {
+                existing.event.last_seen_ms = now_ms;
+                existing.event.severity = finding.severity;
+                existing.event.subject = finding.subject;
+                existing.event.detail = finding.detail;
+            } else {
+                self.total_detected = self.total_detected.saturating_add(1);
+                self.evict_for_insert(cap);
+                self.ring.push_back(RingEntry {
+                    event: AnomalyEvent {
+                        kind: finding.kind,
+                        key: finding.key,
+                        severity: finding.severity,
+                        subject: finding.subject,
+                        detail: finding.detail,
+                        first_seen_ms: now_ms,
+                        last_seen_ms: now_ms,
+                        resolved_ms: None,
+                    },
+                    expires_at_ms: None,
                 });
             }
         }
 
-        for event in &mut self.ring {
-            if event.resolved_ms.is_none() && !seen.contains(&(event.kind, event.key.clone())) {
-                event.resolved_ms = Some(now_ms);
+        for entry in &mut self.ring {
+            if entry.expires_at_ms.is_none()
+                && entry.event.resolved_ms.is_none()
+                && !seen.contains(&(entry.event.kind, entry.event.key.clone()))
+            {
+                entry.event.resolved_ms = Some(now_ms);
             }
         }
 
@@ -286,9 +448,20 @@ impl WatchdogState {
         }
     }
 
-    /// Prefers evicting the oldest resolved anomaly so active alerts remain visible.
+    /// Prefers evicting the oldest resolved anomaly, then oldest runtime spike, so active sweep
+    /// alerts remain visible.
     fn evict_one(&mut self) {
-        if let Some(idx) = self.ring.iter().position(|event| event.resolved_ms.is_some()) {
+        if let Some(idx) = self
+            .ring
+            .iter()
+            .position(|entry| entry.event.resolved_ms.is_some())
+        {
+            self.ring.remove(idx);
+        } else if let Some(idx) = self
+            .ring
+            .iter()
+            .position(|entry| entry.expires_at_ms.is_some())
+        {
             self.ring.remove(idx);
         } else {
             self.ring.pop_front();
@@ -305,20 +478,23 @@ impl WatchdogState {
             (KIND_STUCK_USER_TURN, 0usize),
             (KIND_STALE_ACTIVE_LOGICAL, 0usize),
             (KIND_LONG_PERSON_WAIT, 0usize),
+            (KIND_DELIVERY_DELAY, 0usize),
+            (KIND_SERVER_STALL, 0usize),
+            (KIND_BROWSER_BOX_HANG, 0usize),
         ]);
 
-        for event in self.ring.iter().rev() {
-            if event.resolved_ms.is_none() {
-                match event.severity {
+        for entry in self.ring.iter().rev() {
+            if entry.event.resolved_ms.is_none() {
+                match entry.event.severity {
                     Severity::Warn => active_warn += 1,
                     Severity::Critical => active_critical += 1,
                 }
-                *by_kind.entry(event.kind).or_insert(0) += 1;
-                active.push(event.clone());
+                *by_kind.entry(entry.event.kind).or_insert(0) += 1;
+                active.push(entry.event.clone());
             }
         }
 
-        let recent: Vec<AnomalyEvent> = self.ring.iter().rev().cloned().collect();
+        let recent: Vec<AnomalyEvent> = self.ring.iter().rev().map(|e| e.event.clone()).collect();
         let counts = Counts {
             active: active.len(),
             active_warn,
@@ -339,6 +515,7 @@ impl WatchdogState {
 }
 
 pub(crate) struct Watchdog {
+    config: Config,
     state: Mutex<WatchdogState>,
 }
 
@@ -351,8 +528,17 @@ impl Default for Watchdog {
 impl Watchdog {
     pub(crate) fn new(config: Config) -> Self {
         Self {
+            config,
             state: Mutex::new(WatchdogState::new(config)),
         }
+    }
+
+    pub(crate) fn server_stall_warn_ms(&self) -> u64 {
+        self.config.server_stall_warn_ms
+    }
+
+    pub(crate) fn browser_box_hang_warn_ms(&self) -> u64 {
+        self.config.browser_box_hang_warn_ms
     }
 
     pub(crate) fn has_swept(&self) -> bool {
@@ -364,20 +550,128 @@ impl Watchdog {
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
-        self.state
+        self.snapshot_at(now())
+    }
+
+    pub(crate) fn snapshot_at(&self, now_ms: i64) -> Snapshot {
+        let mut guard = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.expire_runtime(now_ms);
+        guard.snapshot()
+    }
+
+    fn record_runtime_finding(&self, finding: Finding, now_ms: i64) {
+        // Non-blocking try_lock: recording a runtime stall must never block a request
+        // or contend with SQLite writers.
+        match self.state.try_lock() {
+            Ok(mut guard) => guard.record_runtime(finding, now_ms),
+            Err(TryLockError::Poisoned(err)) => err.into_inner().record_runtime(finding, now_ms),
+            Err(TryLockError::WouldBlock) => {}
+        }
+    }
+
+    pub(crate) fn record_api_stall(&self, method: &str, route: &str, status: u16, elapsed_ms: u64) {
+        self.record_api_stall_at(method, route, status, elapsed_ms, now());
+    }
+
+    pub(crate) fn record_api_stall_at(
+        &self,
+        method: &str,
+        route: &str,
+        status: u16,
+        elapsed_ms: u64,
+        now_ms: i64,
+    ) {
+        if elapsed_ms <= self.config.server_stall_warn_ms {
+            return;
+        }
+        let severity = if elapsed_ms > self.config.server_stall_critical_ms {
+            Severity::Critical
+        } else {
+            Severity::Warn
+        };
+        self.record_runtime_finding(
+            Finding {
+                kind: KIND_SERVER_STALL,
+                key: format!("api:{method} {route}"),
+                severity,
+                subject: format!("{method} {route}"),
+                detail: format!(
+                    "API request {method} {route} took {elapsed_ms}ms (HTTP {status}, warn >{}ms, critical >{}ms)",
+                    self.config.server_stall_warn_ms, self.config.server_stall_critical_ms
+                ),
+            },
+            now_ms,
+        );
+    }
+
+    pub(crate) fn record_sqlite_writer_stall(&self, op: &str, elapsed_ms: u64) {
+        self.record_sqlite_writer_stall_at(op, elapsed_ms, now());
+    }
+
+    pub(crate) fn record_sqlite_writer_stall_at(&self, op: &str, elapsed_ms: u64, now_ms: i64) {
+        if elapsed_ms <= self.config.server_stall_warn_ms {
+            return;
+        }
+        let severity = if elapsed_ms > self.config.server_stall_critical_ms {
+            Severity::Critical
+        } else {
+            Severity::Warn
+        };
+        self.record_runtime_finding(
+            Finding {
+                kind: KIND_SERVER_STALL,
+                key: format!("sqlite:{op}"),
+                severity,
+                subject: format!("sqlite:{op}"),
+                detail: format!(
+                    "SQLite writer {op} stalled {elapsed_ms}ms (warn >{}ms, critical >{}ms)",
+                    self.config.server_stall_warn_ms, self.config.server_stall_critical_ms
+                ),
+            },
+            now_ms,
+        );
+    }
+
+    pub(crate) fn record_browser_box_hang(&self, bot: &str, op: &str, elapsed_ms: u64) {
+        self.record_browser_box_hang_at(bot, op, elapsed_ms, now());
+    }
+
+    pub(crate) fn record_browser_box_hang_at(
+        &self,
+        bot: &str,
+        op: &str,
+        elapsed_ms: u64,
+        now_ms: i64,
+    ) {
+        if elapsed_ms <= self.config.browser_box_hang_warn_ms {
+            return;
+        }
+        let severity = if elapsed_ms > self.config.browser_box_hang_critical_ms {
+            Severity::Critical
+        } else {
+            Severity::Warn
+        };
+        self.record_runtime_finding(
+            Finding {
+                kind: KIND_BROWSER_BOX_HANG,
+                key: format!("browser_box:{bot}:{op}"),
+                severity,
+                subject: format!("bot:{bot} {op}"),
+                detail: format!(
+                    "Browser Box operation '{op}' for bot:{bot} took {elapsed_ms}ms (warn >{}ms, critical >{}ms)",
+                    self.config.browser_box_hang_warn_ms, self.config.browser_box_hang_critical_ms
+                ),
+            },
+            now_ms,
+        );
     }
 
     /// Runs a full read-only sweep using the default configuration and current wall clock.
     pub(crate) fn sweep(&self, history: &History) -> rusqlite::Result<Snapshot> {
-        let config = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .config;
-        self.sweep_at(history, now(), config)
+        self.sweep_at(history, now(), self.config)
     }
 
     /// Runs a full read-only sweep at `now_ms` with explicit thresholds.
@@ -398,6 +692,7 @@ impl Watchdog {
             let reader = history.reader()?;
             check_stuck_user_turn(&reader, now_ms, config, &mut findings)?;
             check_stale_active_logical(&reader, now_ms, config, &mut findings)?;
+            check_delivery_delay(&reader, now_ms, config, &mut findings)?;
             check_long_person_wait(&reader, now_ms, config, &mut findings)?;
         }
 
@@ -623,6 +918,157 @@ fn check_long_person_wait(
     Ok(())
 }
 
+fn check_delivery_delay(
+    db: &Connection,
+    now_ms: i64,
+    config: Config,
+    out: &mut Vec<Finding>,
+) -> rusqlite::Result<()> {
+    let cutoff_ms = now_ms.saturating_sub(config.delivery_delay_warn_ms);
+    let warn_secs = config.delivery_delay_warn_ms / 1_000;
+    let crit_secs = config.delivery_delay_critical_ms / 1_000;
+
+    {
+        let mut stmt = db.prepare_cached(DELIVERY_DELAY_OUTBOX_SQL)?;
+        let rows = stmt.query_map(params![now_ms, cutoff_ms], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (outbox_id, bot_id, cause, ready_ms) = row?;
+            let wait_ms = now_ms.saturating_sub(ready_ms).max(0);
+            let wait_secs = wait_ms / 1_000;
+            let severity = if wait_ms > config.delivery_delay_critical_ms {
+                Severity::Critical
+            } else {
+                Severity::Warn
+            };
+            out.push(Finding {
+                kind: KIND_DELIVERY_DELAY,
+                key: format!("outbox:{outbox_id}"),
+                severity,
+                subject: format!("bot:{bot_id} outbox:{outbox_id}"),
+                detail: format!(
+                    "Unblocked bot_outbox #{outbox_id} ({cause}) waited {wait_secs}s without delivery (warn >{warn_secs}s, critical >{crit_secs}s)"
+                ),
+            });
+        }
+    }
+
+    {
+        let mut stmt = db.prepare_cached(DELIVERY_DELAY_PERSON_SQL)?;
+        let rows = stmt.query_map([cutoff_ms], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (pending_id, bot_id, task_id, created_at_ms) = row?;
+            let wait_ms = now_ms.saturating_sub(created_at_ms).max(0);
+            let wait_secs = wait_ms / 1_000;
+            let severity = if wait_ms > config.delivery_delay_critical_ms {
+                Severity::Critical
+            } else {
+                Severity::Warn
+            };
+            let subject = bot_id
+                .as_deref()
+                .map(|b| format!("bot:{b} task:{task_id}"))
+                .unwrap_or_else(|| format!("task:{task_id}"));
+            out.push(Finding {
+                kind: KIND_DELIVERY_DELAY,
+                key: format!("person_pending:{pending_id}"),
+                severity,
+                subject,
+                detail: format!(
+                    "Unblocked person_pending #{pending_id} (task #{task_id}) waited {wait_secs}s without delivery (warn >{warn_secs}s, critical >{crit_secs}s)"
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Returns true for paths that must never be counted as `server_stall` (non-API assets,
+/// streaming/SSE/websocket/terminal endpoints, and Browser Box video/install routes).
+pub(crate) fn is_excluded_api_path(path: &str) -> bool {
+    if !path.starts_with("/api/") {
+        return true;
+    }
+    if path.contains("/browser-box/vnc")
+        || path.contains("/browser-box/h264")
+        || path == "/api/browser-box/install"
+    {
+        return true;
+    }
+    path.split('/')
+        .any(|seg| matches!(seg, "events" | "stream" | "ws" | "terminal"))
+}
+
+fn is_excluded_api_request(method: &Method, path: &str) -> bool {
+    is_excluded_api_path(path)
+        || (*method == Method::POST
+            && matches!(
+                path,
+                "/api/browser-box" | "/api/browser-boxes/{bot}" | "/api/browser-boxes/{bot}/stop"
+            ))
+}
+
+fn is_streaming_response(response: &Response) -> bool {
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return true;
+    }
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.split(';').next().unwrap_or("").trim())
+        .is_some_and(|mime| mime.eq_ignore_ascii_case("text/event-stream"))
+}
+
+/// Axum `route_layer` middleware recording `/api/*` request stalls (>500ms warn, >2000ms critical)
+/// into the in-memory watchdog ring buffer with zero locking on the fast path.
+pub(crate) async fn track_api_latency(
+    State(w): State<Workspace>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let matched_path = request.extensions().get::<MatchedPath>().cloned();
+    let is_upgrade = request.headers().contains_key(header::UPGRADE);
+
+    if is_upgrade
+        || is_excluded_api_request(&method, uri.path())
+        || matched_path
+            .as_ref()
+            .is_some_and(|m| is_excluded_api_request(&method, m.as_str()))
+    {
+        return next.run(request).await;
+    }
+
+    let started = Instant::now();
+    let response = next.run(request).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let watchdog = w.history.bots_cache().live_watchdog();
+    if elapsed_ms > watchdog.server_stall_warn_ms() && !is_streaming_response(&response) {
+        let route = matched_path
+            .as_ref()
+            .map(MatchedPath::as_str)
+            .unwrap_or_else(|| uri.path());
+        watchdog.record_api_stall(method.as_str(), route, response.status().as_u16(), elapsed_ms);
+    }
+    response
+}
+
 /// Spawns the periodic read-only watchdog sweep task (every 30s, off the SQLite write lock).
 pub(crate) fn start_serving(history: History) {
     tokio::spawn(async move {
@@ -783,6 +1229,9 @@ mod tests {
         assert_eq!(snap.counts.by_kind.get(KIND_STUCK_USER_TURN), Some(&0));
         assert_eq!(snap.counts.by_kind.get(KIND_STALE_ACTIVE_LOGICAL), Some(&0));
         assert_eq!(snap.counts.by_kind.get(KIND_LONG_PERSON_WAIT), Some(&0));
+        assert_eq!(snap.counts.by_kind.get(KIND_DELIVERY_DELAY), Some(&0));
+        assert_eq!(snap.counts.by_kind.get(KIND_SERVER_STALL), Some(&0));
+        assert_eq!(snap.counts.by_kind.get(KIND_BROWSER_BOX_HANG), Some(&0));
     }
 
     #[test]
@@ -1305,6 +1754,269 @@ mod tests {
         assert!(
             !wait_plan.iter().any(|line| scans_journal(line)),
             "LONG_PERSON_WAIT_SQL must never scan journal: {wait_plan:?}"
+        );
+
+        let scans_delivery_tables = |line: &str| {
+            scans_journal(line)
+                || line.contains("SCAN bot_outbox")
+                || line.contains("SCAN o ")
+                || line.ends_with("SCAN o")
+                || line.contains("SCAN person_pending")
+                || line.contains("SCAN p ")
+                || line.ends_with("SCAN p")
+        };
+
+        let outbox_delay_plan: Vec<String> = reader
+            .prepare(&format!("EXPLAIN QUERY PLAN {DELIVERY_DELAY_OUTBOX_SQL}"))
+            .unwrap()
+            .query_map(params![1_000_000_i64, 985_000_i64], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            !outbox_delay_plan.iter().any(|line| scans_delivery_tables(line)),
+            "DELIVERY_DELAY_OUTBOX_SQL must never full-scan journal/bot_outbox/person_pending: {outbox_delay_plan:?}"
+        );
+        assert!(
+            outbox_delay_plan
+                .iter()
+                .any(|line| line.contains("SEARCH o USING INDEX bot_outbox_by_state")),
+            "DELIVERY_DELAY_OUTBOX_SQL must drive via bot_outbox_by_state index: {outbox_delay_plan:?}"
+        );
+
+        let person_delay_plan: Vec<String> = reader
+            .prepare(&format!("EXPLAIN QUERY PLAN {DELIVERY_DELAY_PERSON_SQL}"))
+            .unwrap()
+            .query_map([985_000_i64], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            !person_delay_plan.iter().any(|line| scans_delivery_tables(line)),
+            "DELIVERY_DELAY_PERSON_SQL must never full-scan journal/bot_outbox/person_pending: {person_delay_plan:?}"
+        );
+        assert!(
+            person_delay_plan
+                .iter()
+                .any(|line| line.contains("SEARCH p USING INDEX person_pending_waiting")),
+            "DELIVERY_DELAY_PERSON_SQL must drive via person_pending_waiting index: {person_delay_plan:?}"
+        );
+    }
+
+    #[test]
+    fn delivery_delay_triggers_for_unblocked_outbox_and_person_pending_and_ignores_blocked() {
+        let (_tmp, history) = testing::journal(&["Alpha", "Beta", "Sleepy"]);
+        let alpha = testing::bot(&history, "Alpha");
+        let beta = testing::bot(&history, "Beta");
+        let sleepy = testing::bot(&history, "Sleepy");
+        let watchdog = Watchdog::default();
+        let t0 = 40_000_000i64;
+
+        let (alpha_outbox, beta_pending) = {
+            let db = history.db().unwrap();
+            db.execute("UPDATE bots SET sleeping = 1 WHERE id = ?1", [&sleepy.id])
+                .unwrap();
+
+            // 1. Unblocked bot_outbox waiting 25s (>15s warn, <90s critical) on Alpha.
+            db.execute(
+                "INSERT INTO bot_outbox(bot, text, cause, state, created_ms, give_up_ms)
+                 VALUES(?1, 'Unblocked message', 'message', 'pending', ?2, ?3)",
+                params![alpha.id, t0 - 25_000, t0 + 600_000],
+            )
+            .unwrap();
+            let alpha_outbox = db.last_insert_rowid();
+
+            // 2. Blocked bot_outbox (busy working) on Alpha — must NOT trigger.
+            db.execute(
+                "INSERT INTO bot_outbox(bot, text, cause, state, created_ms, give_up_ms)
+                 VALUES(?1, 'Busy outcome', 'outcome', 'pending', ?2, ?3)",
+                params![alpha.id, t0 - 60_000, t0 + 600_000],
+            )
+            .unwrap();
+            let busy_outbox = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO bot_outbox_busy(outbox, original_deadline_ms, last_live_ms, reason)
+                 VALUES(?1, ?2, ?3, 'working')",
+                params![busy_outbox, t0 + 600_000, t0],
+            )
+            .unwrap();
+
+            // 3. Coalesce-held bot_outbox on Alpha — must NOT trigger.
+            db.execute(
+                "INSERT INTO bot_outbox(bot, text, cause, state, created_ms, give_up_ms, coalesce_hold_until_ms)
+                 VALUES(?1, 'Coalesced outcome', 'outcome', 'pending', ?2, ?3, ?4)",
+                params![alpha.id, t0 - 60_000, t0 + 600_000, t0 + 10_000],
+            )
+            .unwrap();
+
+            // 4. Outbox on sleeping bot — must NOT trigger.
+            db.execute(
+                "INSERT INTO bot_outbox(bot, text, cause, state, created_ms, give_up_ms)
+                 VALUES(?1, 'Sleeping note', 'note', 'pending', ?2, ?3)",
+                params![sleepy.id, t0 - 60_000, t0 + 600_000],
+            )
+            .unwrap();
+
+            // 5. Unblocked person_pending waiting 100s (>90s critical) on Beta.
+            db.execute(
+                "INSERT INTO journal(core_id, address, created_ms, agent, kind, state, text, at_ms, task_origin)
+                 VALUES('core', '', 0, ?1, 'task', 'pending', 'Delayed person msg', ?2, 'user')",
+                params![beta.agent_name, t0 - 100_000],
+            )
+            .unwrap();
+            let beta_task = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO person_pending(bot, core_id, address, created_ms, task, prompt, state, created_at_ms)
+                 VALUES(?1, 'core', '', 0, ?2, 'Delayed person msg', 'pending', ?3)",
+                params![beta.id, beta_task, t0 - 100_000],
+            )
+            .unwrap();
+            let beta_pending = db.last_insert_rowid();
+
+            (alpha_outbox, beta_pending)
+        };
+
+        let snap1 = watchdog.sweep_at(&history, t0, Config::default()).unwrap();
+        assert_eq!(snap1.counts.by_kind.get(KIND_DELIVERY_DELAY), Some(&2));
+        assert_eq!(snap1.counts.active_warn, 1);
+        assert_eq!(snap1.counts.active_critical, 1);
+
+        let outbox_event = snap1
+            .active
+            .iter()
+            .find(|e| e.key == format!("outbox:{alpha_outbox}"))
+            .expect("expected unblocked bot_outbox delivery_delay");
+        assert_eq!(outbox_event.kind, KIND_DELIVERY_DELAY);
+        assert_eq!(outbox_event.severity, Severity::Warn);
+
+        let person_event = snap1
+            .active
+            .iter()
+            .find(|e| e.key == format!("person_pending:{beta_pending}"))
+            .expect("expected unblocked person_pending delivery_delay");
+        assert_eq!(person_event.kind, KIND_DELIVERY_DELAY);
+        assert_eq!(person_event.severity, Severity::Critical);
+
+        // Escalates alpha_outbox to Critical once >90s old.
+        let snap2 = watchdog
+            .sweep_at(&history, t0 + 70_000, Config::default())
+            .unwrap();
+        let outbox_crit = snap2
+            .active
+            .iter()
+            .find(|e| e.key == format!("outbox:{alpha_outbox}"))
+            .unwrap();
+        assert_eq!(outbox_crit.severity, Severity::Critical);
+
+        // Delivering both resolves delivery_delay cleanly.
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE bot_outbox SET state = 'typed', typed_ms = ?2 WHERE id = ?1",
+                params![alpha_outbox, t0 + 75_000],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE person_pending SET state = 'delivered', finished_ms = ?2 WHERE id = ?1",
+                params![beta_pending, t0 + 75_000],
+            )
+            .unwrap();
+        }
+        let snap3 = watchdog
+            .sweep_at(&history, t0 + 80_000, Config::default())
+            .unwrap();
+        assert_eq!(snap3.counts.by_kind.get(KIND_DELIVERY_DELAY), Some(&0));
+        assert_eq!(snap3.counts.active, 0);
+    }
+
+    #[test]
+    fn server_stall_records_api_and_sqlite_stalls_with_ttl_expiry() {
+        let (_tmp, history) = testing::journal(&["Worker"]);
+        let watchdog = Watchdog::default();
+        let t0 = 50_000_000i64;
+
+        // Excluded streaming/ws/upgrade/non-API paths vs tracked API paths.
+        assert!(is_excluded_api_path("/workspace.js"));
+        assert!(is_excluded_api_path("/api/bots/events"));
+        assert!(is_excluded_api_path("/api/agents/a1/1/events"));
+        assert!(is_excluded_api_path("/api/live/stream"));
+        assert!(is_excluded_api_path("/api/terminal/ws"));
+        assert!(is_excluded_api_path("/api/browser-box/vnc"));
+        assert!(is_excluded_api_path("/api/browser-box/h264"));
+        assert!(!is_excluded_api_path("/api/update"));
+        assert!(!is_excluded_api_path("/api/bots"));
+        assert!(!is_excluded_api_path("/api/metrics/live-anomalies"));
+
+        // Below threshold (<=500ms) does not record anything.
+        watchdog.record_api_stall_at("GET", "/api/bots", 200, 500, t0);
+        watchdog.record_sqlite_writer_stall_at("lock_wait", 500, t0);
+        assert_eq!(watchdog.snapshot_at(t0).counts.active, 0);
+
+        // Warn (>500ms) for API and SQLite writer stalls.
+        watchdog.record_api_stall_at("GET", "/api/bots", 200, 750, t0);
+        watchdog.record_sqlite_writer_stall_at("bots_write_hold", 820, t0);
+        let snap1 = watchdog.snapshot_at(t0 + 1_000);
+        assert_eq!(snap1.counts.active, 2);
+        assert_eq!(snap1.counts.active_warn, 2);
+        assert_eq!(snap1.counts.active_critical, 0);
+        assert_eq!(snap1.counts.by_kind.get(KIND_SERVER_STALL), Some(&2));
+
+        // Escalates to Critical (>2000ms) in place without duplicating.
+        watchdog.record_api_stall_at("GET", "/api/bots", 200, 2_400, t0 + 10_000);
+        let snap2 = watchdog.snapshot_at(t0 + 11_000);
+        assert_eq!(snap2.counts.active, 2);
+        assert_eq!(snap2.counts.active_warn, 1);
+        assert_eq!(snap2.counts.active_critical, 1);
+        assert_eq!(snap2.counts.total_detected, 2);
+
+        // Clean DB sweep during the 5m TTL does NOT clear active runtime stall events.
+        let snap_mid = watchdog
+            .sweep_at(&history, t0 + 60_000, Config::default())
+            .unwrap();
+        assert_eq!(snap_mid.counts.by_kind.get(KIND_SERVER_STALL), Some(&2));
+
+        // After the 5m TTL passes, both transient stalls resolve cleanly.
+        let snap_expired = watchdog.snapshot_at(t0 + 10_000 + DEFAULT_RUNTIME_EVENT_TTL_MS);
+        assert_eq!(snap_expired.counts.active, 0);
+        assert_eq!(snap_expired.counts.by_kind.get(KIND_SERVER_STALL), Some(&0));
+        assert_eq!(snap_expired.recent.len(), 2);
+        assert!(snap_expired.recent.iter().all(|e| e.resolved_ms.is_some()));
+    }
+
+    #[test]
+    fn browser_box_hang_records_warn_critical_and_expires_after_ttl() {
+        let watchdog = Watchdog::default();
+        let t0 = 60_000_000i64;
+
+        // <=5000ms ignored.
+        watchdog.record_browser_box_hang_at("alpha", "browser_snapshot", 5_000, t0);
+        assert_eq!(watchdog.snapshot_at(t0).counts.active, 0);
+
+        // >5000ms -> Warn.
+        watchdog.record_browser_box_hang_at("alpha", "browser_snapshot", 6_500, t0);
+        let snap1 = watchdog.snapshot_at(t0 + 1_000);
+        assert_eq!(snap1.counts.active, 1);
+        assert_eq!(snap1.counts.active_warn, 1);
+        assert_eq!(snap1.counts.active_critical, 0);
+        assert_eq!(snap1.counts.by_kind.get(KIND_BROWSER_BOX_HANG), Some(&1));
+        assert_eq!(snap1.active[0].kind, KIND_BROWSER_BOX_HANG);
+        assert_eq!(snap1.active[0].key, "browser_box:alpha:browser_snapshot");
+
+        // >15000ms -> Critical on same key escalates in place.
+        watchdog.record_browser_box_hang_at("alpha", "browser_snapshot", 16_200, t0 + 5_000);
+        let snap2 = watchdog.snapshot_at(t0 + 6_000);
+        assert_eq!(snap2.counts.active, 1);
+        assert_eq!(snap2.counts.active_critical, 1);
+        assert_eq!(snap2.counts.total_detected, 1);
+        assert_eq!(snap2.active[0].severity, Severity::Critical);
+
+        // Resolves cleanly once TTL elapses.
+        let snap3 = watchdog.snapshot_at(t0 + 5_000 + DEFAULT_RUNTIME_EVENT_TTL_MS);
+        assert_eq!(snap3.counts.active, 0);
+        assert_eq!(snap3.counts.by_kind.get(KIND_BROWSER_BOX_HANG), Some(&0));
+        assert_eq!(
+            snap3.recent[0].resolved_ms,
+            Some(t0 + 5_000 + DEFAULT_RUNTIME_EVENT_TTL_MS)
         );
     }
 

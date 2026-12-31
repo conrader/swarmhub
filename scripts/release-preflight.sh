@@ -129,10 +129,13 @@ if wanted scripts; then
   for script in scripts/release-preflight.sh scripts/fast-release-m4.sh; do
     bash -n "$script" 2> "$LOGS/syntax.log" || fail "scripts: $script does not parse: $(head -n 1 "$LOGS/syntax.log")"
   done
-  for script in scripts/release_feed.py scripts/release_sync.py scripts/workspace-manifest.py scripts/configure-updates.py scripts/verify-published-update.py; do
+  for script in scripts/release_feed.py scripts/release_sync.py scripts/workspace-manifest.py scripts/configure-updates.py scripts/verify-published-update.py scripts/live-consistency-check.py; do
     python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$script" 2> "$LOGS/syntax.log" \
       || fail "scripts: $script does not parse: $(tail -n 1 "$LOGS/syntax.log")"
   done
+  if ! python3 -m unittest scripts/test_live_consistency_check.py > "$LOGS/live-consistency-tests.log" 2>&1; then
+    fail "scripts: scripts/test_live_consistency_check.py failed: $(first_error "$LOGS/live-consistency-tests.log")"
+  fi
   (( FAILED > before )) || ok "scripts"
 fi
 

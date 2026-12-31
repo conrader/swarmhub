@@ -1085,6 +1085,10 @@ fn workspace_router(workspace: Workspace) -> Router {
         .route("/api/agents/{id}/{created}/interrupt", post(interrupt))
         .route("/api/agents/{id}/{created}/end", post(end))
         .route("/api/agents/{id}/{created}/end-if-idle", post(end_if_idle))
+        .route_layer(middleware::from_fn_with_state(
+            workspace.clone(),
+            bots::live_watchdog::track_api_latency,
+        ))
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn(compress_json_response))
         .layer(middleware::from_fn_with_state(
