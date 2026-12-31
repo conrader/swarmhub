@@ -1841,11 +1841,11 @@ mod tests {
             )
             .unwrap();
 
-            // 3. Coalesce-held bot_outbox on Alpha — must NOT trigger.
+            // 3. Coalesce-held bot_outbox on Alpha — must NOT trigger while hold is active.
             db.execute(
                 "INSERT INTO bot_outbox(bot, text, cause, state, created_ms, give_up_ms, coalesce_hold_until_ms)
                  VALUES(?1, 'Coalesced outcome', 'outcome', 'pending', ?2, ?3, ?4)",
-                params![alpha.id, t0 - 60_000, t0 + 600_000, t0 + 10_000],
+                params![alpha.id, t0 - 60_000, t0 + 600_000, t0 + 200_000],
             )
             .unwrap();
 
