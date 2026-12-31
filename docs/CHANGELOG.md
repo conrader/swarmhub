@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.282 (2027-01-01)
+
+- Fixes stuck bot outbox queues where an expired zero-write delivery (`phase='stopped'`) kept pinning its `dispatch_sections` slot and blocking retries behind a unique constraint, and stops `expire_pending` from infinitely resurrecting held outcomes after repeated non-busy transport refusals.
+- Eliminates multi-second startup lock stalls in `recover_outbox` by driving legacy check-in recovery through the partial `bot_outbox_unanswered_checkins` index instead of scanning all typed/failed outbox rows, and separates SQLite `BEGIN IMMEDIATE` wait time from transaction execution time with caller attribution in live stall diagnostics.
+
 ## 0.8.281 (2026-12-31)
 
 - Adds an always-on read-only live-usage anomaly watchdog (`GET /api/metrics/live-anomalies`, `swarmhub-herdr metrics anomalies`) covering SQLite WAL bloat, reply spool backlog, stuck user turns, stale active sessions, long waits, >500 ms server/SQLite stalls, >15 s unblocked delivery delays, and >5 s Browser Box operation hangs, plus a read-only `scripts/live-consistency-check.py` smoke probe wired into release preflight.

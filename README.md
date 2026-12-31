@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.281`)
+## At a Glance (`v0.8.282`)
 
 <p align="center">
   <picture>
@@ -84,12 +84,11 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.281](docs/releases/v0.8.281.md) *(build 313)*
-- Adds an always-on read-only live-usage anomaly watchdog (`GET /api/metrics/live-anomalies`, `swarmhub-herdr metrics anomalies`) covering SQLite WAL bloat, reply spool backlog, stuck user turns, stale active sessions, long waits, >500 ms server/SQLite stalls, >15 s unblocked delivery delays, and >5 s Browser Box operation hangs, plus a read-only `scripts/live-consistency-check.py` smoke probe wired into release preflight.
-- Adds macOS UI-vs-server state consistency auditing and Browser Box >5 s connecting-hang diagnostics to `UIClickDiagnostics`, detecting standing mismatches (`Ready` vs active/queued >15 s, `Working` >30 s vs idle) and stale foreground unread badges without disrupting viewer reconnects.
-- Eliminates remaining multi-second SQLite writer-lock stalls by moving read-only workspace routes onto WAL readers, rewriting `journal` lookups off full-table scans, and adding covering indexes on `bot_outbox` and `person_pending` (migration 183).
+### [SwarmHub 0.8.282](docs/releases/v0.8.282.md) *(build 314)*
+- Fixes stuck bot outbox queues where an expired zero-write delivery (`phase='stopped'`) kept pinning its `dispatch_sections` slot and blocking retries behind a unique constraint, and stops `expire_pending` from infinitely resurrecting held outcomes after repeated non-busy transport refusals.
+- Eliminates multi-second startup lock stalls in `recover_outbox` by driving legacy check-in recovery through the partial `bot_outbox_unanswered_checkins` index instead of scanning all typed/failed outbox rows, and separates SQLite `BEGIN IMMEDIATE` wait time from transaction execution time with caller attribution in live stall diagnostics.
 
-[Everything in 0.8.281](docs/releases/v0.8.281.md)
+[Everything in 0.8.282](docs/releases/v0.8.282.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.258` – `v0.8.275`)
