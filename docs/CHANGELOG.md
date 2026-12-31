@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.281 (2026-12-31)
+
+- Adds an always-on read-only live-usage anomaly watchdog (`GET /api/metrics/live-anomalies`, `swarmhub-herdr metrics anomalies`) covering SQLite WAL bloat, reply spool backlog, stuck user turns, stale active sessions, long waits, >500 ms server/SQLite stalls, >15 s unblocked delivery delays, and >5 s Browser Box operation hangs, plus a read-only `scripts/live-consistency-check.py` smoke probe wired into release preflight.
+- Adds macOS UI-vs-server state consistency auditing and Browser Box >5 s connecting-hang diagnostics to `UIClickDiagnostics`, detecting standing mismatches (`Ready` vs active/queued >15 s, `Working` >30 s vs idle) and stale foreground unread badges without disrupting viewer reconnects.
+- Eliminates remaining multi-second SQLite writer-lock stalls by moving read-only workspace routes onto WAL readers, rewriting `journal` lookups off full-table scans, and adding covering indexes on `bot_outbox` and `person_pending` (migration 183).
+
 ## 0.8.280 (2026-12-30)
 
 - Adds a durable local reply spool (`claude-reply-spool/`) and serialized daemon drain for `capture-claude-reply` so Claude Code `Stop` replies are never dropped or left stuck during transient SQLite busy/lock stalls, with deduplicated transcript recovery.

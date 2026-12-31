@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.280`)
+## At a Glance (`v0.8.281`)
 
 <p align="center">
   <picture>
@@ -84,11 +84,12 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.280](docs/releases/v0.8.280.md) *(build 312)*
-- Adds a durable local reply spool (`claude-reply-spool/`) and serialized daemon drain for `capture-claude-reply` so Claude Code `Stop` replies are never dropped or left stuck during transient SQLite busy/lock stalls, with deduplicated transcript recovery.
-- Restricts Opus (`opus`, `ag-opus`) in the default helper capability matrix exclusively to `vision_video_3d` (video & 3D graphics), routing all other helper kinds and code reviews to Gemini Neon/Helium first with `ag-sonnet` and Claude `sonnet` fallback.
+### [SwarmHub 0.8.281](docs/releases/v0.8.281.md) *(build 313)*
+- Adds an always-on read-only live-usage anomaly watchdog (`GET /api/metrics/live-anomalies`, `swarmhub-herdr metrics anomalies`) covering SQLite WAL bloat, reply spool backlog, stuck user turns, stale active sessions, long waits, >500 ms server/SQLite stalls, >15 s unblocked delivery delays, and >5 s Browser Box operation hangs, plus a read-only `scripts/live-consistency-check.py` smoke probe wired into release preflight.
+- Adds macOS UI-vs-server state consistency auditing and Browser Box >5 s connecting-hang diagnostics to `UIClickDiagnostics`, detecting standing mismatches (`Ready` vs active/queued >15 s, `Working` >30 s vs idle) and stale foreground unread badges without disrupting viewer reconnects.
+- Eliminates remaining multi-second SQLite writer-lock stalls by moving read-only workspace routes onto WAL readers, rewriting `journal` lookups off full-table scans, and adding covering indexes on `bot_outbox` and `person_pending` (migration 183).
 
-[Everything in 0.8.280](docs/releases/v0.8.280.md)
+[Everything in 0.8.281](docs/releases/v0.8.281.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.258` – `v0.8.275`)
