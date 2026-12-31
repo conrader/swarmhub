@@ -201,6 +201,7 @@ const DELIVERY_DELAY_PERSON_SQL: &str = "SELECT p.id, p.bot, p.task, p.created_a
     LEFT JOIN bots b ON b.id = p.bot AND b.removed_ms IS NULL
     WHERE p.state = 'pending'
       AND p.created_at_ms < ?1
+      AND p.created_at_ms > ?2
       AND coalesce(b.sleeping, 0) = 0
       AND NOT EXISTS (
           SELECT 1
@@ -357,11 +358,11 @@ impl WatchdogState {
                 && entry.event.key == finding.key
         }) {
             existing.event.last_seen_ms = now_ms;
+            existing.expires_at_ms = Some(deadline);
             if finding.severity == Severity::Critical || existing.event.severity == Severity::Warn {
                 existing.event.severity = finding.severity;
                 existing.event.subject = finding.subject;
                 existing.event.detail = finding.detail;
-                existing.expires_at_ms = Some(deadline);
             }
         } else {
             self.total_detected = self.total_detected.saturating_add(1);
@@ -960,8 +961,9 @@ fn check_delivery_delay(
     }
 
     {
+        let long_wait_cutoff_ms = now_ms.saturating_sub(config.long_person_wait_ms);
         let mut stmt = db.prepare_cached(DELIVERY_DELAY_PERSON_SQL)?;
-        let rows = stmt.query_map([cutoff_ms], |row| {
+        let rows = stmt.query_map(params![cutoff_ms, long_wait_cutoff_ms], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, Option<String>>(1)?,
@@ -1787,7 +1789,7 @@ mod tests {
         let person_delay_plan: Vec<String> = reader
             .prepare(&format!("EXPLAIN QUERY PLAN {DELIVERY_DELAY_PERSON_SQL}"))
             .unwrap()
-            .query_map([985_000_i64], |r| r.get(3))
+            .query_map(params![985_000_i64, 880_000_i64], |r| r.get(3))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
