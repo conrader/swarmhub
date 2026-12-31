@@ -7611,4 +7611,45 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn mission_outbox_and_person_pending_queries_use_covering_indexes() {
+        let f = Fixture::new(&["Jarvis", "Worker"]);
+        let db = f.history.db().unwrap();
+        let explain = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(args, |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+
+        let p1 = explain(
+            "SELECT max(created_ms) FROM bot_outbox WHERE mission=?1 AND state IN ('typed','typing','pending')",
+            &[&1i64],
+        );
+        assert!(
+            p1.iter().any(|s| s.contains("bot_outbox_by_mission")),
+            "last_cycle_start_ms must use bot_outbox_by_mission, got {p1:?}"
+        );
+
+        let p2 = explain(
+            "SELECT max(coalesce(typed_ms, created_ms)) FROM bot_outbox WHERE mission=?1 AND state IN ('typed','typing','pending')",
+            &[&1i64],
+        );
+        assert!(
+            p2.iter().any(|s| s.contains("bot_outbox_by_mission")),
+            "last_wake_ms outbox query must use bot_outbox_by_mission, got {p2:?}"
+        );
+
+        let p3 = explain(
+            "SELECT count(*) FROM person_pending WHERE bot = ?1 AND created_at_ms > ?2",
+            &[&"bot-1", &0i64],
+        );
+        assert!(
+            p3.iter().any(|s| s.contains("person_pending_by_bot_created")),
+            "new_delta_for_bot person_pending query must use person_pending_by_bot_created, got {p3:?}"
+        );
+    }
 }
