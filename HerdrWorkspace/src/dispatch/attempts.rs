@@ -168,12 +168,13 @@ pub(crate) fn enqueue(
         params![req.logical,lead.task,lead.outbox,req.client_id,req.launch,req.backend,req.address,req.created_ms,
             req.epoch,&digest[..],req.session,now,req.deadline_ms])?;
     for (pos, s) in req.sections.iter().enumerate() {
-        // A row whose last attempt was never sent can move to a new task, for example in the session
-        // that replaced the old one. Any other attempt keeps the row, so it is never sent twice.
+        // A row whose last attempt was never sent (`not_sent` or zero-write `stopped`) can move
+        // to a new task, for example in the session that replaced the old one. Any other attempt
+        // keeps the row, so it is never sent twice.
         sp.execute(
             "DELETE FROM dispatch_sections AS d WHERE d.outbox=?1 AND d.logical_delivery<>?2
              AND (SELECT a.phase FROM dispatch_attempts a WHERE a.logical_delivery=d.logical_delivery
-                  ORDER BY a.attempt DESC LIMIT 1)='not_sent'",
+                  ORDER BY a.attempt DESC LIMIT 1) IN ('not_sent','stopped')",
             params![s.outbox, req.logical],
         )?;
         if sp.execute(
@@ -1087,5 +1088,73 @@ mod tests {
         assert_eq!(rep.late_acks, 1);
         assert_eq!(latest(&db, "task:301").unwrap().unwrap().phase, "accepted");
         assert_eq!(latest(&db, "task:302").unwrap().unwrap().phase, "acknowledged");
+    }
+
+    #[test]
+    fn stopped_zero_write_delivery_releases_outbox_for_readmission_while_acknowledged_conflicts() {
+        let mut db = test_db();
+
+        // 1. Enqueue task:401 with outbox 701, fail with ZeroWrite, then expire past deadline -> `stopped`.
+        {
+            let mut tx = db.transaction().unwrap();
+            let secs = [Section { task: 401, outbox: Some(701) }];
+            let r = req("task:401", &secs, 1, 5_000);
+            assert_eq!(enqueue(&mut tx, &r, 100).unwrap(), Admission::Created);
+            let cur = latest(&tx, "task:401").unwrap().unwrap();
+            assert!(advance(&mut tx, &cur, Change::Reserve, 101).unwrap());
+            let cur = latest(&tx, "task:401").unwrap().unwrap();
+            assert!(advance(&mut tx, &cur, Change::Intent, 102).unwrap());
+            let cur = latest(&tx, "task:401").unwrap().unwrap();
+            assert!(advance(&mut tx, &cur, Change::ZeroWrite, 103).unwrap());
+            tx.commit().unwrap();
+        }
+        let rep = reconcile(&mut db, 5_000).unwrap();
+        assert_eq!(rep.cutoffs, 1);
+        assert_eq!(latest(&db, "task:401").unwrap().unwrap().phase, "stopped");
+
+        // 2. Re-admitting the same outbox under a new logical delivery succeeds cleanly.
+        {
+            let mut tx = db.transaction().unwrap();
+            let secs = [Section { task: 402, outbox: Some(701) }];
+            let r = req("task:402", &secs, 1, 10_000);
+            assert_eq!(enqueue(&mut tx, &r, 5_100).unwrap(), Admission::Created);
+            assert_eq!(sections(&tx, "task:402").unwrap(), secs);
+            assert!(sections(&tx, "task:401").unwrap().is_empty());
+
+            // Advance task:402 to `acknowledged`.
+            let cur = latest(&tx, "task:402").unwrap().unwrap();
+            assert!(advance(&mut tx, &cur, Change::Reserve, 5_101).unwrap());
+            let cur = latest(&tx, "task:402").unwrap().unwrap();
+            assert!(advance(&mut tx, &cur, Change::Intent, 5_102).unwrap());
+            let cur = latest(&tx, "task:402").unwrap().unwrap();
+            let ack = Evidence {
+                logical: &cur.logical,
+                launch: &cur.launch,
+                session: &cur.session,
+                turn: "turn-402",
+                attempt: cur.attempt,
+                epoch: cur.epoch,
+                digest: &cur.digest,
+                event: "consumed-402",
+                cursor: cur.cursor + 1,
+                kind: EvidenceKind::Consumed,
+            };
+            assert!(advance(&mut tx, &cur, Change::Evidence(ack), 5_103).unwrap());
+            tx.commit().unwrap();
+        }
+        assert_eq!(latest(&db, "task:402").unwrap().unwrap().phase, "acknowledged");
+
+        // 3. An acknowledged delivery still retains its outbox section and blocks re-admission.
+        {
+            let mut tx = db.transaction().unwrap();
+            let secs = [Section { task: 403, outbox: Some(701) }];
+            let r = req("task:403", &secs, 1, 15_000);
+            assert_eq!(enqueue(&mut tx, &r, 5_200).unwrap(), Admission::Conflict);
+            assert!(latest(&tx, "task:403").unwrap().is_none());
+            assert_eq!(
+                sections(&tx, "task:402").unwrap(),
+                vec![Section { task: 402, outbox: Some(701) }]
+            );
+        }
     }
 }

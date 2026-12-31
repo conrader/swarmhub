@@ -843,6 +843,17 @@ async fn serve_people(w: Workspace, poll: Duration) {
     }
 }
 
+/// Older versions treated interrupted check-ins as typed or failed. Re-read the
+/// original attempt via `bot_outbox_unanswered_checkins` (avoiding a full
+/// `MULTI-INDEX OR` scan of `bot_outbox_by_state`) before the unanswered timer can
+/// post a second copy.
+const RECOVER_LEGACY_CHECKINS_SQL: &str =
+    "UPDATE bot_outbox INDEXED BY bot_outbox_unanswered_checkins SET state='typing'
+     WHERE cause='checkin' AND outcome IS NULL
+       AND delivery_receipt IS NULL
+       AND (state='typed' OR (state='failed' AND task IS NOT NULL))
+       AND NOT (state='typed' AND EXISTS (SELECT 1 FROM journal WHERE id=bot_outbox.task AND state='sent'))";
+
 pub(crate) fn recover_outbox(history: &crate::History) {
     let _ = super::write(history, |ctx| {
         let _ = crate::history::reconcile_stale_active_tasks(ctx.db)?;
@@ -854,14 +865,7 @@ pub(crate) fn recover_outbox(history: &crate::History) {
                AND o.cause='message' AND o.state='typed' AND o.delivery_receipt='uncertain'",
             [],
         )?;
-        // Older versions treated interrupted check-ins as typed or failed. Re-read the
-        // original attempt before the unanswered timer can post a second copy.
-        ctx.db.execute(
-            "UPDATE bot_outbox SET state='typing' WHERE cause='checkin' AND outcome IS NULL
-             AND delivery_receipt IS NULL AND (state='typed' OR (state='failed' AND task IS NOT NULL))
-             AND NOT (state='typed' AND EXISTS (SELECT 1 FROM journal WHERE id=bot_outbox.task AND state='sent'))",
-            [],
-        )?;
+        ctx.db.execute(RECOVER_LEGACY_CHECKINS_SQL, [])?;
         let ids = ctx.db.prepare("SELECT id FROM bot_outbox WHERE state='typing' AND cause IN ('message','outcome','checkin')
             AND NOT EXISTS(SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)")?
             .query_map([], |r| r.get(0))?.collect::<Result<Vec<i64>,_>>()?;
@@ -8012,6 +8016,34 @@ pub(crate) mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert!(steps.iter().any(|s| s.contains("SEARCH l ") && s.contains("launch_key=?")), "{steps:?}");
+    }
+
+    #[test]
+    fn recover_outbox_legacy_checkins_uses_partial_index_without_state_scan() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = history.db().unwrap();
+        let mut plan = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {RECOVER_LEGACY_CHECKINS_SQL}"))
+            .unwrap();
+        let steps = plan
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.contains("USING INDEX bot_outbox_unanswered_checkins")),
+            "recover_outbox check-in query must drive via bot_outbox_unanswered_checkins: {steps:?}"
+        );
+        assert!(
+            !steps.iter().any(|s| s.contains("bot_outbox_by_state")),
+            "recover_outbox check-in query must never scan bot_outbox_by_state: {steps:?}"
+        );
+        assert!(
+            !steps.iter().any(|s| s.contains("MULTI-INDEX OR")),
+            "recover_outbox check-in query must not use MULTI-INDEX OR: {steps:?}"
+        );
     }
 
     #[test]

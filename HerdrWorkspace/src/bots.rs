@@ -1462,62 +1462,128 @@ pub(crate) struct Ctx<'a> {
     pub cmd: &'a str,
 }
 
+const WRITE_HOLD_LOG_MS: u64 = 2_000;
+
+fn record_write_timing(
+    history: &History,
+    hold_op: &str,
+    caller: &std::panic::Location<'_>,
+    begin_ms: u64,
+    exec_ms: u64,
+) {
+    let watchdog = history.bots_cache().live_watchdog();
+    let warn_ms = watchdog.server_stall_warn_ms();
+    if begin_ms > warn_ms {
+        watchdog.record_sqlite_writer_stall("sqlite_begin_wait", begin_ms);
+    }
+    if exec_ms > warn_ms {
+        watchdog.record_sqlite_writer_stall(hold_op, exec_ms);
+    }
+    let total_ms = begin_ms.saturating_add(exec_ms);
+    if total_ms > WRITE_HOLD_LOG_MS {
+        eprintln!(
+            "sqlite writer stall ({hold_op}) at {}:{}: begin_ms={begin_ms} exec_ms={exec_ms} total_ms={total_ms}",
+            caller.file(),
+            caller.line(),
+        );
+    }
+}
+
 /// Runs `work` in one write transaction with the saved settings.
+#[track_caller]
 pub(crate) fn write<T>(
     history: &History,
     work: impl FnOnce(&Ctx<'_>) -> rusqlite::Result<T>,
 ) -> Result<T, StoreError> {
-    let mut db = history.db()?;
-    let hold_started = std::time::Instant::now();
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let set = Settings::load(&tx)?;
-    let cmd = command();
-    let done = work(&Ctx {
-        db: &tx,
-        now: now(),
-        set: &set,
-        zone: crate::person_profile::zone(&tx, set.zone())?,
-        cmd: &cmd,
-    })?;
-    tx.commit()?;
-    drop(db);
-    let hold_ms = hold_started.elapsed().as_millis() as u64;
-    let watchdog = history.bots_cache().live_watchdog();
-    if hold_ms > watchdog.server_stall_warn_ms() {
-        watchdog.record_sqlite_writer_stall("bots_write_hold", hold_ms);
-    }
-    Ok(done)
+    let caller = std::panic::Location::caller();
+    let mut begin_ms = 0u64;
+    let mut exec_ms = 0u64;
+    let result: Result<T, StoreError> = (|| {
+        let mut db = history.db()?;
+        let begin_started = std::time::Instant::now();
+        let tx_res = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate);
+        begin_ms = begin_started.elapsed().as_millis() as u64;
+        let tx = tx_res?;
+        let exec_started = std::time::Instant::now();
+        let tx_body = (|| -> rusqlite::Result<T> {
+            let set = Settings::load(&tx)?;
+            let cmd = command();
+            work(&Ctx {
+                db: &tx,
+                now: now(),
+                set: &set,
+                zone: crate::person_profile::zone(&tx, set.zone())?,
+                cmd: &cmd,
+            })
+        })();
+        let done = match tx_body {
+            Ok(done) => {
+                let commit_res = tx.commit();
+                exec_ms = exec_started.elapsed().as_millis() as u64;
+                commit_res?;
+                done
+            }
+            Err(err) => {
+                drop(tx);
+                exec_ms = exec_started.elapsed().as_millis() as u64;
+                return Err(err.into());
+            }
+        };
+        Ok(done)
+    })();
+    record_write_timing(history, "bots_write_hold", caller, begin_ms, exec_ms);
+    result
 }
 
 /// Like `write`, for a change that is all or nothing: what `work` wrote is kept only when it says `Ok`.
+#[track_caller]
 pub(crate) fn attempt<T, E>(
     history: &History,
     work: impl FnOnce(&Ctx<'_>) -> rusqlite::Result<Result<T, E>>,
 ) -> Result<Result<T, E>, StoreError> {
-    let mut db = history.db()?;
-    let hold_started = std::time::Instant::now();
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let set = Settings::load(&tx)?;
-    let cmd = command();
-    let done = work(&Ctx {
-        db: &tx,
-        now: now(),
-        set: &set,
-        zone: crate::person_profile::zone(&tx, set.zone())?,
-        cmd: &cmd,
-    })?;
-    if done.is_ok() {
-        tx.commit()?;
-    } else {
-        drop(tx);
-    }
-    drop(db);
-    let hold_ms = hold_started.elapsed().as_millis() as u64;
-    let watchdog = history.bots_cache().live_watchdog();
-    if hold_ms > watchdog.server_stall_warn_ms() {
-        watchdog.record_sqlite_writer_stall("bots_attempt_hold", hold_ms);
-    }
-    Ok(done)
+    let caller = std::panic::Location::caller();
+    let mut begin_ms = 0u64;
+    let mut exec_ms = 0u64;
+    let result: Result<Result<T, E>, StoreError> = (|| {
+        let mut db = history.db()?;
+        let begin_started = std::time::Instant::now();
+        let tx_res = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate);
+        begin_ms = begin_started.elapsed().as_millis() as u64;
+        let tx = tx_res?;
+        let exec_started = std::time::Instant::now();
+        let tx_body = (|| -> rusqlite::Result<Result<T, E>> {
+            let set = Settings::load(&tx)?;
+            let cmd = command();
+            work(&Ctx {
+                db: &tx,
+                now: now(),
+                set: &set,
+                zone: crate::person_profile::zone(&tx, set.zone())?,
+                cmd: &cmd,
+            })
+        })();
+        let done = match tx_body {
+            Ok(done) => {
+                let commit_res = if done.is_ok() {
+                    tx.commit()
+                } else {
+                    drop(tx);
+                    Ok(())
+                };
+                exec_ms = exec_started.elapsed().as_millis() as u64;
+                commit_res?;
+                done
+            }
+            Err(err) => {
+                drop(tx);
+                exec_ms = exec_started.elapsed().as_millis() as u64;
+                return Err(err.into());
+            }
+        };
+        Ok(done)
+    })();
+    record_write_timing(history, "bots_attempt_hold", caller, begin_ms, exec_ms);
+    result
 }
 
 pub(crate) fn profile_moved(
@@ -2754,5 +2820,34 @@ mod tests {
             assert_eq!(old_count, 1, "rollback lost Reactor grant in {table}");
             assert_eq!(new_count, 0, "rollback leaked Oskar grant in {table}");
         }
+    }
+
+    #[test]
+    fn record_write_timing_splits_begin_wait_from_transaction_hold() {
+        let (_scratch, history) = testing::journal(&["Worker"]);
+        let caller = std::panic::Location::caller();
+
+        // Below 500ms warn threshold for both phases records nothing.
+        record_write_timing(&history, "bots_write_hold", caller, 400, 400);
+        assert_eq!(history.bots_cache().live_watchdog().snapshot().counts.active, 0);
+
+        // Only BEGIN IMMEDIATE stalled -> records sqlite_begin_wait only.
+        record_write_timing(&history, "bots_write_hold", caller, 650, 20);
+        let snap1 = history.bots_cache().live_watchdog().snapshot();
+        assert_eq!(snap1.counts.active, 1);
+        assert_eq!(snap1.active[0].key, "sqlite:sqlite_begin_wait");
+
+        // Only transaction body/commit stalled -> records bots_write_hold.
+        record_write_timing(&history, "bots_write_hold", caller, 15, 720);
+        let snap2 = history.bots_cache().live_watchdog().snapshot();
+        assert_eq!(snap2.counts.active, 2);
+        assert!(snap2.active.iter().any(|e| e.key == "sqlite:sqlite_begin_wait"));
+        assert!(snap2.active.iter().any(|e| e.key == "sqlite:bots_write_hold"));
+
+        // bots_attempt_hold is tracked under its own key independently.
+        record_write_timing(&history, "bots_attempt_hold", caller, 10, 850);
+        let snap3 = history.bots_cache().live_watchdog().snapshot();
+        assert_eq!(snap3.counts.active, 3);
+        assert!(snap3.active.iter().any(|e| e.key == "sqlite:bots_attempt_hold"));
     }
 }

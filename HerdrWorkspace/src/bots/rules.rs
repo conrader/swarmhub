@@ -2322,13 +2322,24 @@ fn hold_result(ctx: &Ctx<'_>, id: i64, created_ms: i64) -> rusqlite::Result<bool
 }
 
 fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
-    let (state, window_ms, wake_ms, reason, result, created_ms, held): (String, i64, Option<i64>, Option<String>, bool, i64, bool) = ctx.db.query_row(
+    let (state, window_ms, wake_ms, reason, result, created_ms, held, retried): (
+        String,
+        i64,
+        Option<i64>,
+        Option<String>,
+        bool,
+        i64,
+        bool,
+        bool,
+    ) = ctx.db.query_row(
         "SELECT o.state, o.give_up_ms-coalesce(w.wake_ms,o.created_ms), w.wake_ms, b.reason,
                 o.cause='outcome' AND o.message IS NULL, o.created_ms,
-                EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||o.id)
+                EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||o.id),
+                EXISTS (SELECT 1 FROM bot_state WHERE key IN ('retry_count:'||o.id, 'retry_task:'||o.id))
          FROM bot_outbox o LEFT JOIN bot_outbox_wake w ON w.outbox=o.id
          LEFT JOIN bot_outbox_busy b ON b.outbox=o.id WHERE o.id=?1",
-        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
     )?;
     if state != "pending" || reconcile_pending(ctx, id)? {
         return Ok(false);
@@ -2348,10 +2359,15 @@ fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
     {
         return Ok(false);
     }
-    if result && (held || matches!(reason.as_deref(), Some("working" | "ready" | "prompt"))) {
+    // Re-defer only while the agent is genuinely busy or for a held result that has not hit
+    // transport/admission retry failures. Otherwise a held outcome with repeated retry failures
+    // would bounce between `deferred` and `pending` for 7 days.
+    let busy = matches!(reason.as_deref(), Some("working" | "ready" | "prompt"));
+    if result && (busy || (held && !retried)) {
         if hold_result(ctx, id, created_ms)? {
             return Ok(true);
         }
+        ctx.db.execute("DELETE FROM bot_state WHERE key='held_outcome:'||?1", [id])?;
         untyped(ctx, id, HELD_EXPIRED)?;
         return Ok(true);
     }
@@ -2386,6 +2402,9 @@ fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
         Some("ready") => format!("the delivery window ended ({window}) while it was queued after a busy turn."),
         _ => format!("its agent could not be reached within {window}."),
     };
+    if held {
+        ctx.db.execute("DELETE FROM bot_state WHERE key='held_outcome:'||?1", [id])?;
+    }
     untyped(ctx, id, &why)?;
     Ok(true)
 }
@@ -9348,5 +9367,114 @@ mod tests {
             .query_row("SELECT state FROM bot_outbox WHERE id=?1", [outbox2], |r| r.get(0))
             .unwrap();
         assert_eq!(state2_after, "failed", "expired item must not be revived by session replace");
+    }
+
+    #[test]
+    fn expire_pending_stops_held_outcome_resurrection_on_retry_failure_unless_busy() {
+        let (_scratch, history) = testing::journal(&["BotA"]);
+        let set = Settings::default();
+        let bot_a = testing::bot(&history, "BotA");
+
+        let (retrying_id, busy_id, clean_held_id) = testing::at(&history, T0, &set, |ctx| {
+            let a = post(
+                ctx,
+                Post {
+                    bot: &bot_a.id,
+                    text: "Held retrying outcome",
+                    cause: "outcome",
+                    ..Default::default()
+                },
+            )?;
+            let b = post(
+                ctx,
+                Post {
+                    bot: &bot_a.id,
+                    text: "Held busy outcome",
+                    cause: "outcome",
+                    ..Default::default()
+                },
+            )?;
+            let c = post(
+                ctx,
+                Post {
+                    bot: &bot_a.id,
+                    text: "Held clean outcome",
+                    cause: "outcome",
+                    ..Default::default()
+                },
+            )?;
+            Ok((a, b, c))
+        });
+
+        let expire_at = T0 + seconds(set.deliver_seconds) + 1_000;
+        {
+            let db = history.db().unwrap();
+            for id in [retrying_id, busy_id, clean_held_id] {
+                db.execute(
+                    "INSERT INTO bot_state(key,value) VALUES('held_outcome:'||?1,?2)",
+                    params![id, (T0 + HOLD_MS).to_string()],
+                )
+                .unwrap();
+            }
+            // Case 1: held outcome with retry_count and NO active bot_outbox_busy.
+            db.execute(
+                "INSERT INTO bot_state(key,value) VALUES('retry_count:'||?1,'3')",
+                [retrying_id],
+            )
+            .unwrap();
+            // Case 2: held outcome with retry_count AND active bot_outbox_busy ('working').
+            db.execute(
+                "INSERT INTO bot_state(key,value) VALUES('retry_count:'||?1,'2')",
+                [busy_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_outbox_busy(outbox,original_deadline_ms,last_live_ms,reason)
+                 VALUES(?1,?2,?3,'working')",
+                params![busy_id, expire_at, expire_at - 1_000],
+            )
+            .unwrap();
+            // Case 3: held outcome without retry markers and without bot_outbox_busy.
+        }
+
+        assert!(testing::at(&history, expire_at, &set, |ctx| expire_pending(ctx, retrying_id)));
+        assert!(testing::at(&history, expire_at, &set, |ctx| expire_pending(ctx, busy_id)));
+        assert!(testing::at(&history, expire_at, &set, |ctx| expire_pending(ctx, clean_held_id)));
+
+        let db = history.db().unwrap();
+        let (state1, receipt1, held1): (String, Option<String>, bool) = db
+            .query_row(
+                "SELECT state, delivery_receipt,
+                        EXISTS(SELECT 1 FROM bot_state WHERE key='held_outcome:'||id)
+                 FROM bot_outbox WHERE id=?1",
+                [retrying_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state1, "failed");
+        assert_eq!(receipt1.as_deref(), Some("expired"));
+        assert!(!held1, "held_outcome marker must be cleaned up when retrying outcome expires");
+
+        let (state2, held2): (String, bool) = db
+            .query_row(
+                "SELECT state, EXISTS(SELECT 1 FROM bot_state WHERE key='held_outcome:'||id)
+                 FROM bot_outbox WHERE id=?1",
+                [busy_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state2, "deferred");
+        assert!(held2, "actively busy held outcome must remain deferred via hold_result");
+
+        let (state3, held3): (String, bool) = db
+            .query_row(
+                "SELECT state, EXISTS(SELECT 1 FROM bot_state WHERE key='held_outcome:'||id)
+                 FROM bot_outbox WHERE id=?1",
+                [clean_held_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state3, "deferred");
+        assert!(held3, "held outcome without retry failures must preserve hold_result");
     }
 }
