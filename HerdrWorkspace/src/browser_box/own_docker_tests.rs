@@ -188,10 +188,35 @@ impl Drop for Mac {
 fn every_download_is_pinned_and_official() {
     for files in [&ARM64, &X86_64] {
         for file in files.all() {
-            assert!(["https://github.com/abiosoft/", "https://github.com/lima-vm/lima/", "https://download.docker.com/mac/"]
-                .iter().any(|from| file.url.starts_with(from)), "{}", file.url);
+            assert!(
+                [
+                    "https://github.com/conrader/swarmhub/releases/download/browser-box-runtime-",
+                    "https://github.com/abiosoft/",
+                    "https://download.docker.com/mac/",
+                ]
+                .iter()
+                .any(|from| file.url.starts_with(from)),
+                "{}",
+                file.url
+            );
             assert!(file.sha256.len() == 64 && file.sha256.bytes().all(|b| b.is_ascii_hexdigit()) && file.bytes > 1_000_000);
         }
+    }
+}
+
+#[test]
+fn macos_refusal_requires_macos_14_and_hypervisor() {
+    let too_old = macos_refusal("13.7.2", Some(1)).expect("macOS 13 should be refused");
+    assert!(too_old.contains("macOS 14"), "{too_old}");
+    assert!(too_old.contains("13.7.2"), "{too_old}");
+
+    for version in ["14.0", "14.7.1", "15.5", "26.6.2"] {
+        assert_eq!(macos_refusal(version, Some(1)), None, "{version}");
+    }
+
+    for hv in [None, Some(0)] {
+        let no_hv = macos_refusal("14.7.1", hv).expect("missing hv_support should be refused");
+        assert!(no_hv.contains("virtual machines"), "{no_hv}");
     }
 }
 

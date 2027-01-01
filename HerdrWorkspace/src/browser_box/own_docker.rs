@@ -44,21 +44,22 @@ impl Files {
     }
 }
 
-// Colima 0.10.3 and its image colima-core 0.10.4 (MIT), Lima 2.3.2 (Apache-2.0), Docker CLI 29.10.2 (Apache-2.0).
-// Each hash was computed from the official download and is the one in the publisher's checksum file.
+// Colima 0.10.3 (MIT) and Lima 2.3.2 (Apache-2.0) are built from pinned upstream source for macOS 14+ via
+// `scripts/build-browser-box-runtime.sh`, Developer ID signed and Apple-notarized, and published on
+// `conrader/swarmhub`. Docker CLI 29.10.2 (Apache-2.0) and colima-core 0.10.4 (MIT) come straight from upstream.
 pub(super) const ARM64: Files = Files {
-    tag: "colima-0.10.3-lima-2.3.2-docker-29.10.2",
+    tag: "colima-0.10.3-lima-2.3.2-docker-29.10.2-macos14",
     colima: File {
         name: "colima",
-        url: "https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-arm64",
-        sha256: "980ad8bf61a4ca370243f4cb41401a61276dcd2c2502bee7b9b86f9250169f34",
-        bytes: 15_656_320,
+        url: "https://github.com/conrader/swarmhub/releases/download/browser-box-runtime-colima-0.10.3-lima-2.3.2-macos14/colima-Darwin-arm64",
+        sha256: "58a3be3d755d38638b531442dfc7c59e9e9cff33804c94fc567856a7329b43b9",
+        bytes: 10_541_392,
     },
     lima: File {
         name: "lima.tar.gz",
-        url: "https://github.com/lima-vm/lima/releases/download/v2.3.2/lima-2.3.2-Darwin-arm64.tar.gz",
-        sha256: "40fcf4757d218735382c25ac69b82eb6cff87e85f55eb476352372080d92cf51",
-        bytes: 53_190_364,
+        url: "https://github.com/conrader/swarmhub/releases/download/browser-box-runtime-colima-0.10.3-lima-2.3.2-macos14/lima-2.3.2-Darwin-arm64.tar.gz",
+        sha256: "14918d25f45809970a38692474de5ce8b4557568234aa29c38d9d2e7e82fbc91",
+        bytes: 52_012_849,
     },
     docker: File {
         name: "docker.tgz",
@@ -75,18 +76,18 @@ pub(super) const ARM64: Files = Files {
 };
 
 pub(super) const X86_64: Files = Files {
-    tag: "colima-0.10.3-lima-2.3.2-docker-29.10.2",
+    tag: "colima-0.10.3-lima-2.3.2-docker-29.10.2-macos14",
     colima: File {
         name: "colima",
-        url: "https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-x86_64",
-        sha256: "3082737fe8a98afda11cba7d9a20b6e56fe80c6153464beda04bec630758770b",
-        bytes: 16_954_240,
+        url: "https://github.com/conrader/swarmhub/releases/download/browser-box-runtime-colima-0.10.3-lima-2.3.2-macos14/colima-Darwin-x86_64",
+        sha256: "f52c3d63788c2897e311b61e81c796723ccd9ba17a679db7a7f127d7427ce87c",
+        bytes: 11_474_768,
     },
     lima: File {
         name: "lima.tar.gz",
-        url: "https://github.com/lima-vm/lima/releases/download/v2.3.2/lima-2.3.2-Darwin-x86_64.tar.gz",
-        sha256: "ee8fdd7001c04ae27056b212cef451a5453fa9533858a2d74773dc8a179f9f6f",
-        bytes: 39_772_557,
+        url: "https://github.com/conrader/swarmhub/releases/download/browser-box-runtime-colima-0.10.3-lima-2.3.2-macos14/lima-2.3.2-Darwin-x86_64.tar.gz",
+        sha256: "4879736feca70d4f55a91183a267e5cf1fddb759742876b3eaad7b5f307da7df",
+        bytes: 39_349_240,
     },
     docker: File {
         name: "docker.tgz",
@@ -102,8 +103,8 @@ pub(super) const X86_64: Files = Files {
     },
 };
 
-/// Lima's published programs are built for macOS 26 and call system functions older versions do not have.
-const OLDEST_MACOS: u32 = 26;
+/// SwarmHub's signed Colima/Lima runtime binaries are built with `MACOSX_DEPLOYMENT_TARGET=14.0` (macOS Sonoma+).
+const OLDEST_MACOS: u32 = 14;
 /// What the VM's system disk (3.8 GB, twice while it is made), the browser image and its layers take, and some air.
 const ROOM: u64 = 12_000_000_000;
 /// The most the program archives may hold unpacked.
@@ -158,16 +159,7 @@ impl Host {
             return Self::none();
         }
         let version = sysctl_text("kern.osproductversion").unwrap_or_default();
-        let major = version.split('.').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
-        let refusal = if major < OLDEST_MACOS {
-            Some(format!(
-                "SwarmHub can install Docker by itself on macOS {OLDEST_MACOS} or newer, and this Mac has {version}. Update macOS, or install OrbStack (orbstack.dev) or Docker Desktop, then try again."
-            ))
-        } else if sysctl_number("kern.hv_support") != Some(1) {
-            Some("This Mac cannot run virtual machines (it is probably one itself), so it cannot run Browser Box.".into())
-        } else {
-            None
-        };
+        let refusal = macos_refusal(&version, sysctl_number("kern.hv_support").map(i64::from));
         let mut apps: Vec<PathBuf> = ["/Applications/OrbStack.app", "/Applications/Docker.app"].map(PathBuf::from).into();
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             apps.extend(["Applications/OrbStack.app", "Applications/Docker.app"].map(|app| home.join(app)));
@@ -203,6 +195,19 @@ impl Host {
         }
         let here = |file: &&File| fs::metadata(root.join("downloads").join(file.name)).is_ok_and(|m| m.len() == file.bytes);
         self.files.all().iter().filter(|file| !here(file)).map(|file| file.bytes).sum()
+    }
+}
+
+fn macos_refusal(version: &str, hv_support: Option<i64>) -> Option<String> {
+    let major = version.split('.').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+    if major < OLDEST_MACOS {
+        Some(format!(
+            "SwarmHub can install Docker by itself on macOS {OLDEST_MACOS} or newer, and this Mac has {version}. Update macOS, or install OrbStack (orbstack.dev) or Docker Desktop, then try again."
+        ))
+    } else if hv_support != Some(1) {
+        Some("This Mac cannot run virtual machines (it is probably one itself), so it cannot run Browser Box.".into())
+    } else {
+        None
     }
 }
 
