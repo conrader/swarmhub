@@ -18,6 +18,7 @@
 #   --output-dir <dir>       Destination directory for the 4 artifacts (default: ./dist/browser-box-runtime)
 #   --work-dir <dir>         Temporary build directory (default: mktemp -d /tmp/swarmhub-browser-box-runtime.XXXXXX)
 #   --keep-work-dir          Do not delete the work directory on exit (for debugging)
+#   --skip-notarize          Explicitly skip Apple notarization (rehearsal/dev builds only)
 #   SWARMHUB_GO_BIN          Path to a preinstalled Go >= 1.26.8 binary (otherwise downloads pinned go1.26.12)
 set -euo pipefail
 
@@ -42,6 +43,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="${SWARMHUB_RUNTIME_OUT_DIR:-$ROOT_DIR/dist/browser-box-runtime}"
 WORK_DIR="${SWARMHUB_RUNTIME_WORK_DIR:-}"
 KEEP_WORK_DIR=0
+SKIP_NOTARIZE=0
 CREATED_WORK_DIR=0
 
 die() {
@@ -55,7 +57,7 @@ log() {
 
 usage() {
   cat <<EOF
-Usage: $0 [--output-dir <dir>] [--work-dir <dir>] [--keep-work-dir]
+Usage: $0 [--output-dir <dir>] [--work-dir <dir>] [--keep-work-dir] [--skip-notarize]
 
 Builds macOS ${TARGET_MACOS}+ Colima (${COLIMA_TAG}) and Lima (${LIMA_TAG})
 Browser Box runtime artifacts for Darwin arm64 and x86_64, signs all Mach-O
@@ -78,6 +80,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --keep-work-dir)
       KEEP_WORK_DIR=1
+      shift
+      ;;
+    --skip-notarize)
+      SKIP_NOTARIZE=1
       shift
       ;;
     -h|--help)
@@ -155,6 +161,10 @@ fi
 
 if [[ "$SIGN_ID" == "-" && ${#NOTARY_ARGS[@]} -gt 0 ]]; then
   die "cannot notarize ad-hoc signed binaries (SWARMHUB_SIGN_IDENTITY='-')."
+fi
+
+if [[ "$SKIP_NOTARIZE" == 0 && ${#NOTARY_ARGS[@]} -eq 0 ]]; then
+  die "notarization credentials are required (set SWARMHUB_NOTARY_PROFILE or SWARMHUB_NOTARY_KEY/KEY_ID/ISSUER, or pass --skip-notarize for a local rehearsal)."
 fi
 
 # Ensure pinned/compatible Go toolchain.
@@ -320,8 +330,8 @@ PY
 notarize_files() {
   local label="$1"
   shift
-  if [[ ${#NOTARY_ARGS[@]} -eq 0 ]]; then
-    log "Skipping notarization for $label (no SWARMHUB_NOTARY_PROFILE or SWARMHUB_NOTARY_KEY set)"
+  if [[ "$SKIP_NOTARIZE" == 1 ]]; then
+    log "Skipping notarization for $label (--skip-notarize)"
     return 0
   fi
 
@@ -500,8 +510,10 @@ verify_lima_tarball() {
   done
 
   # own_docker.rs rejects symlinks anywhere under share/lima.
-  if find "$vdir/share/lima" -type l | grep -q .; then
-    die "$tar_path: share/lima contains symlinks (rejected by own_docker.rs)"
+  local share_symlinks
+  share_symlinks="$(find "$vdir/share/lima" -type l)"
+  if [[ -n "$share_symlinks" ]]; then
+    die "$tar_path: share/lima contains symlinks (rejected by own_docker.rs): $share_symlinks"
   fi
 
   # Verify Linux guestagent is an ELF binary.
