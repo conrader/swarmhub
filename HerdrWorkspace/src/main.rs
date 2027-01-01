@@ -649,8 +649,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             service::prepare_run()?;
         }
     }
+fn server_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(8, 16))
+        .unwrap_or(8)
+}
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(server_worker_threads())
         .enable_all()
         .build()?;
     runtime.block_on(async move {
@@ -1464,6 +1470,18 @@ fn same_origin(headers: &HeaderMap, port: u16) -> bool {
 
 const REMOTE_HOSTS_STATE_KEY: &str = "remote_hosts";
 const MAX_SAVED_REMOTE_HOSTS: usize = 16;
+const REMOTE_HOSTS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+static REMOTE_HOSTS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, (std::time::Instant, Vec<String>)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn invalidate_remote_hosts_cache(path: &std::path::Path) {
+    REMOTE_HOSTS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(path);
+}
 
 /// Addresses a native client may use to reach this API through a private network that forwards to the
 /// loopback listener, such as `tailscale serve` (which keeps its own name in Host). From
@@ -1504,10 +1522,25 @@ pub(crate) fn effective_remote_hosts_with_db(db: &rusqlite::Connection) -> Vec<S
 }
 
 pub(crate) fn effective_remote_hosts(history: &History) -> Vec<String> {
-    match history.reader() {
+    let now = std::time::Instant::now();
+    if let Some(cached) = REMOTE_HOSTS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(history.file())
+        .filter(|(at, _)| now.saturating_duration_since(*at) < REMOTE_HOSTS_CACHE_TTL)
+        .map(|(_, hosts)| hosts.clone())
+    {
+        return cached;
+    }
+    let hosts = match history.reader() {
         Ok(db) => effective_remote_hosts_with_db(&db),
         Err(_) => env_remote_hosts().to_vec(),
-    }
+    };
+    REMOTE_HOSTS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(history.file().to_owned(), (now, hosts.clone()));
+    hosts
 }
 
 fn save_remote_host(db: &rusqlite::Connection, host: &str) -> Result<Vec<String>, rusqlite::Error> {
@@ -1587,6 +1620,7 @@ async fn add_remote_host(
     };
     let db = w.history.db()?;
     let hosts = save_remote_host(&db, &host)?;
+    invalidate_remote_hosts_cache(w.history.file());
     Ok(Json(json!({"remote_hosts": hosts})).into_response())
 }
 

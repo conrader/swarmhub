@@ -1031,7 +1031,7 @@ async fn tick(
     core_retry: &mut Option<Instant>,
 ) {
     // `serve_people` delivers these. This look also expires old rows, and starts deliveries without waiting for them.
-    drain_people(w);
+    crate::history::run_blocking(|| drain_people(w));
     w.parks.retry_reconciliation(&w.history).await;
     if crate::agent::claude_spool::has_entries(w.history.file()) {
         let history = w.history.clone();
@@ -1045,13 +1045,15 @@ async fn tick(
     }
     // Person queues also exist in workspaces without registered bots.
     if w.history.reader().is_ok_and(|db| needs_person_work(&db, now()).unwrap_or(false)) {
-        let _ = super::write(&w.history, |ctx| {
-            sync_user_links(ctx.db)?;
-            notice_queued_people(ctx)
+        let _ = crate::history::run_blocking(|| {
+            super::write(&w.history, |ctx| {
+                sync_user_links(ctx.db)?;
+                notice_queued_people(ctx)
+            })
         });
     }
     if super::any(&w.history) {
-        let _ = read_replies(w);
+        let _ = crate::history::run_blocking(|| read_replies(w));
         let _ = observe_turns(w, subscriptions).await;
         let history = w.history.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -1096,7 +1098,7 @@ async fn tick(
         // Git reads outside the transaction below, whose sweep makes Todos of the findings that stay open.
         let history = w.history.clone();
         let _ = tokio::task::spawn_blocking(move || super::review_merge::close_settled(&history, now())).await;
-        let approved_wa_drafts = super::write(&w.history, |ctx| {
+        let approved_wa_drafts = crate::history::run_blocking(|| super::write(&w.history, |ctx| {
             let tick_started = Instant::now();
             let mut phase_at = tick_started;
             let mut mark = |name: &'static str, phases: &mut Vec<(&'static str, u64)>| {
@@ -1105,7 +1107,6 @@ async fn tick(
                 phase_at = Instant::now();
             };
             let mut phases = Vec::with_capacity(8);
-
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
             super::quiet_turns::backfill(ctx)?;
@@ -1169,7 +1170,7 @@ async fn tick(
                 eprintln!("desk.tick slow write body: total_ms={total_ms} {summary}");
             }
             Ok((wa_drafts, tg_drafts, ln_drafts, wc_drafts, fb_drafts, gh_drafts))
-        });
+        }));
         if let Ok((approved_wa_drafts, approved_tg_drafts, approved_ln_drafts, approved_wc_drafts, approved_fb_drafts, approved_gh_drafts)) = approved_wa_drafts {
             if !approved_wa_drafts.is_empty() {
                 let history = w.history.clone();
@@ -1248,7 +1249,7 @@ async fn tick(
             }
         }
     }
-    drain_background(w);
+    crate::history::run_blocking(|| drain_background(w));
 }
 
 const BUSY_WINDOW_MS: i64 = 30 * 60 * 1_000;

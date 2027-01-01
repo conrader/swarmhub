@@ -46,7 +46,7 @@ pub const MAX_FILE: usize = 8 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Core(pub PathBuf);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Failure {
     Unreachable,
     Protocol,
@@ -423,6 +423,105 @@ impl Calls {
     }
 }
 
+struct SingleFlight<T> {
+    next_id: std::sync::atomic::AtomicU64,
+    in_flight: std::sync::Mutex<
+        std::collections::HashMap<PathBuf, (u64, tokio::sync::watch::Receiver<Option<Result<T, Failure>>>)>,
+    >,
+}
+
+impl<T> Default for SingleFlight<T> {
+    fn default() -> Self {
+        Self {
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            in_flight: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+struct FlightGuard<T: 'static> {
+    table: &'static SingleFlight<T>,
+    path: PathBuf,
+    id: u64,
+    removed: bool,
+}
+
+impl<T: 'static> FlightGuard<T> {
+    fn remove_now(&mut self) {
+        if self.removed {
+            return;
+        }
+        self.removed = true;
+        let mut map = self
+            .table
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.get(&self.path).is_some_and(|(id, _)| *id == self.id) {
+            map.remove(&self.path);
+        }
+    }
+}
+
+impl<T: 'static> Drop for FlightGuard<T> {
+    fn drop(&mut self) {
+        self.remove_now();
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
+    /// Coalesces concurrent calls for the same Core socket into one in-flight RPC.
+    /// The map entry is removed before waking waiters so subsequent sequential calls
+    /// always observe fresh Core state, and a waiter that drops/times out early never
+    /// cancels the shared flight or wedges other callers.
+    async fn run<F>(&'static self, path: &Path, make: impl FnOnce() -> F) -> Result<T, Failure>
+    where
+        F: std::future::Future<Output = Result<T, Failure>> + Send + 'static,
+    {
+        let mut rx = {
+            let mut map = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, existing)) = map.get(path) {
+                existing.clone()
+            } else {
+                let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                map.insert(path.to_owned(), (id, rx.clone()));
+                let fut = make();
+                let key = path.to_owned();
+                tokio::spawn(async move {
+                    let mut guard = FlightGuard {
+                        table: self,
+                        path: key,
+                        id,
+                        removed: false,
+                    };
+                    let result = fut.await;
+                    // Remove before sending so any sequential caller woken by this result starts a fresh RPC.
+                    guard.remove_now();
+                    let _ = tx.send(Some(result));
+                });
+                rx
+            }
+        };
+        loop {
+            if let Some(result) = rx.borrow().clone() {
+                return result;
+            }
+            if rx.changed().await.is_err() {
+                return Err(Failure::Unreachable);
+            }
+        }
+    }
+}
+
+static AGENTS_FLIGHT: std::sync::LazyLock<SingleFlight<Vec<Terminal>>> =
+    std::sync::LazyLock::new(SingleFlight::default);
+static IDENTIFY_FLIGHT: std::sync::LazyLock<SingleFlight<Hello>> =
+    std::sync::LazyLock::new(SingleFlight::default);
+
 impl Core {
     async fn connect(&self) -> Result<UnixStream, Failure> {
         #[cfg(test)]
@@ -505,6 +604,17 @@ impl Core {
     }
 
     pub async fn identify(&self) -> Result<Hello, Failure> {
+        #[cfg(test)]
+        if tests::has_connection() {
+            return self.identify_uncached().await;
+        }
+        let core = self.clone();
+        IDENTIFY_FLIGHT
+            .run(&self.0, move || async move { core.identify_uncached().await })
+            .await
+    }
+
+    async fn identify_uncached(&self) -> Result<Hello, Failure> {
         let hello: Hello = self.rpc("hello", json!({"generation":1}), 5, false).await?;
         if hello.generation == 1
             && [
@@ -742,6 +852,17 @@ impl Core {
     }
 
     pub async fn agents(&self) -> Result<Vec<Terminal>, Failure> {
+        #[cfg(test)]
+        if tests::has_connection() {
+            return self.agents_uncached().await;
+        }
+        let core = self.clone();
+        AGENTS_FLIGHT
+            .run(&self.0, move || async move { core.agents_uncached().await })
+            .await
+    }
+
+    async fn agents_uncached(&self) -> Result<Vec<Terminal>, Failure> {
         #[derive(Deserialize)]
         struct List {
             terminals: Vec<Terminal>,
@@ -3596,6 +3717,10 @@ mod tests {
 
     tokio::task_local! {
         static CONNECTIONS: mpsc::UnboundedSender<UnixStream>;
+    }
+
+    pub(super) fn has_connection() -> bool {
+        CONNECTIONS.try_with(|_| ()).is_ok()
     }
 
     pub(super) fn connection() -> Option<Result<UnixStream, Failure>> {
@@ -6553,5 +6678,116 @@ mod lost_answer_tests {
         for lost in [&b""[..], b"not json\n"] {
             assert!(matches!(answered(lost, true).await, Failure::Uncertain));
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_agents_calls_coalesce_into_single_flight_and_sequential_calls_stay_fresh() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let first_arrived = Arc::new(tokio::sync::Notify::new());
+
+        let accepts_srv = Arc::clone(&accepts);
+        let release_srv = Arc::clone(&release);
+        let arrived_srv = Arc::clone(&first_arrived);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let release_srv = Arc::clone(&release_srv);
+                let arrived_srv = Arc::clone(&arrived_srv);
+                tokio::spawn(async move {
+                    let mut req = String::new();
+                    let _ = BufReader::new(&mut socket).read_line(&mut req).await;
+                    if n == 1 {
+                        arrived_srv.notify_one();
+                        release_srv.notified().await;
+                    }
+                    let reply = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"terminals\":[]}}}}\n");
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let core = Core(path);
+        let c1 = core.clone();
+        let c2 = core.clone();
+        let c3 = core.clone();
+
+        let t1 = tokio::spawn(async move { c1.agents().await });
+        first_arrived.notified().await;
+        // A short-timeout waiter (like active_counts_fast) dropping early must not cancel the flight.
+        let timed_out = timeout(Duration::from_millis(30), core.agents()).await;
+        assert!(timed_out.is_err());
+
+        let t2 = tokio::spawn(async move { c2.agents().await });
+        let t3 = tokio::spawn(async move { c3.agents().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+
+        assert!(t1.await.unwrap().is_ok());
+        assert!(t2.await.unwrap().is_ok());
+        assert!(t3.await.unwrap().is_ok());
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "all concurrent agents() callers must share one terminal.list RPC"
+        );
+
+        // Sequential call after the flight completes must issue a fresh RPC.
+        assert!(core.agents().await.is_ok());
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "sequential agents() call must not return a stale cached result"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn single_flight_cleans_up_on_core_error_and_recovers() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core-err.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            for round in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req = String::new();
+                let _ = BufReader::new(&mut socket).read_line(&mut req).await;
+                if round == 0 {
+                    // Close without replying -> Failure::Unreachable.
+                    drop(socket);
+                } else {
+                    let _ = socket
+                        .write_all(br#"{"jsonrpc":"2.0","id":1,"result":{"terminals":[]}}"#)
+                        .await;
+                    let _ = socket.write_all(b"\n").await;
+                }
+            }
+        });
+
+        let core = Core(path);
+        assert!(matches!(core.agents().await, Err(Failure::Unreachable)));
+        assert!(core.agents().await.is_ok());
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
     }
 }
