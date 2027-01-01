@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.285`)
+## At a Glance (`v0.8.286`)
 
 <p align="center">
   <picture>
@@ -84,11 +84,11 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.285](docs/releases/v0.8.285.md) *(build 317)*
-- Browser Box self-install now supports macOS 14 and 15 (matching SwarmHub's macOS 14+ floor): Colima 0.10.3 and Lima 2.3.2 (`arm64` and `x86_64`) are built from pinned upstream source with `MACOSX_DEPLOYMENT_TARGET=14.0`, signed and Apple-notarized, published as SHA-256-pinned SwarmHub runtime assets, and enabled for macOS 14+.
-- Adds `scripts/build-browser-box-runtime.sh` to reproduce, sign, Apple-notarize, and verify (`otool -l` `minos <= 14.0`, Virtualization entitlements, tarball layout) the macOS 14+ Browser Box runtime bundles.
+### [SwarmHub 0.8.286](docs/releases/v0.8.286.md) *(build 318)*
+- Eliminates steady-state `bots_write_hold` SQLite stalls (`desk.rs:1099`, `:2097`, `:793`) by rewriting hot poll queries (`todos::available`, `todos::classify_helper_in_review_rows`, `todo_questions::close_answered`, `triggers::release_waiting`/`prune_waiting`) with targeted partial indexes, splitting `body_ms` vs `commit_ms` stall timings, and adding transient-reader backoff + bounded `RESTART` WAL checkpoint escalation to prevent stuck partial checkpoints.
+- Prevents `Herdr Core terminal.list` stampedes and silent Tokio runtime hangs by scaling Tokio worker threads (8–16), offloading synchronous SQLite locks/writes off async workers, coalescing concurrent `terminal.list`/`identify` RPCs into single-flight calls, caching effective remote hosts safely, and adding an OS-thread Tokio runtime liveness watchdog.
 
-[Everything in 0.8.285](docs/releases/v0.8.285.md)
+[Everything in 0.8.286](docs/releases/v0.8.286.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.258` – `v0.8.275`)
