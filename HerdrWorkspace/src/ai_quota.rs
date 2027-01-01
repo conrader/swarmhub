@@ -25,6 +25,26 @@ pub(crate) struct Window {
     pub resets_at: Option<i64>,
 }
 
+/// Bounded fallback TTL when a Claude CLI quota-limit TUI menu appears without a known `resets_at`.
+pub(crate) const CLAUDE_LATCH_FALLBACK_TTL_SECS: i64 = 3_600;
+/// Tolerance when checking whether an upstream probe advanced to a strictly newer reset window.
+const LATCH_RESET_ADVANCE_TOLERANCE_SECS: i64 = 60;
+
+/// Authoritative CLI-observed exhaustion latch (e.g., Claude Code TUI hard-block prompt while upstream
+/// probe lags at <100%). Prevents lagging `<100%` probes for the same reset window from clearing `100%`/`out`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExhaustedLatch {
+    pub latched_ms: i64,
+    /// Unix seconds until which the latch holds (real `resets_at`, or bounded TTL when unknown).
+    pub until_secs: i64,
+    /// `"primary"` (5h) or `"secondary"` (7d / weekly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// True when `until_secs` came from an actual reset timestamp rather than the bounded fallback TTL.
+    #[serde(default)]
+    pub known_reset: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Quota {
     pub provider: String,
@@ -49,6 +69,9 @@ pub(crate) struct Quota {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extra_usage: bool,
     pub updated_ms: i64,
+    /// Active CLI-observed hard-block exhaustion latch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted_latch: Option<ExhaustedLatch>,
 }
 
 fn window(value: &Value) -> Option<Window> {
@@ -267,16 +290,47 @@ fn claude_window(value: &Value, mins: i64) -> Option<Window> {
 
 /// Merges the status line's `rate_limits` into the saved reading of this account. Claude Code drops a window
 /// once it resets, so a window the update leaves out keeps its earlier value only until its own reset.
+/// Preserves an active CLI-observed `exhausted_latch` against lagging `<100%` probes for the same reset window,
+/// clearing cleanly once `now_ms >= latch.until_secs * 1000` or upstream reports a strictly newer reset window.
 /// `None`: nothing to save (no subscription windows, or the same reading saved less than a minute ago).
 fn merge_claude(current: Option<&Quota>, who: &ClaudeAccount, limits: &Value, now_ms: i64) -> Option<Quota> {
     let account = who.account.as_deref();
-    let earlier = current.filter(|q| q.account_id.as_deref() == account);
+    let earlier = current.filter(|q| {
+        q.account_id.as_deref() == account || (q.account_id.is_none() && q.exhausted_latch.is_some())
+    });
     let still = |window: Option<&Window>| window.filter(|w| w.resets_at.is_some_and(|at| at.saturating_mul(1000) > now_ms)).cloned();
-    let primary = claude_window(&limits["five_hour"], FIVE_HOURS);
-    let secondary = claude_window(&limits["seven_day"], WEEK);
-    if primary.is_none() && secondary.is_none() {
+    let incoming_primary = claude_window(&limits["five_hour"], FIVE_HOURS);
+    let incoming_secondary = claude_window(&limits["seven_day"], WEEK);
+    if incoming_primary.is_none() && incoming_secondary.is_none() {
         return None;
     }
+    let mut primary = incoming_primary.clone().or_else(|| still(earlier.and_then(|q| q.primary.as_ref())));
+    let mut secondary = incoming_secondary.clone().or_else(|| still(earlier.and_then(|q| q.secondary.as_ref())));
+    let mut extra_usage = who.extra_usage;
+    let mut exhausted_latch = None;
+
+    if let Some(latch) = earlier.and_then(|q| q.exhausted_latch.as_ref())
+        && active_latch_until_raw(latch, now_ms).is_some()
+    {
+        let is_primary = latch.window.as_deref() == Some("primary");
+        let incoming_for_latched = if is_primary { incoming_primary.as_ref() } else { incoming_secondary.as_ref() };
+        let advanced_reset = latch.known_reset
+            && incoming_for_latched
+                .and_then(|w| w.resets_at)
+                .is_some_and(|at| at > latch.until_secs.saturating_add(LATCH_RESET_ADVANCE_TOLERANCE_SECS));
+        if !advanced_reset {
+            exhausted_latch = Some(latch.clone());
+            extra_usage = false;
+            let (slot, default_mins) = if is_primary { (&mut primary, FIVE_HOURS) } else { (&mut secondary, WEEK) };
+            let prev_mins = slot.as_ref().and_then(|w| w.window_mins).unwrap_or(default_mins);
+            *slot = Some(Window {
+                used_percent: 100,
+                window_mins: Some(prev_mins),
+                resets_at: Some(latch.until_secs),
+            });
+        }
+    }
+
     let quota = Quota {
         provider: "Claude".into(),
         account_id: account.map(str::to_owned),
@@ -285,10 +339,11 @@ fn merge_claude(current: Option<&Quota>, who: &ClaudeAccount, limits: &Value, no
         account_label: earlier.and_then(|q| q.account_label.clone()),
         account_email: who.email.clone().or_else(|| earlier.and_then(|q| q.account_email.clone())),
         plan: who.plan.clone().or_else(|| earlier.and_then(|q| q.plan.clone())),
-        primary: primary.or_else(|| still(earlier.and_then(|q| q.primary.as_ref()))),
-        secondary: secondary.or_else(|| still(earlier.and_then(|q| q.secondary.as_ref()))),
-        extra_usage: who.extra_usage,
+        primary,
+        secondary,
+        extra_usage,
         updated_ms: now_ms,
+        exhausted_latch,
     };
     if let Some(earlier) = earlier
         && (Quota { updated_ms: now_ms, ..earlier.clone() }) == quota
@@ -297,6 +352,157 @@ fn merge_claude(current: Option<&Quota>, who: &ClaudeAccount, limits: &Value, no
         return None;
     }
     Some(quota)
+}
+
+fn active_latch_until_raw(latch: &ExhaustedLatch, now_ms: i64) -> Option<i64> {
+    let until_ms = latch.until_secs.checked_mul(1_000)?;
+    (until_ms > now_ms).then_some(until_ms)
+}
+
+fn active_latch_until(quota: &Quota, now_ms: i64) -> Option<i64> {
+    active_latch_until_raw(quota.exhausted_latch.as_ref()?, now_ms)
+}
+
+fn apply_claude_latch(quota: &mut Quota, parsed_resets_at_secs: Option<i64>, now_ms: i64) -> i64 {
+    let now_secs = now_ms / 1_000;
+    let parsed = parsed_resets_at_secs.filter(|at| at.saturating_mul(1_000) > now_ms);
+    let active_primary = quota.primary.as_ref().filter(|w| window_active(w, now_ms));
+    let active_secondary = quota.secondary.as_ref().filter(|w| window_active(w, now_ms));
+    let existing_latch = quota
+        .exhausted_latch
+        .as_ref()
+        .filter(|l| active_latch_until_raw(l, now_ms).is_some())
+        .cloned();
+
+    let (is_primary, until_secs, known_reset) = if let Some(parsed_secs) = parsed {
+        let far_weekly = parsed_secs.saturating_sub(now_secs) > FIVE_HOURS * 60 + 3_600;
+        let pick_primary = if far_weekly {
+            false
+        } else if active_secondary
+            .and_then(|w| w.resets_at)
+            .is_some_and(|at| (at - parsed_secs).abs() <= 7_200)
+        {
+            false
+        } else if active_primary.is_some() {
+            true
+        } else {
+            active_secondary.is_none_or(|w| w.used_percent < 80)
+        };
+        let existing_reset = if pick_primary {
+            active_primary.and_then(|w| w.resets_at)
+        } else {
+            active_secondary.and_then(|w| w.resets_at)
+        };
+        let chosen_reset = existing_reset
+            .filter(|at| (*at - parsed_secs).abs() <= 7_200)
+            .unwrap_or(parsed_secs);
+        (pick_primary, chosen_reset, true)
+    } else if let Some(sec) = active_secondary.filter(|w| w.used_percent >= 80 || active_primary.is_none()) {
+        match sec.resets_at {
+            Some(at) => (false, at, true),
+            None => (false, now_secs.saturating_add(CLAUDE_LATCH_FALLBACK_TTL_SECS), false),
+        }
+    } else if let Some(pri) = active_primary {
+        match pri.resets_at {
+            Some(at) => (true, at, true),
+            None => (true, now_secs.saturating_add(CLAUDE_LATCH_FALLBACK_TTL_SECS), false),
+        }
+    } else if let Some(sec) = active_secondary {
+        match sec.resets_at {
+            Some(at) => (false, at, true),
+            None => (false, now_secs.saturating_add(CLAUDE_LATCH_FALLBACK_TTL_SECS), false),
+        }
+    } else if let Some(latch) = existing_latch {
+        (latch.window.as_deref() == Some("primary"), latch.until_secs, latch.known_reset)
+    } else {
+        (false, now_secs.saturating_add(CLAUDE_LATCH_FALLBACK_TTL_SECS), false)
+    };
+
+    let (slot, default_mins, win_name) = if is_primary {
+        (&mut quota.primary, FIVE_HOURS, "primary")
+    } else {
+        (&mut quota.secondary, WEEK, "secondary")
+    };
+    let mins = slot.as_ref().and_then(|w| w.window_mins).unwrap_or(default_mins);
+    *slot = Some(Window { used_percent: 100, window_mins: Some(mins), resets_at: Some(until_secs) });
+    quota.provider = "Claude".into();
+    quota.extra_usage = false;
+    quota.updated_ms = now_ms;
+    quota.exhausted_latch = Some(ExhaustedLatch {
+        latched_ms: now_ms,
+        until_secs,
+        window: Some(win_name.to_owned()),
+        known_reset,
+    });
+    until_secs.saturating_mul(1_000)
+}
+
+/// Immediately latches Claude quota `exhausted` (`100%` / `out`) in `codex_quota` when the CLI hits
+/// its hard-block TUI menu, preserving existing account metadata and `resets_at` (or parsed menu reset /
+/// bounded TTL). Returns the latched reset time in ms.
+pub(crate) fn latch_claude_exhausted_db(
+    db: &Connection,
+    core: &str,
+    managed_template: Option<&str>,
+    parsed_resets_at_secs: Option<i64>,
+    now_ms: i64,
+) -> rusqlite::Result<i64> {
+    let mut query = db.prepare("SELECT core_id, account_id, reading FROM codex_quota")?;
+    let rows: Vec<(String, String, Quota)> = query
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+        .filter_map(|row| {
+            let (row_core, row_key, json) = row.ok()?;
+            let quota: Quota = serde_json::from_str(&json).ok()?;
+            (quota.provider == "Claude"
+                && quota.template.as_deref() == managed_template
+                && now_ms.saturating_sub(quota.updated_ms) <= CLAUDE_STALE_MS)
+                .then_some((row_core, row_key, quota))
+        })
+        .collect();
+    drop(query);
+
+    let mut until_ms = None;
+    for (row_core, row_key, mut quota) in rows {
+        let latched_until = apply_claude_latch(&mut quota, parsed_resets_at_secs, now_ms);
+        until_ms = Some(until_ms.map_or(latched_until, |cur: i64| cur.max(latched_until)));
+        if let Ok(encoded) = serde_json::to_string(&quota) {
+            db.execute(
+                "INSERT INTO codex_quota(core_id,account_id,reading) VALUES(?1,?2,?3)
+                 ON CONFLICT(core_id,account_id) DO UPDATE SET reading=excluded.reading",
+                params![row_core, row_key, encoded],
+            )?;
+        }
+    }
+    if let Some(until_ms) = until_ms {
+        return Ok(until_ms);
+    }
+
+    let mut quota = Quota { provider: "Claude".into(), ..Quota::default() };
+    let row_key = if let Some(template) = managed_template {
+        quota.template = Some(template.to_owned());
+        quota.managed_account_id = crate::ai_accounts::managed_id(template).map(str::to_owned);
+        format!("managed:{template}:Claude")
+    } else {
+        let host = HostIdentities::from_env()
+            .claude_config
+            .as_deref()
+            .and_then(cached_claude_config_identity);
+        if let Some(who) = host {
+            quota.account_id = who.account.clone();
+            quota.account_email = who.email;
+            quota.plan = who.plan;
+        }
+        key("Claude", quota.account_id.as_deref())
+    };
+    let latched_until = apply_claude_latch(&mut quota, parsed_resets_at_secs, now_ms);
+    if let Ok(encoded) = serde_json::to_string(&quota) {
+        db.execute(
+            "INSERT INTO codex_quota(core_id,account_id,reading) VALUES(?1,?2,?3)
+             ON CONFLICT(core_id,account_id) DO UPDATE SET reading=excluded.reading",
+            params![core, row_key, encoded],
+        )?;
+    }
+    Ok(latched_until)
 }
 
 /// The signed-in Claude account (`oauthAccount` in `.claude.json`): its UUID, email, plan name and whether it
@@ -954,7 +1160,28 @@ fn full_until(quota: &Quota, now_ms: i64) -> Option<i64> {
         .filter(|window| window.used_percent >= 100)
         .filter_map(|window| window.resets_at?.checked_mul(1_000))
         .filter(|ms| *ms > now_ms)
+        .chain(active_latch_until(quota, now_ms))
         .max()
+}
+
+/// Whether a bot's configured template + model pool is currently exhausted (including Antigravity model groups).
+pub(crate) fn pool_exhausted_for_bot(db: &Connection, template: &str, model: &str, now_ms: i64) -> rusqlite::Result<bool> {
+    let managed = crate::ai_accounts::managed_id(template).map(|_| template);
+    let Some(pool) = pool_name(template, model) else {
+        return Ok(false);
+    };
+    let all = saved_readings(db)?;
+    let matching: Vec<&Quota> = all
+        .iter()
+        .filter(|q| q.template.as_deref() == managed && q.provider == pool)
+        .filter(|q| now_ms.saturating_sub(q.updated_ms) <= CLAUDE_STALE_MS)
+        .collect();
+    if matching.is_empty() {
+        return Ok(false);
+    }
+    Ok(matching.iter().all(|q| {
+        active_latch_until(q, now_ms).is_some() || (!q.extra_usage && full_until(q, now_ms).is_some())
+    }))
 }
 
 /// A managed Antigravity account can have room for Gemini but none for Claude/GPT, or vice versa.
@@ -1015,6 +1242,7 @@ fn flat_rate_full_until(quota: &Quota, now_ms: i64) -> Option<i64> {
                 .and_then(|at| at.checked_mul(1_000))
                 .unwrap_or(quota.updated_ms.saturating_add(FLAT_RATE_STALE_MS))
         })
+        .chain(active_latch_until(quota, now_ms))
         .max()
 }
 
@@ -1255,7 +1483,13 @@ pub(crate) fn exhausted(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(S
     let mut out = Vec::new();
     let mut claude: Option<Option<i64>> = None;
     for quota in &readings {
-        let until = if quota.extra_usage { None } else { full_until(quota, now_ms) };
+        let until = if let Some(latch_until) = active_latch_until(quota, now_ms) {
+            Some(full_until(quota, now_ms).map_or(latch_until, |u| u.max(latch_until)))
+        } else if quota.extra_usage {
+            None
+        } else {
+            full_until(quota, now_ms)
+        };
         if quota.provider == "Claude" {
             if now_ms - quota.updated_ms > CLAUDE_STALE_MS {
                 continue;
@@ -1286,6 +1520,92 @@ pub(crate) fn exhausted(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(S
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn claude_exhaustion_latch_overrides_lagging_probe_and_clears_after_reset() {
+        let (_scratch, history) = crate::bots::testing::journal(&[]);
+        let db = history.db().unwrap();
+        let now_ms: i64 = 1_798_774_963_613; // 2027-01-01 04:42:43 CET
+        let resets_at: i64 = 1_799_010_000; // 2027-01-03 22:00:00 CET
+        let account_uuid = "7699d417-7bbb-460e-a42f-bd23a1a421f6";
+        let who = ClaudeAccount {
+            account: Some(account_uuid.into()),
+            email: Some("owner@example.com".into()),
+            plan: Some("Max".into()),
+            extra_usage: false,
+        };
+        // Seed lagging 97% weekly reading (matching live RSI #348 incident).
+        let seed = merge_claude(
+            None,
+            &who,
+            &json!({"seven_day": {"used_percentage": 97.0, "resets_at": resets_at}}),
+            now_ms - 10_000,
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO codex_quota(core_id,account_id,reading) VALUES('core',?1,?2)",
+            params![format!("Claude:{account_uuid}"), serde_json::to_string(&seed).unwrap()],
+        )
+        .unwrap();
+
+        let near = NearLimits { week: 80, five_hour: 90, pace_from: 50 };
+        assert_eq!(pool_state(&db, "swarmhub-claude", "opus", near, now_ms).unwrap().level, PoolLevel::Near);
+
+        // Latch Claude exhausted (e.g., on Claude Code quota-limit TUI prompt).
+        let until_ms = latch_claude_exhausted_db(&db, "core", None, Some(resets_at), now_ms).unwrap();
+        assert_eq!(until_ms, resets_at * 1_000);
+        let state = pool_state(&db, "swarmhub-claude", "opus", near, now_ms).unwrap();
+        assert_eq!(state.level, PoolLevel::Out);
+        assert_eq!(state.week, Some(100));
+        assert_eq!(state.resets_ms, Some(resets_at * 1_000));
+        assert!(out_until(&helper_out(&db, now_ms).unwrap(), "swarmhub-claude", "opus").is_some());
+        assert!(exhausted(&db, now_ms).unwrap().iter().any(|(p, _)| p == "Claude"));
+
+        // Subsequent lagging upstream probe at 97% for the SAME resets_at window MUST NOT clear the latch!
+        let latched: Quota = serde_json::from_str(
+            &db.query_row("SELECT reading FROM codex_quota WHERE account_id=?1", [format!("Claude:{account_uuid}")], |r| r.get::<_, String>(0)).unwrap()
+        ).unwrap();
+        let after_lagging = merge_claude(
+            Some(&latched),
+            &who,
+            &json!({"seven_day": {"used_percentage": 97.0, "resets_at": resets_at}}),
+            now_ms + 120_000,
+        )
+        .unwrap();
+        assert_eq!(after_lagging.secondary.as_ref().unwrap().used_percent, 100);
+        assert!(after_lagging.exhausted_latch.is_some());
+        db.execute(
+            "UPDATE codex_quota SET reading=?1 WHERE account_id=?2",
+            params![serde_json::to_string(&after_lagging).unwrap(), format!("Claude:{account_uuid}")],
+        )
+        .unwrap();
+        assert_eq!(pool_state(&db, "swarmhub-claude", "opus", near, now_ms + 120_000).unwrap().level, PoolLevel::Out);
+
+        // Once now >= resets_at, the latch expires cleanly even before a new probe, and the next probe clears it.
+        let after_reset_ms = resets_at * 1_000;
+        assert_eq!(pool_state(&db, "swarmhub-claude", "opus", near, after_reset_ms).unwrap().level, PoolLevel::Ok);
+        assert!(out_until(&helper_out(&db, after_reset_ms).unwrap(), "swarmhub-claude", "opus").is_none());
+        let fresh_probe = merge_claude(
+            Some(&after_lagging),
+            &who,
+            &json!({"seven_day": {"used_percentage": 4.0, "resets_at": resets_at + 7 * 86_400}}),
+            after_reset_ms + 1_000,
+        )
+        .unwrap();
+        assert_eq!(fresh_probe.secondary.as_ref().unwrap().used_percent, 4);
+        assert!(fresh_probe.exhausted_latch.is_none());
+
+        // Also: if upstream reports a strictly newer reset window before resets_at, the latch clears cleanly.
+        let early_new_window = merge_claude(
+            Some(&after_lagging),
+            &who,
+            &json!({"seven_day": {"used_percentage": 3.0, "resets_at": resets_at + 7 * 86_400}}),
+            now_ms + 300_000,
+        )
+        .unwrap();
+        assert_eq!(early_new_window.secondary.as_ref().unwrap().used_percent, 3);
+        assert!(early_new_window.exhausted_latch.is_none());
+    }
 
     #[test]
     fn a_window_is_projected_to_the_use_it_ends_with() {

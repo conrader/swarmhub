@@ -202,14 +202,101 @@ fn reset_at(text: &str, now_ms: i64) -> Option<i64> {
             return now_ms.checked_add(span);
         }
     }
-    for lead in ["resets at ", "reset at ", "try again at ", "available at ", "resets "] {
-        if let Some(at) = lower.find(lead)
-            && let Some(until) = clock_at(&lower[at + lead.len()..], named_zone(text), now_ms)
-        {
-            return Some(until);
+    for lead in ["resets at ", "reset at ", "try again at ", "available at ", "continue automatically at ", "resets "] {
+        if let Some(at) = lower.find(lead) {
+            let tail = &lower[at + lead.len()..];
+            if let Some(until) = month_day_clock_at(tail, named_zone(text), now_ms)
+                .or_else(|| clock_at(tail, named_zone(text), now_ms))
+            {
+                return Some(until);
+            }
         }
     }
     None
+}
+
+/// Parses a reset timestamp from Claude Code's quota-limit TUI menu (e.g.,
+/// `"2. Wait here, then continue automatically at Jan 3 at 10pm"` or `"Jan 3 at 10pm"`).
+pub(crate) fn claude_menu_reset_at(text: &str, now_ms: i64) -> Option<i64> {
+    reset_at(text, now_ms).or_else(|| {
+        let lower = text.to_lowercase();
+        month_day_clock_at(lower.trim(), named_zone(text), now_ms)
+            .or_else(|| clock_at(lower.trim(), named_zone(text), now_ms))
+    })
+}
+
+/// `"jan 3 at 10pm"`, `"jan 3, 10:30 pm"`, `"feb 12 15:00"` at the start of `text`:
+/// the next such local date/time after `now_ms`, in `zone`, else the server's timezone.
+fn month_day_clock_at(text: &str, zone: Option<chrono_tz::Tz>, now_ms: i64) -> Option<i64> {
+    use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone};
+    let rest = text.trim_start();
+    let month_len = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+    let month = match &rest[..month_len] {
+        "jan" | "january" => 1,
+        "feb" | "february" => 2,
+        "mar" | "march" => 3,
+        "apr" | "april" => 4,
+        "may" => 5,
+        "jun" | "june" => 6,
+        "jul" | "july" => 7,
+        "aug" | "august" => 8,
+        "sep" | "sept" | "september" => 9,
+        "oct" | "october" => 10,
+        "nov" | "november" => 11,
+        "dec" | "december" => 12,
+        _ => return None,
+    };
+    let after_month = rest[month_len..].trim_start_matches(['.', ' ']);
+    let day_len = after_month.find(|c: char| !c.is_ascii_digit()).unwrap_or(after_month.len());
+    if day_len == 0 {
+        return None;
+    }
+    let day: u32 = after_month[..day_len].parse().ok()?;
+    let after_day = after_month[day_len..]
+        .trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+    let after_day = after_day.strip_prefix("at ").map(str::trim_start).unwrap_or(after_day);
+    let (hour, minute) = parse_clock_hm(after_day)?;
+    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+    let zone: chrono_tz::Tz = zone
+        .or_else(|| super::configured_server_timezone().and_then(|name| name.parse().ok()))
+        .unwrap_or(chrono_tz::UTC);
+    let now = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now_ms)?.with_timezone(&zone);
+    for year_offset in [0, 1] {
+        let Some(date) = NaiveDate::from_ymd_opt(now.year() + year_offset, month, day) else {
+            continue;
+        };
+        let Some(at) = zone.from_local_datetime(&date.and_time(time)).earliest() else {
+            continue;
+        };
+        let ms = at.timestamp_millis();
+        if ms > now_ms && ms - now_ms <= SANE_MS {
+            return Some(ms);
+        }
+    }
+    None
+}
+
+fn parse_clock_hm(text: &str) -> Option<(u32, u32)> {
+    let text = text.trim_start();
+    let end = text.find(|c: char| !(c.is_ascii_digit() || c == ':')).unwrap_or(text.len());
+    if end == 0 {
+        return None;
+    }
+    let (hour, minute) = match text[..end].split_once(':') {
+        Some((hour, minute)) => (hour.parse::<u32>().ok()?, minute.parse::<u32>().ok()?),
+        None => (text[..end].parse::<u32>().ok()?, 0),
+    };
+    let rest = text[end..].trim_start().to_lowercase();
+    let hour = if rest.starts_with("pm") && hour < 12 {
+        hour + 12
+    } else if rest.starts_with("am") && hour == 12 {
+        0
+    } else if rest.starts_with("am") || rest.starts_with("pm") || end > 2 || text[..end].contains(':') {
+        hour
+    } else {
+        return None;
+    };
+    Some((hour, minute))
 }
 
 /// The first "(Area/City)" in the text that names a time zone.
@@ -250,22 +337,7 @@ fn span_ms(text: &str) -> Option<i64> {
 /// server's.
 fn clock_at(text: &str, zone: Option<chrono_tz::Tz>, now_ms: i64) -> Option<i64> {
     use chrono::{NaiveTime, TimeZone};
-    let text = text.trim_start();
-    let end = text.find(|c: char| !(c.is_ascii_digit() || c == ':')).unwrap_or(text.len());
-    let (hour, minute) = match text[..end].split_once(':') {
-        Some((hour, minute)) => (hour.parse::<u32>().ok()?, minute.parse::<u32>().ok()?),
-        None => (text[..end].parse::<u32>().ok()?, 0),
-    };
-    let rest = text[end..].trim_start().to_lowercase();
-    let hour = if rest.starts_with("pm") && hour < 12 {
-        hour + 12
-    } else if rest.starts_with("am") && hour == 12 {
-        0
-    } else if rest.starts_with("am") || rest.starts_with("pm") || end > 2 || text[..end].contains(':') {
-        hour
-    } else {
-        return None;
-    };
+    let (hour, minute) = parse_clock_hm(text)?;
     let zone: chrono_tz::Tz = zone
         .or_else(|| super::configured_server_timezone().and_then(|name| name.parse().ok()))
         .unwrap_or(chrono_tz::UTC);

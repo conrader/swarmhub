@@ -758,6 +758,25 @@ pub(super) fn working_on(history: &History, core_id: &str, helper: &View) -> Res
     Ok(db.query_row(LATEST_TASK, params![launch, core_id, helper.address, helper.created_ms], |row| row.get(0))?)
 }
 
+/// Latest task id for a helper launch key, if it exists in `journal`.
+pub(super) fn latest_task_for_launch(
+    history: &History,
+    core_id: &str,
+    agent: &Terminal,
+    key: &str,
+) -> Result<Option<i64>, StoreError> {
+    let db = history.reader()?;
+    let Some(launch): Option<i64> = db
+        .query_row("SELECT id FROM journal WHERE launch_key=?1", [key], |row| row.get(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    Ok(db
+        .query_row(LATEST_TASK, params![launch, core_id, agent.address, agent.created_ms], |row| row.get(0))
+        .optional()?)
+}
+
 /// Ended helpers in `agents` whose latest task has no saved reply after it, with that task's id.
 pub(super) fn ended_unanswered<'a>(
     history: &History,

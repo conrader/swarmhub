@@ -141,9 +141,20 @@ fn squeeze(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// A session whose screen shows Claude Code's quota-limit TUI menu instead of an interactive prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuotaPromptHit {
+    pub(crate) launch: String,
+    pub(crate) prompt: crate::core::ClaudeQuotaPrompt,
+}
+
 /// Reads the dialog on a screen that shows no message box. `commands`: the whole commands of the session's shell
-/// calls that have not ended, with their sequence numbers. `None`: nothing with words is on the screen.
+/// calls that have not ended, with their sequence numbers. `None`: nothing with words is on the screen, or the
+/// screen is Claude Code's quota-limit TUI menu (handled as quota exhaustion, never an interactive prompt).
 pub(crate) fn parse(screen: &str, commands: &[(u64, String)]) -> Option<Dialog> {
+    if crate::core::detect_claude_quota_prompt(screen).is_some() {
+        return None;
+    }
     let lines = unframed_lines(screen, LINES);
     let words_on = |line: &&str| line.chars().any(char::is_alphanumeric);
 
@@ -457,7 +468,8 @@ fn observe(ctx: &Ctx<'_>, agent: &Terminal, launch: &str, dialog: Option<&Dialog
 /// Reads the screens of `agents` and records which dialogs are open. A screen that cannot be read changes nothing.
 /// `resting`: the launches nothing but their screen says anything about. A new dialog of theirs counts only with
 /// options that were recognised, because a screen nobody knows is no open window.
-async fn look(w: &Workspace, agents: &[&Terminal], resting: &BTreeSet<String>, at: i64) {
+/// Returns any launches currently showing Claude Code's quota-limit TUI menu (never recorded as interactive dialogs).
+async fn look(w: &Workspace, agents: &[&Terminal], resting: &BTreeSet<String>, at: i64) -> Vec<QuotaPromptHit> {
     // All at once: a screen that answers late must not keep the others waiting.
     let reads: Vec<_> = agents
         .iter()
@@ -467,11 +479,21 @@ async fn look(w: &Workspace, agents: &[&Terminal], resting: &BTreeSet<String>, a
         })
         .collect();
     let mut seen = Vec::new();
+    let mut quota_hits = Vec::new();
     for (agent, read) in agents.iter().zip(reads) {
         let Some(launch) = agent.launch_key() else { continue };
         let Ok(Ok(screen)) = read.await else { continue };
-        let dialog = screen.and_then(|screen| parse(&screen, &w.drafts.open_commands(launch)));
         let known = w.history.reader().is_ok_and(|db| live(&db, launch).is_ok_and(|open| open.is_some()));
+        if let Some(screen_text) = screen.as_deref()
+            && let Some(prompt) = crate::core::detect_claude_quota_prompt(screen_text)
+        {
+            quota_hits.push(QuotaPromptHit { launch: launch.to_owned(), prompt });
+            if known {
+                seen.push((*agent, launch, None));
+            }
+            continue;
+        }
+        let dialog = screen.and_then(|screen| parse(&screen, &w.drafts.open_commands(launch)));
         if !known && resting.contains(launch) && dialog.as_ref().is_some_and(|dialog| dialog.choices.is_empty()) {
             continue;
         }
@@ -479,21 +501,21 @@ async fn look(w: &Workspace, agents: &[&Terminal], resting: &BTreeSet<String>, a
             seen.push((*agent, launch, dialog));
         }
     }
-    if seen.is_empty() {
-        return;
+    if !seen.is_empty() {
+        let _ = super::write(&w.history, |ctx| {
+            let ctx = Ctx { now: at, ..*ctx };
+            for (agent, launch, dialog) in &seen {
+                observe(&ctx, agent, launch, dialog.as_ref())?;
+            }
+            Ok(())
+        });
     }
-    let _ = super::write(&w.history, |ctx| {
-        let ctx = Ctx { now: at, ..*ctx };
-        for (agent, launch, dialog) in &seen {
-            observe(&ctx, agent, launch, dialog.as_ref())?;
-        }
-        Ok(())
-    });
+    quota_hits
 }
 
 /// Every session a dialog may be open in: blocked ones, helpers and bots' own sessions at rest, and those with a
 /// known open dialog. Core calls a session idle or done also while a dialog stands in it.
-pub(crate) async fn refresh(w: &Workspace, agents: &[Terminal], at: i64) {
+pub(crate) async fn refresh(w: &Workspace, agents: &[Terminal], at: i64) -> Vec<QuotaPromptHit> {
     let Ok((helpers, own, known)) = w.history.reader().map(|db| {
         let keys = |sql: &str| -> BTreeSet<String> {
             db.prepare(sql)
@@ -512,7 +534,7 @@ pub(crate) async fn refresh(w: &Workspace, agents: &[Terminal], at: i64) {
             keys("SELECT launch FROM dialogs WHERE state IN ('open','answering')"),
         )
     }) else {
-        return;
+        return Vec::new();
     };
     let mut present = BTreeSet::new();
     let look_at: Vec<&Terminal> = agents
@@ -530,11 +552,12 @@ pub(crate) async fn refresh(w: &Workspace, agents: &[Terminal], at: i64) {
                 && !matches!(crate::dispatch::structured::route(&w.history, agent, None), Ok(Some(_)))
         })
         .collect();
-    look(w, &look_at, &own, at).await;
+    let quota_hits = look(w, &look_at, &own, at).await;
     let ended: Vec<&String> = known.iter().filter(|key| !present.contains(*key)).collect();
     if !ended.is_empty() {
         let _ = super::write(&w.history, |ctx| ended.iter().try_for_each(|key| close(&Ctx { now: at, ..*ctx }, key)));
     }
+    quota_hits
 }
 
 /// The open dialog of a launch, for the notes about it.
@@ -623,7 +646,7 @@ fn owns(db: &Connection, caller: &str, open: &Open) -> rusqlite::Result<bool> {
 pub(crate) async fn list_for(w: &Workspace, caller: &str) -> Result<String, String> {
     let agents = w.agents().await.map_err(|_| "Herdr Core did not answer. Try again.")?;
     let at = now();
-    refresh(w, &agents, at).await;
+    let _ = refresh(w, &agents, at).await;
     let broken = |_| "The workspace could not use its saved history.".to_owned();
     let db = w.history.reader().map_err(|_| "The workspace could not use its saved history.")?;
     let mut out = Vec::new();
@@ -864,7 +887,7 @@ pub(crate) fn routes() -> Router<Workspace> {
 async fn list(State(w): State<Workspace>) -> Response {
     let at = now();
     if let Ok(agents) = w.agents().await {
-        refresh(&w, &agents, at).await;
+        let _ = refresh(&w, &agents, at).await;
     }
     match w.history.reader().map(|db| cards(&db, at)) {
         Ok(Ok(dialogs)) => Json(json!({"dialogs": dialogs, "now_ms": at})).into_response(),

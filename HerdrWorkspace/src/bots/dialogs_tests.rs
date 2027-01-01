@@ -31,6 +31,55 @@ fn may(dialog: &Dialog) -> String {
 }
 
 #[test]
+fn claude_quota_limit_menu_is_detected_and_never_treated_as_interactive_dialog() {
+    let backlot_menu = format!(
+        "{RULE}\n  What do you want to do?\n\n  ❯ 1. Stop and wait for limit to reset\n    2. Wait here, then continue automatically at Jan 3 at 10pm\n    3. Switch to usage credits\n\n  enter to confirm · esc to cancel\n"
+    );
+    let hit = crate::core::detect_claude_quota_prompt(&backlot_menu).expect("Backlot quota menu detected");
+    assert_eq!(hit.resets_at_hint.as_deref(), Some("Jan 3 at 10pm"));
+    // Never parsed as an interactive dialog (and never exposes option 3 "Switch to usage credits").
+    assert!(parse(&backlot_menu, &[]).is_none());
+    assert_eq!(
+        crate::core::detect_blocked_window(&backlot_menu),
+        Some(crate::core::BlockedWindow::ClaudeQuotaLimit)
+    );
+
+    // ANSI escape codes, different cursor glyph, box frame, and 2-option variant all match.
+    let ansi_variant = "\x1b[33m│ What do you want to do? │\x1b[0m\n│ > 1) Stop and wait for limit to reset │\n│   2) Wait here, then continue automatically at Feb 12 at 3:30pm (Europe/Warsaw) │\n│   3) Switch to usage credits │\n";
+    let hit_ansi = crate::core::detect_claude_quota_prompt(ansi_variant).expect("ANSI variant detected");
+    assert_eq!(hit_ansi.resets_at_hint.as_deref(), Some("Feb 12 at 3:30pm (Europe/Warsaw)"));
+    assert!(parse(ansi_variant, &[]).is_none());
+
+    let two_opt = "What do you want to do?\n❯ 1. Stop and wait for limit to reset\n  2. Switch to usage credits\nenter to confirm · esc to cancel\n";
+    assert!(crate::core::detect_claude_quota_prompt(two_opt).is_some());
+
+    // Single-line dialog_excerpt form also matches.
+    let excerpt = "What do you want to do? / ❯ 1. Stop and wait for limit to reset / 2. Wait here, then continue automatically at Jan 3 at 10pm / 3. Switch to usage credits / enter to confirm · esc to cancel";
+    assert_eq!(
+        crate::core::detect_claude_quota_prompt_excerpt(excerpt)
+            .and_then(|p| p.resets_at_hint)
+            .as_deref(),
+        Some("Jan 3 at 10pm")
+    );
+
+    // Reset time parser handles "Jan 3 at 10pm (Europe/Warsaw)" on 2027-01-01 04:44 CET -> 1799010000s.
+    let jan1_ms: i64 = 1_798_775_040_000; // 2027-01-01 03:44:00 UTC = 04:44 CET
+    let parsed_ms = crate::bots::quota_fallback::claude_menu_reset_at("Jan 3 at 10pm (Europe/Warsaw)", jan1_ms)
+        .expect("reset timestamp parsed");
+    assert_eq!(parsed_ms / 1_000, 1_799_010_000);
+
+    // Normal approval/permission/buy-credits dialogs and quoted text above a live composer NEVER match.
+    for normal in [
+        OFFER.to_owned(),
+        deletion("1:29"),
+        format!("{RULE}\nBuy more credits?\n❯ 1. Yes\n  2. No\nEnter to select · ↑/↓ to navigate · Esc to cancel\n"),
+        format!("{backlot_menu}\n{BOX}"),
+    ] {
+        assert!(crate::core::detect_claude_quota_prompt(&normal).is_none(), "false positive on:\n{normal}");
+    }
+}
+
+#[test]
 fn the_deletion_check_is_read_whole_with_its_deadline() {
     let dialog = read(&deletion("0:04"));
     assert_eq!(dialog.kind, Kind::DeletionCheck);

@@ -850,6 +850,49 @@ async fn enforce_antigravity_budgets(
     hard_stopped
 }
 
+/// Stops a helper terminal that hit a Claude flat-rate quota-limit TUI menu, saving a clear
+/// `quota_exhausted` outcome and closing the terminal cleanly (never selecting usage credits).
+pub(crate) async fn stop_quota_exhausted(
+    w: &Workspace,
+    core_id: &str,
+    agent: &Terminal,
+    key: &str,
+    reset_hint: Option<&str>,
+    at: i64,
+) -> bool {
+    if let Ok(Some(task)) = record::latest_task_for_launch(&w.history, core_id, agent, key) {
+        let (draft, screen, saved, edited) = collect_salvage(w, agent, key, task).await;
+        let text = crate::secret_mask::mask(&salvage::quota_exhausted_text(
+            reset_hint,
+            draft.as_deref(),
+            screen.as_deref(),
+            &saved,
+            &edited,
+        ));
+        match salvage::save(&w.history, key, task, &text) {
+            Ok(true) => {
+                if let Ok(db) = w.history.db() {
+                    routes::finish(&db, key, "quota_exhausted", at);
+                    let detail = match reset_hint.map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(reset) => format!("Claude quota exhausted (resets {reset})"),
+                        None => "Claude quota exhausted".to_owned(),
+                    };
+                    let _ = crate::bots::todos::on_helper_failed_by_key(&db, key, &detail, at);
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("Could not save a quota-stopped helper's last output: {error:?}");
+            }
+        }
+    }
+    let ended = matches!(w.end_agent(agent).await, Ok(_) | Err(Failure::Missing));
+    if ended {
+        let _ = tmp::remove_for_key_async(w.history.file().to_path_buf(), key.to_owned()).await;
+    }
+    ended
+}
+
 async fn collect_salvage(
     w: &Workspace,
     helper: &Terminal,

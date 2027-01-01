@@ -71,6 +71,24 @@ pub(crate) fn request_text(
     text
 }
 
+/// The answer saved for a helper stopped because its provider hit a flat-rate usage limit.
+pub(crate) fn quota_exhausted_text(
+    reset_hint: Option<&str>,
+    draft: Option<&str>,
+    screen: Option<&str>,
+    saved: &[String],
+    edited: &[String],
+) -> String {
+    let mut text = match reset_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(reset) => format!(
+            "Stopped because Claude reached its flat-rate usage limit (resets {reset}); usage credits are disabled — last output:\n\n"
+        ),
+        None => "Stopped because Claude reached its flat-rate usage limit; usage credits are disabled — last output:\n\n".to_owned(),
+    };
+    append_body(&mut text, draft, screen, saved, edited);
+    text
+}
+
 /// The answer saved for a helper stopped for exceeding its call, context, or polling budget.
 pub(crate) fn budget_text(
     reason: &str,

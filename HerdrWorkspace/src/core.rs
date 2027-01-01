@@ -2755,10 +2755,21 @@ const CLAUDE_AUTO_MODE_OFFER: [&str; 3] = ["1. Yes", "2. Not now", "3. Don't sho
 const QUESTION_CHARS: usize = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClaudeQuotaPrompt {
+    /// Optional human-readable reset time extracted from option 2 (e.g. "Jan 3 at 10pm").
+    pub(crate) resets_at_hint: Option<String>,
+    /// Cleaned panel text for reset parsing / logging.
+    pub(crate) text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BlockedWindow {
     /// Claude Code's auto mode setup: the `/auto-mode-setup` settings window (exact title and footer), or the
     /// offer at the end of a turn (exact title, options and footer).
     ClaudeAutoModeSetup,
+    /// Claude Code's flat-rate quota-limit TUI prompt ("Stop and wait for limit to reset" /
+    /// "Switch to usage credits"). Never an interactive prompt; triggers quota exhaustion latching.
+    ClaudeQuotaLimit,
     /// Any other interactive menu or modal window blocking the composer. `question`: what it asks in its own
     /// words, where that was recognised. Text from a screen, for a person to read.
     Other { signature: String, question: Option<String> },
@@ -2772,6 +2783,7 @@ impl BlockedWindow {
     pub(crate) fn signature(&self) -> &str {
         match self {
             Self::ClaudeAutoModeSetup => "claude_auto_mode_setup",
+            Self::ClaudeQuotaLimit => "claude_quota_limit",
             Self::Other { signature, .. } => signature,
             Self::Unrecognised => "unrecognised_screen",
             Self::Unreadable => "unreadable_screen",
@@ -2782,6 +2794,7 @@ impl BlockedWindow {
     pub(crate) fn question(&self) -> Option<&str> {
         match self {
             Self::ClaudeAutoModeSetup => Some(CLAUDE_AUTO_MODE_SETUP_TITLE),
+            Self::ClaudeQuotaLimit => Some("What do you want to do?"),
             Self::Other { question, .. } => question.as_deref(),
             Self::Unrecognised | Self::Unreadable => None,
         }
@@ -2790,7 +2803,7 @@ impl BlockedWindow {
     /// Whether a window is positively seen. The others say only that no message box was seen, which is a reason
     /// to type nothing and to look again, never to tell anybody that a window is open.
     pub(crate) fn is_window(&self) -> bool {
-        matches!(self, Self::ClaudeAutoModeSetup | Self::Other { .. })
+        matches!(self, Self::ClaudeAutoModeSetup | Self::ClaudeQuotaLimit | Self::Other { .. })
     }
 
     /// The refusal of a caller that keeps no message.
@@ -2804,12 +2817,129 @@ impl BlockedWindow {
     }
 }
 
+/// Strips ANSI CSI/OSC escape sequences so TUI prompt detection is resilient to colored captures.
+fn strip_ansi_escapes(input: &str) -> String {
+    if !input.contains('\u{1b}') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{7}' || (next == '\u{1b}' && chars.peek() == Some(&'\\')) {
+                            if next == '\u{1b}' {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn match_claude_quota_prompt_lines(lines: &[&str]) -> Option<ClaudeQuotaPrompt> {
+    let mut has_stop_and_wait = false;
+    let mut has_wait_continue = false;
+    let mut has_usage_credits = false;
+    let mut resets_at_hint: Option<String> = None;
+
+    for raw in lines {
+        let trimmed = unframe(raw);
+        if !is_option(trimmed) {
+            continue;
+        }
+        let label = bare_option(trimmed);
+        let digits = label.chars().take_while(char::is_ascii_digit).count();
+        let body = label[digits..]
+            .strip_prefix(['.', ')'])
+            .map(str::trim)
+            .unwrap_or("");
+        let normalized = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lower = normalized.to_ascii_lowercase();
+        if lower.contains("stop and wait for limit to reset")
+            || lower.contains("wait for limit to reset")
+            || lower.contains("wait for your limit to reset")
+        {
+            has_stop_and_wait = true;
+        }
+        if lower.contains("wait here") && (lower.contains("continue automatically") || lower.contains("limit")) {
+            has_wait_continue = true;
+            if resets_at_hint.is_none()
+                && let Some(idx) = lower.find("automatically at ")
+            {
+                let hint = normalized[idx + "automatically at ".len()..]
+                    .trim()
+                    .trim_end_matches(['.', '·', ';'])
+                    .trim();
+                if !hint.is_empty() {
+                    resets_at_hint = Some(hint.to_owned());
+                }
+            }
+        }
+        if lower.contains("switch to usage credits") || lower.contains("switch to extra usage") {
+            has_usage_credits = true;
+        }
+    }
+
+    let matched = u8::from(has_stop_and_wait) + u8::from(has_wait_continue) + u8::from(has_usage_credits);
+    if matched < 2 {
+        return None;
+    }
+    let text = lines
+        .iter()
+        .map(|l| unframe(l))
+        .filter(|l| !l.is_empty() && !is_box_border(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(ClaudeQuotaPrompt { resets_at_hint, text })
+}
+
+/// Detects Claude Code's flat-rate quota-limit TUI menu (e.g., "Stop and wait for limit to reset" /
+/// "Wait here, then continue automatically at ..." / "Switch to usage credits") as a quota-exhaustion
+/// signal rather than an interactive prompt. Returns `None` if a live composer box is visible.
+pub(crate) fn detect_claude_quota_prompt(screen: &str) -> Option<ClaudeQuotaPrompt> {
+    let cleaned = strip_ansi_escapes(screen);
+    if composer_input(&cleaned, "").is_some() {
+        return None;
+    }
+    let lines = unframed_lines(&cleaned, 40);
+    match_claude_quota_prompt_lines(&lines)
+}
+
+/// Detects Claude Code's quota-limit menu from a single-line `" / "`-joined `dialog_excerpt`.
+pub(crate) fn detect_claude_quota_prompt_excerpt(excerpt: &str) -> Option<ClaudeQuotaPrompt> {
+    let cleaned = strip_ansi_escapes(excerpt);
+    let parts: Vec<&str> = cleaned.split(" / ").collect();
+    match_claude_quota_prompt_lines(&parts)
+}
+
 /// Recognizes a full-screen or bottom modal menu blocking the session with no message field.
 /// Ordinary prose, quoted menus above a real message field, and Antigravity's
 /// `esc to cancel · 1 task(s)` footer return `None`.
 pub(crate) fn detect_blocked_window(screen: &str) -> Option<BlockedWindow> {
     if composer_input(screen, "").is_some() {
         return None;
+    }
+    if detect_claude_quota_prompt(screen).is_some() {
+        return Some(BlockedWindow::ClaudeQuotaLimit);
     }
     let mut tail: Vec<&str> = screen.trim_end().lines().rev().take(30).collect();
     tail.reverse();
