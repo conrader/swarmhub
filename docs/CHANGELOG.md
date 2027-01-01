@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.287 (2027-01-01)
+
+- Eliminates the remaining `desk.tick` `todos=` SQLite write-body stalls (`3.9s–15.1s` on large databases) by adding the `journal_session_launches` partial index, driving `todos::available()` via `bot_todos_helper_launch_open`, `journal_tasks_by_time`, and deduplicated session lookups, and pinning `todos::used_up()` to `todo_nudges_bot`.
+- Eliminates multi-call `read_replies` (`desk.rs:2128`) SQLite stalls by rewriting `rules::turn()` (`TURN_TASKS_SQL`) from an unindexed `OR` join to a `UNION` of primary-key and `by_session` index lookups (with `EXPLAIN QUERY PLAN` regression tests).
+
 ## 0.8.286 (2027-01-01)
 
 - Eliminates steady-state `bots_write_hold` SQLite stalls (`desk.rs:1099`, `:2097`, `:793`) by rewriting hot poll queries (`todos::available`, `todos::classify_helper_in_review_rows`, `todo_questions::close_answered`, `triggers::release_waiting`/`prune_waiting`) with targeted partial indexes, splitting `body_ms` vs `commit_ms` stall timings, and adding transient-reader backoff + bounded `RESTART` WAL checkpoint escalation to prevent stuck partial checkpoints.

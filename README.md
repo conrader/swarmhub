@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.286`)
+## At a Glance (`v0.8.287`)
 
 <p align="center">
   <picture>
@@ -84,11 +84,11 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.286](docs/releases/v0.8.286.md) *(build 318)*
-- Eliminates steady-state `bots_write_hold` SQLite stalls (`desk.rs:1099`, `:2097`, `:793`) by rewriting hot poll queries (`todos::available`, `todos::classify_helper_in_review_rows`, `todo_questions::close_answered`, `triggers::release_waiting`/`prune_waiting`) with targeted partial indexes, splitting `body_ms` vs `commit_ms` stall timings, and adding transient-reader backoff + bounded `RESTART` WAL checkpoint escalation to prevent stuck partial checkpoints.
-- Prevents `Herdr Core terminal.list` stampedes and silent Tokio runtime hangs by scaling Tokio worker threads (8–16), offloading synchronous SQLite locks/writes off async workers, coalescing concurrent `terminal.list`/`identify` RPCs into single-flight calls, caching effective remote hosts safely, and adding an OS-thread Tokio runtime liveness watchdog.
+### [SwarmHub 0.8.287](docs/releases/v0.8.287.md) *(build 319)*
+- Eliminates the remaining `desk.tick` `todos=` SQLite write-body stalls (`3.9s–15.1s` on large databases) by adding the `journal_session_launches` partial index, driving `todos::available()` via `bot_todos_helper_launch_open`, `journal_tasks_by_time`, and deduplicated session lookups, and pinning `todos::used_up()` to `todo_nudges_bot`.
+- Eliminates multi-call `read_replies` (`desk.rs:2128`) SQLite stalls by rewriting `rules::turn()` (`TURN_TASKS_SQL`) from an unindexed `OR` join to a `UNION` of primary-key and `by_session` index lookups (with `EXPLAIN QUERY PLAN` regression tests).
 
-[Everything in 0.8.286](docs/releases/v0.8.286.md)
+[Everything in 0.8.287](docs/releases/v0.8.287.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.258` – `v0.8.275`)
