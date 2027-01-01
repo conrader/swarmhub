@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.282`)
+## At a Glance (`v0.8.283`)
 
 <p align="center">
   <picture>
@@ -84,11 +84,11 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.282](docs/releases/v0.8.282.md) *(build 314)*
-- Fixes stuck bot outbox queues where an expired zero-write delivery (`phase='stopped'`) kept pinning its `dispatch_sections` slot and blocking retries behind a unique constraint, and stops `expire_pending` from infinitely resurrecting held outcomes after repeated non-busy transport refusals.
-- Eliminates multi-second startup lock stalls in `recover_outbox` by driving legacy check-in recovery through the partial `bot_outbox_unanswered_checkins` index instead of scanning all typed/failed outbox rows, and separates SQLite `BEGIN IMMEDIATE` wait time from transaction execution time with caller attribution in live stall diagnostics.
+### [SwarmHub 0.8.283](docs/releases/v0.8.283.md) *(build 315)*
+- Eliminates steady-state 2–3 s SQLite writer stalls in `observe_turns` and `todos::advance` by rewriting `NUDGE_TURN` onto a reverse-ordered `by_session` index lookup, filtering stale ended-session steers out of `observe_turns`, driving `observe_handoff_turn` and `grant_post_busy_grace_for_bot` from `bot_messages` via `CROSS JOIN`, and adding partial `POLL_INDEXES` for open bot messages and helper/person todos.
+- Speeds up todo-tick sweeps and outbox cleanup by driving recent-nudge counts from `todo_nudges_time` instead of scanning `bot_outbox`, filtering closed helper todos before joining `journal`, and switching `rules::give_up` `bot_state` prefix cleanup from `LIKE` to `GLOB`.
 
-[Everything in 0.8.282](docs/releases/v0.8.282.md)
+[Everything in 0.8.283](docs/releases/v0.8.283.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.258` – `v0.8.275`)
