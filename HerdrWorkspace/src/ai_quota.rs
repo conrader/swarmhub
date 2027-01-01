@@ -295,8 +295,9 @@ fn claude_window(value: &Value, mins: i64) -> Option<Window> {
 /// `None`: nothing to save (no subscription windows, or the same reading saved less than a minute ago).
 fn merge_claude(current: Option<&Quota>, who: &ClaudeAccount, limits: &Value, now_ms: i64) -> Option<Quota> {
     let account = who.account.as_deref();
-    let earlier = current.filter(|q| {
-        q.account_id.as_deref() == account || (q.account_id.is_none() && q.exhausted_latch.is_some())
+    let same_account = current.filter(|q| q.account_id.as_deref() == account);
+    let latch_source = same_account.or_else(|| {
+        current.filter(|q| q.account_id.is_none() && q.exhausted_latch.is_some())
     });
     let still = |window: Option<&Window>| window.filter(|w| w.resets_at.is_some_and(|at| at.saturating_mul(1000) > now_ms)).cloned();
     let incoming_primary = claude_window(&limits["five_hour"], FIVE_HOURS);
@@ -304,12 +305,12 @@ fn merge_claude(current: Option<&Quota>, who: &ClaudeAccount, limits: &Value, no
     if incoming_primary.is_none() && incoming_secondary.is_none() {
         return None;
     }
-    let mut primary = incoming_primary.clone().or_else(|| still(earlier.and_then(|q| q.primary.as_ref())));
-    let mut secondary = incoming_secondary.clone().or_else(|| still(earlier.and_then(|q| q.secondary.as_ref())));
+    let mut primary = incoming_primary.clone().or_else(|| still(same_account.and_then(|q| q.primary.as_ref())));
+    let mut secondary = incoming_secondary.clone().or_else(|| still(same_account.and_then(|q| q.secondary.as_ref())));
     let mut extra_usage = who.extra_usage;
     let mut exhausted_latch = None;
 
-    if let Some(latch) = earlier.and_then(|q| q.exhausted_latch.as_ref())
+    if let Some(latch) = latch_source.and_then(|q| q.exhausted_latch.as_ref())
         && active_latch_until_raw(latch, now_ms).is_some()
     {
         let is_primary = latch.window.as_deref() == Some("primary");
@@ -334,18 +335,18 @@ fn merge_claude(current: Option<&Quota>, who: &ClaudeAccount, limits: &Value, no
     let quota = Quota {
         provider: "Claude".into(),
         account_id: account.map(str::to_owned),
-        template: earlier.and_then(|q| q.template.clone()),
-        managed_account_id: earlier.and_then(|q| q.managed_account_id.clone()),
-        account_label: earlier.and_then(|q| q.account_label.clone()),
-        account_email: who.email.clone().or_else(|| earlier.and_then(|q| q.account_email.clone())),
-        plan: who.plan.clone().or_else(|| earlier.and_then(|q| q.plan.clone())),
+        template: same_account.and_then(|q| q.template.clone()),
+        managed_account_id: same_account.and_then(|q| q.managed_account_id.clone()),
+        account_label: same_account.and_then(|q| q.account_label.clone()),
+        account_email: who.email.clone().or_else(|| same_account.and_then(|q| q.account_email.clone())),
+        plan: who.plan.clone().or_else(|| same_account.and_then(|q| q.plan.clone())),
         primary,
         secondary,
         extra_usage,
         updated_ms: now_ms,
         exhausted_latch,
     };
-    if let Some(earlier) = earlier
+    if let Some(earlier) = same_account
         && (Quota { updated_ms: now_ms, ..earlier.clone() }) == quota
         && now_ms - earlier.updated_ms < UNCHANGED_MS
     {
@@ -463,8 +464,20 @@ pub(crate) fn latch_claude_exhausted_db(
 
     let mut until_ms = None;
     for (row_core, row_key, mut quota) in rows {
+        let prev = quota.clone();
         let latched_until = apply_claude_latch(&mut quota, parsed_resets_at_secs, now_ms);
         until_ms = Some(until_ms.map_or(latched_until, |cur: i64| cur.max(latched_until)));
+        let same_latch = prev.exhausted_latch.as_ref().zip(quota.exhausted_latch.as_ref()).is_some_and(|(a, b)| {
+            a.until_secs == b.until_secs && a.window == b.window && a.known_reset == b.known_reset
+        });
+        let unchanged = same_latch
+            && prev.extra_usage == quota.extra_usage
+            && prev.primary == quota.primary
+            && prev.secondary == quota.secondary
+            && now_ms.saturating_sub(prev.updated_ms) < UNCHANGED_MS;
+        if unchanged {
+            continue;
+        }
         if let Ok(encoded) = serde_json::to_string(&quota) {
             db.execute(
                 "INSERT INTO codex_quota(core_id,account_id,reading) VALUES(?1,?2,?3)
@@ -2057,6 +2070,7 @@ mod tests {
             secondary: None,
             extra_usage: false,
             updated_ms: now_ms - 600_000,
+            exhausted_latch: None,
         };
         let old_newer = Quota {
             provider: "Codex".into(),
@@ -2070,6 +2084,7 @@ mod tests {
             secondary: Some(Window { used_percent: 50, window_mins: Some(WEEK), resets_at: Some(future_reset_s + 86_400) }),
             extra_usage: false,
             updated_ms: now_ms - 60_000,
+            exhausted_latch: None,
         };
         upsert_for_core(&mut db_rw, "core-1", "acct-1", |_| Some(old_older.clone())).unwrap();
         upsert_for_core(&mut db_rw, "core-2", "acct-1", |_| Some(old_newer.clone())).unwrap();
@@ -2094,6 +2109,7 @@ mod tests {
             secondary: None,
             extra_usage: false,
             updated_ms: now_ms - 120_000,
+            exhausted_latch: None,
         };
         upsert_for_core(&mut db_rw, "core-3", "acct-1", |_| Some(current.clone())).unwrap();
         let after = readings_at(&db, "core-3", now_ms).unwrap();
@@ -2121,6 +2137,7 @@ mod tests {
             secondary: None,
             extra_usage: false,
             updated_ms: now_ms - 10_000,
+            exhausted_latch: None,
         };
         // Expired < 24h ago (within grace): kept on new core.
         let recent_codex = Quota {
@@ -2135,6 +2152,7 @@ mod tests {
             secondary: None,
             extra_usage: false,
             updated_ms: now_ms - 10_000,
+            exhausted_latch: None,
         };
         // Claude reading older than CLAUDE_STALE_MS even with a future reset: skipped on new core.
         let stale_claude = Quota {
@@ -2149,6 +2167,7 @@ mod tests {
             secondary: None,
             extra_usage: false,
             updated_ms: now_ms - CLAUDE_STALE_MS - 1,
+            exhausted_latch: None,
         };
         // Undated reading older than CLAUDE_STALE_MS: skipped on new core.
         let stale_undated = Quota {
@@ -2163,6 +2182,7 @@ mod tests {
             secondary: None,
             extra_usage: false,
             updated_ms: now_ms - CLAUDE_STALE_MS - 1,
+            exhausted_latch: None,
         };
         upsert_for_core(&mut db_rw, "old-core", "expired", |_| Some(expired_codex.clone())).unwrap();
         upsert_for_core(&mut db_rw, "old-core", "recent", |_| Some(recent_codex.clone())).unwrap();
@@ -2218,6 +2238,7 @@ mod tests {
             secondary: None,
             extra_usage: false,
             updated_ms: now_ms - 10_000,
+            exhausted_latch: None,
         };
         let core2_unnamed = Quota {
             provider: "Codex".into(),
@@ -2231,6 +2252,7 @@ mod tests {
             secondary: None,
             extra_usage: false,
             updated_ms: now_ms - 5_000,
+            exhausted_latch: None,
         };
         upsert_for_core(&mut db_rw, "core-1", "", |_| Some(core1_unnamed.clone())).unwrap();
         upsert_for_core(&mut db_rw, "core-2", "", |_| Some(core2_unnamed.clone())).unwrap();

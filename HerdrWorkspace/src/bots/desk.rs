@@ -5452,6 +5452,12 @@ pub(super) fn tell_helper_owner(ctx: &super::Ctx<'_>, launch: &str, flag: &str, 
                             params![prev.outbox_id, text],
                         )?;
                     }
+                    if prev.flag != flag {
+                        ctx.db.execute(
+                            "DELETE FROM bot_state WHERE key=?1",
+                            [format!("{PROMPT_NOTE_PREFIX}{}", prev.flag)],
+                        )?;
+                    }
                     ctx.db.execute(
                         "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,?2)",
                         params![format!("{PROMPT_NOTE_PREFIX}{flag}"), prev.outbox_id],
@@ -6908,17 +6914,19 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
             && let Some(prompt) = crate::core::detect_claude_quota_prompt_excerpt(raw)
         {
             open_prompts.remove(&found.key);
-            handle_claude_quota_prompt(
-                w,
-                &core_id,
-                found.agent,
-                agent,
-                &found.key,
-                &prompt,
-                at,
-                &mut late_quota_errors,
-            )
-            .await;
+            if !quota_prompts.contains_key(&found.key) {
+                handle_claude_quota_prompt(
+                    w,
+                    &core_id,
+                    found.agent,
+                    agent,
+                    &found.key,
+                    &prompt,
+                    at,
+                    &mut late_quota_errors,
+                )
+                .await;
+            }
             continue;
         }
         let shown = shown_raw.map(|text| {
