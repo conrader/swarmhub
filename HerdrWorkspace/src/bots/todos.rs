@@ -2854,13 +2854,6 @@ pub(crate) fn sweep_stale_helper_in_review(
     swept
 }
 
-/// Dismisses failed helper Todos that nobody changed for `FAILED_HELPER_KEEP_MS` and keeps why they failed in the
-/// detail. Nothing else closes them. These stay:
-/// - a failed review, because its findings are still open;
-/// - one that another open Todo waits for, because dismissing it would start that Todo;
-/// - one that another cleanup batch tracks, because its saved old values belong to that batch's undo.
-///
-/// Unlike the `in_review` sweep this also takes Todos from before `bot_todo_sweep_start`: they have no result to lose.
 const SWEEP_FAILED_HELPERS_SQL: &str =
     "SELECT t.id, t.bot, t.helper_launch, t.detail, t.updated_ms, t.completed_ms, t.parent_id
      FROM bot_todos t
@@ -2870,6 +2863,13 @@ const SWEEP_FAILED_HELPERS_SQL: &str =
                        WHERE d.depends_on_id = t.id AND w.status NOT IN ('done', 'dismissed'))
      ORDER BY t.id";
 
+/// Dismisses failed helper Todos that nobody changed for `FAILED_HELPER_KEEP_MS` and keeps why they failed in the
+/// detail. Nothing else closes them. These stay:
+/// - a failed review, because its findings are still open;
+/// - one that another open Todo waits for, because dismissing it would start that Todo;
+/// - one that another cleanup batch tracks, because its saved old values belong to that batch's undo.
+///
+/// Unlike the `in_review` sweep this also takes Todos from before `bot_todo_sweep_start`: they have no result to lose.
 fn sweep_failed_helpers(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
     let candidates = db
         .prepare_cached(SWEEP_FAILED_HELPERS_SQL)?

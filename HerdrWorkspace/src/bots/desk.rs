@@ -8173,8 +8173,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO task_status(task,bot,state,updated_ms) VALUES (501,?1,'steer_accepted',?2)",
-            params![backlot.id, cutoff - 10_000],
+            "INSERT INTO task_status(bot,client_id,task,state) VALUES (?1,'c-501',501,'steer_accepted')",
+            params![backlot.id],
         )
         .unwrap();
         // Jarvis has a steer on its current noted_launch session -> MUST be selected even if old.
@@ -8185,8 +8185,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO task_status(task,bot,state,updated_ms) VALUES (502,?1,'steer_accepted',?2)",
-            params![jarvis.id, cutoff - 10_000],
+            "INSERT INTO task_status(bot,client_id,task,state) VALUES (?1,'c-502',502,'steer_accepted')",
+            params![jarvis.id],
         )
         .unwrap();
 
@@ -8200,7 +8200,7 @@ pub(crate) mod tests {
         assert!(targets.contains(&jarvis.id), "current-session steer must stay observed: {targets:?}");
         assert!(!targets.contains(&backlot.id), "stale ended-session steer must be skipped: {targets:?}");
 
-        // A recent (<24h) ended-session steer for Backlot MUST still be selected.
+        // A recent (<24h) ended-session steer for Backlot MUST still be selected...
         db.execute(
             "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,detail,text,at_ms)
              VALUES (503,?1,?2,?3,?4,'task','sent','steer','recent ended steer',?5)",
@@ -8208,8 +8208,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO task_status(task,bot,state,updated_ms) VALUES (503,?1,'steer_accepted',?2)",
-            params![backlot.id, cutoff + 10_000],
+            "INSERT INTO task_status(bot,client_id,task,state) VALUES (?1,'c-503',503,'steer_accepted')",
+            params![backlot.id],
         )
         .unwrap();
         let targets2: Vec<String> = db
@@ -8220,6 +8220,21 @@ pub(crate) mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert!(targets2.contains(&backlot.id), "recent ended-session steer must be observed: {targets2:?}");
+
+        // ...unless already covered by a reply receipt (matching UNCOVERED_STEERS_SQL / ENDED_SESSION_STEERS_SQL).
+        db.execute(
+            "INSERT INTO task_reply_receipts(task,reply) VALUES (503,504)",
+            [],
+        )
+        .unwrap();
+        let targets3: Vec<String> = db
+            .prepare(OBSERVE_TARGETS_SQL)
+            .unwrap()
+            .query_map([cutoff], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(!targets3.contains(&backlot.id), "receipt-covered steer must be skipped: {targets3:?}");
     }
 
     #[test]

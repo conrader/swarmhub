@@ -2669,7 +2669,7 @@ const POLL_INDEXES: &str =
      CREATE INDEX IF NOT EXISTS bot_todos_helper_launch_status ON bot_todos(helper_launch, status) WHERE helper_launch IS NOT NULL;
      CREATE INDEX IF NOT EXISTS bot_todos_unsent_person ON bot_todos(id)
          WHERE status='in_progress' AND source='bot' AND external_ref IS NOT NULL;
-     CREATE INDEX IF NOT EXISTS bot_todos_failed_helpers ON bot_todos(updated_ms, id)
+     CREATE INDEX IF NOT EXISTS bot_todos_failed_helpers ON bot_todos(id, updated_ms)
          WHERE source='helper' AND status='failed';";
 
 /// The `user_version` a migration script ends with.
