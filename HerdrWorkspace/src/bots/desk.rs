@@ -8223,6 +8223,12 @@ pub(crate) mod tests {
 
         // ...unless already covered by a reply receipt (matching UNCOVERED_STEERS_SQL / ENDED_SESSION_STEERS_SQL).
         db.execute(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,detail,text,at_ms)
+             VALUES (504,?1,?2,?3,?4,'reply','received','','ok',?5)",
+            params![o_core, o_addr, o_created, backlot.agent_name, cutoff + 11_000],
+        )
+        .unwrap();
+        db.execute(
             "INSERT INTO task_reply_receipts(task,reply) VALUES (503,504)",
             [],
         )
