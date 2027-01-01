@@ -2726,17 +2726,17 @@ const POLL_INDEXES: &str =
          WHERE state='dispatched';
      CREATE INDEX IF NOT EXISTS journal_tasks_by_time ON journal(at_ms, id)
          WHERE kind='task' AND state!='not_sent';
-     CREATE INDEX IF NOT EXISTS journal_tasks_by_time_session ON journal(at_ms, core_id, address, created_ms, id)
+     CREATE INDEX IF NOT EXISTS journal_tasks_by_time_session ON journal(at_ms, core_id, address, created_ms, id, state)
          WHERE kind='task' AND state!='not_sent';
      CREATE INDEX IF NOT EXISTS journal_session_launches ON journal(core_id, address, created_ms, id)
          WHERE launch_key IS NOT NULL;
      CREATE INDEX IF NOT EXISTS journal_agent_launches ON journal(agent, launch_key, core_id, address, created_ms, id)
          WHERE launch_key IS NOT NULL;
-     CREATE INDEX IF NOT EXISTS journal_replies_by_launch ON journal(reply_for, id)
+     CREATE INDEX IF NOT EXISTS journal_replies_by_launch ON journal(reply_for, id, detail)
          WHERE kind='reply' AND detail IS NOT 'quota_choice';
      CREATE INDEX IF NOT EXISTS journal_task_states ON journal(id, state)
          WHERE state IN ('sent', 'not_sent');
-     CREATE INDEX IF NOT EXISTS journal_agent_activity_time ON journal(agent, at_ms, id)
+     CREATE INDEX IF NOT EXISTS journal_agent_activity_time ON journal(agent, at_ms, id, kind, detail)
          WHERE kind IN ('task', 'reply') AND detail IS NOT 'quota_choice';
      CREATE INDEX IF NOT EXISTS bot_outbox_typed_by_bot ON bot_outbox(bot, typed_ms, task)
          WHERE state='typed' AND task IS NOT NULL;
