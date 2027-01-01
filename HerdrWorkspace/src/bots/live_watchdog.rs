@@ -1206,7 +1206,11 @@ fn spawn_runtime_liveness_watchdog(history: &History) {
     let weak_thread = history.downgrade();
     let seq_thread = Arc::clone(&heartbeat_seq);
     #[cfg(not(test))]
-    let supervised = crate::service::supervised().is_some();
+    let supervised_exit = crate::service::supervised().is_some()
+        && !matches!(
+            std::env::var("SWARMHUB_WATCHDOG_EXIT_ON_STALL").ok().as_deref(),
+            Some("0" | "false" | "FALSE")
+        );
     let _ = std::thread::Builder::new()
         .name("runtime-watchdog".into())
         .spawn(move || {
@@ -1242,7 +1246,7 @@ fn spawn_runtime_liveness_watchdog(history: &History) {
                             state.consecutive_stalled_probes
                         );
                         #[cfg(not(test))]
-                        if supervised {
+                        if supervised_exit {
                             eprintln!(
                                 "SwarmHub runtime watchdog: exiting so launchd KeepAlive can restart the wedged server"
                             );

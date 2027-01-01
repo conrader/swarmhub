@@ -6732,7 +6732,7 @@ mod lost_answer_tests {
         let t2 = tokio::spawn(async move { c2.agents().await });
         let t3 = tokio::spawn(async move { c3.agents().await });
         tokio::time::sleep(Duration::from_millis(20)).await;
-        release.notify_waiters();
+        release.notify_one();
 
         assert!(t1.await.unwrap().is_ok());
         assert!(t2.await.unwrap().is_ok());

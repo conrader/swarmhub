@@ -1532,10 +1532,10 @@ pub(crate) fn effective_remote_hosts(history: &History) -> Vec<String> {
     {
         return cached;
     }
-    let hosts = match history.reader() {
-        Ok(db) => effective_remote_hosts_with_db(&db),
-        Err(_) => env_remote_hosts().to_vec(),
+    let Ok(db) = history.reader() else {
+        return env_remote_hosts().to_vec();
     };
+    let hosts = effective_remote_hosts_with_db(&db);
     REMOTE_HOSTS_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
