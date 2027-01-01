@@ -5299,7 +5299,7 @@ const PROMPT_NOTE_LAUNCH_PREFIX: &str = "prompt_note_launch:";
 /// within this window when no dialog was answered in between (e.g., prompt flicker / dialog id churn).
 const PROMPT_NOTICE_DEDUPE_MS: i64 = 5 * 60_000;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct PromptNoteLaunch {
     outbox_id: i64,
     at_ms: i64,
@@ -16456,7 +16456,7 @@ Done — finished background check-in.\n\
         super::super::write(&history, |ctx| {
             let ctx = super::super::Ctx { now: now_ms + 10_000, ..*ctx };
             take_back(&ctx, &format!("blocked:{h_healthy}:1-d2"), "The prompt closed by itself.")?;
-            let ctx2 = super::super::Ctx { now: now_ms + 30_000, ..*ctx };
+            let ctx2 = super::super::Ctx { now: now_ms + 30_000, ..ctx };
             tell_helper_owner(&ctx2, h_healthy, &format!("blocked:{h_healthy}:1-d3"), "waiting at a prompt (dialog 3)")?;
             Ok(())
         })
