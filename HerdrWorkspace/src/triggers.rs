@@ -934,11 +934,11 @@ fn prune_waiting(ctx: &Ctx<'_>, trigger_id: i64) -> rusqlite::Result<usize> {
     let gone: Vec<(i64, Option<i64>)> = ctx
         .db
         .prepare_cached(&format!(
-            "SELECT e.id,b.batch FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id
+            "SELECT e.id,b.batch FROM trigger_event_batches b CROSS JOIN trigger_events e ON e.id=b.event
              WHERE e.trigger_id=?1 AND e.state='dispatched' AND b.delivered_ms IS NULL AND NOT {SEEN}
                AND NOT {protected}
-               AND (e.created_ms<?2 OR e.id<=coalesce((SELECT x.id FROM trigger_events x
-                    JOIN trigger_event_batches b ON b.event=x.id
+               AND (e.created_ms<?2 OR e.id<=coalesce((SELECT x.id FROM trigger_event_batches b
+                    CROSS JOIN trigger_events x ON x.id=b.event
                     WHERE x.trigger_id=?1 AND x.state='dispatched' AND b.delivered_ms IS NULL
                       AND NOT {protected} AND NOT {SEEN}
                     ORDER BY x.id DESC LIMIT 1 OFFSET ?3),0))"
@@ -1341,7 +1341,7 @@ pub(crate) fn release_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         let dropped = prune_waiting(ctx, trigger)?;
         let loose: bool = ctx.db.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id WHERE {LOOSE}
+                "SELECT EXISTS(SELECT 1 FROM trigger_event_batches b CROSS JOIN trigger_events e ON e.id=b.event WHERE {LOOSE}
                    AND (b.batch IS NULL OR (SELECT created_ms FROM bot_outbox WHERE id=b.batch)<=?2))"
             ),
             params![owner, ctx.now - 3_600_000],

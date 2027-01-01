@@ -5108,7 +5108,20 @@ pub(super) fn actionable(todo: &BotTodo) -> bool {
 // A command in the background does not hold what a person asked for (`requested`).
 fn available(db: &Connection, bot: &str, own: Option<i64>, now: i64, requested: bool) -> rusqlite::Result<bool> {
     let free: bool = db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM bots b WHERE b.id=?1 AND b.removed_ms IS NULL
+        "WITH helper_candidates(launch) AS (
+             SELECT m.helper_launch FROM bot_todos m
+             WHERE m.helper_launch IS NOT NULL AND m.status IN ('queued','in_progress')
+             UNION
+             SELECT h.launch FROM journal j JOIN helpers h ON h.launch=j.id
+             WHERE j.kind='task' AND j.state!='not_sent' AND j.at_ms>?4
+             UNION
+             SELECT h.launch FROM journal s
+             JOIN journal j ON j.core_id=s.core_id AND j.address=s.address AND j.created_ms=s.created_ms
+                 AND j.launch_key IS NOT NULL
+             JOIN helpers h ON h.launch=j.id
+             WHERE s.kind='task' AND s.state!='not_sent' AND s.at_ms>?4
+         )
+         SELECT EXISTS(SELECT 1 FROM bots b WHERE b.id=?1 AND b.removed_ms IS NULL
            AND NOT b.sleeping AND b.takes_initiative AND b.takes_messages
            AND NOT EXISTS (SELECT 1 FROM bot_outbox WHERE bot=b.id AND id IS NOT ?2
                AND state IN ('pending','typing'))
@@ -5126,7 +5139,9 @@ fn available(db: &Connection, bot: &str, own: Option<i64>, now: i64, requested: 
                      AND r.kind='reply' AND r.detail IS NOT 'fast_desk' AND r.id>a.task_id
                      AND (r.reply_to_id=a.task_id OR (r.reply_to_id IS NULL AND r.at_ms>=a.dispatched_ms))))
            AND NOT EXISTS (
-               SELECT 1 FROM journal p CROSS JOIN helpers h ON h.parent_key=p.launch_key
+               SELECT 1 FROM helper_candidates c
+               CROSS JOIN helpers h ON h.launch=c.launch
+               CROSS JOIN journal p ON p.launch_key=h.parent_key
                CROSS JOIN journal j ON j.id=h.launch
                WHERE p.agent=b.agent_name AND p.launch_key IS NOT NULL
                  AND NOT EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=h.launch

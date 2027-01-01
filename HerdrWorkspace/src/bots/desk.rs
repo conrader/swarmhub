@@ -1097,6 +1097,15 @@ async fn tick(
         let history = w.history.clone();
         let _ = tokio::task::spawn_blocking(move || super::review_merge::close_settled(&history, now())).await;
         let approved_wa_drafts = super::write(&w.history, |ctx| {
+            let tick_started = Instant::now();
+            let mut phase_at = tick_started;
+            let mut mark = |name: &'static str, phases: &mut Vec<(&'static str, u64)>| {
+                let ms = phase_at.elapsed().as_millis() as u64;
+                phases.push((name, ms));
+                phase_at = Instant::now();
+            };
+            let mut phases = Vec::with_capacity(8);
+
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
             super::quiet_turns::backfill(ctx)?;
@@ -1107,6 +1116,8 @@ async fn tick(
                 ctx,
                 live_refs.as_ref().map(|(core_id, keys)| (*core_id, keys)),
             )?;
+            mark("rules_coalesce", &mut phases);
+
             plans::fire_due(ctx)?;
             // Cards that no longer hold close first, so their defaults are not sent.
             super::card_life::tick(ctx)?;
@@ -1118,12 +1129,16 @@ async fn tick(
             plans::unanswered(ctx)?;
             plans::raise_due(ctx)?;
             super::stalls::notice(ctx)?;
+            mark("plans_cards", &mut phases);
+
             goals::overdue(ctx)?;
             goals::advance(ctx)?;
             super::missions::overdue(ctx)?;
             super::missions::advance(ctx, agents.as_deref(), overloaded)?;
             super::subtasks::expire_reviews(ctx)?;
             super::subtasks::dispatch_ready(ctx)?;
+            mark("goals_missions", &mut phases);
+
             crate::triggers::release_waiting(ctx)?;
             crate::triggers::tell_quiet_change(ctx)?;
             rules::given_back_waiting(ctx)?;
@@ -1131,13 +1146,28 @@ async fn tick(
             super::board::inbound::tick(ctx);
             super::card_life::isolated(ctx, "starter_offers", "offer a Comms bot", || super::starter::tick(ctx));
             plans::note_main(ctx)?;
+            mark("triggers_board", &mut phases);
+
             super::todos::advance(ctx)?;
+            mark("todos", &mut phases);
+
             let wa_drafts = crate::whatsapp_integration::ready_approved_draft_ids(ctx.db)?;
             let tg_drafts = crate::telegram_integration::ready_approved_draft_ids(ctx.db)?;
             let ln_drafts = crate::line_integration::ready_approved_draft_ids(ctx.db)?;
             let wc_drafts = crate::wechat_integration::ready_approved_draft_ids(ctx.db)?;
             let fb_drafts = crate::messenger_integration::ready_approved_draft_ids(ctx.db)?;
             let gh_drafts = crate::github_integration::ready_approved_draft_ids(ctx.db, ctx.now)?;
+            mark("drafts", &mut phases);
+
+            let total_ms = tick_started.elapsed().as_millis() as u64;
+            if total_ms > 500 {
+                let summary = phases
+                    .iter()
+                    .map(|(name, ms)| format!("{name}={ms}ms"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                eprintln!("desk.tick slow write body: total_ms={total_ms} {summary}");
+            }
             Ok((wa_drafts, tg_drafts, ln_drafts, wc_drafts, fb_drafts, gh_drafts))
         });
         if let Ok((approved_wa_drafts, approved_tg_drafts, approved_ln_drafts, approved_wc_drafts, approved_fb_drafts, approved_gh_drafts)) = approved_wa_drafts {

@@ -1463,12 +1463,15 @@ pub(crate) struct Ctx<'a> {
 }
 
 const WRITE_HOLD_LOG_MS: u64 = 2_000;
+const WRITE_PHASE_LOG_MS: u64 = 500;
 
 fn record_write_timing(
     history: &History,
     hold_op: &str,
     caller: &std::panic::Location<'_>,
     begin_ms: u64,
+    body_ms: u64,
+    commit_ms: u64,
     exec_ms: u64,
 ) {
     let watchdog = history.bots_cache().live_watchdog();
@@ -1482,7 +1485,13 @@ fn record_write_timing(
     let total_ms = begin_ms.saturating_add(exec_ms);
     if total_ms > WRITE_HOLD_LOG_MS {
         eprintln!(
-            "sqlite writer stall ({hold_op}) at {}:{}: begin_ms={begin_ms} exec_ms={exec_ms} total_ms={total_ms}",
+            "sqlite writer stall ({hold_op}) at {}:{}: begin_ms={begin_ms} body_ms={body_ms} commit_ms={commit_ms} exec_ms={exec_ms} total_ms={total_ms}",
+            caller.file(),
+            caller.line(),
+        );
+    } else if body_ms > WRITE_PHASE_LOG_MS || commit_ms > WRITE_PHASE_LOG_MS {
+        eprintln!(
+            "sqlite writer slow ({hold_op}) at {}:{}: begin_ms={begin_ms} body_ms={body_ms} commit_ms={commit_ms} exec_ms={exec_ms} total_ms={total_ms}",
             caller.file(),
             caller.line(),
         );
@@ -1497,6 +1506,8 @@ pub(crate) fn write<T>(
 ) -> Result<T, StoreError> {
     let caller = std::panic::Location::caller();
     let mut begin_ms = 0u64;
+    let mut body_ms = 0u64;
+    let mut commit_ms = 0u64;
     let mut exec_ms = 0u64;
     let result: Result<T, StoreError> = (|| {
         let mut db = history.db()?;
@@ -1516,22 +1527,26 @@ pub(crate) fn write<T>(
                 cmd: &cmd,
             })
         })();
+        body_ms = exec_started.elapsed().as_millis() as u64;
+        let commit_started = std::time::Instant::now();
         let done = match tx_body {
             Ok(done) => {
                 let commit_res = tx.commit();
+                commit_ms = commit_started.elapsed().as_millis() as u64;
                 exec_ms = exec_started.elapsed().as_millis() as u64;
                 commit_res?;
                 done
             }
             Err(err) => {
                 drop(tx);
+                commit_ms = commit_started.elapsed().as_millis() as u64;
                 exec_ms = exec_started.elapsed().as_millis() as u64;
                 return Err(err.into());
             }
         };
         Ok(done)
     })();
-    record_write_timing(history, "bots_write_hold", caller, begin_ms, exec_ms);
+    record_write_timing(history, "bots_write_hold", caller, begin_ms, body_ms, commit_ms, exec_ms);
     result
 }
 
@@ -1543,6 +1558,8 @@ pub(crate) fn attempt<T, E>(
 ) -> Result<Result<T, E>, StoreError> {
     let caller = std::panic::Location::caller();
     let mut begin_ms = 0u64;
+    let mut body_ms = 0u64;
+    let mut commit_ms = 0u64;
     let mut exec_ms = 0u64;
     let result: Result<Result<T, E>, StoreError> = (|| {
         let mut db = history.db()?;
@@ -1562,6 +1579,8 @@ pub(crate) fn attempt<T, E>(
                 cmd: &cmd,
             })
         })();
+        body_ms = exec_started.elapsed().as_millis() as u64;
+        let commit_started = std::time::Instant::now();
         let done = match tx_body {
             Ok(done) => {
                 let commit_res = if done.is_ok() {
@@ -1570,19 +1589,21 @@ pub(crate) fn attempt<T, E>(
                     drop(tx);
                     Ok(())
                 };
+                commit_ms = commit_started.elapsed().as_millis() as u64;
                 exec_ms = exec_started.elapsed().as_millis() as u64;
                 commit_res?;
                 done
             }
             Err(err) => {
                 drop(tx);
+                commit_ms = commit_started.elapsed().as_millis() as u64;
                 exec_ms = exec_started.elapsed().as_millis() as u64;
                 return Err(err.into());
             }
         };
         Ok(done)
     })();
-    record_write_timing(history, "bots_attempt_hold", caller, begin_ms, exec_ms);
+    record_write_timing(history, "bots_attempt_hold", caller, begin_ms, body_ms, commit_ms, exec_ms);
     result
 }
 

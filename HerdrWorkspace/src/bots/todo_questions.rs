@@ -134,8 +134,9 @@ pub(super) fn close_answered(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
                AND j.agent = b.agent_name
                AND NOT EXISTS (SELECT 1 FROM bot_todo_auto_closures c WHERE c.todo_id = t.id)
                AND NOT EXISTS (SELECT 1 FROM bot_todo_edits e WHERE e.todo_id = t.id)
-               AND NOT EXISTS (SELECT 1 FROM bot_todos s WHERE s.parent_id = t.id)
-               AND NOT EXISTS (SELECT 1 FROM bot_todo_deps d WHERE t.id IN (d.todo_id, d.depends_on_id))",
+               AND NOT EXISTS (SELECT 1 FROM bot_todos s WHERE s.bot = t.bot AND s.parent_id = t.id)
+               AND NOT EXISTS (SELECT 1 FROM bot_todo_deps d WHERE d.todo_id = t.id)
+               AND NOT EXISTS (SELECT 1 FROM bot_todo_deps d WHERE d.depends_on_id = t.id)",
         )?
         .query_map([ctx.now - QUIET_MS], |r| {
             Ok(Candidate {

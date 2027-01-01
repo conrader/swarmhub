@@ -3,7 +3,10 @@
 //! SQLite's own `wal_autocheckpoint` does this inside the commit that crosses its limit. On a slow disk that took
 //! 20 to 28 seconds, with the workspace's writer mutex held. It is therefore off on the workspace's writing
 //! connections, and this task does the work on a connection of its own.
-//! PASSIVE only: it never waits for a reader or a writer, and copies what it can. TRUNCATE and RESTART would block them.
+//! Normally PASSIVE only: it never waits for a reader or a writer, and copies what it can. If repeated PASSIVE
+//! passes remain stuck above `WARN_BYTES` (e.g. continuous short-lived readers preventing the WAL from rolling over),
+//! it escalates to a strictly bounded `RESTART` pass (`ESCALATE_BUSY_WAIT`) with a cooldown so transient readers drain
+//! without stalling the server if a reader is truly wedged.
 use super::*;
 use std::{sync::Weak, time::Instant};
 
@@ -18,13 +21,22 @@ const SMALL_LOOKS: u32 = 12;
 const WARN_BYTES: i64 = 64 << 20;
 const WARN_EVERY: Duration = Duration::from_secs(60);
 const BUSY_WAIT: Duration = Duration::from_millis(500);
+/// Brief pause between stuck `PASSIVE` passes so short-lived readers can finish their snapshot and
+/// let the checkpoint advance without escalating.
+const PASSIVE_RETRY_DELAY: Duration = Duration::from_millis(25);
+/// After this many consecutive partial checkpoints above `WARN_BYTES`, try one bounded `RESTART`.
+const ESCALATE_AFTER_PARTIALS: u32 = 6;
+/// Upper bound on how long a `RESTART` escalation may wait for active readers/writers.
+const ESCALATE_BUSY_WAIT: Duration = Duration::from_millis(250);
+/// Minimum interval between bounded `RESTART` escalations while WAL remains pinned above `WARN_BYTES`.
+const ESCALATE_EVERY: Duration = Duration::from_secs(30);
 /// Writes go on during a long pass, and the log starts over only once all of it is copied. The next pass has just
 /// those writes to copy, so it is short and usually catches up.
 const PASSES: usize = 4;
 
 #[derive(Debug, Clone, Copy)]
 struct Checkpoint {
-    /// Another connection was checkpointing.
+    /// Another connection was checkpointing, or a reader/writer blocked bounded escalation.
     busy: bool,
     frames: i64,
     copied: i64,
@@ -37,34 +49,58 @@ impl Checkpoint {
     }
 }
 
+fn run_checkpoint_pragma(db: &Connection, mode: &str, page: i64) -> rusqlite::Result<Checkpoint> {
+    let sql = format!("PRAGMA wal_checkpoint({mode})");
+    db.query_row(&sql, [], |row| {
+        let frames: i64 = row.get(1)?;
+        Ok(Checkpoint {
+            busy: row.get::<_, i64>(0)? != 0,
+            frames,
+            copied: row.get(2)?,
+            bytes: frames.max(0).saturating_mul(page),
+        })
+    })
+}
+
 /// Needs only an independent connection, so it cannot take the mutex of `History::db`.
 fn passive_on(db: &Connection) -> rusqlite::Result<Checkpoint> {
+    passive_on_with_delay(db, PASSIVE_RETRY_DELAY)
+}
+
+fn passive_on_with_delay(db: &Connection, retry_delay: Duration) -> rusqlite::Result<Checkpoint> {
     let page: i64 = db.query_row("PRAGMA page_size", [], |row| row.get(0))?;
-    let pass = || {
-        db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
-            let frames: i64 = row.get(1)?;
-            Ok(Checkpoint {
-                busy: row.get::<_, i64>(0)? != 0,
-                frames,
-                copied: row.get(2)?,
-                bytes: frames.max(0).saturating_mul(page),
-            })
-        })
-    };
-    let mut last = pass()?;
+    let mut last = run_checkpoint_pragma(db, "PASSIVE", page)?;
+    let mut stuck_retries = 0usize;
     for _ in 1..PASSES {
         if last.busy || last.complete() {
             break;
         }
-        let next = pass()?;
-        // An open reader holds the rest back. A later look tries again.
+        let next = run_checkpoint_pragma(db, "PASSIVE", page)?;
         let stuck = next.copied <= last.copied;
         last = next;
         if stuck {
-            break;
+            // A short-lived reader may still hold an older WAL read mark. Pause briefly once or
+            // twice before giving up so transient snapshots do not leave the WAL un-reset.
+            stuck_retries += 1;
+            if stuck_retries >= 2 || retry_delay.is_zero() {
+                break;
+            }
+            std::thread::sleep(retry_delay);
+        } else {
+            stuck_retries = 0;
         }
     }
     Ok(last)
+}
+
+/// Runs a single bounded `PRAGMA wal_checkpoint(RESTART)` with a short `busy_timeout`, always
+/// restoring `BUSY_WAIT` afterwards so an wedged external reader cannot stall the checkpointer.
+fn bounded_restart_on(db: &Connection, wait: Duration) -> rusqlite::Result<Checkpoint> {
+    let page: i64 = db.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    db.busy_timeout(wait)?;
+    let result = run_checkpoint_pragma(db, "RESTART", page);
+    let _ = db.busy_timeout(BUSY_WAIT);
+    result
 }
 
 #[cfg(test)]
@@ -94,6 +130,12 @@ struct Checkpointer {
     /// without touching filesystem `open`/`close` or relying on coarse `mtime` granularity.
     settled_version: Option<i64>,
     warned: Option<Instant>,
+    consecutive_partials: u32,
+    last_escalated: Option<Instant>,
+    warn_bytes: i64,
+    escalate_after_partials: u32,
+    escalate_every: Duration,
+    escalate_wait: Duration,
 }
 
 impl Checkpointer {
@@ -107,6 +149,12 @@ impl Checkpointer {
             db: None,
             settled_version: None,
             warned: None,
+            consecutive_partials: 0,
+            last_escalated: None,
+            warn_bytes: WARN_BYTES,
+            escalate_after_partials: ESCALATE_AFTER_PARTIALS,
+            escalate_every: ESCALATE_EVERY,
+            escalate_wait: ESCALATE_BUSY_WAIT,
         }
     }
 
@@ -129,14 +177,18 @@ impl Checkpointer {
             return None;
         }
         let settled = self.settled_version;
-        let db = match self.connection() {
-            Ok(db) => db,
-            Err(error) => {
-                self.warn(&format!("outcome=open_failed error={:?}", error.sqlite_error_code()));
-                return None;
-            }
-        };
-        let before = match data_version(db) {
+        let warn_bytes = self.warn_bytes;
+        let escalate_after = self.escalate_after_partials;
+        let escalate_every = self.escalate_every;
+        let escalate_wait = self.escalate_wait;
+        let should_escalate_now = self
+            .last_escalated
+            .is_none_or(|at| at.elapsed() >= escalate_every);
+        if let Err(error) = self.connection() {
+            self.warn(&format!("outcome=open_failed error={:?}", error.sqlite_error_code()));
+            return None;
+        }
+        let before = match data_version(self.db.as_ref().expect("connection initialized above")) {
             Ok(v) => v,
             Err(error) => {
                 self.warn(&format!("outcome=version_failed error={:?}", error.sqlite_error_code()));
@@ -146,21 +198,51 @@ impl Checkpointer {
         if settled == Some(before) {
             return None;
         }
-        match passive_on(db) {
-            Ok(done) => {
-                let after = data_version(db).ok();
-                // Only mark settled if the whole WAL was copied AND no concurrent commit bumped
-                // `data_version` while `passive_on` was running.
-                self.settled_version = if done.complete() && after == Some(before) {
-                    Some(before)
+        let started = Instant::now();
+        let passive_res = passive_on(self.db.as_ref().expect("connection initialized above"));
+        match passive_res {
+            Ok(mut done) => {
+                let mut mode = "passive";
+                if !done.complete() {
+                    self.consecutive_partials = self.consecutive_partials.saturating_add(1);
+                    if done.bytes > warn_bytes
+                        && self.consecutive_partials >= escalate_after
+                        && should_escalate_now
+                    {
+                        self.last_escalated = Some(Instant::now());
+                        mode = "restart";
+                        if let Ok(escalated) = bounded_restart_on(
+                            self.db.as_ref().expect("connection initialized above"),
+                            escalate_wait,
+                        ) {
+                            done = escalated;
+                        }
+                    }
+                }
+                let after = data_version(self.db.as_ref().expect("connection initialized above")).ok();
+                if done.complete() {
+                    self.consecutive_partials = 0;
+                    // Only mark settled if the whole WAL was copied AND no concurrent commit bumped
+                    // `data_version` while checkpointing was running.
+                    self.settled_version = if after == Some(before) {
+                        Some(before)
+                    } else {
+                        None
+                    };
                 } else {
-                    None
-                };
-                if !done.complete() && done.bytes > WARN_BYTES {
-                    self.warn(&format!(
-                        "outcome=partial busy={} frames={} copied={}",
-                        done.busy, done.frames, done.copied
-                    ));
+                    self.settled_version = None;
+                    if done.bytes > warn_bytes {
+                        let elapsed_ms = started.elapsed().as_millis();
+                        self.warn(&format!(
+                            "outcome=partial mode={mode} busy={} frames={} copied={} bytes={} wal_file_bytes={} consecutive_partials={} elapsed_ms={elapsed_ms}",
+                            done.busy,
+                            done.frames,
+                            done.copied,
+                            done.bytes,
+                            wal_len,
+                            self.consecutive_partials,
+                        ));
+                    }
                 }
                 Some(done)
             }
@@ -324,6 +406,69 @@ mod tests {
                 .unwrap();
             assert_eq!(rows, round + 2);
         }
+    }
+
+    #[test]
+    fn passive_retries_past_brief_transient_reader() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        write(&history.db().unwrap(), 1024);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_history = history.clone();
+        let holder = std::thread::spawn(move || {
+            let mut reader = reader_history.reader().unwrap();
+            let snapshot = reader.transaction().unwrap();
+            let _: i64 = snapshot
+                .query_row("SELECT count(*) FROM checkpoint_fixture", [], |r| r.get(0))
+                .unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+            drop(snapshot);
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        write(&history.db().unwrap(), 256 * 1024);
+        let done = passive(history.file()).unwrap();
+        holder.join().unwrap();
+        assert!(done.complete(), "brief transient reader should not cause partial checkpoint: {done:?}");
+    }
+
+    #[test]
+    fn persistent_partial_escalates_to_bounded_restart_and_recovers() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        write(&history.db().unwrap(), 1024);
+        let mut reader = history.reader().unwrap();
+        let snapshot = reader.transaction().unwrap();
+        let _: i64 = snapshot
+            .query_row("SELECT count(*) FROM checkpoint_fixture", [], |r| r.get(0))
+            .unwrap();
+        write(&history.db().unwrap(), 5 << 20);
+
+        let mut checkpointer = Checkpointer::new(history.file());
+        checkpointer.warn_bytes = 1 << 20;
+        checkpointer.escalate_after_partials = 2;
+        checkpointer.escalate_wait = Duration::from_millis(40);
+        checkpointer.escalate_every = Duration::from_secs(60);
+
+        // First partial increments consecutive_partials without escalating yet.
+        let first = checkpointer.look().unwrap();
+        assert!(!first.complete(), "{first:?}");
+        assert_eq!(checkpointer.consecutive_partials, 1);
+        assert!(checkpointer.last_escalated.is_none());
+
+        // Second partial crosses escalate_after_partials: bounded RESTART runs and returns promptly.
+        let started = Instant::now();
+        let second = checkpointer.look().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "escalation must stay bounded");
+        assert!(!second.complete(), "{second:?}");
+        assert_eq!(checkpointer.consecutive_partials, 2);
+        assert!(checkpointer.last_escalated.is_some());
+
+        // Once the wedged reader drops, the next look completes and clears consecutive_partials.
+        drop(snapshot);
+        let recovered = checkpointer.look().unwrap();
+        assert!(recovered.complete(), "{recovered:?}");
+        assert_eq!(checkpointer.consecutive_partials, 0);
     }
 
     #[tokio::test(start_paused = true)]
