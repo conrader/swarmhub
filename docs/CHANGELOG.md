@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.288 (2027-01-02)
+
+- Fixes `AcpAcceptProbe::observed()` caching `transcript.jsonl`'s byte length when a large Antigravity `USER_INPUT` (>4 KB) is written with `truncated_fields: ["content"]` before `transcript_full.jsonl` flushes, eliminating 3–7 s false LLM-TTFB fallbacks in `agy_acp` prompt acceptance (`claim_to_accept_ms`).
+- Eliminates remaining `desk.tick` (`plans_cards`, `todos`, `rules_coalesce`) and `quota_fallback` (`desk.rs:6876`) SQLite write-body stalls under concurrent read load by adding partial covering indexes (`journal_tasks_by_time_session`, `journal_agent_launches`, `journal_replies_by_launch`, `journal_task_states`, `journal_agent_activity_time`, `bot_outbox_typed_by_bot`) for zero journal heap reads and moving read-only prechecks off the write lock.
+
 ## 0.8.287 (2027-01-01)
 
 - Eliminates the remaining `desk.tick` `todos=` SQLite write-body stalls (`3.9s–15.1s` on large databases) by adding the `journal_session_launches` partial index, driving `todos::available()` via `bot_todos_helper_launch_open`, `journal_tasks_by_time`, and deduplicated session lookups, and pinning `todos::used_up()` to `todo_nudges_bot`.
