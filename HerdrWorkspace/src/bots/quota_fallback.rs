@@ -527,10 +527,13 @@ pub(super) fn template_changed(
     Ok(())
 }
 
+const MARKED_OUT_SQL: &str =
+    "SELECT substr(key,11),CAST(value AS INTEGER) FROM bot_state WHERE key GLOB 'quota_out:*'";
+
 /// The providers whose agents reported a used-up quota, and until when, by name.
 pub(crate) fn marked_out(db: &Connection, now: i64) -> rusqlite::Result<Vec<(String, i64)>> {
     let mut marked = db
-        .prepare("SELECT substr(key,11),CAST(value AS INTEGER) FROM bot_state WHERE key LIKE 'quota\\_out:%' ESCAPE '\\'")?
+        .prepare_cached(MARKED_OUT_SQL)?
         .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     marked.retain(|(_, until)| *until > now);
@@ -1071,6 +1074,36 @@ pub(crate) fn carried(db: &Connection, bot: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+const DUE_BACK_RECORDS_SQL: &str =
+    "SELECT substr(key,16),value FROM bot_state WHERE key GLOB 'quota_fallback:*'";
+
+const HAS_DUE_BACK_WORK_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key GLOB 'quota_fallback:*')";
+
+const DUE_BACK_BUSY_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM person_pending WHERE bot=?1 AND state='delivering')
+         OR EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?1 AND state='typing')
+         OR (?3 AND EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?1 AND state='pending')
+             AND NOT EXISTS(SELECT 1 FROM person_pending WHERE bot=?1 AND state='pending' AND bot_message=1))
+         OR EXISTS(SELECT 1 FROM journal j INDEXED BY journal_agent_activity_time
+             WHERE j.agent=?2 AND j.kind IN ('task','reply')
+               AND j.detail IS NOT 'quota_choice' AND j.at_ms>?4
+               AND NOT EXISTS(SELECT 1 FROM person_pending p WHERE p.task=j.id AND p.bot=?1
+                   AND p.state='pending' AND p.bot_message=1))
+         OR EXISTS(SELECT 1 FROM bot_outbox o INDEXED BY bot_outbox_typed_by_bot
+             JOIN journal t ON t.id=o.task
+             WHERE o.bot=?1 AND o.state='typed' AND o.task IS NOT NULL AND o.typed_ms>?5
+               AND NOT EXISTS(SELECT 1 FROM journal r INDEXED BY journal_conversation_by_agent
+                   WHERE r.agent=t.agent AND r.kind IN ('task','reply') AND r.kind='reply'
+                     AND r.detail IS NOT 'quota_choice' AND r.id>t.id))";
+
+/// Fast read-only precheck so callers can skip opening a write transaction when no bot has a
+/// quota-fallback record to return or clean up.
+pub(crate) fn has_due_back_work(db: &Connection) -> rusqlite::Result<bool> {
+    db.prepare_cached(HAS_DUE_BACK_WORK_SQL)?
+        .query_row([], |row| row.get(0))
+}
+
 /// Once the wait is over and the bot is idle, close the record so its next agent uses the saved model
 /// and reads the carry-over. A queued person message can wait for that agent.
 /// A provider still out of quota (a later reading) moves `until` instead. Gives the bots that went back.
@@ -1078,9 +1111,12 @@ pub(crate) fn due_back(ctx: &Ctx<'_>, working: &[String]) -> rusqlite::Result<Ve
     let now = ctx.now;
     let records = ctx
         .db
-        .prepare("SELECT substr(key,16),value FROM bot_state WHERE key LIKE 'quota\\_fallback:%' ESCAPE '\\'")?
+        .prepare_cached(DUE_BACK_RECORDS_SQL)?
         .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
     let out = out_of_quota(ctx.db, now)?;
     let mut back = Vec::new();
     for (bot_id, json) in records {
@@ -1108,18 +1144,7 @@ pub(crate) fn due_back(ctx: &Ctx<'_>, working: &[String]) -> rusqlite::Result<Ve
         let waiting = record.to.is_none();
         // A durable message waiting for primary blocks the outbox. Neither queued item is an
         // active turn, even if the message just arrived. Never interrupt a claimed delivery.
-        let busy: bool = working.contains(&bot.id) || ctx.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM person_pending WHERE bot=?1 AND state='delivering')
-                 OR EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?1 AND state='typing')
-                 OR (?3 AND EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?1 AND state='pending')
-                     AND NOT EXISTS(SELECT 1 FROM person_pending WHERE bot=?1 AND state='pending' AND bot_message=1))
-                 OR EXISTS(SELECT 1 FROM journal j WHERE j.agent=?2 AND j.kind IN ('task','reply')
-                     AND j.detail IS NOT 'quota_choice' AND j.at_ms>?4
-                     AND NOT EXISTS(SELECT 1 FROM person_pending p WHERE p.task=j.id AND p.bot=?1
-                         AND p.state='pending' AND p.bot_message=1))
-                 OR EXISTS(SELECT 1 FROM bot_outbox o JOIN journal t ON t.id=o.task
-                    WHERE o.bot=?1 AND o.state='typed' AND o.typed_ms>?5
-                      AND NOT EXISTS(SELECT 1 FROM journal r WHERE r.kind='reply' AND r.detail IS NOT 'quota_choice' AND r.agent=t.agent AND r.id>t.id))",
+        let busy: bool = working.contains(&bot.id) || ctx.db.prepare_cached(DUE_BACK_BUSY_SQL)?.query_row(
             params![bot.id, bot.agent_name, !waiting, now - IDLE_MS, now - LONG_TURN_MS],
             |row| row.get(0),
         )?;
@@ -1150,6 +1175,60 @@ mod tests {
 
     fn event(template: &str, text: &str) -> QuotaEvent {
         quota_event(template, text, NOW).unwrap_or_else(|| panic!("a quota event: {text}"))
+    }
+
+    #[test]
+    fn due_back_and_marked_out_use_indexed_plans_and_precheck() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = history.db().unwrap();
+        assert!(!has_due_back_work(&db).unwrap());
+
+        for (name, sql) in [
+            ("DUE_BACK_RECORDS_SQL", DUE_BACK_RECORDS_SQL),
+            ("HAS_DUE_BACK_WORK_SQL", HAS_DUE_BACK_WORK_SQL),
+            ("MARKED_OUT_SQL", MARKED_OUT_SQL),
+        ] {
+            let steps = db
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                steps.iter().any(|s| s.contains("PRIMARY KEY (key>? AND key<?)")),
+                "{name} must range-scan bot_state PRIMARY KEY instead of full table scan: {steps:?}"
+            );
+        }
+
+        let busy_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {DUE_BACK_BUSY_SQL}"))
+            .unwrap()
+            .query_map(params!["jarvis-id", "jarvis", true, NOW - IDLE_MS, NOW - LONG_TURN_MS], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            busy_steps.iter().any(|s| s.contains("journal_agent_activity_time")),
+            "DUE_BACK_BUSY_SQL must use journal_agent_activity_time: {busy_steps:?}"
+        );
+        assert!(
+            busy_steps.iter().any(|s| s.contains("bot_outbox_typed_by_bot")),
+            "DUE_BACK_BUSY_SQL must use bot_outbox_typed_by_bot: {busy_steps:?}"
+        );
+        assert!(
+            !busy_steps.iter().any(|s| s.contains("by_kind")),
+            "DUE_BACK_BUSY_SQL must never scan journal by_kind: {busy_steps:?}"
+        );
+
+        db.execute(
+            "INSERT INTO bot_state(key,value) VALUES('quota_fallback:jarvis-id','{}')",
+            [],
+        )
+        .unwrap();
+        assert!(has_due_back_work(&db).unwrap());
     }
 
     #[test]

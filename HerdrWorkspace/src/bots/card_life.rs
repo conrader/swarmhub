@@ -1140,23 +1140,33 @@ pub(crate) fn evaluate_with_approvals(ctx: &Ctx<'_>) -> rusqlite::Result<(usize,
     Ok((closed, approvals))
 }
 
-// Check only this bot's launches and their session rows. IN also deduplicates
-// the launch task when it is a member of its own session.
+// Check only this bot's launches and their session rows via the covering launch
+// index so historical launches never touch the journal table heap. IN also
+// deduplicates the launch task when it is a member of its own session.
 const CARD_TASKS: &str =
     "SELECT t.id,t.text,t.state='sent' AND t.detail IS NOT 'quota_choice' AND t.task_origin IS NOT 'system'
             AND t.in_reply_to IS NULL AND NOT EXISTS(SELECT 1 FROM direct_task_files f WHERE f.task_id=t.id),
             COALESCE(t.task_origin = 'user', 0)
      FROM journal t
      WHERE t.id IN (
-       SELECT id FROM journal WHERE launch_key IS NOT NULL AND agent=?1 AND id>?2
+       SELECT id FROM journal INDEXED BY journal_agent_launches WHERE launch_key IS NOT NULL AND agent=?1 AND id>?2
        UNION ALL
-       SELECT s.id FROM journal l CROSS JOIN journal s
+       SELECT s.id FROM journal l INDEXED BY journal_agent_launches CROSS JOIN journal s
        ON s.core_id=l.core_id AND s.address=l.address AND s.created_ms=l.created_ms
        WHERE l.launch_key IS NOT NULL AND l.agent=?1 AND s.id>?2
      )
      AND t.kind='task' AND t.state!='not_sent' AND t.text!=''
      AND NOT EXISTS(SELECT 1 FROM bot_outbox o WHERE o.task=t.id)
      ORDER BY t.id";
+
+// Find the bot's earliest non-quota reply after a card purely from covering
+// indexes instead of scanning every bot's replies in journal via `by_kind`.
+const NEXT_REPLY_AFTER_CARD: &str =
+    "SELECT min(r.id) FROM journal l INDEXED BY journal_agent_launches
+     CROSS JOIN journal r INDEXED BY journal_replies_by_launch
+       ON r.reply_for=l.launch_key
+     WHERE l.agent=?1 AND l.launch_key IS NOT NULL
+       AND r.kind='reply' AND r.detail IS NOT 'quota_choice' AND r.id>?2";
 
 #[allow(clippy::too_many_arguments)]
 fn verdict(
@@ -1247,12 +1257,9 @@ fn since_card(
     bot: &Bot,
     reply: i64,
 ) -> rusqlite::Result<(Option<i64>, Vec<(i64, String, bool)>)> {
-    let next: Option<i64> = db.query_row(
-        "SELECT min(r.id) FROM journal r JOIN journal l ON l.launch_key=r.reply_for
-          WHERE l.agent=?1 AND r.kind='reply' AND r.detail IS NOT 'quota_choice' AND r.id>?2",
-        params![bot.agent_name, reply],
-        |row| row.get(0),
-    )?;
+    let next: Option<i64> = db
+        .prepare_cached(NEXT_REPLY_AFTER_CARD)?
+        .query_row(params![bot.agent_name, reply], |row| row.get(0))?;
     let after = db
         .prepare_cached(CARD_TASKS)?
         .query_map(params![bot.agent_name, reply], |row| Ok((row.get(0)?, row.get(1)?, row.get(3)?)))?
@@ -1490,9 +1497,32 @@ mod tests {
         let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {CARD_TASKS}")).unwrap();
         let steps = plan.query_map(params!["Jarvis", 0], |row| row.get::<_, String>(3)).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap();
-        assert!(steps.iter().any(|s| s.contains("journal_launch_by_agent")), "{steps:?}");
+        assert!(
+            steps.iter().any(|s| s.contains("COVERING INDEX journal_agent_launches")),
+            "CARD_TASKS must resolve launches from covering index journal_agent_launches: {steps:?}"
+        );
         assert!(steps.iter().any(|s| s.contains("by_session") && s.contains("created_ms=?")), "{steps:?}");
         assert!(!steps.iter().any(|s| s.contains("by_kind (kind=? AND id>?")), "{steps:?}");
+
+        let next_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {NEXT_REPLY_AFTER_CARD}"))
+            .unwrap()
+            .query_map(params!["Jarvis", 0], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            next_steps.iter().any(|s| s.contains("COVERING INDEX journal_agent_launches")),
+            "NEXT_REPLY_AFTER_CARD must drive from covering index journal_agent_launches: {next_steps:?}"
+        );
+        assert!(
+            next_steps.iter().any(|s| s.contains("COVERING INDEX journal_replies_by_launch")),
+            "NEXT_REPLY_AFTER_CARD must resolve replies from covering index journal_replies_by_launch: {next_steps:?}"
+        );
+        assert!(
+            !next_steps.iter().any(|s| s.contains("by_kind")),
+            "NEXT_REPLY_AFTER_CARD must never scan journal by_kind: {next_steps:?}"
+        );
     }
     const MINUTE: i64 = 60_000;
     const HOUR: i64 = 60 * MINUTE;

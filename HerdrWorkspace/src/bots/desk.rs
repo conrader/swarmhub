@@ -6863,17 +6863,38 @@ pub(super) async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     }
     // Bots whose quota wait is over go back to their own model once idle: their fallback agent is ended, and the
     // next delivery starts the saved one. An agent that works or waits at a prompt keeps its bot where it is.
-    let working: Vec<String> = w.history.db().ok().map(|db| {
-        agents.iter()
-            .filter(|agent| agent.require_live().is_ok()
-                && agent.status.as_ref().is_some_and(|status| matches!(status.state.as_str(), "working" | "running" | "blocked")))
-            .filter_map(|agent| match super::of_launch(&db, agent.launch_key()?) {
-                Ok(Who::Bot(bot)) => Some(bot.id),
-                _ => None,
+    let back = if w
+        .history
+        .reader()
+        .is_ok_and(|db| super::quota_fallback::has_due_back_work(&db).unwrap_or(true))
+    {
+        let working: Vec<String> = w
+            .history
+            .reader()
+            .ok()
+            .map(|db| {
+                agents
+                    .iter()
+                    .filter(|agent| {
+                        agent.require_live().is_ok()
+                            && agent.status.as_ref().is_some_and(|status| {
+                                matches!(status.state.as_str(), "working" | "running" | "blocked")
+                            })
+                    })
+                    .filter_map(|agent| match super::of_launch(&db, agent.launch_key()?) {
+                        Ok(Who::Bot(bot)) => Some(bot.id),
+                        _ => None,
+                    })
+                    .collect()
             })
-            .collect()
-    }).unwrap_or_default();
-    let back = super::write(&w.history, |ctx| super::quota_fallback::due_back(ctx, &working)).unwrap_or_default();
+            .unwrap_or_default();
+        crate::history::run_blocking(|| {
+            super::write(&w.history, |ctx| super::quota_fallback::due_back(ctx, &working))
+        })
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     for id in &back {
         if let Ok(Some(bot)) = w.history.db().map(|db| super::one(&db, id)).unwrap_or(Ok(None))
             && let Some(index) = agent_of(&w.history, &core_id, &agents, &bot)

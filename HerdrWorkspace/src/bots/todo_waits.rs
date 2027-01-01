@@ -221,21 +221,23 @@ pub(super) fn wait(
     })
 }
 
+pub(crate) const BRING_BACK_ENDED_SQL: &str =
+    "SELECT * FROM (
+         SELECT w.todo_id, t.bot, w.next_ms, w.on_todo IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM bot_todos p
+                    WHERE p.id = w.on_todo AND p.status NOT IN ('done', 'dismissed')) AS finished
+         FROM bot_todo_waits w
+         CROSS JOIN bot_todos t ON t.id = w.todo_id AND t.status = 'queued'
+         CROSS JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL AND NOT b.sleeping)
+     WHERE next_ms <= ?1 OR finished ORDER BY todo_id";
+
 /// Ends the waits whose date has come or whose Todo is finished. All of a bot's go into one notice that
 /// rides with its next task (`Post::deferred`), so none of them wakes the bot.
 pub(super) fn bring_back(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
     let db = ctx.db;
     // A sleeping bot gets no notices: its waits stay until it is awake.
     let ended: Vec<(i64, String, bool)> = db
-        .prepare_cached(
-            "SELECT * FROM (
-                 SELECT w.todo_id, t.bot, w.next_ms, w.on_todo IS NOT NULL AND NOT EXISTS (
-                            SELECT 1 FROM bot_todos p
-                            WHERE p.id = w.on_todo AND p.status NOT IN ('done', 'dismissed')) AS finished
-                 FROM bot_todo_waits w JOIN bot_todos t ON t.id = w.todo_id AND t.status = 'queued'
-                 JOIN bots b ON b.id = t.bot AND b.removed_ms IS NULL AND NOT b.sleeping)
-             WHERE next_ms <= ?1 OR finished ORDER BY todo_id",
-        )?
+        .prepare_cached(BRING_BACK_ENDED_SQL)?
         .query_map([ctx.now], |r| Ok((r.get(0)?, r.get(1)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
     // The notice each bot has not got yet, if nothing has claimed it for a task.

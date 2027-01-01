@@ -5109,13 +5109,13 @@ const BOT_AVAILABLE_SQL: &str =
          SELECT m.helper_launch FROM bot_todos m INDEXED BY bot_todos_helper_launch_open
          WHERE m.helper_launch IS NOT NULL AND m.status IN ('queued','in_progress')
          UNION
-         SELECT h.launch FROM journal j INDEXED BY journal_tasks_by_time
+         SELECT h.launch FROM journal j INDEXED BY journal_tasks_by_time_session
          JOIN helpers h ON h.launch=j.id
          WHERE j.kind='task' AND j.state!='not_sent' AND j.at_ms>?4
          UNION
          SELECT h.launch FROM (
              SELECT DISTINCT s.core_id, s.address, s.created_ms
-             FROM journal s INDEXED BY journal_tasks_by_time
+             FROM journal s INDEXED BY journal_tasks_by_time_session
              WHERE s.kind='task' AND s.state!='not_sent' AND s.at_ms>?4
          ) s
          JOIN journal j INDEXED BY journal_session_launches
@@ -5540,7 +5540,7 @@ pub(crate) const BOT_PROGRESS: &str =
     "SELECT max(coalesce((SELECT max(updated_ms) FROM bot_todos WHERE bot=b.id AND source!='external'
                     AND NOT EXISTS (SELECT 1 FROM bot_todo_cleanup_added a WHERE a.todo_id = bot_todos.id AND bot_todos.updated_ms = a.created_ms)
                     AND NOT EXISTS (SELECT 1 FROM bot_todo_status_cleanups c WHERE c.todo_id = bot_todos.id AND bot_todos.updated_ms = c.cleaned_ms)),0),
-                    coalesce((SELECT max(j.at_ms) FROM journal p CROSS JOIN helpers h ON h.parent_key=p.launch_key
+                    coalesce((SELECT max(j.at_ms) FROM journal p INDEXED BY journal_agent_launches CROSS JOIN helpers h ON h.parent_key=p.launch_key
                         CROSS JOIN journal j INDEXED BY journal_launch_times ON j.id=h.launch WHERE p.agent=b.agent_name
                         AND p.launch_key IS NOT NULL AND j.launch_key IS NOT NULL AND j.state!='not_sent'),0))
              FROM bots b WHERE b.id=?1";
@@ -5552,7 +5552,7 @@ fn progress(db: &Connection, bot: &str) -> rusqlite::Result<i64> {
 
 /// Whether nothing came of the last `WAKES_WITHOUT_PROGRESS` wakes: since the first of them no Todo changed, no helper
 /// was started and the person asked for nothing. Any of these lets the bot be woken again.
-fn wakes_spent(db: &Connection, bot: &str) -> rusqlite::Result<bool> {
+fn wakes_spent(db: &Connection, bot: &str, bot_progress: i64) -> rusqlite::Result<bool> {
     let first: Option<i64> = db
         .prepare_cached(
             "SELECT coalesce(o.typed_ms, n.last_nudged_ms)
@@ -5565,7 +5565,7 @@ fn wakes_spent(db: &Connection, bot: &str) -> rusqlite::Result<bool> {
     let Some(first) = first else {
         return Ok(false);
     };
-    if progress(db, bot)? >= first {
+    if bot_progress >= first {
         return Ok(false);
     }
     let asked: Option<i64> = db
@@ -5603,7 +5603,8 @@ fn next_count(
         return Ok(Some(prior + 1));
     }
 
-    if wakes_spent(ctx.db, &todo.bot_id)? {
+    let progress = progress(ctx.db, &todo.bot_id)?;
+    if wakes_spent(ctx.db, &todo.bot_id, progress)? {
         return Ok(None);
     }
 
@@ -5633,7 +5634,6 @@ fn next_count(
         )?
         .query_row([&todo.bot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
-    let progress = progress(ctx.db, &todo.bot_id)?;
     let settle = if let Some((prev_id, prev_seen, prev_last)) = previous {
         if progress > prev_last || (prev_id == todo.id && todo.updated_ms > prev_seen) {
             5_000
@@ -8364,8 +8364,12 @@ mod tests {
             "available() must drive open helper todos from bot_todos_helper_launch_open: {avail_steps:?}"
         );
         assert!(
-            avail_steps.iter().filter(|s| s.contains("journal_tasks_by_time")).count() >= 2,
-            "available() must drive recent helper candidates from journal_tasks_by_time: {avail_steps:?}"
+            avail_steps
+                .iter()
+                .filter(|s| s.contains("COVERING INDEX journal_tasks_by_time_session"))
+                .count()
+                >= 2,
+            "available() must drive recent helper candidates from covering index journal_tasks_by_time_session: {avail_steps:?}"
         );
         assert!(
             avail_steps.iter().any(|s| s.contains("journal_session_launches")),
@@ -8374,6 +8378,32 @@ mod tests {
         assert!(
             !avail_steps.iter().any(|s| s.contains("by_kind")),
             "available() must never fall back to scanning journal by_kind: {avail_steps:?}"
+        );
+
+        let progress_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {BOT_PROGRESS}"))
+            .unwrap()
+            .query_map(["alpha"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            progress_steps
+                .iter()
+                .any(|s| s.contains("COVERING INDEX journal_agent_launches")),
+            "progress() must read agent launches from covering index journal_agent_launches: {progress_steps:?}"
+        );
+
+        let wait_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", super::todo_waits::BRING_BACK_ENDED_SQL))
+            .unwrap()
+            .query_map([1_000_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            wait_steps.first().is_some_and(|s| s.contains("SCAN w")),
+            "todo_waits::bring_back must drive from bot_todo_waits instead of scanning bot_todos: {wait_steps:?}"
         );
 
         let used_up_steps = db

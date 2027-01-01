@@ -787,21 +787,22 @@ fn after_answer(db: &Connection, key: &str, reply: i64) -> rusqlite::Result<bool
     Ok(false)
 }
 
+pub(crate) const PERSON_WROTE_SQL: &str =
+    "SELECT max(t.id) FROM journal t
+     WHERE t.id IN (
+         SELECT id FROM journal INDEXED BY journal_agent_launches WHERE launch_key IS NOT NULL AND agent=?1 AND id>?2
+         UNION ALL
+         SELECT s.id FROM journal l INDEXED BY journal_agent_launches CROSS JOIN journal s
+           ON s.core_id=l.core_id AND s.address=l.address AND s.created_ms=l.created_ms
+         WHERE l.launch_key IS NOT NULL AND l.agent=?1 AND s.id>?2
+     )
+       AND t.kind='task' AND t.task_origin='user' AND t.state!='not_sent' AND t.text!=''
+       AND NOT EXISTS(SELECT 1 FROM bot_outbox o WHERE o.task=t.id)";
+
 /// The newest message the person wrote to this bot after the journal row `after`, in any of its sessions.
 fn person_wrote(db: &Connection, bot: &Bot, after: i64) -> rusqlite::Result<Option<i64>> {
-    db.prepare_cached(
-        "SELECT max(t.id) FROM journal t
-         WHERE t.id IN (
-             SELECT id FROM journal WHERE launch_key IS NOT NULL AND agent=?1 AND id>?2
-             UNION ALL
-             SELECT s.id FROM journal l CROSS JOIN journal s
-               ON s.core_id=l.core_id AND s.address=l.address AND s.created_ms=l.created_ms
-             WHERE l.launch_key IS NOT NULL AND l.agent=?1 AND s.id>?2
-         )
-           AND t.kind='task' AND t.task_origin='user' AND t.state!='not_sent' AND t.text!=''
-           AND NOT EXISTS(SELECT 1 FROM bot_outbox o WHERE o.task=t.id)",
-    )?
-    .query_row(params![bot.agent_name, after], |row| row.get(0))
+    db.prepare_cached(PERSON_WROTE_SQL)?
+        .query_row(params![bot.agent_name, after], |row| row.get(0))
 }
 
 /// How many questions of this bot went to the main bot in the last day, since the person last wrote to the bot.

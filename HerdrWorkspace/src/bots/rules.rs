@@ -1973,15 +1973,22 @@ pub(super) fn settle_sections(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
     settle_matching_sections(ctx, "section:*")
 }
 
+const SETTLE_SECTIONS_SQL: &str =
+    "SELECT o.id,s.value,
+            EXISTS(SELECT 1 FROM journal j INDEXED BY journal_task_states
+                   WHERE j.id=json_extract(s.value,'$[1]') AND j.state IN ('sent','not_sent') AND j.state='sent')
+              OR EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=json_extract(s.value,'$[1]'))
+              OR EXISTS(SELECT 1 FROM journal_reply_links WHERE task_id=json_extract(s.value,'$[1]'))
+              OR EXISTS(SELECT 1 FROM journal WHERE answers_task=json_extract(s.value,'$[1]')),
+            EXISTS(SELECT 1 FROM journal j INDEXED BY journal_task_states
+                   WHERE j.id=json_extract(s.value,'$[1]') AND j.state IN ('sent','not_sent') AND j.state='not_sent'),
+            o.state,
+            json_array_length(s.value)>4
+     FROM bot_state s CROSS JOIN bot_outbox o ON o.id=CAST(substr(s.key,9) AS INTEGER)
+     WHERE s.key GLOB ?1";
+
 fn settle_matching_sections(ctx: &Ctx<'_>, pattern: &str) -> rusqlite::Result<()> {
-    let rows = ctx.db.prepare_cached(
-        "SELECT o.id,s.value,j.state='sent' OR EXISTS(SELECT 1 FROM task_reply_receipts WHERE task=j.id)
-              OR EXISTS(SELECT 1 FROM journal_reply_links WHERE task_id=j.id)
-              OR EXISTS(SELECT 1 FROM journal WHERE answers_task=j.id),j.state='not_sent',o.state,
-              json_array_length(s.value)>4
-         FROM bot_state s CROSS JOIN bot_outbox o ON o.id=CAST(substr(s.key,9) AS INTEGER)
-         LEFT JOIN journal j ON j.id=json_extract(s.value,'$[1]') WHERE s.key GLOB ?1",
-    )?.query_map([pattern], |r| Ok((
+    let rows = ctx.db.prepare_cached(SETTLE_SECTIONS_SQL)?.query_map([pattern], |r| Ok((
         r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<bool>>(2)?,
         r.get::<_,Option<bool>>(3)?, r.get::<_,String>(4)?, r.get::<_,bool>(5)?,
     )))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2105,17 +2112,21 @@ pub(crate) fn untyped(ctx: &Ctx<'_>, outbox: i64, why: &str) -> rusqlite::Result
     Ok(())
 }
 
-// Avoid reading every completed message under the history write lock on each tick.
+// Avoid reading every completed message or touching the journal table heap for
+// historical uncertain attempts under the history write lock on each tick.
 const SETTLED_ATTEMPTS: &str =
-    "SELECT o.id FROM bot_outbox o JOIN journal j ON j.id=o.task
+    "SELECT o.id FROM bot_outbox o
          WHERE o.id IN (SELECT id FROM bot_outbox WHERE state='typing'
                         UNION ALL SELECT id FROM bot_outbox WHERE state IN ('typed','failed') AND delivery_receipt='uncertain')
+           AND o.task IS NOT NULL
            AND o.cause IN ('message','outcome','checkin')
-           AND (j.state='sent' OR (o.state='typing' AND j.state='not_sent')
+           AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)
+           AND (EXISTS (SELECT 1 FROM journal j INDEXED BY journal_task_states
+                        WHERE j.id=o.task AND j.state IN ('sent','not_sent')
+                          AND (j.state='sent' OR o.state='typing'))
                 OR EXISTS (SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task)
                 OR EXISTS (SELECT 1 FROM journal_reply_links WHERE task_id=o.task)
-                OR EXISTS (SELECT 1 FROM journal WHERE answers_task=o.task))
-           AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)";
+                OR EXISTS (SELECT 1 FROM journal WHERE answers_task=o.task))";
 
 // A message between bots that only waits for its turn is routine: it goes to the log once, never to the person's
 // chat. `not_typed` tells the person when one is given up. The mark belongs to the outbox row, independent of
@@ -4606,7 +4617,23 @@ mod tests {
             && steps.iter().any(|s| s.contains("SEARCH o USING INDEX bot_outbox_uncertain"));
         assert!(by_id || by_state, "{steps:?}");
         assert!(steps.iter().any(|s| s.contains("bot_outbox_uncertain")), "{steps:?}");
+        assert!(
+            steps.iter().any(|s| s.contains("COVERING INDEX journal_task_states")),
+            "SETTLED_ATTEMPTS must check journal task state via covering index journal_task_states: {steps:?}"
+        );
         assert!(!steps.iter().any(|s| s.starts_with("SCAN o ") || s.starts_with("SCAN bot_outbox ")), "{steps:?}");
+
+        let section_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {SETTLE_SECTIONS_SQL}"))
+            .unwrap()
+            .query_map(["section:*"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            section_steps.iter().any(|s| s.contains("COVERING INDEX journal_task_states")),
+            "settle_matching_sections must check journal task state via covering index journal_task_states: {section_steps:?}"
+        );
     }
 
     #[test]
