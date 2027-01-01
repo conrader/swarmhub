@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.284`)
+## At a Glance (`v0.8.285`)
 
 <p align="center">
   <picture>
@@ -84,11 +84,11 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.284](docs/releases/v0.8.284.md) *(build 316)*
-- Detects Claude Code's flat-rate quota-limit TUI menu (`Stop and wait for limit to reset` / `Switch to usage credits`) as a quota-exhaustion signal instead of an interactive prompt, immediately latching the Claude pool `out` (`100%`) across lagging upstream probes until reset and stopping blocked helpers cleanly with a `quota_exhausted` outcome without ever selecting usage credits.
-- Deduplicates and coalesces helper `"waiting at a prompt"` outbox notices per `(owner, launch)` across prompt flicker while preserving genuinely distinct sequential dialogs, and suppresses prompt-notice floods when the owner bot's own provider pool is already exhausted.
+### [SwarmHub 0.8.285](docs/releases/v0.8.285.md) *(build 317)*
+- Browser Box self-install now supports macOS 14 and 15 (matching SwarmHub's macOS 14+ floor): Colima 0.10.3 and Lima 2.3.2 (`arm64` and `x86_64`) are built from pinned upstream source with `MACOSX_DEPLOYMENT_TARGET=14.0`, signed and Apple-notarized, published as SHA-256-pinned SwarmHub runtime assets, and enabled for macOS 14+.
+- Adds `scripts/build-browser-box-runtime.sh` to reproduce, sign, Apple-notarize, and verify (`otool -l` `minos <= 14.0`, Virtualization entitlements, tarball layout) the macOS 14+ Browser Box runtime bundles.
 
-[Everything in 0.8.284](docs/releases/v0.8.284.md)
+[Everything in 0.8.285](docs/releases/v0.8.285.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.258` – `v0.8.275`)

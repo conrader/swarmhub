@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.285 (2027-01-01)
+
+- Browser Box self-install now supports macOS 14 and 15 (matching SwarmHub's macOS 14+ floor): Colima 0.10.3 and Lima 2.3.2 (`arm64` and `x86_64`) are built from pinned upstream source with `MACOSX_DEPLOYMENT_TARGET=14.0`, signed and Apple-notarized, published as SHA-256-pinned SwarmHub runtime assets, and enabled for macOS 14+.
+- Adds `scripts/build-browser-box-runtime.sh` to reproduce, sign, Apple-notarize, and verify (`otool -l` `minos <= 14.0`, Virtualization entitlements, tarball layout) the macOS 14+ Browser Box runtime bundles.
+
 ## 0.8.284 (2027-01-01)
 
 - Detects Claude Code's flat-rate quota-limit TUI menu (`Stop and wait for limit to reset` / `Switch to usage credits`) as a quota-exhaustion signal instead of an interactive prompt, immediately latching the Claude pool `out` (`100%`) across lagging upstream probes until reset and stopping blocked helpers cleanly with a `quota_exhausted` outcome without ever selecting usage credits.
